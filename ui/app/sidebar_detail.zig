@@ -1,0 +1,346 @@
+//! Second line of a sidebar worker row: lifecycle status, plan progress hover, and verified
+//! git worktree patch counts (+N -M or "—").
+const std = @import("std");
+const ymui = @import("ymui");
+const plan_view = @import("plan_view.zig");
+const diff_view = @import("diff_view.zig");
+const worker_activity = @import("worker_activity.zig");
+const worker_tabs = @import("worker_tabs.zig");
+
+const Allocator = std.mem.Allocator;
+const Context = ymui.Context;
+const ColorToken = ymui.command.ColorToken;
+const Snapshot = worker_activity.Snapshot;
+
+pub const COUNT_TIP =
+    "Net Git worktree changes from the merge base, including untracked text files. " ++
+    "Not transcript edit totals. Shared worktree counts describe the same tree; " ++
+    "do not add parent and child counts. Binary files have no line counts.";
+
+pub const COUNT_BYTES_MAX = 40;
+pub const DETAIL_BYTES_MAX = 256;
+
+/// Display text for an available worker plan, or "" when no plan is cached.
+pub fn worker_detail_progress(gpa: Allocator, maybe_plan: ?plan_view.Plan) Allocator.Error![]u8 {
+    const p = maybe_plan orelse return gpa.dupe(u8, "");
+    return plan_view.progress_text(gpa, p);
+}
+
+/// Require a completed plan with all steps done and zero pending or failed reviews.
+pub fn worker_plan_done(maybe_plan: ?plan_view.Plan) bool {
+    const p = maybe_plan orelse return false;
+    const progress = plan_view.progress(p, 0, "");
+    return p.state == .done and progress.state == .complete and
+        progress.review_pending == 0 and progress.review_failed == 0;
+}
+
+pub const SharedCounts = struct {
+    added: []const u8,
+    deleted: []const u8,
+};
+
+/// Mark shared worktree totals on the first present count ("Shared +N" or "Shared -M").
+pub fn worker_shared_counts(
+    shared: bool,
+    added: []const u8,
+    deleted: []const u8,
+    buffer: *[COUNT_BYTES_MAX]u8,
+) SharedCounts {
+    if (!shared) return .{ .added = added, .deleted = deleted };
+    if (added.len > 0) {
+        return .{
+            .added = std.mem.print(buffer, "Shared {s}", .{added}) catch added,
+            .deleted = deleted,
+        };
+    }
+    if (deleted.len > 0) {
+        return .{
+            .added = added,
+            .deleted = std.mem.print(buffer, "Shared {s}", .{deleted}) catch deleted,
+        };
+    }
+    return .{ .added = added, .deleted = deleted };
+}
+
+pub const DiffCounts = struct {
+    added: i64 = 0,
+    deleted: i64 = 0,
+    ready: bool = false,
+    pending: bool = false,
+    shared: bool = false,
+};
+
+pub const FormattedDetail = struct {
+    status: []const u8,
+    full_status: []const u8,
+    added: []const u8,
+    deleted: []const u8,
+    color: ColorToken,
+    count_tip_note: []const u8,
+};
+
+pub const DetailBuffers = struct {
+    status: [worker_activity.STATUS_BYTES_MAX]u8 = undefined,
+    full_status: [DETAIL_BYTES_MAX]u8 = undefined,
+    added: [COUNT_BYTES_MAX]u8 = undefined,
+    deleted: [COUNT_BYTES_MAX]u8 = undefined,
+    shared: [COUNT_BYTES_MAX]u8 = undefined,
+};
+
+/// Format the worker detail line (compact status, full hover status, color, and diff counts).
+pub fn format_detail(
+    snapshot: Snapshot,
+    diff: DiffCounts,
+    base_color: ColorToken,
+    bufs: *DetailBuffers,
+) FormattedDetail {
+    var status_raw = snapshot.state.caption();
+    if (snapshot.needs_you) {
+        status_raw = "Awaiting cleanup";
+    } else if (snapshot.is_queued()) {
+        status_raw = "Queued";
+    } else if (snapshot.paused) {
+        status_raw = "Paused (app quit)";
+    } else if (snapshot.is_sleeping()) {
+        status_raw = "Waiting";
+    }
+    const reason = worker_activity.worker_reason_text(snapshot.reason);
+    const status = if (reason.len > 0 and !snapshot.needs_you)
+        std.mem.print(&bufs.status, "{s} · {s}", .{ status_raw, reason }) catch status_raw
+    else
+        status_raw;
+
+    var full_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
+    const base_full = worker_activity.worker_status_text(snapshot, &full_buf);
+    const full_status = if (snapshot.cleanup == .pending)
+        std.mem.print(&bufs.full_status, "{s} · Cleanup pending", .{base_full}) catch base_full
+    else blk: {
+        @memcpy(bufs.full_status[0..base_full.len], base_full);
+        break :blk bufs.full_status[0..base_full.len];
+    };
+
+    const waiting = (snapshot.cleanup == .waiting or snapshot.cleanup == .pending) and
+        !snapshot.cleanup_active();
+    const color: ColorToken = if (snapshot.is_failed())
+        base_color
+    else if (snapshot.needs_you)
+        .warning
+    else if (waiting)
+        .muted
+    else
+        base_color;
+
+    var added: []const u8 = "";
+    var deleted: []const u8 = "";
+    if (diff.ready) {
+        if (diff.added != 0 or diff.deleted != 0) {
+            var add_num: [32]u8 = undefined;
+            var del_num: [32]u8 = undefined;
+            const add_s = diff_view.compact_count(&add_num, @intCast(@max(0, diff.added)));
+            const del_s = diff_view.compact_count(&del_num, @intCast(@max(0, diff.deleted)));
+            added = std.mem.print(&bufs.added, "+{s}", .{add_s}) catch "";
+            deleted = std.mem.print(&bufs.deleted, "-{s}", .{del_s}) catch "";
+            const marked = worker_shared_counts(diff.shared, added, deleted, &bufs.shared);
+            added = marked.added;
+            deleted = marked.deleted;
+        }
+    } else {
+        added = "—";
+    }
+
+    const note = if (diff.pending and !diff.ready)
+        "Waiting"
+    else if (diff.pending)
+        "Updating: last verified snapshot"
+    else if (!diff.ready)
+        "Transcript unavailable"
+    else
+        "";
+
+    return .{
+        .status = status,
+        .full_status = full_status,
+        .added = added,
+        .deleted = deleted,
+        .color = color,
+        .count_tip_note = note,
+    };
+}
+
+/// Draw the worker detail line: status left-aligned at `status_indent`, verified patch totals
+/// right-aligned with tooltips for both lifecycle+plan and patch counts.
+pub fn draw(
+    ctx: *Context,
+    snapshot: Snapshot,
+    diff: DiffCounts,
+    progress_text: []const u8,
+    base_color: ColorToken,
+    status_indent: f32,
+    gap_run: f32,
+) ymui.context.Error!void {
+    var bufs: DetailBuffers = .{};
+    const detail = format_detail(snapshot, diff, base_color, &bufs);
+
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
+    if (status_indent > 0) {
+        _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = status_indent } });
+        ymui.box_end(ctx);
+    }
+
+    const status_id = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+    _ = try ymui.label(ctx, @src(), detail.status, .{
+        .role = .mono,
+        .type_style = .stat,
+        .color = detail.color,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+
+    var status_tip_buf: [DETAIL_BYTES_MAX * 2]u8 = undefined;
+    const status_tip = if (progress_text.len > 0)
+        std.mem.print(
+            &status_tip_buf,
+            "{s}\n{s}",
+            .{ detail.full_status, progress_text },
+        ) catch detail.full_status
+    else
+        detail.full_status;
+    if (status_tip.len > 0) try ymui.tooltip(ctx, status_id, status_tip, .above);
+
+    if (detail.added.len > 0 or detail.deleted.len > 0) {
+        const counts_id = try ymui.row_begin(ctx, @src(), .{ .align_y = .center });
+        if (detail.added.len > 0) {
+            _ = try ymui.label(ctx, @src(), detail.added, .{
+                .role = .mono,
+                .type_style = .stat,
+                .color = if (diff.ready) .diff_add else .muted,
+                .wrap = .none,
+            });
+        }
+        if (detail.added.len > 0 and detail.deleted.len > 0 and gap_run > 0) {
+            _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = gap_run } });
+            ymui.box_end(ctx);
+        }
+        if (detail.deleted.len > 0) {
+            _ = try ymui.label(ctx, @src(), detail.deleted, .{
+                .role = .mono,
+                .type_style = .stat,
+                .color = .diff_remove,
+                .wrap = .none,
+            });
+        }
+        ymui.row_end(ctx);
+
+        var count_tip_buf: [COUNT_TIP.len + 64]u8 = undefined;
+        const count_tip = if (detail.count_tip_note.len > 0)
+            std.mem.print(
+                &count_tip_buf,
+                "{s}\n{s}",
+                .{ COUNT_TIP, detail.count_tip_note },
+            ) catch COUNT_TIP
+        else
+            COUNT_TIP;
+        try ymui.tooltip(ctx, counts_id, count_tip, .above);
+    }
+    ymui.row_end(ctx);
+}
+
+const testing = std.testing;
+
+// reference: src/gui/app_sidebar_detail.odin:13
+test "worker_detail_progress and worker_plan_done: enforce complete plan and clean reviews" {
+    const empty = try worker_detail_progress(testing.allocator, null);
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("", empty);
+    try testing.expect(!worker_plan_done(null));
+
+    const clean_steps = [_]plan_view.Step{
+        .{ .n = 1, .title = "Implement", .state = .done },
+    };
+    const done_plan: plan_view.Plan = .{
+        .id = 1,
+        .title = "Sidebar",
+        .state = .done,
+        .steps = &clean_steps,
+    };
+    try testing.expect(worker_plan_done(done_plan));
+    const progress_str = try worker_detail_progress(testing.allocator, done_plan);
+    defer testing.allocator.free(progress_str);
+    try testing.expect(std.mem.indexOf(u8, progress_str, "Done 1") != null);
+
+    const open_plan: plan_view.Plan = .{
+        .id = 1,
+        .title = "Sidebar",
+        .state = .open,
+        .steps = &clean_steps,
+    };
+    try testing.expect(!worker_plan_done(open_plan));
+
+    const pending_criteria = [_]plan_view.Criterion{
+        .{ .n = 1, .text = "Check passes", .checked = false, .pass = false },
+    };
+    const unreviewed_steps = [_]plan_view.Step{
+        .{ .n = 1, .title = "Implement", .state = .done, .accept = &pending_criteria },
+    };
+    const unreviewed_plan: plan_view.Plan = .{
+        .id = 2,
+        .title = "Pending review",
+        .state = .done,
+        .steps = &unreviewed_steps,
+    };
+    try testing.expect(!worker_plan_done(unreviewed_plan));
+}
+
+// reference: src/gui/app_sidebar_detail.odin:33
+test "worker_shared_counts: marks shared totals on the first present count" {
+    var buf: [COUNT_BYTES_MAX]u8 = undefined;
+    const unshared = worker_shared_counts(false, "+12", "-3", &buf);
+    try testing.expectEqualStrings("+12", unshared.added);
+    try testing.expectEqualStrings("-3", unshared.deleted);
+
+    const shared_both = worker_shared_counts(true, "+12", "-3", &buf);
+    try testing.expectEqualStrings("Shared +12", shared_both.added);
+    try testing.expectEqualStrings("-3", shared_both.deleted);
+
+    const shared_del_only = worker_shared_counts(true, "", "-3", &buf);
+    try testing.expectEqualStrings("", shared_del_only.added);
+    try testing.expectEqualStrings("Shared -3", shared_del_only.deleted);
+}
+
+// reference: src/gui/app_sidebar_detail.odin:40
+test "format_detail: renders status, reasons, cleanup, and verified diff counts" {
+    var bufs: DetailBuffers = .{};
+    const running = format_detail(
+        .{ .state = .running, .reason = .waiting_lock },
+        .{ .added = 922, .deleted = 89, .ready = true },
+        .success,
+        &bufs,
+    );
+    try testing.expectEqualStrings("Running · Waiting for a lock", running.status);
+    try testing.expectEqualStrings("+922", running.added);
+    try testing.expectEqualStrings("-89", running.deleted);
+    try testing.expectEqual(ColorToken.success, running.color);
+
+    const unknown = format_detail(
+        .{ .state = .done, .needs_you = true },
+        .{ .ready = false },
+        .accent,
+        &bufs,
+    );
+    try testing.expectEqualStrings("Awaiting cleanup", unknown.status);
+    try testing.expectEqualStrings("—", unknown.added);
+    try testing.expectEqualStrings("", unknown.deleted);
+    try testing.expectEqual(ColorToken.warning, unknown.color);
+    try testing.expectEqualStrings("Transcript unavailable", unknown.count_tip_note);
+
+    const clean_zero = format_detail(
+        .{ .state = .done, .cleanup = .pending },
+        .{ .added = 0, .deleted = 0, .ready = true },
+        .accent,
+        &bufs,
+    );
+    try testing.expectEqualStrings("Done · Cleanup pending", clean_zero.full_status);
+    try testing.expectEqualStrings("", clean_zero.added);
+    try testing.expectEqualStrings("", clean_zero.deleted);
+    try testing.expectEqual(ColorToken.muted, clean_zero.color);
+}

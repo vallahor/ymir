@@ -1,0 +1,788 @@
+//! Worker activity, lifecycle status text, role metadata, stats formatting, context-window
+//! lookup, and symmetric worker footer layout.
+const std = @import("std");
+const ymui = @import("ymui");
+const client = @import("ymir_client");
+const worker_tabs = @import("worker_tabs.zig");
+
+const Context = ymui.Context;
+const ColorToken = ymui.command.ColorToken;
+const Icon = ymui.command.Icon;
+const Rect = ymui.metrics.Rect;
+const TextRole = ymui.metrics.TextRole;
+const wire = client.wire;
+
+/// Closed set of worker run kinds (Ymir managed worker, starter delegate, or provider subagent).
+pub const WorkerKind = enum(u8) { ymir, delegate, subagent };
+
+/// Closed set of accepted worker roles reported on the wire.
+pub const WorkerRole = enum(u8) {
+    unknown,
+    worker,
+    supervisor,
+    oracle,
+
+    pub fn parse(raw: []const u8) WorkerRole {
+        if (raw.len == 0) return .unknown;
+        const map = std.StaticStringMap(WorkerRole).initComptime(.{
+            .{ "worker", .worker },
+            .{ "supervisor", .supervisor },
+            .{ "oracle", .oracle },
+        });
+        return map.get(raw) orelse .unknown;
+    }
+
+    pub fn tag(role: WorkerRole) []const u8 {
+        return switch (role) {
+            .unknown => "",
+            .worker => "worker",
+            .supervisor => "supervisor",
+            .oracle => "oracle",
+        };
+    }
+};
+
+/// Closed set of worker specialties carried with role metadata.
+pub const WorkerSpecialty = enum(u8) {
+    unknown,
+    scout,
+    researcher,
+    review,
+    planner,
+
+    pub fn parse(raw: []const u8) WorkerSpecialty {
+        if (raw.len == 0) return .unknown;
+        const map = std.StaticStringMap(WorkerSpecialty).initComptime(.{
+            .{ "scout", .scout },
+            .{ "researcher", .researcher },
+            .{ "review", .review },
+            .{ "reviewer", .review },
+            .{ "planner", .planner },
+        });
+        return map.get(raw) orelse .unknown;
+    }
+
+    pub fn tag(specialty: WorkerSpecialty) []const u8 {
+        return switch (specialty) {
+            .unknown => "",
+            .scout => "scout",
+            .researcher => "researcher",
+            .review => "review",
+            .planner => "planner",
+        };
+    }
+};
+
+/// Closed set of observed live worker activities.
+pub const Activity = enum(u8) {
+    unknown,
+    requesting,
+    thinking,
+    writing,
+    tool,
+    waiting,
+    approval,
+    retry,
+
+    pub fn parse(raw: []const u8) Activity {
+        if (raw.len == 0) return .unknown;
+        const map = std.StaticStringMap(Activity).initComptime(.{
+            .{ "requesting", .requesting },
+            .{ "thinking", .thinking },
+            .{ "writing", .writing },
+            .{ "tool", .tool },
+            .{ "running_tool", .tool },
+            .{ "waiting", .waiting },
+            .{ "approval", .approval },
+            .{ "retry", .retry },
+            .{ "retrying", .retry },
+        });
+        return map.get(raw) orelse .unknown;
+    }
+};
+
+/// Closed set of worker attention/status reasons named after the worker state.
+pub const Reason = enum(u8) {
+    none,
+    no_report,
+    report_nudge,
+    waiting_lock,
+    retrying_provider,
+    stalled,
+    needs_answer,
+    reported_blocked,
+    provider,
+    limit,
+
+    pub fn parse(raw: []const u8) Reason {
+        if (raw.len == 0) return .none;
+        const map = std.StaticStringMap(Reason).initComptime(.{
+            .{ "no_report", .no_report },
+            .{ "report_nudge", .report_nudge },
+            .{ "waiting_lock", .waiting_lock },
+            .{ "retrying_provider", .retrying_provider },
+            .{ "stalled", .stalled },
+            .{ "needs_answer", .needs_answer },
+            .{ "reported_blocked", .reported_blocked },
+            .{ "provider", .provider },
+            .{ "provider_failed", .provider },
+            .{ "limit", .limit },
+        });
+        return map.get(raw) orelse .none;
+    }
+};
+
+/// Closed set of worktree cleanup lifecycle phases.
+pub const CleanupPhase = enum(u8) {
+    none,
+    pending,
+    waiting,
+    active,
+
+    pub fn parse(raw: []const u8) CleanupPhase {
+        if (raw.len == 0) return .none;
+        const map = std.StaticStringMap(CleanupPhase).initComptime(.{
+            .{ "cleanup_pending", .pending },
+            .{ "cleaning", .pending },
+            .{ "cleanup_waiting", .waiting },
+            .{ "cleanup_active", .active },
+            .{ "cleaning_up", .active },
+        });
+        return map.get(raw) orelse .none;
+    }
+};
+
+/// Closed set of cost accounting confidence states for worker stats.
+pub const CostKind = enum(u8) { unknown, reported, estimated };
+
+/// Read-only view of worker metrics and lifecycle facts for status, activity, detail, and cards.
+pub const Snapshot = struct {
+    kind: WorkerKind = .ymir,
+    state: worker_tabs.State = .running,
+    role: WorkerRole = .unknown,
+    specialty: WorkerSpecialty = .unknown,
+    agent: []const u8 = "",
+    activity: Activity = .unknown,
+    reason: Reason = .none,
+    cleanup: CleanupPhase = .none,
+    needs_you: bool = false,
+    paused: bool = false,
+    model: []const u8 = "",
+    thinking: []const u8 = "",
+    input: i64 = 0,
+    output: i64 = 0,
+    cost: f64 = 0,
+    cost_kind: CostKind = .unknown,
+    ctx_tokens: i64 = 0,
+    ctx_window: i64 = 0,
+
+    pub fn is_cleaning(s: Snapshot) bool {
+        return s.cleanup != .none;
+    }
+
+    pub fn cleanup_active(s: Snapshot) bool {
+        return s.cleanup == .active;
+    }
+
+    pub fn cleanup_waiting(s: Snapshot) bool {
+        return s.cleanup == .waiting;
+    }
+
+    pub fn is_queued(s: Snapshot) bool {
+        return s.state == .queued;
+    }
+
+    pub fn is_sleeping(s: Snapshot) bool {
+        return s.state == .sleeping;
+    }
+
+    pub fn is_failed(s: Snapshot) bool {
+        return s.state == .failed or s.state == .died;
+    }
+};
+
+pub const STATUS_BYTES_MAX = 128;
+pub const STATS_BYTES_MAX = 256;
+pub const METADATA_BYTES_MAX = 128;
+pub const TOKEN_BYTES_MAX = 32;
+
+/// Name the reason a worker needs attention, or "" for none.
+pub fn worker_reason_text(reason: Reason) []const u8 {
+    return switch (reason) {
+        .none => "",
+        .no_report => "No report",
+        .report_nudge => "Asked to report",
+        .waiting_lock => "Waiting for a lock",
+        .retrying_provider => "Retrying",
+        .stalled => "Stalled",
+        .needs_answer => "Needs an answer",
+        .reported_blocked => "Reported blocked",
+        .provider => "Provider failed",
+        .limit => "Limit reached",
+    };
+}
+
+/// Name worker lifecycle and cleanup state.
+pub fn worker_state_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
+    const base = snapshot.state.caption();
+    if (snapshot.cleanup_active()) {
+        return std.mem.print(buffer, "{s} · Cleaning up", .{base}) catch base;
+    }
+    if (snapshot.cleanup_waiting()) {
+        if (snapshot.needs_you) {
+            return std.mem.print(
+                buffer,
+                "{s} · Cleanup pending · Awaiting cleanup",
+                .{base},
+            ) catch base;
+        }
+        return std.mem.print(buffer, "{s} · Cleanup pending", .{base}) catch base;
+    }
+    if (snapshot.paused) return "Paused (app quit)";
+    if (snapshot.is_sleeping()) return "Waiting";
+    if (snapshot.is_queued()) return "Queued";
+    if (snapshot.needs_you) return "Awaiting cleanup";
+    return base;
+}
+
+/// Show a worker state and its attention reason when not in active/waiting cleanup.
+pub fn worker_status_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
+    var base_buf: [STATUS_BYTES_MAX]u8 = undefined;
+    const base = worker_state_text(snapshot, &base_buf);
+    const note = worker_reason_text(snapshot.reason);
+    if (note.len > 0 and !snapshot.cleanup_active() and !snapshot.cleanup_waiting()) {
+        return std.mem.print(buffer, "{s} · {s}", .{ base, note }) catch base;
+    }
+    @memcpy(buffer[0..base.len], base);
+    return buffer[0..base.len];
+}
+
+/// Report current activity with lifecycle overrides
+/// (running phase, cleanup, pause, wait, terminal).
+pub fn worker_activity_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
+    if (snapshot.needs_you or snapshot.is_failed() or snapshot.state == .cancelled) {
+        return worker_status_text(snapshot, buffer);
+    }
+    if (snapshot.is_cleaning()) {
+        return if (snapshot.cleanup_active()) "Cleaning up" else "Cleanup pending";
+    }
+    if (snapshot.paused) return "Paused (app quit)";
+    if (snapshot.is_queued() or snapshot.is_sleeping()) return "Waiting";
+    if (snapshot.state != .running) return worker_status_text(snapshot, buffer);
+    return switch (snapshot.activity) {
+        .requesting => "Requesting",
+        .thinking => "Thinking",
+        .writing => "Writing",
+        .tool => "Running tool",
+        .waiting => "Waiting",
+        .approval => "Waiting for approval",
+        .retry => "Retrying",
+        .unknown => snapshot.state.caption(),
+    };
+}
+
+/// Show model work only for a running eligible Ymir worker. Terminal and unknown phases clear it.
+pub fn worker_footer_activity(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []const u8 {
+    if (snapshot.kind != .ymir or snapshot.state != .running or snapshot.is_sleeping() or
+        snapshot.is_queued() or snapshot.needs_you or snapshot.is_cleaning() or snapshot.paused)
+    {
+        return "";
+    }
+    return switch (snapshot.activity) {
+        .thinking => "Thinking",
+        .writing, .tool => "Working",
+        .requesting, .waiting, .approval, .retry => worker_activity_text(snapshot, buffer),
+        .unknown => "",
+    };
+}
+
+/// Symmetric footer slots: keep activity centered even when usage and model have unequal widths.
+pub const FooterSlots = struct {
+    usage: Rect,
+    activity: Rect,
+    model: Rect,
+};
+
+pub fn worker_footer_slots(row: Rect, activity_width: f32, scale: f32) FooterSlots {
+    var activity = row;
+    activity.width = @min(@max(0, activity_width), row.width * 0.4);
+    activity.x = row.x + (row.width - activity.width) / 2;
+    const separation = @min(8 * scale, @max(0, (row.width - activity.width) / 4));
+    var usage = row;
+    usage.width = @max(0, activity.x - row.x - separation);
+    var model = row;
+    model.x = activity.x + activity.width + separation;
+    model.width = @max(0, row.x + row.width - model.x);
+    return .{ .usage = usage, .activity = activity, .model = model };
+}
+
+/// Fit text inside a bounded width using the shared sidebar ellipsizer.
+pub fn worker_chrome_fit(
+    ctx: *const Context,
+    text: []const u8,
+    role: TextRole,
+    width: f32,
+    buffer: []u8,
+) []const u8 {
+    if (width <= 0) return "";
+    return @import("sidebar.zig").fit_text(ctx, role, text, width, buffer);
+}
+
+/// Draw centered fitted worker text in `slot` and attach an above tooltip when truncated.
+pub fn worker_center_label(
+    ctx: *Context,
+    slot: Rect,
+    text: []const u8,
+    role: TextRole,
+    color: ColorToken,
+) ymui.context.Error!void {
+    if (slot.width <= 0 or text.len == 0) return;
+    var buf: [256]u8 = undefined;
+    const fitted = worker_chrome_fit(ctx, text, role, slot.width, &buf);
+    const id = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = slot.width },
+        .height = if (slot.height > 0) .{ .fixed = slot.height } else .fit,
+        .align_x = .center,
+        .align_y = .center,
+        .clip_x = true,
+    });
+    _ = try ymui.label(ctx, @src(), fitted, .{
+        .role = role,
+        .color = color,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+    if (!std.mem.eql(u8, fitted, text)) {
+        try ymui.tooltip(ctx, id, text, .above);
+    }
+}
+
+/// Shape describes accepted role. Status remains the color/detail source.
+pub fn worker_role_icon(role: WorkerRole) Icon {
+    return switch (role) {
+        .supervisor => .diamond,
+        .worker => .square,
+        .unknown, .oracle => .box,
+    };
+}
+
+/// Build the worker role / specialty / agent metadata label shown on hover cards and tabs.
+pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8) []const u8 {
+    if (snapshot.role == .unknown) {
+        return if (snapshot.agent.len > 0) snapshot.agent else "Worker";
+    }
+    var len: usize = 0;
+    const parts = [_][]const u8{
+        snapshot.role.tag(),
+        snapshot.specialty.tag(),
+        snapshot.agent,
+    };
+    for (parts) |part| {
+        if (part.len == 0) continue;
+        if (len > 0) {
+            if (len + " · ".len > buffer.len) break;
+            @memcpy(buffer[len..][0.." · ".len], " · ");
+            len += " · ".len;
+        }
+        const take = @min(part.len, buffer.len - len);
+        @memcpy(buffer[len..][0..take], part[0..take]);
+        len += take;
+    }
+    return buffer[0..len];
+}
+
+/// Format a token count compactly: "50", "1k", "1.1k", "12k", "1.2M".
+pub fn fmt_tokens(count: i64, buffer: *[TOKEN_BYTES_MAX]u8) []const u8 {
+    if (count < 0) return "0";
+    if (count < 1000) return std.mem.print(buffer, "{d}", .{count}) catch "0";
+    if (count < 10_000) {
+        const tenths = @divTrunc(count, 100);
+        if (@rem(tenths, 10) == 0) {
+            return std.mem.print(buffer, "{d}k", .{@divTrunc(tenths, 10)}) catch "0";
+        }
+        return std.mem.print(
+            buffer,
+            "{d}.{d}k",
+            .{ @divTrunc(tenths, 10), @rem(tenths, 10) },
+        ) catch "0";
+    }
+    if (count < 1_000_000) {
+        return std.mem.print(buffer, "{d}k", .{@divTrunc(count, 1000)}) catch "0";
+    }
+    const tenths = @divTrunc(count, 100_000);
+    if (@rem(tenths, 10) == 0) {
+        return std.mem.print(buffer, "{d}M", .{@divTrunc(tenths, 10)}) catch "0";
+    }
+    return std.mem.print(
+        buffer,
+        "{d}.{d}M",
+        .{ @divTrunc(tenths, 10), @rem(tenths, 10) },
+    ) catch "0";
+}
+
+/// Format a dollar cost with its accounting confidence.
+pub fn cost_text(kind: CostKind, amount: f64, buffer: *[TOKEN_BYTES_MAX]u8) []const u8 {
+    const prefix = switch (kind) {
+        .unknown => return "cost unknown",
+        .reported => "reported ",
+        .estimated => "estimated ",
+    };
+    if (amount > 0 and amount < 0.01) {
+        return std.mem.print(buffer, "{s}<$0.01", .{prefix}) catch "cost unknown";
+    }
+    return std.mem.print(buffer, "{s}${d:.2}", .{ prefix, amount }) catch "cost unknown";
+}
+
+/// Strip the provider prefix from "provider/model-id" for compact display.
+pub fn short_model_name(model: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, model, '/')) |slash| {
+        if (slash + 1 < model.len) return model[slash + 1 ..];
+    }
+    return model;
+}
+
+/// Build the sidebar hover card stats line: "model · cost · ctx 38% · 12k in / 1.1k out".
+pub fn worker_stats_line(snapshot: Snapshot, buffer: *[STATS_BYTES_MAX]u8) []const u8 {
+    var len: usize = 0;
+    const append_part = struct {
+        fn push(out: *[STATS_BYTES_MAX]u8, cur: *usize, part: []const u8) void {
+            if (part.len == 0) return;
+            if (cur.* > 0) {
+                if (cur.* + " · ".len > out.len) return;
+                @memcpy(out[cur.*..][0.." · ".len], " · ");
+                cur.* += " · ".len;
+            }
+            const take = @min(part.len, out.len - cur.*);
+            @memcpy(out[cur.*..][0..take], part[0..take]);
+            cur.* += take;
+        }
+    }.push;
+
+    const model_text = if (snapshot.model.len > 0)
+        short_model_name(snapshot.model)
+    else if (snapshot.kind == .ymir)
+        "default"
+    else
+        "";
+    append_part(buffer, &len, model_text);
+
+    if (snapshot.thinking.len > 0 and !std.mem.eql(u8, snapshot.thinking, "adaptive")) {
+        append_part(buffer, &len, snapshot.thinking);
+    }
+
+    const has_usage = snapshot.cost_kind != .unknown or
+        snapshot.cost > 0 or snapshot.input > 0 or snapshot.output > 0;
+    if (has_usage) {
+        var cost_buf: [TOKEN_BYTES_MAX]u8 = undefined;
+        const kind: CostKind = if (snapshot.cost_kind != .unknown)
+            snapshot.cost_kind
+        else if (snapshot.cost > 0)
+            .reported
+        else
+            .unknown;
+        append_part(buffer, &len, cost_text(kind, snapshot.cost, &cost_buf));
+    }
+
+    if (snapshot.ctx_window > 0 and snapshot.ctx_tokens > 0) {
+        var ctx_buf: [TOKEN_BYTES_MAX]u8 = undefined;
+        const pct: f64 = @as(f64, @floatFromInt(snapshot.ctx_tokens)) /
+            @as(f64, @floatFromInt(snapshot.ctx_window)) * 100.0;
+        const ctx_text = std.mem.print(&ctx_buf, "ctx {d:.0}%", .{pct}) catch "";
+        append_part(buffer, &len, ctx_text);
+    }
+
+    var in_buf: [TOKEN_BYTES_MAX]u8 = undefined;
+    var out_buf: [TOKEN_BYTES_MAX]u8 = undefined;
+    var tok_buf: [2 * TOKEN_BYTES_MAX + 16]u8 = undefined;
+    if (snapshot.input > 0 and snapshot.output > 0) {
+        const tok = std.mem.print(&tok_buf, "{s} in / {s} out", .{
+            fmt_tokens(snapshot.input, &in_buf),
+            fmt_tokens(snapshot.output, &out_buf),
+        }) catch "";
+        append_part(buffer, &len, tok);
+    } else if (snapshot.input > 0) {
+        const in_s = fmt_tokens(snapshot.input, &in_buf);
+        const tok = std.mem.print(&tok_buf, "{s} in", .{in_s}) catch "";
+        append_part(buffer, &len, tok);
+    } else if (snapshot.output > 0) {
+        const out_s = fmt_tokens(snapshot.output, &out_buf);
+        const tok = std.mem.print(&tok_buf, "{s} out", .{out_s}) catch "";
+        append_part(buffer, &len, tok);
+    }
+    return buffer[0..len];
+}
+
+/// Compare visible worker metrics to decide whether cards/status rows changed.
+pub fn worker_stats_same(a: Snapshot, b: Snapshot) bool {
+    return std.mem.eql(u8, a.model, b.model) and
+        std.mem.eql(u8, a.thinking, b.thinking) and
+        a.input == b.input and
+        a.output == b.output and
+        a.cost == b.cost and
+        a.ctx_tokens == b.ctx_tokens and
+        a.ctx_window == b.ctx_window;
+}
+
+/// Entry in a model catalog consulted by `model_window`.
+pub const ModelEntry = struct {
+    provider: []const u8,
+    id: []const u8,
+    ctx_window: i64,
+};
+
+/// Built-in fallback windows for known models when no live catalog lists them.
+const BUILTIN_WINDOWS = [_]ModelEntry{
+    .{ .provider = "anthropic", .id = "claude-opus-5-5", .ctx_window = 200_000 },
+    .{ .provider = "anthropic", .id = "claude-sonnet-5-5", .ctx_window = 200_000 },
+    .{ .provider = "anthropic", .id = "claude-haiku-5-5", .ctx_window = 200_000 },
+    .{ .provider = "anthropic", .id = "claude-fable-5-1", .ctx_window = 200_000 },
+    .{ .provider = "openai-codex", .id = "gpt-6-luna", .ctx_window = 272_000 },
+    .{ .provider = "openai-codex", .id = "gpt-6.1-sol", .ctx_window = 272_000 },
+    .{ .provider = "openai-codex", .id = "gpt-6.1-terra", .ctx_window = 272_000 },
+    .{ .provider = "openai-codex", .id = "gpt-6-astra", .ctx_window = 272_000 },
+    .{ .provider = "openai-chatgpt", .id = "gpt-6.2-astra", .ctx_window = 272_000 },
+};
+
+/// Find a model's positive context window by exact provider and model ID inside one catalog.
+pub fn find_model_window(models: []const ModelEntry, provider: []const u8, id: []const u8) i64 {
+    for (models) |m| {
+        const same_prov = std.mem.eql(u8, m.provider, provider);
+        if (m.ctx_window > 0 and same_prov and std.mem.eql(u8, m.id, id)) {
+            return m.ctx_window;
+        }
+    }
+    return 0;
+}
+
+/// Look up the context window of `"provider/id"` across caller catalogs, then built-in fallbacks.
+pub fn model_window(catalogs: []const []const ModelEntry, model: []const u8) i64 {
+    const slash = std.mem.indexOfScalar(u8, model, '/') orelse return 0;
+    const provider = model[0..slash];
+    const id = model[slash + 1 ..];
+    if (provider.len == 0 or id.len == 0) return 0;
+    for (catalogs) |catalog| {
+        const n = find_model_window(catalog, provider, id);
+        if (n > 0) return n;
+    }
+    if (std.mem.eql(u8, provider, "claude")) return 200_000;
+    return find_model_window(&BUILTIN_WINDOWS, provider, id);
+}
+
+const testing = std.testing;
+
+// reference: src/gui/app_worker_activity.odin:26
+test "worker_footer_activity: reports live model work only for running eligible Ymir workers" {
+    var buf: [STATUS_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("Thinking", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .running,
+        .activity = .thinking,
+    }, &buf));
+    try testing.expectEqualStrings("Working", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .running,
+        .activity = .writing,
+    }, &buf));
+    try testing.expectEqualStrings("Working", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .running,
+        .activity = .tool,
+    }, &buf));
+    try testing.expectEqualStrings("Requesting", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .running,
+        .activity = .requesting,
+    }, &buf));
+    try testing.expectEqualStrings("Waiting for approval", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .running,
+        .activity = .approval,
+    }, &buf));
+    try testing.expectEqualStrings("Retrying", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .running,
+        .activity = .retry,
+    }, &buf));
+    // Terminal, sleeping, queued, cleanup, needs_you, non-Ymir and unknown phases clear it.
+    try testing.expectEqualStrings("", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .running,
+        .activity = .unknown,
+    }, &buf));
+    try testing.expectEqualStrings("", worker_footer_activity(.{
+        .kind = .subagent,
+        .state = .running,
+        .activity = .thinking,
+    }, &buf));
+    try testing.expectEqualStrings("", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .done,
+        .activity = .thinking,
+    }, &buf));
+    try testing.expectEqualStrings("", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .running,
+        .needs_you = true,
+        .activity = .thinking,
+    }, &buf));
+    try testing.expectEqualStrings("", worker_footer_activity(.{
+        .kind = .ymir,
+        .state = .running,
+        .cleanup = .active,
+        .activity = .thinking,
+    }, &buf));
+}
+
+// reference: src/gui/app_worker_activity.odin:38
+test "worker_activity_text: lifecycle overrides outrank observed activity phase" {
+    var buf: [STATUS_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("Cleaning up", worker_activity_text(.{
+        .state = .running,
+        .cleanup = .active,
+        .activity = .thinking,
+    }, &buf));
+    try testing.expectEqualStrings("Cleanup pending", worker_activity_text(.{
+        .state = .running,
+        .cleanup = .waiting,
+        .activity = .thinking,
+    }, &buf));
+    try testing.expectEqualStrings("Paused (app quit)", worker_activity_text(.{
+        .state = .running,
+        .paused = true,
+        .activity = .writing,
+    }, &buf));
+    try testing.expectEqualStrings("Waiting", worker_activity_text(.{
+        .state = .queued,
+        .activity = .thinking,
+    }, &buf));
+    try testing.expectEqualStrings("Running tool", worker_activity_text(.{
+        .state = .running,
+        .activity = .tool,
+    }, &buf));
+    try testing.expectEqualStrings("Running", worker_activity_text(.{
+        .state = .running,
+        .activity = .unknown,
+    }, &buf));
+    try testing.expectEqualStrings("Failed · Provider failed", worker_activity_text(.{
+        .state = .failed,
+        .reason = .provider,
+        .activity = .tool,
+    }, &buf));
+}
+
+// reference: src/gui/app_worker_activity.odin:62
+test "worker_footer_slots: centers activity symmetrically and clamps to 40%" {
+    const row: Rect = .{ .x = 10, .y = 0, .width = 400, .height = 24 };
+    const slots = worker_footer_slots(row, 80, 1);
+    try testing.expectEqual(@as(f32, 80), slots.activity.width);
+    try testing.expectEqual(@as(f32, 170), slots.activity.x);
+    try testing.expectEqual(@as(f32, 152), slots.usage.width);
+    try testing.expectEqual(@as(f32, 152), slots.model.width);
+
+    const wide = worker_footer_slots(row, 300, 1);
+    try testing.expectEqual(@as(f32, 160), wide.activity.width);
+    try testing.expectEqual(wide.usage.width, wide.model.width);
+}
+
+// reference: src/gui/app_workers.odin:301
+test "worker_reason_text and worker_status_text: format every reason and cleanup combination" {
+    var buf: [STATUS_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("No report", worker_reason_text(.no_report));
+    try testing.expectEqualStrings("Asked to report", worker_reason_text(.report_nudge));
+    try testing.expectEqualStrings("Waiting for a lock", worker_reason_text(.waiting_lock));
+    try testing.expectEqualStrings("Retrying", worker_reason_text(.retrying_provider));
+    try testing.expectEqualStrings("Stalled", worker_reason_text(.stalled));
+    try testing.expectEqualStrings("Needs an answer", worker_reason_text(.needs_answer));
+    try testing.expectEqualStrings("Reported blocked", worker_reason_text(.reported_blocked));
+    try testing.expectEqualStrings("Provider failed", worker_reason_text(.provider));
+    try testing.expectEqualStrings("Limit reached", worker_reason_text(.limit));
+
+    try testing.expectEqualStrings("Done · No report", worker_status_text(.{
+        .state = .done,
+        .reason = .no_report,
+    }, &buf));
+    try testing.expectEqualStrings("Done · Cleaning up", worker_status_text(.{
+        .state = .done,
+        .reason = .no_report,
+        .cleanup = .active,
+    }, &buf));
+    try testing.expectEqualStrings(
+        "Done · Cleanup pending · Awaiting cleanup",
+        worker_status_text(.{
+            .state = .done,
+            .cleanup = .waiting,
+            .needs_you = true,
+        }, &buf),
+    );
+    try testing.expectEqualStrings("Paused (app quit) · Stalled", worker_status_text(.{
+        .state = .running,
+        .paused = true,
+        .reason = .stalled,
+    }, &buf));
+}
+
+// reference: src/gui/app_workers.odin:269
+test "worker_stats_same and model_window: detect metric changes and resolve context windows" {
+    const a: Snapshot = .{
+        .model = "anthropic/claude-opus-5-5",
+        .thinking = "high",
+        .input = 12_000,
+        .output = 1_100,
+        .cost = 0.42,
+        .ctx_tokens = 76_000,
+        .ctx_window = 200_000,
+    };
+    var b = a;
+    try testing.expect(worker_stats_same(a, b));
+    b.output = 1_200;
+    try testing.expect(!worker_stats_same(a, b));
+
+    const custom = [_]ModelEntry{
+        .{ .provider = "acme", .id = "fast-1", .ctx_window = 128_000 },
+    };
+    const catalogs = [_][]const ModelEntry{&custom};
+    try testing.expectEqual(@as(i64, 128_000), model_window(&catalogs, "acme/fast-1"));
+    try testing.expectEqual(
+        @as(i64, 200_000),
+        model_window(&catalogs, "anthropic/claude-opus-5-5"),
+    );
+    try testing.expectEqual(@as(i64, 200_000), model_window(&catalogs, "claude/anything"));
+    try testing.expectEqual(@as(i64, 0), model_window(&catalogs, "no-slash"));
+}
+
+// reference: src/agent/worker_stats_test.odin:275
+test "worker_stats_line: formats model, cost, context percentage and tokens" {
+    var buf: [STATS_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings(
+        "claude-opus-4-1 · reported $0.42 · ctx 38% · 12k in / 1.1k out",
+        worker_stats_line(.{
+            .model = "anthropic/claude-opus-4-1",
+            .cost = 0.42,
+            .cost_kind = .reported,
+            .ctx_tokens = 38_000,
+            .ctx_window = 100_000,
+            .input = 12_000,
+            .output = 1_100,
+        }, &buf),
+    );
+    try testing.expectEqualStrings(
+        "default · cost unknown · 12k in / 1.1k out",
+        worker_stats_line(.{
+            .kind = .ymir,
+            .input = 12_000,
+            .output = 1_100,
+        }, &buf),
+    );
+    try testing.expectEqualStrings(
+        "estimated $0.30 · ctx 25% · 1k in / 50 out",
+        worker_stats_line(.{
+            .kind = .subagent,
+            .cost = 0.30,
+            .cost_kind = .estimated,
+            .ctx_tokens = 25_000,
+            .ctx_window = 100_000,
+            .input = 1_000,
+            .output = 50,
+        }, &buf),
+    );
+}

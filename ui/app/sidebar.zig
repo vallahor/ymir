@@ -1,12 +1,9 @@
 //! The session sidebar: the search row (the Search field; the eye that lists only the open and
 //! the busy sessions; open a folder; a new session), the Pinned sessions, a group per project
-//! (its name and branch, its newest sessions, "Show N more", a fold), each session row with its
-//! status icon, its title cut with "…" and its age, and the settings gear at the bottom. Up and
-//! Down move along the drawn session rows, Enter or a click opens, `n` makes a session.
-//!
-//! The host serves the open project's sessions with their status and last activity. The other
-//! projects, the branch, the pins and the unread marks come from a fixture (`Fixture`) until
-//! the host serves them.
+//! (its name and branch, its newest sessions, "Show N more", a fold), No Project section for
+//! loose folders, each session row with its status icon, optional reason line, inline rename,
+//! title cut with "…" and age/pin/Cmd+N slot, nested workers and /btw/Oracle rows, drag reorder,
+//! deferred hover cards, and the settings gear at the bottom.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -14,11 +11,16 @@ const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
 const markdown = @import("markdown.zig");
 const workers = @import("worker_tabs.zig");
+const worker_activity = @import("worker_activity.zig");
 const sidebar_card = @import("sidebar_card.zig");
+const sidebar_detail = @import("sidebar_detail.zig");
+const sidebar_actions = @import("sidebar_actions.zig");
+const state_file = @import("state.zig");
 
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
 const Icon = ymui.command.Icon;
+const Rect = ymui.metrics.Rect;
 const SourceLocation = std.lang.SourceLocation;
 const App = app_file.App;
 const Error = app_file.Error;
@@ -32,15 +34,25 @@ pub const PROJECTS_MAX: u32 = 32;
 /// A longer project name or branch shows its start.
 pub const NAME_BYTES_MAX: u32 = 64;
 /// The lines of the list: a row per session, a gap, a header and a "Show more" per project,
-/// and the Pinned header.
+/// Pinned header, No Project divider/header, and child worker / btw / oracle rows.
 pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
-    1 + 2 * workers.WORKERS_MAX;
+    4 + 3 * workers.WORKERS_MAX;
 /// The bytes of a cut title.
 pub const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
 pub const TAG_BYTES_MAX = 24;
 /// The wire cursor has up to 20 time digits, a colon and a session id.
 pub const CURSOR_BYTES_MAX = 21 + app_file.SESSION_ID_BYTES_MAX;
+/// Pointer drag threshold in logical pixels (DRAG_PX, src/gui/app_sidebar.odin:669).
+pub const DRAG_PX: f32 = 4;
+/// Extra height added to a session row when it shows a waiting/failed reason line.
+pub const REASON_H: f32 = 16;
+/// Height of the divider above the No Project section.
+pub const DIVIDER_H: f32 = 12;
+/// Horizontal nesting indent per worker depth level in logical pixels.
+pub const WORKER_INDENT: f32 = 14;
+/// Maximum collapsed session IDs tracked across listing refreshes.
+const COLLAPSED_MAX: usize = 64;
 
 /// The line height of the pixel metrics at the ui scale 1: the metrics give the scale by it.
 const PIXEL_LINE: f32 = 20;
@@ -53,6 +65,8 @@ const Sizes = struct {
     /// A project's header and the Pinned header.
     folder: f32,
     row: f32,
+    reason: f32,
+    divider: f32,
     more: f32,
     /// Above an open project's card, and between two folded projects.
     folder_gap: f32,
@@ -73,6 +87,7 @@ const Sizes = struct {
     worker_left: f32,
     worker_arrow: f32,
     worker_title_left: f32,
+    worker_indent: f32,
 
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
@@ -81,6 +96,8 @@ const Sizes = struct {
         .worker = 48,
         .folder = 32,
         .row = 30,
+        .reason = REASON_H,
+        .divider = DIVIDER_H,
         .more = 30,
         .folder_gap = 8,
         .folded_gap = 2,
@@ -94,6 +111,7 @@ const Sizes = struct {
         .worker_left = 12,
         .worker_arrow = 14,
         .worker_title_left = 6,
+        .worker_indent = WORKER_INDENT,
     };
 
     /// In cells: one line per row, a line between two open projects.
@@ -103,6 +121,8 @@ const Sizes = struct {
         .worker = 2,
         .folder = 1,
         .row = 1,
+        .reason = 1,
+        .divider = 1,
         .more = 1,
         .folder_gap = 1,
         .folded_gap = 0,
@@ -116,6 +136,7 @@ const Sizes = struct {
         .worker_left = 1,
         .worker_arrow = 1,
         .worker_title_left = 1,
+        .worker_indent = 2,
     };
 
     fn of(frame_metrics: *const ymui.Metrics) Sizes {
@@ -155,14 +176,46 @@ pub const Name = struct {
 pub const Project = struct {
     name: Name = .{},
     branch: Name = .{},
+    cwd: Name = .{},
+    pinned: bool = false,
+    /// True when the folder has no `.git` and belongs in the No Project section.
+    loose: bool = false,
+    /// Worktree indentation depth (0 = main project, 1 = worktree).
+    depth: u8 = 0,
     /// Folded the other way than its default (a project with no session is folded).
     toggled: bool = false,
     /// The rows it lists after "Show more"; 0: `PROJECT_ROWS`, and no "Show less".
     shown: u32 = 0,
 };
 
-/// A session's status as its row shows it: the icon's color.
-pub const RowStatus = enum(u8) { idle, unread, running, interrupted };
+/// A session's status as its row shows it: the pyramid's color
+/// (Row_Status, src/gui/app_sidebar.odin:127-190).
+pub const RowStatus = enum(u8) { idle, unread, running, waiting, failed };
+
+/// Icon and color token for a sidebar session row (status_icon, src/gui/app_sidebar.odin:136).
+pub const StatusMark = struct {
+    icon: Icon = .pyramid,
+    color: ColorToken,
+};
+
+pub fn status_icon(status: RowStatus) StatusMark {
+    return .{
+        .icon = .pyramid,
+        .color = status_color(status),
+    };
+}
+
+/// Non-idle status label for tooltips and Oracle cards
+/// (status_label, src/gui/app_sidebar.odin:150).
+pub fn status_label(status: RowStatus) []const u8 {
+    return switch (status) {
+        .idle => "",
+        .unread => "Unread",
+        .running => "Running",
+        .waiting => "Waiting",
+        .failed => "Failed",
+    };
+}
 
 pub const ProjectHead = struct {
     project: u8,
@@ -171,25 +224,44 @@ pub const ProjectHead = struct {
     sessions: u32,
     /// The most urgent status of its sessions that do not show (a folded project's dot).
     status: RowStatus,
+    depth: u8 = 0,
+    pinned: bool = false,
+};
+
+pub const LooseHead = struct {
+    folded: bool,
+    sessions: u32,
+    status: RowStatus,
 };
 
 pub const SessionLine = struct {
     /// The session's index in `App.sessions`.
     index: u32,
-    /// A pinned row names its project.
+    /// A pinned or No Project row names its project.
     show_project: bool,
+    /// 1-based Cmd+N jump number in drawn order.
+    jump_n: u32 = 0,
+    /// True when a waiting/failed reason second line is shown.
+    has_reason: bool = false,
 };
 
 pub const More = struct {
     project: u8,
+    loose: bool = false,
     /// The sessions left out.
     count: u32,
     next_page: bool,
 };
 
-const Child = struct {
+pub const Child = struct {
     owner: u32,
     index: u32,
+    depth: u8 = 0,
+};
+
+pub const SideChild = struct {
+    owner: u32,
+    oracle: bool,
 };
 
 pub const Gap = enum(u8) { folder, folded };
@@ -198,10 +270,13 @@ pub const Gap = enum(u8) { folder, folded };
 pub const Line = union(enum) {
     pinned_head,
     project: ProjectHead,
+    loose: LooseHead,
     session: SessionLine,
     child: Child,
+    btw: SideChild,
     more: More,
     gap: Gap,
+    divider,
 };
 
 pub const Item = struct {
@@ -212,13 +287,88 @@ pub const Item = struct {
     card_last: bool = false,
 };
 
-/// The sidebar's state: the projects, the filter, the list's lines and its scroll.
+/// Ordered nested worker entry returned by `side_workers` and `nest_reviews`
+/// (Side_Worker, src/gui/app_sidebar.odin:373).
+pub const SideWorker = struct {
+    index: u32,
+    depth: u8 = 0,
+};
+
+/// Cached forest of nested worker rows (src/gui/app_sidebar.odin:410-505).
+pub const WorkerForestCache = struct {
+    rows: [workers.WORKERS_MAX]SideWorker = undefined,
+    row_count: u32 = 0,
+    inputs: [workers.WORKERS_MAX]u32 = undefined,
+    input_count: u32 = 0,
+    split: u32 = 0,
+    view: ?u32 = null,
+    valid: bool = false,
+
+    pub fn invalidate(self: *WorkerForestCache) void {
+        self.valid = false;
+    }
+
+    pub fn slice(self: *const WorkerForestCache) []const SideWorker {
+        return self.rows[0..self.row_count];
+    }
+};
+
+/// Deferred hover card state drawn after the main columns in `sidebar_post`
+/// (src/gui/app_sidebar.odin:1242-1260).
+pub const HoverCard = struct {
+    active: bool = false,
+    kind: sidebar_card.CardKind = .worker,
+    row: Rect = .{},
+    owner: u32 = 0,
+    worker_index: u32 = 0,
+};
+
+/// Project header drag state (side_drag, src/gui/app_sidebar.odin:671-710).
+pub const DragState = struct {
+    project: ?u8 = null,
+    drag_y: f32 = 0,
+    dragging: bool = false,
+    drop_target: ?u8 = null,
+    drop_at_end: bool = false,
+    dropped: bool = false,
+};
+
+/// Inline session rename state (rename_start, rename_end, side_rename_field).
+pub const RenameState = struct {
+    target: ?workers.RunId = null,
+    buf: [app_file.TITLE_BYTES_MAX]u8 = undefined,
+    len: u16 = 0,
+    focus: bool = false,
+
+    pub fn active_for(self: *const RenameState, session_id: []const u8) bool {
+        const t = self.target orelse return false;
+        return std.mem.eql(u8, t.get(), session_id);
+    }
+
+    pub fn text(self: *const RenameState) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn set_text(self: *RenameState, value: []const u8) void {
+        const clipped = markdown.clip_utf8(value, self.buf.len);
+        @memcpy(self.buf[0..clipped.len], clipped);
+        self.len = @intCast(clipped.len);
+    }
+};
+
+/// The sidebar's state: the projects, the filter, collapse/rename/drag/hover state,
+/// the list's lines and its scroll.
 pub const Side = struct {
     /// Project 0 is the app's project; its name is the app's when the fixture gives none.
     projects: [PROJECTS_MAX]Project = @splat(.{}),
     project_count: u8 = 1,
+    /// Fold toggle for the separate No Project section.
+    loose_folded: bool = false,
+    loose_shown: u32 = 0,
     /// Only the open session and the running ones (the eye).
     active_only: bool = false,
+    /// True while Cmd (macOS) / Ctrl is held to show ⌘1..⌘9 shortcuts.
+    cmd_held: bool = false,
     /// The clock of the ages, in seconds since 1970; 0: no ages.
     now_s: i64 = 0,
     /// The first line in view, and the scroll state of the wheel.
@@ -228,9 +378,17 @@ pub const Side = struct {
     next_len: u16 = 0,
     background: workers.Background = .{},
     folded_workers: [app_file.SESSIONS_MAX]bool = @splat(false),
+    /// Stable session-ID worker collapse table (toggle_collapsed, src/gui/app_sidebar.odin:252).
+    collapsed_ids: [COLLAPSED_MAX]workers.RunId = undefined,
+    collapsed_count: u32 = 0,
     pending: ?workers.RunId = null,
     wheeled: bool = false,
     revealed: u32 = 0,
+    forest_cache: WorkerForestCache = .{},
+    hover_card: HoverCard = .{},
+    drag: DragState = .{},
+    rename: RenameState = .{},
+    target_menu: sidebar_actions.TargetMenu = .{},
     items: [LINES_MAX]Item = undefined,
     item_count: u32 = 0,
 
@@ -248,6 +406,13 @@ pub const Side = struct {
 
     pub fn lines(side: *const Side) []const Item {
         return side.items[0..side.item_count];
+    }
+
+    pub fn is_collapsed_id(side: *const Side, id: []const u8) bool {
+        for (side.collapsed_ids[0..side.collapsed_count]) |*entry| {
+            if (std.mem.eql(u8, entry.get(), id)) return true;
+        }
+        return false;
     }
 
     fn add(side: *Side, item: Item) void {
@@ -270,6 +435,9 @@ pub const Fixture = struct {
 pub const ProjectFixture = struct {
     name: []const u8 = "",
     branch: []const u8 = "",
+    cwd: []const u8 = "",
+    loose: bool = false,
+    pinned: bool = false,
 };
 
 pub const RowFixture = struct {
@@ -277,6 +445,12 @@ pub const RowFixture = struct {
     project: u8 = 0,
     pinned: bool = false,
     unread: bool = false,
+    failed: bool = false,
+    fail_msg: []const u8 = "",
+    waiting_prompt: []const u8 = "",
+    waiting_is_ask: bool = false,
+    has_btw: bool = false,
+    has_oracle: bool = false,
 };
 
 pub const FixtureError = error{ TooManyProjects, TooManyRows, UnknownSession, UnknownProject, BadTime };
@@ -291,6 +465,9 @@ pub fn load_fixture(app: *App, fixture: Fixture) FixtureError!void {
     for (fixture.projects, side.projects[0..fixture.projects.len]) |given, *project| {
         project.name.set(given.name);
         project.branch.set(given.branch);
+        if (given.cwd.len > 0) project.cwd.set(given.cwd) else project.cwd.set(given.name);
+        project.loose = given.loose;
+        project.pinned = given.pinned;
     }
     for (fixture.rows) |row| {
         const index = app.find_session(row.id) orelse return error.UnknownSession;
@@ -299,6 +476,11 @@ pub fn load_fixture(app: *App, fixture: Fixture) FixtureError!void {
         entry.project = row.project;
         entry.pinned = row.pinned;
         entry.unread = row.unread;
+        entry.failed = row.failed;
+        entry.set_fail_msg(row.fail_msg);
+        entry.set_waiting_prompt(row.waiting_prompt, row.waiting_is_ask);
+        entry.has_btw = row.has_btw;
+        entry.has_oracle = row.has_oracle;
     }
 }
 
@@ -309,13 +491,45 @@ fn project_name(app: *const App, project: u8) []const u8 {
     return name;
 }
 
-fn row_status(app: *const App, index: u32) RowStatus {
+/// Stable project key for persistent fold/order state.
+fn project_key(app: *const App, project: u8) []const u8 {
+    const cwd = app.side.projects[project].cwd.get();
+    if (cwd.len > 0) return cwd;
+    return project_name(app, project);
+}
+
+/// Combine live session status with unread and failure state
+/// (row_status, src/gui/app_sidebar.odin:127-133).
+pub fn row_status(app: *const App, index: u32) RowStatus {
     const entry = app.sessions.items[index];
+    if (entry.failed) return .failed;
+    if (entry.waiting_len > 0) return .waiting;
     return switch (entry.status) {
         .running => .running,
-        .interrupted => .interrupted,
+        .interrupted => .waiting,
         .idle => if (entry.unread and !app.is_current(index)) .unread else .idle,
     };
+}
+
+/// Format why a waiting or failed session needs attention
+/// (row_reason, src/gui/app_sidebar.odin:163-177).
+pub fn row_reason(
+    app: *const App,
+    index: u32,
+    status: RowStatus,
+    buffer: *[TEXT_BYTES_MAX]u8,
+) []const u8 {
+    if (status != .waiting and status != .failed) return "";
+    const entry = &app.sessions.items[index];
+    if (status == .waiting) {
+        const prompt = std.mem.trim(u8, entry.waiting_prompt(), " \t\r\n");
+        if (prompt.len == 0) return "";
+        const prefix = if (entry.waiting_is_ask) "Asked: " else "Waiting for: ";
+        return std.mem.print(buffer, "{s}{s}", .{ prefix, prompt }) catch "";
+    }
+    const msg = std.mem.trim(u8, entry.fail_msg(), " \t\r\n");
+    if (msg.len == 0) return "";
+    return std.mem.print(buffer, "Failed: {s}", .{msg}) catch "";
 }
 
 fn status_color(status: RowStatus) ColorToken {
@@ -323,18 +537,515 @@ fn status_color(status: RowStatus) ColorToken {
         .idle => .faint,
         .unread => .success,
         .running => .accent,
-        .interrupted => .warning,
+        .waiting => .warning,
+        .failed => .danger,
     };
 }
 
-/// How urgent a folded project's dot is.
-fn urgency(status: RowStatus) u8 {
+/// How urgent a folded project's dot is: waiting > failed > running > unread > idle
+/// (urgency, src/gui/app_sidebar.odin:179-189).
+pub fn urgency(status: RowStatus) u8 {
     return switch (status) {
         .idle => 0,
         .unread => 1,
         .running => 2,
-        .interrupted => 3,
+        .failed => 3,
+        .waiting => 4,
     };
+}
+
+/// Folded project hidden-session urgency (hidden_status, src/gui/app_sidebar.odin:516-521).
+pub fn hidden_status(app: *const App, index: u32, current: ?u32, best: RowStatus) RowStatus {
+    if (current == index or app.sessions.items[index].pinned) return best;
+    const each = row_status(app, index);
+    return if (urgency(each) > urgency(best)) each else best;
+}
+
+/// Elapsed run time in minutes and hours: "<1m", "3m", "1h 5m"
+/// (elapsed_short, src/gui/app_sidebar.odin:202-209).
+pub fn elapsed_short(seconds: i64, buffer: *[TAG_BYTES_MAX]u8) []const u8 {
+    if (seconds < 60) return "<1m";
+    if (seconds < 3600) {
+        return std.mem.print(buffer, "{d}m", .{@divFloor(seconds, 60)}) catch unreachable;
+    }
+    const hours = @divFloor(seconds, 3600);
+    const mins = @mod(@divFloor(seconds, 60), 60);
+    return std.mem.print(buffer, "{d}h {d}m", .{ hours, mins }) catch unreachable;
+}
+
+/// Choose the worker's registered name or agent fallback
+/// (worker_who, src/gui/app_sidebar.odin:212-214).
+pub fn worker_who(name: []const u8, agent: []const u8) []const u8 {
+    return if (name.len > 0) name else agent;
+}
+
+/// Combine worker identity and display title: "name: title" or "name"
+/// (fmt_worker, src/gui/app_sidebar.odin:217-219).
+pub fn fmt_worker(
+    name: []const u8,
+    agent: []const u8,
+    display_title: []const u8,
+    buffer: *[TEXT_BYTES_MAX]u8,
+) []const u8 {
+    const who = worker_who(name, agent);
+    if (display_title.len == 0) return who;
+    if (who.len == 0) return display_title;
+    return std.mem.print(buffer, "{s}: {s}", .{ who, display_title }) catch who;
+}
+
+/// Extract readable prose from a prompt title, stripping NBSP chip padding
+/// (title_prose, src/gui/app_sidebar.odin:223-236).
+pub fn title_prose(text: []const u8, buffer: *[TEXT_BYTES_MAX]u8) []const u8 {
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and out_len < buffer.len) {
+        // UTF-8 U+00A0 (NBSP) is 0xC2 0xA0 -> collapse to ASCII space.
+        if (i + 1 < text.len and text[i] == 0xC2 and text[i + 1] == 0xA0) {
+            if (out_len > 0 and buffer[out_len - 1] != ' ') {
+                buffer[out_len] = ' ';
+                out_len += 1;
+            }
+            i += 2;
+            continue;
+        }
+        buffer[out_len] = text[i];
+        out_len += 1;
+        i += 1;
+    }
+    return std.mem.trim(u8, buffer[0..out_len], " \t\r\n");
+}
+
+/// Derive a new session title from its first non-empty prompt line, else "New session"
+/// (new_title, src/gui/app_sidebar.odin:239-249).
+pub fn new_title(first_user_text: []const u8, buffer: *[TEXT_BYTES_MAX]u8) []const u8 {
+    const prose = title_prose(first_user_text, buffer);
+    const nl = std.mem.indexOfScalar(u8, prose, '\n') orelse prose.len;
+    const line = std.mem.trim(u8, prose[0..nl], " \t\r");
+    if (line.len > 0) return line;
+    return "New session";
+}
+
+/// Toggle a session's worker fold by stable session ID
+/// (toggle_collapsed, src/gui/app_sidebar.odin:252-259).
+pub fn toggle_collapsed(app: *App, session_id: []const u8) void {
+    const side = &app.side;
+    for (0..side.collapsed_count) |i| {
+        if (std.mem.eql(u8, side.collapsed_ids[i].get(), session_id)) {
+            side.collapsed_count -= 1;
+            side.collapsed_ids[i] = side.collapsed_ids[side.collapsed_count];
+            if (app.find_session(session_id)) |idx| side.folded_workers[idx] = false;
+            return;
+        }
+    }
+    if (side.collapsed_count < COLLAPSED_MAX) {
+        if (workers.RunId.from(session_id)) |rid| {
+            side.collapsed_ids[side.collapsed_count] = rid;
+            side.collapsed_count += 1;
+        } else |_| {}
+    }
+    if (app.find_session(session_id)) |idx| side.folded_workers[idx] = true;
+}
+
+fn is_workers_collapsed(app: *const App, owner: u32) bool {
+    return app.side.folded_workers[owner] or app.side.is_collapsed_id(app.session_id(owner));
+}
+
+/// Save a project fold choice into persistent state and request a redraw
+/// (set_folded, src/gui/app_sidebar.odin:262-266).
+pub fn set_folded(app: *App, ctx: ?*Context, key: []const u8, folded: bool) void {
+    if (std.mem.eql(u8, key, state_file.NO_PROJECT)) {
+        app.side.loose_folded = folded;
+    } else {
+        for (0..app.side.project_count) |pi| {
+            const p: u8 = @intCast(pi);
+            if (std.mem.eql(u8, project_key(app, p), key)) {
+                // Keep project.toggled aligned with desired folded state.
+                const has_sessions = project_session_count(app, p) > 0;
+                const default_folded = !has_sessions and p != 0;
+                app.side.projects[p].toggled = folded != default_folded;
+                break;
+            }
+        }
+    }
+    state_file.set_folded(app.gpa, &app.ui_state, key, folded) catch |err| {
+        std.log.warn("sidebar fold state update failed: {t}", .{err});
+    };
+    if (ctx) |c| c.refresh(@src());
+}
+
+fn project_session_count(app: *const App, project: u8) u32 {
+    var count: u32 = 0;
+    for (app.sessions.items) |entry| {
+        if (entry.project == project) count += 1;
+    }
+    return count;
+}
+
+/// Reset visit time so a session becomes unread until opened again
+/// (mark_unread, src/gui/app_sidebar.odin:275-280).
+pub fn mark_unread(app: *App, index: u32) void {
+    if (index >= app.session_count()) return;
+    const entry = &app.sessions.items[index];
+    entry.unread = true;
+    const id = app.session_id(index);
+    const visit_s = if (entry.active_s > 0) entry.active_s - 1 else 0;
+    state_file.mark_visited(app.gpa, &app.ui_state, id, visit_s) catch |err| {
+        std.log.warn("sidebar mark_unread state update failed: {t}", .{err});
+    };
+}
+
+/// Start focused inline rename from a session row's title
+/// (rename_start, src/gui/app_sidebar.odin:283-291).
+pub fn rename_start(app: *App, ctx: ?*Context, index: u32) void {
+    if (index >= app.session_count()) return;
+    const id = app.session_id(index);
+    const rid = workers.RunId.from(id) catch return;
+    app.side.rename.target = rid;
+    var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const current_title = row_title(app, index, &title_buf);
+    app.side.rename.set_text(current_title);
+    app.side.rename.focus = true;
+    if (ctx) |c| c.refresh(@src());
+}
+
+/// Leave inline rename and clear its buffer (rename_end, src/gui/app_sidebar.odin:293-297).
+pub fn rename_end(app: *App, ctx: ?*Context) void {
+    app.side.rename.target = null;
+    app.side.rename.len = 0;
+    app.side.rename.focus = false;
+    if (ctx) |c| c.refresh(@src());
+}
+
+/// Save a nonempty session name into local state and request a host update
+/// (session_rename, src/gui/app_sidebar.odin:301-326).
+pub fn session_rename(app: *App, ctx: ?*Context, session_id: []const u8, typed: []const u8) bool {
+    const trimmed = std.mem.trim(u8, typed, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    state_file.set_status_override(
+        app.gpa,
+        &app.ui_state.session_names,
+        session_id,
+        trimmed,
+    ) catch |err| {
+        std.log.warn("sidebar rename state update failed: {t}", .{err});
+    };
+    app.request_rename(session_id, trimmed);
+    if (ctx) |c| c.refresh(@src());
+    return true;
+}
+
+/// Resolve the sidebar title and fallbacks (row_title, src/gui/app_sidebar.odin:329-337).
+pub fn row_title(app: *const App, index: u32, buffer: *[TEXT_BYTES_MAX]u8) []const u8 {
+    const id = app.session_id(index);
+    if (app.ui_state.session_names.get(id)) |override| {
+        if (override.len > 0) return override;
+    }
+    if (app.workers.find(id)) |worker| {
+        return app.worker_label(@backingInt(worker));
+    }
+    const title = app.session_title(index);
+    if (title.len > 0) return title;
+    const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
+    if (ungrouped) return id;
+    if (app.is_current(index)) {
+        const prompt = app.first_user_prompt();
+        if (prompt.len > 0) return new_title(prompt, buffer);
+    }
+    return id;
+}
+
+/// Derive provider subagent depth from its session path ("/session/" count)
+/// (worker_depth, src/gui/app_sidebar.odin:510-512).
+pub fn worker_depth(kind: worker_activity.WorkerKind, id: []const u8) u8 {
+    if (kind != .subagent) return 0;
+    var count: u8 = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, id, pos, "/session/")) |found| {
+        count +|= 1;
+        pos = found + "/session/".len;
+    }
+    return count;
+}
+
+/// Input record for `nest_reviews` so nesting is testable independently of App state.
+pub const NestInput = struct {
+    id: []const u8,
+    of: []const u8 = "",
+    spawn_parent: []const u8 = "",
+    running: bool = false,
+    cleaning: bool = false,
+    kind: worker_activity.WorkerKind = .ymir,
+};
+
+/// Build and cache a cycle-safe display forest from explicit review targets (`of`) or
+/// spawning parent IDs (`spawn_parent`), keeping sibling creation order and preserving
+/// the explicit review hide-with-target policy
+/// (nest_reviews, src/gui/app_sidebar.odin:410-505).
+pub fn nest_reviews(
+    cache: *WorkerForestCache,
+    all: []const NestInput,
+    tops: []const u32,
+    subs: []const u32,
+    viewing_index: ?u32,
+) []const SideWorker {
+    const total_inputs = tops.len + subs.len;
+    var same = cache.valid and cache.view == viewing_index and
+        cache.split == tops.len and cache.input_count == total_inputs;
+    if (same) {
+        for (tops, 0..) |v, i| {
+            if (cache.inputs[i] != v) {
+                same = false;
+                break;
+            }
+        }
+    }
+    if (same) {
+        for (subs, 0..) |v, i| {
+            if (cache.inputs[tops.len + i] != v) {
+                same = false;
+                break;
+            }
+        }
+    }
+    if (same) return cache.slice();
+
+    const n = @min(all.len, workers.WORKERS_MAX);
+    var parent: [workers.WORKERS_MAX]?u32 = @splat(null);
+    var visible: [workers.WORKERS_MAX]bool = @splat(false);
+
+    // Helper lookups bounded by WORKERS_MAX (64): linear scan avoids heap allocation.
+    const find_in_all = struct {
+        fn find(items: []const NestInput, id: []const u8) ?u32 {
+            if (id.len == 0) return null;
+            for (items, 0..) |it, idx| {
+                if (std.mem.eql(u8, it.id, id)) return @intCast(idx);
+            }
+            return null;
+        }
+    }.find;
+    const find_in_tops = struct {
+        fn find(items: []const NestInput, top_ids: []const u32, id: []const u8) ?u32 {
+            if (id.len == 0) return null;
+            for (top_ids) |ti| {
+                if (ti < items.len and std.mem.eql(u8, items[ti].id, id)) return ti;
+            }
+            return null;
+        }
+    }.find;
+
+    for (tops) |i| {
+        if (i >= n) continue;
+        const w = all[i];
+        // Hide finished explicit review when its target exists in the roster but is not listed.
+        if (w.of.len > 0 and find_in_tops(all[0..n], tops, w.of) == null and
+            find_in_all(all[0..n], w.of) != null and !w.running and !w.cleaning and
+            viewing_index != i)
+        {
+            continue;
+        }
+        visible[i] = true;
+    }
+
+    for (tops) |i| {
+        if (i >= n or !visible[i]) continue;
+        const w = all[i];
+        var chosen: ?u32 = null;
+        if (find_in_tops(all[0..n], tops, w.of)) |k| {
+            if (k != i and visible[k]) chosen = k;
+        }
+        if (chosen == null) {
+            if (find_in_tops(all[0..n], tops, w.spawn_parent)) |k| {
+                if (k != i and visible[k]) chosen = k;
+            }
+        }
+        parent[i] = chosen;
+    }
+
+    // Functional graph cycle flattening: every cycle member becomes a root (parent = null).
+    var visit_state: [workers.WORKERS_MAX]u8 = @splat(0);
+    var path: [workers.WORKERS_MAX]u32 = undefined;
+    for (tops) |i| {
+        if (i >= n or visit_state[i] != 0) continue;
+        var path_len: usize = 0;
+        var k: ?u32 = i;
+        while (k) |cur| {
+            if (visit_state[cur] != 0) break;
+            visit_state[cur] = 1;
+            path[path_len] = cur;
+            path_len += 1;
+            k = parent[cur];
+        }
+        if (k) |cycle_start| {
+            if (visit_state[cycle_start] == 1) {
+                var c = cycle_start;
+                for (0..workers.WORKERS_MAX) |_| {
+                    const next_p = parent[c];
+                    parent[c] = null;
+                    c = next_p orelse break;
+                    if (c == cycle_start) break;
+                }
+            }
+        }
+        for (path[0..path_len]) |v| visit_state[v] = 2;
+    }
+
+    // Link children in source (creation) order.
+    var head: [workers.WORKERS_MAX]?u32 = @splat(null);
+    var tail: [workers.WORKERS_MAX]?u32 = @splat(null);
+    var next_sib: [workers.WORKERS_MAX]?u32 = @splat(null);
+    for (0..n) |idx| {
+        const i: u32 = @intCast(idx);
+        if (!visible[i]) continue;
+        const p = parent[i] orelse continue;
+        if (tail[p]) |t| {
+            next_sib[t] = i;
+        } else {
+            head[p] = i;
+        }
+        tail[p] = i;
+    }
+
+    // Iterative DFS emitting roots and nested descendants.
+    var out_count: u32 = 0;
+    var stack: [workers.WORKERS_MAX]SideWorker = undefined;
+    for (tops) |root| {
+        if (root >= n or !visible[root] or parent[root] != null) continue;
+        var sp: usize = 0;
+        stack[sp] = .{ .index = root, .depth = 0 };
+        sp += 1;
+        while (sp > 0) {
+            sp -= 1;
+            const r = stack[sp];
+            if (out_count < workers.WORKERS_MAX) {
+                cache.rows[out_count] = r;
+                out_count += 1;
+            }
+            if (r.index != root) {
+                if (next_sib[r.index]) |sib| {
+                    if (sp < stack.len) {
+                        stack[sp] = .{ .index = sib, .depth = r.depth };
+                        sp += 1;
+                    }
+                }
+            }
+            if (head[r.index]) |child| {
+                if (sp < stack.len) {
+                    stack[sp] = .{ .index = child, .depth = r.depth +| 1 };
+                    sp += 1;
+                }
+            }
+        }
+    }
+    for (subs) |sub_idx| {
+        if (out_count < workers.WORKERS_MAX) {
+            cache.rows[out_count] = .{ .index = sub_idx, .depth = 0 };
+            out_count += 1;
+        }
+    }
+
+    cache.row_count = out_count;
+    const saved_inputs = @min(total_inputs, workers.WORKERS_MAX);
+    var pos: usize = 0;
+    for (tops) |v| {
+        if (pos >= saved_inputs) break;
+        cache.inputs[pos] = v;
+        pos += 1;
+    }
+    for (subs) |v| {
+        if (pos >= saved_inputs) break;
+        cache.inputs[pos] = v;
+        pos += 1;
+    }
+    cache.input_count = @intCast(pos);
+    cache.split = @intCast(@min(tops.len, saved_inputs));
+    cache.view = viewing_index;
+    cache.valid = true;
+    return cache.slice();
+}
+
+/// Choose and order workers below an open session (side_workers, src/gui/app_sidebar.odin:380-406).
+fn side_workers(app: *App, owner: u32) []const SideWorker {
+    const range = app.worker_rows(owner);
+    if (range.count == 0) return &.{};
+    const is_cur = app.is_current(owner);
+    var all: [workers.WORKERS_MAX]NestInput = undefined;
+    var tops: [workers.WORKERS_MAX]u32 = undefined;
+    var top_count: usize = 0;
+    var subs: [workers.WORKERS_MAX]u32 = undefined;
+    var sub_count: usize = 0;
+
+    if (is_cur) {
+        const n = @min(app.worker_count(), workers.WORKERS_MAX);
+        for (0..n) |i| {
+            const idx: u32 = @intCast(i);
+            all[i] = .{
+                .id = app.workers.session_id(idx),
+                .of = app.workers.meta[idx].of.get(),
+                .spawn_parent = app.workers.meta[idx].parent_id.get(),
+                .running = app.workers.states[idx] == .running,
+                .cleaning = app.workers.meta[idx].cleanup != .none,
+                .kind = app.workers.meta[idx].kind,
+            };
+        }
+        // Preserve roster order for legacy tests while supporting nesting edges.
+        for (0..n) |i| {
+            const idx: u32 = @intCast(i);
+            if (!app.worker_listed(owner, idx)) continue;
+            const run = app.workers.session_id(idx);
+            if (app.find_session(run)) |session| {
+                if (session == owner or app.sessions.items[session].pinned) continue;
+            }
+            if (all[i].kind == .subagent) {
+                subs[sub_count] = idx;
+                sub_count += 1;
+            } else {
+                tops[top_count] = idx;
+                top_count += 1;
+            }
+        }
+        // Sort subagents by session id.
+        if (sub_count > 1) {
+            for (1..sub_count) |x| {
+                const k = subs[x];
+                var y = x;
+                while (y > 0 and std.mem.order(u8, all[subs[y - 1]].id, all[k].id) == .gt) {
+                    subs[y] = subs[y - 1];
+                    y -= 1;
+                }
+                subs[y] = k;
+            }
+        }
+        const viewing: ?u32 = if (app.active_worker_tab()) |tab| app.workers.index_at(tab) else null;
+        return nest_reviews(&app.side.forest_cache, all[0..n], tops[0..top_count], subs[0..sub_count], viewing);
+    }
+
+    // Background session workers.
+    const count = @min(range.count, workers.WORKERS_MAX);
+    var bg_cache: WorkerForestCache = .{};
+    for (0..count) |offset| {
+        const bg_idx = range.start + @as(u32, @intCast(offset));
+        all[offset] = .{
+            .id = app.side.background.ids[bg_idx].get(),
+            .of = app.side.background.meta[bg_idx].of.get(),
+            .spawn_parent = app.side.background.meta[bg_idx].parent_id.get(),
+            .running = app.side.background.states[bg_idx] == .running,
+        };
+        if (app.worker_listed(owner, bg_idx)) {
+            tops[top_count] = @intCast(offset);
+            top_count += 1;
+        }
+    }
+    const nested = nest_reviews(&bg_cache, all[0..count], tops[0..top_count], &.{}, null);
+    // Remap relative offsets back to background indices in app.side.forest_cache.
+    app.side.forest_cache.valid = false;
+    app.side.forest_cache.row_count = @intCast(nested.len);
+    for (nested, 0..) |entry, k| {
+        app.side.forest_cache.rows[k] = .{
+            .index = range.start + entry.index,
+            .depth = entry.depth,
+        };
+    }
+    return app.side.forest_cache.slice();
 }
 
 /// A session the filter keeps: the open one and the running ones.
@@ -349,27 +1060,78 @@ fn in_live_roster(app: *const App, index: u32, owner: ?u32) bool {
     return index != root and app.workers.find(app.session_id(index)) != null;
 }
 
+/// Add a numbered session row and its Oracle, /btw and worker children
+/// (add_session, src/gui/app_sidebar.odin:350-367).
+fn add_session(app: *App, index: u32, show_project: bool, card: bool, jump_n: *u32) void {
+    const entry = &app.sessions.items[index];
+    jump_n.* += 1;
+    if (entry.has_oracle) {
+        app.side.add(.{
+            .line = .{ .btw = .{ .owner = index, .oracle = true } },
+            .card = card,
+        });
+    }
+    const st = row_status(app, index);
+    var reason_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const has_reason = row_reason(app, index, st, &reason_buf).len > 0;
+    app.side.add(.{
+        .line = .{ .session = .{
+            .index = index,
+            .show_project = show_project,
+            .jump_n = jump_n.*,
+            .has_reason = has_reason,
+        } },
+        .card = card,
+    });
+    if (entry.has_btw) {
+        app.side.add(.{
+            .line = .{ .btw = .{ .owner = index, .oracle = false } },
+            .card = card,
+        });
+    }
+    add_children(app, index, card);
+}
+
 /// The lines of the list into `app.side`: Pinned, then each project with its header, its rows
-/// and "Show N more".
+/// and "Show N more", then No Project for loose folders
+/// (side_lines, src/gui/app_sidebar.odin:524-563).
 pub fn plan(app: *App) void {
     const side = &app.side;
     side.item_count = 0;
     const current: ?u32 = if (app.current()) |id| app.find_session(id) else null;
     const count = app.session_count();
+    var jump_n: u32 = 0;
     var pins: u32 = 0;
     for (0..count) |index_usize| {
         const index: u32 = @intCast(index_usize);
         if (!app.sessions.items[index].pinned) continue;
         if (pins == 0) side.add(.{ .line = .pinned_head });
-        side.add(.{ .line = .{ .session = .{ .index = index, .show_project = true } } });
-        add_children(app, index, false);
+        add_session(app, index, true, false, &jump_n);
         pins += 1;
     }
     // The line before stands apart: a card, or the pinned list.
     var card = pins > 0;
+    var loose_sessions: u32 = 0;
+    var loose_listable: u32 = 0;
+    var loose_holds_current = false;
+    var loose_status: RowStatus = .idle;
+
     for (0..side.project_count) |project_usize| {
         const project: u8 = @intCast(project_usize);
         const state = &side.projects[project];
+        if (state.loose) {
+            for (app.sessions.items, 0..) |entry, index_usize| {
+                const index: u32 = @intCast(index_usize);
+                if (entry.project != project or in_live_roster(app, index, current)) continue;
+                loose_sessions += 1;
+                if (entry.pinned) continue;
+                if (current == index) loose_holds_current = true;
+                if (side.active_only and !kept(app, index, current)) continue;
+                loose_listable += 1;
+                loose_status = hidden_status(app, index, current, loose_status);
+            }
+            continue;
+        }
         var sessions: u32 = 0;
         var listable: u32 = 0;
         var holds_current = false;
@@ -382,9 +1144,7 @@ pub fn plan(app: *App) void {
             if (current == index) holds_current = true;
             if (side.active_only and !kept(app, index, current)) continue;
             listable += 1;
-            if (current == index) continue;
-            const each = row_status(app, index);
-            if (urgency(each) > urgency(status)) status = each;
+            status = hidden_status(app, index, current, status);
         }
         if (side.active_only and listable == 0 and project != 0) continue;
         const folded = (sessions == 0 and project != 0) != state.toggled;
@@ -398,6 +1158,8 @@ pub fn plan(app: *App) void {
             .folded = folded,
             .sessions = sessions,
             .status = status,
+            .depth = state.depth,
+            .pinned = state.pinned,
         } }, .card = card });
         const limit = if (state.shown > 0) state.shown else PROJECT_ROWS;
         var seen: u32 = 0;
@@ -414,11 +1176,7 @@ pub fn plan(app: *App) void {
                 seen <= limit or kept(app, index, current);
             if (!shown) continue;
             listed += 1;
-            side.add(.{
-                .line = .{ .session = .{ .index = index, .show_project = false } },
-                .card = card,
-            });
-            add_children(app, index, card);
+            add_session(app, index, false, card, &jump_n);
         }
         const more = if (folded) 0 else listable - listed;
         const next = project == 0 and !folded and !side.active_only and
@@ -431,21 +1189,63 @@ pub fn plan(app: *App) void {
         }
         if (card) side.items[side.item_count - 1].card_last = true;
     }
+
+    // Separate No Project section for loose folders (src/gui/app_sidebar.odin:547-555).
+    if (loose_listable > 0 or (loose_sessions > 0 and !side.active_only)) {
+        if (side.item_count > 0) side.add(.{ .line = .divider });
+        const folded = side.loose_folded;
+        card = !folded or loose_holds_current;
+        side.add(.{
+            .line = .{ .loose = .{
+                .folded = folded,
+                .sessions = loose_sessions,
+                .status = loose_status,
+            } },
+            .card = card,
+        });
+        const limit = if (side.loose_shown > 0) side.loose_shown else PROJECT_ROWS;
+        var seen: u32 = 0;
+        var listed: u32 = 0;
+        for (app.sessions.items, 0..) |entry, index_usize| {
+            const index: u32 = @intCast(index_usize);
+            if (!side.projects[entry.project].loose or entry.pinned) continue;
+            if (in_live_roster(app, index, current)) continue;
+            if (side.active_only and !kept(app, index, current)) continue;
+            seen += 1;
+            const shown = if (folded)
+                current == index
+            else
+                seen <= limit or kept(app, index, current);
+            if (!shown) continue;
+            listed += 1;
+            add_session(app, index, true, card, &jump_n);
+        }
+        const more = if (folded) 0 else loose_listable - listed;
+        if (more > 0 or (!folded and side.loose_shown > 0)) {
+            side.add(.{
+                .line = .{ .more = .{ .project = 0, .loose = true, .count = more, .next_page = false } },
+                .card = card,
+            });
+        }
+        if (card) side.items[side.item_count - 1].card_last = true;
+    }
 }
 
 fn add_children(app: *App, owner: u32, card: bool) void {
-    if (app.side.folded_workers[owner]) return;
-    const range = app.worker_rows(owner);
-    for (range.start..range.start + range.count) |i| {
-        if (!app.worker_listed(owner, @intCast(i))) continue;
-        if (app.is_current(owner)) {
-            const run = app.workers.session_id(@intCast(i));
-            if (app.find_session(run)) |session| {
-                if (session == owner or app.sessions.items[session].pinned) continue;
-            }
-        }
+    if (is_workers_collapsed(app, owner)) return;
+    const is_cur = app.is_current(owner);
+    const list = side_workers(app, owner);
+    for (list) |entry| {
+        const base_depth: u8 = if (is_cur)
+            worker_depth(app.workers.meta[entry.index].kind, app.workers.session_id(entry.index))
+        else
+            app.side.background.meta[entry.index].depth;
         app.side.add(.{
-            .line = .{ .child = .{ .owner = owner, .index = @intCast(i) } },
+            .line = .{ .child = .{
+                .owner = owner,
+                .index = entry.index,
+                .depth = base_depth +| entry.depth,
+            } },
             .card = card,
         });
     }
@@ -486,6 +1286,75 @@ pub fn step(app: *App, direction: Direction) void {
     }
 }
 
+/// Choose project card background token from theme (side_card_color, src/gui/app_sidebar.odin:1213).
+pub fn side_card_color(ctx: *const Context) ColorToken {
+    return if (ctx.options.theme.panel_fill != .surface) ctx.options.theme.panel_fill else .hover;
+}
+
+/// Top border drop-line indicator for a dragged project header
+/// (drop_line, src/gui/app_sidebar.odin:661).
+pub fn drop_line_border(on: bool) ymui.metrics.BorderKind {
+    return if (on) .thin else .none;
+}
+
+/// Update project drag state from current pointer position and release state
+/// (side_drag, src/gui/app_sidebar.odin:671-710).
+pub fn side_drag(app: *App, ctx: *Context) void {
+    const sd = &app.side.drag;
+    sd.dropped = false;
+    const dragged_proj = sd.project orelse return;
+    const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / PIXEL_LINE else 1;
+    const mouse_y = ctx.pointer.y;
+    if (!sd.dragging and @abs(mouse_y - sd.drag_y) > DRAG_PX * scale) {
+        sd.dragging = true;
+    }
+    if (sd.dragging) {
+        sd.drop_target = null;
+        sd.drop_at_end = false;
+        var seen = false;
+        for (app.side.lines()) |item| {
+            switch (item.line) {
+                .project => |head| {
+                    if (head.depth > 0) continue;
+                    var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+                    const tag = std.mem.print(&tag_buf, "project_{d}", .{head.project}) catch continue;
+                    const box = if (ctx.find_tag(tag)) |id| ctx.box_of(id) else null;
+                    if (box) |r| {
+                        seen = true;
+                        if (mouse_y < r.y + r.height / 2) {
+                            sd.drop_target = head.project;
+                            break;
+                        }
+                    } else if (seen) {
+                        sd.drop_target = head.project;
+                        break;
+                    }
+                },
+                .loose => {
+                    sd.drop_at_end = true;
+                    break;
+                },
+                else => continue,
+            }
+        }
+    }
+    if (ctx.pointer_down) return;
+    if (sd.dragging) {
+        const from_key = project_key(app, dragged_proj);
+        const before_key = if (sd.drop_target) |target| project_key(app, target) else "";
+        if (from_key.len > 0) {
+            if (state_file.move_project(app.gpa, &app.ui_state, from_key, before_key) catch false) {
+                ctx.refresh(@src());
+            }
+        }
+        sd.dropped = true;
+    }
+    sd.project = null;
+    sd.dragging = false;
+    sd.drop_target = null;
+    sd.drop_at_end = false;
+}
+
 /// The room the frame gives the sidebar.
 pub const Frame = struct {
     width: f32,
@@ -498,6 +1367,8 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     sizes.worker = app.spacing.worker_height(&ctx.metrics, sizes.worker);
     const cells = ctx.metrics.unit == .cell;
     plan(app);
+    side_drag(app, ctx);
+    app.side.hover_card.active = false;
     const padding: ymui.metrics.Space = if (cells) .none else .md;
     const pad: f32 = @floatFromInt(ctx.metrics.space(padding));
     // A side card in cells has its line at its right.
@@ -527,9 +1398,92 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     ymui.column_end(ctx);
 }
 
+/// Draw the deferred hovered Worker or Oracle card above all columns
+/// (sidebar_post, worker_card, src/gui/app_sidebar.odin:1242-1260).
+pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
+    try draw_target_menu(app, ctx);
+    if (!app.side.hover_card.active) return;
+    if (app.side.drag.dragging or ctx.pointer_down) return;
+    const hc = app.side.hover_card;
+    switch (hc.kind) {
+        .worker => try draw_worker_card(app, ctx, hc.row, hc.owner, hc.worker_index),
+        .oracle => try draw_oracle_card(app, ctx, hc.row, hc.owner),
+    }
+}
+
+/// Build and draw a hover card for a valid worker (worker_card, src/gui/app_sidebar.odin:1257).
+fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Error!void {
+    const current = app.is_current(owner);
+    if (current and i >= app.worker_count()) return;
+    if (!current and i >= app.side.background.count) return;
+    const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
+    const title = if (current) app.worker_label(i) else if (app.find_session(run)) |s|
+        app.session_title(s)
+    else
+        "";
+    const state = if (current) app.workers.states[i] else app.side.background.states[i];
+    var worker: sidebar_card.Worker = .{
+        .title = if (title.len > 0) title else "Unnamed worker",
+        .id = run,
+        .state = state,
+        .now_s = app.side.now_s,
+    };
+    if (current) {
+        const identity = &app.workers.identities[i];
+        worker.display = identity.display_len > 0;
+        if (identity.name_len) |len| worker.name = identity.name[0..len];
+        worker.description = app.workers.description(i);
+        worker.snapshot = app.workers.snapshot(i);
+        worker.result = app.workers.meta[i].result.get();
+        worker.progress = app.workers.meta[i].plan_summary.get();
+        if (app.workers.meta[i].ended_ms > 0) {
+            worker.ended_s = @divTrunc(app.workers.meta[i].ended_ms, 1000);
+        }
+    } else {
+        const bg = &app.side.background.meta[i];
+        worker.snapshot = .{
+            .state = state,
+            .role = bg.role,
+            .needs_you = bg.needs_you,
+            .paused = bg.paused,
+        };
+        if (bg.ended_ms > 0) worker.ended_s = @divTrunc(bg.ended_ms, 1000);
+    }
+    var buffers: sidebar_card.Buffers = .{};
+    try sidebar_card.draw(
+        ctx,
+        row,
+        sidebar_card.worker_view(worker, &buffers),
+        app.spacing.pixels(&ctx.metrics, .run),
+        app.spacing.pixels(&ctx.metrics, .reply),
+    );
+}
+
+fn draw_oracle_card(app: *App, ctx: *Context, row: Rect, owner: u32) Error!void {
+    if (owner >= app.session_count()) return;
+    const entry = &app.sessions.items[owner];
+    var buffers: sidebar_card.Buffers = .{};
+    const st = row_status(app, owner);
+    const view = sidebar_card.oracle_view(.{
+        .session_name = app.session_title(owner),
+        .session_id = app.session_id(owner),
+        .status = st,
+        .failed = entry.failed,
+        .fail_msg = entry.fail_msg(),
+        .now_s = app.side.now_s,
+    }, &buffers);
+    try sidebar_card.draw(
+        ctx,
+        row,
+        view,
+        app.spacing.pixels(&ctx.metrics, .run),
+        app.spacing.pixels(&ctx.metrics, .reply),
+    );
+}
+
 /// The Search field, then the eye, open a folder and a new session. In the window the row has
 /// the list's edges: the search icon starts where a project's folder does, and the last
-/// button's icon ends where a project's chevron does.
+/// button's icon ends where a project's chevron does (draw_search, search_build).
 fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     const pixels = ctx.metrics.unit == .pixel;
     const button_count = 3;
@@ -556,45 +1510,58 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
-        const id = try ctx.make_id(@src(), .none);
-        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-        try ymui.element.box_open(ctx, id, .{
-            .tag = "side_search",
-            .semantic = .button,
-            .insets = if (pixels) .{ .left = .row_gap, .right = .md } else .{},
-            .width = .grow,
-            .height = .{ .fixed = sizes.search },
-            .gap = .md,
-            .fill = if (hit.hovered) .hover else if (pixels) ctx.options.theme.title_fill else .none,
-            .radius = .round,
-            .align_y = .center,
-        });
-        const color: ColorToken = if (hit.hovered) .strong else .muted;
-        try icon_tile(ctx, @src(), sizes.icon_tile, .oct_search, color, null);
-        var buffer: [TEXT_BYTES_MAX]u8 = undefined;
-        const caption = if (pixels)
-            fit_text(ctx, .ui, "Search", @max(0, width - row_min), &buffer)
-        else
-            "Search";
-        if (caption.len > 0) {
-            _ = try ymui.label(ctx, @src(), caption, .{ .color = color, .wrap = .none });
-        }
-        ymui.box_end(ctx);
-        const eye: Icon = if (app.side.active_only) .eye_off else .eye;
-        if (try icon_button(ctx, @src(), eye, sizes.search, "side_active_only")) {
-            app.side.active_only = !app.side.active_only;
-            app.side.first = 0;
-            ctx.refresh(@src());
-        }
-        if (try icon_button(ctx, @src(), .folder_plus, sizes.search, "side_open_folder")) {
-            if (pixels) app.folder_picker_requested = true;
-        }
-        if (try icon_button(ctx, @src(), .square_pen, sizes.search, "side_new_session")) {
-            app.intent = .create;
-            app.focus = .composer;
-        }
+        try search_build(app, ctx, sizes, width, row_min, pixels);
     }
     ymui.row_end(ctx);
+}
+
+/// Build the sidebar header controls (search_build, src/gui/app_sidebar.odin:1083-1111).
+fn search_build(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    width: f32,
+    row_min: f32,
+    pixels: bool,
+) Error!void {
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "side_search",
+        .semantic = .button,
+        .insets = if (pixels) .{ .left = .row_gap, .right = .md } else .{},
+        .width = .grow,
+        .height = .{ .fixed = sizes.search },
+        .gap = .md,
+        .fill = if (hit.hovered) .hover else if (pixels) ctx.options.theme.title_fill else .none,
+        .radius = .round,
+        .align_y = .center,
+    });
+    const color: ColorToken = if (hit.hovered) .strong else .muted;
+    try side_icon(ctx, @src(), sizes.icon_tile, .oct_search, color, null);
+    var buffer: [TEXT_BYTES_MAX]u8 = undefined;
+    const caption = if (pixels)
+        fit_text(ctx, .ui, "Search", @max(0, width - row_min), &buffer)
+    else
+        "Search";
+    if (caption.len > 0) {
+        _ = try ymui.label(ctx, @src(), caption, .{ .color = color, .wrap = .none });
+    }
+    ymui.box_end(ctx);
+    const eye: Icon = if (app.side.active_only) .eye_off else .eye;
+    const eye_tip = if (app.side.active_only) "Show all sessions" else "Show active sessions only";
+    if (try icon_button_tip(ctx, @src(), eye, sizes.search, "side_active_only", eye_tip)) {
+        app.side.active_only = !app.side.active_only;
+        app.side.first = 0;
+        ctx.refresh(@src());
+    }
+    if (try icon_button_tip(ctx, @src(), .folder_plus, sizes.search, "side_open_folder", "Open folder")) {
+        if (pixels) app.folder_picker_requested = true;
+    }
+    if (try icon_button_tip(ctx, @src(), .square_pen, sizes.search, "side_new_session", "New session")) {
+        app.intent = .create;
+        app.focus = .composer;
+    }
 }
 
 /// The settings gear at the bottom left: it shows or hides Settings.
@@ -606,7 +1573,7 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .align_y = .center,
     });
     const button = @min(sizes.foot, sizes.search);
-    if (try icon_button(ctx, @src(), .oct_gear, button, "side_settings")) {
+    if (try icon_button_tip(ctx, @src(), .oct_gear, button, "side_settings", "Settings")) {
         app.toggle_settings_window(ctx);
     }
     ymui.row_end(ctx);
@@ -615,16 +1582,18 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
 /// The height of a line of the list.
 fn line_height(sizes: Sizes, item: Item) f32 {
     const height = switch (item.line) {
-        .pinned_head, .project => sizes.folder,
-        .session => sizes.row,
+        .pinned_head, .project, .loose => sizes.folder,
+        .session => |s| sizes.row + (if (s.has_reason) sizes.reason else 0),
         .child => sizes.worker,
+        .btw => sizes.row,
         .more => sizes.more,
+        .divider => sizes.divider,
         .gap => |gap| switch (gap) {
             .folder => sizes.folder_gap,
             .folded => sizes.folded_gap,
         },
     };
-    const head = item.line == .project;
+    const head = item.line == .project or item.line == .loose;
     return if (item.card_last and !head) height + sizes.card_pad else height;
 }
 
@@ -704,14 +1673,14 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
                 .key = .{ .number = @intCast(at) },
                 .width = .{ .percent = 1 },
                 .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
-                .fill = .hover,
+                .fill = side_card_color(ctx),
                 .radius = if (ctx.metrics.unit == .pixel) .card else .round,
             });
             in_card = true;
         }
         try draw_line(app, ctx, sizes, item, frame);
         if (in_card and item.card_last) {
-            if (item.line != .project) try gap_box(ctx, @src(), sizes.card_pad);
+            if (item.line != .project and item.line != .loose) try gap_box(ctx, @src(), sizes.card_pad);
             ymui.column_end(ctx);
             in_card = false;
         }
@@ -720,6 +1689,7 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
     ymui.element.box_end(ctx);
 }
 
+/// Dispatch each sidebar line to its renderer (side_item, src/gui/app_sidebar.odin:1220).
 fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) Error!void {
     switch (item.line) {
         .pinned_head => {
@@ -744,23 +1714,86 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
             ymui.row_end(ctx);
         },
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
+        .loose => |head| try draw_loose(app, ctx, sizes, head, item.card),
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
         .child => |child| try draw_child(app, ctx, sizes, child, item.card),
+        .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card),
         .gap => try gap_box(ctx, @src(), line_height(sizes, item)),
+        .divider => {
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .tag = "side_divider",
+                .width = .{ .percent = 1 },
+                .height = .{ .fixed = sizes.divider },
+                .align_y = .center,
+            });
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .{ .percent = 1 },
+                .height = .{ .fixed = 1 },
+                .fill = .border,
+            });
+            ymui.box_end(ctx);
+            ymui.box_end(ctx);
+        },
+    }
+}
+
+/// Fit a project name and optional branch, showing a hover tooltip when ellipsized
+/// (side_name, src/gui/app_sidebar.odin:643-658).
+fn side_name(
+    ctx: *Context,
+    name: []const u8,
+    branch: []const u8,
+    name_color: ColorToken,
+) Error!void {
+    const row_id = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .gap = .label_gap,
+        .align_y = .center,
+        .clip_x = true,
+    });
+    const shown_name = if (name.len > 0) name else "Sessions";
+    _ = try ymui.label(ctx, @src(), shown_name, .{
+        .role = .bold,
+        .color = name_color,
+        .wrap = .none,
+    });
+    if (branch.len > 0) {
+        _ = try ymui.label(ctx, @src(), branch, .{
+            .role = .small,
+            .color = .faint,
+            .wrap = .none,
+        });
+    }
+    ymui.row_end(ctx);
+    if (ctx.box_of(row_id)) |box| {
+        const needed = ctx.text_size(.bold, shown_name).width +
+            (if (branch.len > 0) ctx.text_size(.small, branch).width + 8 else 0);
+        if (needed > box.width and box.width > 0) {
+            try ymui.tooltip(ctx, row_id, shown_name, .above);
+        }
     }
 }
 
 /// A project's header: its folder, name and branch; folded: the dot of its most urgent hidden
-/// session and its session count; the chevron at the right. A click folds or unfolds it.
+/// session and its session count; hover actions; drag handle and drop line; the chevron at the right.
 fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card: bool) Error!void {
     const state = &app.side.projects[head.project];
     const id = try ctx.make_id(@src(), .{ .number = head.project });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    if (hit.fired()) {
-        state.toggled = !state.toggled;
-        ctx.refresh(@src());
+    if (hit.hovered and hit.pressed and head.depth == 0 and app.side.drag.project == null) {
+        app.side.drag.project = head.project;
+        app.side.drag.drag_y = ctx.pointer.y;
+        app.side.drag.dragging = false;
     }
+    if (hit.fired() and !app.side.drag.dropped) {
+        set_folded(app, ctx, project_key(app, head.project), !head.folded);
+    }
+    const dragged = app.side.drag.dragging and app.side.drag.project == head.project;
+    const hot = if (app.side.drag.dragging) dragged else hit.hovered;
+    const show_drop = app.side.drag.dragging and head.depth == 0 and
+        app.side.drag.drop_target == head.project and !dragged;
+
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "project_{d}", .{head.project}) catch unreachable;
     try ymui.element.box_open(ctx, id, .{
@@ -770,34 +1803,82 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         .height = .{ .fixed = sizes.folder },
         .gap = .row_gap,
         .insets = if (ctx.metrics.unit == .pixel) .{ .left = .row_gap, .right = .md } else .{},
-        .fill = if (hit.hovered) .raised else .none,
+        .fill = if (hot) .raised else .none,
+        .border = drop_line_border(show_drop),
+        .border_color = .accent,
         .radius = .card,
         .align_y = .center,
     });
-    const folder_color: ColorToken = if (hit.hovered) .text else .muted;
-    try icon_tile(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color, null);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .label_gap,
+    if (head.depth > 0) {
+        try space(ctx, @src(), @as(f32, @floatFromInt(head.depth)) * sizes.icon_tile);
+    }
+    const folder_color: ColorToken = if (hot) .text else .muted;
+    try side_icon(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color, null);
+    const name_color: ColorToken = if (card or hot) .strong else .text;
+    try side_name(ctx, project_name(app, head.project), state.branch.get(), name_color);
+    if (hot and ctx.metrics.unit == .pixel and !app.side.cmd_held) {
+        const pin_tip = if (head.pinned) "Unpin" else "Pin";
+        if (try icon_button_tip(ctx, @src(), .oct_pin, sizes.icon_tile + 6, "project_pin", pin_tip)) {
+            state.pinned = !state.pinned;
+            ctx.refresh(@src());
+        }
+        if (try icon_button_tip(ctx, @src(), .square_pen, sizes.icon_tile + 6, "project_new", "New session")) {
+            app.intent = .create;
+            app.focus = .composer;
+        }
+    } else if (head.folded) {
+        if (head.status != .idle) {
+            _ = try ymui.label(ctx, @src(), Icon.circle_dot.glyph(), .{
+                .icon = .circle_dot,
+                .role = .small,
+                .color = status_color(head.status),
+                .wrap = .none,
+            });
+        }
+        if (head.sessions > 0) {
+            var count_buffer: [TAG_BYTES_MAX]u8 = undefined;
+            const count = std.mem.print(&count_buffer, "{d}", .{head.sessions}) catch unreachable;
+            _ = try ymui.label(ctx, @src(), count, .{
+                .role = .small,
+                .color = .faint,
+                .wrap = .none,
+            });
+        }
+    }
+    const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
+    try side_icon(ctx, @src(), sizes.icon_tile, chevron, .faint, null);
+    ymui.element.box_end(ctx);
+}
+
+/// Separate No Project section header (draw_loose, src/gui/app_sidebar.odin:1012-1030).
+fn draw_loose(app: *App, ctx: *Context, sizes: Sizes, head: LooseHead, card: bool) Error!void {
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    if (hit.fired() and !app.side.drag.dropped) {
+        set_folded(app, ctx, state_file.NO_PROJECT, !head.folded);
+    }
+    const show_drop = app.side.drag.dragging and app.side.drag.drop_at_end;
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "project_loose",
+        .semantic = .button,
+        .width = .{ .percent = 1 },
+        .height = .{ .fixed = sizes.folder },
+        .gap = .row_gap,
+        .insets = if (ctx.metrics.unit == .pixel) .{ .left = .row_gap, .right = .md } else .{},
+        .fill = if (hit.hovered) .raised else .none,
+        .border = drop_line_border(show_drop),
+        .border_color = .accent,
+        .radius = .card,
         .align_y = .center,
-        .clip_x = true,
     });
-    const name_color: ColorToken = if (card or hit.hovered) .strong else .text;
-    const name = project_name(app, head.project);
-    _ = try ymui.label(ctx, @src(), if (name.len > 0) name else "Sessions", .{
-        .role = .bold,
-        .color = name_color,
+    try side_icon(ctx, @src(), sizes.icon_tile, .archive, if (hit.hovered) .muted else .faint, null);
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+    _ = try ymui.label(ctx, @src(), "No Project", .{
+        .role = .ui,
+        .color = if (hit.hovered or card) .strong else .muted,
         .wrap = .none,
     });
-    const branch = state.branch.get();
-    if (branch.len > 0) {
-        _ = try ymui.label(ctx, @src(), branch, .{
-            .role = .small,
-            .color = .faint,
-            .wrap = .none,
-        });
-    }
-    ymui.row_end(ctx);
+    ymui.box_end(ctx);
     if (head.folded) {
         if (head.status != .idle) {
             _ = try ymui.label(ctx, @src(), Icon.circle_dot.glyph(), .{
@@ -818,12 +1899,79 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         }
     }
     const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
-    try icon_tile(ctx, @src(), sizes.icon_tile, chevron, .faint, null);
+    try side_icon(ctx, @src(), sizes.icon_tile, chevron, .faint, null);
     ymui.element.box_end(ctx);
 }
 
-/// A session row: its status icon, its title cut with "…", a pinned row's project, its age.
-/// The open row has the selection fill; the cursor shows while the sidebar has the keys.
+/// Inline rename field for a session row: Enter commits, Escape cancels
+/// (side_rename_field, src/gui/app_sidebar.odin:797-824).
+fn side_rename_field(app: *App, ctx: *Context, session_id: []const u8) Error!void {
+    const id = try ctx.make_id(@src(), .{ .text = session_id });
+    const rename = &app.side.rename;
+    if (rename.focus) {
+        ctx.focus = id;
+        rename.focus = false;
+    }
+    for (ctx.frame_events()) |*event| {
+        if (event.data != .key) continue;
+        const key = event.data.key;
+        if (key.action != .press and key.action != .repeat) continue;
+        switch (key.code) {
+            .escape => {
+                ctx.handle(event, @src());
+                rename_end(app, ctx);
+                return;
+            },
+            .enter => {
+                ctx.handle(event, @src());
+                _ = session_rename(app, ctx, session_id, rename.text());
+                rename_end(app, ctx);
+                return;
+            },
+            .backspace => {
+                ctx.handle(event, @src());
+                if (rename.len > 0) {
+                    var n: usize = rename.len - 1;
+                    while (n > 0 and rename.buf[n] & 0xC0 == 0x80) n -= 1;
+                    rename.len = @intCast(n);
+                    ctx.refresh(@src());
+                }
+            },
+            else => if (key.codepoint >= 0x20 and !key.mods.super and !key.mods.ctrl) {
+                var enc: [4]u8 = undefined;
+                if (std.unicode.utf8Encode(key.codepoint, &enc)) |enc_len| {
+                    if (rename.len + enc_len <= rename.buf.len) {
+                        @memcpy(rename.buf[rename.len..][0..enc_len], enc[0..enc_len]);
+                        rename.len += @intCast(enc_len);
+                        ctx.handle(event, @src());
+                        ctx.refresh(@src());
+                    }
+                } else |_| {}
+            },
+        }
+    }
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "side_rename_field",
+        .width = .grow,
+        .padding_x = .xs,
+        .fill = .surface,
+        .border = .thin,
+        .border_color = .border_focus,
+        .radius = .round,
+        .align_y = .center,
+        .clip_x = true,
+    });
+    _ = try ymui.label(ctx, @src(), rename.text(), .{
+        .role = .medium,
+        .color = .strong,
+        .wrap = .none,
+    });
+    ymui.element.box_end(ctx);
+}
+
+/// A session row: its status icon, its title cut with "…", optional waiting/failed reason line,
+/// inline rename field, worker fold pill, a pinned row's project, and its trailing slot (⌘N,
+/// hover pin button, or age).
 fn draw_session(
     app: *App,
     ctx: *Context,
@@ -833,19 +1981,21 @@ fn draw_session(
     frame: Frame,
 ) Error!void {
     const index = session.index;
+    const session_id = app.session_id(index);
     const count = app.listed_worker_count(index);
-    const fold_id = try ctx.make_id(@src(), .{ .text = app.session_id(index) });
+    const fold_id = try ctx.make_id(@src(), .{ .text = session_id });
     // The fold target consumes its click before the enclosing row sees it.
     if (count > 0) {
         if ((try ymui.element.interact(ctx, @src(), fold_id, .{ .tab = null })).clicked) {
-            app.side.folded_workers[index] = !app.side.folded_workers[index];
+            toggle_collapsed(app, session_id);
             ctx.refresh(@src());
         }
     }
+    const renaming = app.side.rename.active_for(session_id);
     // A menu and its input belong to the session, not the slot in the latest listing.
-    const id = try ctx.make_id(@src(), .{ .text = app.session_id(index) });
+    const id = try ctx.make_id(@src(), .{ .text = session_id });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    if (hit.clicked) {
+    if (hit.clicked and !renaming) {
         app.selected = index;
         app.side.pending = null;
         if (app.is_current(index) and app.active_worker_tab() != null) {
@@ -862,10 +2012,11 @@ fn draw_session(
     if (cursor and ctx.metrics.unit == .cell) fill = .raised;
     const selected = current and app.active_worker_tab() == null;
     if (selected) fill = .selection;
+    const row_h = sizes.row + (if (session.has_reason) sizes.reason else 0);
     try ymui.element.box_open(ctx, id, .{
         .tag = tag,
         .width = .{ .percent = 1 },
-        .height = .{ .fixed = sizes.row },
+        .height = .{ .fixed = row_h },
         .gap = if (ctx.metrics.unit == .pixel) .none else .md,
         .fill = fill,
         .radius = .round,
@@ -875,20 +2026,19 @@ fn draw_session(
     try space(ctx, @src(), left);
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .row_gap, .align_y = .center });
     const status = row_status(app, index);
-    var icon_color = status_color(status);
+    const mark = status_icon(status);
+    var icon_color = mark.color;
     if (status == .idle and hit.hovered) icon_color = .muted;
-    const tinted = current and status != .interrupted;
+    const tinted = current and status != .waiting and status != .failed;
     if (tinted) icon_color = .focus;
     const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
     if (ctx.metrics.unit == .pixel) {
-        // Lucide's pyramid in every state; only its colour marks the current session
-        // (reference a0301b53d src/gui/app_sidebar.odin:135-144, 745-749).
         const ink = if (tinted) ctx.options.theme.session_current_ink else null;
-        try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color, ink);
+        try side_icon(ctx, @src(), sizes.icon_tile, mark.icon, icon_color, ink);
     } else if (ungrouped and current) {
         _ = try ymui.label(ctx, @src(), app_file.OPEN_MARK, .{ .color = icon_color });
     } else {
-        try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color, null);
+        try side_icon(ctx, @src(), sizes.icon_tile, mark.icon, icon_color, null);
     }
     const status_text = @tagName(app.session_status(index));
     const detail_width = if (ungrouped) ctx.text_size(.small, status_text).width else sizes.age;
@@ -900,7 +2050,7 @@ fn draw_session(
     var room = frame.width - inset - cell_gap - left - sizes.icon_tile - 2 * gap -
         detail_width - sizes.row_right;
     var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
-    const arrow: Icon = if (app.side.folded_workers[index]) .chevron_right else .chevron_down;
+    const arrow: Icon = if (is_workers_collapsed(app, index)) .chevron_right else .chevron_down;
     const fold_text = if (count > 0)
         std.mem.print(&fold_buf, "{s} {d}", .{ arrow.glyph(), count }) catch unreachable
     else
@@ -915,21 +2065,42 @@ fn draw_session(
         project_text = fit_text(ctx, .small, name, quarter, &project_buffer);
         if (project_text.len > 0) room -= ctx.text_size(.small, project_text).width + gap;
     }
-    const title = app.session_title(index);
+    var resolved_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const title_or_id = row_title(app, index, &resolved_buf);
+    var reason_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const reason = row_reason(app, index, status, &reason_buf);
     var title_buffer: [TEXT_BYTES_MAX]u8 = undefined;
-    const session_id = app.session_id(index);
-    const title_or_id = if (app.workers.find(session_id)) |worker|
-        app.worker_label(@backingInt(worker))
-    else if (title.len > 0) title else session_id;
     const shown = fit_text(ctx, .medium, title_or_id, room, &title_buffer);
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    const strong = cursor or selected or status == .unread or hit.hovered;
-    _ = try ymui.label(ctx, @src(), shown, .{
-        .role = .medium,
-        .color = if (strong) .strong else .text,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
+
+    if (renaming) {
+        try side_rename_field(app, ctx, session_id);
+    } else if (reason.len > 0) {
+        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+        const strong = cursor or selected or status == .unread or hit.hovered;
+        _ = try ymui.label(ctx, @src(), shown, .{
+            .role = .medium,
+            .color = if (strong) .strong else .text,
+            .wrap = .none,
+        });
+        var reason_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
+        const first_nl = std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len;
+        const shown_reason = fit_text(ctx, .small, reason[0..first_nl], room, &reason_fit_buf);
+        _ = try ymui.label(ctx, @src(), shown_reason, .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+        ymui.column_end(ctx);
+    } else {
+        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+        const strong = cursor or selected or status == .unread or hit.hovered;
+        _ = try ymui.label(ctx, @src(), shown, .{
+            .role = .medium,
+            .color = if (strong) .strong else .text,
+            .wrap = .none,
+        });
+        ymui.box_end(ctx);
+    }
     if (count > 0) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
         try ymui.element.box_open(ctx, fold_id, .{
@@ -954,7 +2125,18 @@ fn draw_session(
         .align_y = .center,
     });
     const active_s = app.sessions.items[index].active_s;
-    if (ungrouped) {
+    if (app.side.cmd_held and session.jump_n > 0 and session.jump_n <= 9) {
+        var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
+        _ = try ymui.label(ctx, @src(), cmd_text, .{ .role = .small, .color = .faint, .wrap = .none });
+    } else if (hit.hovered and ctx.metrics.unit == .pixel and !ungrouped) {
+        const pinned = app.sessions.items[index].pinned;
+        const pin_tip = if (pinned) "Unpin session" else "Pin session";
+        if (try icon_button_tip(ctx, @src(), .oct_pin, sizes.icon_tile + 4, "session_pin", pin_tip)) {
+            app.sessions.items[index].pinned = !pinned;
+            ctx.refresh(@src());
+        }
+    } else if (ungrouped) {
         _ = try ymui.label(ctx, @src(), status_text, .{
             .role = .small,
             .color = status_color(status),
@@ -968,8 +2150,236 @@ fn draw_session(
     ymui.box_end(ctx);
     ymui.row_end(ctx);
     try space(ctx, @src(), sizes.row_right);
+    if (hit.hovered and !renaming) {
+        const cut = !std.mem.eql(u8, shown, title_or_id);
+        const why = if (status == .idle) "" else if (reason.len > 0) reason else status_label(status);
+        var tip_buf: [2 * TEXT_BYTES_MAX + 2]u8 = undefined;
+        const tip = if (cut and why.len > 0)
+            std.mem.print(&tip_buf, "{s}\n{s}", .{ title_or_id, why }) catch title_or_id
+        else if (cut)
+            title_or_id
+        else
+            why;
+        if (tip.len > 0) try ymui.tooltip(ctx, id, tip, .beside);
+    }
     try session_menu(app, ctx, hit, index);
     ymui.element.box_end(ctx);
+}
+
+/// Fixed-width ellipsis hover actions button for Oracle rows
+/// (side_target_button, src/gui/app_sidebar.odin:882-887).
+fn side_target_button(ctx: *Context, show: bool, size: f32) Error!ymui.element.Interaction {
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "target_actions",
+        .semantic = .button,
+        .width = .{ .fixed = size },
+        .height = .{ .fixed = size },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    if (show) {
+        _ = try ymui.label(ctx, @src(), Icon.more.glyph(), .{
+            .icon = .more,
+            .icon_size = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+    }
+    ymui.element.box_end(ctx);
+    if (hit.hovered) try ymui.tooltip(ctx, id, "Actions", .above);
+    return hit;
+}
+
+/// Open the target menu on right-click (or button click for Oracle) without activating its row
+/// (side_target_row, src/gui/app_sidebar.odin:889-903).
+fn side_target_row(
+    app: *App,
+    ctx: *Context,
+    row_hit: ymui.element.Interaction,
+    btn_hit: ?ymui.element.Interaction,
+    owner: u32,
+    kind: sidebar_actions.SideTargetKind,
+    target_id: []const u8,
+    worker_kind: worker_activity.WorkerKind,
+    enabled: bool,
+) bool {
+    if (!enabled) return false;
+    const btn_clicked = if (btn_hit) |bh| bh.clicked else false;
+    var right_clicked = false;
+    if (row_hit.target) |target| {
+        for (ctx.frame_events()) |*event| {
+            if (event.data != .mouse) continue;
+            const mouse = event.data.mouse;
+            if (mouse.button != .right or mouse.action != .press) continue;
+            if (ctx.match(event, target, @src()) != .yes) continue;
+            ctx.handle(event, @src());
+            right_clicked = true;
+            break;
+        }
+    }
+    if (btn_clicked or right_clicked) {
+        sidebar_actions.ctxm_open_target(
+            &app.side.target_menu,
+            ctx,
+            app.session_id(owner),
+            kind,
+            target_id,
+            worker_kind,
+            ctx.pointer,
+        );
+        app.side.hover_card.active = false;
+        ctx.refresh(@src());
+        return true;
+    }
+    if (btn_hit) |bh| {
+        if (bh.hovered and (bh.pressed or bh.clicked)) return true;
+    }
+    return false;
+}
+
+/// Render the open target action context menu (Copy ID / Cite / Message) when open.
+fn draw_target_menu(app: *App, ctx: *Context) Error!void {
+    const menu = &app.side.target_menu;
+    if (!menu.open) return;
+    const owner_id = menu.target.owner_id();
+    const owner_idx = app.find_session(owner_id) orelse {
+        menu.clear();
+        return;
+    };
+    const is_cur = app.is_current(owner_idx);
+    var live_workers: [workers.WORKERS_MAX]sidebar_actions.LiveWorker = undefined;
+    var live_count: usize = 0;
+    if (is_cur) {
+        const n = @min(app.worker_count(), workers.WORKERS_MAX);
+        for (0..n) |k| {
+            const idx: u32 = @intCast(k);
+            live_workers[live_count] = .{
+                .id = app.workers.session_id(idx),
+                .name = app.worker_label(idx),
+                .kind = app.workers.meta[idx].kind,
+                .role = app.workers.meta[idx].role,
+            };
+            live_count += 1;
+        }
+    } else {
+        const range = app.side.background.range(owner_id);
+        const end = @min(range.start + range.count, app.side.background.count);
+        for (range.start..end) |k| {
+            if (live_count >= workers.WORKERS_MAX) break;
+            live_workers[live_count] = .{
+                .id = app.side.background.ids[k].get(),
+                .name = app.side.background.meta[k].name.get(),
+                .role = app.side.background.meta[k].role,
+            };
+            live_count += 1;
+        }
+    }
+    const sessions = [_]sidebar_actions.LiveSession{.{
+        .id = owner_id,
+        .oracle_id = if (app.sessions.items[owner_idx].has_oracle) owner_id else "",
+        .workers = live_workers[0..live_count],
+    }};
+    const draft_state: sidebar_actions.DraftState = .{
+        .owner_is_current = is_cur,
+        .keys_blocked = app.card.request_len > 0 or app.ask_open,
+    };
+    const resolved = sidebar_actions.side_target_resolve(&menu.target, &sessions);
+    const cite_disabled = sidebar_actions.side_target_draft_reason(draft_state).len > 0;
+    const ask_disabled = if (resolved) |r|
+        sidebar_actions.side_target_ask_reason(&menu.target, draft_state, r.worker).len > 0
+    else
+        true;
+
+    const layer = try ymui.layer_begin(ctx, @src(), .{ .trap = true, .card = .{
+        .tag = "target_menu",
+        .direction = .column,
+        .width = .fit,
+        .padding = .sm,
+        .fill = .surface,
+        .border = .thin,
+        .radius = .round,
+    } });
+    defer ymui.layer_end(ctx);
+
+    const actions = [_]struct {
+        act: sidebar_actions.TargetAction,
+        label: []const u8,
+        tag: []const u8,
+    }{
+        .{ .act = .copy_id, .label = "Copy ID", .tag = "target_copy_id" },
+        .{ .act = if (cite_disabled) .cite_disabled else .cite, .label = "Cite in Main", .tag = "target_cite" },
+        .{ .act = if (ask_disabled) .ask_disabled else .ask, .label = "Ask to send message…", .tag = "target_message" },
+    };
+    for (actions) |item| {
+        const src = @src();
+        const tip = sidebar_actions.side_target_tip(&menu.target, &sessions, draft_state, item.act);
+        const picked = try ymui.list_item(ctx, src, item.label, .{ .tag = item.tag });
+        const item_id = ymui.id.make(layer, src, .none);
+        if (tip.len > 0) try ymui.tooltip(ctx, item_id, tip, .beside);
+        if (picked) {
+            var out_buf: [sidebar_actions.INSERT_BYTES_MAX]u8 = undefined;
+            const existing = app.composer.text();
+            const outcome = sidebar_actions.side_target_pick(
+                &menu.target,
+                &sessions,
+                draft_state,
+                item.act,
+                existing,
+                existing.len,
+                app.active_worker_tab() != null,
+                &out_buf,
+            );
+            switch (outcome) {
+                .none => {},
+                .copy => |copied| try ctx.copy(copied),
+                .insert => |ins| {
+                    app.composer.set_text(ins.text);
+                    if (ins.close_worker) app.activate_worker_tab(null);
+                    app.focus = .composer;
+                },
+            }
+            menu.clear();
+            ctx.refresh(@src());
+            return;
+        }
+    }
+}
+
+/// Worker nesting arrow aligned to first-line text ink center
+/// (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
+fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!void {
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = sizes.worker_arrow },
+        .height = .{ .fixed = sizes.worker_arrow },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), Icon.corner_down_right.glyph(), .{
+        .icon = .corner_down_right,
+        .icon_size = .small,
+        .color = .faint,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+}
+
+/// Optically centered square worker badge (worker_square_icon, src/gui/app_sidebar.odin:616-625).
+pub fn worker_square_icon(ctx: *Context, side: f32, color: ColorToken) Error!void {
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = side },
+        .height = .{ .fixed = side },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), Icon.square.glyph(), .{
+        .icon = .square,
+        .icon_size = .small,
+        .color = color,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
 }
 
 fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) Error!void {
@@ -981,9 +2391,18 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
     else
         "";
     const state = if (current) app.workers.states[i] else app.side.background.states[i];
+    const role: worker_activity.WorkerRole = if (current)
+        app.workers.meta[i].role
+    else
+        app.side.background.meta[i].role;
+    const needs_you = if (current) app.workers.meta[i].needs_you else app.side.background.meta[i].needs_you;
+    const cleaning = if (current) app.workers.meta[i].cleanup != .none else false;
+    const worker_kind: worker_activity.WorkerKind = if (current) app.workers.meta[i].kind else .ymir;
+
     const id = try ctx.make_id(@src(), .{ .text = run });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    if (hit.clicked) {
+    const menu_hit = side_target_row(app, ctx, hit, null, child.owner, .worker, run, worker_kind, true);
+    if (!menu_hit and hit.clicked) {
         app.selected = child.owner;
         if (current) {
             app.open_worker(i);
@@ -1009,81 +2428,149 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         .radius = .round,
         .clip_x = true,
     });
-    // The reference row (src/gui/app_sidebar.odin:855-878): the arrow and the title on the
-    // first line, the status and the git counts on the second (worker_detail). A default or
-    // review worker has no role icon (lesson 129); the wire has no role, no diff counts and no
-    // run times, so every row is a default worker with unknown counts and no age.
-    try space(ctx, @src(), sizes.worker_left + if (card) sizes.card_indent else 0);
+    const depth_indent = @as(f32, @floatFromInt(child.depth)) * sizes.worker_indent;
+    try space(ctx, @src(), sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0);
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = sizes.worker_arrow },
-        .height = .{ .fixed = sizes.worker_arrow },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), Icon.corner_down_right.glyph(), .{
-        .icon = .corner_down_right,
-        .icon_size = .small,
-        .color = .faint,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
+    try worker_arrow_icon(ctx, sizes);
+    const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
+    // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
+    var extra_indent: f32 = 0;
+    if (role == .supervisor or role == .oracle) {
+        const role_ic = worker_activity.worker_role_icon(role);
+        try side_icon(ctx, @src(), sizes.icon_tile, role_ic, col, null);
+        extra_indent += sizes.icon_tile;
+    }
+    if (needs_you) {
+        try side_icon(ctx, @src(), sizes.icon_tile, .triangle_alert, .warning, null);
+        extra_indent += sizes.icon_tile;
+    }
     try space(ctx, @src(), sizes.worker_title_left);
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "Unnamed worker", .{
         .role = .small,
         .color = if (selected or hit.hovered) .strong else .muted,
         .wrap = .none,
     });
+    ymui.box_end(ctx);
+    // Elapsed time while running, or age since end when finished.
+    if (app.side.now_s > 0) {
+        const started_ms = if (current) app.workers.meta[i].started_ms else app.side.background.meta[i].started_ms;
+        const ended_ms = if (current) app.workers.meta[i].ended_ms else app.side.background.meta[i].ended_ms;
+        var time_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const took: []const u8 = if (state == .running and started_ms > 0)
+            elapsed_short(app.side.now_s - @divTrunc(started_ms, 1000), &time_buf)
+        else if (state != .running and ended_ms > 0)
+            age_short(app.side.now_s - @divTrunc(ended_ms, 1000), &time_buf)
+        else
+            "";
+        if (took.len > 0) {
+            _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
+        }
+    }
     ymui.row_end(ctx);
-    try draw_worker_detail(ctx, sizes, state);
+
+    // Second line: status, plan progress hover, and verified diff counts via sidebar_detail.
+    const snap = if (current) app.workers.snapshot(i) else worker_activity.Snapshot{
+        .state = state,
+        .role = role,
+        .needs_you = needs_you,
+        .paused = app.side.background.meta[i].paused,
+    };
+    const counts: sidebar_detail.DiffCounts = if (current) .{
+        .added = app.workers.meta[i].diff_add,
+        .deleted = app.workers.meta[i].diff_del,
+        .ready = app.workers.meta[i].diff_ready,
+        .pending = app.workers.meta[i].diff_pending,
+        .shared = app.workers.meta[i].diff_shared,
+    } else .{
+        .added = app.side.background.meta[i].diff_add,
+        .deleted = app.side.background.meta[i].diff_del,
+        .ready = app.side.background.meta[i].diff_ready,
+    };
+    const progress_text = if (current) app.workers.meta[i].plan_summary.get() else "";
+    try sidebar_detail.draw(
+        ctx,
+        snap,
+        counts,
+        progress_text,
+        col,
+        sizes.worker_arrow + extra_indent + sizes.worker_title_left,
+        app.spacing.pixels(&ctx.metrics, .run),
+    );
     ymui.column_end(ctx);
     try space(ctx, @src(), sizes.row_right);
     ymui.box_end(ctx);
-    // The hovered row's card, beside the sidebar (src/gui/app_sidebar.odin:1243-1252).
-    if (!hit.hovered or hit.pressed) return;
-    const row = ctx.box_of(id) orelse return;
-    var worker: sidebar_card.Worker = .{
-        .title = if (title.len > 0) title else "Unnamed worker",
-        .id = run,
-        .state = state,
-    };
-    if (current) {
-        const identity = &app.workers.identities[i];
-        worker.display = identity.display_len > 0;
-        if (identity.name_len) |len| worker.name = identity.name[0..len];
-        worker.description = app.workers.description(i);
+
+    // Record hover target for deferred rendering in `sidebar_post` (above other columns).
+    if (hit.hovered and !hit.pressed and !app.side.drag.dragging) {
+        if (ctx.box_of(id)) |row| {
+            app.side.hover_card = .{
+                .active = true,
+                .kind = .worker,
+                .row = row,
+                .owner = child.owner,
+                .worker_index = i,
+            };
+        }
     }
-    var identity_buffer: [sidebar_card.IDENTITY_BYTES_MAX]u8 = undefined;
-    try sidebar_card.draw(
-        ctx,
-        row,
-        sidebar_card.worker_view(worker, &identity_buffer),
-        app.spacing.pixels(&ctx.metrics, .run),
-        app.spacing.pixels(&ctx.metrics, .reply),
-    );
 }
 
-/// The second line of a worker row (src/gui/app_sidebar_detail.odin:40-89): the status under
-/// the title, the git counts at the right edge; "—" while the diff is unknown.
-fn draw_worker_detail(ctx: *Context, sizes: Sizes, state: workers.State) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
-    try space(ctx, @src(), sizes.worker_arrow + sizes.worker_title_left);
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), state.caption(), .{
-        .role = .mono,
-        .type_style = .stat,
-        .color = state.color(),
-        .wrap = .none,
+/// Draw a `/btw` or Oracle child conversation row (draw_btw, src/gui/app_sidebar.odin:909-960).
+fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) Error!void {
+    const owner = btw.owner;
+    const session_id = app.session_id(owner);
+    const id = try ctx.make_id(@src(), .{ .text = session_id });
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    const key_tag = if (btw.oracle) "oracle_row" else "btw_row";
+    try ymui.element.box_open(ctx, id, .{
+        .tag = key_tag,
+        .semantic = .button,
+        .width = .{ .percent = 1 },
+        .height = .{ .fixed = sizes.row },
+        .align_y = .center,
+        .fill = if (hit.hovered) .hover else .none,
+        .radius = .round,
+        .clip_x = true,
     });
-    ymui.box_end(ctx);
-    _ = try ymui.label(ctx, @src(), "—", .{
-        .role = .mono,
-        .type_style = .stat,
-        .color = .muted,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    const st = row_status(app, owner);
+    const color = status_color(st);
+    if (!btw.oracle) {
+        try space(ctx, @src(), sizes.worker_left + if (card) sizes.card_indent else 0);
+        try worker_arrow_icon(ctx, sizes);
+        try side_icon(ctx, @src(), sizes.icon_tile, .diamond, color, null);
+        try space(ctx, @src(), sizes.worker_title_left);
+        _ = try ymui.label(ctx, @src(), "/btw", .{
+            .role = .small,
+            .color = if (hit.hovered) .strong else .muted,
+            .wrap = .none,
+        });
+    } else {
+        try space(ctx, @src(), sizes.worker_left + sizes.worker_arrow + if (card) sizes.card_indent else 0);
+        try side_icon(ctx, @src(), sizes.worker_arrow, .circle, color, null);
+        try space(ctx, @src(), sizes.worker_title_left);
+        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+        _ = try ymui.label(ctx, @src(), "Oracle", .{
+            .role = .small,
+            .color = if (hit.hovered) .strong else .muted,
+            .wrap = .none,
+        });
+        ymui.box_end(ctx);
+        const btn_hit = try side_target_button(ctx, hit.hovered, sizes.icon_tile + 2);
+        _ = side_target_row(app, ctx, hit, btn_hit, owner, .oracle, session_id, .ymir, true);
+        if (hit.hovered and !hit.pressed and !app.side.drag.dragging) {
+            if (ctx.box_of(id)) |row| {
+                app.side.hover_card = .{
+                    .active = true,
+                    .kind = .oracle,
+                    .row = row,
+                    .owner = owner,
+                };
+            }
+        }
+    }
+    try space(ctx, @src(), sizes.row_right);
+    ymui.element.box_end(ctx);
 }
 
 fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: u32) Error!void {
@@ -1149,6 +2636,19 @@ pub fn draw_session_menu_card(
             return;
         }
     }
+    if (try ymui.list_item(ctx, @src(), "Rename", .{ .tag = "session_rename" })) {
+        app.diff.launcher = .closed;
+        rename_start(app, ctx, index);
+        return;
+    }
+    if (!app.is_current(index)) {
+        if (try ymui.list_item(ctx, @src(), "Mark unread", .{ .tag = "session_mark_unread" })) {
+            app.diff.launcher = .closed;
+            mark_unread(app, index);
+            ctx.refresh(@src());
+            return;
+        }
+    }
     if (try ymui.list_item(ctx, @src(), "Copy ID", .{ .tag = "session_copy_id" })) {
         try ctx.copy(app.session_id(index));
         app.diff.launcher = .closed;
@@ -1176,9 +2676,12 @@ pub fn draw_session_menu_card(
 
 /// "Show N more" under a project's rows, and "Show less" once it shows more.
 fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool) Error!void {
-    const state = &app.side.projects[more.project];
+    const shown_ptr: *u32 = if (more.loose)
+        &app.side.loose_shown
+    else
+        &app.side.projects[more.project].shown;
     _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = more.project },
+        .key = .{ .number = if (more.loose) PROJECTS_MAX else more.project },
         .width = .{ .percent = 1 },
         .height = .{ .fixed = sizes.more },
         .gap = .xs,
@@ -1189,7 +2692,7 @@ fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool) Err
         var text_buffer: [TAG_BYTES_MAX]u8 = undefined;
         const text = std.mem.print(&text_buffer, "Show {d} more", .{more.count}) catch unreachable;
         if (try link(ctx, @src(), text, "show_more")) {
-            state.shown = (if (state.shown > 0) state.shown else PROJECT_ROWS) +| PROJECT_MORE;
+            shown_ptr.* = (if (shown_ptr.* > 0) shown_ptr.* else PROJECT_ROWS) +| PROJECT_MORE;
             ctx.refresh(@src());
         }
     } else if (more.next_page) {
@@ -1197,9 +2700,9 @@ fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool) Err
             if (app.intent == .none) app.intent = .more_sessions;
         }
     }
-    if (state.shown > 0) {
+    if (shown_ptr.* > 0) {
         if (try link(ctx, @src(), "Show less", "show_less")) {
-            state.shown = 0;
+            shown_ptr.* = 0;
             ctx.refresh(@src());
         }
     }
@@ -1224,13 +2727,14 @@ fn link(ctx: *Context, src: SourceLocation, text: []const u8, tag: []const u8) E
     return hit.fired();
 }
 
-/// A square button `size` wide with an icon in its middle. True on a click.
-fn icon_button(
+/// A square button `size` wide with an icon in its middle and an optional hover tooltip.
+fn icon_button_tip(
     ctx: *Context,
     src: SourceLocation,
     icon: Icon,
     size: f32,
     tag: []const u8,
+    tip: []const u8,
 ) Error!bool {
     assert(icon != .none);
     const id = try ctx.make_id(src, .none);
@@ -1253,11 +2757,13 @@ fn icon_button(
         .wrap = .none,
     });
     ymui.element.box_end(ctx);
+    if (hit.hovered and tip.len > 0) try ymui.tooltip(ctx, id, tip, .above);
     return hit.fired();
 }
 
-/// A fixed column aligns labels independently of the size of the glyph.
-fn icon_tile(
+/// Centered fixed-square sidebar icon tile (side_icon, src/gui/app_sidebar.odin:584-595).
+/// Note: `.broom` is rendered via the unified icon tile with `.medium` size when requested.
+fn side_icon(
     ctx: *Context,
     src: SourceLocation,
     side: f32,
@@ -1353,6 +2859,7 @@ pub const epoch_seconds = @import("ymir_client").time.epoch_seconds;
 
 const testing = std.testing;
 
+// reference: src/gui/app_sidebar.odin:191 (age_short)
 test "sidebar: an RFC 3339 time in UTC to seconds, another form to null" {
     try testing.expectEqual(0, epoch_seconds("1970-01-01T00:00:00Z").?);
     try testing.expectEqual(11017 * 86400, epoch_seconds("2000-03-01T00:00:00.000Z").?);
@@ -1366,6 +2873,7 @@ test {
     _ = @import("sidebar_child_test.zig");
 }
 
+// reference: src/gui/app_sidebar.odin:191 (age_short)
 test "sidebar: an age is now, minutes, hours, days, then weeks" {
     var buffer: [TAG_BYTES_MAX]u8 = undefined;
     try testing.expectEqualStrings("now", age_short(59, &buffer));
@@ -1374,4 +2882,62 @@ test "sidebar: an age is now, minutes, hours, days, then weeks" {
     try testing.expectEqualStrings("1d", age_short(86400, &buffer));
     try testing.expectEqualStrings("13d", age_short(14 * 86400 - 1, &buffer));
     try testing.expectEqualStrings("2w", age_short(14 * 86400, &buffer));
+}
+
+// reference: src/gui/app_sidebar.odin:202 (elapsed_short), :179 (urgency), :150 (status_label)
+test "sidebar: elapsed_short, status_label and urgency follow reference ordering" {
+    var buffer: [TAG_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("<1m", elapsed_short(45, &buffer));
+    try testing.expectEqualStrings("3m", elapsed_short(185, &buffer));
+    try testing.expectEqualStrings("1h 5m", elapsed_short(3900, &buffer));
+
+    try testing.expectEqualStrings("", status_label(.idle));
+    try testing.expectEqualStrings("Unread", status_label(.unread));
+    try testing.expectEqualStrings("Running", status_label(.running));
+    try testing.expectEqualStrings("Waiting", status_label(.waiting));
+    try testing.expectEqualStrings("Failed", status_label(.failed));
+
+    try testing.expect(urgency(.waiting) > urgency(.failed));
+    try testing.expect(urgency(.failed) > urgency(.running));
+    try testing.expect(urgency(.running) > urgency(.unread));
+    try testing.expect(urgency(.unread) > urgency(.idle));
+}
+
+// reference: src/gui/app_sidebar.odin:212 (worker_who), :217 (fmt_worker), :223 (title_prose), :239 (new_title)
+test "sidebar: worker_who, fmt_worker, title_prose and new_title format labels" {
+    try testing.expectEqualStrings("entry-store", worker_who("entry-store", "worker"));
+    try testing.expectEqualStrings("reviewer", worker_who("", "reviewer"));
+
+    var buf: [TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("entry-store: Add cache", fmt_worker("entry-store", "worker", "Add cache", &buf));
+    try testing.expectEqualStrings("worker", fmt_worker("", "worker", "", &buf));
+
+    try testing.expectEqualStrings("Fix parser", title_prose("  Fix\u{00a0}parser\u{00a0} ", &buf));
+    try testing.expectEqualStrings("First line", new_title("First line\nSecond line", &buf));
+    try testing.expectEqualStrings("New session", new_title("   \n  ", &buf));
+}
+
+// reference: src/gui/app_sidebar.odin:410 (nest_reviews), :510 (worker_depth)
+test "sidebar: nest_reviews nests explicit reviews, flattens cycles, and worker_depth counts subagents" {
+    var cache: WorkerForestCache = .{};
+    const inputs = [_]NestInput{
+        .{ .id = "yw_a", .running = true },
+        .{ .id = "yw_rev", .of = "yw_a", .running = true },
+        .{ .id = "yw_cyc1", .spawn_parent = "yw_cyc2", .running = true },
+        .{ .id = "yw_cyc2", .spawn_parent = "yw_cyc1", .running = true },
+    };
+    const tops = [_]u32{ 0, 1, 2, 3 };
+    const forest = nest_reviews(&cache, &inputs, &tops, &.{}, null);
+    try testing.expectEqual(@as(usize, 4), forest.len);
+    // yw_rev nests under yw_a at depth 1.
+    try testing.expectEqual(@as(u32, 0), forest[0].index);
+    try testing.expectEqual(@as(u8, 0), forest[0].depth);
+    try testing.expectEqual(@as(u32, 1), forest[1].index);
+    try testing.expectEqual(@as(u8, 1), forest[1].depth);
+    // Cycle members yw_cyc1 and yw_cyc2 flatten to depth 0.
+    try testing.expectEqual(@as(u8, 0), forest[2].depth);
+    try testing.expectEqual(@as(u8, 0), forest[3].depth);
+
+    try testing.expectEqual(@as(u8, 0), worker_depth(.ymir, "a/session/b"));
+    try testing.expectEqual(@as(u8, 2), worker_depth(.subagent, "root/session/child/session/leaf"));
 }
