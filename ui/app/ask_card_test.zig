@@ -7,6 +7,7 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const card_file = @import("card.zig");
+const timeline_view_file = @import("timeline_view.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
@@ -297,4 +298,347 @@ test "ask card: You decide and Remember explain themselves; Remember goes in the
     try screen.settle();
     const reply = "{\"answers\":[{\"picked\":[0],\"text\":\"\",\"remember\":true}]}";
     try testing.expectEqualStrings(reply, try screen.value());
+}
+
+// no reference test: git grep -l ask_filter_field a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask.odin:743 (ask_shown_opts), :800 (ask_filter_field), :58 (ask_reset)
+test "ask card: option filter narrows 12+ options, maps digits and resets on question change" {
+    const FILTER_REQ =
+        "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_filt\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[" ++
+        "{\\\"question\\\":\\\"Pick one\\\",\\\"options\\\":[" ++
+        "{\\\"label\\\":\\\"Alpha\\\"},{\\\"label\\\":\\\"Bravo\\\"}," ++
+        "{\\\"label\\\":\\\"Charlie\\\"},{\\\"label\\\":\\\"Delta\\\"}," ++
+        "{\\\"label\\\":\\\"Echo\\\"},{\\\"label\\\":\\\"Foxtrot\\\"}," ++
+        "{\\\"label\\\":\\\"Golf\\\"},{\\\"label\\\":\\\"Hotel\\\"}," ++
+        "{\\\"label\\\":\\\"India\\\"},{\\\"label\\\":\\\"Juliet\\\"}," ++
+        "{\\\"label\\\":\\\"Kilo\\\"},{\\\"label\\\":\\\"Lima\\\"}]}," ++
+        "{\\\"question\\\":\\\"Next?\\\",\\\"options\\\":[{\\\"label\\\":\\\"Done\\\"}]}]}\"," ++
+        "\"options\":[\"Alpha\"]}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(FILTER_REQ);
+
+    try testing.expect(screen.ctx.find_tag("ask_filter") != null);
+    try testing.expect(screen.shows("Filter options"));
+    try screen.t.click_tag(screen.ctx, "ask_filter");
+    try screen.settle();
+    try screen.t.write_text("lima");
+    try screen.settle();
+    try testing.expectEqualStrings("lima", screen.app.card.ask.filter());
+    try testing.expectEqualSlices(u32, &.{11}, screen.app.card.ask.shown_slice());
+    try testing.expect(screen.shows("Lima"));
+    var opt_count: u32 = 0;
+    for (screen.ctx.tags.items) |item| {
+        if (std.mem.eql(u8, screen.ctx.event_text(item.tag), "ask_option")) opt_count += 1;
+    }
+    try testing.expectEqual(@as(u32, 1), opt_count);
+
+    // Enter returns focus from filter to card; digit 1 picks Lima (original index 11).
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try screen.t.type_char('1');
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(1, screen.app.card.ask.cur);
+    try testing.expectEqualStrings("", screen.app.card.ask.filter());
+    try testing.expect(screen.ctx.find_tag("ask_filter") == null);
+
+    try screen.t.type_char('1');
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const reply = "{\"answers\":[{\"picked\":[11],\"text\":\"\"},{\"picked\":[0],\"text\":\"\"}]}";
+    try testing.expectEqualStrings(reply, try screen.value());
+}
+
+// no reference test: git grep -n -l 'ask_preview_opt\|ask_preview_md' a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask.odin:542 (preview), :763 (ask_preview_opt), :773 (ask_preview_md)
+test "ask card: option preview pane renders code, diff and hides on bare option" {
+    const PREVIEW_REQ =
+        "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_prev\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Patch?\\\"," ++
+        "\\\"options\\\":[" ++
+        "{\\\"label\\\":\\\"CodeOpt\\\",\\\"recommended\\\":true," ++
+        "\\\"preview\\\":{\\\"kind\\\":\\\"code\\\",\\\"lang\\\":\\\"zig\\\"," ++
+        "\\\"text\\\":\\\"const a = 42;\\\"}}," ++
+        "{\\\"label\\\":\\\"DiffOpt\\\"," ++
+        "\\\"preview\\\":{\\\"kind\\\":\\\"diff\\\",\\\"text\\\":\\\"-old\\\\n+new\\\"}}," ++
+        "{\\\"label\\\":\\\"BareOpt\\\"}" ++
+        "]}]}\",\"options\":[\"CodeOpt\"]}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(PREVIEW_REQ);
+
+    try testing.expect(screen.ctx.find_tag("ask_preview") != null);
+    try testing.expect(screen.shows("const a = 42;"));
+
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("ask_preview") != null);
+    try testing.expect(screen.shows("+new"));
+
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("ask_preview") == null);
+}
+
+// no reference test: git grep -n -l 'ask_fades\|ask_fold' a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask.odin:364 (fold), :601 (ask_fades)
+test "ask card: scrollable body shows edge fades and header fold collapses card" {
+    const MANY_REQ =
+        "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_many\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Pick **one**?\\\"," ++
+        "\\\"options\\\":[" ++
+        "{\\\"label\\\":\\\"Opt01\\\",\\\"description\\\":\\\"desc 1\\\"}," ++
+        "{\\\"label\\\":\\\"Opt02\\\",\\\"description\\\":\\\"desc 2\\\"}," ++
+        "{\\\"label\\\":\\\"Opt03\\\",\\\"description\\\":\\\"desc 3\\\"}," ++
+        "{\\\"label\\\":\\\"Opt04\\\",\\\"description\\\":\\\"desc 4\\\"}," ++
+        "{\\\"label\\\":\\\"Opt05\\\",\\\"description\\\":\\\"desc 5\\\"}," ++
+        "{\\\"label\\\":\\\"Opt06\\\",\\\"description\\\":\\\"desc 6\\\"}," ++
+        "{\\\"label\\\":\\\"Opt07\\\",\\\"description\\\":\\\"desc 7\\\"}," ++
+        "{\\\"label\\\":\\\"Opt08\\\",\\\"description\\\":\\\"desc 8\\\"}," ++
+        "{\\\"label\\\":\\\"Opt09\\\",\\\"description\\\":\\\"desc 9\\\"}," ++
+        "{\\\"label\\\":\\\"Opt10\\\",\\\"description\\\":\\\"desc 10\\\"}," ++
+        "{\\\"label\\\":\\\"Opt11\\\",\\\"description\\\":\\\"desc 11\\\"}," ++
+        "{\\\"label\\\":\\\"Opt12\\\",\\\"description\\\":\\\"desc 12\\\"}," ++
+        "{\\\"label\\\":\\\"Opt13\\\",\\\"description\\\":\\\"desc 13\\\"}," ++
+        "{\\\"label\\\":\\\"Opt14\\\",\\\"description\\\":\\\"desc 14\\\"}" ++
+        "]}]}\",\"options\":[\"Opt01\"]}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(MANY_REQ);
+
+    try testing.expect(screen.ctx.find_tag("ask_body") != null);
+    try testing.expect(screen.ctx.find_tag("ask_fade_bottom") != null);
+    try testing.expect(screen.ctx.find_tag("ask_fade_top") == null);
+
+    // Scroll down inside the body: top fade appears.
+    const body_pos = try Testing.center_of(screen.ctx, "ask_body");
+    try screen.t.push(.{ .wheel = .{ .position = body_pos, .delta = .{ .x = 0, .y = 6 } } });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("ask_fade_top") != null);
+
+    // Fold collapses body and shows plain question summary without markdown markers.
+    try screen.t.click_tag(screen.ctx, "ask_fold");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("ask_body") == null);
+    try testing.expect(screen.ctx.find_tag("ask_collapsed_summary") != null);
+    try testing.expect(screen.shows("Pick one?"));
+
+    // Fold again expands the card back.
+    try screen.t.click_tag(screen.ctx, "ask_fold");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("ask_body") != null);
+}
+
+// no reference test: git grep -l ask_attach_paths a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask.odin:206-274 (attach/paste/insert), :643-675 (multiline Other)
+test "ask card: multiline Other grows, attach_paths and paste_image expand tokens on reply" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(ONE);
+
+    try screen.t.type_char('3');
+    try screen.settle();
+    try testing.expect(screen.app.card.ask.is_field_focused());
+
+    // Multiline Other grows taller with Shift+Enter.
+    const h1 = screen.ctx.box_of(screen.ctx.find_tag("ask_answer").?).?.height;
+    try screen.t.write_text("line one");
+    try screen.t.press_key(.enter, .{ .shift = true });
+    try screen.t.write_text("line two");
+    try screen.t.press_key(.enter, .{ .shift = true });
+    try screen.t.write_text("line three");
+    try screen.settle();
+    const h3 = screen.ctx.box_of(screen.ctx.find_tag("ask_answer").?).?.height;
+    try testing.expect(h3 > h1);
+
+    // Clear and test attach_paths (plain file mention + image chip) and paste_image.
+    screen.app.card.ask.drafts[0].text_len = 0;
+    try screen.app.card.ask.attach_paths("/proj/src/main.zig\n/proj/pic.png", "/proj");
+    const png_bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(testing.io, ".", screen.arena.allocator());
+    try testing.expect(try screen.app.card.ask.paste_image(
+        testing.io,
+        root_abs,
+        root_abs,
+        1234,
+        png_bytes,
+    ));
+    // Invalid image bytes are rejected without inserting.
+    try testing.expect(!try screen.app.card.ask.paste_image(
+        testing.io,
+        root_abs,
+        root_abs,
+        1235,
+        "not an image",
+    ));
+    // Unwritable paste path records the attach_unreadable notice.
+    try testing.expect(!try screen.app.card.ask.paste_image(
+        testing.io,
+        "/dev/null/cannot-create",
+        root_abs,
+        1236,
+        png_bytes,
+    ));
+    try testing.expect(std.mem.startsWith(u8, screen.app.card.ask.notice(), "cannot read "));
+
+    // Reply expands image chip tokens to @path mentions.
+    const reply_json = try screen.app.card.ask.reply(screen.arena.allocator());
+    try testing.expect(std.mem.find(u8, reply_json, "@src/main.zig") != null);
+    try testing.expect(std.mem.find(u8, reply_json, "@pic.png") != null);
+    try testing.expect(std.mem.find(u8, reply_json, "pasted-2.png") != null);
+    try testing.expect(std.mem.find(u8, reply_json, "Image 1") == null);
+    try testing.expect(std.mem.find(u8, reply_json, "Image 2") == null);
+}
+
+// no reference test: git grep -n -l 'ask_pre' a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask.odin:68 (ask_pre composer focus restore)
+test "ask card: composer focus restores on ask close, timeline focus is preserved" {
+    const RESOLVED =
+        "{\"seq\":2,\"session\":\"s_alpha\",\"type\":\"request.resolved\",\"data\":{" ++
+        "\"request\":\"r_ask\",\"session\":\"s_alpha\",\"decision\":{\"cancelled\":true}}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    screen.app.focus = .composer;
+    try screen.apply(ONE);
+    try testing.expect(screen.app.ask_open);
+    try testing.expect(screen.app.ask_restore_composer);
+
+    // Resolving the ask restores composer focus.
+    screen.app.focus = .timeline;
+    try screen.apply(RESOLVED);
+    try testing.expect(!screen.app.ask_open);
+    try testing.expectEqual(app_file.Pane.composer, screen.app.focus);
+
+    // Negative case: when timeline had focus before ask opened, focus stays on timeline.
+    const ONE2 =
+        "{\"seq\":3,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_ask2\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Q?\\\"," ++
+        "\\\"options\\\":[{\\\"label\\\":\\\"A\\\"}]}]}\",\"options\":[\"A\"]}}";
+    const RESOLVED2 =
+        "{\"seq\":4,\"session\":\"s_alpha\",\"type\":\"request.resolved\",\"data\":{" ++
+        "\"request\":\"r_ask2\",\"session\":\"s_alpha\",\"decision\":{\"cancelled\":true}}}";
+    screen.app.focus = .timeline;
+    try screen.apply(ONE2);
+    try testing.expect(!screen.app.ask_restore_composer);
+    try screen.apply(RESOLVED2);
+    try testing.expectEqual(app_file.Pane.timeline, screen.app.focus);
+}
+
+// no reference test: git grep -l ask_goto a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask_refs.odin:74 (ask_goto), :147 (ask_chip_draw), :273 (ask_related_list)
+test "ask card: quote chip and Related jump pulse timeline row; cut snippet gets tooltip" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(SAID);
+    // Add filler messages so SAID scrolls off the top of the viewport.
+    for (0..25) |i| {
+        var buf: [256]u8 = undefined;
+        const msg = try std.fmt.bufPrint(
+            &buf,
+            "{{\"seq\":{d},\"session\":\"s_alpha\",\"type\":\"item.completed\",\"data\":{{" ++
+                "\"id\":\"m_{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"Filler message line {d} with extra padding.\"}}}}}}",
+            .{ i + 2, i, i },
+        );
+        try screen.apply(msg);
+    }
+    // Add one long message so its Related snippet overflows and earns a tooltip.
+    const LONG_SAID =
+        "{\"seq\":28,\"session\":\"s_alpha\",\"type\":\"item.completed\",\"data\":{" ++
+        "\"id\":\"u_long\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T14:35:00Z\",\"data\":{\"text\":" ++
+        "\"Why does parser fail tabs when the line is extremely long and keeps going " ++
+        "well beyond the width of the ask card related hit row so that the snippet clips.\"}}}";
+    try screen.apply(LONG_SAID);
+    const REFS2 =
+        "{\"seq\":29,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_refs2\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{" ++
+        "\\\"question\\\":\\\"Why does the parser fail on tabs?\\\"," ++
+        "\\\"refs\\\":[{\\\"quote\\\":\\\"the parser fails on tabs\\\"}]," ++
+        "\\\"options\\\":[{\\\"label\\\":\\\"Fix\\\"}]}]}\",\"options\":[\"Fix\"]}}";
+    try screen.apply(REFS2);
+
+    // Click quote chip: timeline jumps to row 0 and pulses the quoted range.
+    try screen.t.click_tag(screen.ctx, "ask_ref_quote");
+    try screen.settle();
+    try testing.expect(screen.app.view.pulse != null);
+    try testing.expectEqual(@as(u32, 0), screen.app.view.pulse.?.row);
+    try testing.expect(screen.ctx.find_tag("ask_pulse") != null);
+
+    // Pulse expires after PULSE_MS.
+    screen.t.clock_ms += timeline_view_file.View.PULSE_MS + 100;
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("ask_pulse") == null);
+
+    // Open Related: hover the first hit (newest, long snippet) for its cut snippet tooltip,
+    // then click it to jump and pulse its timeline row.
+    try screen.t.click_tag(screen.ctx, "ask_related");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("ask_related_hit") != null);
+    const tip = try screen.tip_text_of("ask_related_hit");
+    try testing.expect(std.mem.find(u8, tip, "related hit row") != null);
+    try screen.t.click_tag(screen.ctx, "ask_related_hit");
+    try screen.settle();
+    try testing.expect(screen.app.view.pulse != null);
+    try testing.expect(screen.ctx.find_tag("ask_pulse") != null);
+}
+
+// no reference test: git grep -n -l 'ask_row_answer\|ask_pairs_block' a0301b53d -- 'src/gui/*test*'
+// reference: src/gui/app_ask.odin:700-740, src/gui/app_tools.odin:555-585
+test "ask card: Asked tool row summarizes collapsed answers and renders expanded Q/A pairs" {
+    const ASKED_OK =
+        "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"item.completed\",\"data\":{" ++
+        "\"id\":\"t_ask1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"data\":{\"tool\":\"ask_user\",\"args\":{\"questions\":[{\"question\":" ++
+        "\"Which **database**?\"}]},\"output\":\"The user answered:\\n" ++
+        "Q: Which **database**?\\nA: SQLite\\nQ: Port?\\nA: 5432\"}}}";
+    const SEP =
+        "{\"seq\":2,\"session\":\"s_alpha\",\"type\":\"item.completed\",\"data\":{" ++
+        "\"id\":\"m_sep\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Noted.\"}}}";
+    const ASKED_DISMISSED =
+        "{\"seq\":3,\"session\":\"s_alpha\",\"type\":\"item.completed\",\"data\":{" ++
+        "\"id\":\"t_ask2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"data\":{\"tool\":\"ask_user\",\"args\":{\"questions\":[{\"question\":" ++
+        "\"Continue?\"}]},\"output\":\"User dismissed the dialog\"}}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(ASKED_OK);
+    try screen.apply(SEP);
+    try screen.apply(ASKED_DISMISSED);
+
+    // Collapsed Asked row: plain question + separator + summarized answers.
+    try testing.expect(screen.shows("Asked"));
+    try testing.expect(screen.ctx.find_tag("ask_row_summary") != null);
+    try testing.expect(screen.shows("Which database?"));
+    try testing.expect(screen.shows("SQLite · 5432"));
+    try testing.expect(screen.ctx.find_tag("ask_pair_question") == null);
+
+    // Expanding row 0 shows Q/A pairs; expanding dismissed row 2 falls back to plain output.
+    screen.app.view.set_open(0, true);
+    screen.app.view.set_open(2, true);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("ask_pair_question") != null);
+    try testing.expect(screen.ctx.find_tag("ask_pair_answer") != null);
+    try testing.expect(screen.shows("Port?"));
+    try testing.expect(screen.shows("5432"));
+    try testing.expect(screen.shows("User dismissed the dialog"));
 }
