@@ -176,3 +176,31 @@ test "start view: the model chip opens the picker with its thinking levels" {
     try screen.settle();
     try testing.expectEqual(Intent{ .write_setting = .{ .thinking = .high } }, app.take_intent());
 }
+
+// reference: src/gui/app_center.odin:17-60 (Start worktree inline branch form)
+test "start view: Start worktree opens the branch form and submits start_worktree intent" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    try testing.expect(ctx.find_tag("worktree_form") == null);
+    try screen.t.click_tag(ctx, "start_worktree");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("worktree_form") != null);
+    try testing.expect(ctx.find_tag("worktree_branch") != null);
+    try screen.t.click_tag(ctx, "worktree_branch");
+    try screen.t.write_text("feat-panel");
+    try screen.settle();
+    try screen.t.click_tag(ctx, "worktree_create");
+    try screen.settle();
+    try testing.expectEqual(Intent.start_worktree, screen.app.take_intent());
+    try testing.expectEqualStrings("feat-panel", screen.app.start_worktree.branch());
+    try testing.expect(screen.app.start_worktree.busy);
+    // An error unlocks the form and displays the message; Cancel then closes it.
+    screen.app.start_worktree.set_error("branch already exists");
+    try screen.settle();
+    try testing.expect(screen.has("branch already exists"));
+    try screen.t.click_tag(ctx, "worktree_cancel");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("worktree_form") == null);
+}

@@ -515,6 +515,7 @@ fn perform_intent(
         .more_sessions => try more_sessions(app, client, arena, project),
         .create => try create(app, client, arena, project),
         .start_chat => try start_chat(app, client, arena, project),
+        .start_worktree => try start_worktree(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
         .compact => if (app.current()) |id| try compact(client, arena, id),
         .queue_action => |action| try queue_link.act(app, client, arena, action),
@@ -554,6 +555,8 @@ fn perform_intent(
     if (app.plan.take_read()) try read_plan(app, client, arena, project);
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
     try paths_exist(app, client, arena);
+    try read_ask_excerpts(app, client, arena);
+    try sync_storage_worktrees(app, client, arena, project);
     if (app.palette.providers.take_wanted()) |call| {
         try provider_call(app, client, arena, project, call);
     }
@@ -578,9 +581,15 @@ fn perform_intent(
 fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = app.current() orelse return;
     if (app.diff.pick.recorded()) return load_recorded(app, arena);
+    const active_worker: ?[]const u8 = if (app.active_worker_tab()) |tab|
+        app.worker_tab_id(tab)
+    else
+        null;
+    const against: []const u8 = if (app.diff.pick == .uncommitted) "HEAD" else app.diff.base();
     const result = client.call(arena, .@"vcs/diff", .{
         .session = session,
-        .against = "HEAD",
+        .against = against,
+        .worker = active_worker,
     }) catch |err| switch (err) {
         error.Remote => {
             if (client.last_error.kind == .unsupported and client.last_error.missing_git_worktree) {
@@ -588,16 +597,29 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
                 app.diff.pick = .all;
                 return load_recorded(app, arena);
             }
+            app.diff.set_error(client.last_error.message());
             return error.Remote;
         },
         else => |other| return other,
     };
-    const files = try ymir_client.diff.files(
+    const files = try ymir_client.diff.files_from_result(
         arena,
-        result.diff,
+        result,
         @import("diff_view.zig").FILES_MAX,
     );
-    app.take_diff(files);
+    app.diff.truncated = result.truncated or files.truncated;
+    if (active_worker != null) {
+        app.diff.worker.set(
+            true,
+            result.worktree orelse "",
+            result.base orelse "",
+            result.shared,
+            result.removed,
+        );
+    } else {
+        app.diff.worker.clear();
+    }
+    app.take_diff(files.files);
     app.diff.probe_source = false;
 }
 
@@ -658,6 +680,183 @@ fn start_chat(app: *App, client: *Client, arena: Allocator, project: Project) Er
     const pin = app.status.model().len != 0;
     try create(app, client, arena, project);
     if (pin) try pin_draft_settings(app, client, arena);
+}
+
+/// Start worktree on the start view (lesson 128): creates a git worktree via
+/// `x-ymir/worktree/create` and opens a new chat session rooted in that worktree.
+fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    const branch = app.start_worktree.branch();
+    if (branch.len == 0) {
+        app.start_worktree.busy = false;
+        return;
+    }
+    if (!client.serves(.@"x-ymir/worktree/create")) {
+        app.start_worktree.set_error("This server does not support worktree creation.");
+        return;
+    }
+    const params: wire.XWorktreeCreateParams = switch (project) {
+        .id => |id| .{ .branch = branch, .project = id },
+        .root => |root| .{ .branch = branch, .root = root },
+    };
+    const created = client.call(
+        arena,
+        .@"x-ymir/worktree/create",
+        params,
+    ) catch |err| switch (err) {
+        error.Remote => {
+            const remote_msg = client.last_error.message();
+            const msg = if (remote_msg.len > 0)
+                remote_msg
+            else
+                "Could not create worktree.";
+            app.start_worktree.set_error(msg);
+            return;
+        },
+        else => {
+            app.start_worktree.busy = false;
+            return err;
+        },
+    };
+    app.start_worktree.close();
+    const wt_project: Project = .{ .root = created.path };
+    const pin = app.status.model().len != 0;
+    try create(app, client, arena, wt_project);
+    if (pin) try pin_draft_settings(app, client, arena);
+}
+
+/// Storage -> Worktrees: reads host worktree summaries and discards requested finished/clean
+/// worktrees via `x-ymir/host/summary` and `x-ymir/workers/cleanup`.
+/// reference: src/gui/app_storage.odin:53-103 (storage_worktrees)
+fn sync_storage_worktrees(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+) Error!void {
+    const StoragePage = @import("StoragePage.zig");
+    var cleanup_runs: [StoragePage.WORKTREES_MAX][]const u8 = undefined;
+    const to_clean = app.storage_page.take_cleanup_runs(&cleanup_runs);
+    if (to_clean.len > 0) {
+        if (client.serves(.@"x-ymir/workers/cleanup")) {
+            const params: wire.XWorkerCleanupParams = switch (project) {
+                .id => |id| .{ .action = .discard, .runs = to_clean, .project = id },
+                .root => |root| .{ .action = .discard, .runs = to_clean, .root = root },
+            };
+            const result = client.call(
+                arena,
+                .@"x-ymir/workers/cleanup",
+                params,
+            ) catch |err| switch (err) {
+                error.Remote => {
+                    try report(app, client, "x-ymir/workers/cleanup", err);
+                    app.storage_page.worktrees_state = .requested;
+                    return;
+                },
+                else => return err,
+            };
+            if (result.failed.len > 0) {
+                app.toasts.push_error(result.failed, app.toasts.live_ms orelse 0);
+            }
+        }
+        app.storage_page.worktrees_state = .requested;
+    }
+    if (!app.storage_page.take_worktrees_refresh()) return;
+    if (!client.serves(.@"x-ymir/host/summary")) {
+        app.storage_page.set_worktrees(&.{});
+        return;
+    }
+    const params: wire.XHostSummaryParams = switch (project) {
+        .id => |id| .{ .project = id },
+        .root => |root| .{ .root = root },
+    };
+    const summary = client.call(arena, .@"x-ymir/host/summary", params) catch |err| switch (err) {
+        error.Remote => {
+            app.storage_page.set_worktrees(&.{});
+            return;
+        },
+        else => return err,
+    };
+    var entries: [StoragePage.WORKTREES_MAX]StoragePage.Worktree = undefined;
+    var count: usize = 0;
+    // Active workers with worktrees (in_use = true).
+    for (summary.active_workers) |w| {
+        if (count >= entries.len) break;
+        if (w.worktree.len == 0) continue;
+        entries[count] = StoragePage.Worktree.init(
+            w.session,
+            w.worktree,
+            w.base,
+            0,
+            false,
+            false,
+            0,
+            true,
+        );
+        count += 1;
+    }
+    // Cleanup candidates (clean or finished worktrees).
+    for (summary.cleanup_workers) |w| {
+        if (count >= entries.len) break;
+        if (w.worktree.len == 0) continue;
+        var bytes: u64 = 0;
+        for (summary.caches) |c| {
+            if (c.kind == .worktree and std.mem.eql(u8, c.path, w.worktree) and c.bytes > 0) {
+                bytes = @intCast(c.bytes);
+                break;
+            }
+        }
+        var dirty = false;
+        for (summary.dirty_worktrees) |d| {
+            if (std.mem.eql(u8, d.run_id, w.session) or std.mem.eql(u8, d.path, w.worktree)) {
+                dirty = true;
+                break;
+            }
+        }
+        entries[count] = StoragePage.Worktree.init(
+            w.session,
+            w.worktree,
+            w.base,
+            bytes,
+            !dirty,
+            !dirty,
+            StoragePage.WORKTREE_IDLE_S,
+            false,
+        );
+        count += 1;
+    }
+    // Dirty worktrees not already listed.
+    for (summary.dirty_worktrees) |d| {
+        if (count >= entries.len) break;
+        var seen = false;
+        for (entries[0..count]) |existing| {
+            if (std.mem.eql(u8, existing.run_id(), d.run_id) or
+                std.mem.eql(u8, existing.path(), d.path))
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        var bytes: u64 = 0;
+        for (summary.caches) |c| {
+            if (c.kind == .worktree and std.mem.eql(u8, c.path, d.path) and c.bytes > 0) {
+                bytes = @intCast(c.bytes);
+                break;
+            }
+        }
+        entries[count] = StoragePage.Worktree.init(
+            d.run_id,
+            d.path,
+            d.branch,
+            bytes,
+            false,
+            false,
+            0,
+            d.needs_you,
+        );
+        count += 1;
+    }
+    app.storage_page.set_worktrees(entries[0..count]);
 }
 
 /// Both spellings request a context summary, not a new prompt.
@@ -1348,6 +1547,45 @@ pub fn paths_exist(app: *App, client: *Client, arena: Allocator) Error!void {
         else => |other| return other,
     };
     try app.paths.receive(app.gpa, found.paths);
+}
+
+/// Bounded `fs/read` (`line_range`) for ask_user file reference excerpts (`ask_ref_text`).
+/// reference: src/gui/app_ask_refs.odin:168-191 (ask_ref_text)
+pub fn read_ask_excerpts(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = app.current() orelse return;
+    const ask_card = @import("ask_card.zig");
+    while (app.card.ask.take_excerpt_request()) |req| {
+        if (!client.serves(.@"fs/read")) {
+            app.card.ask.refuse_excerpt(req.key);
+            continue;
+        }
+        const result = client.call(arena, .@"fs/read", .{
+            .session = session,
+            .path = req.path,
+            .line_range = .{
+                .start = req.start_line,
+                .end = req.end_line,
+                .max_line_bytes = ask_card.ASK_EXCERPT_LINE_BYTES,
+            },
+        }) catch |err| switch (err) {
+            error.Remote => {
+                app.card.ask.refuse_excerpt(req.key);
+                continue;
+            },
+            else => |other| return other,
+        };
+        const first_line: u32 = if (result.first_line) |fl|
+            (if (fl > 0) @intCast(fl) else 1)
+        else
+            1;
+        try app.card.ask.receive_excerpt(
+            app.gpa,
+            req.key,
+            result.text orelse "",
+            first_line,
+            req.target_line,
+        );
+    }
 }
 
 /// `x-ymir/symbols/find` for the selector of the composer's `@` mention. A refusal shows its

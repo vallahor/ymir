@@ -242,10 +242,12 @@ pub const Icon = enum(u8) {
     bot,
     bug,
     flask_conical,
+    flask_conical_off,
     hammer,
     git_branch,
     container,
     download,
+    image,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -333,10 +335,12 @@ pub const Icon = enum(u8) {
             .bot => "☺",
             .bug => "✱",
             .flask_conical => "⚗",
+            .flask_conical_off => "⚗",
             .hammer => "⚒",
             .git_branch => "⑂",
             .container => "▣",
             .download => "↓",
+            .image => "▣",
             .none => "",
             .close => "×",
             .menu => "≡",

@@ -642,3 +642,45 @@ test "ask card: Asked tool row summarizes collapsed answers and renders expanded
     try testing.expect(screen.shows("5432"));
     try testing.expect(screen.shows("User dismissed the dialog"));
 }
+
+// reference: src/gui/app_ask_refs.odin:142-177 (ask_ref_text: bounded 2-line excerpt + tooltip)
+test "ask card: ref file excerpt formats 2 bounded lines and appears in the file chip tooltip" {
+    const ask_card = @import("ask_card.zig");
+    var buf: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try ask_card.format_excerpt(&writer, "line 10\nline 11\nline 12\nline 13\nline 14", 10, 12);
+    try testing.expect(std.mem.find(u8, writer.buffered(), "› 12  line 12") != null);
+    try testing.expect(std.mem.find(u8, writer.buffered(), "  11  line 11") != null);
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(SAID);
+    try screen.apply(REFS);
+    const batch = try screen.app.paths.take_batch(screen.arena.allocator());
+    try testing.expectEqual(2, batch.len);
+    const answers = [_]wire.FsExistsAnswer{
+        .{ .path = "src/a.zig", .exists = true, .abs = "/p/src/a.zig" },
+        .{ .path = "shot.png" },
+    };
+    try screen.app.paths.receive(gpa, &answers);
+    try screen.settle();
+    const req = screen.app.card.ask.take_excerpt_request().?;
+    try testing.expectEqualStrings("src/a.zig", req.path);
+    try testing.expectEqual(@as(u32, 12), req.target_line);
+    try screen.app.card.ask.receive_excerpt(
+        gpa,
+        req.key,
+        "const a = 1;\nconst b = 2;\nconst c = 3;",
+        req.start_line,
+        req.target_line,
+    );
+    try screen.settle();
+    const tip = try screen.tip_text_of("ask_ref_file");
+    try testing.expect(std.mem.startsWith(u8, tip, "src/a.zig:12\n\n"));
+    try testing.expect(std.mem.find(u8, tip, "const c = 3;") != null);
+    try testing.expect(std.mem.endsWith(u8, tip, "\n\nClick to open"));
+    // Timezone offset shifts ask_who clock cleanly.
+    screen.app.tz_offset_s = 3600;
+    try screen.settle();
+    try testing.expect(screen.shows("You · 15:32"));
+}
