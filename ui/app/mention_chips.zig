@@ -444,6 +444,29 @@ pub const ChipResult = struct {
 
 /// Draws an interactive mention chip with bounded tooltip, keyboard focus ring, and activation.
 /// reference: src/gui/app_mention_chips.odin:142 (mention_chip).
+/// Extracts the display label of a mention chip from tokenized bubble text, stripping
+/// `TOK_PAD`/`TOK_END` sentinels and turning non-breaking spaces into normal spaces.
+pub fn chip_label(tokenized: []const u8, span: TokSpan, buf: []u8) []const u8 {
+    if (span.lo >= span.hi or span.hi > tokenized.len) return "";
+    var raw = tokenized[span.lo..span.hi];
+    if (std.mem.startsWith(u8, raw, mention.TOK_PAD)) raw = raw[mention.TOK_PAD.len..];
+    if (std.mem.endsWith(u8, raw, mention.TOK_END)) raw = raw[0 .. raw.len - mention.TOK_END.len];
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len and out_len < buf.len) {
+        if (i + 1 < raw.len and raw[i] == 0xc2 and raw[i + 1] == 0xa0) {
+            buf[out_len] = ' ';
+            out_len += 1;
+            i += 2;
+        } else {
+            buf[out_len] = raw[i];
+            out_len += 1;
+            i += 1;
+        }
+    }
+    return buf[0..out_len];
+}
+
 pub fn draw_chip(
     ctx: *Context,
     src: std.lang.SourceLocation,
@@ -451,16 +474,18 @@ pub fn draw_chip(
     label: []const u8,
     key: ymui.id.Key,
 ) Error!ChipResult {
-    if (span.mention_text.len == 0) return .{};
+    if (span.mention_text.len == 0 or label.len == 0) return .{};
     const chip_id = try ctx.make_id(src, key);
+    const hit = try ymui.element.interact(ctx, src, chip_id, .{});
     if (span.tip.len > 0) {
         try ymui.tooltip(ctx, chip_id, span.tip, .above);
     }
-    const clicked = try ymui.button(ctx, src, label, .{
+    const clicked = try ymui.buttons.button(ctx, src, label, .{
         .key = key,
         .tag = "mention_chip",
-        .style = .subtle,
+        .variant = .subtle,
         .size = .compact,
+        .interaction = hit,
     });
     return .{ .activated = clicked };
 }
@@ -628,4 +653,10 @@ test "mention chips: draw_chip renders tooltip and activates on click" {
     var h: Harness = .{ .span = &span };
     _ = try t.settle(ctx, &h);
     try testing.expect(!h.res.activated);
+
+    var lbl_buf: [64]u8 = undefined;
+    const tok_str = mention.TOK_PAD ++ "app_tokens.odin\u{a0}·\u{a0}Deferred" ++ mention.TOK_END;
+    const sp: TokSpan = .{ .lo = 0, .hi = tok_str.len };
+    const got_lbl = chip_label(tok_str, sp, &lbl_buf);
+    try testing.expectEqualStrings("app_tokens.odin · Deferred", got_lbl);
 }

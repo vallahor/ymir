@@ -53,6 +53,10 @@ const rich_view = @import("rich_block_view.zig");
 const ask = @import("ask.zig");
 const turn_card = @import("turn_card.zig");
 const tool_row = @import("tool_row.zig");
+const timeline_layout = @import("timeline_layout.zig");
+const mention_chips = @import("mention_chips.zig");
+const ctx_menu = @import("ctx_menu.zig");
+const builtin = @import("builtin");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
@@ -160,6 +164,12 @@ pub const LineKind = enum(u8) {
     ask_answer,
     /// Toggle between a native codemode script and its executed form (`tool_input_block`).
     input_toggle,
+    /// Stepped fold buttons under a long user bubble (`Show less` / `Show more` / full).
+    user_fold,
+    /// Compact automatic notice / mail row (`x-ymir/notice`).
+    auto_notice,
+    /// Expandable raw error details under a condensed notice row (`Details` / `Hide details`).
+    notice_details,
 };
 
 /// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
@@ -210,6 +220,9 @@ pub const Layout = struct {
     root: []const u8 = "",
     /// Default output wrap setting (`settings.wrap_lines`); per-row toggles override it.
     wrap_lines: bool = false,
+    /// Pixel body line height and vertical inner bubble edge for stepped user message folding.
+    body_line: f32 = 21.5,
+    bubble_inner: f32 = 8,
 };
 
 /// The cached lines of a row: `count` lines from `start` of `View.cached`, and what they come
@@ -236,6 +249,13 @@ const RowLines = struct {
     empty_message: bool = false,
     /// A user message steered into the running turn: a "Steer" tag over its bubble.
     steer: bool = false,
+    /// Stepped user fold state cached for this row.
+    user_open: bool = false,
+    user_more: u8 = 0,
+    user_cut: bool = false,
+    user_full_lines: u32 = 0,
+    /// Notice raw-error `Details` open state cached for this row.
+    details_open: bool = false,
     /// The row ends a turn that changed files: the turn's card follows its lines.
     card: bool = false,
     /// What the lines take from the other rows of a script (`View.script_key`).
@@ -367,6 +387,36 @@ pub const View = struct {
     pulse: ?Pulse = null,
     /// Pending scroll target row (e.g. from image caption / panel "Go to its message").
     goto_target: ?u32 = null,
+    /// Stepped fold state for long user messages (`timeline_layout.UserFoldState`).
+    user_folds: timeline_layout.UserFoldState = .{},
+    /// Per-row `Details` / `Hide details` toggle state for condensed error notices.
+    notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// Self-contained timeline context menu (image chips and text selection).
+    ctx_menu: ctx_menu.CtxMenu = .{},
+    /// Per-row expanded image attachment mask (up to `Images.COUNT_MAX` per row).
+    expanded_images: std.bit_set.Static(timeline_file.ROWS_MAX * Images.COUNT_MAX) = .empty,
+    /// Pending image path to open in panel when requested from image context menu.
+    open_image_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+    open_image_len: u16 = 0,
+    /// 1-based unseen divider row index (`timeline_layout.should_draw_unseen`).
+    unseen_at: ?usize = null,
+    unseen_since_s: i64 = 0,
+    unseen_reveal: bool = false,
+    loaded_seen_checked: bool = false,
+    /// Per-session last-seen row counts persisted across `reset()` so background updates show
+    /// the "New since" divider upon returning to a session.
+    session_seen: std.ArrayList(SessionSeen) = .empty,
+
+    pub const SessionSeen = struct {
+        id: [96]u8 = undefined,
+        id_len: u8 = 0,
+        rows: u32 = 0,
+        at_s: i64 = 0,
+
+        fn slice(self: *const SessionSeen) []const u8 {
+            return self.id[0..self.id_len];
+        }
+    };
 
     pub const PULSE_MS: u64 = 2000;
 
@@ -618,9 +668,78 @@ pub const View = struct {
         return row.body;
     }
 
+    /// Consumes the image path requested by the timeline image context menu.
+    pub fn take_open_image(view: *View) ?[]const u8 {
+        const len = view.open_image_len;
+        if (len == 0) return null;
+        view.open_image_len = 0;
+        return view.open_image_bytes[0..len];
+    }
+
+    fn request_open_image(view: *View, path: []const u8) void {
+        const n = @min(path.len, view.open_image_bytes.len);
+        @memcpy(view.open_image_bytes[0..n], path[0..n]);
+        view.open_image_len = @intCast(n);
+    }
+
+    fn find_session_seen(view: *View, sid: []const u8) ?*SessionSeen {
+        for (view.session_seen.items) |*entry| {
+            if (std.mem.eql(u8, entry.slice(), sid)) return entry;
+        }
+        return null;
+    }
+
+    fn record_session_seen(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        sid: []const u8,
+        rows_now: u32,
+    ) Allocator.Error!void {
+        const ts = latest_timestamp_s(timeline, rows_now);
+        if (view.find_session_seen(sid)) |entry| {
+            entry.rows = rows_now;
+            if (ts > 0) entry.at_s = ts;
+            return;
+        }
+        var item: SessionSeen = .{ .rows = rows_now, .at_s = ts };
+        const n = @min(sid.len, item.id.len);
+        @memcpy(item.id[0..n], sid[0..n]);
+        item.id_len = @intCast(n);
+        try view.session_seen.append(gpa, item);
+    }
+
+    fn track_session_unseen(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        sid: []const u8,
+        rows_now: u32,
+    ) Allocator.Error!void {
+        if (!view.loaded_seen_checked) {
+            if (rows_now == 0) return;
+            view.loaded_seen_checked = true;
+            if (view.find_session_seen(sid)) |prev| {
+                if (rows_now > prev.rows) {
+                    view.unseen_at = @as(usize, prev.rows) + 1;
+                    view.unseen_since_s = prev.at_s;
+                    view.unseen_reveal = true;
+                    return;
+                }
+            }
+            try view.record_session_seen(gpa, timeline, sid, rows_now);
+            return;
+        }
+        if (view.unseen_at == null) {
+            try view.record_session_seen(gpa, timeline, sid, rows_now);
+        }
+    }
+
     pub fn deinit(view: *View, gpa: Allocator) void {
         view.rich_cache.clear(gpa);
         view.tool_outs.deinit(gpa);
+        view.user_folds.deinit(gpa);
+        view.session_seen.deinit(gpa);
         view.unwrapped.deinit(gpa);
         view.grids.deinit(gpa);
         view.rows.deinit(gpa);
@@ -641,6 +760,15 @@ pub const View = struct {
         view.output_wrap_set = .empty;
         view.input_executed = .empty;
         view.tool_outs_reset = true;
+        view.user_folds.clear();
+        view.notice_details_open = .empty;
+        view.ctx_menu.destroy();
+        view.expanded_images = .empty;
+        view.open_image_len = 0;
+        view.unseen_at = null;
+        view.unseen_since_s = 0;
+        view.unseen_reveal = false;
+        view.loaded_seen_checked = false;
         view.open_worker_index = null;
         view.working_since_ms = null;
         view.follow_requested = false;
@@ -872,6 +1000,9 @@ pub const View = struct {
             .ask_question,
             .ask_answer,
             .input_toggle,
+            .user_fold,
+            .auto_notice,
+            .notice_details,
             .blank,
             .user,
             .text,
@@ -1036,12 +1167,21 @@ pub const View = struct {
         view.stats.rows_checked += 1;
         const row = timeline.row(index);
         const old = view.rows.items[index];
+        const user_find_hit = view.find.shown and view.find.len > 0 and
+            row.kind == .user_message and !row.automatic;
         const fresh_key: RowLines = .{
             .revision = timeline.row_revision(index),
             .open = openable(row.kind) and view.open.isSet(index),
             .covered = parent_shows_patch(timeline, row),
             .patch = row.patch.len > 0,
             .laid = true,
+            .user_open = row.kind == .user_message and !row.automatic and
+                view.user_folds.user_open(index, user_find_hit),
+            .user_more = if (row.kind == .user_message and !row.automatic)
+                view.user_folds.user_more(index)
+            else
+                0,
+            .details_open = row.kind == .notice and view.notice_details_open.isSet(index),
             .card = turn_card.ends_turn(timeline, index),
             .script = view.script_key(timeline, row),
             .output = view.output_flags(index, layout.wrap_lines),
@@ -1050,7 +1190,9 @@ pub const View = struct {
             old.revision == fresh_key.revision and
             old.open == fresh_key.open and old.card == fresh_key.card and
             old.covered == fresh_key.covered and old.script == fresh_key.script and
-            old.output == fresh_key.output) return;
+            old.output == fresh_key.output and
+            old.user_open == fresh_key.user_open and old.user_more == fresh_key.user_more and
+            old.details_open == fresh_key.details_open) return;
         // A script lists its calls and its last call ends with its output: the other rows
         // of the script check their lines.
         if (script_of(timeline, row)) |script| view.check_from = @min(view.check_from, script);
@@ -1084,6 +1226,8 @@ pub const View = struct {
         }
         var entry = fresh_key;
         entry.rich_hash = view.rows.items[index].rich_hash;
+        entry.user_cut = view.rows.items[index].user_cut;
+        entry.user_full_lines = view.rows.items[index].user_full_lines;
         for (view.cached.items[start..]) |line| {
             if (line.kind == .rich_block) view.rich_count += 1;
         }
@@ -1092,15 +1236,16 @@ pub const View = struct {
         else
             null;
         const has_card = tail_kind == .card_head or tail_kind == .card_node;
-        const is_ask = row.detail == .tool and row.detail.tool.verb == .ask_user;
-        // A folded group or an empty message shows no lines: a card or ask keeps its row apart.
+        const is_visible_comm = row.detail == .tool and
+            (row.detail.tool.verb == .ask_user or tool_row.is_visible_comm_tool(row.title));
+        // A folded group or an empty message shows no lines; card/ask/msg keep rows apart.
         // reference: src/gui/app_compact_live.odin:53 (ask_user is not foldable)
         entry.foldable = row.kind == .tool_call and row.state != .failed and
-            row.patch.len == 0 and !has_card and !is_ask;
+            row.patch.len == 0 and !has_card and !is_visible_comm;
         entry.empty_message = view.cached.items.len == start;
         // A row with no lines heads no group.
         if (entry.empty_message) entry.foldable = false;
-        entry.steer = row.kind == .user_message and row.steer;
+        entry.steer = row.kind == .user_message and row.steer and !row.automatic;
         entry.group = old.group;
         entry.start = start;
         entry.count = @intCast(view.cached.items.len - start);
@@ -1169,7 +1314,53 @@ pub const View = struct {
         entry: RowLines,
     ) Allocator.Error!void {
         switch (row.kind) {
-            .user_message, .agent_message => {
+            .user_message => {
+                if (row.automatic) {
+                    if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
+                    _ = try view.add(gpa, .{
+                        .row = row.index,
+                        .kind = .auto_notice,
+                        .len = @intCast(@min(row.body.len, std.math.maxInt(u32))),
+                        .first = true,
+                    });
+                    return;
+                }
+                if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
+                const user_start = view.cached.items.len;
+                try view.wrap_message(gpa, row, layout);
+                var user_lines: u32 = 0;
+                for (view.cached.items[user_start..]) |l| {
+                    if (l.kind == .user) user_lines += 1;
+                }
+                view.rows.items[row.index].user_full_lines = user_lines;
+                const can_fold = timeline_layout.user_collapses(row.body) and
+                    layout.pixel_scale > 0 and user_lines > 0;
+                if (can_fold) {
+                    const full_h = @as(f32, @floatFromInt(user_lines)) * layout.body_line +
+                        2 * layout.bubble_inner;
+                    const more_h = @as(f32, @floatFromInt(entry.user_more)) *
+                        timeline_layout.USER_MORE_H;
+                    const max_h = if (entry.user_open)
+                        @as(f32, 0)
+                    else
+                        (timeline_layout.USER_FOLD_H + more_h) * layout.pixel_scale;
+                    if (max_h > 0 and full_h > max_h) {
+                        const avail = @max(layout.body_line, max_h - 2 * layout.bubble_inner);
+                        const fit: u32 = @intFromFloat(@floor(avail / layout.body_line));
+                        const shown = @max(@as(u32, 1), fit);
+                        if (shown < user_lines) {
+                            view.cached.shrinkRetainingCapacity(user_start + shown);
+                            view.rows.items[row.index].user_cut = true;
+                        }
+                    }
+                    const has_fold = view.rows.items[row.index].user_cut or
+                        entry.user_open or entry.user_more > 0;
+                    if (has_fold) {
+                        _ = try view.add(gpa, .{ .row = row.index, .kind = .user_fold });
+                    }
+                }
+            },
+            .agent_message => {
                 if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
                 try view.wrap_message(gpa, row, layout);
             },
@@ -1188,9 +1379,30 @@ pub const View = struct {
                 }
                 _ = try view.add_tool(gpa, timeline, row, layout, entry, .tool);
             },
+            .notice => {
+                _ = try view.add(gpa, .{
+                    .row = row.index,
+                    .kind = .note,
+                    .len = first_line_len(row.body),
+                    .first = true,
+                });
+                var err_buf: [512]u8 = undefined;
+                if (timeline_layout.condense_error_notice(row.body, &err_buf).has_details) {
+                    const raw_lines: u32 = if (entry.details_open and row.body.len > 0) blk: {
+                        const char_w = @max(measure_width(layout.measure, "M"), 1);
+                        const fit_cols: usize = @intFromFloat(@floor(layout.width / char_w));
+                        const cols = @max(fit_cols, 20);
+                        break :blk @intCast(@max((row.body.len + cols - 1) / cols, 1));
+                    } else 0;
+                    _ = try view.add(gpa, .{
+                        .row = row.index,
+                        .kind = .notice_details,
+                        .len = raw_lines,
+                    });
+                }
+            },
             .reasoning,
             .request,
-            .notice,
             .mail,
             .reference,
             .worker,
@@ -2299,14 +2511,44 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             return b;
         },
         .user => {
+            const last_user = next == null or next.?.row != line.row or next.?.kind != .user;
+            const has_fold = next != null and next.?.row == line.row and next.?.kind == .user_fold;
             if (line.first) b.before = bubble_edge(ctx, true);
             if (line.first and view.rows.items[line.row].steer) b.before += s.action_line;
-            if (last) {
-                const another = index + 2 < n and view.line_at(index + 2).kind == .user;
-                b.user_actions = !another;
-                const gap = if (another) s.own_neighbor else s.action_line + s.footer;
-                b.after = bubble_edge(ctx, true) + gap;
+            if (line.first and timeline_layout.should_draw_unseen(line.row, view.unseen_at)) {
+                b.before += ctx.metrics.line;
             }
+            if (last_user) {
+                if (has_fold) {
+                    b.after = bubble_edge(ctx, true) + 4 * scale;
+                } else {
+                    const another = index + 2 < n and view.line_at(index + 2).kind == .user;
+                    b.user_actions = !another;
+                    const gap = if (another) s.own_neighbor else s.action_line + s.footer;
+                    b.after = bubble_edge(ctx, true) + gap;
+                }
+            }
+            return b;
+        },
+        .user_fold => {
+            b.body = s.action_line;
+            b.after = s.footer;
+            return b;
+        },
+        .auto_notice => {
+            if (line.first and timeline_layout.should_draw_unseen(line.row, view.unseen_at)) {
+                b.before += ctx.metrics.line;
+            }
+            b.body = s.action_line + s.body_line;
+            b.after = s.notice;
+            return b;
+        },
+        .notice_details => {
+            b.body = s.action_line + (if (line.len > 0)
+                @as(f32, @floatFromInt(line.len)) * ctx.metrics.line + 8 * scale
+            else
+                0);
+            b.after = s.notice;
             return b;
         },
         .work, .tool => {
@@ -2360,6 +2602,16 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     {
         // A working indicator hangs one tool pitch below the last row.
         if (next != null or view.working_since_ms == null) b.after += s.run;
+    }
+    if (line.first and line.kind != .blank and
+        timeline_layout.should_draw_unseen(line.row, view.unseen_at))
+    {
+        b.before = timeline_layout.layout_item_height(
+            b.before,
+            line.row,
+            view.unseen_at,
+            ctx.metrics.line,
+        );
     }
     return b;
 }
@@ -2452,6 +2704,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             list_press(view, ctx, timeline, target, view.last_first, .groups);
         }
     }
+    if (!cells) view.update_pixel_chat(&ctx.metrics, options.spacing);
     try view.build(gpa, timeline, .{
         .measure = ctx.measure.?,
         .width = width,
@@ -2459,6 +2712,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .density = @max(1, ctx.metrics.density),
         .root = options.root,
         .wrap_lines = options.wrap_lines,
+        .body_line = if (cells) ctx.metrics.line else view.pixel_chat.body_line,
+        .bubble_inner = if (cells) 0 else bubble_edge(ctx, true),
         .user_mark = if (cells)
             width * 0.18 + inset
         else
@@ -2489,10 +2744,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         return;
     }
     const rows_now = timeline.row_count();
+    if (options.session) |sid| {
+        if (sid.len > 0) try view.track_session_unseen(gpa, timeline, sid, rows_now);
+    }
     if (rows_now > view.rows_seen) {
         // A sent prompt shows: the view goes to the end and follows it again.
         for (view.rows_seen..rows_now) |index| {
-            if (timeline.row(@intCast(index)).kind != .user_message) continue;
+            const r = timeline.row(@intCast(index));
+            if (r.kind != .user_message or r.automatic) continue;
             view.cursor = null;
             view.follow_requested = true;
             break;
@@ -2513,8 +2772,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     const finding = view.find.shown;
     const goto_force = view.goto_pending != null;
-    const force = (finding and view.find.go) or goto_force;
-    const reveal = if (goto_force)
+    const unseen_jump: ?u32 = if (view.unseen_reveal) blk: {
+        view.unseen_reveal = false;
+        if (view.unseen_at) |unseen_idx| {
+            const u_row = unseen_idx - 1;
+            if (u_row < view.line_starts.items.len) {
+                view.away = true;
+                break :blk @min(view.line_starts.items[u_row], count - 1);
+            }
+        }
+        break :blk null;
+    } else null;
+    const force = (finding and view.find.go) or goto_force or unseen_jump != null;
+    const reveal = if (unseen_jump) |u_line|
+        u_line
+    else if (goto_force)
         view.reveal_goto(ctx, timeline)
     else if (goto_row_target != null)
         view.reveal(count)
@@ -2540,7 +2812,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .reveal = reveal,
             .measured = if (!measured_rows) null else .{
                 .last_first = first_ending_at(view, ctx, count - 1, height),
-                .reveal_first = if (reveal) |r| first_ending_at(view, ctx, r, height) else 0,
+                .reveal_first = if (unseen_jump) |u_line|
+                    u_line
+                else if (reveal) |r|
+                    first_ending_at(view, ctx, r, height)
+                else
+                    0,
             },
         });
     };
@@ -2596,6 +2873,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         while (next < count and below < FOLLOW_NEAR * rich_scale(ctx)) : (next += 1)
             below += band(view, ctx, next).height();
     }
+    // Clear the unseen divider once the user scrolls past its row.
+    if (view.unseen_at) |unseen_idx| {
+        const u_row = unseen_idx - 1;
+        if (u_row < view.line_starts.items.len and window.first > view.line_starts.items[u_row]) {
+            view.unseen_at = null;
+            if (options.session) |sid| {
+                if (sid.len > 0) try view.record_session_seen(gpa, timeline, sid, rows_now);
+            }
+        }
+    }
+    var unseen_label_buf: [160]u8 = undefined;
+    const unseen_label: []const u8 = if (view.unseen_at) |unseen_idx|
+        format_timeline_unseen(&unseen_label_buf, timeline, unseen_idx - 1, view.unseen_since_s)
+    else
+        "";
     // Scrolled to near the end, the view follows the end again; farther up it stays.
     if (view.cursor == null) view.away = window.end < count and
         (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx));
@@ -2627,16 +2919,30 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             while (offset < entry.count and index + offset - start < end and
                 view.cached.items[entry.start + offset].kind == .user) offset += 1;
             const last_index = index + offset - start - 1;
-            const last = offset == entry.count;
+            const last = offset == entry.count or
+                view.cached.items[entry.start + offset].kind != .user;
             const lines = view.cached.items[entry.start + start .. entry.start + offset];
+            if (!cells and line.first and
+                timeline_layout.should_draw_unseen(line.row, view.unseen_at))
+            {
+                _ = try timeline_layout.draw_unseen_divider(ctx, unseen_label);
+            }
             if (!cells and line.first and entry.steer) try steer_tag(ctx, row.index);
             if (cells) {
                 try cell_bubble(view.marks_of(ctx, row), ctx, row, lines, inset);
             } else {
                 const trailing = band(view, ctx, last_index);
                 const bottom = bubble_edge(ctx, last);
+                const has_mention = std.mem.findScalar(u8, row.body, '@') != null;
+                const mention_extra: f32 = if (has_mention)
+                    @as(f32, @floatFromInt(@min(std.mem.count(u8, row.body, "@"), 4))) * 160 *
+                        rich_scale(ctx)
+                else
+                    0;
                 try bubble(
-                    &view.selection,
+                    view,
+                    gpa,
+                    options.root,
                     timeline.row_revision(row.index),
                     view.marks_of(ctx, row),
                     ctx,
@@ -2644,7 +2950,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     lines,
                     @min(
                         width * BUBBLE_FRACTION,
-                        ctx.metrics.text_width(entry.bubble_text_width) + bubble_padding(ctx),
+                        ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
+                            bubble_padding(ctx),
                     ),
                     bubble_edge(ctx, line.first),
                     bottom,
@@ -2659,7 +2966,15 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         const tail = body: {
             const b = band(view, ctx, index);
-            try vertical_gap(ctx, @src(), index, b.before);
+            const drew_unseen = !cells and line.first and line.kind != .blank and
+                timeline_layout.should_draw_unseen(line.row, view.unseen_at);
+            if (drew_unseen) _ = try timeline_layout.draw_unseen_divider(ctx, unseen_label);
+            try vertical_gap(
+                ctx,
+                @src(),
+                index,
+                if (drew_unseen) @max(0, b.before - ctx.metrics.line) else b.before,
+            );
             if (b.body == 0) break :body b;
             if (line.kind == .card_head or line.kind == .card_node) {
                 index = try draw_card(view, gpa, ctx, timeline, line.row, index, end, options.root);
@@ -2814,7 +3129,105 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     view.last_list = window.id;
     if (ctx.target_of(window.id)) |target| {
         list_press(view, ctx, timeline, target, window.first, .rows);
+        if (!cells and view.selection.anchor != null and view.selection.end != null) {
+            for (ctx.frame_events()) |*event| {
+                if (event.handled) continue;
+                const mouse = switch (event.data) {
+                    .mouse => |m| m,
+                    else => continue,
+                };
+                if (mouse.button != .right or mouse.action != .press) continue;
+                if (ctx.match(event, target, @src()) != .yes) continue;
+                ctx.handle(event, @src());
+                view.ctx_menu.open_selection(false, mouse.position);
+                ctx.refresh(@src());
+            }
+        }
     }
+    if (!cells and view.ctx_menu.open) {
+        var menu_items: [ctx_menu.ROWS_MAX]ctx_menu.MenuItem = undefined;
+        const items: []const ctx_menu.MenuItem = switch (view.ctx_menu.kind) {
+            .selection => view.ctx_menu.selection_rows(.{}, &menu_items),
+            .image => ctx_menu.CtxMenu.image_rows(.{}, &menu_items),
+            else => &.{},
+        };
+        const chosen = view.ctx_menu.take_input(ctx, items, options.has_dialog) orelse
+            try view.ctx_menu.draw(ctx, items);
+        if (chosen) |action| switch (action) {
+            .copy_selection => {
+                if (view.selection.anchor) |a| if (view.selection.end) |b| {
+                    if (a.row == b.row and @backingInt(a.row) < timeline.row_count()) {
+                        const lo = @min(a.byte, b.byte);
+                        const hi = @max(a.byte, b.byte);
+                        const body = timeline.row(@backingInt(a.row)).body;
+                        if (lo < hi and hi <= body.len) try ctx.copy(body[lo..hi]);
+                    }
+                };
+            },
+            .open_image_panel => {
+                if (view.ctx_menu.path().len > 0) view.request_open_image(view.ctx_menu.path());
+            },
+            else => {},
+        };
+    }
+}
+
+fn home_dir() []const u8 {
+    if (!builtin.link_libc) return "";
+    const raw = std.c.getenv("HOME") orelse return "";
+    return std.mem.span(raw);
+}
+
+fn latest_timestamp_s(timeline: *const Timeline, count: u32) i64 {
+    var i = count;
+    while (i > 0) {
+        i -= 1;
+        if (timeline.row(i).at_s) |ts| return ts;
+    }
+    return 0;
+}
+
+fn format_timeline_unseen(
+    buf: *[160]u8,
+    timeline: *const Timeline,
+    from_row: usize,
+    since_s: i64,
+) []const u8 {
+    const total = timeline.row_count();
+    var turns: u32 = 0;
+    var files: u32 = 0;
+    var failed: u32 = 0;
+    var i: usize = from_row;
+    while (i < total) : (i += 1) {
+        const r = timeline.row(@intCast(i));
+        switch (r.kind) {
+            .user_message => if (!r.automatic) {
+                turns += 1;
+            },
+            .tool_call => {
+                if (r.state == .failed) failed += 1;
+                if (r.detail == .tool) {
+                    const v = r.detail.tool.verb;
+                    if (v == .write or v == .edit) {
+                        files += 1;
+                    }
+                }
+            },
+            .command => if (r.state == .failed) {
+                failed += 1;
+            },
+            .file_change => {
+                files += 1;
+                if (r.state == .failed) failed += 1;
+            },
+            else => {},
+        }
+    }
+    const ts = if (since_s > 0) since_s else if (from_row < total)
+        (timeline.row(@intCast(from_row)).at_s orelse 0)
+    else
+        0;
+    return timeline_layout.format_unseen_label(buf, ts, @max(turns, 1), files, failed);
 }
 
 /// A left press on a line of the list (in the last layout) puts the cursor on its row; the
@@ -3513,7 +3926,9 @@ fn bubble_edge(ctx: *const Context, padded: bool) f32 {
 }
 
 fn bubble(
-    selection: *@import("timeline_selection.zig"),
+    view: *View,
+    gpa: Allocator,
+    root: []const u8,
     revision: u32,
     marks: Marks,
     ctx: *Context,
@@ -3544,22 +3959,55 @@ fn bubble(
     try vertical_gap(ctx, @src(), row.index, top - border);
     const body = ctx.metrics.chat.body_line;
     for (lines, 0..) |line, at| {
+        const line_text = piece_of(part_of(line, row), line);
         const box = try ymui.row_begin(ctx, @src(), .{
             .key = .{ .number = at },
             .height = .{ .fixed = body },
+            .align_y = if (std.mem.findScalar(u8, line_text, '@') != null) .center else .start,
         });
-        selection.run(
+        view.selection.run(
             box,
             row.index,
             revision,
             line.start + line.piece_start,
             line.start + line.piece_end,
         );
-        try bubble_text(ctx, marks, piece_of(part_of(line, row), line));
+        try bubble_text(view, gpa, root, ctx, marks, row.index, at, line_text);
         ymui.row_end(ctx);
     }
     try vertical_gap(ctx, @src(), row.index, bottom - border);
     ymui.column_end(ctx);
+
+    // Right-aligned user image chips & expanded image previews when markers exist in the message.
+    if (Images.sent_marker(row.body, 0) != null) {
+        var img_srcs: [Images.COUNT_MAX][]const u8 = undefined;
+        var img_labels: [Images.COUNT_MAX][9]u8 = undefined;
+        var img_mask: [Images.COUNT_MAX]bool = @splat(false);
+        var img_count: usize = 0;
+        var scan: u32 = 0;
+        while (img_count < Images.COUNT_MAX) {
+            const m = Images.sent_marker(row.body, scan) orelse break;
+            img_srcs[img_count] = m.label(&img_labels[img_count]);
+            const bit = @as(usize, row.index) * Images.COUNT_MAX + img_count;
+            img_mask[img_count] = view.expanded_images.isSet(bit);
+            img_count += 1;
+            scan = m.end;
+        }
+        if (img_count > 0) {
+            if (try timeline_layout.draw_image_chips(ctx, img_srcs[0..img_count], width)) |act| {
+                view.ctx_menu.open_image(act.src, row.index, ctx.pointer);
+                ctx.refresh(@src());
+            }
+            var shown_buf: [Images.COUNT_MAX][]const u8 = undefined;
+            const shown = timeline_layout.filter_shown_images(
+                img_srcs[0..img_count],
+                img_mask[0..img_count],
+                &shown_buf,
+            );
+            if (shown.len > 0) _ = try timeline_layout.draw_user_images(ctx, shown);
+        }
+    }
+
     const action = if (footer.actions) ctx.metrics.chat.action_line else 0;
     if (action > 0) try message_footer(ctx, row, group, action);
     try vertical_gap(ctx, @src(), row.index, footer.height - action);
@@ -3611,9 +4059,8 @@ fn message_time(ctx: *Context, at_s: ?i64) Error!void {
 
 const BUBBLE_INK: ymui.element.LabelOptions = .{ .color = .strong, .wrap = .none };
 
-/// Draw numbered image markers as the same padded label used in the composer. The row
-/// still keeps the wire bytes for selection and copy.
-fn bubble_text(ctx: *Context, marks: Marks, text: []const u8) Error!void {
+/// Draw numbered image markers as the same padded label used in the composer.
+fn bubble_text_images(ctx: *Context, marks: Marks, text: []const u8) Error!void {
     var start: u32 = 0;
     for (0..text.len) |_| {
         const marker = Images.sent_marker(text, start) orelse break;
@@ -3632,6 +4079,65 @@ fn bubble_text(ctx: *Context, marks: Marks, text: []const u8) Error!void {
         start = marker.end;
     }
     if (start < text.len) try marks.label(ctx, @src(), text[start..], BUBBLE_INK);
+}
+
+/// Draw user bubble text with mention chips (`mention_chips.zig`) and numbered image chips.
+fn bubble_text(
+    view: *View,
+    gpa: Allocator,
+    root: []const u8,
+    ctx: *Context,
+    marks: Marks,
+    row_index: u32,
+    line_at_row: usize,
+    text: []const u8,
+) Error!void {
+    if (std.mem.findScalar(u8, text, '@') == null) {
+        return bubble_text_images(ctx, marks, text);
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const tokens = mention_chips.bubble_user_tokens(alloc, text, 0, true) catch {
+        return bubble_text_images(ctx, marks, text);
+    };
+    if (tokens.spans.len == 0) {
+        return bubble_text_images(ctx, marks, text);
+    }
+    var cursor: usize = 0;
+    for (tokens.spans, 0..) |span, si| {
+        if (span.lo > cursor) {
+            try bubble_text_images(ctx, marks, tokens.text[cursor..span.lo]);
+        }
+        var label_buf: [mention_chips.MENTION_CHIP_NAME_MAX + 96]u8 = undefined;
+        const label = mention_chips.chip_label(tokens.text, span, &label_buf);
+        const row_hi = @as(u64, row_index) << 32;
+        const line_mid = @as(u64, @intCast(line_at_row)) << 12;
+        const chip_key: u64 = row_hi | line_mid | @as(u64, @intCast(si));
+        const res = try mention_chips.draw_chip(
+            ctx,
+            @src(),
+            &span,
+            label,
+            .{ .number = chip_key },
+        );
+        if (res.activated and span.path.len > 0) {
+            const resolved = mention_chips.mention_chip_path(
+                alloc,
+                root,
+                span.path,
+                home_dir(),
+            ) catch span.path;
+            if (resolved.len <= view.source_bytes.len) {
+                view.open_source(.{ .path = resolved, .line = null });
+                ctx.refresh(@src());
+            }
+        }
+        cursor = span.hi;
+    }
+    if (cursor < tokens.text.len) {
+        try bubble_text_images(ctx, marks, tokens.text[cursor..]);
+    }
 }
 
 fn draw_line(
@@ -3782,8 +4288,119 @@ fn draw_line(
             const options: ymui.element.LabelOptions = .{ .color = .danger, .wrap = .none };
             _ = try ymui.label(ctx, @src(), piece_of(part, line), options);
         },
+        .user_fold => {
+            const entry = view.rows.items[row.index];
+            const can_less = entry.user_open or entry.user_more > 0;
+            const can_more = entry.user_cut;
+            const fold_action = try timeline_layout.draw_user_fold_buttons(
+                ctx,
+                row.index,
+                can_less,
+                can_more,
+                ctx.metrics.chat.action_line,
+            );
+            switch (fold_action) {
+                .none => {},
+                .more => {
+                    try view.user_folds.user_more_set(gpa, row.index, entry.user_more + 1);
+                    view.check_from = @min(view.check_from, row.index);
+                    ctx.refresh(@src());
+                },
+                .full => {
+                    try view.user_folds.set_open(gpa, row.index, true);
+                    view.check_from = @min(view.check_from, row.index);
+                    ctx.refresh(@src());
+                },
+                .less => {
+                    if (entry.user_open) {
+                        const scale = rich_scale(ctx);
+                        const full_h = @as(f32, @floatFromInt(entry.user_full_lines)) *
+                            view.pixel_chat.body_line + 2 * bubble_edge(ctx, true);
+                        try view.user_folds.set_open(gpa, row.index, false);
+                        try view.user_folds.user_more_set(
+                            gpa,
+                            row.index,
+                            timeline_layout.step_below_full(full_h, scale),
+                        );
+                    } else if (entry.user_more > 0) {
+                        try view.user_folds.user_more_set(gpa, row.index, entry.user_more - 1);
+                    }
+                    view.check_from = @min(view.check_from, row.index);
+                    ctx.refresh(@src());
+                },
+            }
+        },
+        .auto_notice => {
+            var wrefs: [64]timeline_layout.WorkerRef = undefined;
+            const wn = @min(draw_options.workers.len, wrefs.len);
+            for (draw_options.workers[0..wn], 0..) |w, wi| {
+                const lbl = if (w.agent.len > 0) w.agent else w.run_id;
+                wrefs[wi] = .{ .id = w.run_id, .label = lbl };
+            }
+            var hbuf: [256]u8 = undefined;
+            const parsed = timeline_layout.parse_automatic_notice(row.body, wrefs[0..wn], &hbuf);
+            _ = try ymui.column_begin(ctx, @src(), .{
+                .key = .{ .number = row.index },
+                .tag = "auto_notice",
+                .width = .grow,
+                .gap = .none,
+            });
+            _ = try ymui.label(ctx, @src(), parsed.header, .{
+                .role = .small,
+                .color = .accent,
+                .wrap = .none,
+            });
+            if (parsed.body.len > 0) {
+                _ = try ymui.label(ctx, @src(), clip(first_line(parsed.body)), .{
+                    .role = .ui,
+                    .color = .muted,
+                    .wrap = .none,
+                });
+            }
+            ymui.column_end(ctx);
+        },
+        .notice_details => {
+            var is_open = view.notice_details_open.isSet(row.index);
+            if (try timeline_layout.draw_system_details(ctx, row.index, row.body, &is_open)) {
+                view.notice_details_open.setValue(row.index, is_open);
+                view.check_from = @min(view.check_from, row.index);
+                ctx.refresh(@src());
+            }
+        },
         .note => switch (row.kind) {
             .compaction, .@"x-ymir/custom" => try draw_extra(view, ctx, row),
+            .notice => {
+                var err_buf: [512]u8 = undefined;
+                const condensed = timeline_layout.condense_error_notice(row.body, &err_buf);
+                if (condensed.has_details) {
+                    _ = try ymui.label(ctx, @src(), clip(condensed.summary), .{
+                        .color = .danger,
+                        .wrap = .none,
+                    });
+                } else {
+                    const kind_opts: ymui.element.LabelOptions = .{
+                        .color = .faint,
+                        .wrap = .none,
+                    };
+                    _ = try ymui.label(ctx, @src(), @tagName(row.kind), kind_opts);
+                    const text = clip(if (part.len > 0) part else row.title);
+                    _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
+                }
+            },
+            .mail => {
+                var wrefs: [64]timeline_layout.WorkerRef = undefined;
+                const wn = @min(draw_options.workers.len, wrefs.len);
+                for (draw_options.workers[0..wn], 0..) |w, wi| {
+                    const lbl = if (w.agent.len > 0) w.agent else w.run_id;
+                    wrefs[wi] = .{ .id = w.run_id, .label = lbl };
+                }
+                const sender = if (row.title.len > 0) row.title else "mail";
+                try timeline_layout.draw_mail_tag(ctx, sender, wrefs[0..wn]);
+                const text = clip(if (part.len > 0) part else row.body);
+                if (text.len > 0) {
+                    _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
+                }
+            },
             else => {
                 const kind_options: ymui.element.LabelOptions = .{ .color = .faint, .wrap = .none };
                 _ = try ymui.label(ctx, @src(), @tagName(row.kind), kind_options);
@@ -3813,14 +4430,24 @@ fn draw_line(
                 const active = row.state == .running or row.state == .pending;
                 // reference: src/gui/app_tools.odin:359-409 (tool_verb)
                 const tool_data = row.detail.tool;
-                var verb_bytes: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
-                const verb_caption = tool_row.tool_verb_with_server(
+                var ymir_subj_buf: [LINE_BYTES_MAX]u8 = undefined;
+                const ymir_sum = tool_row.ymir_tool_summary(
                     row.title,
-                    row.subject,
+                    row.extra,
                     row.state,
-                    row.tool_verb,
-                    &verb_bytes,
+                    &ymir_subj_buf,
                 );
+                var verb_bytes: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
+                const verb_caption = if (row.tool_verb.len == 0 and ymir_sum.verb.len > 0)
+                    ymir_sum.verb
+                else
+                    tool_row.tool_verb_with_server(
+                        row.title,
+                        row.subject,
+                        row.state,
+                        row.tool_verb,
+                        &verb_bytes,
+                    );
                 const step = if (active and ctx.metrics.unit == .pixel)
                     ymui.anim_step(ctx, @src())
                 else
@@ -3841,6 +4468,8 @@ fn draw_line(
                 const has_counts = changed.add + changed.del > 0;
                 const raw_subject = if (shell.kind == .read)
                     shell.target
+                else if (row.subject.len == 0 and ymir_sum.subject.len > 0)
+                    ymir_sum.subject
                 else
                     first_line(row.subject);
                 var plain_buf: [LINE_BYTES_MAX]u8 = undefined;
@@ -3998,7 +4627,8 @@ fn draw_line(
                     });
                     if (file) try file_badge(ctx, @src(), subject);
                     _ = try ymui.label(ctx, @src(), clip(subject), .{
-                        .role = if (file or verb == .ls or verb == .ask_user) .ui else .mono,
+                        .role = if (file or verb == .ls or verb == .ask_user or
+                            ymir_sum.subject.len > 0) .ui else .mono,
                         .wrap = .none,
                     });
                     ymui.row_end(ctx);
