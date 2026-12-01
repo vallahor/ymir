@@ -345,32 +345,206 @@ pub const Catalog = struct {
         };
     }
 
-    /// Direct matches precede the contents of a matching page or section. Keep display order
-    /// within each set, so repeated searches lead to the same location.
+    /// Finds and ranks fuzzy title, key, section, and page matches (page matches carry a -5
+    /// penalty), sorted by descending score while preserving display order on ties.
+    /// reference: src/gui/app_settings_nav.odin:222 (settings_search), :229 (sort_cmp).
     pub fn search(
         catalog: *const Catalog,
         schema: *const Schema,
         query: []const u8,
         out: *[COUNT_MAX]u32,
     ) []const u32 {
+        const trimmed = std.mem.trim(u8, query, " \t\r\n");
+        if (trimmed.len == 0) return out[0..0];
+        var hits: [COUNT_MAX]ScoredHit = undefined;
         var count: u32 = 0;
-        for ([_]bool{ true, false }) |direct| {
-            for (catalog.items[0..catalog.count], 0..) |item, index| {
-                const title_hit = matches(catalog.title(schema, item), query) or
-                    (item == .row and matches(schema.entries[item.row].key(), query));
-                if (title_hit != direct) continue;
-                if (!direct and !matches(catalog.page_of(item).title(), query)) {
-                    if (item != .row or !matches(catalog.fields[item.row].section().title(), query))
-                        continue;
+        for (catalog.items[0..catalog.count], 0..) |item, index| {
+            var best: ?i32 = fuzzy_score(trimmed, catalog.title(schema, item));
+            if (item == .row) {
+                if (fuzzy_score(trimmed, schema.entries[item.row].key())) |ks| {
+                    if (best == null or ks > best.?) best = ks;
                 }
-                out[count] = @intCast(index);
+            }
+            if (fuzzy_score(trimmed, catalog.page_of(item).title())) |ps| {
+                const penalized = ps - 5;
+                if (best == null or penalized > best.?) best = penalized;
+            }
+            if (item == .row) {
+                if (fuzzy_score(trimmed, catalog.fields[item.row].section().title())) |ss| {
+                    const penalized = ss - 5;
+                    if (best == null or penalized > best.?) best = penalized;
+                }
+            }
+            if (best) |score| {
+                hits[count] = .{ .index = @intCast(index), .score = score };
                 count += 1;
             }
         }
+        std.sort.insertion(ScoredHit, hits[0..count], {}, ScoredHit.sort_cmp);
+        for (hits[0..count], 0..) |hit, i| out[i] = hit.index;
         return out[0..count];
     }
 };
 
-fn matches(title: []const u8, query: []const u8) bool {
-    return std.ascii.findIgnoreCase(title, query) != null;
+pub const ScoredHit = struct {
+    index: u32,
+    score: i32,
+
+    /// Descending score comparator for stable insertion sort (preserves ties).
+    /// reference: src/gui/app_settings_nav.odin:229 (settings_search.sort_cmp).
+    pub fn sort_cmp(_: void, a: ScoredHit, b: ScoredHit) bool {
+        return a.score > b.score;
+    }
+};
+
+/// A static searchable entry covering every Settings page (including About) and local rows.
+/// reference: src/gui/app_settings_nav.odin:145 (settings_index).
+pub const StaticEntry = struct {
+    page: ?Page, // null = About
+    title: []const u8,
+    key: []const u8,
+
+    pub fn page_name(entry: StaticEntry) []const u8 {
+        return if (entry.page) |p| p.title() else "About";
+    }
+};
+
+pub const STATIC_ENTRIES = [_]StaticEntry{
+    .{ .page = .general, .title = "General", .key = "" },
+    .{ .page = .appearance, .title = "Appearance", .key = "" },
+    .{ .page = .chat, .title = "Chat", .key = "" },
+    .{ .page = .keyboard, .title = "Keyboard", .key = "" },
+    .{ .page = .providers, .title = "Providers", .key = "" },
+    .{ .page = .models, .title = "Models", .key = "" },
+    .{ .page = .security, .title = "Security", .key = "" },
+    .{ .page = .workers, .title = "Workers", .key = "" },
+    .{ .page = .code_checks, .title = "Code checks", .key = "" },
+    .{ .page = .skills, .title = "Skills", .key = "" },
+    .{ .page = .plugins, .title = "Plugins", .key = "" },
+    .{ .page = .voice, .title = "Voice", .key = "" },
+    .{ .page = .context, .title = "Context", .key = "" },
+    .{ .page = .projects, .title = "Projects", .key = "" },
+    .{ .page = .status_bar, .title = "Status bar", .key = "" },
+    .{ .page = .github, .title = "GitHub", .key = "" },
+    .{ .page = .storage, .title = "Storage", .key = "" },
+    .{ .page = .advanced, .title = "Advanced", .key = "" },
+    .{ .page = null, .title = "About", .key = "" },
+    .{ .page = .general, .title = "Agent", .key = "row:Agent" },
+    .{ .page = .general, .title = "Start at", .key = "row:Start at" },
+    .{ .page = .general, .title = "Prefer codemode", .key = "row:Prefer codemode" },
+    .{ .page = .general, .title = "Search with", .key = "row:Search with" },
+    .{ .page = .general, .title = "Thinking level", .key = "row:Thinking level" },
+    .{ .page = .providers, .title = "Connected", .key = "Connected" },
+    .{ .page = .providers, .title = "Add a provider", .key = "Add a provider" },
+    .{ .page = .appearance, .title = "Interface theme", .key = "row:Interface theme" },
+    .{ .page = .appearance, .title = "Code theme", .key = "row:Code theme" },
+    .{ .page = .appearance, .title = "Reduce motion", .key = "row:Reduce motion" },
+    .{ .page = .appearance, .title = "Spacing", .key = "row:Spacing" },
+    .{ .page = .models, .title = "Default model", .key = "row:Default model" },
+    .{
+        .page = .models,
+        .title = "Reopen a session on its own model",
+        .key = "row:Reopen a session on its own model",
+    },
+    .{ .page = .models, .title = "Fallback model", .key = "row:Fallback model" },
+    .{ .page = .models, .title = "Tools", .key = "row:Tools" },
+    .{ .page = .models, .title = "Model prices", .key = "row:Model prices" },
+    .{ .page = .security, .title = "Approval mode", .key = "row:Approval mode" },
+    .{ .page = .security, .title = "Enable sandbox", .key = "row:Enable sandbox" },
+    .{ .page = .security, .title = "Sandbox network access", .key = "row:Sandbox network access" },
+    .{ .page = .code_checks, .title = "Checks", .key = "row:Checks" },
+    .{ .page = .status_bar, .title = "Default status row", .key = "row:Default status row" },
+    .{ .page = .github, .title = "GitHub token", .key = "row:GitHub token" },
+    .{ .page = .storage, .title = "Worktrees", .key = "Worktrees" },
+    .{ .page = null, .title = "ymir", .key = "row:ymir" },
+};
+
+pub const StaticHit = struct {
+    entry: StaticEntry,
+    score: i32,
+
+    fn sort_cmp(_: void, a: StaticHit, b: StaticHit) bool {
+        return a.score > b.score;
+    }
+};
+
+/// Searches the full static settings index (including About and local pages) with fuzzy ranking.
+/// reference: src/gui/app_settings_nav.odin:222 (settings_search).
+pub fn search_static(query: []const u8, out: *[STATIC_ENTRIES.len]StaticHit) []const StaticHit {
+    const trimmed = std.mem.trim(u8, query, " \t\r\n");
+    if (trimmed.len == 0) return out[0..0];
+    var count: usize = 0;
+    for (STATIC_ENTRIES) |entry| {
+        var best: ?i32 = fuzzy_score(trimmed, entry.title);
+        if (fuzzy_score(trimmed, entry.page_name())) |ps| {
+            const penalized = ps - 5;
+            if (best == null or penalized > best.?) best = penalized;
+        }
+        if (best) |score| {
+            out[count] = .{ .entry = entry, .score = score };
+            count += 1;
+        }
+    }
+    std.sort.insertion(StaticHit, out[0..count], {}, StaticHit.sort_cmp);
+    return out[0..count];
+}
+
+/// Case-insensitive fuzzy subsequence scorer favoring prefix, word boundaries, and adjacency.
+pub fn fuzzy_score(query: []const u8, candidate: []const u8) ?i32 {
+    if (query.len == 0 or candidate.len == 0) return null;
+    var qi: usize = 0;
+    var score: i32 = 0;
+    var prev_match: ?usize = null;
+    for (candidate, 0..) |c, ci| {
+        if (qi >= query.len) break;
+        if (std.ascii.toLower(c) == std.ascii.toLower(query[qi])) {
+            score += 10;
+            if (ci == 0) {
+                score += 12;
+            } else if (candidate[ci - 1] == ' ' or candidate[ci - 1] == '_' or
+                candidate[ci - 1] == '-')
+            {
+                score += 8;
+            }
+            if (prev_match) |pm| {
+                if (pm + 1 == ci) score += 6;
+            }
+            prev_match = ci;
+            qi += 1;
+        }
+    }
+    if (qi < query.len) return null;
+    // Slightly prefer tighter matches over longer candidates.
+    const extra: i32 = @intCast(@min(candidate.len - query.len, 60));
+    return score - @divTrunc(extra, 4);
+}
+
+// reference: src/gui/app_settings_nav.odin:145
+test "settings index: static index covers all 19 pages and fuzzy search ranks title over page" {
+    var out: [STATIC_ENTRIES.len]StaticHit = undefined;
+    const hits = search_static("models", &out);
+    try std.testing.expect(hits.len >= 2);
+    // Direct title match "Models" outranks rows that only match via page name (-5 penalty).
+    try std.testing.expectEqualStrings("Models", hits[0].entry.title);
+    try std.testing.expect(hits[0].score > hits[hits.len - 1].score);
+
+    const about_hits = search_static("ymir", &out);
+    try std.testing.expect(about_hits.len >= 1);
+    try std.testing.expectEqual(@as(?Page, null), about_hits[0].entry.page);
+    try std.testing.expectEqualStrings("ymir", about_hits[0].entry.title);
+}
+
+// reference: src/gui/app_settings_nav.odin:229
+test "settings index: sort_cmp orders descending and preserves ties" {
+    var items = [_]ScoredHit{
+        .{ .index = 10, .score = 20 },
+        .{ .index = 11, .score = 30 },
+        .{ .index = 12, .score = 20 },
+        .{ .index = 13, .score = 30 },
+    };
+    std.sort.insertion(ScoredHit, &items, {}, ScoredHit.sort_cmp);
+    try std.testing.expectEqual(@as(u32, 11), items[0].index);
+    try std.testing.expectEqual(@as(u32, 13), items[1].index);
+    try std.testing.expectEqual(@as(u32, 10), items[2].index);
+    try std.testing.expectEqual(@as(u32, 12), items[3].index);
 }

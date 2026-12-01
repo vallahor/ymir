@@ -11,6 +11,8 @@ const Error = ymui.context.Error;
 
 pub const KEY_TEXT_BYTES_MAX = 64;
 
+pub const SendKey = enum(u8) { enter, cmd_enter };
+
 const Shortcut = struct { label: []const u8, keys: []const u8 };
 const Group = struct { title: []const u8, keys: []const Shortcut };
 
@@ -49,6 +51,12 @@ const GROUPS = [_]Group{
 };
 
 pub fn draw(ctx: *Context) Error!void {
+    return draw_with_send(ctx, .enter);
+}
+
+/// Draws every shortcut group, adapting Send / Steer / New line to `send_key`.
+/// reference: src/gui/app_settings_nav.odin:464 (settings_keyboard).
+pub fn draw_with_send(ctx: *Context, send_key: SendKey) Error!void {
     for (GROUPS, 0..) |group, group_index| {
         const section: u32 = @intCast(group_index);
         try controls.section_header(ctx, @src(), group.title, .{ .key = .{ .number = section } });
@@ -59,8 +67,14 @@ pub fn draw(ctx: *Context) Error!void {
                 .title = shortcut.label,
             });
             defer controls.settings_row_end(ctx);
+            const raw = if (group_index == 2) switch (index) {
+                0 => if (send_key == .cmd_enter) "⌘↩" else "↩",
+                1 => if (send_key == .cmd_enter) "⌘⇧↩" else "⌘↩",
+                2 => if (send_key == .cmd_enter) "↩" else "⇧↩",
+                else => shortcut.keys,
+            } else shortcut.keys;
             var buffer: [KEY_TEXT_BYTES_MAX]u8 = undefined;
-            try keycap(ctx, key, key_text(&buffer, shortcut.keys));
+            try keycap(ctx, key, key_text(&buffer, raw));
         }
     }
 }
@@ -121,4 +135,26 @@ fn write_keys(writer: *std.Io.Writer, keys: []const u8) std.Io.Writer.Error!void
         // "⌘ click": the modifier's own space goes ("Ctrl+click").
         at = if (modifier and end < keys.len and keys[end] == ' ') end + 1 else end;
     }
+}
+
+// reference: src/gui/app_settings_nav.odin:464
+test "settings keyboard: cmd_enter mode flips send, steer, and newline keycaps" {
+    const gpa = std.testing.allocator;
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1200 }, 1));
+    defer t.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const Harness = struct {
+        send: SendKey,
+        pub fn run(h: *@This(), c: *Context) Error!void {
+            _ = try ymui.column_begin(c, @src(), .{ .width = .grow, .height = .grow });
+            defer ymui.column_end(c);
+            try draw_with_send(c, h.send);
+        }
+    };
+    var h: Harness = .{ .send = .cmd_enter };
+    _ = try t.settle(ctx, &h);
+    const rec = t.recorded();
+    try std.testing.expect(std.mem.find(u8, rec, "⌘⇧↩") != null);
+    try std.testing.expect(std.mem.find(u8, rec, "Send (queues while working)") != null);
 }

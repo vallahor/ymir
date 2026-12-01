@@ -1,6 +1,25 @@
 //! GUI component credits from THIRD_PARTY.md, the font and icon notices under ui/gui,
 //! and the palette notices under licenses/. The build installs the full notices separately.
+const std = @import("std");
+const builtin = @import("builtin");
 const ymui = @import("ymui");
+const controls = @import("settings_controls.zig");
+
+pub const GrammarLicense = struct {
+    name: []const u8,
+    version: []const u8,
+    licence: []const u8,
+    repo: []const u8,
+    installed: bool,
+};
+
+pub const AboutInfo = struct {
+    exe_path: []const u8 = "",
+    version: []const u8 = "0.1.0",
+    state_dir: []const u8 = "",
+    home_dir: []const u8 = "",
+    grammars: []const GrammarLicense = &.{},
+};
 
 const CREDITS = [_][]const u8{
     "Clay: Zlib",
@@ -24,6 +43,99 @@ const CREDITS = [_][]const u8{
     "Tokyo Night palette: Apache-2.0",
     "Gruvbox palette: MIT",
 };
+
+/// Shortens `path` under `home` to `~/...`, writing into `buf`.
+/// reference: src/gui/app_settings_nav.odin:531 (home_short).
+pub fn home_short(buf: []u8, path: []const u8, home: []const u8) []const u8 {
+    if (home.len > 0 and std.mem.startsWith(u8, path, home)) {
+        const tail = path[home.len..];
+        if (tail.len == 0 or tail[0] == '/') {
+            return std.mem.print(buf, "~{s}", .{tail}) catch path;
+        }
+    }
+    return path;
+}
+
+/// Draws the full About page: build details, state folder with Show in Finder, component
+/// licenses, and installed / built-in grammar licenses. Returns true when Show in Finder clicked.
+/// reference: src/gui/app_settings_nav.odin:504 (settings_about).
+pub fn draw_full(ctx: *ymui.Context, info: AboutInfo) ymui.context.Error!bool {
+    var reveal_clicked = false;
+    try controls.section_header(ctx, @src(), "About", .{ .tag = "settings_page" });
+
+    const build_mode = switch (builtin.mode) {
+        .Debug => "debug",
+        .ReleaseSafe, .ReleaseFast, .ReleaseSmall => "release",
+    };
+    var exe_buf: [256]u8 = undefined;
+    var build_buf: [384]u8 = undefined;
+    const exe_shown = if (info.exe_path.len > 0)
+        home_short(&exe_buf, info.exe_path, info.home_dir)
+    else
+        "ymir";
+    const build_desc = std.mem.print(&build_buf, "{s} · {s} · {s} · Zig {s}", .{
+        exe_shown, info.version, build_mode, builtin.zig_version_string,
+    }) catch info.version;
+    _ = try controls.settings_row_begin(ctx, @src(), .{
+        .title = "ymir",
+        .description = build_desc,
+    });
+    controls.settings_row_end(ctx);
+
+    var state_buf: [256]u8 = undefined;
+    const state_shown = if (info.state_dir.len > 0)
+        home_short(&state_buf, info.state_dir, info.home_dir)
+    else
+        "~/.ymir";
+    _ = try controls.settings_row_begin(ctx, @src(), .{
+        .title = "Settings and state",
+        .description = state_shown,
+    });
+    if (try ymui.button(ctx, @src(), "Show in Finder", .{ .tag = "about_reveal_state" })) {
+        reveal_clicked = true;
+    }
+    controls.settings_row_end(ctx);
+
+    try controls.section_header(ctx, @src(), "Licenses", .{ .tag = "about_credits" });
+    for (CREDITS, 0..) |credit, at| {
+        _ = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = @intCast(at) },
+            .title = credit,
+        });
+        controls.settings_row_end(ctx);
+    }
+
+    for ([_]bool{ true, false }, 0..) |installed, group_i| {
+        const heading = if (installed) "Installed grammars" else "Built-in grammars";
+        try controls.section_header(ctx, @src(), heading, .{
+            .key = .{ .number = @intCast(group_i) },
+        });
+        var count: u32 = 0;
+        for (info.grammars, 0..) |g, gi| {
+            if (g.installed != installed) continue;
+            var row_buf: [192]u8 = undefined;
+            const lic = if (g.licence.len > 0) g.licence else "?";
+            const label = std.mem.print(&row_buf, "{s} · {s} · {s}", .{
+                g.name, g.version, lic,
+            }) catch g.name;
+            _ = try controls.settings_row_begin(ctx, @src(), .{
+                .key = .{ .number = @as(u32, @intCast(group_i * 1000 + gi)) },
+                .title = label,
+                .description = g.repo,
+            });
+            controls.settings_row_end(ctx);
+            count += 1;
+        }
+        if (count == 0) {
+            _ = try controls.settings_row_begin(ctx, @src(), .{
+                .key = .{ .number = @as(u32, @intCast(0x8000 + group_i)) },
+                .title = "None installed",
+            });
+            controls.settings_row_end(ctx);
+        }
+    }
+    return reveal_clicked;
+}
 
 pub fn draw(ctx: *ymui.Context, row_height: f32, rows: u16, opened: bool) ymui.context.Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
@@ -56,4 +168,63 @@ pub fn draw(ctx: *ymui.Context, row_height: f32, rows: u16, opened: bool) ymui.c
         _ = try ymui.label(ctx, @src(), credit, .{ .wrap = .none });
         ymui.row_end(ctx);
     }
+}
+
+// reference: src/gui/app_settings_nav.odin:531
+test "settings about: home_short shortens paths under home directory" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "~/.ymir/state",
+        home_short(&buf, "/Users/alice/.ymir/state", "/Users/alice"),
+    );
+    try std.testing.expectEqualStrings(
+        "/Users/alice2/.ymir",
+        home_short(&buf, "/Users/alice2/.ymir", "/Users/alice"),
+    );
+    try std.testing.expectEqualStrings(
+        "/opt/ymir",
+        home_short(&buf, "/opt/ymir", "/Users/alice"),
+    );
+}
+
+// reference: src/gui/app_settings_nav.odin:504
+test "settings about: draw_full renders build details, state reveal, and grammar licenses" {
+    const gpa = std.testing.allocator;
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 1400 }, 1));
+    defer t.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const grammars = [_]GrammarLicense{
+        .{
+            .name = "zig",
+            .version = "1.1.2",
+            .licence = "MIT",
+            .repo = "https://github.com/tree-sitter-grammars/tree-sitter-zig",
+            .installed = false,
+        },
+    };
+    const Harness = struct {
+        info: AboutInfo,
+        revealed: bool = false,
+        pub fn run(h: *@This(), c: *ymui.Context) ymui.context.Error!void {
+            _ = try ymui.column_begin(c, @src(), .{ .width = .grow, .height = .grow });
+            defer ymui.column_end(c);
+            if (try draw_full(c, h.info)) h.revealed = true;
+        }
+    };
+    var h: Harness = .{ .info = .{
+        .exe_path = "/Users/alice/bin/ymir",
+        .version = "0.2.0",
+        .state_dir = "/Users/alice/.ymir",
+        .home_dir = "/Users/alice",
+        .grammars = &grammars,
+    } };
+    _ = try t.settle(ctx, &h);
+    const rec = t.recorded();
+    try std.testing.expect(std.mem.find(u8, rec, "~/bin/ymir · 0.2.0") != null);
+    try std.testing.expect(std.mem.find(u8, rec, "~/.ymir") != null);
+    try std.testing.expect(std.mem.find(u8, rec, "Show in Finder") != null);
+    try std.testing.expect(std.mem.find(u8, rec, "Installed grammars") != null);
+    try std.testing.expect(std.mem.find(u8, rec, "None installed") != null);
+    try std.testing.expect(std.mem.find(u8, rec, "zig · 1.1.2 · MIT") != null);
 }
