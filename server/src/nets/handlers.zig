@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const seam = @import("../runner/agent.zig");
+const NestedPolicy = @import("../codemode/agent_tool.zig").NestedPolicy;
 const catalog = @import("../codemode/catalog.zig");
 const bash_tool = @import("../harness/bash.zig");
 const run_outcome = @import("../harness/outcome.zig");
@@ -153,7 +154,9 @@ pub fn bash(
         .{ .command = command, .timeout = args.timeout_s },
         .{},
     );
-    switch (try admit(arena, policy, .{ .id = op, .name = "bash", .args = call_args })) {
+    var nested: Nested = undefined;
+    nested.init(policy, op);
+    switch (try admit(arena, &nested, "bash", call_args)) {
         .allow => {},
         .refused => |why| return .{ .outcome = .refused, .tail = tail_of(why) },
         .interrupted => return .{ .outcome = .interrupted },
@@ -169,6 +172,9 @@ pub fn bash(
         error.UnknownTool => return .{ .outcome = .refused, .tail = "bash: no bash tool" },
     };
     const result = try tools.wait(id, arena);
+    // A sandbox refusal gets its audit row, as a script's call does.
+    const gate = nested.policy.evaluator_gate();
+    if (gate.ended) |ended| ended(gate.context, "bash", call_args, result.text);
     var record = try record_of_bash(arena, result, policy.stop.load(.acquire));
     try add_git_facts(arena, io, folder, &record);
     return record;
@@ -242,7 +248,9 @@ pub fn check(
     op: []const u8,
 ) Allocator.Error!Record {
     const call_args = try std.json.Stringify.valueAlloc(arena, .{ .paths = paths }, .{});
-    switch (try admit(arena, policy, .{ .id = op, .name = "check", .args = call_args })) {
+    var nested: Nested = undefined;
+    nested.init(policy, op);
+    switch (try admit(arena, &nested, "check", call_args)) {
         .allow => {},
         .refused => |why| return .{ .outcome = .refused, .tail = tail_of(why) },
         .interrupted => return .{ .outcome = .interrupted },
@@ -269,7 +277,9 @@ pub fn worker_start(
 ) Allocator.Error!Record {
     assert(args.task.len > 0);
     const call_args = try std.json.Stringify.valueAlloc(arena, args, .{});
-    switch (try admit(arena, policy, .{ .id = op, .name = "start", .args = call_args })) {
+    var nested: Nested = undefined;
+    nested.init(policy, op);
+    switch (try admit(arena, &nested, "start", call_args)) {
         .allow => {},
         .refused => |why| return .{ .outcome = .refused, .tail = tail_of(why) },
         .interrupted => return .{ .outcome = .interrupted },
@@ -338,25 +348,52 @@ pub fn record_of_check(done: Check.Checked) Record {
     };
 }
 
-/// The policy check of one call, as the agent's own calls get it: a deny refuses, an ask
-/// waits for the answer of `policy.asker`.
-fn admit(arena: Allocator, policy: Policy, call: seam.ToolCall) Allocator.Error!Admit {
-    var checked = call;
-    checked.stop = policy.stop;
-    switch (policy.gate.check(checked)) {
-        .allow => return .allow,
-        .deny => |why| return .{ .refused = try arena.dupe(u8, why) },
-        .ask => |approval| {
-            // The gate's texts last only until its next check: keep the refusal.
-            const refused = try arena.dupe(u8, approval.refused);
-            const asker = policy.asker orelse return .{ .refused = refused };
-            return switch (try asker.wait(asker.context, approval)) {
-                .allow => .allow,
-                .deny, .unavailable => .{ .refused = refused },
-                .stopped => .interrupted,
-            };
-        },
+/// The policy check of one handler call: the evaluator's nested policy check of the owner
+/// session, the check of a codemode script's call. It lives in the frame of the call.
+const Nested = struct {
+    policy: NestedPolicy,
+    asker: ?seam.ApprovalWait,
+    /// The asker answered `stopped`: the call is interrupted, not refused.
+    stopped: bool = false,
+
+    fn init(nested: *Nested, policy: Policy, op: []const u8) void {
+        nested.* = .{
+            .policy = .{
+                .gate = policy.gate,
+                .call_id = op,
+                .stop = policy.stop,
+                .approval = null,
+            },
+            .asker = policy.asker,
+        };
+        if (policy.asker != null) nested.policy.approval = .{ .context = nested, .wait = wait };
     }
+
+    fn wait(
+        context: *anyopaque,
+        approval: seam.Approval,
+    ) Allocator.Error!seam.ApprovalWait.Outcome {
+        const nested: *Nested = @ptrCast(@alignCast(context));
+        const asker = nested.asker.?;
+        const outcome = try asker.wait(asker.context, approval);
+        if (outcome == .stopped) nested.stopped = true;
+        return outcome;
+    }
+};
+
+/// The policy check of one call, as a codemode script's call gets it: a deny refuses, an ask
+/// waits for the answer of the asker, and with no asker it refuses with the script's text.
+fn admit(
+    arena: Allocator,
+    nested: *Nested,
+    name: []const u8,
+    args_json: []const u8,
+) Allocator.Error!Admit {
+    const gate = nested.policy.evaluator_gate();
+    const refused = try gate.check(gate.context, arena, name, args_json, 0);
+    if (refused.len == 0) return .allow;
+    if (nested.stopped) return .interrupted;
+    return .{ .refused = refused };
 }
 
 fn add_git_facts(
