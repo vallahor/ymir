@@ -215,7 +215,7 @@ pub const Field = enum {
             .tools_mode => "Tools",
             .driver => "Agent",
             .codemode_preferred => "Prefer codemode",
-            .codemode_stream => "Stream codemode calls",
+            .codemode_stream => "Streamed codemode", // src/gui/app_settings.odin:415
             .search => "Search with",
             .session_start => "Starting folder",
             .roots_file => "Library roots file",
@@ -254,15 +254,22 @@ pub const Field = enum {
                 "without a sandbox every command asks",
             .tools_mode => "The tools the provider gets: all sends every tool and codemode, " ++
                 "codemode sends codemode alone.",
-            .driver => "The agent for new sessions. Claude Code uses your own Claude login.",
+            // src/i18n/i18n.odin:1962 (set_driver_note)
+            .driver => "ymir: ymir's own agent with the keys of Settings → Providers. Claude " ++
+                "Code: claude -p with your own Claude login (a subscription stays inside " ++
+                "Claude Code); its tool asks come to ymir's approval card. Claude Code sessions " ++
+                "run on the session host and are listed and reopened as other sessions; ymir's " ++
+                "workers, context folds and skills do not apply to them. New sessions only",
+            // src/gui/app_settings.odin:409 and :413
             .codemode_preferred => "Prefer safe multi-step tool flows in codemode. Direct " ++
-                "tools remain available. It is prompt text only: it allows or refuses no tool.",
-            .codemode_stream => "What a codemode call runs while the model still writes it: " ++
-                "on runs each complete statement at once, reads starts its reads early, off " ++
-                "runs it all at the end.",
+                "tools remain available. Custom workflow and safety controls take precedence.",
+            .codemode_stream => "Run a codemode script's finished statements while the model " ++
+                "still writes it (native engine). Applies from the next answer.",
+            // src/i18n/i18n.odin:2037 (srch_tool_note)
             .search => "What ymir's agent greps and finds with first. When it cannot run " ++
                 "here, the next one answers (fff, then ripgrep, then ymir's built-in search, " ++
-                "which always runs). Each gives the same results.",
+                "which always runs). Each gives the same results. Applies to sessions started " ++
+                "from now on",
             .session_start => "Where a new session starts: the folder where ymir was started, " ++
                 "or the project root (the first folder at or above it with a .git entry).",
             .roots_file => "The user's library roots file, in place of ~/.ymir/roots.json.",
