@@ -992,7 +992,12 @@ test "settings general: reference titles and notes of the agent, codemode and se
     defer s.deinit();
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
     try s.app.palette.fill(gpa, .{}, .{}, &.{
-        .{ .key = "driver", .type = .string, .scopes = &.{.global}, .default = .{ .string = "ymir" } },
+        .{
+            .key = "driver",
+            .type = .string,
+            .scopes = &.{.global},
+            .default = .{ .string = "ymir" },
+        },
         .{
             .key = "codemode_preferred",
             .type = .boolean,
@@ -1005,14 +1010,24 @@ test "settings general: reference titles and notes of the agent, codemode and se
             .scopes = &.{.global},
             .default = .{ .string = "on" },
         },
-        .{ .key = "search", .type = .string, .scopes = &.{.global}, .default = .{ .string = "fff" } },
+        .{
+            .key = "search",
+            .type = .string,
+            .scopes = &.{.global},
+            .default = .{ .string = "fff" },
+        },
     });
     try s.settle();
     for ([_][]const u8{
-        "\"Agent\"", "\"Start at\"", "\"Prefer codemode\"", "\"Streamed codemode\"", "\"Search with\"",
+        "\"Agent\"",
+        "\"Start at\"",
+        "\"Prefer codemode\"",
+        "\"Streamed codemode\"",
+        "\"Search with\"",
     }) |text| try testing.expect(s.shows(text));
-    try testing.expect(try s.shows_wrapped("ymir: ymir's own agent with the keys of Settings → " ++
-        "Providers. Claude Code: claude -p with your own Claude login (a subscription stays " ++
+    try testing.expect(try s.shows_wrapped("ymir: ymir's own agent with the keys of " ++
+        "Settings → Providers. Claude Code: claude -p with your own Claude login " ++
+        "(a subscription stays " ++
         "inside Claude Code); its tool asks come to ymir's approval card. Claude Code sessions " ++
         "run on the session host and are listed and reopened as other sessions; ymir's " ++
         "workers, context folds and skills do not apply to them. New sessions only"));
