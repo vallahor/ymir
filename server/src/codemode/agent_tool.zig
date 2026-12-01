@@ -668,11 +668,7 @@ fn run_script(
         .parent_call_id = call.id,
         .io = tool.io,
         .prerun = codemode.Prerun.bind(tool.prerun, call.id),
-        .gate = .{
-            .context = &policy,
-            .check = NestedPolicy.check,
-            .ended = NestedPolicy.ended,
-        },
+        .gate = policy.evaluator_gate(),
         .coordination = tool.coordination,
         .standalone_claims = tool.standalone_claims,
         .checks = tool.checks,
@@ -803,12 +799,19 @@ fn write_spill(
     return path;
 }
 
-const NestedPolicy = struct {
+/// The evaluator's policy check of a script's calls: the nested refusal of the session gate. A
+/// net handler takes the same check (nets/handlers.zig), so its refusal is the script's.
+pub const NestedPolicy = struct {
     gate: seam.Gate,
     call_id: []const u8,
     stop: *const std.atomic.Value(bool),
     approval: ?seam.ApprovalWait,
     approval_denied: bool = false,
+
+    /// The check as the evaluator takes it (`codemode.Options.gate`).
+    pub fn evaluator_gate(policy: *NestedPolicy) codemode.Gate {
+        return .{ .context = policy, .check = check, .ended = ended };
+    }
 
     fn check(
         context: *anyopaque,

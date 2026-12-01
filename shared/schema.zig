@@ -493,6 +493,16 @@ pub const in_place = struct {
         \\ written INTEGER NOT NULL DEFAULT 0, needs_trim INTEGER NOT NULL DEFAULT 0, missing_paths TEXT NOT NULL DEFAULT '[]',
         \\ missing_symbols TEXT NOT NULL DEFAULT '[]', check_stamp TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0)
     };
+    /// project.db: the runs of durable nets (server/src/nets/store.zig).
+    pub const net_run: Object = .{ .name = "net_run", .sql =
+        \\CREATE TABLE net_run (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL,
+        \\ state TEXT NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL)
+    };
+    /// project.db: the event log of each net run, `seq` from 1 with no gap.
+    pub const net_event: Object = .{ .name = "net_event", .sql =
+        \\CREATE TABLE net_event (run TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
+        \\ kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run, seq)) WITHOUT ROWID
+    };
     /// planner.db: the project's backlog (workers/backlog.zig). AUTOINCREMENT: a removed
     /// item's id is never given again.
     pub const backlog: Object = .{ .name = "backlog", .sql =
