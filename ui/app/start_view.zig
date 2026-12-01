@@ -24,18 +24,56 @@ const PALETTE_ROW = 28;
 const TAG_BYTES_MAX = 32;
 const AGE_BYTES_MAX = sidebar.TAG_BYTES_MAX;
 
+pub const BRANCH_BYTES_MAX = 128;
+pub const ERROR_BYTES_MAX = 256;
+
+/// State of the inline "Start worktree" branch prompt on the start view.
+pub const WorktreePrompt = struct {
+    open: bool = false,
+    busy: bool = false,
+    focus_next: bool = false,
+    branch_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
+    branch_len: u32 = 0,
+    error_bytes: [ERROR_BYTES_MAX]u8 = undefined,
+    error_len: u16 = 0,
+
+    pub fn branch(prompt: *const WorktreePrompt) []const u8 {
+        return std.mem.trim(u8, prompt.branch_bytes[0..prompt.branch_len], " \t\r\n");
+    }
+
+    pub fn error_text(prompt: *const WorktreePrompt) []const u8 {
+        return prompt.error_bytes[0..prompt.error_len];
+    }
+
+    pub fn set_error(prompt: *WorktreePrompt, message: []const u8) void {
+        const len = @min(message.len, ERROR_BYTES_MAX);
+        @memcpy(prompt.error_bytes[0..len], message[0..len]);
+        prompt.error_len = @intCast(len);
+        prompt.busy = false;
+    }
+
+    pub fn close(prompt: *WorktreePrompt) void {
+        prompt.open = false;
+        prompt.busy = false;
+        prompt.focus_next = false;
+        prompt.branch_len = 0;
+        prompt.error_len = 0;
+    }
+};
+
 pub const Action = union(enum) {
     none,
     model,
     access,
     start_chat,
+    start_worktree,
     /// Open the session at this index of the app's list.
     open: u32,
 };
 
 /// The start view in the composer's place, `width` wide: the project's newest sessions, the
 /// chips, then the starts.
-pub fn draw(ctx: *Context, app: *const App, width: f32) Error!Action {
+pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     std.debug.assert(ctx.metrics.unit == .pixel);
     const status: *const Status = &app.status;
     var action: Action = .none;
@@ -77,18 +115,86 @@ pub fn draw(ctx: *Context, app: *const App, width: f32) Error!Action {
     }
     ymui.row_end(ctx);
 
+    const prompt = &app.start_worktree;
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
     if (try ymui.buttons.button(ctx, @src(), "Start chat", .{
         .tag = "start_chat",
         .variant = .primary,
+        .disabled = prompt.busy,
     })) action = .start_chat;
-    // No wire method makes a worktree yet (a wire gap): the choice shows, off.
-    _ = try ymui.buttons.button(ctx, @src(), "Start worktree", .{
+    if (try ymui.buttons.button(ctx, @src(), "Start worktree", .{
         .tag = "start_worktree",
-        .disabled = true,
-    });
+        .disabled = prompt.busy,
+    })) {
+        prompt.open = !prompt.open;
+        prompt.error_len = 0;
+        prompt.focus_next = prompt.open;
+        ctx.refresh(@src());
+    }
     ymui.row_end(ctx);
+
+    if (prompt.open) {
+        if (try draw_worktree_form(ctx, prompt)) action = .start_worktree;
+    }
     return action;
+}
+
+fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
+    var submitted = false;
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .tag = "worktree_form",
+        .width = .grow,
+        .gap = .sm,
+    });
+    defer ymui.column_end(ctx);
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+    var buffer: ymui.text_input.TextBuffer = .{
+        .bytes = &prompt.branch_bytes,
+        .len = prompt.branch_len,
+    };
+    const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
+        .tag = "worktree_branch",
+        .accessible_label = "Worktree branch name",
+        .placeholder = "Branch name (e.g. feat/my-change)",
+        .enter = .submit,
+        .height = .{ .fixed = ctx.metrics.control_height(.medium) },
+        .disabled = prompt.busy,
+    });
+    if (prompt.focus_next) {
+        ctx.focus = input.id;
+        prompt.focus_next = false;
+    }
+    prompt.branch_len = buffer.len;
+    if (input.changed and !prompt.busy) prompt.error_len = 0;
+    const valid = prompt.branch().len > 0 and !prompt.busy;
+    const create_label = if (prompt.busy) "Creating…" else "Create";
+    const create_clicked = try ymui.buttons.button(ctx, @src(), create_label, .{
+        .tag = "worktree_create",
+        .variant = .primary,
+        .disabled = !valid,
+    });
+    if (try ymui.buttons.button(ctx, @src(), "Cancel", .{
+        .tag = "worktree_cancel",
+        .disabled = prompt.busy,
+    })) {
+        prompt.close();
+        ctx.refresh(@src());
+    }
+    ymui.row_end(ctx);
+    if (valid and (create_clicked or input.submitted)) {
+        prompt.busy = true;
+        prompt.error_len = 0;
+        submitted = true;
+        ctx.refresh(@src());
+    }
+    if (prompt.error_text().len > 0) {
+        _ = try ymui.label(ctx, @src(), prompt.error_text(), .{
+            .tag = "worktree_error",
+            .role = .small,
+            .color = .danger,
+        });
+    }
+    return submitted;
 }
 
 /// "Continue last" and the project's recent sessions (title, age); a click opens one. Null:

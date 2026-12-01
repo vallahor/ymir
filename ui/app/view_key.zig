@@ -24,7 +24,9 @@ pub const Toolbar = struct {
     has_files: bool,
     added: u64,
     deleted: u64,
-    controls: [5]bool,
+    controls: [6]bool,
+    tests_present: bool,
+    compact: bool,
     /// The time while Refresh spins: each frame draws its next step.
     spin_ms: u64,
 };
