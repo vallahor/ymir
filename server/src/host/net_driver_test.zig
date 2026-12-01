@@ -1,0 +1,550 @@
+//! Tests for the event-driven host `NetDriver` (`server/src/host/net_driver.zig`).
+// no reference test: rg -n "NetDriver|net_driver" server/src (new host driver, no reference route)
+const std = @import("std");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const host = @import("host.zig");
+const net_driver = @import("net_driver.zig");
+const loop_root = @import("../loop/root.zig");
+const Loop = loop_root.Loop;
+const Event = loop_root.Event;
+const FakeClock = @import("../clock.zig").FakeClock;
+const store = @import("../store/store.zig");
+const workers_db = @import("../workers/db.zig");
+const run_module = @import("../workers/run.zig");
+const nets = @import("../nets/root.zig");
+const engine = nets.engine;
+
+const TestDb = struct {
+    tmp: testing.TmpDir,
+    db: store.Db,
+
+    fn init() !TestDb {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var buffer: [256]u8 = undefined;
+        const path = try std.mem.printSentinel(
+            &buffer,
+            ".zig-cache/tmp/{s}/project.db",
+            .{&tmp.sub_path},
+            0,
+        );
+        var refusal: store.Refusal = .{};
+        return .{ .tmp = tmp, .db = try store.open(.project, path, .read_write, &refusal) };
+    }
+
+    fn deinit(self: *TestDb) void {
+        self.db.close();
+        self.tmp.cleanup();
+    }
+};
+
+const RingRecorder = struct {
+    gpa: Allocator,
+    rings: std.ArrayList([]u8) = .empty,
+
+    fn init(gpa: Allocator) RingRecorder {
+        return .{ .gpa = gpa };
+    }
+
+    fn deinit(self: *RingRecorder) void {
+        for (self.rings.items) |entry| self.gpa.free(entry);
+        self.rings.deinit(self.gpa);
+    }
+
+    fn sink(self: *RingRecorder) net_driver.RingSink {
+        return .{ .context = self, .ring_fn = record };
+    }
+
+    fn record(context: *anyopaque, project_index: u32, who: []const u8) void {
+        _ = project_index;
+        const self: *RingRecorder = @ptrCast(@alignCast(context));
+        const copy = self.gpa.dupe(u8, who) catch return;
+        self.rings.append(self.gpa, copy) catch self.gpa.free(copy);
+    }
+};
+
+const NET_TIMER =
+    \\# net timer_auto
+    \\
+    \\## Purpose
+    \\
+    \\Wait for a two-second timer, then finish.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| start | - | - |
+    \\| done | - | - |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| wait_two | start | done | timer | - |
+    \\
+    \\## Code
+    \\
+    \\```lua wait_two.run
+    \\return {seconds = 2}
+    \\```
+    \\
+    \\```lua wait_two.done
+    \\return {done = {res.at}}
+    \\```
+    \\
+;
+
+const NET_WAIT_WORKER =
+    \\# net wait_worker
+    \\
+    \\## Purpose
+    \\
+    \\Wait for a worker run and route pass vs failed.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| pending | - | - |
+    \\| passed | - | - |
+    \\| failed_out | - | - |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| await_child | pending | passed, failed_out | wait | - |
+    \\
+    \\## Code
+    \\
+    \\```lua await_child.run
+    \\return {runs = {tok.pending}}
+    \\```
+    \\
+    \\```lua await_child.done
+    \\if res.outcome == "ok" and res.ended[1] and res.ended[1].status == "pass" then
+    \\  return {passed = {res.ended[1].run}}
+    \\end
+    \\return {failed_out = {res.ended[1] and res.ended[1].status or "unknown"}}
+    \\```
+    \\
+;
+
+const NET_WORKER_OP =
+    \\# net worker_op
+    \\
+    \\## Purpose
+    \\
+    \\Settle an open worker operation once its run row reaches a terminal state.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| task | - | - |
+    \\| finished | - | - |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| do_work | task | finished | worker | - |
+    \\
+    \\## Code
+    \\
+    \\```lua do_work.run
+    \\return {task = tok.task}
+    \\```
+    \\
+    \\```lua do_work.done
+    \\return {finished = {res.status}}
+    \\```
+    \\
+;
+
+const NET_MSG =
+    \\# net notify_owner
+    \\
+    \\## Purpose
+    \\
+    \\Send a message to the owning session and finish.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| inbox | - | - |
+    \\| sent | - | - |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| tell | inbox | sent | msg | - |
+    \\
+    \\## Code
+    \\
+    \\```lua tell.run
+    \\return {to = "parent", text = tok.inbox}
+    \\```
+    \\
+    \\```lua tell.done
+    \\return {sent = {res.outcome}}
+    \\```
+    \\
+;
+
+fn start_net(
+    gpa: Allocator,
+    db: store.Db,
+    run_id: []const u8,
+    source: []const u8,
+    tokens: []const engine.StartToken,
+    owner: []const u8,
+    now_ms: i64,
+) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const started = try engine.start(
+        gpa,
+        arena_state.allocator(),
+        db,
+        run_id,
+        source,
+        tokens,
+        owner,
+        now_ms,
+    );
+    switch (started) {
+        .run => |r| {
+            var run = r;
+            run.deinit(gpa);
+        },
+        .refused => return error.NetRefused,
+        .failed => return error.NetFailed,
+    }
+}
+
+fn seed_worker_run(
+    gpa: Allocator,
+    db: store.Db,
+    id: []const u8,
+    owner: []const u8,
+    state: run_module.State,
+    report: run_module.Report,
+    now_ms: i64,
+) !void {
+    var r: run_module.Run = .{
+        .id = id,
+        .parent = owner,
+        .name = "child",
+        .state = state,
+        .report = report,
+        .created_ms = now_ms,
+        .started_ms = now_ms,
+        .ended_ms = if (state.terminal()) now_ms + 100 else 0,
+        .result = if (report == .pass) "ok" else "failed",
+    };
+    try workers_db.run_put(db, gpa, &r, owner, null);
+}
+
+test "net_driver: timer transition fires automatically when deadline elapses" {
+    const gpa = testing.allocator;
+    var test_db = try TestDb.init();
+    defer test_db.deinit();
+
+    var fake: FakeClock = .{ .monotonic = 1_000 * std.time.ns_per_ms, .wall = 10_000 };
+    var loop = try Loop.init(gpa, testing.io, fake.clock(), .{});
+    defer loop.deinit();
+
+    var recorder = RingRecorder.init(gpa);
+    defer recorder.deinit();
+
+    const timer_token = host.token(.net_timer, 0, 0, 0);
+    var driver = net_driver.Driver.init(
+        gpa,
+        testing.io,
+        &loop,
+        fake.clock(),
+        timer_token,
+        recorder.sink(),
+    );
+    defer driver.deinit();
+
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_timer_1",
+        NET_TIMER,
+        &.{.{ .place = "start", .token = "1" }},
+        "sess_owner",
+        fake.wall,
+    );
+
+    const projects = [_]net_driver.ProjectDb{.{ .index = 0, .db = test_db.db }};
+    const initial = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 0), initial.settled);
+    try testing.expectEqual(@as(?i64, 12_000), initial.earliest_deadline_ms);
+    try testing.expect(driver.timer_id != null);
+    try testing.expectEqual(@as(?i64, 12_000), driver.armed_deadline_ms);
+
+    // Before deadline: loop emits no timer event and net stays running.
+    var events: [8]Event = undefined;
+    fake.advance_ns(1_000 * std.time.ns_per_ms);
+    const early = try loop.wait(&events, 0);
+    try testing.expectEqual(@as(usize, 0), early.len);
+
+    // At deadline: loop emits the armed `.net_timer` event without any manual net{drive=...}.
+    fake.advance_ns(1_000 * std.time.ns_per_ms);
+    const ready = try loop.wait(&events, 0);
+    try testing.expectEqual(@as(usize, 1), ready.len);
+    try testing.expectEqual(timer_token, ready[0].token);
+
+    const after = driver.on_timer_projects(&projects);
+    try testing.expectEqual(@as(u32, 1), after.settled);
+    try testing.expectEqual(@as(u32, 1), after.finished);
+    try testing.expectEqual(@as(?i64, null), after.earliest_deadline_ms);
+    try testing.expectEqual(@as(?Loop.TimerId, null), driver.timer_id);
+
+    var recovered = try engine.recover(gpa, test_db.db, "nr_timer_1");
+    defer recovered.deinit(gpa);
+    try testing.expectEqual(nets.store.RunState.ended, recovered.state);
+    try testing.expectEqual(@as(usize, 0), recovered.ops.items.len);
+
+    // Owning session received completion notice mail and a bell ring.
+    const mail = try workers_db.mail_take(test_db.db, gpa, "sess_owner", 8);
+    defer {
+        for (mail) |*m| m.deinit(gpa);
+        gpa.free(mail);
+    }
+    try testing.expectEqual(@as(usize, 1), mail.len);
+    try testing.expectEqual(workers_db.MailKind.notice, mail[0].event_kind);
+    try testing.expectEqualStrings("ymir", mail[0].sender);
+    try testing.expect(std.mem.indexOf(u8, mail[0].text, "nr_timer_1") != null);
+    try testing.expect(recorder.rings.items.len >= 1);
+    try testing.expectEqualStrings("sess_owner", recorder.rings.items[0]);
+}
+
+test "net_driver: worker-wait transition fires automatically on done and failed" {
+    const gpa = testing.allocator;
+    var test_db = try TestDb.init();
+    defer test_db.deinit();
+
+    var fake: FakeClock = .{ .monotonic = 0, .wall = 20_000 };
+    var loop = try Loop.init(gpa, testing.io, fake.clock(), .{});
+    defer loop.deinit();
+
+    var recorder = RingRecorder.init(gpa);
+    defer recorder.deinit();
+
+    var driver = net_driver.Driver.init(
+        gpa,
+        testing.io,
+        &loop,
+        fake.clock(),
+        host.token(.net_timer, 0, 0, 0),
+        recorder.sink(),
+    );
+    defer driver.deinit();
+
+    // Case 1: watched worker transitions from running -> done (pass).
+    try seed_worker_run(gpa, test_db.db, "yw_child_ok", "sess_w", .running, .none, fake.wall);
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_wait_ok",
+        NET_WAIT_WORKER,
+        &.{.{ .place = "pending", .token = "\"yw_child_ok\"" }},
+        "sess_w",
+        fake.wall,
+    );
+
+    const projects = [_]net_driver.ProjectDb{.{ .index = 0, .db = test_db.db }};
+    const first = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 0), first.settled);
+    try testing.expectEqual(@as(?Loop.TimerId, null), driver.timer_id);
+
+    try seed_worker_run(gpa, test_db.db, "yw_child_ok", "sess_w", .done, .pass, fake.wall);
+    const second = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 1), second.settled);
+    try testing.expectEqual(@as(u32, 1), second.finished);
+
+    var ok_run = try engine.recover(gpa, test_db.db, "nr_wait_ok");
+    defer ok_run.deinit(gpa);
+    try testing.expectEqual(nets.store.RunState.ended, ok_run.state);
+    try testing.expectEqual(@as(usize, 1), ok_run.tokens.items.len);
+    try testing.expectEqualStrings(
+        "passed",
+        ok_run.net.places[@backingInt(ok_run.tokens.items[0].place)].name,
+    );
+
+    // Case 2: watched worker transitions from running -> failed.
+    try seed_worker_run(gpa, test_db.db, "yw_child_fail", "sess_w", .running, .none, fake.wall);
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_wait_fail",
+        NET_WAIT_WORKER,
+        &.{.{ .place = "pending", .token = "\"yw_child_fail\"" }},
+        "sess_w",
+        fake.wall,
+    );
+    _ = driver.drive_and_rearm(&projects);
+
+    try seed_worker_run(gpa, test_db.db, "yw_child_fail", "sess_w", .failed, .none, fake.wall);
+    const third = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 1), third.settled);
+    try testing.expectEqual(@as(u32, 1), third.finished);
+
+    var fail_run = try engine.recover(gpa, test_db.db, "nr_wait_fail");
+    defer fail_run.deinit(gpa);
+    try testing.expectEqual(nets.store.RunState.ended, fail_run.state);
+    try testing.expectEqual(@as(usize, 1), fail_run.tokens.items.len);
+    try testing.expectEqualStrings(
+        "failed_out",
+        fail_run.net.places[@backingInt(fail_run.tokens.items[0].place)].name,
+    );
+}
+
+test "net_driver: worker op and msg op settle automatically and wake owner" {
+    const gpa = testing.allocator;
+    var test_db = try TestDb.init();
+    defer test_db.deinit();
+
+    var fake: FakeClock = .{ .monotonic = 0, .wall = 30_000 };
+    var loop = try Loop.init(gpa, testing.io, fake.clock(), .{});
+    defer loop.deinit();
+
+    var recorder = RingRecorder.init(gpa);
+    defer recorder.deinit();
+
+    var driver = net_driver.Driver.init(
+        gpa,
+        testing.io,
+        &loop,
+        fake.clock(),
+        host.token(.net_timer, 0, 0, 0),
+        recorder.sink(),
+    );
+    defer driver.deinit();
+
+    const projects = [_]net_driver.ProjectDb{.{ .index = 0, .db = test_db.db }};
+
+    // Worker op settles when its deterministic request run id finishes.
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_wop",
+        NET_WORKER_OP,
+        &.{.{ .place = "task", .token = "\"build\"" }},
+        "sess_m",
+        fake.wall,
+    );
+    _ = driver.drive_and_rearm(&projects);
+
+    var id_buf: [19]u8 = undefined;
+    const expected_run_id = run_module.request_run_id(&id_buf, "sess_m", "nr_wop.1");
+    try seed_worker_run(gpa, test_db.db, expected_run_id, "sess_m", .done, .pass, fake.wall);
+
+    const w_stats = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 1), w_stats.settled);
+    try testing.expectEqual(@as(u32, 1), w_stats.finished);
+
+    var w_run = try engine.recover(gpa, test_db.db, "nr_wop");
+    defer w_run.deinit(gpa);
+    try testing.expectEqual(nets.store.RunState.ended, w_run.state);
+
+    // Msg op delivers mail to owner and rings the bell.
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_msg",
+        NET_MSG,
+        &.{.{ .place = "inbox", .token = "\"hello from net\"" }},
+        "sess_m",
+        fake.wall,
+    );
+    const m_stats = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 1), m_stats.settled);
+    try testing.expectEqual(@as(u32, 1), m_stats.finished);
+
+    const mail = try workers_db.mail_take(test_db.db, gpa, "sess_m", 16);
+    defer {
+        for (mail) |*m| m.deinit(gpa);
+        gpa.free(mail);
+    }
+    var saw_msg = false;
+    for (mail) |m| {
+        if (std.mem.eql(u8, m.text, "hello from net")) saw_msg = true;
+    }
+    try testing.expect(saw_msg);
+    try testing.expect(recorder.rings.items.len >= 2);
+}
+
+test "net_driver: idempotent under repeated wakes, single-flight guard, and clean shutdown" {
+    const gpa = testing.allocator;
+    var test_db = try TestDb.init();
+    defer test_db.deinit();
+
+    var fake: FakeClock = .{ .monotonic = 0, .wall = 40_000 };
+    var loop = try Loop.init(gpa, testing.io, fake.clock(), .{});
+    defer loop.deinit();
+
+    var driver = net_driver.Driver.init(
+        gpa,
+        testing.io,
+        &loop,
+        fake.clock(),
+        host.token(.net_timer, 0, 0, 0),
+        null,
+    );
+    defer driver.deinit();
+
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_guard",
+        NET_TIMER,
+        &.{.{ .place = "start", .token = "1" }},
+        "sess_g",
+        fake.wall,
+    );
+
+    const projects = [_]net_driver.ProjectDb{.{ .index = 0, .db = test_db.db }};
+    _ = driver.drive_and_rearm(&projects);
+    const first_timer = driver.timer_id;
+    try testing.expect(first_timer != null);
+
+    var r1 = try engine.recover(gpa, test_db.db, "nr_guard");
+    const seq_before = r1.seq;
+    r1.deinit(gpa);
+
+    // Repeated wake before deadline is idempotent and keeps the same armed timer.
+    const repeat = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 0), repeat.settled);
+    try testing.expectEqual(first_timer, driver.timer_id);
+
+    var r2 = try engine.recover(gpa, test_db.db, "nr_guard");
+    try testing.expectEqual(seq_before, r2.seq);
+    r2.deinit(gpa);
+
+    // Single-flight guard blocks re-entrant drive for the same run ID even past deadline.
+    fake.advance_ns(5_000 * std.time.ns_per_ms);
+    const guard_key = try gpa.dupe(u8, "nr_guard");
+    try driver.in_flight.put(gpa, guard_key, {});
+    const guarded = driver.drive_run(test_db.db, 0, "nr_guard");
+    try testing.expectEqual(@as(u32, 0), guarded.settled);
+    if (driver.in_flight.fetchRemove("nr_guard")) |kv| gpa.free(kv.key);
+
+    // Clean shutdown cancels pending timer; advancing clock emits zero events.
+    driver.stop();
+    try testing.expectEqual(@as(?Loop.TimerId, null), driver.timer_id);
+    try testing.expectEqual(@as(?i64, null), driver.armed_deadline_ms);
+
+    var events: [8]Event = undefined;
+    fake.advance_ns(10_000 * std.time.ns_per_ms);
+    const after_stop = try loop.wait(&events, 0);
+    try testing.expectEqual(@as(usize, 0), after_stop.len);
+}

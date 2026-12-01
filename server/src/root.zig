@@ -162,6 +162,7 @@ pub const host = struct {
     pub const serve = @import("host/serve.zig");
     pub const session_index = @import("host/session_index.zig");
     pub const gui_ops = @import("host/gui_ops.zig");
+    pub const net_driver = @import("host/net_driver.zig");
 };
 
 test {
@@ -193,6 +194,8 @@ test {
     _ = host.serve;
     _ = host.work;
     _ = host.gui_ops;
+    _ = host.net_driver;
+    _ = @import("host/net_driver_test.zig");
     _ = wire.codec;
     _ = wire.document;
     _ = wire.members;
