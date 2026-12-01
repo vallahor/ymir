@@ -191,8 +191,8 @@ pub const Action = union(enum) {
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
-pub const Surface = enum(u8) { diff, files, plan, nets, pulls };
-pub const LauncherChoice = enum(u8) { diff, files, plan, nets, pulls, terminal };
+pub const Surface = enum(u8) { diff, git, files, plan, nets, pulls };
+pub const LauncherChoice = enum(u8) { diff, git, files, plan, nets, pulls, terminal };
 const TerminalTabs = @import("TerminalTabs.zig");
 
 /// Optional inline staging action requested from a file row in `DiffView`.
@@ -441,6 +441,7 @@ pub const DiffView = struct {
     loading: bool = false,
     wants_refresh: bool = false,
     surface: Surface = .diff,
+    git_is_jj: bool = false,
     launcher_choice: ?LauncherChoice = null,
     terminal_requested: bool = false,
     pull_tab: ?@import("github.zig").Number = null,
@@ -1181,6 +1182,7 @@ pub fn panel_strip(
     const base = try tab_begin(ctx, sizes, .panel_tab, .{ .top = .xs, .bottom = .tab_gap });
     const icon: Icon = switch (view.surface) {
         .diff => .file_diff,
+        .git => .git_branch,
         .files => .folder,
         .plan => .list_todo,
         .pulls => .git_pull_request,
@@ -1195,6 +1197,7 @@ pub fn panel_strip(
     try space(ctx, @src(), sizes.tab_gap);
     const title = switch (view.surface) {
         .diff => "Diff",
+        .git => if (view.git_is_jj) "jj" else "Git",
         .files => "Files",
         .plan => "Plan",
         .pulls => "Pull requests",
@@ -1345,6 +1348,16 @@ fn view_launcher(
         .icon = .file_diff,
         .selected = view.launcher_choice == .diff,
     });
+    const git_picked = try ymui.component.menu_item(ctx, @src(), "Git", "G", .{
+        .tag = "view_git",
+        .icon = .git_branch,
+        .selected = view.launcher_choice == .git,
+    });
+    if (git_picked) {
+        view.surface = .git;
+        view.launcher = .closed;
+        ctx.refresh(@src());
+    }
     const files_picked = try ymui.list_item(ctx, @src(), "Files", .{
         .tag = "view_files",
         .icon = .folder,
@@ -1404,7 +1417,9 @@ fn view_launcher(
                 ctx.refresh(@src());
             }
         }
-        if (picked or files_picked or plan_picked or nets_picked or pulls_picked) tabs.selected = null;
+        if (picked or git_picked or files_picked or plan_picked or nets_picked or pulls_picked) {
+            tabs.selected = null;
+        }
     }
     const names = .{ "Image", "/btw" };
     const icons = .{ .file, .message_square };

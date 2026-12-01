@@ -204,3 +204,79 @@ test "start view: Start worktree opens the branch form and submits start_worktre
     try screen.settle();
     try testing.expect(ctx.find_tag("worktree_form") == null);
 }
+
+// reference: src/gui/app_layout.odin:965
+test "start view: first run with no providers shows setup prompt and opens Settings Providers" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    screen.app.palette.providers.loaded = true;
+    screen.app.palette.providers.claude.known = true;
+    try screen.settle();
+    try testing.expect(screen.has("No model provider is set up yet"));
+    try testing.expect(ctx.find_tag("first_setup") != null);
+    try screen.t.click_tag(ctx, "first_setup");
+    try screen.settle();
+    try testing.expect(screen.app.settings_window.shown);
+    try testing.expectEqual(.providers, screen.app.settings_window.schema_page.?);
+}
+
+// reference: src/gui/app_surfaces.odin:206
+test "app git wiring: launcher opens Git panel, forwards keys, dispatches actions, keeps state" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    const app = &screen.app;
+    const diff_view = @import("diff_view.zig");
+    const git_panel = @import("git_panel.zig");
+
+    try app.switch_session("sess-a", .existing);
+    app.git.set_branch("feat", false, 0, 0, false);
+    try app.git.set_files(&.{
+        .{ .path = "a.txt", .status = .modified, .working = true },
+    });
+    try screen.settle();
+
+    // Open "+" launcher and select Git ("G").
+    try screen.t.click_tag(ctx, "center_plus");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("view_git") != null);
+    try screen.t.click_tag(ctx, "view_git");
+    try screen.settle();
+    try testing.expectEqual(diff_view.Surface.git, app.diff.surface);
+    try testing.expect(screen.has("Ask the agent"));
+
+    // Keyboard forwarding in focused right pane switches Git tabs (digit '4' -> commits).
+    app.focus = .diff_view;
+    ctx.focus = .none;
+    try screen.t.write_text("4");
+    try screen.settle();
+    try testing.expectEqual(git_panel.Tab.commits, app.git.tab);
+
+    // Digit '2' -> files tab, Space stages the cursor file and exposes pending action.
+    try screen.t.write_text("2");
+    try screen.settle();
+    try testing.expectEqual(git_panel.Tab.files, app.git.tab);
+    try screen.t.write_text(" ");
+    try screen.settle();
+    const staged = app.take_git_action();
+    try testing.expect(staged != null);
+    try testing.expectEqualStrings("a.txt", staged.?.stage_file);
+
+    // Session switch saves and restores surface, git_keep tab, and diff_keep pick.
+    try screen.t.write_text("4");
+    try screen.settle();
+    app.diff.pick = .uncommitted;
+    try app.switch_session("sess-b", .existing);
+    try testing.expectEqual(diff_view.Surface.diff, app.diff.surface);
+    try testing.expectEqual(git_panel.Tab.status, app.git.tab);
+    app.diff.pick = .all;
+
+    // Return to sess-a restores Git surface, Commits tab, and Uncommitted diff pick.
+    try app.switch_session("sess-a", .existing);
+    try testing.expectEqual(diff_view.Surface.git, app.diff.surface);
+    try testing.expectEqual(git_panel.Tab.commits, app.git.tab);
+    try testing.expectEqual(diff_view.Pick.uncommitted, app.diff.pick);
+}

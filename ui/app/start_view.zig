@@ -9,6 +9,7 @@ const ymui = @import("ymui");
 const status_file = @import("status.zig");
 const App = @import("app.zig").App;
 const sidebar = @import("sidebar.zig");
+const timeline_layout = @import("timeline_layout.zig");
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
@@ -67,6 +68,7 @@ pub const Action = union(enum) {
     access,
     start_chat,
     start_worktree,
+    setup_provider,
     /// Open the session at this index of the app's list.
     open: u32,
 };
@@ -88,6 +90,9 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     defer ymui.column_end(ctx);
 
     if (try draw_recent(ctx, app)) |index| action = .{ .open = index };
+    if (app.session_count() == 0 and app.palette.providers.providers_none()) {
+        if (try timeline_layout.draw_first_run(ctx)) action = .setup_provider;
+    }
 
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;

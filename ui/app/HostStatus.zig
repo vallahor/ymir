@@ -122,3 +122,47 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
         else => {},
     }
 }
+
+// reference: src/gui/app_host_restart.odin:31
+test "host status: stale strip requires confirm click before requesting restart" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 400 }, 1));
+    defer t.deinit();
+
+    var status: HostStatus = .{ .state = .stale };
+    const Screen = struct {
+        status: *HostStatus,
+        pub fn run(self: *@This(), c: *ymui.Context) ymui.context.Error!void {
+            try self.status.draw(c);
+        }
+    };
+    var screen: Screen = .{ .status = &status };
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(
+        std.mem.find(u8, t.recorded(), "The session host runs an older build of Ymir") != null,
+    );
+    try testing.expect(std.mem.find(u8, t.recorded(), "Restart host") != null);
+    try testing.expectEqual(Action.none, status.action);
+
+    // First click asks for confirmation without restarting yet.
+    try t.click_tag(ctx, "host_restart");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(status.confirm);
+    try testing.expectEqual(Action.none, status.action);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Restart: its sessions reconnect") != null);
+
+    // Second click confirms and emits the restart action.
+    try t.click_tag(ctx, "host_restart");
+    _ = try t.settle(ctx, &screen);
+    try testing.expectEqual(Action.restart, status.action);
+    try testing.expect(!status.confirm);
+
+    // Stopping state shows restarting title with no button.
+    status.state = .stopping;
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Restarting host…") != null);
+    try testing.expect(ctx.find_tag("host_restart") == null);
+}
