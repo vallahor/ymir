@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const sqlite = @import("sqlite");
 const thinking = @import("../agent/thinking.zig");
+const descriptor = @import("descriptor.zig");
 
 /// Maximum credential slots held in one pool database.
 pub const SLOTS_MAX: u32 = 256;
@@ -30,6 +31,10 @@ pub const SECRET_BYTES_MAX: u32 = 8192;
 pub const ERROR_BYTES_MAX: u32 = 512;
 /// Maximum ordered failover targets per policy scope.
 pub const FAILOVER_TARGETS_MAX: u32 = 32;
+/// Maximum total failover rule rows stored in one pool database.
+pub const FAILOVER_RULES_MAX: u32 = 512;
+/// Maximum keys imported per provider from env variables.
+pub const IMPORT_KEYS_MAX: u32 = 32;
 /// Maximum allowed target rules in a Settings safety cap.
 pub const ALLOWED_TARGETS_MAX: u32 = 64;
 /// Maximum provider entries in a simple provider fallback chain.
@@ -306,7 +311,54 @@ pub const SafetyCap = struct {
     require_allowlist: bool = false,
     /// Optional list of permitted batch names; empty allows any batch matched by rules.
     allowed_batches: []const []const u8 = &.{},
+    /// Whether failover may cross to a different provider than requested.
+    allow_provider_escalation: bool = false,
+    /// Whether failover may escalate to a higher model tier than requested.
+    allow_cross_tier_model_escalation: bool = false,
 };
+
+/// Masked metadata view of a credential slot; never carries raw secrets.
+pub const SlotSummary = struct {
+    id: []const u8,
+    provider: []const u8,
+    kind: SlotKind,
+    batch: []const u8,
+    priority: i32,
+    enabled: bool,
+    active_leases: i64,
+    cooldown_until_ms: i64,
+    auth_failed: bool,
+    last_error: []const u8,
+    credential_hint: []const u8,
+};
+
+/// One persisted failover rule row ordered by `(scope_kind, scope_key, priority)`.
+pub const FailoverRuleRow = struct {
+    scope_kind: FailoverScopeKind,
+    scope_key: []const u8,
+    priority: i32,
+    provider: []const u8,
+    model: []const u8,
+    effort: thinking.Level,
+    batch: []const u8,
+    slot_id: []const u8,
+};
+
+/// Produces a safe display hint without exposing raw credentials.
+pub fn mask_credential_hint(
+    arena: Allocator,
+    kind: SlotKind,
+    secret_ref: []const u8,
+) Allocator.Error![]const u8 {
+    return switch (kind) {
+        .oauth_sub => arena.dupe(u8, "oauth"),
+        .cli_profile => arena.dupe(u8, "cli"),
+        .api_key => if (secret_ref.len > 4)
+            std.fmt.allocPrint(arena, "...{s}", .{secret_ref[secret_ref.len - 4 ..]})
+        else
+            arena.dupe(u8, "****"),
+    };
+}
 
 /// Named routing profile defined in Settings so Nets select profiles without naming raw keys.
 pub const NamedProfile = struct {
@@ -538,6 +590,15 @@ const CREATE_FAILOVER_TABLE_SQL: [:0]const u8 =
     \\ PRIMARY KEY (scope_kind, scope_key, ord))
 ;
 
+const CREATE_SETTINGS_TABLE_SQL: [:0]const u8 =
+    \\CREATE TABLE IF NOT EXISTS credential_settings (
+    \\ id INTEGER PRIMARY KEY CHECK(id = 1),
+    \\ max_effort TEXT NOT NULL
+    \\   CHECK(max_effort IN ('adaptive','off','low','medium','high','xhigh')),
+    \\ allow_provider_escalation INTEGER NOT NULL DEFAULT 0,
+    \\ allow_cross_tier_model_escalation INTEGER NOT NULL DEFAULT 0)
+;
+
 const SLOT_SELECT_COLS =
     "id, provider, kind, batch, label, secret_ref, priority, enabled, auth_failed, " ++
     "cooldown_until_ms, window_exhausted_until_ms, last_used_ms, active_leases, last_error";
@@ -619,6 +680,195 @@ pub const CredentialPool = struct {
         defer stmt.finalize();
         try stmt.bind_text(1, slot_id);
         _ = try stmt.step();
+    }
+
+    /// Removes one slot by id and reports whether a row was deleted.
+    pub fn remove_slot_checked(pool: *CredentialPool, slot_id: []const u8) Error!bool {
+        if (slot_id.len == 0 or slot_id.len > ID_BYTES_MAX) return error.InvalidSlot;
+        var stmt = try pool.db.prepare("DELETE FROM credential_slot WHERE id = ?");
+        defer stmt.finalize();
+        try stmt.bind_text(1, slot_id);
+        _ = try stmt.step();
+        return pool.db.changes() > 0;
+    }
+
+    /// Loads the persisted `SafetyCap` from `credential_settings`, or returns defaults.
+    pub fn load_safety_cap(pool: *CredentialPool) Error!SafetyCap {
+        var stmt = try pool.db.prepare(
+            "SELECT max_effort, allow_provider_escalation, " ++
+                "allow_cross_tier_model_escalation FROM credential_settings WHERE id = 1",
+        );
+        defer stmt.finalize();
+        if (!try stmt.step()) return .{};
+        const max_effort = std.meta.stringToEnum(thinking.Level, stmt.column_text(0)) orelse
+            return error.CorruptEnum;
+        return .{
+            .max_effort = max_effort,
+            .allow_provider_escalation = stmt.column_int(1) != 0,
+            .allow_cross_tier_model_escalation = stmt.column_int(2) != 0,
+        };
+    }
+
+    /// Persists the `SafetyCap` fields into `credential_settings`.
+    pub fn save_safety_cap(pool: *CredentialPool, cap: SafetyCap) Error!void {
+        var stmt = try pool.db.prepare(
+            "INSERT INTO credential_settings " ++
+                "(id, max_effort, allow_provider_escalation, allow_cross_tier_model_escalation) " ++
+                "VALUES (1, ?, ?, ?) " ++
+                "ON CONFLICT(id) DO UPDATE SET " ++
+                "max_effort = excluded.max_effort, " ++
+                "allow_provider_escalation = excluded.allow_provider_escalation, " ++
+                "allow_cross_tier_model_escalation = excluded.allow_cross_tier_model_escalation",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, @tagName(cap.max_effort));
+        try stmt.bind_int(2, @intFromBool(cap.allow_provider_escalation));
+        try stmt.bind_int(3, @intFromBool(cap.allow_cross_tier_model_escalation));
+        _ = try stmt.step();
+    }
+
+    /// Lists all slots as masked `SlotSummary` items owned by `arena`; never exposes raw secrets.
+    pub fn list_slot_summaries(
+        pool: *CredentialPool,
+        arena: Allocator,
+    ) Error![]SlotSummary {
+        var list: std.ArrayList(SlotSummary) = .empty;
+        var stmt = try pool.db.prepare(
+            "SELECT " ++ SLOT_SELECT_COLS ++
+                " FROM credential_slot ORDER BY provider ASC, priority ASC, id ASC",
+        );
+        defer stmt.finalize();
+        var count: u32 = 0;
+        while (try stmt.step()) : (count += 1) {
+            if (count >= SLOTS_MAX) break;
+            const kind = SlotKind.parse(stmt.column_text(2)) orelse return error.CorruptEnum;
+            const secret_ref = stmt.column_text(5);
+            const cooldown = @max(stmt.column_int(9), stmt.column_int(10));
+            try list.append(arena, .{
+                .id = try arena.dupe(u8, stmt.column_text(0)),
+                .provider = try arena.dupe(u8, stmt.column_text(1)),
+                .kind = kind,
+                .batch = try arena.dupe(u8, stmt.column_text(3)),
+                .priority = @intCast(stmt.column_int(6)),
+                .enabled = stmt.column_int(7) != 0,
+                .active_leases = stmt.column_int(12),
+                .cooldown_until_ms = cooldown,
+                .auth_failed = stmt.column_int(8) != 0,
+                .last_error = try arena.dupe(u8, stmt.column_text(13)),
+                .credential_hint = try mask_credential_hint(arena, kind, secret_ref),
+            });
+        }
+        return try list.toOwnedSlice(arena);
+    }
+
+    /// Lists all persisted failover rules owned by `arena`.
+    pub fn list_failover_rules(
+        pool: *CredentialPool,
+        arena: Allocator,
+    ) Error![]FailoverRuleRow {
+        var list: std.ArrayList(FailoverRuleRow) = .empty;
+        var stmt = try pool.db.prepare(
+            "SELECT scope_kind, scope_key, ord, provider, model, effort, batch, slot_id " ++
+                "FROM credential_failover ORDER BY scope_kind ASC, scope_key ASC, ord ASC",
+        );
+        defer stmt.finalize();
+        var count: u32 = 0;
+        while (try stmt.step()) : (count += 1) {
+            if (count >= FAILOVER_RULES_MAX) break;
+            const scope_kind = FailoverScopeKind.parse(stmt.column_text(0)) orelse
+                return error.CorruptEnum;
+            const effort = std.meta.stringToEnum(thinking.Level, stmt.column_text(5)) orelse
+                return error.CorruptEnum;
+            try list.append(arena, .{
+                .scope_kind = scope_kind,
+                .scope_key = try arena.dupe(u8, stmt.column_text(1)),
+                .priority = @intCast(stmt.column_int(2)),
+                .provider = try arena.dupe(u8, stmt.column_text(3)),
+                .model = try arena.dupe(u8, stmt.column_text(4)),
+                .effort = effort,
+                .batch = try arena.dupe(u8, stmt.column_text(6)),
+                .slot_id = try arena.dupe(u8, stmt.column_text(7)),
+            });
+        }
+        return try list.toOwnedSlice(arena);
+    }
+
+    /// Inserts or updates a single failover rule at `(scope_kind, scope_key, priority)`.
+    pub fn upsert_failover_rule(
+        pool: *CredentialPool,
+        scope_kind: FailoverScopeKind,
+        scope_key: []const u8,
+        priority: i32,
+        target: FailoverTarget,
+    ) Error!void {
+        if (scope_key.len == 0 or scope_key.len > ID_BYTES_MAX or priority < 0) {
+            return error.InvalidPolicy;
+        }
+        try validate_failover_target(target);
+        try pool.db.begin_immediate();
+        errdefer pool.db.rollback();
+
+        if (!try failover_rule_exists(pool.db, scope_kind, scope_key, priority)) {
+            const total = try count_failover_rules(pool.db);
+            if (total >= FAILOVER_RULES_MAX) return error.TooManyTargets;
+        }
+        var stmt = try pool.db.prepare(
+            "INSERT INTO credential_failover " ++
+                "(scope_kind, scope_key, ord, provider, model, effort, batch, slot_id) " ++
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " ++
+                "ON CONFLICT(scope_kind, scope_key, ord) DO UPDATE SET " ++
+                "provider = excluded.provider, " ++
+                "model = excluded.model, " ++
+                "effort = excluded.effort, " ++
+                "batch = excluded.batch, " ++
+                "slot_id = excluded.slot_id",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, scope_kind.name());
+        try stmt.bind_text(2, scope_key);
+        try stmt.bind_int(3, priority);
+        try stmt.bind_text(4, target.provider);
+        try stmt.bind_text(5, target.model);
+        try stmt.bind_text(6, @tagName(target.effort));
+        try stmt.bind_text(7, target.batch);
+        try stmt.bind_text(8, target.slot_id);
+        _ = try stmt.step();
+        try pool.db.commit();
+    }
+
+    /// Removes one failover rule by `(scope_kind, scope_key, priority)`.
+    pub fn remove_failover(
+        pool: *CredentialPool,
+        scope_kind: FailoverScopeKind,
+        scope_key: []const u8,
+        priority: i32,
+    ) Error!bool {
+        if (scope_key.len == 0 or scope_key.len > ID_BYTES_MAX or priority < 0) {
+            return error.InvalidPolicy;
+        }
+        var stmt = try pool.db.prepare(
+            "DELETE FROM credential_failover " ++
+                "WHERE scope_kind = ? AND scope_key = ? AND ord = ?",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, scope_kind.name());
+        try stmt.bind_text(2, scope_key);
+        try stmt.bind_int(3, priority);
+        _ = try stmt.step();
+        return pool.db.changes() > 0;
+    }
+
+    /// Imports built-in provider API keys from `env` into `pool` (single, `_KEYS`, `_KEY_N`).
+    pub fn import_from_env(
+        pool: *CredentialPool,
+        env: *const std.process.Environ.Map,
+    ) Error!u32 {
+        var total: u32 = 0;
+        for (descriptor.BUILT_IN) |desc| {
+            if (desc.key_env.len == 0) continue;
+            total += try import_provider_env(pool, env, desc.id, desc.key_env);
+        }
+        return total;
     }
 
     /// Enables or disables one slot by id.
@@ -1312,6 +1562,7 @@ pub fn init_schema(db: sqlite.Db) sqlite.Error!void {
     try db.exec(CREATE_SLOT_PROVIDER_IDX_SQL);
     try db.exec(CREATE_SLOT_BATCH_IDX_SQL);
     try db.exec(CREATE_FAILOVER_TABLE_SQL);
+    try db.exec(CREATE_SETTINGS_TABLE_SQL);
 }
 
 fn ensure_slot_columns(db: sqlite.Db) sqlite.Error!void {
@@ -1371,6 +1622,136 @@ fn count_slots(db: sqlite.Db) sqlite.Error!u32 {
     assert(has_row);
     const total = stmt.column_int(0);
     return if (total <= 0) 0 else @intCast(total);
+}
+
+fn failover_rule_exists(
+    db: sqlite.Db,
+    scope_kind: FailoverScopeKind,
+    scope_key: []const u8,
+    priority: i32,
+) sqlite.Error!bool {
+    var stmt = try db.prepare(
+        "SELECT 1 FROM credential_failover WHERE scope_kind = ? AND scope_key = ? AND ord = ?",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, scope_kind.name());
+    try stmt.bind_text(2, scope_key);
+    try stmt.bind_int(3, priority);
+    return try stmt.step();
+}
+
+fn count_failover_rules(db: sqlite.Db) sqlite.Error!u32 {
+    var stmt = try db.prepare("SELECT COUNT(*) FROM credential_failover");
+    defer stmt.finalize();
+    const has_row = try stmt.step();
+    assert(has_row);
+    const total = stmt.column_int(0);
+    return if (total <= 0) 0 else @intCast(total);
+}
+
+fn import_provider_env(
+    pool: *CredentialPool,
+    env: *const std.process.Environ.Map,
+    provider: []const u8,
+    key_env: []const u8,
+) Error!u32 {
+    var seen: [IMPORT_KEYS_MAX][]const u8 = undefined;
+    var seen_len: usize = 0;
+    var imported: u32 = 0;
+    var id_buf: [ID_BYTES_MAX]u8 = undefined;
+    var label_buf: [LABEL_BYTES_MAX]u8 = undefined;
+    var name_buf: [128]u8 = undefined;
+
+    if (env.get(key_env)) |raw| {
+        const key = std.mem.trim(u8, raw, " \t\r\n");
+        if (valid_env_secret(key)) {
+            const slot_id = std.fmt.bufPrint(&id_buf, "{s}:default", .{provider}) catch
+                return error.KeyTooLong;
+            try pool.upsert_slot(.{
+                .id = slot_id,
+                .provider = provider,
+                .kind = .api_key,
+                .label = "default",
+                .secret_ref = key,
+                .priority = @intCast(imported),
+            });
+            seen[seen_len] = key;
+            seen_len += 1;
+            imported += 1;
+        }
+    }
+
+    const multi_name = std.fmt.bufPrint(&name_buf, "{s}S", .{key_env}) catch
+        return error.KeyTooLong;
+    if (env.get(multi_name)) |raw| {
+        var it = std.mem.splitScalar(u8, raw, ',');
+        var idx: u32 = 1;
+        while (it.next()) |part| : (idx += 1) {
+            if (seen_len >= IMPORT_KEYS_MAX) break;
+            const key = std.mem.trim(u8, part, " \t\r\n");
+            if (!valid_env_secret(key)) continue;
+            if (slice_contains_secret(seen[0..seen_len], key)) continue;
+            const slot_id = std.fmt.bufPrint(&id_buf, "{s}:key-{d}", .{ provider, idx }) catch
+                return error.KeyTooLong;
+            const label = std.fmt.bufPrint(&label_buf, "key-{d}", .{idx}) catch
+                return error.KeyTooLong;
+            try pool.upsert_slot(.{
+                .id = slot_id,
+                .provider = provider,
+                .kind = .api_key,
+                .label = label,
+                .secret_ref = key,
+                .priority = @intCast(imported),
+            });
+            seen[seen_len] = key;
+            seen_len += 1;
+            imported += 1;
+        }
+    }
+
+    var idx: u32 = 1;
+    while (idx <= IMPORT_KEYS_MAX) : (idx += 1) {
+        if (seen_len >= IMPORT_KEYS_MAX) break;
+        const env_name = std.fmt.bufPrint(&name_buf, "{s}_{d}", .{ key_env, idx }) catch
+            return error.KeyTooLong;
+        const raw = env.get(env_name) orelse continue;
+        const key = std.mem.trim(u8, raw, " \t\r\n");
+        if (!valid_env_secret(key)) continue;
+        if (slice_contains_secret(seen[0..seen_len], key)) continue;
+        const slot_id = std.fmt.bufPrint(&id_buf, "{s}:num-{d}", .{ provider, idx }) catch
+            return error.KeyTooLong;
+        const label = std.fmt.bufPrint(&label_buf, "num-{d}", .{idx}) catch
+            return error.KeyTooLong;
+        try pool.upsert_slot(.{
+            .id = slot_id,
+            .provider = provider,
+            .kind = .api_key,
+            .label = label,
+            .secret_ref = key,
+            .priority = @intCast(imported),
+        });
+        seen[seen_len] = key;
+        seen_len += 1;
+        imported += 1;
+    }
+
+    return imported;
+}
+
+fn valid_env_secret(key: []const u8) bool {
+    if (key.len == 0 or key.len > SECRET_BYTES_MAX) return false;
+    for (key) |ch| switch (ch) {
+        '!', '#'...'&', '('...'~' => {},
+        else => return false,
+    };
+    return true;
+}
+
+fn slice_contains_secret(items: []const []const u8, needle: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
 }
 
 fn find_healthy_pinned(
@@ -2022,4 +2403,111 @@ test "credential_pool: NetRoutingIntent customizes order while Settings SafetyCa
     try testing.expectEqualStrings("gpt-6.2-sol", parsed.model);
     try testing.expectEqual(thinking.Level.medium, parsed.effort);
     try testing.expectEqualStrings("impl-medium", parsed.batch);
+}
+
+test "credential_pool: SafetyCap persistence, masked summaries, failover CRUD, and env import" {
+    // no reference test: new credential pool settings CRUD, masking, and env import
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var pool: CredentialPool = try .open_memory();
+    defer pool.deinit();
+
+    // Default SafetyCap when no row exists yet.
+    const def_cap = try pool.load_safety_cap();
+    try testing.expectEqual(thinking.Level.xhigh, def_cap.max_effort);
+    try testing.expect(!def_cap.allow_provider_escalation);
+    try testing.expect(!def_cap.allow_cross_tier_model_escalation);
+
+    // Save and reload SafetyCap.
+    try pool.save_safety_cap(.{
+        .max_effort = .medium,
+        .allow_provider_escalation = true,
+        .allow_cross_tier_model_escalation = false,
+    });
+    const saved_cap = try pool.load_safety_cap();
+    try testing.expectEqual(thinking.Level.medium, saved_cap.max_effort);
+    try testing.expect(saved_cap.allow_provider_escalation);
+    try testing.expect(!saved_cap.allow_cross_tier_model_escalation);
+
+    // Masked slot summaries must never expose raw secrets.
+    try pool.upsert_slot(.{
+        .id = "ant-1",
+        .provider = "anthropic",
+        .kind = .api_key,
+        .batch = "impl-medium",
+        .secret_ref = "sk-ant-super-secret-9876",
+        .priority = 1,
+    });
+    try pool.upsert_slot(.{
+        .id = "ant-short",
+        .provider = "anthropic",
+        .kind = .api_key,
+        .secret_ref = "abcd",
+        .priority = 2,
+    });
+    try pool.upsert_slot(.{
+        .id = "oa-sub",
+        .provider = "openai-chatgpt",
+        .kind = .oauth_sub,
+        .secret_ref = "oauth-raw-refresh-token",
+        .priority = 0,
+    });
+    try pool.upsert_slot(.{
+        .id = "cc-cli",
+        .provider = "claude-code",
+        .kind = .cli_profile,
+        .secret_ref = "profile-secret-path",
+        .priority = 0,
+    });
+
+    const summaries = try pool.list_slot_summaries(arena);
+    try testing.expectEqual(@as(usize, 4), summaries.len);
+    for (summaries) |s| {
+        try testing.expect(std.mem.find(u8, s.credential_hint, "super-secret") == null);
+        try testing.expect(std.mem.find(u8, s.credential_hint, "refresh-token") == null);
+    }
+    try testing.expectEqualStrings("ant-1", summaries[0].id);
+    try testing.expectEqualStrings("...9876", summaries[0].credential_hint);
+    try testing.expectEqualStrings("ant-short", summaries[1].id);
+    try testing.expectEqualStrings("****", summaries[1].credential_hint);
+    try testing.expectEqualStrings("cc-cli", summaries[2].id);
+    try testing.expectEqualStrings("cli", summaries[2].credential_hint);
+    try testing.expectEqualStrings("oa-sub", summaries[3].id);
+    try testing.expectEqualStrings("oauth", summaries[3].credential_hint);
+
+    // Checked slot removal returns true once, then false.
+    try testing.expect(try pool.remove_slot_checked("ant-short"));
+    try testing.expect(!try pool.remove_slot_checked("ant-short"));
+
+    // Failover rule CRUD.
+    try pool.upsert_failover_rule(.batch, "impl-medium", 0, .{
+        .provider = "openai",
+        .model = "gpt-5",
+        .effort = .medium,
+        .batch = "fallback-batch",
+    });
+    const rules = try pool.list_failover_rules(arena);
+    try testing.expectEqual(@as(usize, 1), rules.len);
+    try testing.expectEqual(FailoverScopeKind.batch, rules[0].scope_kind);
+    try testing.expectEqualStrings("impl-medium", rules[0].scope_key);
+    try testing.expectEqual(@as(i32, 0), rules[0].priority);
+    try testing.expectEqualStrings("openai", rules[0].provider);
+    try testing.expectEqualStrings("gpt-5", rules[0].model);
+    try testing.expectEqual(thinking.Level.medium, rules[0].effort);
+    try testing.expectEqualStrings("fallback-batch", rules[0].batch);
+
+    try testing.expect(try pool.remove_failover(.batch, "impl-medium", 0));
+    try testing.expect(!try pool.remove_failover(.batch, "impl-medium", 0));
+
+    // Import from env map (single + multi + numbered, deduplicated).
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ANTHROPIC_API_KEY", "sk-ant-env-1111");
+    try env_map.put("ANTHROPIC_API_KEYS", "sk-ant-env-1111, sk-ant-env-2222");
+    try env_map.put("OPENAI_API_KEY_1", "sk-oai-env-3333");
+    const imported = try pool.import_from_env(&env_map);
+    try testing.expectEqual(@as(u32, 3), imported);
 }

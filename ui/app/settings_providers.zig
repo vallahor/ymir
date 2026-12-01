@@ -9,6 +9,7 @@ const palette_file = @import("palette.zig");
 const state_file = @import("state.zig");
 const Status = @import("status.zig").Status;
 const controls = @import("settings_controls.zig");
+pub const settings_pool = @import("settings_pool.zig");
 
 const wire = ymir_client.wire;
 const TextBuffer = ymui.text_input.TextBuffer;
@@ -219,6 +220,8 @@ pub const Providers = struct {
     /// Pending terminal command requested via "Run in Terminal" (`take_run_cmd`).
     run_cmd_bytes: [64]u8 = undefined,
     run_cmd_len: u8 = 0,
+    /// Collapsible multi-key / multi-subscription credential pool & failover section.
+    pool: settings_pool.Pool = .{},
 
     /// Opens the setup view even before the host has sent its list.
     pub fn open_native_subscription(providers: *Providers) void {
@@ -233,7 +236,8 @@ pub const Providers = struct {
     }
 
     pub fn has_focused_field(providers: *const Providers, focus: ymui.Id) bool {
-        if (focus == .none or providers.view == .list) return false;
+        if (focus == .none) return false;
+        if (providers.view == .list) return providers.pool.has_focused_field(focus);
         for (providers.field_ids) |fid| {
             if (fid == focus) return true;
         }
@@ -841,6 +845,7 @@ fn page_providers(ctx: *ymui.Context, providers: *Providers) Error!void {
         }
     }
     try outcome_line(ctx, providers);
+    try settings_pool.draw(ctx, &providers.pool);
 }
 
 /// A provider's settings row: its name, how it is connected under it, and "Manage" or

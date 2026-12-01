@@ -145,6 +145,7 @@ pub const Method = enum {
     @"x-ymir/providers/signin",
     @"x-ymir/providers/custom",
     @"x-ymir/providers/models",
+    @"x-ymir/providers/pool",
     @"workers/list",
     @"workers/start",
     @"workers/pause",
@@ -872,6 +873,92 @@ pub const ProviderKeyParams = struct {
     root: ?[]const u8 = null,
 };
 
+pub const PoolAction = enum {
+    list,
+    add_slot,
+    remove_slot,
+    clear_auth,
+    add_failover,
+    remove_failover,
+    set_safety_cap,
+    import_env,
+};
+
+pub const PoolSlotKind = enum {
+    api_key,
+    oauth_token,
+    cli_account,
+};
+
+pub const PoolScopeKind = enum {
+    slot,
+    batch,
+    model_effort,
+};
+
+pub const PoolEffort = enum {
+    adaptive,
+    off,
+    low,
+    medium,
+    high,
+    xhigh,
+};
+
+pub const PoolParams = struct {
+    action: PoolAction,
+    id: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    kind: ?PoolSlotKind = null,
+    secret: ?[]const u8 = null,
+    batch: ?[]const u8 = null,
+    priority: ?i32 = null,
+    scope_kind: ?PoolScopeKind = null,
+    scope_key: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    effort: ?PoolEffort = null,
+    max_effort: ?PoolEffort = null,
+    allow_provider_escalation: ?bool = null,
+    allow_cross_tier_model_escalation: ?bool = null,
+};
+
+pub const PoolSlot = struct {
+    id: []const u8,
+    provider: []const u8,
+    kind: PoolSlotKind,
+    batch: []const u8 = "",
+    priority: i32 = 0,
+    active_leases: i64 = 0,
+    cooldown_until_ms: i64 = 0,
+    auth_failed: bool = false,
+    last_error: []const u8 = "",
+    credential_hint: []const u8 = "",
+};
+
+pub const PoolFailoverRule = struct {
+    scope_kind: PoolScopeKind,
+    scope_key: []const u8,
+    priority: i32 = 0,
+    provider: []const u8,
+    model: []const u8,
+    effort: PoolEffort,
+    batch: []const u8 = "",
+};
+
+pub const PoolSafetyCap = struct {
+    max_effort: PoolEffort = .xhigh,
+    allow_provider_escalation: bool = false,
+    allow_cross_tier_model_escalation: bool = false,
+};
+
+pub const PoolResult = struct {
+    slots: []const PoolSlot = &.{},
+    rules: []const PoolFailoverRule = &.{},
+    safety_cap: PoolSafetyCap = .{},
+    imported: u32 = 0,
+    message: []const u8 = "",
+};
+
 pub const ProviderCustomParams = struct {
     session: []const u8,
     name: []const u8,
@@ -1404,6 +1491,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/providers/signin" => ProviderSigninParams,
         .@"x-ymir/providers/custom" => ProviderCustomParams,
         .@"x-ymir/providers/models" => ProviderModelsParams,
+        .@"x-ymir/providers/pool" => PoolParams,
         .@"plan/read" => PlanReadParams,
         .@"x-ymir/net/list" => NetListParams,
         .@"x-ymir/net/get" => NetGetParams,
@@ -1467,6 +1555,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/providers/custom",
         => ProvidersResult,
         .@"x-ymir/providers/models" => ProviderModelsResult,
+        .@"x-ymir/providers/pool" => PoolResult,
         .@"x-ymir/providers/signin" => ProviderSigninResult,
         .@"x-ymir/usage" => struct { value: Value },
         .@"x-ymir/net/list" => NetListResult,

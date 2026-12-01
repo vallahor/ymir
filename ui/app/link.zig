@@ -594,6 +594,9 @@ fn perform_intent(
     if (app.palette.providers.take_wanted()) |call| {
         try provider_call(app, client, arena, project, call);
     }
+    if (app.palette.providers.pool.take_call()) |call| {
+        try pool_call(app, client, arena, call);
+    }
     if (app.settings_window.plugins.take_wanted()) |call| {
         try plugin_call(app, client, arena, project, call);
     }
@@ -1991,6 +1994,69 @@ fn provider_call(
         },
     }
     page.fill(result, call);
+}
+
+/// Credential pool & failover call (`x-ymir/providers/pool`) from Settings > Providers.
+fn pool_call(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    call: providers_file.settings_pool.Call,
+) Error!void {
+    const pool = &app.palette.providers.pool;
+    defer pool.clear_pending_secret();
+    if (!client.serves(.@"x-ymir/providers/pool")) {
+        pool.set_unsupported();
+        return;
+    }
+    const params: wire.PoolParams = switch (call) {
+        .list => .{ .action = .list },
+        .add_slot => .{
+            .action = .add_slot,
+            .id = try arena.dupe(u8, pool.slot_id()),
+            .provider = try arena.dupe(u8, pool.slot_provider()),
+            .kind = pool.slot_kind,
+            .secret = try arena.dupe(u8, pool.pending_secret()),
+            .batch = try arena.dupe(u8, pool.slot_batch()),
+            .priority = pool.slot_priority(),
+        },
+        .remove_slot => |idx| if (idx < pool.slot_count) .{
+            .action = .remove_slot,
+            .id = try arena.dupe(u8, pool.slots[idx].id()),
+        } else return pool.apply_error("Slot index out of range"),
+        .clear_auth => |idx| if (idx < pool.slot_count) .{
+            .action = .clear_auth,
+            .id = try arena.dupe(u8, pool.slots[idx].id()),
+        } else return pool.apply_error("Slot index out of range"),
+        .add_failover => .{
+            .action = .add_failover,
+            .scope_kind = pool.rule_scope,
+            .scope_key = try arena.dupe(u8, pool.rule_key()),
+            .priority = pool.rule_priority(),
+            .provider = try arena.dupe(u8, pool.rule_provider()),
+            .model = try arena.dupe(u8, pool.rule_model()),
+            .effort = pool.rule_effort,
+            .batch = try arena.dupe(u8, pool.rule_batch()),
+        },
+        .remove_failover => |idx| if (idx < pool.rule_count) .{
+            .action = .remove_failover,
+            .scope_kind = pool.rules[idx].scope_kind,
+            .scope_key = try arena.dupe(u8, pool.rules[idx].scope_key()),
+            .priority = pool.rules[idx].priority,
+        } else return pool.apply_error("Failover rule index out of range"),
+        .set_safety_cap => .{
+            .action = .set_safety_cap,
+            .max_effort = pool.max_effort,
+            .allow_provider_escalation = pool.allow_provider_escalation,
+            .allow_cross_tier_model_escalation = pool.allow_cross_tier_model_escalation,
+        },
+        .import_env => .{ .action = .import_env },
+    };
+    const result = client.call(arena, .@"x-ymir/providers/pool", params) catch |err| switch (err) {
+        error.Remote => return pool.apply_error(client.last_error.message()),
+        else => |other| return other,
+    };
+    pool.apply(result);
 }
 
 /// The Plugins page's call, always for the project (consent is per working tree, not per
