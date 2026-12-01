@@ -2759,7 +2759,8 @@ fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
 fn count_usage(native: *Native, usage: ?types.Usage, kind: UsageKind) ?telemetry.Cost {
     const got = usage orelse return null;
     // Outside the lock: the pricer reads ymir.db. The request keeps its model until it ends.
-    const estimate: ?f64 = if (got.cost == null)
+    // A summary is not priced: it counts its tokens and reported cost only.
+    const estimate: ?f64 = if (got.cost == null and kind == .conversation)
         native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
             .output = got.output,
@@ -2783,6 +2784,11 @@ fn count_usage(native: *Native, usage: ?types.Usage, kind: UsageKind) ?telemetry
     t.output += @intCast(got.output);
     t.cache_read += @intCast(got.cache_read);
     t.cache_write += @intCast(got.cache_write);
+    // The cost accounting counts answers only (src/agent_core/context.odin:541-545).
+    if (kind == .summary) {
+        if (got.cost) |cost| t.cost += cost;
+        return null;
+    }
     if (got.cost) |cost| {
         t.cost += cost;
         t.reported += 1;

@@ -7780,6 +7780,62 @@ test "agent core: abort flag of an idle stop: the fold sends no summary request"
     try testing.expectEqual(2, h.server.bodies.items.len);
 }
 
+// no reference test: grep -rn 'summary_input\|summarize' a0301b53d -- 'src/**/*_test.odin' (none
+// checks the summary's usage); the rule: src/agent_core/context.odin:541-545.
+test "agent core: a fold summary call counts its tokens and reported cost, not the accounting" {
+    var home = try ymir_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+    try prices.put_manual(db, testing.allocator, .{
+        .provider = "fake",
+        .model = "m",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15}}",
+    });
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    // The first summary reports no cost (a price would estimate it); the second reports one.
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .cost = 0.25 } },
+        .{ .script = .{ .text = "brief", .prompt_tokens = 40 } },
+        .{ .script = .{ .text = "second", .cost = 0.25 } },
+        .{ .script = .{ .text = "again", .prompt_tokens = 50, .cost = 0.5 } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.pricer = db_pricer.pricer();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const agent = h.native.agent();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try agent.prompt(.{ .text = "Ship it." });
+    try pull(&h.native, &out, null);
+    const answered = agent.stats();
+    try testing.expect(try agent.compact(arena) == .changed);
+    const folded = agent.stats();
+    try testing.expectEqual(answered.input + 40, folded.input);
+    try testing.expectEqual(answered.reported, folded.reported);
+    try testing.expectEqual(answered.estimates, folded.estimates);
+    try testing.expectEqual(answered.unknown, folded.unknown);
+    try testing.expectEqual(answered.estimated, folded.estimated);
+    try testing.expectEqual(answered.cost, folded.cost);
+    try agent.prompt(.{ .text = "Next." });
+    try pull(&h.native, &out, null);
+    const second = agent.stats();
+    try testing.expect(try agent.compact(arena) == .changed);
+    const refolded = agent.stats();
+    try testing.expectEqual(second.input + 50, refolded.input);
+    try testing.expectEqual(second.reported, refolded.reported);
+    try testing.expectEqual(second.unknown, refolded.unknown);
+    try testing.expectApproxEqAbs(second.cost + 0.5, refolded.cost, 1e-12);
+    try h.finish();
+}
+
 test "agent core: context/compact forces the same fold while idle" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "first" } },
