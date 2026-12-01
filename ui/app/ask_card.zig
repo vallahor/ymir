@@ -35,9 +35,10 @@ const DIGITS = "123456789";
 const NUMBER_BYTES_MAX = 64;
 const FILTER_BYTES_MAX = 256;
 const IMAGES_MAX = 64;
-const OTHER_LINES_MAX: u16 = 12;
+const OTHER_LINES_MAX: u16 = 256;
 const NOTICE_BYTES_MAX = 256;
 const PREVIEW_LINES_MAX = 64;
+const PREVIEW_TOKENS_MAX = 256;
 const WRAP_SCRATCH_BYTES = 8192;
 
 /// Body and question scroll caps in logical pixels (`app_ask.odin:27-28`).
@@ -58,8 +59,10 @@ const TEXT_PREVIOUS = "Previous";
 const TEXT_NEXT = "Next question";
 const TEXT_SUBMIT = "Select";
 const TEXT_SUBMIT_ALL = "Submit answers";
+const NBSP = "\u{a0}";
+const CONTEXT_TABLE = "]{ref,label,bytes,at}:";
 const TEXT_OTHER = "Other";
-const TEXT_IMAGE = "Image {d}";
+const TEXT_IMAGE = "Image" ++ NBSP ++ "{d}";
 const TEXT_CANCEL = "Cancel";
 const TEXT_ATTACH_UNREADABLE = "cannot read {s}";
 /// The dot's tip; `questions.len` is at most `ask.QUESTIONS_MAX`, so the text fits in 64 bytes.
@@ -196,6 +199,15 @@ pub const AskCard = struct {
     related: []const ask_refs.Hit = &.{},
     related_for: ?u32 = null,
     related_open: bool = false,
+    /// Scroll position and wheel remainder for the scrollable card body.
+    body_scroll: f32 = 0,
+    body_scroll_rem: f32 = 0,
+    /// Row index to bring into view on the next draw (option row or Other row).
+    reveal_row: ?u32 = null,
+    /// Last seen Other field caret and length so typing scrolls the caret into view.
+    field_caret_seen: u32 = 0,
+    field_len_seen: u32 = 0,
+    field_scroll_again: bool = false,
 
     /// Clears all draft, filter, image token and reference state (`app_ask.odin:58`).
     pub fn reset(card: *AskCard) void {
@@ -292,33 +304,87 @@ pub const AskCard = struct {
         return ask.reply(arena, card.questions, expanded);
     }
 
-    /// Replaces image chip tokens in `text` with their `@mention` path (`app_ask.odin:191`).
+    /// Replaces image chip tokens in `text` with `[Context #n]` markers and appends the
+    /// attached context block referencing each file (`app_tokens.odin:134`).
     fn expand_tokens(
         card: *const AskCard,
         arena: Allocator,
         text: []const u8,
     ) Allocator.Error![]const u8 {
         var out: std.ArrayList(u8) = .empty;
-        var at: u32 = 0;
+        var used: [IMAGES_MAX]u32 = undefined;
+        var used_len: u32 = 0;
+        var starts: [IMAGES_MAX]std.ArrayList(u32) = @splat(.empty);
+        var copied: u32 = 0;
+        var from: u32 = 0;
         var steps: u32 = 0;
-        while (at < text.len and steps <= IMAGES_MAX * 2) : (steps += 1) {
-            const range = mention.chip_next(text, at) orelse break;
-            try out.appendSlice(arena, text[at..range.start]);
-            const chip = text[range.start..range.end];
-            if (card.find_image_token(chip)) |tok| {
-                try out.appendSlice(arena, tok.mention);
-            } else {
-                try out.appendSlice(arena, chip);
-            }
-            at = range.end;
+        while (from < text.len and steps <= IMAGES_MAX * 4) : (steps += 1) {
+            const range = mention.chip_next(text, from) orelse break;
+            from = range.end;
+            const tok_idx = card.find_image_token_index(text[range.start..range.end]) orelse
+                continue;
+            const ref = blk: {
+                for (used[0..used_len], 0..) |idx, pos| {
+                    if (idx == tok_idx) break :blk pos;
+                }
+                if (used_len >= IMAGES_MAX) continue;
+                const pos = used_len;
+                used[pos] = tok_idx;
+                used_len += 1;
+                break :blk pos;
+            };
+            try out.appendSlice(arena, text[copied..range.start]);
+            try starts[ref].append(arena, @intCast(out.items.len));
+            var marker_buf: [32]u8 = undefined;
+            const marker = std.mem.print(&marker_buf, "[Context #{d}]", .{ref + 1}) catch
+                unreachable;
+            try out.appendSlice(arena, marker);
+            copied = range.end;
         }
-        try out.appendSlice(arena, text[at..]);
+        if (used_len == 0) return text;
+        try out.appendSlice(arena, text[copied..]);
+        try out.appendSlice(arena, mention.CONTEXT_HEADER);
+        var hdr_buf: [32]u8 = undefined;
+        const hdr = std.mem.print(&hdr_buf, "context[{d}", .{used_len}) catch unreachable;
+        try out.appendSlice(arena, hdr);
+        try out.appendSlice(arena, CONTEXT_TABLE ++ "\n");
+        for (used[0..used_len], 0..) |tok_idx, ref| {
+            const tok = card.image_tokens.items[tok_idx];
+            const raw_label = tok.chip[mention.TOK_PAD.len .. tok.chip.len - mention.TOK_END.len];
+            const spaced = try std.mem.replaceOwned(u8, arena, raw_label, NBSP, " ");
+            var row_buf: [128]u8 = undefined;
+            const prefix = std.mem.print(&row_buf, "  {d},{s},{d},", .{
+                ref + 1,
+                spaced,
+                tok.mention.len,
+            }) catch unreachable;
+            try out.appendSlice(arena, prefix);
+            for (starts[ref].items, 0..) |mark, idx| {
+                var off_buf: [24]u8 = undefined;
+                const off = std.mem.print(&off_buf, "{s}{d}", .{
+                    if (idx > 0) " " else "",
+                    mark,
+                }) catch unreachable;
+                try out.appendSlice(arena, off);
+            }
+            try out.append(arena, '\n');
+        }
+        for (used[0..used_len], 0..) |tok_idx, ref| {
+            const tok = card.image_tokens.items[tok_idx];
+            var ref_buf: [32]u8 = undefined;
+            const head = std.mem.print(&ref_buf, "ref {d} file ", .{ref + 1}) catch unreachable;
+            try out.appendSlice(arena, head);
+            try out.appendSlice(arena, tok.path);
+            try out.appendSlice(arena, ":\n");
+            try out.appendSlice(arena, tok.mention);
+            try out.append(arena, '\n');
+        }
         return out.items;
     }
 
-    fn find_image_token(card: *const AskCard, chip: []const u8) ?ImageToken {
-        for (card.image_tokens.items) |tok| {
-            if (std.mem.eql(u8, tok.chip, chip)) return tok;
+    fn find_image_token_index(card: *const AskCard, chip: []const u8) ?u32 {
+        for (card.image_tokens.items, 0..) |tok, i| {
+            if (std.mem.eql(u8, tok.chip, chip)) return @intCast(i);
         }
         return null;
     }
@@ -486,6 +552,12 @@ pub const AskCard = struct {
         card.cur = index;
         card.hi = null;
         card.advance_ms = 0;
+        card.body_scroll = 0;
+        card.body_scroll_rem = 0;
+        card.reveal_row = null;
+        card.field_caret_seen = 0;
+        card.field_len_seen = 0;
+        card.field_scroll_again = false;
         card.sync_shown();
     }
 
@@ -570,6 +642,7 @@ pub const AskCard = struct {
             .codepoint => {
                 if (key.action == .repeat) return null;
                 if (digit(key.codepoint, rows)) |row| {
+                    card.reveal_row = row;
                     if (row == shown_count) {
                         card.hi = total_opts;
                         card.focus_field = true;
@@ -628,6 +701,7 @@ pub const AskCard = struct {
         const next: u32 = if (position) |at|
             (if (up) at + rows - 1 else at + 1) % rows
         else if (up) rows - 1 else 0;
+        card.reveal_row = next;
         if (next == shown_count) {
             card.hi = total_opts;
             card.focus_field = true;
@@ -669,52 +743,133 @@ pub const AskCard = struct {
         const q_h = @min(q_full, q_cap);
         const pv = ask.preview_opt(q, &card.drafts[card.cur], card.hi);
         const arena = card.arena.?.allocator();
-        const pv_md = try ask.preview_markdown(arena, q, pv);
-        const content_h = card.estimate_body_height(ctx, q, width, q_h, pv_md, scale, cells);
-        const scrolls = content_h > body_cap;
-        var outcome: ?Outcome = null;
-        if (scrolls) {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = card.cur },
-                .tag = "ask_body_wrap",
-                .direction = .column,
-                .width = .{ .fixed = width },
-                .height = .{ .fixed = body_cap },
-            });
-            const view = try ymui.scroll_area.scroll_area_begin(ctx, @src(), .{
-                .key = .{ .number = card.cur },
-                .tag = "ask_body",
-                .width = .{ .fixed = width },
-                .height = .{ .fixed = body_cap },
-                .content_size = .{ .width = width, .height = content_h },
-            });
-            outcome = try card.draw_body(
-                ctx,
-                q,
-                width,
-                q_full,
-                q_h,
-                pv_md,
-                scale,
-                cells,
-                sources,
-            );
-            ymui.scroll_area.scroll_area_end(ctx);
-            try draw_fades(ctx, view.offset.y, body_cap, content_h, width, scale, cells);
-            ymui.box_end(ctx);
-        } else {
-            outcome = try card.draw_body(
-                ctx,
-                q,
-                width,
-                q_full,
-                q_h,
-                pv_md,
-                scale,
-                cells,
-                sources,
-            );
+        const other_hi = card.hi == @as(u32, @intCast(q.options.len));
+        if (q.allow_other and (card.field_focused or other_hi)) {
+            const events = ctx.frame_events();
+            assert(events.len <= ctx.options.events_max);
+            for (events) |*event| {
+                if (event.handled) continue;
+                switch (event.data) {
+                    .drop => |drop| switch (drop.source) {
+                        .pointer, .file_picker => {
+                            try card.attach_paths(ctx.event_text(drop.path), sources.cwd);
+                            ctx.handle(event, @src());
+                            ctx.refresh(@src());
+                        },
+                        .clipboard_image => {},
+                    },
+                    else => {},
+                }
+            }
         }
+        const pv_md = try ask.preview_markdown(arena, q, pv);
+        const layout = card.measure_body(ctx, q, width, q_h, pv_md, scale, cells);
+        const body_col_id = try ctx.make_id(@src(), .{ .number = card.cur });
+        const actual_h = if (ctx.box_of(body_col_id)) |box| box.height else 0;
+        const content_h = @max(layout.content_h, actual_h);
+        const scrolls = content_h > body_cap;
+        const view_h = if (scrolls) body_cap else content_h;
+        const max_scroll = @max(0, content_h - view_h);
+        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        if (scrolls) {
+            card.body_scroll = std.math.clamp(card.body_scroll, 0, max_scroll);
+            if (card.reveal_row) |row| {
+                if (row < layout.row_count) {
+                    const top = layout.row_tops[row];
+                    const bottom = top + layout.row_heights[row] + gap;
+                    const before = card.body_scroll;
+                    card.body_scroll = scroll_into_view(
+                        card.body_scroll,
+                        top - gap,
+                        bottom,
+                        body_cap,
+                        max_scroll,
+                    );
+                    if (card.body_scroll != before) ctx.refresh(@src());
+                }
+                card.reveal_row = null;
+            }
+        } else {
+            card.body_scroll = 0;
+            card.body_scroll_rem = 0;
+            card.reveal_row = null;
+        }
+        // Keep one wrapper tree across scroll transitions so the Other field keeps its id
+        // and focus as typed text grows past `body_cap`.
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .key = .{ .number = card.cur },
+            .tag = "ask_body_wrap",
+            .direction = .column,
+            .width = .{ .fixed = width },
+            .height = if (scrolls) .{ .fixed = view_h } else .fit,
+        });
+        const body_id = try ctx.make_id(@src(), .{ .number = card.cur });
+        try open_scroll_clip(
+            ctx,
+            body_id,
+            body_col_id,
+            "ask_body",
+            width,
+            if (scrolls) .{ .fixed = view_h } else .fit,
+            scrolls,
+            card.body_scroll,
+        );
+        var outcome = try card.draw_body(
+            ctx,
+            q,
+            width,
+            q_full,
+            q_h,
+            pv_md,
+            scale,
+            cells,
+            sources,
+            &layout,
+            if (scrolls) card.body_scroll else 0,
+            if (scrolls) card.body_scroll + body_cap else content_h + 1,
+        );
+        close_scroll_clip(ctx);
+        if (scrolls) {
+            if (wheel_scroll_box(
+                ctx,
+                @src(),
+                body_id,
+                &card.body_scroll,
+                &card.body_scroll_rem,
+                max_scroll,
+            )) ctx.refresh(@src());
+            if (q.allow_other and card.field_focused) {
+                const draft = &card.drafts[card.cur];
+                const changed = card.other_caret != card.field_caret_seen or
+                    draft.text_len != card.field_len_seen;
+                if (changed or card.field_scroll_again) {
+                    card.field_scroll_again = changed;
+                    card.field_caret_seen = card.other_caret;
+                    card.field_len_seen = draft.text_len;
+                    const text_w = layouts_text_w(width, scale, cells);
+                    const ln = caret_line_of(ctx, draft.text(), card.other_caret, text_w);
+                    const other_top = blk: {
+                        const col_box = ctx.box_of(body_col_id) orelse break :blk layout.other_top;
+                        const other_box = ctx.box_of(card.other_id) orelse
+                            break :blk layout.other_top;
+                        break :blk @max(layout.other_top, other_box.y - col_box.y);
+                    };
+                    const caret_top = other_top +
+                        @as(f32, @floatFromInt(ln)) * ctx.metrics.line;
+                    const before = card.body_scroll;
+                    card.body_scroll = scroll_into_view(
+                        card.body_scroll,
+                        caret_top - gap,
+                        caret_top + 2 * ctx.metrics.line + 2 * gap,
+                        body_cap,
+                        max_scroll,
+                    );
+                    if (card.body_scroll != before) ctx.refresh(@src());
+                }
+            }
+            try draw_fades(ctx, card.body_scroll, body_cap, content_h, width, scale, cells);
+        }
+        ymui.box_end(ctx);
         if (try card.draw_footer(ctx, q)) |footer| outcome = footer;
         ymui.column_end(ctx);
         return outcome;
@@ -731,6 +886,9 @@ pub const AskCard = struct {
         scale: f32,
         cells: bool,
         sources: *Sources,
+        layout: *const BodyLayout,
+        vis_top: f32,
+        vis_bot: f32,
     ) Error!?Outcome {
         _ = try ymui.column_begin(ctx, @src(), .{
             .width = .{ .fixed = width },
@@ -753,7 +911,7 @@ pub const AskCard = struct {
             });
             _ = try ymui.label(ctx, @src(), q.question, .{
                 .tag = "ask_question",
-                .wrap = .newlines,
+                .wrap = .words,
             });
             ymui.scroll_area.scroll_area_end(ctx);
             try draw_fades(ctx, q_view.offset.y, q_h, q_full, width, scale, cells);
@@ -761,7 +919,7 @@ pub const AskCard = struct {
         } else {
             _ = try ymui.label(ctx, @src(), q.question, .{
                 .tag = "ask_question",
-                .wrap = .newlines,
+                .wrap = .words,
             });
         }
         const note = card.notes[card.cur];
@@ -773,7 +931,7 @@ pub const AskCard = struct {
                 .fill = .raised,
                 .radius = .inner,
             });
-            _ = try ymui.label(ctx, @src(), note, .{ .color = .muted, .wrap = .newlines });
+            _ = try ymui.label(ctx, @src(), note, .{ .color = .muted, .wrap = .words });
             ymui.column_end(ctx);
         }
         try card.draw_refs(ctx, q, width, sources);
@@ -783,7 +941,17 @@ pub const AskCard = struct {
             card.sync_shown();
         }
         if (q.kind == .number) try card.draw_number(ctx, q);
-        const outcome = try card.draw_options(ctx, q, width, scale, cells, sources);
+        const outcome = try card.draw_options(
+            ctx,
+            q,
+            width,
+            scale,
+            cells,
+            sources,
+            layout,
+            vis_top,
+            vis_bot,
+        );
         if (card.notice_len > 0) {
             _ = try ymui.label(ctx, @src(), card.notice(), .{
                 .tag = "ask_notice",
@@ -797,7 +965,15 @@ pub const AskCard = struct {
         return outcome;
     }
 
-    fn estimate_body_height(
+    const BodyLayout = struct {
+        content_h: f32 = 0,
+        row_tops: [ask.OPTIONS_MAX + 1]f32 = @splat(0),
+        row_heights: [ask.OPTIONS_MAX + 1]f32 = @splat(0),
+        row_count: u32 = 0,
+        other_top: f32 = 0,
+    };
+
+    fn measure_body(
         card: *const AskCard,
         ctx: *const Context,
         q: ask.Question,
@@ -806,7 +982,8 @@ pub const AskCard = struct {
         pv_md: []const u8,
         scale: f32,
         cells: bool,
-    ) f32 {
+    ) BodyLayout {
+        var layout: BodyLayout = .{};
         const line_h = ctx.metrics.line;
         const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
         var h: f32 = q_h + gap;
@@ -826,19 +1003,34 @@ pub const AskCard = struct {
             const opt = q.options[opt_idx];
             const new_section = q.kind != .rank and opt.section.len > 0 and
                 !std.mem.eql(u8, opt.section, prev_sec);
-            if (new_section) h += line_h;
+            const sec_h: f32 = if (new_section) line_h else 0;
             prev_sec = opt.section;
             const row_layout = measure_option_row(ctx, opt, text_w, scale, cells);
-            h += row_layout.height;
+            const total_row_h = sec_h + row_layout.height;
+            if (layout.row_count < layout.row_tops.len) {
+                layout.row_tops[layout.row_count] = h;
+                layout.row_heights[layout.row_count] = total_row_h;
+                layout.row_count += 1;
+            }
+            h += total_row_h;
         }
         if (q.allow_other) {
             const other_lines = field_lines(ctx, card.drafts[card.cur].text(), text_w);
-            h += @as(f32, @floatFromInt(other_lines)) * line_h + gap;
+            const extra_line: u32 = if (other_lines > 1) 1 else 0;
+            const other_h = @as(f32, @floatFromInt(other_lines + extra_line)) * line_h + 3 * gap;
+            layout.other_top = h;
+            if (layout.row_count < layout.row_tops.len) {
+                layout.row_tops[layout.row_count] = h;
+                layout.row_heights[layout.row_count] = other_h;
+                layout.row_count += 1;
+            }
+            h += other_h;
         }
         if (pv_md.len > 0) {
             h += estimate_text_height(ctx, .mono, pv_md, width) + line_h + gap;
         }
-        return h + gap;
+        layout.content_h = h + gap;
+        return layout;
     }
 
     /// The title (or `title · question` when collapsed), question dots, and fold chevron.
@@ -974,14 +1166,20 @@ pub const AskCard = struct {
             .align_y = .center,
         });
         const low = draft.number <= q.number_min;
-        if (try ymui.button(ctx, @src(), "−", .{ .disabled = low })) ask.step(q, draft, -1);
+        if (try ymui.button(ctx, @src(), "−", .{ .disabled = low })) {
+            ask.step(q, draft, -1);
+            ctx.refresh(@src());
+        }
         var writer: std.Io.Writer = .fixed(&card.number_bytes);
         const value = if (ask.number_text(&writer, q, draft.number)) writer.buffered() else |_| "";
         if (value.len > 0) {
             _ = try ymui.label(ctx, @src(), value, .{ .role = .medium, .wrap = .none });
         }
         const high = draft.number >= q.number_max;
-        if (try ymui.button(ctx, @src(), "+", .{ .disabled = high })) ask.step(q, draft, 1);
+        if (try ymui.button(ctx, @src(), "+", .{ .disabled = high })) {
+            ask.step(q, draft, 1);
+            ctx.refresh(@src());
+        }
         var min_buf: [NUMBER_BYTES_MAX]u8 = undefined;
         var min_w: std.Io.Writer = .fixed(&min_buf);
         const min_s = if (ask.number_text(&min_w, q, q.number_min)) min_w.buffered() else |_| "";
@@ -1308,6 +1506,9 @@ pub const AskCard = struct {
         scale: f32,
         cells: bool,
         sources: *Sources,
+        layout: *const BodyLayout,
+        vis_top: f32,
+        vis_bot: f32,
     ) Error!?Outcome {
         const shown = card.shown_slice();
         const shown_count: u32 = @intCast(shown.len);
@@ -1326,6 +1527,20 @@ pub const AskCard = struct {
             const opt = q.options[index];
             const new_section = q.kind != .rank and opt.section.len > 0 and
                 !std.mem.eql(u8, opt.section, prev_sec);
+            prev_sec = opt.section;
+            if (position < layout.row_count) {
+                const top = layout.row_tops[position];
+                const rh = layout.row_heights[position];
+                if (top + rh <= vis_top + 0.5 or top >= vis_bot - 0.5) {
+                    _ = try ymui.row_begin(ctx, @src(), .{
+                        .key = .{ .number = index },
+                        .width = .grow,
+                        .height = .{ .fixed = rh },
+                    });
+                    ymui.row_end(ctx);
+                    continue;
+                }
+            }
             if (new_section) {
                 _ = try ymui.row_begin(ctx, @src(), .{
                     .key = .{ .number = index },
@@ -1342,7 +1557,6 @@ pub const AskCard = struct {
                 });
                 ymui.row_end(ctx);
             }
-            prev_sec = opt.section;
             try card.draw_option(ctx, q, @intCast(position), index, text_w, scale, cells, sources);
         }
         var outcome: ?Outcome = null;
@@ -1532,7 +1746,11 @@ pub const AskCard = struct {
             .align_y = .start,
         });
         if (count < DIGITS.len) try ymui.kbd(ctx, @src(), DIGITS[count..][0..1], .{});
-        const lines = field_lines(ctx, draft.text(), text_w);
+        const measured_lines = field_lines(ctx, draft.text(), text_w);
+        const lines: u16 = if (measured_lines > 1)
+            @min(OTHER_LINES_MAX, measured_lines + 1)
+        else
+            1;
         var buffer: ymui.text_input.TextBuffer = .{
             .bytes = draft.text_bytes,
             .len = draft.text_len,
@@ -1722,7 +1940,99 @@ fn estimate_text_height(
 
 fn body_height_cap(ctx: *const Context, scale: f32, cells: bool) f32 {
     if (cells) return @max(6, @floor(ctx.metrics.size.height * 0.4));
-    return @max(@min(BODY_POINTS_MAX * scale, ctx.metrics.size.height * 0.4), 2 * 32 * scale);
+    const col_h = @max(0, ctx.metrics.size.height - 8 * ctx.metrics.line);
+    return @max(@min(BODY_POINTS_MAX * scale, col_h * 0.4), 2 * 32 * scale);
+}
+
+fn scroll_into_view(offset: f32, top: f32, bottom: f32, view_h: f32, max_scroll: f32) f32 {
+    var next = offset;
+    const min_off = bottom - view_h;
+    if (next < min_off) next = min_off;
+    if (next > top) next = top;
+    return std.math.clamp(next, 0, max_scroll);
+}
+
+fn caret_line_of(ctx: *const Context, text: []const u8, caret: u32, width: f32) u32 {
+    const end = @min(@as(usize, caret), text.len);
+    if (end == 0) return 0;
+    const count = wrapped_line_count(ctx, .ui, text[0..end], @max(1, width));
+    return count -| 1;
+}
+
+fn open_scroll_clip(
+    ctx: *Context,
+    id: ymui.Id,
+    content_id: ymui.Id,
+    tag: []const u8,
+    width: f32,
+    height: ymui.element.Sizing,
+    clip_y: bool,
+    offset_y: f32,
+) Error!void {
+    try ymui.element.box_open(ctx, id, .{
+        .tag = tag,
+        .width = .{ .fixed = width },
+        .height = height,
+        .clip_x = true,
+        .clip_y = clip_y,
+    });
+    const clip_id = try ctx.make_id(@src(), .none);
+    var clip = ymui.element.box_declaration(ctx, .{
+        .width = .{ .fixed = width },
+        .height = height,
+        .clip_x = true,
+        .clip_y = clip_y,
+    });
+    clip.clip.child_offset = .{ .x = 0, .y = if (clip_y) -offset_y else 0 };
+    try ctx.open(clip_id, clip, .{});
+    try ymui.element.box_open(ctx, content_id, .{
+        .direction = .column,
+        .width = .{ .fixed = width },
+        .height = .fit,
+    });
+}
+
+fn close_scroll_clip(ctx: *Context) void {
+    ctx.close();
+    ctx.close();
+    ctx.close();
+}
+
+fn wheel_scroll_box(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    id: ymui.Id,
+    offset: *f32,
+    remainder: *f32,
+    limit: f32,
+) bool {
+    if (limit <= 0) return false;
+    const target = ctx.target_of(id) orelse return false;
+    const events = ctx.frame_events();
+    assert(events.len <= ctx.options.events_max);
+    const cell = ctx.metrics.unit == .cell;
+    var moved = false;
+    for (events) |*event| {
+        if (event.handled) continue;
+        switch (event.data) {
+            .wheel => |wheel| {
+                if (ctx.match(event, target, src) != .yes) continue;
+                const down, _ = ymui.scroll.wheel_axes(wheel);
+                if (!std.math.isFinite(down) or down == 0) continue;
+                if (down < 0 and offset.* <= 0) continue;
+                if (down > 0 and offset.* >= limit) continue;
+                const rows: f32 = @floatFromInt(ymui.scroll.wheel_rows(remainder, down));
+                const next = offset.* + ctx.metrics.line * rows;
+                const clamped = std.math.clamp(if (cell) @round(next) else next, 0, limit);
+                if (clamped != next) remainder.* = 0;
+                offset.* = clamped;
+                ctx.handle(event, src);
+                moved = true;
+            },
+            else => {},
+        }
+    }
+    return moved;
 }
 
 fn question_height_cap(ctx: *const Context, body_cap: f32, scale: f32, cells: bool) f32 {
@@ -1836,20 +2146,24 @@ fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
                 continue;
             },
             .code => {
-                const color: ymui.command.ColorToken = if (is_diff and bytes.len > 0)
-                    switch (bytes[0]) {
-                        '+' => .success,
-                        '-' => .danger,
-                        else => .text,
-                    }
-                else
-                    .text;
-                _ = try ymui.label(ctx, @src(), bytes, .{
-                    .key = .{ .number = drawn },
-                    .role = .mono,
-                    .color = color,
-                    .wrap = .words,
-                });
+                if (is_diff) {
+                    const color: ymui.command.ColorToken = if (bytes.len > 0)
+                        switch (bytes[0]) {
+                            '+' => .success,
+                            '-' => .danger,
+                            else => .text,
+                        }
+                    else
+                        .text;
+                    _ = try ymui.label(ctx, @src(), bytes, .{
+                        .key = .{ .number = drawn },
+                        .role = .mono,
+                        .color = color,
+                        .wrap = .words,
+                    });
+                } else {
+                    try draw_code_tokens(ctx, bytes, drawn);
+                }
             },
             else => {
                 var plain_buf: [512]u8 = undefined;
@@ -1867,6 +2181,104 @@ fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
         drawn += 1;
     }
     ymui.column_end(ctx);
+}
+
+const PreviewTokenKind = enum { plain, keyword, string, number, comment, punct };
+const PreviewToken = struct { end: usize, kind: PreviewTokenKind };
+
+fn draw_code_tokens(ctx: *Context, line: []const u8, line_key: u32) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .number = line_key },
+        .width = .grow,
+        .gap = .none,
+        .clip_x = true,
+    });
+    if (line.len == 0) {
+        _ = try ymui.label(ctx, @src(), " ", .{ .role = .mono, .wrap = .none });
+        ymui.row_end(ctx);
+        return;
+    }
+    var pos: usize = 0;
+    var count: u32 = 0;
+    while (pos < line.len and count < PREVIEW_TOKENS_MAX) : (count += 1) {
+        const tok = next_preview_token(line, pos);
+        const color: ymui.command.ColorToken = switch (tok.kind) {
+            .keyword => .accent,
+            .string => .success,
+            .comment, .punct => .muted,
+            .number, .plain => .text,
+        };
+        _ = try ymui.label(ctx, @src(), line[pos..tok.end], .{
+            .key = .{ .number = line_key * PREVIEW_TOKENS_MAX + count },
+            .role = .mono,
+            .color = color,
+            .wrap = .none,
+        });
+        pos = tok.end;
+    }
+    ymui.row_end(ctx);
+}
+
+fn next_preview_token(line: []const u8, start: usize) PreviewToken {
+    const b = line[start];
+    if (b == ' ' or b == '\t') {
+        var i = start + 1;
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+        return .{ .end = i, .kind = .plain };
+    }
+    if ((b == '-' and start + 1 < line.len and line[start + 1] == '-') or
+        (b == '/' and start + 1 < line.len and line[start + 1] == '/') or
+        b == '#')
+    {
+        return .{ .end = line.len, .kind = .comment };
+    }
+    if (b == '\'' or b == '"' or b == '`') {
+        var i = start + 1;
+        while (i < line.len) : (i += 1) {
+            if (line[i] == '\\' and i + 1 < line.len) {
+                i += 1;
+                continue;
+            }
+            if (line[i] == b) {
+                i += 1;
+                break;
+            }
+        }
+        return .{ .end = i, .kind = .string };
+    }
+    if (std.ascii.isDigit(b)) {
+        var i = start + 1;
+        while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_' or
+            line[i] == '.')) : (i += 1)
+        {}
+        return .{ .end = i, .kind = .number };
+    }
+    if (std.ascii.isAlphabetic(b) or b == '_') {
+        var i = start + 1;
+        while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) : (i += 1) {}
+        const word = line[start..i];
+        return .{ .end = i, .kind = if (is_preview_keyword(word)) .keyword else .plain };
+    }
+    return .{ .end = start + 1, .kind = .punct };
+}
+
+const PREVIEW_KEYWORDS = std.StaticStringMap(void).initComptime(.{
+    .{ "SELECT", {} },   .{ "FROM", {} },    .{ "WHERE", {} },  .{ "CREATE", {} },
+    .{ "TABLE", {} },    .{ "INDEX", {} },   .{ "INSERT", {} }, .{ "INTO", {} },
+    .{ "VALUES", {} },   .{ "UPDATE", {} },  .{ "DELETE", {} }, .{ "DROP", {} },
+    .{ "ALTER", {} },    .{ "PRIMARY", {} }, .{ "KEY", {} },    .{ "INTEGER", {} },
+    .{ "TEXT", {} },     .{ "REAL", {} },    .{ "BLOB", {} },   .{ "NULL", {} },
+    .{ "NOT", {} },      .{ "AND", {} },     .{ "OR", {} },     .{ "JOIN", {} },
+    .{ "select", {} },   .{ "from", {} },    .{ "where", {} },  .{ "create", {} },
+    .{ "table", {} },    .{ "const", {} },   .{ "var", {} },    .{ "fn", {} },
+    .{ "pub", {} },      .{ "return", {} },  .{ "if", {} },     .{ "else", {} },
+    .{ "for", {} },      .{ "while", {} },   .{ "struct", {} }, .{ "enum", {} },
+    .{ "switch", {} },   .{ "def", {} },     .{ "class", {} },  .{ "import", {} },
+    .{ "function", {} }, .{ "let", {} },     .{ "true", {} },   .{ "false", {} },
+});
+
+fn is_preview_keyword(word: []const u8) bool {
+    return PREVIEW_KEYWORDS.has(word);
 }
 
 fn needs_space(text: []const u8, caret: u32) bool {
