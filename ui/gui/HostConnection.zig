@@ -352,6 +352,58 @@ fn stop(connection: *HostConnection, socket: []const u8) Failure!void {
     return error.StopFailed;
 }
 
+/// The passes of `settle_online` before it gives up.
+const SETTLE_PASSES_MAX = 2000;
+
+/// Runs the frame loop's pump and perform until the app is online.
+fn settle_online(connection: *HostConnection, app: *App, arena: Allocator, now: *u64) !void {
+    const io = connection.client.io;
+    for (0..SETTLE_PASSES_MAX) |_| {
+        _ = connection.pump(app, arena, now.*);
+        connection.perform(app, arena, now.*);
+        if (online(app)) return;
+        try io.sleep(.fromMilliseconds(10), .awake);
+        now.* += 10;
+    }
+    return error.NotOnline;
+}
+
+// no reference test: the reference GUI has no reconnect loop; each link calls
+// host_conn.connect (src/host_conn/host_conn_unix.odin:49-61), which dials the host first and
+// starts one only when none answers. A search of src/gui for "reconnect" found nothing.
+test "host connection: a lost link attaches again to the running host" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var connection: HostConnection = try .init(
+        gpa,
+        io,
+        fixture.state_dir(),
+        fixture.project(),
+        .normal,
+    );
+    defer connection.deinit();
+    var now: u64 = 1000;
+    try connection.settle_online(&app, arena, &now);
+    const host_pid: i64 = fixture.host.?.child.id orelse return error.NoHostPid;
+    try std.testing.expectEqual(host_pid, connection.server_pid);
+    try std.testing.expect(connection.attached_once);
+
+    connection.lost(&app, now);
+    try std.testing.expectEqual(.retrying, app.host_status.state);
+    try connection.settle_online(&app, arena, &now);
+    try std.testing.expectEqual(host_pid, connection.server_pid);
+    try std.testing.expectEqual(0, connection.diagnostics.len);
+}
+
 /// Never signal a PID based on untrusted initialize JSON alone.
 fn peer_pid(fd: Io.net.Socket.Handle) ?std.posix.pid_t {
     switch (builtin.os.tag) {
