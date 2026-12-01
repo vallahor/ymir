@@ -18,10 +18,80 @@ const assert = std.debug.assert;
 pub const RESET_ICON: ymui.command.Icon = .rotate_ccw;
 pub const RESET_TIP = "Reset to default";
 pub const PAGE_WIDTH_MAX: f32 = 720;
+/// The width of a value field (fonts, voice model, worker profiles, skills).
+pub const VALUE_FIELD_WIDTH: f32 = 240;
+/// Minimum width of a value field on a narrow page.
+pub const VALUE_FIELD_WIDTH_MIN: f32 = 80;
 /// The width of a select field.
 pub const SELECT_WIDTH: f32 = 150;
+/// Duration a jumped-to settings row stays highlighted after search navigation.
+pub const FLASH_MS: u64 = 1600;
 /// A row's text keeps this much beside its control, else the control goes under the text.
 const TEXT_WIDTH_MIN: f32 = 160;
+
+/// Fit a value field to the available page width (reference: src/gui/app_settings.odin:36).
+pub fn field_width(ctx: *const Context, page_width: f32) f32 {
+    const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20 else 1;
+    const min_w = if (ctx.metrics.unit == .pixel) VALUE_FIELD_WIDTH_MIN * scale else 12;
+    const target_w = if (ctx.metrics.unit == .pixel) VALUE_FIELD_WIDTH * scale else 24;
+    return @max(@min(target_w, page_width), min_w);
+}
+
+pub const WordCut = struct {
+    text: []const u8,
+    cut: bool,
+};
+
+/// Shorten one unbreakable word (no spaces) wider than `room`.
+/// Paths keep their end (with leading "…"); other text keeps its start (with trailing "…").
+/// Cuts only on UTF-8 codepoint boundaries (reference: src/gui/app_settings.odin:108).
+pub fn word_cut(
+    ctx: *const Context,
+    role: ymui.metrics.TextRole,
+    text: []const u8,
+    room: f32,
+    buf: []u8,
+) WordCut {
+    if (text.len == 0 or room <= 0) return .{ .text = text, .cut = false };
+    if (std.mem.findScalar(u8, text, ' ') != null) return .{ .text = text, .cut = false };
+    if (ctx.text_size(role, text).width <= room) return .{ .text = text, .cut = false };
+    const ellipsis = "…";
+    const left = room - ctx.text_size(role, ellipsis).width;
+    if (left <= 0 or buf.len < ellipsis.len) return .{ .text = text, .cut = false };
+    if (std.mem.findScalar(u8, text, '/') != null) {
+        var k: usize = text.len;
+        while (k > 0 and ctx.text_size(role, text[k - 1 ..]).width <= left) {
+            k -= 1;
+        }
+        // Advance to next UTF-8 codepoint start boundary.
+        while (k < text.len and (text[k] & 0xc0) == 0x80) {
+            k += 1;
+        }
+        const tail = text[k..];
+        const max_tail = buf.len - ellipsis.len;
+        const clamped = if (tail.len > max_tail) blk: {
+            var start = tail.len - max_tail;
+            while (start < tail.len and (tail[start] & 0xc0) == 0x80) start += 1;
+            break :blk tail[start..];
+        } else tail;
+        @memcpy(buf[0..ellipsis.len], ellipsis);
+        @memcpy(buf[ellipsis.len..][0..clamped.len], clamped);
+        return .{ .text = buf[0 .. ellipsis.len + clamped.len], .cut = true };
+    }
+    var n: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[index]) catch 1;
+        const next = @min(text.len, index + seq_len);
+        if (next > buf.len - ellipsis.len) break;
+        if (ctx.text_size(role, text[0..next]).width > left) break;
+        n = next;
+        index = next;
+    }
+    @memcpy(buf[0..n], text[0..n]);
+    @memcpy(buf[n..][0..ellipsis.len], ellipsis);
+    return .{ .text = buf[0 .. n + ellipsis.len], .cut = true };
+}
 const CONTROL_GAP: f32 = 24;
 const STACK_GAP: f32 = 8;
 const ROW_HEIGHT_MIN: f32 = 36;
@@ -258,11 +328,29 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
             .align_y = .center,
             .height_min = px(ctx, LINE_HEIGHT_MIN, 1),
         }, .{ .gap = px_u16(ctx, 6, 1) });
-        _ = try ymui.label(ctx, @src(), options.title, .{ .tag = options.title_tag });
+        var title_buf: [512]u8 = undefined;
+        const shown_title = if (ctx.metrics.unit == .pixel and row_box != null)
+            word_cut(ctx, .ui, options.title, row_width / 2, &title_buf)
+        else
+            WordCut{ .text = options.title, .cut = false };
+        const title_id = try ymui.label(
+            ctx,
+            @src(),
+            shown_title.text,
+            .{ .tag = options.title_tag },
+        );
+        if (shown_title.cut) try ymui.tooltip(ctx, title_id, options.title, .below);
         if (options.dirty) reset = try reset_button(ctx);
         ctx.close();
         if (options.description.len > 0) {
-            _ = try ymui.label(ctx, @src(), options.description, .{
+            var desc_buf: [512]u8 = undefined;
+            const desc_room = if (text_width > 0) text_width else row_width;
+            const desc_min = @max(desc_room, px(ctx, TEXT_WIDTH_MIN, 20));
+            const shown_desc = if (ctx.metrics.unit == .pixel and row_box != null)
+                word_cut(ctx, .small, options.description, desc_min, &desc_buf)
+            else
+                WordCut{ .text = options.description, .cut = false };
+            _ = try ymui.label(ctx, @src(), shown_desc.text, .{
                 .role = .small,
                 .color = .muted,
             });
@@ -282,6 +370,80 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
 pub fn settings_row_end(ctx: *Context) void {
     ctx.close(); // the controls
     ctx.close(); // the row
+}
+
+pub const NoteOptions = struct {
+    key: Key = .none,
+    tag: []const u8 = "",
+    color: ymui.command.ColorToken = .muted,
+    indent: f32 = 0,
+    gap_bottom: f32 = 6,
+};
+
+/// Small wrapped text across the settings page (reference: src/gui/app_settings.odin:135).
+pub fn note(ctx: *Context, src: Source, text: []const u8, options: NoteOptions) Error!void {
+    const id = try ctx.make_id(src, options.key);
+    try open_exact(ctx, id, .{
+        .tag = options.tag,
+        .width = .grow,
+    }, .{
+        .left = px_u16(ctx, options.indent, options.indent),
+        .top = px_u16(ctx, 4, 0),
+        .bottom = px_u16(ctx, options.gap_bottom, 0),
+    });
+    _ = try ymui.label(ctx, @src(), text, .{
+        .role = .small,
+        .color = options.color,
+    });
+    ctx.close();
+}
+
+pub const StepperOptions = struct {
+    key: Key = .none,
+    less_tag: []const u8 = "",
+    more_tag: []const u8 = "",
+    less_label: []const u8 = "Decrease",
+    more_label: []const u8 = "Increase",
+};
+
+/// Bounded decrease/increase stepper control (reference: src/gui/app_settings.odin:144).
+pub fn stepper(
+    ctx: *Context,
+    src: Source,
+    value_text: []const u8,
+    can_down: bool,
+    can_up: bool,
+    options: StepperOptions,
+) Error!i8 {
+    _ = try ymui.row_begin(ctx, src, .{
+        .key = options.key,
+        .gap = .sm,
+        .align_y = .center,
+    });
+    defer ymui.row_end(ctx);
+    const less = try ymui.icon_button(ctx, @src(), .chevron_down, .{
+        .tag = options.less_tag,
+        .accessible_label = options.less_label,
+        .tip = options.less_label,
+        .disabled = !can_down,
+    });
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = px(ctx, 64, 6) },
+        .height = .{ .fixed = px(ctx, 28, 1) },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), value_text, .{ .wrap = .none });
+    ymui.box_end(ctx);
+    const more = try ymui.icon_button(ctx, @src(), .chevron_up, .{
+        .tag = options.more_tag,
+        .accessible_label = options.more_label,
+        .tip = options.more_label,
+        .disabled = !can_up,
+    });
+    if (less) return -1;
+    if (more) return 1;
+    return 0;
 }
 
 pub const TextButton = struct {
@@ -363,10 +525,28 @@ fn reset_button(ctx: *Context) Error!bool {
 
 /// The open list of the select fields of a page: at most one shows.
 pub const Select = struct {
+    pub const FILTER_BYTES_MAX = 64;
     /// The field whose list shows; `.none`: no list.
     open: Id = .none,
-    /// The lit row of the list.
+    /// The lit row of the list (within the filtered rows).
     cursor: u32 = 0,
+    /// Case-insensitive text filter typed while the list is open.
+    filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
+    filter_len: u8 = 0,
+
+    pub fn filter(sel: *const Select) []const u8 {
+        return sel.filter_bytes[0..sel.filter_len];
+    }
+
+    pub fn clear_filter(sel: *Select) void {
+        sel.filter_len = 0;
+    }
+
+    pub fn close(sel: *Select) void {
+        sel.open = .none;
+        sel.cursor = 0;
+        sel.filter_len = 0;
+    }
 };
 
 pub const SelectOptions = struct {
@@ -398,14 +578,15 @@ pub fn select(
     const count: u32 = @intCast(items.len);
     const id = try ctx.make_id(src, options.key);
     var picked: ?u32 = null;
-    if (state.open == id) picked = list_keys(ctx, state, id, count);
+    if (state.open == id) picked = list_keys(ctx, state, id, items);
     const hit = try ymui.element.interact(ctx, src, id, .{ .disabled = options.disabled });
     if (hit.fired()) {
         if (state.open == id) {
-            state.open = .none;
+            state.close();
         } else if (count > 0) {
             state.open = id;
             state.cursor = selected orelse 0;
+            state.clear_filter();
         }
         ctx.refresh(@src());
     }
@@ -413,12 +594,15 @@ pub fn select(
         options.text
     else if (selected) |at| items[at] else "";
     const open = state.open == id;
+    const min_w = px(ctx, VALUE_FIELD_WIDTH_MIN, 12);
+    const avail_w = @max(min_w, ctx.metrics.size.width - px(ctx, 48, 4));
+    const fixed_w = @min(px(ctx, options.width, 16), avail_w);
     try open_exact(ctx, id, .{
         .tag = options.tag,
         .semantic = .button,
         .accessible_label = shown,
         .states = hit.states(open, options.disabled),
-        .width = .{ .fixed = px(ctx, options.width, 16) },
+        .width = .{ .fixed = fixed_w },
         .height = .{ .fixed = px(ctx, 28, 1) },
         .align_y = .center,
         .padding_x = .sm,
@@ -455,7 +639,7 @@ pub fn select(
     }
     ymui.box_end(ctx);
     if (picked != null) {
-        state.open = .none;
+        state.close();
         ctx.focus = id;
         ctx.refresh(@src());
     }
@@ -465,15 +649,66 @@ pub fn select(
 /// The most items a select lists.
 pub const LIST_ITEMS_MAX = 4096;
 
+/// Case-insensitive substring match for select dropdown filtering.
+pub fn filter_matches(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn collect_filtered(
+    items: []const []const u8,
+    query: []const u8,
+    out: *[LIST_ITEMS_MAX]u32,
+) []const u32 {
+    var count: usize = 0;
+    for (items, 0..) |item, idx| {
+        if (count == LIST_ITEMS_MAX) break;
+        if (filter_matches(item, query)) {
+            out[count] = @intCast(idx);
+            count += 1;
+        }
+    }
+    return out[0..count];
+}
+
+fn append_filter_codepoint(state: *Select, cp: u21) bool {
+    var encoded: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(cp, &encoded) catch return false;
+    if (state.filter_len + n > Select.FILTER_BYTES_MAX) return false;
+    @memcpy(state.filter_bytes[state.filter_len..][0..n], encoded[0..n]);
+    state.filter_len += @intCast(n);
+    state.cursor = 0;
+    return true;
+}
+
+fn pop_filter_codepoint(state: *Select) bool {
+    if (state.filter_len == 0) return false;
+    var len: usize = state.filter_len - 1;
+    while (len > 0 and (state.filter_bytes[len] & 0xc0) == 0x80) len -= 1;
+    state.filter_len = @intCast(len);
+    state.cursor = 0;
+    return true;
+}
+
 /// The keys of an open list while its field holds the focus; another focus closes the list.
-fn list_keys(ctx: *Context, state: *Select, field: Id, count: u32) ?u32 {
+fn list_keys(ctx: *Context, state: *Select, field: Id, items: []const []const u8) ?u32 {
     assert(state.open == field);
-    if (ctx.focus != field or count == 0) {
-        state.open = .none;
+    if (ctx.focus != field or items.len == 0) {
+        state.close();
         return null;
     }
-    const last = count - 1;
-    state.cursor = @min(state.cursor, last);
+    var indices_buf: [LIST_ITEMS_MAX]u32 = undefined;
+    var matched = collect_filtered(items, state.filter(), &indices_buf);
+    if (matched.len > 0) {
+        state.cursor = @min(state.cursor, @as(u32, @intCast(matched.len - 1)));
+    } else {
+        state.cursor = 0;
+    }
     var picked: ?u32 = null;
     for (ctx.frame_events()) |*event| {
         if (event.handled or state.open != field) continue;
@@ -481,18 +716,40 @@ fn list_keys(ctx: *Context, state: *Select, field: Id, count: u32) ?u32 {
             .key => |key| {
                 if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
                 switch (key.code) {
-                    .up => state.cursor -|= 1,
-                    .down => state.cursor = @min(last, state.cursor + 1),
-                    .tab => if (key.mods.shift) {
-                        state.cursor = if (state.cursor == 0) last else state.cursor - 1;
-                    } else {
-                        state.cursor = if (state.cursor == last) 0 else state.cursor + 1;
+                    .up => if (matched.len > 0) {
+                        state.cursor -|= 1;
                     },
-                    .enter => picked = state.cursor,
-                    .codepoint => if (key.codepoint == ' ') {
-                        picked = state.cursor;
+                    .down => if (matched.len > 0) {
+                        state.cursor = @min(@as(u32, @intCast(matched.len - 1)), state.cursor + 1);
+                    },
+                    .tab => if (matched.len > 0) {
+                        const last: u32 = @intCast(matched.len - 1);
+                        if (key.mods.shift) {
+                            state.cursor = if (state.cursor == 0) last else state.cursor - 1;
+                        } else {
+                            state.cursor = if (state.cursor == last) 0 else state.cursor + 1;
+                        }
+                    },
+                    .enter => if (matched.len > 0) {
+                        picked = matched[state.cursor];
+                    },
+                    .backspace => {
+                        _ = pop_filter_codepoint(state);
+                        matched = collect_filtered(items, state.filter(), &indices_buf);
+                    },
+                    .codepoint => if (key.codepoint == ' ' and state.filter_len == 0) {
+                        if (matched.len > 0) picked = matched[state.cursor];
+                    } else if (key.codepoint >= 0x20 and key.codepoint != 0x7f) {
+                        _ = append_filter_codepoint(state, key.codepoint);
+                        matched = collect_filtered(items, state.filter(), &indices_buf);
                     } else continue,
-                    .escape => state.open = .none,
+                    .escape => if (state.filter_len > 0) {
+                        state.clear_filter();
+                        state.cursor = 0;
+                        matched = collect_filtered(items, state.filter(), &indices_buf);
+                    } else {
+                        state.close();
+                    },
                     else => continue,
                 }
                 ctx.handle(event, @src());
@@ -510,7 +767,7 @@ fn list_keys(ctx: *Context, state: *Select, field: Id, count: u32) ?u32 {
                 else
                     false;
                 if (!inside_card and !inside_field) {
-                    state.open = .none;
+                    state.close();
                     ctx.refresh(@src());
                 }
             },
@@ -520,23 +777,50 @@ fn list_keys(ctx: *Context, state: *Select, field: Id, count: u32) ?u32 {
     return picked;
 }
 
-/// The list card under an open field; returns a clicked item.
+/// Choose above/below placement for a select dropdown within the viewport bounds
+/// (reference: src/gui/app_settings.odin:232).
+pub fn select_placement(
+    ctx: *const Context,
+    field: Id,
+    visible_rows: u32,
+    row_height: f32,
+    extra_height: f32,
+) ymui.layer.Placement {
+    const box = ctx.box_of(field) orelse return .below;
+    const popup_h = @as(f32, @floatFromInt(visible_rows)) * row_height + extra_height;
+    const margin = px(ctx, 8, 1);
+    const fits_below = box.y + box.height + popup_h <= ctx.metrics.size.height - margin;
+    if (!fits_below and box.y - popup_h >= margin) return .above;
+    return .below;
+}
+
+/// The list card under (or above) an open field with text filter; returns a clicked item index.
 fn list(
     ctx: *Context,
     state: *Select,
     field: Id,
     items: []const []const u8,
-    field_width: f32,
+    select_width: f32,
 ) Error!?u32 {
     assert(state.open == field);
-    const count: u32 = @intCast(items.len);
+    var indices_buf: [LIST_ITEMS_MAX]u32 = undefined;
+    const matched = collect_filtered(items, state.filter(), &indices_buf);
+    const count: u32 = @intCast(matched.len);
     const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
-    var width = px(ctx, field_width, 16);
+    var width = @max(px(ctx, select_width, 16), px(ctx, 200, 16));
     for (items) |item| width = @max(width, ctx.text_size(.ui, item).width + 3 * inset);
-    _ = try ymui.layer_begin(ctx, list_src(), .{ .placement = .below, .card = .{
+    const max_w = @max(px(ctx, 120, 16), ctx.metrics.size.width - px(ctx, 16, 2));
+    width = @min(width, max_w);
+    const row_height = px(ctx, 26, 1);
+    const visible_rows: u32 = @intCast(@max(1, @min(count, LIST_ROWS_MAX)));
+    const show_filter = ctx.metrics.unit == .pixel or state.filter_len > 0;
+    const extra_h = if (show_filter) px(ctx, 36, 2) else px(ctx, 12, 1);
+    const placement = select_placement(ctx, field, visible_rows, row_height, extra_h);
+    _ = try ymui.layer_begin(ctx, list_src(), .{ .placement = placement, .card = .{
         .tag = "settings_select_list",
         .direction = .column,
         .padding = .xs,
+        .gap = .xs,
         .width = .{ .fixed = width },
         .fill = .surface,
         .border = .thin,
@@ -544,7 +828,35 @@ fn list(
         .radius = .card,
     } });
     defer ymui.layer_end(ctx);
-    const row_height = px(ctx, 26, 1);
+    if (show_filter) {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "settings_select_filter",
+            .width = .grow,
+            .height = .{ .fixed = px(ctx, 24, 1) },
+            .padding_x = .sm,
+            .align_y = .center,
+            .fill = .input,
+            .border = .thin,
+            .border_color = .border,
+            .radius = .inner,
+            .clip_x = true,
+        });
+        if (state.filter_len > 0) {
+            _ = try ymui.label(ctx, @src(), state.filter(), .{ .wrap = .none });
+        } else {
+            _ = try ymui.label(ctx, @src(), "Filter", .{ .color = .faint_text, .wrap = .none });
+        }
+        ymui.row_end(ctx);
+    }
+    if (count == 0) {
+        _ = try ymui.label(ctx, @src(), "No matches", .{
+            .tag = "settings_select_empty",
+            .color = .muted,
+            .role = .small,
+            .wrap = .none,
+        });
+        return null;
+    }
     const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
         .rows = @intCast(@min(count, LIST_ROWS_MAX)),
         .row_height = row_height,
@@ -552,11 +864,12 @@ fn list(
     });
     defer ymui.scroll.scroll_list_end(ctx);
     var picked: ?u32 = null;
-    for (items[window.first..window.end], window.first..) |item, index| {
-        const at: u32 = @intCast(index);
-        const id = try ctx.make_id(@src(), .{ .number = at });
+    for (matched[window.first..window.end], window.first..) |orig_index, filtered_idx| {
+        const item = items[orig_index];
+        const at: u32 = @intCast(filtered_idx);
+        const id = try ctx.make_id(@src(), .{ .number = orig_index });
         const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-        if (hit.clicked) picked = at;
+        if (hit.clicked) picked = orig_index;
         const lit = state.cursor == at;
         try ymui.element.box_open(ctx, id, .{
             .tag = if (lit) "settings_select_lit" else "settings_select_item",
@@ -577,4 +890,100 @@ fn list(
         ymui.box_end(ctx);
     }
     return picked;
+}
+
+// reference: src/gui/app_settings.odin:36, :108 (set_field_w, set_word_cut)
+test "settings controls: word_cut preserves path ends and field_width clamps to page width" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var screen: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    defer screen.deinit();
+
+    const Probe = struct {
+        checked: bool = false,
+        pub fn run(p: *@This(), c: *Context) Error!void {
+            std.debug.assert(field_width(c, 400) == VALUE_FIELD_WIDTH);
+            std.debug.assert(field_width(c, 160) == 160);
+            std.debug.assert(field_width(c, 40) == VALUE_FIELD_WIDTH_MIN);
+
+            var buf: [64]u8 = undefined;
+            const spaced = word_cut(c, .ui, "two words here", 20, &buf);
+            std.debug.assert(!spaced.cut and std.mem.eql(u8, spaced.text, "two words here"));
+
+            const path = "/Users/vallahor/projects/ymir/ui/app/SettingsPages.zig";
+            const cut_path = word_cut(c, .ui, path, 160, &buf);
+            std.debug.assert(cut_path.cut);
+            std.debug.assert(std.mem.startsWith(u8, cut_path.text, "…"));
+            std.debug.assert(std.mem.endsWith(u8, cut_path.text, "SettingsPages.zig"));
+            std.debug.assert(std.unicode.utf8ValidateSlice(cut_path.text));
+
+            const long_word = "supercalifragilisticexpialidocious";
+            const cut_word = word_cut(c, .ui, long_word, 90, &buf);
+            std.debug.assert(cut_word.cut);
+            std.debug.assert(std.mem.endsWith(u8, cut_word.text, "…"));
+            std.debug.assert(std.mem.startsWith(u8, cut_word.text, "super"));
+            std.debug.assert(std.unicode.utf8ValidateSlice(cut_word.text));
+            p.checked = true;
+        }
+    };
+    var probe: Probe = .{};
+    _ = try screen.settle(ctx, &probe);
+    try testing.expect(probe.checked);
+}
+
+// reference: src/gui/app_settings.odin:194, :232 (set_select, set_select_post)
+test "settings controls: select filters case-insensitively; Escape clears filter first" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var screen: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    defer screen.deinit();
+
+    try testing.expect(filter_matches("Claude Sonnet", "son"));
+    try testing.expect(!filter_matches("Claude Sonnet", "opus"));
+
+    const Probe = struct {
+        sel: Select = .{},
+        picked: ?u32 = null,
+        pub fn run(p: *@This(), c: *Context) Error!void {
+            _ = try ymui.column_begin(c, @src(), .{
+                .width = .grow,
+                .height = .grow,
+                .padding = .md,
+            });
+            defer ymui.column_end(c);
+            const items = [_][]const u8{ "Alpha", "Beta", "Gamma" };
+            if (try select(c, @src(), &p.sel, &items, 0, .{ .tag = "sel_test" })) |at| {
+                p.picked = at;
+            }
+        }
+    };
+    var probe: Probe = .{};
+    _ = try screen.settle(ctx, &probe);
+    try screen.click_tag(ctx, "sel_test");
+    _ = try screen.settle(ctx, &probe);
+    try testing.expect(ctx.find_tag("settings_select_list") != null);
+
+    // Typing filters the list; non-matching shows "No matches".
+    try screen.write_text("zz");
+    _ = try screen.settle(ctx, &probe);
+    try testing.expectEqualStrings("zz", probe.sel.filter());
+    try testing.expect(ctx.find_tag("settings_select_empty") != null);
+
+    // First Escape clears filter while keeping the list open.
+    try screen.press_key(.escape, .{});
+    _ = try screen.settle(ctx, &probe);
+    try testing.expectEqualStrings("", probe.sel.filter());
+    try testing.expect(ctx.find_tag("settings_select_list") != null);
+
+    // Filter to "gam" and press Enter to pick index 2 ("Gamma").
+    try screen.write_text("gam");
+    _ = try screen.settle(ctx, &probe);
+    try screen.press_key(.enter, .{});
+    _ = try screen.settle(ctx, &probe);
+    try testing.expectEqual(@as(?u32, 2), probe.picked);
+    try testing.expect(ctx.find_tag("settings_select_list") == null);
 }
