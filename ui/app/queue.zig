@@ -9,6 +9,8 @@ const Piece = ymui.text_wrap.Piece;
 pub const ROWS_MAX: u32 = 64;
 const GROUP_LIMIT = 3;
 pub const QUEUE_BUBBLE_LINES: u32 = 6;
+pub const QUEUE_MAX_SHARE: f32 = 0.35;
+pub const QUEUE_MAX_MIN: f32 = 160;
 pub const QUEUE_THUMB_H: f32 = 96;
 pub const QUEUE_IMG_SCOPE: u64 = @as(u64, 1) << 40;
 pub const COMPOSER_IMG_SCOPE: u64 = @as(u64, 1) << 41;
@@ -61,6 +63,9 @@ pub const Queue = struct {
     modes: [ROWS_MAX]wire.TurnMode = undefined,
     image_counts: [ROWS_MAX]u8 = undefined,
     expanded: [ROWS_MAX]bool = undefined,
+    folded: [ROWS_MAX]bool = @splat(false),
+    bubble_scroll: [ROWS_MAX]f32 = @splat(0),
+    bubble_scroll_rem: [ROWS_MAX]f32 = @splat(0),
     ranges: [ROWS_MAX]Span = undefined,
     bytes: std.ArrayList(u8) = .empty,
     pieces: std.ArrayList(Piece) = .empty,
@@ -79,6 +84,10 @@ pub const Queue = struct {
     all: bool = false,
     width: f32 = -1,
     line: f32 = 0,
+    box_scroll: f32 = 0,
+    box_scroll_rem: f32 = 0,
+    box_seen: u32 = 0,
+    box_edit: Key = .none,
     /// Snapshot of steer texts being pulled back (reference app_queue.odin:106).
     pull_spans: [ROWS_MAX]Span = undefined,
     pull_images: [ROWS_MAX]u8 = @splat(0),
@@ -233,6 +242,13 @@ pub const Queue = struct {
         q.floor_seq = 0;
         q.due = false;
         q.awaiting_steer = false;
+        q.box_scroll = 0;
+        q.box_scroll_rem = 0;
+        q.box_seen = 0;
+        q.box_edit = .none;
+        q.folded = @splat(false);
+        q.bubble_scroll = @splat(0);
+        q.bubble_scroll_rem = @splat(0);
         q.bytes.clearRetainingCapacity();
         q.pieces.clearRetainingCapacity();
         q.pull_clear();
@@ -335,6 +351,9 @@ pub const Queue = struct {
         if (rows.len > ROWS_MAX) return error.QueueTooLarge;
         var keys: [ROWS_MAX]Key = undefined;
         var expanded: [ROWS_MAX]bool = @splat(false);
+        var folded: [ROWS_MAX]bool = @splat(false);
+        var bscroll: [ROWS_MAX]f32 = @splat(0);
+        var brem: [ROWS_MAX]f32 = @splat(0);
         var total: usize = 0;
         var next = q.next;
         for (rows, 0..) |row, i| {
@@ -348,6 +367,9 @@ pub const Queue = struct {
                 if (!std.mem.eql(u8, q.id(@intCast(j)), row.id)) continue;
                 keys[i] = q.keys[j];
                 expanded[i] = q.expanded[j];
+                folded[i] = q.folded[j];
+                bscroll[i] = q.bubble_scroll[j];
+                brem[i] = q.bubble_scroll_rem[j];
                 break;
             } else {
                 if (next == std.math.maxInt(u32)) return error.QueueTooLarge;
@@ -368,6 +390,9 @@ pub const Queue = struct {
         q.next = next;
         q.keys = keys;
         q.expanded = expanded;
+        q.folded = folded;
+        q.bubble_scroll = bscroll;
+        q.bubble_scroll_rem = brem;
         q.width = -1;
         if (q.count <= GROUP_LIMIT) q.all = false;
     }
@@ -394,6 +419,9 @@ pub const Queue = struct {
         q.modes[i] = .queue;
         q.image_counts[i] = 0;
         q.expanded[i] = false;
+        q.folded[i] = false;
+        q.bubble_scroll[i] = 0;
+        q.bubble_scroll_rem[i] = 0;
         q.count += 1;
         q.width = -1;
         return key;
@@ -411,7 +439,11 @@ pub const Queue = struct {
         @memmove(q.bytes.items[start + size ..], q.bytes.items[start..end]);
         @memcpy(q.bytes.items[start..][0..size], body);
         for (q.texts[at..last]) |*span| span.at += size;
-        inline for (.{ "keys", "ids", "texts", "modes", "expanded", "image_counts" }) |field| {
+        inline for (.{
+            "keys",         "ids",    "texts",         "modes",
+            "expanded",     "folded", "bubble_scroll", "bubble_scroll_rem",
+            "image_counts",
+        }) |field| {
             const items = @field(q, field)[at..q.count];
             const inserted = items[items.len - 1];
             @memmove(items[1..], items[0 .. items.len - 1]);
@@ -447,7 +479,11 @@ pub const Queue = struct {
             q.bytes.items.len -= s.len;
             for (q.texts[i + 1 .. q.count]) |*later| later.at -= s.len;
         }
-        inline for (.{ "keys", "ids", "texts", "modes", "expanded", "image_counts" }) |field| {
+        inline for (.{
+            "keys",         "ids",    "texts",         "modes",
+            "expanded",     "folded", "bubble_scroll", "bubble_scroll_rem",
+            "image_counts",
+        }) |field| {
             const items = @field(q, field)[0..q.count];
             @memmove(items[i .. q.count - 1], items[i + 1 ..]);
         }
@@ -517,6 +553,9 @@ pub const Queue = struct {
         preview: *@import("ImagePreview.zig"),
     ) ymui.context.Error!?Action {
         if (budget == 0) return null;
+        if (source == .local and ctx.metrics.unit == .pixel) {
+            return q.draw_pixel_local(ctx, src, session, editing, images, preview);
+        }
         const window = try ymui.scroll.scroll_list_begin(ctx, src, lines, .{
             .tag = if (source == .local) "queue_list" else "pending_list",
             .key = .{ .text = session },
@@ -629,7 +668,387 @@ pub const Queue = struct {
         ymui.scroll.scroll_list_end(ctx);
         return action;
     }
+
+    fn pixel_row_height(q: *const Queue, i: usize, line_h: f32, scale: f32) f32 {
+        const n = q.ranges[i].len;
+        const long = n > QUEUE_BUBBLE_LINES;
+        const fold_h: f32 = if (long) line_h else 0;
+        const vis: u32 = if (long and q.folded[i]) QUEUE_BUBBLE_LINES else @max(n, 1);
+        const body_h = @as(f32, @floatFromInt(vis)) * line_h;
+        const actions_h = 24 * scale + 12 * scale;
+        return fold_h + body_h + actions_h;
+    }
+
+    fn shown_for(q: *const Queue, editing: Key) u32 {
+        if (q.count <= GROUP_LIMIT or q.all) return q.count;
+        if (editing != .none) {
+            if (q.find(editing)) |idx| {
+                if (idx >= GROUP_LIMIT - 1) return q.count;
+            }
+        }
+        return GROUP_LIMIT - 1;
+    }
+
+    fn pixel_content_height(q: *const Queue, shown_n: u32, line_h: f32, scale: f32) f32 {
+        var h: f32 = 8 * scale;
+        for (0..shown_n) |i| {
+            h += q.pixel_row_height(i, line_h, scale);
+        }
+        if (q.count > GROUP_LIMIT) h += 24 * scale + 4 * scale;
+        return h;
+    }
+
+    /// Draws the local queue in pixel mode: long messages show whole by default, "Show less"
+    /// folds a message to `QUEUE_BUBBLE_LINES` with an inner scroll area, and a queue taller
+    /// than `QUEUE_MAX_SHARE` of the timeline scrolls in a box kept at its end
+    /// (`app_queue.odin:342`).
+    fn draw_pixel_local(
+        q: *Queue,
+        ctx: *ymui.Context,
+        src: std.lang.SourceLocation,
+        session: []const u8,
+        editing: Key,
+        images: *const @import("Images.zig"),
+        preview: *@import("ImagePreview.zig"),
+    ) ymui.context.Error!?Action {
+        const line_h = ctx.metrics.line;
+        const scale = line_h / 20;
+        const col_h = @max(0, ctx.metrics.size.height - 9 * line_h);
+        const cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
+        const shown_n = q.shown_for(editing);
+        const content_h = q.pixel_content_height(shown_n, line_h, scale);
+        const scrolls = content_h > cap;
+        const view_h = if (scrolls) cap else content_h;
+        const max_scroll = @max(0, content_h - view_h);
+        if (q.count != q.box_seen) {
+            if (q.count > q.box_seen) q.box_scroll = max_scroll;
+            q.box_seen = q.count;
+        }
+        if (editing != q.box_edit) {
+            q.box_edit = editing;
+            if (editing != .none) {
+                if (q.find(editing)) |idx| {
+                    var top: f32 = 8 * scale;
+                    for (0..idx) |k| top += q.pixel_row_height(k, line_h, scale);
+                    const bottom = top + q.pixel_row_height(idx, line_h, scale);
+                    if (q.box_scroll < bottom - view_h) q.box_scroll = bottom - view_h;
+                    if (q.box_scroll > top) q.box_scroll = top;
+                }
+            }
+        }
+        q.box_scroll = std.math.clamp(q.box_scroll, 0, max_scroll);
+        const list_id = try ctx.make_id(src, .{ .text = session });
+        try ymui.element.box_open(ctx, list_id, .{
+            .tag = "queue_list",
+            .width = .grow,
+            .height = .{ .fixed = view_h },
+            .clip_x = true,
+            .clip_y = true,
+        });
+        const clip_id = try ctx.make_id(@src(), .none);
+        var clip = ymui.element.box_declaration(ctx, .{
+            .width = .grow,
+            .height = .{ .fixed = view_h },
+            .clip_x = true,
+            .clip_y = true,
+        });
+        clip.clip.child_offset = .{ .x = 0, .y = -q.box_scroll };
+        try ctx.open(clip_id, clip, .{});
+        _ = try ymui.element.box_begin(ctx, @src(), .{
+            .direction = .column,
+            .width = .grow,
+            .height = .{ .fixed = content_h },
+        });
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .height = .{ .fixed = 8 * scale },
+            .width = .grow,
+        });
+        ymui.row_end(ctx);
+        var action: ?Action = null;
+        var y_pos: f32 = 8 * scale;
+        for (0..shown_n) |i| {
+            const key = q.keys[i];
+            const range = q.ranges[i];
+            const long = range.len > QUEUE_BUBBLE_LINES;
+            const folded = long and q.folded[i];
+            if (long) {
+                const fold_seen = !scrolls or
+                    (y_pos >= q.box_scroll - 0.5 and
+                        y_pos + line_h <= q.box_scroll + view_h + 0.5);
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = @backingInt(key) },
+                    .height = .{ .fixed = line_h },
+                    .width = .grow,
+                    .fill = .surface,
+                });
+                if (fold_seen) {
+                    const label = if (folded) "Show more" else "Show less";
+                    if (try control(ctx, @src(), label, "queue_expand")) {
+                        q.folded[i] = !q.folded[i];
+                        q.bubble_scroll[i] = 0;
+                        q.bubble_scroll_rem[i] = 0;
+                        ctx.refresh(@src());
+                    }
+                }
+                ymui.row_end(ctx);
+                y_pos += line_h;
+            }
+            if (folded) {
+                const inner_view = @as(f32, @floatFromInt(QUEUE_BUBBLE_LINES)) * line_h;
+                const inner_content = @as(f32, @floatFromInt(range.len)) * line_h;
+                const inner_max = @max(0, inner_content - inner_view);
+                q.bubble_scroll[i] = std.math.clamp(q.bubble_scroll[i], 0, inner_max);
+                const bubble_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                if (wheel_scroll(
+                    ctx,
+                    @src(),
+                    bubble_id,
+                    &q.bubble_scroll[i],
+                    &q.bubble_scroll_rem[i],
+                    inner_max,
+                )) ctx.refresh(@src());
+                try ymui.element.box_open(ctx, bubble_id, .{
+                    .tag = "queue_bubble_scroll",
+                    .width = .grow,
+                    .height = .{ .fixed = inner_view },
+                    .clip_x = true,
+                    .clip_y = true,
+                });
+                const bclip_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                var bclip = ymui.element.box_declaration(ctx, .{
+                    .width = .grow,
+                    .height = .{ .fixed = inner_view },
+                    .clip_x = true,
+                    .clip_y = true,
+                });
+                bclip.clip.child_offset = .{ .x = 0, .y = -q.bubble_scroll[i] };
+                try ctx.open(bclip_id, bclip, .{});
+                _ = try ymui.element.box_begin(ctx, @src(), .{
+                    .direction = .column,
+                    .width = .grow,
+                    .height = .{ .fixed = inner_content },
+                });
+                const outer_vis = !scrolls or
+                    (y_pos + inner_view > q.box_scroll + 0.5 and
+                        y_pos < q.box_scroll + view_h - 0.5);
+                for (0..range.len) |j| {
+                    const line_top = @as(f32, @floatFromInt(j)) * line_h;
+                    const inner_vis = outer_vis and
+                        line_top + line_h > q.bubble_scroll[i] + 0.5 and
+                        line_top < q.bubble_scroll[i] + inner_view - 0.5;
+                    _ = try ymui.row_begin(ctx, @src(), .{
+                        .key = .{ .number = range.at + j },
+                        .height = .{ .fixed = line_h },
+                        .width = .grow,
+                        .fill = .surface,
+                    });
+                    if (inner_vis) {
+                        const piece = q.pieces.items[range.at + j];
+                        try preview.draw_queue(
+                            ctx,
+                            images,
+                            q.text(@intCast(i))[piece.start..piece.end],
+                        );
+                    }
+                    ymui.row_end(ctx);
+                }
+                ctx.close();
+                ctx.close();
+                ctx.close();
+                y_pos += inner_view;
+            } else {
+                const count = @max(range.len, 1);
+                for (0..range.len) |j| {
+                    const line_y = y_pos + @as(f32, @floatFromInt(j)) * line_h;
+                    const line_vis = !scrolls or
+                        (line_y + line_h > q.box_scroll + 0.5 and
+                            line_y < q.box_scroll + view_h - 0.5);
+                    _ = try ymui.row_begin(ctx, @src(), .{
+                        .key = .{ .number = range.at + j },
+                        .height = .{ .fixed = line_h },
+                        .width = .grow,
+                        .fill = .surface,
+                    });
+                    if (line_vis) {
+                        const piece = q.pieces.items[range.at + j];
+                        try preview.draw_queue(
+                            ctx,
+                            images,
+                            q.text(@intCast(i))[piece.start..piece.end],
+                        );
+                    }
+                    ymui.row_end(ctx);
+                }
+                if (range.len == 0) {
+                    _ = try ymui.row_begin(ctx, @src(), .{
+                        .key = .{ .number = @backingInt(key) },
+                        .height = .{ .fixed = line_h },
+                        .width = .grow,
+                        .fill = .surface,
+                    });
+                    ymui.row_end(ctx);
+                }
+                y_pos += @as(f32, @floatFromInt(count)) * line_h;
+            }
+            const act_h = 24 * scale + 12 * scale;
+            const act_vis = !scrolls or
+                (y_pos + 24 * scale > q.box_scroll + 0.5 and
+                    y_pos < q.box_scroll + view_h - 0.5);
+            if (act_vis) {
+                if (try q.draw_local_actions(ctx, i, key, editing, scale)) |picked| {
+                    action = picked;
+                }
+            } else {
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = @backingInt(key) },
+                    .height = .{ .fixed = act_h },
+                    .width = .grow,
+                });
+                ymui.row_end(ctx);
+            }
+            y_pos += act_h;
+        }
+        if (q.count > GROUP_LIMIT) {
+            const grp_h = 24 * scale;
+            const grp_vis = !scrolls or
+                (y_pos + grp_h > q.box_scroll + 0.5 and
+                    y_pos < q.box_scroll + view_h - 0.5);
+            var group_buf: [32]u8 = undefined;
+            const title = if (shown_n >= q.count)
+                "Show fewer"
+            else
+                std.mem.print(&group_buf, "Show all {d} queued", .{q.count}) catch unreachable;
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .height = .{ .fixed = grp_h },
+                .width = .grow,
+                .fill = .surface,
+            });
+            if (grp_vis) {
+                if (try control(ctx, @src(), title, "queue_group")) {
+                    q.all = shown_n < q.count;
+                    if (q.all) q.box_scroll = std.math.floatMax(f32);
+                    ctx.refresh(@src());
+                }
+            }
+            ymui.row_end(ctx);
+        }
+        ctx.close();
+        ctx.close();
+        ctx.close();
+        if (scrolls and wheel_scroll(
+            ctx,
+            src,
+            list_id,
+            &q.box_scroll,
+            &q.box_scroll_rem,
+            max_scroll,
+        )) ctx.refresh(src);
+        return action;
+    }
+
+    fn draw_local_actions(
+        q: *const Queue,
+        ctx: *ymui.Context,
+        i: usize,
+        key: Key,
+        editing: Key,
+        scale: f32,
+    ) ymui.context.Error!?Action {
+        var action: ?Action = null;
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(key) },
+            .height = .{ .fixed = 24 * scale },
+            .width = .grow,
+            .gap = .sm,
+            .fill = .surface,
+            .clip_x = true,
+        });
+        const steer = q.modes[i] == .steer;
+        _ = try ymui.label(ctx, @src(), if (steer) "Steer" else "Queued", .{
+            .role = .small,
+            .color = .accent,
+        });
+        const image_count = q.image_counts[i];
+        if (image_count != 0) {
+            var label_buffer: [16]u8 = undefined;
+            const label = std.mem.print(&label_buffer, "{d} {s}", .{
+                image_count, if (image_count == 1) "image" else "images",
+            }) catch unreachable;
+            _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .accent });
+        }
+        const edited = key != .none and key == editing;
+        if (edited) _ = try ymui.label(ctx, @src(), "Editing in the composer", .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+        if (!edited and try control(ctx, @src(), "Remove", "queue_remove"))
+            action = .{ .source = .local, .key = key, .kind = .remove };
+        if (edited) {
+            if (try control(ctx, @src(), "Cancel", "queue_cancel_edit"))
+                action = .{ .source = .local, .key = key, .kind = .cancel_edit };
+        } else if (steer) {
+            const tip = "Edit: takes it back from the agent; saving steers it again";
+            if (try icon_control(ctx, @src(), .pencil, tip, "steer_edit"))
+                action = .{ .source = .local, .key = key, .kind = .edit };
+            const back_tip = "Takes it back from the agent: " ++
+                "it waits in the queue for the run to end";
+            if (try draw_control(ctx, @src(), .none, "Back to queue", .{
+                .tag = "steer_back",
+                .tip = back_tip,
+            })) action = .{ .source = .local, .key = key, .kind = .back };
+        } else {
+            if (try icon_control(ctx, @src(), .pencil, "Edit", "queue_edit"))
+                action = .{ .source = .local, .key = key, .kind = .edit };
+            if (try control(ctx, @src(), "Send now", "queue_send"))
+                action = .{ .source = .local, .key = key, .kind = .send };
+        }
+        ymui.row_end(ctx);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(key) + ROWS_MAX },
+            .height = .{ .fixed = 12 * scale },
+            .width = .grow,
+        });
+        ymui.row_end(ctx);
+        return action;
+    }
 };
+
+fn wheel_scroll(
+    ctx: *ymui.Context,
+    src: std.lang.SourceLocation,
+    id: ymui.Id,
+    offset: *f32,
+    remainder: *f32,
+    limit: f32,
+) bool {
+    if (limit <= 0) return false;
+    const target = ctx.target_of(id) orelse return false;
+    const events = ctx.frame_events();
+    std.debug.assert(events.len <= ctx.options.events_max);
+    var moved = false;
+    for (events) |*event| {
+        if (event.handled) continue;
+        switch (event.data) {
+            .wheel => |wheel| {
+                if (ctx.match(event, target, src) != .yes) continue;
+                const down, _ = ymui.scroll.wheel_axes(wheel);
+                if (!std.math.isFinite(down) or down == 0) continue;
+                if (down < 0 and offset.* <= 0) continue;
+                if (down > 0 and offset.* >= limit) continue;
+                const rows: f32 = @floatFromInt(ymui.scroll.wheel_rows(remainder, down));
+                const next = offset.* + ctx.metrics.line * rows;
+                const clamped = std.math.clamp(next, 0, limit);
+                if (clamped != next) remainder.* = 0;
+                offset.* = clamped;
+                ctx.handle(event, src);
+                moved = true;
+            },
+            else => {},
+        }
+    }
+    return moved;
+}
 
 /// A session keeps its prompts when another session opens. Empty slots are reused, never
 /// evicted while they hold unsent text.

@@ -376,7 +376,8 @@ test "ask card: option preview pane renders code, diff and hides on bare option"
     try screen.apply(PREVIEW_REQ);
 
     try testing.expect(screen.ctx.find_tag("ask_preview") != null);
-    try testing.expect(screen.shows("const a = 42;"));
+    try testing.expect(screen.shows("const"));
+    try testing.expect(screen.shows("42"));
 
     try screen.t.press_key(.down, .{});
     try screen.settle();
@@ -494,13 +495,84 @@ test "ask card: multiline Other grows, attach_paths and paste_image expand token
     ));
     try testing.expect(std.mem.startsWith(u8, screen.app.card.ask.notice(), "cannot read "));
 
-    // Reply expands image chip tokens to @path mentions.
+    // Reply expands image chip tokens to [Context #n] markers with the attached context block.
     const reply_json = try screen.app.card.ask.reply(screen.arena.allocator());
     try testing.expect(std.mem.find(u8, reply_json, "@src/main.zig") != null);
+    try testing.expect(std.mem.find(u8, reply_json, "[Context #1]") != null);
+    try testing.expect(std.mem.find(u8, reply_json, "[Context #2]") != null);
     try testing.expect(std.mem.find(u8, reply_json, "@pic.png") != null);
     try testing.expect(std.mem.find(u8, reply_json, "pasted-2.png") != null);
-    try testing.expect(std.mem.find(u8, reply_json, "Image 1") == null);
-    try testing.expect(std.mem.find(u8, reply_json, "Image 2") == null);
+    try testing.expect(std.mem.find(u8, reply_json, @import("mention.zig").TOK_PAD) == null);
+}
+
+// reference: src/gui/app_ask.odin:398 (reveal scrolled option on arrows), :542 (SQL token preview)
+test "ask card: arrow reveals clipped option and SQL preview emits keyword token" {
+    const LONG_SQL =
+        "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_long\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Which database?" ++
+        " We need concurrency, backups, migrations, hosting limits and SQL experience." ++
+        " We need concurrency, backups, migrations, hosting limits and SQL experience." ++
+        " We need concurrency, backups, migrations, hosting limits and SQL experience." ++
+        " We need concurrency, backups, migrations, hosting limits and SQL experience." ++
+        " We need concurrency, backups, migrations, hosting limits and SQL experience.\\\", " ++
+        "\\\"header\\\":\\\"Database\\\",\\\"options\\\":[" ++
+        "{\\\"label\\\":\\\"Postgres with a very long label that keeps going past the width " ++
+        "of the card so it has to wrap onto another line\\\"," ++
+        "\\\"description\\\":\\\"Relational, runs as a separate server; best for many writers " ++
+        "and JSON queries. Relational, runs as a separate server; best for many writers and " ++
+        "JSON queries. Relational, runs as a separate server; best for many writers.\\\", " ++
+        "\\\"recommended\\\":true," ++
+        "\\\"preview\\\":{\\\"kind\\\":\\\"code\\\",\\\"lang\\\":\\\"sql\\\"," ++
+        "\\\"text\\\":\\\"CREATE TABLE notes (id INTEGER);\\\"}}," ++
+        "{\\\"label\\\":\\\"SQLite\\\",\\\"description\\\":\\\"One file.\\\"}," ++
+        "{\\\"label\\\":\\\"MySQL\\\"}]}]}\",\"options\":[\"Postgres\"]}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 600 }, 1);
+    try screen.apply(LONG_SQL);
+
+    try testing.expect(screen.shows("CREATE"));
+    try testing.expect(!screen.shows("SQLite"));
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expect(screen.shows("SQLite"));
+    try testing.expect(screen.app.card.ask.body_scroll > 0);
+}
+
+// reference: src/gui/app_ask.odin:206 (ask_field_focused drop into Other), :545 (caret scroll)
+test "ask card: Other keeps focus past body cap and takes dropped image" {
+    const OTHER_REQ =
+        "{\"seq\":1,\"session\":\"s_alpha\",\"type\":\"request.opened\",\"data\":{" ++
+        "\"request\":\"r_other\",\"session\":\"s_alpha\",\"kind\":\"select\"," ++
+        "\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Which one?\\\"," ++
+        "\\\"options\\\":[{\\\"label\\\":\\\"Alpha\\\"},{\\\"label\\\":\\\"Bravo\\\"}]," ++
+        "\\\"allow_other\\\":true}]}\",\"options\":[\"Alpha\"]}}";
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(OTHER_REQ);
+
+    try screen.t.type_char('3');
+    try screen.settle();
+    try testing.expect(screen.app.card.ask.is_field_focused());
+
+    for (0..18) |_| {
+        try screen.t.write_text("line of custom answer");
+        try screen.t.press_key(.enter, .{ .shift = true });
+    }
+    try screen.settle();
+    try testing.expect(screen.app.card.ask.is_field_focused());
+    try testing.expect(screen.app.card.ask.body_scroll > 0);
+    try testing.expect(!screen.shows("Alpha"));
+
+    const path = try screen.t.script.events.append_text(gpa, "/proj/dot.png");
+    try screen.t.push(.{ .drop = .{ .path = path, .position = .{ .x = 5, .y = 5 } } });
+    try screen.settle();
+    try testing.expect(screen.shows("Image"));
+    const reply_json = try screen.app.card.ask.reply(screen.arena.allocator());
+    try testing.expect(std.mem.find(u8, reply_json, "[Context #1]") != null);
 }
 
 // no reference test: git grep -n -l 'ask_pre' a0301b53d -- 'src/gui/*test*'
