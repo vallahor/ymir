@@ -1510,9 +1510,11 @@ test "composer: a sent text empties the box; a refused one stays with its reason
     try testing.expectEqualStrings("hello", composer.text());
     try testing.expectEqualStrings("conflict: a command runs", composer.notice());
     try testing.expectEqual(NoticeLevel.failure, composer.notice_level);
+    // A sent text clears the notice; no "Message queued" notice (removed in 26a34299; the
+    // reference has none: git grep -i 'message queued' a0301b53d -- src).
     composer.sent();
     try testing.expectEqualStrings("", composer.text());
-    try testing.expectEqual(NoticeLevel.info, composer.notice_level);
+    try testing.expectEqual(0, composer.notice_len);
     composer.sent();
     try testing.expectEqual(0, composer.notice_len);
     // A history entry sent: the user's own text comes back.
