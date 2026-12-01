@@ -1382,6 +1382,38 @@ test "status More: a loaded skill has a Remove button when the server serves ski
     try testing.expect(std.mem.startsWith(u8, screen.app.composer.text(), "/skill:lint "));
 }
 
+// no reference test: git grep 'skill_tip\|skill_card\|Inject_Skill' a0301b53d --
+// 'src/gui/*_test.odin' gives none. The rules: src/gui/app_queue.odin:732 (Inject on every available row),
+// :882 (without the extension Inject inserts `/skill:NAME `), :687 and :832 (the hover card).
+test "status More: Inject shows without skills/set and inserts; a hovered skill shows its card" {
+    const commands: wire.CommandsListResult = .{ .skills = &.{
+        .{ .name = "lint", .on = true },
+        .{ .name = "pdf", .description = "Read PDF files" },
+    } };
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &commands);
+    defer screen.deinit();
+    _ = try open_more_skills(&screen);
+    const ctx = screen.ctx;
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try testing.expect(screen.app.skills.sub_shown);
+    try testing.expect(ctx.find_tag("skill_inject") != null);
+    // The row lit by the keys has its card (src/gui/app_queue.odin:695).
+    try testing.expect(ctx.find_tag("skill_card") != null);
+    try screen.t.move_to(ctx, "skill_selected");
+    try screen.settle();
+    const card = ctx.box_of(ctx.find_tag("skill_card") orelse return error.NoCard).?;
+    const sub = ctx.box_of(screen.app.skills.sub_card).?;
+    // Beside its menu, never over it.
+    try testing.expect(card.x >= sub.x + sub.width or card.x + card.width <= sub.x);
+    try screen.t.click_tag(ctx, "skill_inject");
+    try screen.settle();
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    try testing.expect(std.mem.startsWith(u8, screen.app.composer.text(), "/skill:pdf "));
+}
+
 test "status More: with no loaded skill the Skills card says so in a row, 8 px in" {
     var screen: Screen = .{};
     const commands: wire.CommandsListResult = .{ .skills = &.{.{ .name = "pdf" }} };

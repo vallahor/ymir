@@ -3251,6 +3251,9 @@ pub const App = struct {
             };
             if (mouse.action != .press or card.contains(mouse.position)) continue;
             if (sub) |box| if (box.contains(mouse.position)) continue;
+            if (ctx.box_of(app.skills.detail_card)) |box| {
+                if (box.contains(mouse.position)) continue;
+            }
             ctx.drop_presses(@src());
             app.skills.close();
             ctx.refresh(@src());
@@ -3298,11 +3301,14 @@ pub const App = struct {
     ) Allocator.Error!void {
         ctx.refresh(@src());
         if (choice == .remove) return app.ask(.{ .remove_skill = choice.remove });
-        if (choice == .inject) return app.ask(.{ .inject_skill = choice.inject });
+        // Without `skills/set` Inject inserts the skill (src/gui/app_queue.odin:882).
+        if (choice == .inject and app.skills.removable) {
+            return app.ask(.{ .inject_skill = choice.inject });
+        }
         app.skills.close();
         app.status.more.close();
         switch (choice) {
-            .insert => |index| {
+            .insert, .inject => |index| {
                 const label = app.palette.text(app.palette.entries.items[index].name);
                 var edit: mention_file.Edit = .{ .count = 1 };
                 const replace = &edit.parts[0];
@@ -3319,7 +3325,7 @@ pub const App = struct {
             .manage => if (app.install_skills.available and ctx.metrics.unit == .pixel) {
                 app.show_settings_window(ctx, .skills);
             } else app.palette.open_settings(),
-            .remove, .inject => unreachable,
+            .remove => unreachable,
         }
     }
 

@@ -70,6 +70,13 @@ pub const SkillsMenu = struct {
     tip_grace_deadline: u64 = 0,
     tip_switch_deadline: u64 = 0,
     tip_skill: ?u32 = null,
+    /// The row and the menu card of the skill that has the hover card.
+    tip_row: ymui.Id = .none,
+    tip_column: ymui.Id = .none,
+    /// The lit row follows the keys until the pointer moves; then the hovered row is lit.
+    keyboard: bool = false,
+    /// The pointer's x of the last frame: a pointer on its way to the card keeps it.
+    pointer_x: f32 = 0,
 
     /// Opens the popover with its first row lit.
     pub fn open(menu: *SkillsMenu) void {
@@ -92,6 +99,7 @@ pub const SkillsMenu = struct {
             if (!key.mods.is_none()) continue;
             const menu_key = menu_key_of(key.code) orelse continue;
             ctx.handle(event, @src());
+            menu.keyboard = true;
             if (menu.press(menu_key, palette)) |choice| return choice;
             if (!menu.shown) return null;
         }
@@ -176,19 +184,94 @@ pub const SkillsMenu = struct {
             .width = width,
             .height = height,
         };
+        for (ctx.frame_events()) |event| {
+            if (event.data == .motion) menu.keyboard = false;
+        }
+        var hot: ?Hot = null;
         menu.card = try popup_begin(ctx, "skills", box);
         _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .width = .grow });
         const choice = try menu.draw_main(ctx, palette, text, .{
             .width = width - 2 * pad,
             .limit = limit,
             .pixel = true,
-        });
+        }, &hot);
         ymui.row_end(ctx);
         ymui.layer_end(ctx);
+        if (hot) |*found| found.column = menu.card;
         menu.sub_card = .none;
         if (choice) |picked| return picked;
-        if (menu.sub_shown) return menu.draw_sub_popup(ctx, palette, box, available);
-        return null;
+        var sub_choice: ?Choice = null;
+        if (menu.sub_shown) {
+            var sub_hot: ?Hot = null;
+            sub_choice = try menu.draw_sub_popup(ctx, palette, box, available, &sub_hot);
+            if (sub_hot) |*found| {
+                found.column = menu.sub_card;
+                hot = found.*;
+            }
+        }
+        try menu.draw_card(ctx, palette, hot, status.y);
+        return sub_choice;
+    }
+
+    /// The card of the hovered skill (or the lit one, after a key) beside its menu. It stays
+    /// while the pointer is on it or crosses the gap to it; another row on the way to the
+    /// card takes it only when the pointer rests there (src/gui/app_queue.odin:687-708).
+    fn draw_card(
+        menu: *SkillsMenu,
+        ctx: *Context,
+        palette: *const Palette,
+        hot: ?Hot,
+        top: f32,
+    ) Error!void {
+        const card = ctx.box_of(menu.detail_card);
+        const pointer = ctx.pointer;
+        var toward = false;
+        if (card) |box| {
+            const center = box.x + box.width / 2;
+            const left = center < pointer.x and pointer.x < menu.pointer_x;
+            toward = left or (center > pointer.x and pointer.x > menu.pointer_x);
+        }
+        menu.pointer_x = pointer.x;
+        if (hot) |row| {
+            menu.tip_grace_deadline = 0;
+            if (menu.tip_skill == row.index) {
+                menu.tip_switch_deadline = 0;
+            } else if (menu.tip_skill == null or
+                !(toward or menu.tip_switch_deadline != 0) or
+                wait(ctx, &menu.tip_switch_deadline, SKILL_TIP_SWITCH_MS))
+            {
+                menu.tip_skill = row.index;
+                menu.tip_row = row.row;
+                menu.tip_column = row.column;
+                menu.tip_switch_deadline = 0;
+                ctx.refresh(@src());
+            }
+        } else if (menu.tip_skill != null and card != null and card.?.contains(pointer)) {
+            menu.tip_grace_deadline = 0;
+        } else if (menu.tip_skill != null) {
+            if (wait(ctx, &menu.tip_grace_deadline, SKILL_TIP_GRACE_MS)) menu.tip_skill = null;
+        }
+        menu.detail_card = .none;
+        const index = menu.tip_skill orelse return;
+        const entries = palette.entries.items;
+        if (index >= entries.len or entries[index].kind != .skill) {
+            menu.tip_skill = null;
+            return;
+        }
+        const row = ctx.box_of(menu.tip_row) orelse return;
+        const column = ctx.box_of(menu.tip_column) orelse return;
+        const other_id = if (menu.tip_column == menu.card) menu.sub_card else menu.card;
+        const height = if (card) |box| box.height else 0;
+        if (card == null) ctx.refresh(@src());
+        const scale = ctx.metrics.line / 20;
+        const viewport = ctx.metrics.size.width;
+        const other = ctx.box_of(other_id);
+        const box = skill_card_rect(row, column, other, viewport, top, height, scale);
+        menu.detail_card = try draw_skill_card(ctx, .{
+            .name = skill_name(palette.text(entries[index].name)),
+            .description = palette.text(entries[index].detail),
+            .available = !entries[index].on,
+        }, box);
     }
 
     fn draw_sub_popup(
@@ -197,6 +280,7 @@ pub const SkillsMenu = struct {
         palette: *const Palette,
         main: ymui.metrics.Rect,
         available: u32,
+        hot: *?Hot,
     ) Error!?Choice {
         const pad = ctx.metrics.gap(.sm);
         const row = scaled(ctx, ROW_HEIGHT);
@@ -205,7 +289,7 @@ pub const SkillsMenu = struct {
         const right = main.x + main.width + gap;
         const right_room = ctx.metrics.size.width - edge - right;
         const left_room = main.x - gap - edge;
-        const wanted = fit_width(ctx, palette, false, 0, SUB_WIDTH_MAX, menu.removable);
+        const wanted = fit_width(ctx, palette, false, 0, SUB_WIDTH_MAX, true);
         const right_side = right_room >= wanted or right_room >= left_room;
         const width = @min(wanted, if (right_side) right_room else left_room);
         const bottom = main.y + main.height - row;
@@ -220,12 +304,15 @@ pub const SkillsMenu = struct {
             .height = height,
         });
         defer ymui.layer_end(ctx);
+        // Inject on every available row: without `skills/set` it inserts the skill.
         return skill_rows(ctx, palette, false, menu.sub_cursor, .{
             .lit = true,
-            .button = menu.removable,
+            .button = true,
+            .card = true,
+            .keyboard = menu.keyboard,
             .limit = limit,
             .width = width - 2 * pad,
-        });
+        }, hot);
     }
 
     /// The flow form keeps both lists in the same inline card.
@@ -239,11 +326,12 @@ pub const SkillsMenu = struct {
             ctx.text_size(.ui, "x").width * WIDTH_CHARS;
         _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .gap = .sm });
         defer ymui.row_end(ctx);
+        var hot: ?Hot = null;
         const choice = try menu.draw_main(ctx, palette, text, .{
             .width = width,
             .limit = ROWS_SHOWN,
             .pixel = pixel,
-        });
+        }, &hot);
         if (choice) |picked| return picked;
         if (!menu.sub_shown) return null;
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -255,7 +343,7 @@ pub const SkillsMenu = struct {
             .lit = true,
             .limit = ROWS_SHOWN,
             .width = width,
-        });
+        }, &hot);
     }
 
     const Main = struct { width: f32, limit: u32, pixel: bool };
@@ -266,6 +354,7 @@ pub const SkillsMenu = struct {
         palette: *const Palette,
         text: []const u8,
         main: Main,
+        hot: *?Hot,
     ) Error!?Choice {
         const loaded = skill_count(palette, true);
         const available = skill_count(palette, false);
@@ -295,9 +384,11 @@ pub const SkillsMenu = struct {
         const picked = try skill_rows(ctx, palette, true, menu.cursor, .{
             .lit = !menu.sub_shown,
             .button = main.pixel and menu.removable,
+            .card = main.pixel,
+            .keyboard = menu.keyboard,
             .limit = main.limit,
             .width = main.width,
-        });
+        }, hot);
         if (main.pixel) try separator(ctx);
         const available_lit = menu.cursor == loaded or menu.sub_shown;
         if (try available_row(ctx, text, .{
@@ -457,7 +548,10 @@ fn available_row(
     return hit.fired();
 }
 
-const RowAction = struct { label: []const u8, tag: []const u8, width: f32 };
+/// A row's label without its action is null: the row has no button.
+const RowAction = struct { label: ?[]const u8, tag: []const u8, width: f32 };
+/// A press on the row (`insert`) or on its button, and whether the pointer is on it.
+const RowHit = struct { row: ymui.Id, insert: bool = false, button: bool = false, hovered: bool };
 
 /// A row with a separate outlined action at its right edge.
 fn action_row(
@@ -465,7 +559,7 @@ fn action_row(
     name: []const u8,
     options: ymui.component.ListItemOptions,
     action: RowAction,
-) Error!?bool {
+) Error!RowHit {
     const id = try ctx.make_id(@src(), options.key);
     // The first to ask takes the press: the button, inside the row, asks before it.
     const button_id = try ctx.make_id(@src(), options.key);
@@ -486,14 +580,21 @@ fn action_row(
         .accessible_label = name,
     });
     var buffer: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
-    const budget = action.width - ctx.text_size(.small, action.label).width - scaled(ctx, 40);
+    const budget = if (action.label) |text|
+        action.width - ctx.text_size(.small, text).width - scaled(ctx, 40)
+    else
+        action.width - scaled(ctx, 16);
     const label = sidebar.fit_text(ctx, .ui, name, @max(0, budget), &buffer);
     _ = try ymui.label(ctx, @src(), label, .{ .color = resolved.text(), .wrap = .none });
+    const text = action.label orelse {
+        ymui.box_end(ctx);
+        return .{ .row = id, .insert = hit.fired(), .hovered = hit.hovered };
+    };
     try ymui.spacer(ctx, @src(), .none);
     try ymui.element.box_open(ctx, button_id, .{
         .tag = action.tag,
         .semantic = .button,
-        .accessible_label = action.label,
+        .accessible_label = text,
         .height = .{ .fixed = scaled(ctx, 20) },
         .padding_x = .md,
         .align_y = .center,
@@ -503,19 +604,31 @@ fn action_row(
         .radius = .inner,
         .overlay_border = true,
     });
-    _ = try ymui.label(ctx, @src(), action.label, .{
+    _ = try ymui.label(ctx, @src(), text, .{
         .role = .small,
         .color = if (button.hovered) .strong else .muted,
         .wrap = .none,
     });
     ymui.box_end(ctx);
     ymui.box_end(ctx);
-    if (button.fired()) return false;
-    if (hit.fired()) return true;
-    return null;
+    const hovered = hit.hovered or button.hovered;
+    if (button.fired()) return .{ .row = id, .button = true, .hovered = hovered };
+    return .{ .row = id, .insert = hit.fired(), .hovered = hovered };
 }
 
-const Rows = struct { lit: bool, button: bool = false, limit: u32, width: f32 };
+/// `card`: the rows of the anchored popover, whose hovered (or lit, after a key) row gives
+/// `hot`, the skill of the hover card. `button`: the row has its Remove or Inject.
+const Rows = struct {
+    lit: bool,
+    button: bool = false,
+    card: bool = false,
+    keyboard: bool = false,
+    limit: u32,
+    width: f32,
+};
+
+/// The row of a skill that the hover card is for; `column` is the card of its menu.
+const Hot = struct { index: u32, row: ymui.Id, column: ymui.Id = .none };
 
 /// Draw the bounded visible range. Its row and the trailing button have distinct actions.
 fn skill_rows(
@@ -524,6 +637,7 @@ fn skill_rows(
     on: bool,
     cursor: u32,
     view: Rows,
+    hot: *?Hot,
 ) Error!?Choice {
     const count = skill_count(palette, on);
     const first = @min(cursor + 1 -| view.limit, count -| view.limit);
@@ -541,18 +655,24 @@ fn skill_rows(
             .tag = if (selected) "skill_selected" else "skill",
             .selected = selected,
         };
-        if (view.button) {
+        if (view.button or view.card) {
+            const action: ?[]const u8 = if (!view.button) null else if (on)
+                REMOVE_TEXT
+            else
+                INJECT_TEXT;
             const row = try action_row(ctx, name, options, .{
-                .label = if (on) REMOVE_TEXT else INJECT_TEXT,
+                .label = action,
                 .tag = if (on) "skill_remove" else "skill_inject",
                 .width = view.width,
             });
-            if (row) |insert| clicked = if (insert)
-                .{ .insert = @intCast(index) }
-            else if (on)
+            if (row.insert) clicked = .{ .insert = @intCast(index) };
+            if (row.button) clicked = if (on)
                 .{ .remove = @intCast(index) }
             else
                 .{ .inject = @intCast(index) };
+            // reference: src/gui/app_queue.odin:695 (menu_lit and, by the pointer, hovered).
+            const lit = if (view.keyboard) selected else row.hovered;
+            if (view.card and lit) hot.* = .{ .index = @intCast(index), .row = row.row };
         } else {
             var buffer: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
             const label = if (ctx.metrics.unit == .pixel)
@@ -675,6 +795,13 @@ test "skills menu: Enter on a loaded skill, End and Enter manage, Escape closes 
 /// Counts down a grace deadline while the caller's condition holds: returns true once elapsed
 /// and resets `deadline` to 0.
 /// reference: src/gui/app_queue.odin:708 (grace).
+/// `grace` at the frame's time; the frame wakes at the deadline while it waits.
+fn wait(ctx: *Context, deadline: *u64, duration_ms: u64) bool {
+    if (grace(deadline, ctx.now_ms, duration_ms)) return true;
+    ctx.wake_at(deadline.*, @src());
+    return false;
+}
+
 pub fn grace(deadline: *u64, now_ms: u64, duration_ms: u64) bool {
     if (deadline.* == 0) deadline.* = now_ms + duration_ms;
     if (now_ms >= deadline.*) {
@@ -751,7 +878,24 @@ pub fn draw_skill_card(
     info: SkillCardInfo,
     box: ymui.metrics.Rect,
 ) Error!ymui.Id {
-    const id = try popup_begin(ctx, "skill_card", box);
+    // As high as its text: the caller places it with the height of the last frame.
+    const id = try ymui.layer_begin(ctx, @src(), .{
+        .origin = .{ .x = box.x, .y = box.y },
+        .card = .{
+            .key = .{ .text = "skill_card" },
+            .tag = "skill_card",
+            .direction = .column,
+            .width = .{ .fixed = box.width },
+            .height = .fit,
+            .padding = .sm,
+            .fill = .surface,
+            .border = .thin,
+            .border_color = .border_focus,
+            .overlay_border = true,
+            .radius = .card,
+            .clip_x = true,
+        },
+    });
     defer ymui.layer_end(ctx);
     _ = try ymui.label(ctx, @src(), info.name, .{ .role = .bold, .color = .strong, .wrap = .none });
     _ = try ymui.label(ctx, @src(), "Skill", .{ .role = .small, .color = .muted, .wrap = .none });

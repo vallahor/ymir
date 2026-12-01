@@ -12,6 +12,8 @@ opener: ymui.Id = .none,
 card: ymui.Id = .none,
 list: ymui.Id = .none,
 sub_list: ymui.Id = .none,
+/// The hover card of a skill in the Skills list.
+skill_card: ymui.Id = .none,
 viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 
 plugins_open: bool = false,
@@ -83,7 +85,10 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
             .mouse => |mouse| {
                 if (mouse.action != .press) continue;
                 if (list_keys) return .none;
-                for ([_]ymui.Id{ menu.opener, menu.card, menu.list, menu.sub_list }) |id| {
+                const ids = [_]ymui.Id{
+                    menu.opener, menu.card, menu.list, menu.sub_list, menu.skill_card,
+                };
+                for (ids) |id| {
                     const box = ctx.box_of(id) orelse continue;
                     if (box.contains(mouse.position)) break;
                 } else {
@@ -414,6 +419,7 @@ pub fn draw_bar(
     defer ymui.layer_end(ctx);
     menu.list = .none;
     menu.sub_list = .none;
+    menu.skill_card = .none;
     var choice: ?Choice = null;
     inline for (std.enums.values(Tab), 0..) |tab, i| {
         const id = try ctx.make_id(@src(), .{ .number = i });
@@ -474,6 +480,7 @@ pub fn draw_bar(
                 }
                 menu.list = picker.card;
                 menu.sub_list = picker.sub_card;
+                menu.skill_card = picker.detail_card;
             } else ctx.refresh(@src());
         }
         ymui.box_end(ctx);
