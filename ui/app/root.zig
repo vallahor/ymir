@@ -31,6 +31,7 @@ pub const sidebar_plan = @import("sidebar_plan.zig");
 pub const workers = @import("workers.zig");
 pub const plan_view = @import("plan_view.zig");
 pub const plan_popup = @import("plan_popup.zig");
+pub const CodeChecks = @import("CodeChecks.zig");
 
 pub const App = app.App;
 pub const frame = app.frame;

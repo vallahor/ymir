@@ -325,7 +325,16 @@ pub const Renderer = struct {
         report: ?*frame_stats.Report,
         reason: frame_stats.Reason,
     ) !Frame {
-        // App screens supply an Appearance size. The Gallery keeps the renderer default.
+        // App screens supply an Appearance size and family. The Gallery keeps defaults.
+        if (@hasField(@TypeOf(screen.*), "fonts")) {
+            const ui_res = r.fonts.set_family(false, screen.fonts.family(.ui));
+            const code_res = r.fonts.set_family(true, screen.fonts.family(.code));
+            if (r.fonts.native != null) {
+                screen.fonts.set_found(.ui, ui_res.found);
+                screen.fonts.set_found(.code, code_res.found);
+            }
+            if (ui_res.changed or code_res.changed) r.atlas.reset();
+        }
         if (@hasField(@TypeOf(screen.*), "ui_font")) r.fonts.set_interface_size(screen.ui_font);
         if (@hasField(@TypeOf(screen.*), "code_font")) r.fonts.set_code_size(screen.code_font);
         const item = report orelse return ymui.renderer.run_frame(ctx, r, screen);
