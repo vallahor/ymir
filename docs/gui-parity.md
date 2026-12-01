@@ -209,23 +209,23 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F100 | Settings screen | `gui/app_settings` [720], `gui/app_settings_nav` [535] | User decision: the whole window. Gear bottom left or ⌘,; Close or Esc goes back. Nav at the left with "Search settings /"; rows: title, description, control, ↺ when not the default. | `settings/schema` ✓, `settings/read` ✓ (layers), `settings/write` ✓ | missing (settings in the palette only) | L |
-| F101 | General | `gui/app_settings`, `gui/app_search` [153] | Agent (ymir or Claude Code), start folder, prefer codemode, streamed codemode, search tool. | settings ✓ | missing | S |
+| F100 | Settings screen | `gui/app_settings` [720], `gui/app_settings_nav` [535] | User decision: the whole window. Gear bottom left or ⌘,; Close or Esc goes back. Nav at the left with "Search settings /"; rows: title, description, control, ↺ when not the default. | `settings/schema` ✓, `settings/read` ✓ (layers), `settings/write` ✓ | present: `ui/app/settings_window.zig` (nav, search, rows with ↺, Restore defaults confirm) | L |
+| F101 | General | `gui/app_settings`, `gui/app_search` [153] | Agent (ymir or Claude Code), start folder, prefer codemode, streamed codemode, search tool. | settings ✓ | present: `ui/app/settings_index.zig`, `ui/app/SettingsPages.zig` `draw_general` (reference notes, e94e5e11); the "fff library" row is in `ui/app/settings_fff.zig` | S |
 | F102 | Appearance | `gui/app_themes` [166], `gui/app_fonts` [151], `gui/app_spacing` | Theme, fonts and sizes, spacing, reduce motion, sync to display. | none (client) | partial: `ui/ymui/themes.zig`, `ui/gui/font.zig`, `ui/gui/settings.zig` | M |
-| F103 | Chat, Status bar, Keyboard | `gui/app_settings`, `gui/app_state` | Chat options; the status row format; the list of keys. | none (client) | missing | S |
-| F104 | Context | `gui/app_context_settings` [54] | When to summarize and how much to keep. | settings ✓ (`context`) | missing | S |
-| F105 | Models | `gui/app_settings_models` [155], `gui/app_model_prices` [105] | The start model (global, project), reopen on own model, fallback; refresh prices. | settings ✓, `model/list` ✓; prices: G24 | missing | S |
-| F106 | Providers | `gui/app_providers` [872] | Add a key, sign in (Claude subscription, others), remove. | G17 | missing | L |
-| F107 | Security | `gui/app_security`, `gui/app_sandbox` | Mode, sandbox, sandbox network and bash per layer. | settings ✓ | missing | S |
-| F108 | Workers | `gui/app_settings_workers` [577], `gui/app_workers_cfg` | Profiles (role → model, fallback), accounts' use, role map. | G23, G10 | missing | M |
-| F109 | Skills | `gui/app_skills` [276], `gui/app_skills_job` [442] | Install from a git link or a folder, check for updates, update, remove. | G16 | missing | M |
-| F110 | Plugins | `gui/app_settings_plugins` [51], `gui/app_plugin_runtime` [270], `gui/app_plugins` [50] | Installed plugins, each with a Sandbox switch; plugin commands. | `x-ymir/plugin/*` ✓; sandbox switch: G20 | missing | S |
-| F111 | Code checks | `gui/app_settings_checks` [44] | Checkers, formatters, language servers. | G21 | missing | S |
+| F103 | Chat, Status bar, Keyboard | `gui/app_settings`, `gui/app_state` | Chat options; the status row format; the list of keys. | none (client) | partial: Chat in `SettingsPages.zig` `draw_chat`; Keyboard in `settings_keyboard.zig`; Status bar in `status_format_setting.zig` (note, default field, fields list, inherit note: 185dc2ae; no preview, no click to insert a field, no project or model override fields) | S |
+| F104 | Context | `gui/app_context_settings` [54] | When to summarize and how much to keep. | settings ✓ (`context`) | present: `settings_window.zig` `context_rows` (reference notes, a8fe3a44) | S |
+| F105 | Models | `gui/app_settings_models` [155], `gui/app_model_prices` [105] | The start model (global, project), reopen on own model, fallback; refresh prices. | settings ✓, `model/list` ✓; prices: G24 | partial: schema rows and prices in `settings_window.zig` (not checked against `app_settings_models` row by row) | S |
+| F106 | Providers | `gui/app_providers` [872] | Add a key, sign in (Claude subscription, others), remove. | G17 | partial: `ui/app/settings_providers.zig` | L |
+| F107 | Security | `gui/app_security`, `gui/app_sandbox` | Mode, sandbox, sandbox network and bash per layer. | settings ✓ | present: schema rows with the reference titles, notes and labels; network and bash hide with the sandbox off (1e74409d); `SandboxView.zig` | S |
+| F108 | Workers | `gui/app_settings_workers` [577], `gui/app_workers_cfg` | Profiles (role → model, fallback), accounts' use, role map. | G23, G10 | partial: schema rows and profiles in `settings_window.zig` (not checked row by row) | M |
+| F109 | Skills | `gui/app_skills` [276], `gui/app_skills_job` [442] | Install from a git link or a folder, check for updates, update, remove. | G16 | partial: auto-load skills and install in `SettingsPages.zig` `draw_auto_skills` (not checked row by row) | M |
+| F110 | Plugins | `gui/app_settings_plugins` [51], `gui/app_plugin_runtime` [270], `gui/app_plugins` [50] | Installed plugins, each with a Sandbox switch; plugin commands. | `x-ymir/plugin/*` ✓; sandbox switch: G20 | partial: `ui/app/settings_plugins.zig` (not checked row by row) | S |
+| F111 | Code checks | `gui/app_settings_checks` [44] | Checkers, formatters, language servers. | G21 | present: `ui/app/CodeChecks.zig` (texts match i18n.odin:2092-2098; test "settings code checks") | S |
 | F112 | GitHub | `gui/app_settings` | Excluded with the pull requests (user decision 1). | none | excluded | – |
-| F113 | Projects | `gui/app_settings`, `gui/app_project_list` | Known projects: pin, hide, forget. | `initialize` ✓; forget: G26 | missing | S |
-| F114 | Storage | `gui/app_storage` [139], `gui/app_disk` | What ymir keeps on disk; drop what it can rebuild; worktrees. | G18 | missing | M |
+| F113 | Projects | `gui/app_settings`, `gui/app_project_list` | Known projects: pin, hide, forget. | `initialize` ✓; forget: G26 | partial: `SettingsPages.zig` `draw_projects` (not checked) | S |
+| F114 | Storage | `gui/app_storage` [139], `gui/app_disk` | What ymir keeps on disk; drop what it can rebuild; worktrees. | G18 | present: the Storage page (lane ST1) | M |
 | F115 | Voice | `gui/app_settings_mic` | The local speech model and language. | none (client) | missing | S |
-| F116 | Advanced, About | `gui/app_update` [75], `gui/app_settings` | Check for updates, recent errors; versions. | `initialize` ✓; update check: G24 | missing | S |
+| F116 | Advanced, About | `gui/app_update` [75], `gui/app_settings` | Check for updates, recent errors; versions. | `initialize` ✓; update check: G24 | partial: `SettingsPages.zig` `draw_advanced_local`, recent errors, `settings_about.zig` (not checked against `page_advanced` row by row) | S |
 
 ### Input, look and tools
 
