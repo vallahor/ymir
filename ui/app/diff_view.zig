@@ -105,8 +105,8 @@ pub const Action = union(enum) {
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
-pub const Surface = enum(u8) { diff, files, pulls };
-pub const LauncherChoice = enum(u8) { diff, files, pulls, terminal };
+pub const Surface = enum(u8) { diff, files, pulls, nets };
+pub const LauncherChoice = enum(u8) { diff, files, nets, pulls, terminal };
 const TerminalTabs = @import("TerminalTabs.zig");
 
 /// The sizes of the pane in the unit of its metrics.
@@ -790,6 +790,7 @@ pub fn panel_strip(
         .diff => .file_diff,
         .files => .folder,
         .pulls => .git_pull_request,
+        .nets => .layers,
     };
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .color = .strong,
@@ -802,6 +803,7 @@ pub fn panel_strip(
         .diff => "Diff",
         .files => "Files",
         .pulls => "Pull requests",
+        .nets => "Nets",
     };
     const opened = if (files) |state| state.open_path() else null;
     if (opened != null or view.pull_tab != null) {
@@ -958,6 +960,16 @@ fn view_launcher(
         view.launcher = .closed;
         ctx.refresh(@src());
     }
+    const nets_picked = try ymui.component.menu_item(ctx, @src(), "Nets", "N", .{
+        .tag = "view_nets",
+        .icon = .layers,
+        .selected = view.launcher_choice == .nets,
+    });
+    if (nets_picked) {
+        view.surface = .nets;
+        view.launcher = .closed;
+        ctx.refresh(@src());
+    }
     const pulls_picked = ctx.metrics.unit == .pixel and try ymui.component.menu_item(
         ctx,
         @src(),
@@ -987,7 +999,7 @@ fn view_launcher(
                 ctx.refresh(@src());
             }
         }
-        if (picked or files_picked or pulls_picked) tabs.selected = null;
+        if (picked or files_picked or nets_picked or pulls_picked) tabs.selected = null;
     }
     const names = .{ "Plan", "Image", "/btw" };
     const icons = .{ .file, .file, .message_square };
@@ -1016,7 +1028,7 @@ fn view_launcher(
         view.launcher = .closed;
         ctx.refresh(@src());
     }
-    return picked or files_picked or pulls_picked;
+    return picked or files_picked or nets_picked or pulls_picked;
 }
 
 /// Draws the toolbar; true when a toggle changed the view.
