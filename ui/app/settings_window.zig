@@ -1330,9 +1330,14 @@ pub const Window = struct {
                 .at => "Summarize at",
                 .keep => "Keep",
             },
+            // src/i18n/i18n.odin:1955 (ctx_at_note) and :1958 (ctx_keep_note)
             .description = switch (limit) {
-                .at => "Context size in tokens that triggers a summary of older steps.",
-                .keep => "Tokens of the newest steps to keep after a summary.",
+                .at => "Context size where the model writes one summary of the older steps. " ++
+                    "The default is the model's window less 15% (at least 16K), as in " ++
+                    "opencode, but at most 180K; a set value may go up to that window limit. " ++
+                    "Agents and workers read it at their next request",
+                .keep => "Tokens of the newest steps that stay as they are after a summary " ++
+                    "(opencode: 15K). Agents and workers read it at their next request",
             },
             .dirty = tokens != null,
         });
