@@ -2,7 +2,9 @@
 //! the only tool, built strictly bottom-up by layer.
 
 pub const descriptor = @import("descriptor.zig");
+pub const child = @import("child.zig");
 
 test {
     _ = descriptor;
+    _ = child;
 }
