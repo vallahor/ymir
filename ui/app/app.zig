@@ -4432,9 +4432,19 @@ pub const App = struct {
             ctx.metrics.unit == .pixel;
     }
 
+    /// The pixel model menu: `draw_popup` draws it with a focused filter field.
+    fn window_models(app: *const App, ctx: *const Context) bool {
+        return app.palette.level == .models and app.popup_style == .modal and
+            ctx.metrics.unit == .pixel;
+    }
+
     fn palette_keys(app: *App, ctx: *Context) Error!void {
         if (app.window_command(ctx)) {
             app.palette.command_keys(app, ctx);
+        } else if (app.window_models(ctx)) {
+            if (app.palette.model_keys(ctx, &app.status)) |action| {
+                try app.palette_action(ctx, action);
+            }
         } else if (app.palette.take_keys(ctx, &app.status)) |action| {
             try app.palette_action(ctx, action);
         }
