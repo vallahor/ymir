@@ -108,6 +108,8 @@ policy: agent_module.PolicySink,
 trust: agent_module.TrustSink,
 reload: agent_module.ReloadSink,
 backend_sink: agent_module.BackendSink,
+worker: bool = false,
+worker_model: []const u8 = "",
 writer: session.Writer,
 project_db: store.Db,
 standalone_claimant: ?worker_db.StandaloneClaimant = null,
@@ -498,6 +500,8 @@ pub const Options = struct {
     db_path: ?[]const u8 = null,
     /// Seeded answers in a worker log are the caller's spend.
     worker: bool = false,
+    /// The worker's authoritative `provider/id` model from `project.db`; empty when none.
+    worker_model: []const u8 = "",
     /// The authorized account reader for this runner; null: usage is unsupported.
     usage_reader: ?UsageCache.Reader = null,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
@@ -787,6 +791,8 @@ pub fn open(
         .trust = options.trust,
         .reload = options.reload,
         .backend_sink = options.backend_sink,
+        .worker = options.worker,
+        .worker_model = options.worker_model,
         .writer = writer,
         .project_db = project_db,
         .session_id = session_id,
@@ -1049,7 +1055,20 @@ fn settle_backend(runner: *Runner, given: ?Backend) OpenError!Backend {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     if (runner.setting_row(arena, BACKEND_KEY) catch return error.Session) |text| {
-        return claude_module.backend_of(layers.plain_string(text) orelse return error.Backend);
+        const stored = try claude_module.backend_of(
+            layers.plain_string(text) orelse return error.Backend,
+        );
+        if (runner.worker and runner.backend_sink.can_switch()) {
+            if (given) |target| if (target != stored and target != .fake) {
+                runner.store_setting_row(
+                    arena,
+                    BACKEND_KEY,
+                    @tagName(target),
+                ) catch return error.Session;
+                return target;
+            };
+        }
+        return stored;
     }
     if (runner.writer.last_seq > 0) return .ymir;
     const backend = given orelse .ymir;
@@ -2160,7 +2179,9 @@ fn begin_prompt(
         runner.mcp_reload = false;
         try runner.reload.mcp();
     }
-    try runner.agent.select_model(try runner.model_in_force(arena_state.allocator()));
+    const model = try runner.model_in_force(arena_state.allocator());
+    try runner.switch_backend_for_model(arena_state.allocator(), model);
+    try runner.agent.select_model(model);
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn_id = runner.new_id(&id_buffer, "t");
     try runner.turn.appendSlice(runner.gpa, turn_id);
@@ -7145,8 +7166,31 @@ fn refresh_settings(runner: *Runner, arena: std.mem.Allocator) !void {
     }
 }
 
+/// Updates the worker's authoritative model (`provider/id`) read from `project.db`.
+pub fn set_worker_model(runner: *Runner, model: []const u8) void {
+    runner.worker_model = model;
+}
+
+pub const SwitchBackendError = error{ OutOfMemory, WriteFailed } ||
+    @import("../store/sqlite.zig").Error;
+
+/// Switches the session's active backend to `target` and persists `BACKEND_KEY` in session.db.
+pub fn switch_backend_to(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    target: Backend,
+) SwitchBackendError!void {
+    if (runner.busy() or runner.backend == .fake or target == .fake) return;
+    if (!runner.backend_sink.can_switch()) return;
+    if (target == runner.backend) return;
+    try runner.store_setting_row(arena, BACKEND_KEY, @tagName(target));
+    runner.backend = target;
+    runner.backend_sink.switch_backend(target);
+}
+
 /// The `model` setting in force as `provider/id`; empty when none is set.
 fn model_in_force(runner: *Runner, arena: std.mem.Allocator) ![]const u8 {
+    if (runner.worker and runner.worker_model.len > 0) return runner.worker_model;
     const value = try layers.merge(arena, &runner.settings.stack, "model");
     const text = value.value orelse return "";
     return layers.plain_string(text) orelse "";
@@ -7424,9 +7468,19 @@ fn publish_warning(runner: *Runner, text: []const u8) !void {
 
 /// An idle runner puts the `model` setting in force before a reply that shows the agent's
 /// model: the reply shows the model of the next turn, also one that `x-ymir/start` set.
+/// Routes the idle session to the backend of `model` when unified switching is enabled.
+fn switch_backend_for_model(runner: *Runner, arena: std.mem.Allocator, model: []const u8) !void {
+    if (runner.busy() or runner.backend == .fake or model.len == 0) return;
+    if (!runner.backend_sink.can_switch()) return;
+    const target = runner.backend_sink.target_backend(model) orelse return;
+    try runner.switch_backend_to(arena, target);
+}
+
 fn select_idle(runner: *Runner, arena: std.mem.Allocator) !void {
     if (runner.busy()) return;
-    try runner.agent.select_model(try runner.model_in_force(arena));
+    const model = try runner.model_in_force(arena);
+    try runner.switch_backend_for_model(arena, model);
+    try runner.agent.select_model(model);
 }
 
 /// A claude-code session that no turn has started yet, with a sink to move it: it can still
@@ -7450,17 +7504,25 @@ fn subscription_model(
     return agent_module.listed(try runner.backend_sink.native_models(arena), model);
 }
 
-/// After a stored settings/write: the user's own pick of a Claude subscription model (the
-/// session's `model`) in a cold claude-code session moves the session to ymir's agent. The
-/// stored backend row becomes ymir, so a reopen and a fork keep the move; the idle claude
-/// child ends and Claude Code never gets the model. Reads, an inherited value and a model
-/// that the subscription does not list move nothing; after the first turn nothing moves.
+/// After a stored settings/write: when unified backend switching is enabled, any `model` write
+/// routes the idle session to the target backend (even after `turns > 0`) and persists
+/// `BACKEND_KEY`. Otherwise preserves the legacy cold claude-code move to ymir on an explicit
+/// session pick of a listed Claude subscription model.
 fn move_on_pick(
     runner: *Runner,
     arena: std.mem.Allocator,
     scope: protocol.WriteScope,
     pairs: []const files.Pair,
 ) !void {
+    if (runner.backend_sink.can_switch() and runner.backend != .fake) {
+        const has_model = for (pairs) |pair| {
+            if (std.mem.eql(u8, pair.key, "model")) break true;
+        } else false;
+        if (!has_model) return;
+        const model = try runner.model_in_force(arena);
+        try runner.switch_backend_for_model(arena, model);
+        return;
+    }
     if (scope != .session or !runner.cold_claude()) return;
     const picked = for (pairs) |pair| {
         if (std.mem.eql(u8, pair.key, "model")) {

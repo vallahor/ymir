@@ -41,6 +41,9 @@ const protocol = @import("../wire/protocol.zig");
 const plugin = @import("../plugin/root.zig");
 const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
+const thinking_module = @import("../agent/thinking.zig");
+const transcript = @import("../agent/transcript.zig");
+const types = @import("../providers/types.zig");
 const agent_tools = @import("../agent/tools.zig");
 const codemode_module = @import("../codemode/codemode.zig");
 const codemode_tool_module = @import("../codemode/agent_tool.zig");
@@ -50,6 +53,12 @@ const Clock = @import("../clock.zig").Clock;
 
 pub const ANTIGRAVITY_PROVIDER = products.ANTIGRAVITY_ID;
 pub const ANTIGRAVITY_WINDOW: i64 = products.ANTIGRAVITY.window_default;
+
+/// Maximum bytes included in a cross-backend conversation handoff summary.
+pub const HANDOFF_CONTEXT_BYTES_MAX: usize = 16 * 1024;
+const HANDOFF_TURNS_MAX: usize = 64;
+const HANDOFF_HEADER =
+    "Earlier conversation turns in this session (continued on this model):\n\n";
 
 /// Published Antigravity model rows (`antigravity/<id>`), offered only when L0 discovery succeeds.
 pub const ANTIGRAVITY_MODELS = [_]agent_module.Model{
@@ -369,8 +378,14 @@ current_output: ?OwnedOutput = null,
 selected_model: std.ArrayList(u8) = .empty,
 stats_model_buf: std.ArrayList(u8) = .empty,
 stats_snapshot: agent_module.Stats = .{},
+/// Owned thinking/effort level name updated by `set_thinking`.
+thinking_level_buf: std.ArrayList(u8) = .empty,
 /// Optional spill directory for oversized ACP MCP tool responses.
 spill_dir_buf: std.ArrayList(u8) = .empty,
+/// Shared session transcript log (`session.db` `agent_message`) for cross-backend continuity.
+log: transcript.Log = .none,
+/// Highest `agent_message.n` row seen or written by this driver instance.
+last_seen_log_row: i64 = 0,
 
 pub fn init(
     gpa: Allocator,
@@ -401,6 +416,10 @@ pub fn prepare(self: *BackendDriver) Allocator.Error!void {
 
     const child_ops = self.config.test_child_ops orelse self.real_child_ops();
     const initial_model = strip_provider(self.desc.id, self.config.default_model);
+    const initial_level = if (self.thinking_level_buf.items.len > 0)
+        self.thinking_level_buf.items
+    else
+        self.config.thinking_level;
     self.session = try Session.init(
         self.gpa,
         self.desc,
@@ -409,7 +428,7 @@ pub fn prepare(self: *BackendDriver) Allocator.Error!void {
         .{
             .cwd = self.config.cwd,
             .model = initial_model,
-            .level = self.config.thinking_level,
+            .level = initial_level,
             .rules_block = self.config.rules_block,
             .client_name = products.CLIENT_NAME,
             .client_version = products.CLIENT_VERSION,
@@ -477,6 +496,31 @@ pub fn set_notes(self: *BackendDriver, notes: ?notes_module.Sources) void {
     self.config.notes = notes;
 }
 
+/// Attaches the shared session transcript log for cross-backend history continuity.
+pub fn set_log(self: *BackendDriver, log: transcript.Log) void {
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    self.log = log;
+}
+
+/// Updates the thinking/effort level in owned storage and forwards it immediately to the
+/// initialized session (both before the first turn and mid-session).
+pub fn set_thinking(
+    self: *BackendDriver,
+    level: thinking_module.Level,
+) Allocator.Error!void {
+    const level_name = @tagName(level);
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    self.thinking_level_buf.clearRetainingCapacity();
+    try self.thinking_level_buf.appendSlice(self.gpa, level_name);
+    self.config.thinking_level = self.thinking_level_buf.items;
+    if (self.initialized) {
+        try self.session.set_level(level_name);
+        _ = try self.drain_session_events_locked();
+    }
+}
+
 pub fn close(self: *BackendDriver) void {
     self.stop_flag.store(true, .release);
     self.mu.lockUncancelable(self.io);
@@ -521,6 +565,7 @@ pub fn deinit(self: *BackendDriver) void {
     self.child_actions.deinit(self.gpa);
     self.selected_model.deinit(self.gpa);
     self.stats_model_buf.deinit(self.gpa);
+    self.thinking_level_buf.deinit(self.gpa);
     self.spill_dir_buf.deinit(self.gpa);
     if (self.initialized) {
         self.fold_ctrl.deinit();
@@ -685,6 +730,8 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
 
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
+    try self.prepare_handoff_from_log_locked();
+    try self.record_user_log_locked(input);
     self.turn_active = true;
     self.turn_terminal_emitted = false;
     self.prompt_seq += 1;
@@ -703,6 +750,7 @@ fn vt_steer(context: *anyopaque, input: protocol.Input) Allocator.Error!bool {
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
     if (!self.initialized or !self.turn_active) return false;
+    try self.record_user_log_locked(input);
     self.prompt_seq += 1;
     var id_buf: [32]u8 = undefined;
     const pid = std.fmt.bufPrint(&id_buf, "s-{d}", .{self.prompt_seq}) catch "s";
@@ -796,11 +844,18 @@ fn vt_select_model(context: *anyopaque, model: []const u8) Allocator.Error!void 
     if (model.len > 0) try self.selected_model.appendSlice(self.gpa, model);
     const bare = strip_provider(self.desc.id, model);
     if (bare.len > 0) {
-        try self.session.set_model(bare);
-        self.stats_model_buf.clearRetainingCapacity();
-        try self.stats_model_buf.appendSlice(self.gpa, bare);
-        self.stats_snapshot.model = self.stats_model_buf.items;
-        _ = try self.drain_session_events_locked();
+        const model_changed = !std.mem.eql(u8, self.session.model, bare);
+        if (model_changed) {
+            try self.session.set_model(bare);
+        }
+        if (!std.mem.eql(u8, self.stats_model_buf.items, bare)) {
+            self.stats_model_buf.clearRetainingCapacity();
+            try self.stats_model_buf.appendSlice(self.gpa, bare);
+            self.stats_snapshot.model = self.stats_model_buf.items;
+        }
+        if (model_changed) {
+            _ = try self.drain_session_events_locked();
+        }
     }
 }
 
@@ -886,6 +941,9 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     try self.push_failure_locked(msg);
                     emitted = true;
                 } else {
+                    if (m.text.len > 0) {
+                        try self.record_assistant_log_locked(m.text);
+                    }
                     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                     errdefer arena_state.deinit();
                     const copy = try arena_state.allocator().dupe(u8, m.text);
@@ -1757,4 +1815,164 @@ fn map_notice_level(level: Session.NoticeLevel) protocol.NoticeLevel {
         .warning => .warning,
         .@"error" => .@"error",
     };
+}
+
+fn truncate_utf8(slice: []const u8, max_len: usize) []const u8 {
+    if (slice.len <= max_len) return slice;
+    var end = max_len;
+    while (end > 0 and (slice[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return slice[0..end];
+}
+
+fn prepare_handoff_from_log_locked(self: *BackendDriver) Allocator.Error!void {
+    const newest = self.log.newest_fn orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Entry = struct {
+        role: []const u8,
+        text: []const u8,
+    };
+    const Collector = struct {
+        arena: Allocator,
+        watermark: i64,
+        max_row: i64,
+        entries: std.ArrayList(Entry) = .empty,
+        bytes: usize = 0,
+        oom: bool = false,
+
+        fn visit(c: *@This()) transcript.Visit {
+            return .{ .context = c, .row_fn = take_row };
+        }
+
+        fn take_row(ctx: *anyopaque, n: i64, data: []const u8) bool {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            if (n <= c.watermark) return false;
+            if (n > c.max_row) c.max_row = n;
+            if (c.entries.items.len >= HANDOFF_TURNS_MAX) return false;
+            if (c.bytes >= HANDOFF_CONTEXT_BYTES_MAX) return false;
+            const row = transcript.parse_row(c.arena, data, null) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    c.oom = true;
+                    return false;
+                },
+                error.BadRow => return true,
+            };
+            const role: []const u8 = switch (row.kind) {
+                .user => "User",
+                .assistant => "Assistant",
+                .tool_result => return true,
+            };
+            var buf: std.ArrayList(u8) = .empty;
+            for (row.blocks) |blk| {
+                switch (blk) {
+                    .text => |t| {
+                        const trimmed = std.mem.trim(u8, t, " \t\r\n");
+                        if (trimmed.len == 0) continue;
+                        if (buf.items.len > 0) buf.append(c.arena, '\n') catch {
+                            c.oom = true;
+                            return false;
+                        };
+                        buf.appendSlice(c.arena, trimmed) catch {
+                            c.oom = true;
+                            return false;
+                        };
+                    },
+                    else => {},
+                }
+            }
+            if (buf.items.len == 0) return true;
+            const overhead = role.len + 6;
+            const used = HANDOFF_HEADER.len + c.bytes;
+            if (used + overhead >= HANDOFF_CONTEXT_BYTES_MAX) return false;
+            const max_text = HANDOFF_CONTEXT_BYTES_MAX - used - overhead;
+            const slice = truncate_utf8(buf.items, max_text);
+            if (slice.len == 0) return false;
+            c.entries.append(c.arena, .{ .role = role, .text = slice }) catch {
+                c.oom = true;
+                return false;
+            };
+            c.bytes += slice.len + overhead;
+            return true;
+        }
+    };
+
+    var collector: Collector = .{
+        .arena = arena,
+        .watermark = self.last_seen_log_row,
+        .max_row = self.last_seen_log_row,
+    };
+    newest(self.log.context, collector.visit()) catch |err| switch (err) {
+        error.LogFailed => {
+            std.log.warn("backend_driver: handoff log read failed", .{});
+            return;
+        },
+    };
+    if (collector.oom) return error.OutOfMemory;
+    if (collector.max_row > self.last_seen_log_row) {
+        self.last_seen_log_row = collector.max_row;
+    }
+    if (collector.entries.items.len == 0) return;
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, HANDOFF_HEADER);
+    var i: usize = collector.entries.items.len;
+    while (i > 0) {
+        i -= 1;
+        const entry = collector.entries.items[i];
+        try out.appendSlice(arena, "[");
+        try out.appendSlice(arena, entry.role);
+        try out.appendSlice(arena, "]: ");
+        try out.appendSlice(arena, entry.text);
+        try out.appendSlice(arena, "\n\n");
+    }
+    try self.session.set_pending_handoff(out.items);
+}
+
+fn record_user_log_locked(self: *BackendDriver, input: protocol.Input) Allocator.Error!void {
+    const append = self.log.append_fn orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var blocks: std.ArrayList(types.Block) = .empty;
+    if (input.text.len > 0) {
+        try blocks.append(arena, .{ .text = input.text });
+    }
+    for (input.images) |img| {
+        try blocks.append(arena, .{ .image = .{
+            .media_type = img.mime_type,
+            .data = img.base64,
+        } });
+    }
+    if (blocks.items.len == 0) return;
+    const msg: types.Message = .{ .role = .user, .blocks = blocks.items };
+    const at_ms = self.clock.wall_ms();
+    const rows = try transcript.rows_of(arena, msg, null, .{}, at_ms);
+    for (rows) |row| {
+        if (append(self.log.context, at_ms, row, 0)) |n| {
+            if (n > self.last_seen_log_row) self.last_seen_log_row = n;
+        }
+    }
+}
+
+fn record_assistant_log_locked(self: *BackendDriver, text: []const u8) Allocator.Error!void {
+    const append = self.log.append_fn orelse return;
+    if (text.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const blocks = [_]types.Block{.{ .text = text }};
+    const msg: types.Message = .{ .role = .assistant, .blocks = &blocks };
+    const at_ms = self.clock.wall_ms();
+    const rows = try transcript.rows_of(arena, msg, null, .{}, at_ms);
+    const window: u64 = if (self.stats_snapshot.context_window > 0)
+        @intCast(self.stats_snapshot.context_window)
+    else
+        0;
+    for (rows) |row| {
+        if (append(self.log.context, at_ms, row, window)) |n| {
+            if (n > self.last_seen_log_row) self.last_seen_log_row = n;
+        }
+    }
 }

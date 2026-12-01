@@ -80,6 +80,8 @@ fn newest(context: ?*anyopaque, visit: transcript.Visit) error{LogFailed}!void {
 
 fn rows(context: ?*anyopaque, visit: transcript.Visit, sql: [:0]const u8, limit: u32) error{LogFailed}!void {
     const db = from(context).db;
+    db.lock();
+    defer db.unlock();
     if (!(has_table(db) catch return error.LogFailed)) return;
     var statement = db.prepare(sql) catch return error.LogFailed;
     defer statement.finalize();

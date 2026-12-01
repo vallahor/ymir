@@ -19,6 +19,13 @@ const plugin = @import("../plugin/root.zig");
 const settings_table = @import("../settings/table.zig");
 const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
+const thinking_module = @import("../agent/thinking.zig");
+const transcript = @import("../agent/transcript.zig");
+const types = @import("../providers/types.zig");
+const protocol = @import("../wire/protocol.zig");
+const Runner = @import("runner.zig");
+const MessageLog = @import("message_log.zig");
+const FakeClock = @import("../clock.zig").FakeClock;
 const SystemClock = @import("../clock.zig").SystemClock;
 const unix_socket = @import("../loop/unix_socket.zig");
 const fd_module = @import("../loop/fd.zig");
@@ -811,4 +818,568 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
     const content = parsed.value.object.get("result").?.object.get("content").?.array.items[0];
     const text_val = content.object.get("text").?.string;
     try testing.expect(text_val.len <= products.ANTIGRAVITY.mcp_max_response_bytes);
+}
+
+const UnifiedNativeFake = struct {
+    gpa: Allocator,
+    log: transcript.Log = .none,
+    clock: @import("../clock.zig").Clock,
+    selected_model: std.ArrayList(u8) = .empty,
+    reply_text: []const u8 = "native reply",
+    step_stage: u8 = 0,
+    resume_count: u32 = 0,
+    loaded_history: std.ArrayList(u8) = .empty,
+
+    const CATALOG = [_]agent_module.Model{
+        .{
+            .provider = "openai-chatgpt",
+            .id = "gpt-5",
+            .name = "GPT-5",
+            .context_window = 200_000,
+        },
+        .{
+            .provider = "claude-subscription",
+            .id = "claude-opus-4-6",
+            .name = "Claude Opus 4.6",
+            .context_window = 200_000,
+        },
+    };
+
+    fn deinit(self: *UnifiedNativeFake) void {
+        self.selected_model.deinit(self.gpa);
+        self.loaded_history.deinit(self.gpa);
+    }
+
+    fn on_resume(ctx: ?*anyopaque) void {
+        const self: *UnifiedNativeFake = @ptrCast(@alignCast(ctx.?));
+        self.resume_count += 1;
+        self.loaded_history.clearRetainingCapacity();
+    }
+
+    fn agent(self: *UnifiedNativeFake) agent_module.Agent {
+        return .{ .context = self, .vtable = &VTABLE };
+    }
+
+    const VTABLE: agent_module.Agent.VTable = .{
+        .prompt = vt_prompt,
+        .steer = vt_steer,
+        .abort = vt_abort,
+        .next = vt_next,
+        .answer = vt_answer,
+        .stats = vt_stats,
+        .select_model = vt_select_model,
+        .models = vt_models,
+        .usable = vt_usable,
+        .selected = vt_selected,
+    };
+
+    fn from(ctx: *anyopaque) *UnifiedNativeFake {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn reload_from_log(self: *UnifiedNativeFake) Allocator.Error!void {
+        const newest = self.log.newest_fn orelse return;
+        self.loaded_history.clearRetainingCapacity();
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        var loader: transcript.Loader = .{ .arena = arena_state.allocator() };
+        newest(self.log.context, loader.visit()) catch return;
+        const assembled = try loader.finish();
+        for (assembled.messages) |msg| {
+            const role = if (msg.role == .user) "U:" else "A:";
+            for (msg.blocks) |blk| {
+                if (blk == .text) {
+                    try self.loaded_history.appendSlice(self.gpa, role);
+                    try self.loaded_history.appendSlice(self.gpa, blk.text);
+                    try self.loaded_history.append(self.gpa, '\n');
+                }
+            }
+        }
+    }
+
+    fn vt_prompt(ctx: *anyopaque, input: protocol.Input) Allocator.Error!void {
+        const self = from(ctx);
+        try self.reload_from_log();
+        if (self.log.append_fn) |append| {
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const at_ms = self.clock.wall_ms();
+            const u_blocks = [_]types.Block{.{ .text = input.text }};
+            const u_rows = try transcript.rows_of(
+                arena,
+                .{ .role = .user, .blocks = &u_blocks },
+                null,
+                .{},
+                at_ms,
+            );
+            for (u_rows) |r| _ = append(self.log.context, at_ms, r, 0);
+            const a_blocks = [_]types.Block{.{ .text = self.reply_text }};
+            const a_rows = try transcript.rows_of(
+                arena,
+                .{ .role = .assistant, .blocks = &a_blocks },
+                null,
+                .{},
+                at_ms,
+            );
+            for (a_rows) |r| _ = append(self.log.context, at_ms, r, 200_000);
+        }
+        self.step_stage = 1;
+    }
+
+    fn vt_steer(_: *anyopaque, _: protocol.Input) Allocator.Error!bool {
+        return false;
+    }
+
+    fn vt_abort(_: *anyopaque) bool {
+        return false;
+    }
+
+    fn vt_next(ctx: *anyopaque) ?agent_module.Output {
+        const self = from(ctx);
+        switch (self.step_stage) {
+            1 => {
+                self.step_stage = 2;
+                return .message_start;
+            },
+            2 => {
+                self.step_stage = 3;
+                return .{ .delta = self.reply_text };
+            },
+            3 => {
+                self.step_stage = 4;
+                return .{ .message_end = self.reply_text };
+            },
+            4 => {
+                self.step_stage = 0;
+                return .done;
+            },
+            else => return null,
+        }
+    }
+
+    fn vt_answer(_: *anyopaque, _: agent_module.ApprovalKey, _: bool) void {}
+
+    fn vt_stats(ctx: *anyopaque) agent_module.Stats {
+        const self = from(ctx);
+        const full = self.selected_model.items;
+        if (std.mem.findScalar(u8, full, '/')) |slash| {
+            return .{
+                .provider = full[0..slash],
+                .model = full[slash + 1 ..],
+                .context_window = 200_000,
+            };
+        }
+        return .{ .provider = "openai-chatgpt", .model = "gpt-5", .context_window = 200_000 };
+    }
+
+    fn vt_select_model(ctx: *anyopaque, model: []const u8) Allocator.Error!void {
+        const self = from(ctx);
+        self.selected_model.clearRetainingCapacity();
+        if (model.len > 0) try self.selected_model.appendSlice(self.gpa, model);
+    }
+
+    fn vt_models(_: *anyopaque, _: Allocator) Allocator.Error![]const agent_module.Model {
+        return &CATALOG;
+    }
+
+    fn vt_usable(_: *anyopaque, _: Allocator, model: []const u8) Allocator.Error!bool {
+        return agent_module.listed(&CATALOG, model);
+    }
+
+    fn vt_selected(ctx: *anyopaque) []const u8 {
+        return from(ctx).selected_model.items;
+    }
+};
+
+fn drain_runner_turn(runner: *Runner) !void {
+    var steps: u32 = 0;
+    while (runner.busy()) : (steps += 1) {
+        if (steps >= 128) return error.TestUnexpectedResult;
+        try runner.step();
+    }
+}
+
+fn json_rpc_id(gpa: Allocator, line: []const u8) !i64 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+    defer parsed.deinit();
+    return parsed.value.object.get("id").?.integer;
+}
+
+fn feed_end_turn(driver: *BackendDriver, gpa: Allocator, prompt_line: []const u8) !void {
+    const id = try json_rpc_id(gpa, prompt_line);
+    var buf: [128]u8 = undefined;
+    const reply = try std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+        .{id},
+    );
+    try driver.feed_line(reply);
+}
+
+// no reference test: grep for "unified model catalog" in a0301b53d found no switching tests
+test "backend_integration: unified model catalog, mid-session switching, and history handoff" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const session_file = try std.fs.path.join(gpa, &.{ root, "session.json" });
+    defer gpa.free(session_file);
+
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    var agy_child = FakeChild.init(gpa);
+    defer agy_child.deinit();
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = "s_unified",
+        .test_child_ops = agy_child.ops(),
+    });
+    defer agy_driver.deinit();
+
+    var claude_child = FakeChild.init(gpa);
+    defer claude_child.deinit();
+    var claude_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .@"claude-code",
+        .cwd = root,
+        .session_id = "s_unified",
+        .test_child_ops = claude_child.ops(),
+    });
+    defer claude_driver.deinit();
+
+    var claude_legacy: claude_module.ClaudeAgent = .init(gpa, io, clock, .{
+        .cwd = root,
+        .env = &.{},
+        .path_env = "",
+    });
+    defer claude_legacy.deinit();
+
+    var native_fake: UnifiedNativeFake = .{ .gpa = gpa, .clock = clock };
+    defer native_fake.deinit();
+
+    var backend_agent: claude_module.BackendAgent = .{
+        .native = native_fake.agent(),
+        .claude = &claude_legacy,
+        .claude_driver = claude_driver.agent(),
+        .antigravity_driver = agy_driver.agent(),
+        .on_native_resume_ctx = &native_fake,
+        .on_native_resume_fn = UnifiedNativeFake.on_resume,
+    };
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    {
+        var runner = try Runner.open(gpa, io, &out.writer, .{
+            .root = root,
+            .session = "s_unified",
+            .launch_folder = root,
+            .settings_files = .{ .session = session_file },
+            .agent = backend_agent.agent(),
+            .clock = clock,
+            .lock_wait_ms = 0,
+            .backend = .ymir,
+            .backend_sink = backend_agent.backend_sink(),
+        });
+        defer runner.close();
+        backend_agent.backend = runner.backend;
+
+        var msg_log: MessageLog = .{ .db = runner.writer.db };
+        const log = msg_log.log();
+        native_fake.log = log;
+        agy_driver.set_log(log);
+        claude_driver.set_log(log);
+
+        // 1. Unified catalog on .ymir exposes native subscriptions + antigravity + claude-code.
+        out.clearRetainingCapacity();
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/list\"," ++
+                "\"params\":{\"session\":\"s_unified\"}}",
+        );
+        const list_ymir = out.written();
+        try testing.expect(std.mem.find(u8, list_ymir, "\"provider\":\"openai-chatgpt\"") != null);
+        try testing.expect(
+            std.mem.find(u8, list_ymir, "\"provider\":\"claude-subscription\"") != null,
+        );
+        try testing.expect(std.mem.find(u8, list_ymir, "\"provider\":\"antigravity\"") != null);
+        try testing.expect(std.mem.find(u8, list_ymir, "\"provider\":\"claude-code\"") != null);
+
+        // 2. Turn 1 on native (.ymir).
+        native_fake.reply_text = "noted FALCON";
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_unified\"," ++
+                "\"input\":{\"text\":\"remember codeword FALCON\"}}}",
+        );
+        try drain_runner_turn(&runner);
+        try testing.expectEqual(@as(i64, 1), runner.turns);
+
+        // 3. Switch MID-SESSION (turns > 0) to antigravity/gemini-4-neon.
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/write\"," ++
+                "\"params\":{\"session\":\"s_unified\",\"scope\":\"session\"," ++
+                "\"key\":\"model\",\"value\":\"antigravity/gemini-4-neon\"}}",
+        );
+        try testing.expectEqual(claude_module.Backend.antigravity, runner.backend);
+        try testing.expectEqual(claude_module.Backend.antigravity, backend_agent.backend);
+
+        // Unified catalog while on .antigravity STILL exposes native subscriptions.
+        out.clearRetainingCapacity();
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/list\"," ++
+                "\"params\":{\"session\":\"s_unified\"}}",
+        );
+        const list_agy = out.written();
+        try testing.expect(
+            std.mem.find(u8, list_agy, "\"provider\":\"claude-subscription\"") != null,
+        );
+        try testing.expect(std.mem.find(u8, list_agy, "\"provider\":\"openai-chatgpt\"") != null);
+        try testing.expect(std.mem.find(u8, list_agy, "\"provider\":\"antigravity\"") != null);
+
+        // 4. Turn 2 on antigravity: receives handoff preamble from Turn 1 and persists reply.
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_unified\"," ++
+                "\"input\":{\"text\":\"what is the codeword?\"}}}",
+        );
+        try agy_driver.feed_line(
+            \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+        );
+        try agy_driver.feed_line(
+            \\{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-s1"}}
+        );
+        // Complete deferred ACP session/set_model (id=3) so ready fires and flushes held_prompt.
+        try agy_driver.feed_line(
+            \\{"jsonrpc":"2.0","id":3,"result":{}}
+        );
+        // Verify handoff preamble reached ACP child with Turn 1 context.
+        const t2_prompt = agy_child.written.items[agy_child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, t2_prompt, "Earlier conversation turns") != null);
+        try testing.expect(std.mem.find(u8, t2_prompt, "remember codeword FALCON") != null);
+        try testing.expect(std.mem.find(u8, t2_prompt, "noted FALCON") != null);
+        try testing.expect(std.mem.find(u8, t2_prompt, "what is the codeword?") != null);
+
+        try agy_driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+                "\"sessionId\":\"agy-s1\",\"update\":{\"sessionUpdate\":" ++
+                "\"agent_message_chunk\",\"content\":{\"type\":\"text\"," ++
+                "\"text\":\"your codeword is FALCON\"}}}}",
+        );
+        try feed_end_turn(&agy_driver, gpa, t2_prompt);
+        try drain_runner_turn(&runner);
+        try testing.expectEqual(@as(i64, 2), runner.turns);
+
+        // 5. Consecutive Turn 3 on antigravity sends NO redundant handoff preamble.
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_unified\"," ++
+                "\"input\":{\"text\":\"stay on neon\"}}}",
+        );
+        const t3_prompt = agy_child.written.items[agy_child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, t3_prompt, "Earlier conversation turns") == null);
+        try testing.expect(std.mem.find(u8, t3_prompt, "stay on neon") != null);
+        try agy_driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+                "\"sessionId\":\"agy-s1\",\"update\":{\"sessionUpdate\":" ++
+                "\"agent_message_chunk\",\"content\":{\"type\":\"text\"," ++
+                "\"text\":\"neon ok\"}}}}",
+        );
+        try feed_end_turn(&agy_driver, gpa, t3_prompt);
+        try drain_runner_turn(&runner);
+
+        // 6. Switch MID-SESSION back to native (claude-subscription).
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"settings/write\"," ++
+                "\"params\":{\"session\":\"s_unified\",\"scope\":\"session\"," ++
+                "\"key\":\"model\",\"value\":\"claude-subscription/claude-opus-4-6\"}}",
+        );
+        try testing.expectEqual(claude_module.Backend.ymir, runner.backend);
+        try testing.expectEqual(claude_module.Backend.ymir, backend_agent.backend);
+
+        native_fake.reply_text = "native saw neon turns";
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_unified\"," ++
+                "\"input\":{\"text\":\"recap everything\"}}}",
+        );
+        try drain_runner_turn(&runner);
+        try testing.expectEqual(@as(u32, 1), native_fake.resume_count);
+        try testing.expect(
+            std.mem.find(u8, native_fake.loaded_history.items, "remember codeword FALCON") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, native_fake.loaded_history.items, "your codeword is FALCON") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, native_fake.loaded_history.items, "neon ok") != null,
+        );
+
+        // 7. Switch back to antigravity: Turn 5 handoff carries ONLY Turn 4 (not Turn 1).
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"settings/write\"," ++
+                "\"params\":{\"session\":\"s_unified\",\"scope\":\"session\"," ++
+                "\"key\":\"model\",\"value\":\"antigravity/gemini-4-neon\"}}",
+        );
+        try runner.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_unified\"," ++
+                "\"input\":{\"text\":\"back on neon\"}}}",
+        );
+        const t5_prompt = agy_child.written.items[agy_child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, t5_prompt, "Earlier conversation turns") != null);
+        try testing.expect(std.mem.find(u8, t5_prompt, "recap everything") != null);
+        try testing.expect(std.mem.find(u8, t5_prompt, "native saw neon turns") != null);
+        try testing.expect(std.mem.find(u8, t5_prompt, "remember codeword FALCON") == null);
+        try feed_end_turn(&agy_driver, gpa, t5_prompt);
+        try drain_runner_turn(&runner);
+    }
+
+    // 8. Reopening session.db preserves the last switched backend (.antigravity).
+    out.clearRetainingCapacity();
+    var reopened = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_unified",
+        .launch_folder = root,
+        .settings_files = .{ .session = session_file },
+        .agent = backend_agent.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend_sink = backend_agent.backend_sink(),
+    });
+    defer reopened.close();
+    try testing.expectEqual(claude_module.Backend.antigravity, reopened.backend);
+}
+
+// no reference test: grep for "set_thinking" on BackendDriver in a0301b53d found no tests
+test "backend_integration: on-the-fly set_thinking propagates before open and mid-session" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock_state: SystemClock = .{ .io = io };
+    const clock = clock_state.clock();
+
+    var agy_child = FakeChild.init(gpa);
+    defer agy_child.deinit();
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .session_id = "s_effort",
+        .test_child_ops = agy_child.ops(),
+    });
+    defer agy_driver.deinit();
+
+    // Before prepare/open: owned buffer stores level and prepare() passes it to Session.
+    try agy_driver.set_thinking(.high);
+    try testing.expectEqualStrings("high", agy_driver.config.thinking_level);
+    try agy_driver.open();
+    try testing.expectEqualStrings("high", agy_driver.session.level);
+
+    // Complete ACP handshake so child_alive is true, then change effort mid-session.
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy-eff\"," ++
+            "\"configOptions\":[{\"id\":\"thinking_level\"," ++
+            "\"category\":\"thought_level\",\"currentValue\":\"high\"}]}}",
+    );
+    const before_low = agy_child.written.items.len;
+    try agy_driver.set_thinking(.low);
+    try testing.expectEqualStrings("low", agy_driver.config.thinking_level);
+    try testing.expect(agy_child.written.items.len > before_low);
+    const low_wire = agy_child.written.items[agy_child.written.items.len - 1];
+    try testing.expect(std.mem.find(u8, low_wire, "set_config_option") != null);
+    try testing.expect(std.mem.find(u8, low_wire, "\"configId\":\"thinking_level\"") != null);
+    try testing.expect(std.mem.find(u8, low_wire, "\"low\"") != null);
+
+    try agy_driver.set_thinking(.xhigh);
+    try testing.expectEqualStrings("xhigh", agy_driver.config.thinking_level);
+    const xhigh_wire = agy_child.written.items[agy_child.written.items.len - 1];
+    try testing.expect(std.mem.find(u8, xhigh_wire, "\"xhigh\"") != null);
+
+    // Stream-json (claude-code) also stores owned effort level cleanly without leaks.
+    var claude_child = FakeChild.init(gpa);
+    defer claude_child.deinit();
+    var claude_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .@"claude-code",
+        .cwd = "/tmp",
+        .session_id = "s_effort_cc",
+        .test_child_ops = claude_child.ops(),
+    });
+    defer claude_driver.deinit();
+    try claude_driver.set_thinking(.medium);
+    try claude_driver.prepare();
+    try testing.expectEqualStrings("medium", claude_driver.session.level);
+    try claude_driver.set_thinking(.off);
+    try testing.expectEqualStrings("off", claude_driver.session.level);
+}
+
+// no reference test: grep for "HANDOFF_CONTEXT_BYTES_MAX" in a0301b53d found no cap tests
+test "backend_integration: cross-backend handoff stays bounded at HANDOFF_CONTEXT_BYTES_MAX" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    var agy_child = FakeChild.init(gpa);
+    defer agy_child.deinit();
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = "s_cap",
+        .test_child_ops = agy_child.ops(),
+    });
+    defer agy_driver.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_cap",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    var msg_log: MessageLog = .{ .db = runner.writer.db };
+    const log = msg_log.log();
+    agy_driver.set_log(log);
+
+    // Seed 24 KiB of prior transcript turns (> HANDOFF_CONTEXT_BYTES_MAX = 16 KiB).
+    const big = try gpa.alloc(u8, 6 * 1024);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (0..4) |idx| {
+        const blocks = [_]types.Block{.{ .text = big }};
+        const rows = try transcript.rows_of(
+            arena,
+            .{ .role = if (idx % 2 == 0) .user else .assistant, .blocks = &blocks },
+            null,
+            .{},
+            @intCast(idx + 1),
+        );
+        for (rows) |r| _ = log.append_fn.?(log.context, @intCast(idx + 1), r, 0);
+    }
+
+    try agy_driver.agent().prompt(.{ .text = "continue" });
+    try testing.expect(agy_driver.session.pending_handoff.len > 0);
+    try testing.expect(
+        agy_driver.session.pending_handoff.len <= BackendDriver.HANDOFF_CONTEXT_BYTES_MAX,
+    );
+    try testing.expect(std.unicode.utf8ValidateSlice(agy_driver.session.pending_handoff));
 }

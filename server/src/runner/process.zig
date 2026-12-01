@@ -1265,6 +1265,20 @@ pub fn run(
         &loaded.stack,
         run_thinking,
     ));
+    const effective_start_model = if (start_model.len > 0)
+        start_model
+    else
+        init.environ_map.get("YMIR_MODEL") orelse "";
+    const claude_default_model = if (std.mem.startsWith(
+        u8,
+        effective_start_model,
+        claude_module.PROVIDER ++ "/",
+    )) effective_start_model else "";
+    const antigravity_default_model = if (std.mem.startsWith(
+        u8,
+        effective_start_model,
+        BackendDriver.ANTIGRAVITY_PROVIDER ++ "/",
+    )) effective_start_model else "";
 
     var claude_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
         .product = .@"claude-code",
@@ -1284,10 +1298,7 @@ pub fn run(
         .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
-        .default_model = if (start_model.len > 0)
-            start_model
-        else
-            init.environ_map.get("YMIR_MODEL") orelse "",
+        .default_model = claude_default_model,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
@@ -1311,10 +1322,7 @@ pub fn run(
         .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
-        .default_model = if (start_model.len > 0)
-            start_model
-        else
-            init.environ_map.get("YMIR_MODEL") orelse "",
+        .default_model = antigravity_default_model,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
@@ -1352,6 +1360,9 @@ pub fn run(
         .claude_driver = claude_driver.agent(),
         .antigravity_driver = antigravity_driver.agent(),
         .registry = &plugin_host.registry,
+        .discovered_in_native = true,
+        .on_native_resume_ctx = &models,
+        .on_native_resume_fn = Models.invalidate_native_history_cb,
     };
     if (coordinated) coordination.agent = backend_agent.agent();
     if (coordinated) coordination.shells = session_tools.harness.shells();
@@ -1360,6 +1371,8 @@ pub fn run(
         .models = &models,
         .run_thinking = run_thinking,
         .section_on = section_on,
+        .claude_driver = &claude_driver,
+        .antigravity_driver = &antigravity_driver,
         .grammars = &session_catalog.store,
         .catalog = &session_catalog,
         .session_tools = &session_tools,
@@ -1427,14 +1440,15 @@ pub fn run(
         .reload = reload_feed.sink(),
         .db_path = session_db,
         .worker = worker_run != null,
+        .worker_model = worker_model,
         .plugins = plugins,
         .backend = backend orelse initial_backend(
-            if (start_model.len > 0) start_model else init.environ_map.get("YMIR_MODEL") orelse "",
+            effective_start_model,
             worker_run != null,
             plugin_host.registry.entries,
         ),
-        // A worker run and an oracle keep the backend of their source.
-        .backend_sink = if (prompt_role == .main) backend_agent.backend_sink() else .none,
+        // Main sessions and workers can switch backends on the fly; an oracle stays fixed.
+        .backend_sink = if (prompt_role != .oracle) backend_agent.backend_sink() else .none,
         .home = folders.home,
         .limit = if (worker_run == null and plugins != null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
@@ -1545,6 +1559,14 @@ pub fn run(
     runner.reload_slot = &reload_slot;
     if (coordinated) runner.coordinator = &coordination.coordinator;
     models.set_log(log);
+    claude_driver.set_log(log);
+    antigravity_driver.set_log(log);
+    model_control.models = &models;
+    model_control.backend_agent = &backend_agent;
+    model_control.claude_driver = &claude_driver;
+    model_control.antigravity_driver = &antigravity_driver;
+    model_control.runner = &runner;
+    models.worker_control = if (model_control.db != null) &model_control else null;
     runner.keys = &keys;
     runner.signin = &chatgpt_signin;
     // A test build sends no key to a real provider.
@@ -1597,7 +1619,18 @@ pub fn run(
         }
         const drift = if (note_sources.focus) |*focus| &focus.drift else null;
         const waits = if (coordinated) &coordination else null;
-        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, drift, waits, out);
+        const ctrl = if (model_control.db != null) &model_control else null;
+        return worker_turn_with_control(
+            gpa,
+            &runner,
+            &loop,
+            session_id,
+            first_prompt,
+            drift,
+            waits,
+            ctrl,
+            out,
+        );
     }
     var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
     defer reader.deinit(gpa);
@@ -1710,12 +1743,37 @@ fn worker_turn(
     waits: ?*Coordination,
     out: *std.Io.Writer,
 ) !u8 {
+    return worker_turn_with_control(
+        gpa,
+        runner,
+        loop,
+        session_id,
+        prompt_text,
+        drift,
+        waits,
+        null,
+        out,
+    );
+}
+
+fn worker_turn_with_control(
+    gpa: std.mem.Allocator,
+    runner: *Runner,
+    loop: *Loop,
+    session_id: []const u8,
+    prompt_text: []const u8,
+    drift: ?*NoteSources.DriftLines,
+    waits: ?*Coordination,
+    model_control: ?*WorkerModelControl,
+    out: *std.Io.Writer,
+) !u8 {
     if (waits) |service| service.serve_script_waits(true);
     defer if (waits) |service| service.close_script_waits();
+    if (model_control) |control| try control.sync_idle();
     const failed_before = runner.failed_calls;
     var sent: u32 = 0;
     try start_worker_turn(gpa, runner, session_id, prompt_text);
-    try drive_worker_turn(runner, loop, drift, waits, &sent, out);
+    try drive_worker_turn(runner, loop, drift, waits, model_control, &sent, out);
     // The calls of the turn's last outputs.
     runner.report_calls() catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return err,
@@ -1819,6 +1877,7 @@ fn drive_worker_turn(
     loop: *Loop,
     drift: ?*NoteSources.DriftLines,
     waits: ?*Coordination,
+    model_control: ?*WorkerModelControl,
     sent: *u32,
     out: *std.Io.Writer,
 ) !void {
@@ -1829,6 +1888,10 @@ fn drive_worker_turn(
         const timeout: u64 = if (runner.wants_step()) 0 else AGENT_POLL_NS;
         _ = try loop.wait(&events, timeout);
         if (waits) |service| service.poll_script_wait();
+        if (model_control) |control| control.sync_active() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => std.log.warn("worker model: active sync failed: {t}", .{err}),
+        };
         runner.agent_woke();
         if (runner.wants_step()) runner.step() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
@@ -1978,6 +2041,17 @@ const WorkerModelControl = struct {
     model: []const u8,
     thinking: worker_run_module.Thinking,
     thinking_from: worker_run_module.ThinkingSource,
+    models: ?*Models = null,
+    backend_agent: ?*claude_module.BackendAgent = null,
+    claude_driver: ?*BackendDriver = null,
+    antigravity_driver: ?*BackendDriver = null,
+    runner: ?*Runner = null,
+
+    const LivePick = struct {
+        model: []const u8,
+        thinking: ?worker_run_module.Thinking,
+        thinking_from: ?worker_run_module.ThinkingSource,
+    };
 
     fn deinit(control: *WorkerModelControl) void {
         if (control.db) |*db| db.close();
@@ -1996,26 +2070,146 @@ const WorkerModelControl = struct {
         };
     }
 
-    fn apply(control: *WorkerModelControl, native: *Native) worker_db.Error!void {
-        var row = try control.db.?.prepare(
+    fn query_live(
+        control: *WorkerModelControl,
+        scratch: std.mem.Allocator,
+    ) worker_db.Error!?LivePick {
+        const db = control.db orelse return null;
+        var row = try db.prepare(
             \\SELECT json_extract(data, '$.model'), json_extract(data, '$.thinking'),
             \\       json_extract(data, '$.thinking_from') FROM run WHERE id = ?1
         );
         defer row.finalize();
         try row.bind_text(1, control.id);
-        if (!try row.step()) return;
-        const model = row.column_text(0);
+        if (!try row.step()) return null;
+        return .{
+            .model = try scratch.dupe(u8, row.column_text(0)),
+            .thinking = std.meta.stringToEnum(worker_run_module.Thinking, row.column_text(1)),
+            .thinking_from = std.meta.stringToEnum(
+                worker_run_module.ThinkingSource,
+                row.column_text(2),
+            ),
+        };
+    }
+
+    fn apply_thinking_drivers(
+        control: *WorkerModelControl,
+        level: Native.thinking_module.Level,
+    ) error{OutOfMemory}!void {
+        if (control.models) |models| models.set_thinking(level);
+        if (control.claude_driver) |drv| try drv.set_thinking(level);
+        if (control.antigravity_driver) |drv| try drv.set_thinking(level);
+    }
+
+    fn refresh_worker_model(control: *WorkerModelControl) worker_db.Error!void {
+        var scratch_state: std.heap.ArenaAllocator = .init(control.owned.child_allocator);
+        defer scratch_state.deinit();
+        const pick = (try control.query_live(scratch_state.allocator())) orelse return;
+        if (pick.model.len > 0 and !std.mem.eql(u8, control.model, pick.model)) {
+            control.model = try control.owned.allocator().dupe(u8, pick.model);
+            if (control.models) |models| models.worker_model = control.model;
+            if (control.runner) |runner| runner.set_worker_model(control.model);
+        }
+    }
+
+    /// Re-reads committed worker picks from project.db at an idle boundary (before a turn) and
+    /// routes across backends and effort levels with zero process restart.
+    fn sync_idle(
+        control: *WorkerModelControl,
+    ) (worker_db.Error || Runner.SwitchBackendError)!void {
+        var scratch_state: std.heap.ArenaAllocator = .init(control.owned.child_allocator);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const pick = (try control.query_live(scratch)) orelse return;
+        if (pick.thinking_from == .worker_start) {
+            if (pick.thinking) |level| {
+                if (level != control.thinking or control.thinking_from != .worker_start) {
+                    if (level.level_of()) |thinking| try control.apply_thinking_drivers(thinking);
+                    control.thinking = level;
+                    control.thinking_from = .worker_start;
+                }
+            }
+        }
+        if (pick.model.len > 0) {
+            const changed = !std.mem.eql(u8, control.model, pick.model);
+            if (changed) {
+                control.model = try control.owned.allocator().dupe(u8, pick.model);
+            }
+            if (control.models) |models| models.worker_model = control.model;
+            if (control.runner) |runner| {
+                runner.set_worker_model(control.model);
+                if (!runner.busy()) {
+                    if (control.backend_agent) |ba| {
+                        if (ba.target_backend_of(control.model)) |target| {
+                            try runner.switch_backend_to(scratch, target);
+                        }
+                    }
+                    try runner.agent.select_model(control.model);
+                }
+            }
+        }
+    }
+
+    /// Re-reads committed worker picks during an active external-driver turn so effort and
+    /// same-backend model changes propagate to `BackendDriver`s live without restart. When the
+    /// native agent is active, its own `apply` hook owns `control` before each request.
+    pub fn sync_active(control: *WorkerModelControl) worker_db.Error!void {
+        if (control.backend_agent) |ba| if (ba.uses_native()) return;
+        var scratch_state: std.heap.ArenaAllocator = .init(control.owned.child_allocator);
+        defer scratch_state.deinit();
+        const pick = (try control.query_live(scratch_state.allocator())) orelse return;
+        if (pick.thinking_from == .worker_start) {
+            if (pick.thinking) |level| {
+                if (level != control.thinking or control.thinking_from != .worker_start) {
+                    if (level.level_of()) |thinking| try control.apply_thinking_drivers(thinking);
+                    control.thinking = level;
+                    control.thinking_from = .worker_start;
+                }
+            }
+        }
+        if (pick.model.len > 0 and !std.mem.eql(u8, control.model, pick.model)) {
+            control.model = try control.owned.allocator().dupe(u8, pick.model);
+            if (control.models) |models| models.worker_model = control.model;
+            if (control.runner) |runner| {
+                runner.set_worker_model(control.model);
+                if (control.backend_agent) |ba| {
+                    if (ba.target_backend_of(control.model)) |target| {
+                        if (target == runner.backend) {
+                            switch (target) {
+                                .antigravity => if (control.antigravity_driver) |drv| {
+                                    try drv.agent().select_model(control.model);
+                                },
+                                .@"claude-code" => if (ba.route == .child) {
+                                    if (control.claude_driver) |drv| {
+                                        try drv.agent().select_model(control.model);
+                                    }
+                                },
+                                .ymir, .fake => {},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply(control: *WorkerModelControl, native: *Native) worker_db.Error!void {
+        var scratch_state: std.heap.ArenaAllocator = .init(control.owned.child_allocator);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const pick = (try control.query_live(scratch)) orelse return;
+        const model = pick.model;
         if (model.len > 0 and !std.mem.eql(u8, control.model, model)) {
-            var scratch: std.heap.ArenaAllocator = .init(control.owned.child_allocator);
-            defer scratch.deinit();
             const entries = control.registry.entries;
-            const config = try model_of(scratch.allocator(), model, control.env, entries);
+            const config = try model_of(scratch, model, control.env, entries);
             if (config) |candidate| if (can_use(candidate)) {
                 const arena = control.owned.allocator();
                 const stored = (try model_of(arena, model, control.env, entries)).?;
                 const descriptor = try arena.create(descriptor_module.Descriptor);
                 descriptor.* = stored.descriptor;
                 control.model = try arena.dupe(u8, model);
+                if (control.models) |models| models.worker_model = control.model;
+                if (control.runner) |runner| runner.set_worker_model(control.model);
                 native.config.login = login_of(
                     control.chatgpt,
                     control.claude_login,
@@ -2029,11 +2223,13 @@ const WorkerModelControl = struct {
                 });
             };
         }
-        const origin = std.meta.stringToEnum(worker_run_module.ThinkingSource, row.column_text(2));
-        if (origin == .worker_start) {
-            if (std.meta.stringToEnum(worker_run_module.Thinking, row.column_text(1))) |level| {
+        if (pick.thinking_from == .worker_start) {
+            if (pick.thinking) |level| {
                 if (level != control.thinking or control.thinking_from != .worker_start) {
-                    if (level.level_of()) |thinking| native.set_thinking(thinking);
+                    if (level.level_of()) |thinking| {
+                        native.set_thinking(thinking);
+                        try control.apply_thinking_drivers(thinking);
+                    }
                     control.thinking = level;
                     control.thinking_from = .worker_start;
                 }
@@ -2143,9 +2339,8 @@ fn initial_backend(
     worker: bool,
     entries: []const plugin.Registry.Entry,
 ) ?Backend {
-    _ = worker;
     return switch (BackendDriver.resolve_route(model, entries)) {
-        .native => null,
+        .native => if (worker and model.len > 0) .ymir else null,
         .backend => |id| BackendDriver.backend_for_product(id),
     };
 }
@@ -2808,6 +3003,9 @@ const PolicyFeed = struct {
     run_thinking: ?Native.thinking_module.Level = null,
     /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
     claude: ?*claude_module.ClaudeAgent = null,
+    /// Codemode backend drivers: they get on-the-fly thinking/effort updates immediately.
+    claude_driver: ?*BackendDriver = null,
+    antigravity_driver: ?*BackendDriver = null,
     /// The grammar store: it gets the new `auto_download`.
     grammars: ?*Store = null,
     /// The session's tools: they get the new `codemode_preferred`.
@@ -2883,6 +3081,8 @@ const PolicyFeed = struct {
             null;
         // The hidden paths granted now: a revoked one is refused again.
         try feed.gate.allow_secrets(stack);
+        if (feed.claude_driver) |drv| try drv.set_thinking(thinking);
+        if (feed.antigravity_driver) |drv| try drv.set_thinking(thinking);
         errdefer comptime unreachable;
         const mode = next.mode;
         feed.gate.put(next, mode_written);
@@ -2920,6 +3120,7 @@ const Models = struct {
     /// A worker's runner: a failure text goes to its parent model in the end notice.
     worker: bool = false,
     worker_model: []const u8 = "",
+    worker_control: ?*WorkerModelControl = null,
     /// The native agent's config without its model.
     base: Native.Config,
     fake: FakeAgent,
@@ -3097,6 +3298,17 @@ const Models = struct {
     fn set_thinking(models: *Models, level: Native.thinking_module.Level) void {
         models.base.thinking = level;
         if (models.native_ready) models.native.set_thinking(level);
+    }
+
+    /// Forces the native agent to reload history from `session.db` on its next prompt after
+    /// another backend wrote turns to the shared transcript.
+    fn invalidate_native_history(models: *Models) void {
+        if (models.native_ready) models.native.invalidate_history();
+    }
+
+    fn invalidate_native_history_cb(context: ?*anyopaque) void {
+        const models: *Models = @ptrCast(@alignCast(context.?));
+        models.invalidate_native_history();
     }
 
     fn deinit(models: *Models) void {
@@ -3437,6 +3649,12 @@ const Models = struct {
 
     fn vt_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
         const models = from(context);
+        if (models.worker_control) |control| {
+            control.refresh_worker_model() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => std.log.warn("worker model: cannot refresh pick: {t}", .{err}),
+            };
+        }
         return models.select(if (models.worker_model.len > 0) models.worker_model else model);
     }
 
@@ -14793,4 +15011,218 @@ test "handoff composition: fallback finishes the same worker after a read" {
 
 test "handoff composition: prewalk carries its first edit into the worker request" {
     try @import("handoff_composition_test.zig").run(HandoffProcess, .prewalk);
+}
+
+// no reference test: grep for "sync_idle" in a0301b53d found no cross-backend worker switching tests
+test "runner process: worker starts with antigravity + effort and live-switches across backends" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // Verify initial_backend routes workers for both external and native models.
+    try testing.expectEqual(
+        @as(?Backend, .antigravity),
+        initial_backend("antigravity/gemini-4-neon", true, &.{}),
+    );
+    try testing.expectEqual(
+        @as(?Backend, .ymir),
+        initial_backend("openai-chatgpt/gpt-5", true, &.{}),
+    );
+    try testing.expectEqual(
+        @as(?Backend, .@"claude-code"),
+        initial_backend("claude-code/sonnet", true, &.{}),
+    );
+
+    // Open project.db and admit a worker run with antigravity/gemini-4-neon + high effort.
+    const Scheduler = @import("../workers/scheduler.zig");
+    const db_path = try paths.project_file(arena, paths.Os.native, root, .project_db);
+    if (std.fs.path.dirname(db_path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+    const db_path_z = try arena.dupeSentinel(u8, db_path, 0);
+    var refusal: store.Refusal = .{};
+    var proj_db = try store.open(.project, db_path_z, .read_write, &refusal);
+    defer proj_db.close();
+
+    var fake_clock: @import("../clock.zig").FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    const NoopSched = struct {
+        fn spawn(_: *anyopaque, _: *const WorkerRun) void {}
+        fn kill(_: *anyopaque, _: *const WorkerRun) void {}
+        fn begin(_: *anyopaque, _: u32, _: *const WorkerRun) void {}
+        const VTABLE: Scheduler.Runners.VTable = .{ .spawn = spawn, .kill = kill };
+    };
+    var noop_ctx: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, proj_db, clock, .{
+        .runners = .{ .context = &noop_ctx, .vtable = &NoopSched.VTABLE },
+        .preparer = .{ .context = &noop_ctx, .begin_fn = NoopSched.begin },
+    });
+    defer scheduler.deinit();
+
+    var initial_run: WorkerRun = .{
+        .thinking = .high,
+        .thinking_from = .worker_start,
+    };
+    try initial_run.set(gpa, "id", "yw_switch_1");
+    try initial_run.set(gpa, "parent", "sup:s_1");
+    try initial_run.set(gpa, "task", "test switch");
+    try initial_run.set(gpa, "model", "antigravity/gemini-4-neon");
+    try initial_run.set(gpa, "cwd", root);
+    _ = try scheduler.start(initial_run);
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var registry: plugin.Registry = .init(gpa, &.{});
+    defer registry.deinit();
+    var chatgpt: ChatgptLogin = .init(gpa, io, "");
+    var claude_login: ClaudeLogin = .init(gpa, io, &env);
+
+    var models: Models = .init(gpa, io, clock, &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "yw_switch_1",
+        .parts = .{ .cwd = root, .date = "2026-12-01" },
+        .keepwarm = false,
+        .thinking = .high,
+    });
+    defer models.deinit();
+    models.worker = true;
+    models.worker_model = "antigravity/gemini-4-neon";
+
+    const ChildStub = struct {
+        fn start_fn(_: *anyopaque, _: @import("../backend/root.zig").session.ChildStartOptions) @import("../backend/root.zig").session.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+    var stub_ctx: u8 = 0;
+    const child_ops: @import("../backend/root.zig").session.ChildOps = .{
+        .ctx = &stub_ctx,
+        .start_fn = ChildStub.start_fn,
+        .write_line_fn = ChildStub.write_fn,
+        .stop_fn = ChildStub.stop_fn,
+    };
+
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = "yw_switch_1",
+        .default_model = "antigravity/gemini-4-neon",
+        .thinking_level = "high",
+        .test_child_ops = child_ops,
+    });
+    defer agy_driver.deinit();
+
+    var claude_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .@"claude-code",
+        .cwd = root,
+        .session_id = "yw_switch_1",
+        .thinking_level = "high",
+        .test_child_ops = child_ops,
+    });
+    defer claude_driver.deinit();
+
+    var claude_legacy: claude_module.ClaudeAgent = .init(gpa, io, clock, .{
+        .cwd = root,
+        .env = &.{},
+        .path_env = "",
+    });
+    defer claude_legacy.deinit();
+
+    var backend_agent: claude_module.BackendAgent = .{
+        .native = models.agent(),
+        .claude = &claude_legacy,
+        .claude_driver = claude_driver.agent(),
+        .antigravity_driver = agy_driver.agent(),
+        .registry = &registry,
+        .on_native_resume_ctx = &models,
+        .on_native_resume_fn = Models.invalidate_native_history_cb,
+    };
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "yw_switch_1",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = backend_agent.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .worker = true,
+        .worker_model = "antigravity/gemini-4-neon",
+        .backend = .antigravity,
+        .backend_sink = backend_agent.backend_sink(),
+    });
+    defer runner.close();
+    backend_agent.backend = runner.backend;
+
+    var control: WorkerModelControl = .{
+        .owned = .init(gpa),
+        .db = open_worker_db(arena, root, .read_only),
+        .id = "yw_switch_1",
+        .env = &env,
+        .registry = &registry,
+        .chatgpt = &chatgpt,
+        .claude_login = &claude_login,
+        .model = "antigravity/gemini-4-neon",
+        .thinking = .high,
+        .thinking_from = .worker_start,
+        .models = &models,
+        .backend_agent = &backend_agent,
+        .claude_driver = &claude_driver,
+        .antigravity_driver = &agy_driver,
+        .runner = &runner,
+    };
+    defer control.deinit();
+    models.worker_control = &control;
+
+    // 1. Initial sync keeps antigravity + high effort.
+    try control.sync_idle();
+    try testing.expectEqual(Backend.antigravity, runner.backend);
+    try testing.expectEqual(Backend.antigravity, backend_agent.backend);
+    try testing.expectEqualStrings(
+        "antigravity/gemini-4-neon",
+        try agy_driver.agent().selected(arena),
+    );
+    try testing.expectEqualStrings("high", agy_driver.config.thinking_level);
+
+    // 2. Live-switch via scheduler.change_model to native GPT + low effort (zero restart).
+    const why1 = try scheduler.change_model(arena, "sup:s_1", "yw_switch_1", .{
+        .model = "openai-chatgpt/gpt-5",
+        .thinking = .low,
+    });
+    try testing.expectEqualStrings("", why1);
+    try control.sync_idle();
+    try testing.expectEqual(Backend.ymir, runner.backend);
+    try testing.expectEqual(Backend.ymir, backend_agent.backend);
+    try testing.expectEqualStrings("openai-chatgpt/gpt-5", models.worker_model);
+    try testing.expectEqualStrings("openai-chatgpt/gpt-5", runner.worker_model);
+    try testing.expectEqual(Native.thinking_module.Level.low, models.base.thinking);
+    try testing.expectEqualStrings("low", agy_driver.config.thinking_level);
+    try testing.expectEqualStrings("low", claude_driver.config.thinking_level);
+
+    // 3. Live-switch back to antigravity + xhigh effort (zero restart).
+    const why2 = try scheduler.change_model(arena, "sup:s_1", "yw_switch_1", .{
+        .model = "antigravity/gemini-4-neon",
+        .thinking = .xhigh,
+    });
+    try testing.expectEqualStrings("", why2);
+    try control.sync_idle();
+    try testing.expectEqual(Backend.antigravity, runner.backend);
+    try testing.expectEqual(Backend.antigravity, backend_agent.backend);
+    try testing.expectEqualStrings(
+        "antigravity/gemini-4-neon",
+        try agy_driver.agent().selected(arena),
+    );
+    try testing.expectEqualStrings("xhigh", agy_driver.config.thinking_level);
+    try testing.expectEqualStrings("xhigh", claude_driver.config.thinking_level);
 }

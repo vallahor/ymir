@@ -1121,6 +1121,22 @@ fn tooling_notice(native: *Native, arena: Allocator, pin: *const prompt.Pin) Tur
 
 const HistoryError = error{ OutOfMemory, LogFailed, TooLarge, BadRow };
 
+/// Clears the cached in-memory history so the next prompt reloads all rows from `log`.
+/// Called when returning to the native agent after another backend wrote turns to session.db.
+pub fn invalidate_history(native: *Native) void {
+    if (native.log.newest_fn == null) return;
+    assert(!native.running);
+    native.history.deinit();
+    native.history = .init(native.gpa);
+    native.message_rows.clearRetainingCapacity();
+    native.saved_messages = 0;
+    native.saved_blocks = 0;
+    native.fold_bare = 0;
+    native.fold_cache_row = null;
+    native.skill_fold_floor = null;
+    native.history_loaded = false;
+}
+
 /// Reads the history from the log before the first request. A refusal leaves the history
 /// empty; the next prompt tries again. `error.BadRow` leaves the row in `bad_row`.
 fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void {

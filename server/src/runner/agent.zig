@@ -323,12 +323,25 @@ pub const ReloadSink = struct {
     }
 };
 
-/// Where the runner moves a claude-code session to ymir's agent: before the session's first
-/// turn, when the user picks a Claude subscription model. `none`: the session cannot move (a
-/// worker run or an oracle).
+/// The agent backends of a session (`--backend`, session/create's `backend`); the tags are
+/// the wire names.
+pub const Backend = enum {
+    ymir,
+    /// The agent with no model, for tests.
+    fake,
+    @"claude-code",
+    antigravity,
+};
+
+/// Where the runner moves a session between backends. `to_ymir_fn` supports the legacy cold
+/// claude-code move; `switch_backend_fn` and `target_backend_fn` enable unified on-the-fly
+/// backend switching across ymir, antigravity, and claude-code. `none`: the session keeps its
+/// backend (for example an oracle).
 pub const BackendSink = struct {
     context: ?*anyopaque = null,
     to_ymir_fn: ?*const fn (context: ?*anyopaque) void = null,
+    switch_backend_fn: ?*const fn (context: ?*anyopaque, target: Backend) void = null,
+    target_backend_fn: ?*const fn (context: ?*anyopaque, model: []const u8) ?Backend = null,
     native_models_fn: ?*const fn (?*anyopaque, std.mem.Allocator) error{OutOfMemory}![]const Model =
         null,
 
@@ -336,6 +349,23 @@ pub const BackendSink = struct {
 
     pub fn can_move(sink: BackendSink) bool {
         return sink.to_ymir_fn != null;
+    }
+
+    /// Whether the session supports unified on-the-fly switching across all backends.
+    pub fn can_switch(sink: BackendSink) bool {
+        return sink.switch_backend_fn != null and sink.target_backend_fn != null;
+    }
+
+    /// Resolves the target backend for `model` (`provider/id`), or null to keep the current one.
+    pub fn target_backend(sink: BackendSink, model: []const u8) ?Backend {
+        const f = sink.target_backend_fn orelse return null;
+        return f(sink.context, model);
+    }
+
+    /// Switches the active backend to `target` without recreating the session.
+    pub fn switch_backend(sink: BackendSink, target: Backend) void {
+        const f = sink.switch_backend_fn.?;
+        f(sink.context, target);
     }
 
     /// The models the runner can offer before leaving the child backend.
