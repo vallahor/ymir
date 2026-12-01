@@ -162,6 +162,8 @@ pub const RequestRow = struct {
     decisions: std.EnumSet(wire.ApprovalDecision) = .empty,
     answer: Answer = .open,
     answer_text: Span = .{},
+    /// Input placeholder or editor prefill from `Request.default` when it is a string.
+    default_text: Span = .{},
 };
 
 pub const Detail = union(enum) {
@@ -241,6 +243,8 @@ pub const RowView = struct {
     title: []const u8,
     body: []const u8,
     extra: []const u8,
+    /// A request row's default string (`RequestRow.default_text`); empty for other rows.
+    default_text: []const u8 = "",
     /// A tool row's block (`Tool.block`); empty for other rows.
     block: []const u8,
     subject: []const u8 = "",
@@ -397,6 +401,10 @@ pub const Timeline = struct {
             .body = timeline.text(data.body),
             .extra = timeline.text(data.extra),
             .subject = if (data.detail == .tool) timeline.text(data.detail.tool.subject) else "",
+            .default_text = if (data.detail == .request)
+                timeline.text(data.detail.request.default_text)
+            else
+                "",
             .block = if (data.detail == .tool) timeline.text(data.detail.tool.block) else "",
             .patch = if (data.detail == .tool) timeline.text(data.detail.tool.patch) else "",
             .detail = data.detail,
@@ -690,6 +698,11 @@ pub const Timeline = struct {
         try timeline.set(&data.body, request.message);
         const options = try std.mem.join(scratch, "\n", request.options);
         try timeline.set(&data.extra, options);
+        const default_str = switch (request.default) {
+            .string => |s| s,
+            else => "",
+        };
+        try timeline.set(&request_row.default_text, default_str);
         // A snapshot and its replay can give an answered request again: it stays answered.
         data.state = if (request_row.answer == .open) .running else .completed;
         data.detail = .{ .request = request_row };
@@ -893,7 +906,10 @@ pub const Timeline = struct {
                 move(old, &fresh, &tool.block);
                 move(old, &fresh, &tool.patch);
             },
-            .request => |*request_row| move(old, &fresh, &request_row.answer_text),
+            .request => |*request_row| {
+                move(old, &fresh, &request_row.answer_text);
+                move(old, &fresh, &request_row.default_text);
+            },
             .text, .command, .file_change, .notice => {},
         };
         assert(fresh.items.len == live);

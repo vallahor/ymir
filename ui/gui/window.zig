@@ -318,6 +318,19 @@ pub const Renderer = struct {
         r.sample.ns.set(zone, r.sample.ns.get(zone) + elapsed);
     }
 
+    /// True when the OS window currently holds input focus (src/gui/app_dialogs.odin:571).
+    pub fn is_focused(r: *const Renderer) bool {
+        if (r.surface != null) return true;
+        return (c.SDL_GetWindowFlags(r.window) & c.SDL_WINDOW_INPUT_FOCUS) != 0;
+    }
+
+    /// Requests OS taskbar / Dock attention until the window regains focus
+    /// (src/gui/app_dialogs.odin:639).
+    pub fn flash_window(r: *Renderer) void {
+        if (r.surface != null) return;
+        _ = c.SDL_FlashWindow(r.window, c.SDL_FLASH_UNTIL_FOCUSED);
+    }
+
     pub fn draw(
         r: *Renderer,
         ctx: *ymui.Context,

@@ -21,6 +21,9 @@ pub const github = @import("github.zig");
 pub const GitHubSource = @import("GitHubSource.zig");
 pub const toasts = @import("toasts.zig");
 pub const card = @import("card.zig");
+pub const dialogs = @import("dialogs.zig");
+pub const QuitDialog = @import("QuitDialog.zig");
+pub const CleanupDialog = @import("CleanupDialog.zig");
 pub const state = @import("state.zig");
 pub const drafts = @import("drafts.zig");
 pub const recall = @import("recall.zig");
@@ -76,4 +79,8 @@ test {
     _ = @import("pull_requests_test.zig");
     _ = @import("start_view_test.zig");
     _ = @import("plan_popup_test.zig");
+    _ = @import("dialogs_test.zig");
+    _ = @import("toasts_ext_test.zig");
+    _ = @import("quit_dialog_test.zig");
+    _ = @import("cleanup_dialog_test.zig");
 }
