@@ -109,6 +109,22 @@ const OUTPUT_COPY_START: u32 = std.math.maxInt(u32);
 const OUTPUT_SCROLL_START: u32 = std.math.maxInt(u32);
 /// The output boxes of one frame that the wheel can scroll.
 const OUTPUT_BOXES_MAX = 32;
+
+/// The body lines of a closed automatic notice part. reference: src/gui/app_notices.odin:73
+const NOTICE_BODY_LINES = 3;
+
+comptime {
+    // `RowLines.notice_open` keeps one bit per part.
+    std.debug.assert(timeline_layout.NOTICE_PARTS_MAX <= 32);
+}
+
+/// The x of a notice's header text and body after its icon: a Small line and the tool row
+/// gap in pixels (logical 16 + 2), two cells in a terminal.
+/// reference: src/gui/app_notices.odin:51 (x := left + lh + gap(a, .Tool_Row))
+fn notice_indent(pixel_scale: f32) f32 {
+    if (pixel_scale == 0) return 2;
+    return (16 + 2) * pixel_scale;
+}
 /// Logical px of the sideways bar's track and of its thumb (src/gui/app_hscroll.odin:9-10).
 const HBAR_H: f32 = 12;
 const HBAR_THUMB: f32 = 6;
@@ -181,8 +197,12 @@ pub const LineKind = enum(u8) {
     input_toggle,
     /// Stepped fold buttons under a long user bubble (`Show less` / `Show more` / full).
     user_fold,
-    /// Compact automatic notice / mail row (`x-ymir/notice`).
+    /// Compact automatic notice / mail row (`x-ymir/notice`): the icon and header of a part.
     auto_notice,
+    /// A wrapped line of a notice part's body: its piece of the parsed body.
+    auto_notice_body,
+    /// "Show more" / "Show less" under a notice part's body longer than `NOTICE_BODY_LINES`.
+    auto_notice_more,
     /// Expandable raw error details under a condensed notice row (`Details` / `Hide details`).
     notice_details,
 };
@@ -268,6 +288,8 @@ const RowLines = struct {
     image_chips: bool = false,
     /// Stepped user fold state cached for this row.
     user_open: bool = false,
+    /// The parts of an automatic notice that show their whole body, a bit per part.
+    notice_open: u32 = 0,
     user_more: u8 = 0,
     user_cut: bool = false,
     user_full_lines: u32 = 0,
@@ -418,6 +440,8 @@ pub const View = struct {
     goto_target: ?u32 = null,
     /// Stepped fold state for long user messages (`timeline_layout.UserFoldState`).
     user_folds: timeline_layout.UserFoldState = .{},
+    /// The open parts of each automatic notice row (`RowLines.notice_open`).
+    notice_open: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     user_fold_clicked: bool = false,
     /// Per-row `Details` / `Hide details` toggle state for condensed error notices.
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -792,6 +816,7 @@ pub const View = struct {
         view.rich_cache.clear(gpa);
         view.tool_outs.deinit(gpa);
         view.user_folds.deinit(gpa);
+        view.notice_open.deinit(gpa);
         view.session_seen.deinit(gpa);
         view.fence_wrap.deinit(gpa);
         view.code_scrolls.deinit(gpa);
@@ -821,6 +846,7 @@ pub const View = struct {
         view.input_executed = .empty;
         view.tool_outs_reset = true;
         view.user_folds.clear();
+        view.notice_open.clearRetainingCapacity();
         view.notice_details_open = .empty;
         view.ctx_menu.destroy();
         view.expanded_images = .empty;
@@ -1097,6 +1123,8 @@ pub const View = struct {
             .input_toggle,
             .user_fold,
             .auto_notice,
+            .auto_notice_body,
+            .auto_notice_more,
             .notice_details,
             .blank,
             .user,
@@ -1277,6 +1305,7 @@ pub const View = struct {
             else
                 0,
             .details_open = row.kind == .notice and view.notice_details_open.isSet(index),
+            .notice_open = if (row.automatic) view.notice_open.get(index) orelse 0 else 0,
             .card = turn_card.ends_turn(timeline, index),
             .script = view.script_key(timeline, row),
             .output = view.output_flags(index, layout.wrap_lines),
@@ -1287,7 +1316,8 @@ pub const View = struct {
             old.covered == fresh_key.covered and old.script == fresh_key.script and
             old.output == fresh_key.output and
             old.user_open == fresh_key.user_open and old.user_more == fresh_key.user_more and
-            old.details_open == fresh_key.details_open) return;
+            old.details_open == fresh_key.details_open and
+            old.notice_open == fresh_key.notice_open) return;
         // A script lists its calls and its last call ends with its output: the other rows
         // of the script check their lines.
         if (script_of(timeline, row)) |script| view.check_from = @min(view.check_from, script);
@@ -1420,13 +1450,16 @@ pub const View = struct {
                     const Part = timeline_layout.NoticePart;
                     var parts: [timeline_layout.NOTICE_PARTS_MAX]Part = undefined;
                     for (timeline_layout.auto_notice_parts(row.body, &parts), 0..) |part, k| {
-                        _ = try view.add(gpa, .{
+                        const head: Line = .{
                             .row = row.index,
                             .kind = .auto_notice,
                             .start = part.start,
                             .len = part.len,
                             .first = k == 0,
-                        });
+                        };
+                        if (!try view.add(gpa, head)) return;
+                        const open = entry.notice_open & (@as(u32, 1) << @intCast(k)) != 0;
+                        try view.add_notice_body(gpa, row, layout, head, open);
                     }
                     return;
                 }
@@ -2136,6 +2169,58 @@ pub const View = struct {
         }, block.info, row.body[line.start..][0..line.len]);
     }
 
+    /// The wrapped lines of a notice part's body: at most `NOTICE_BODY_LINES` while the part
+    /// is closed, then a "Show more" / "Show less" line when the body has more.
+    /// reference: src/gui/app_notices.odin:66-86
+    fn add_notice_body(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        layout: Layout,
+        head: Line,
+        open: bool,
+    ) Allocator.Error!void {
+        var header_buf: [256]u8 = undefined;
+        const part = row.body[head.start..][0..head.len];
+        const body = timeline_layout.parse_automatic_notice(part, &.{}, &header_buf).body;
+        if (body.len == 0) return;
+        const text_x = notice_indent(layout.pixel_scale);
+        const width = @max(layout.width - text_x, text_x);
+        const first = view.cached.items.len;
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        var at: u32 = 0;
+        while (lines.next()) |text| {
+            const start = at;
+            at += @intCast(text.len + 1);
+            var base = head;
+            base.kind = .auto_notice_body;
+            base.first = false;
+            if (text.len == 0) {
+                base.piece_start = start;
+                base.piece_end = start;
+                if (!try view.add(gpa, base)) return;
+                continue;
+            }
+            const len: u32 = @intCast(text.len);
+            const runs = [_]text_wrap.Run{.{ .start = start, .len = len, .role = .small }};
+            view.pieces.clearRetainingCapacity();
+            try text_wrap.wrap(gpa, layout.measure, body, &runs, width, &view.pieces);
+            for (view.pieces.items, 0..) |piece, index| {
+                base.piece_start = piece.start;
+                base.piece_end = piece.end;
+                base.continued = index > 0;
+                if (!try view.add(gpa, base)) return;
+            }
+        }
+        const count = view.cached.items.len - first;
+        if (count <= NOTICE_BODY_LINES) return;
+        if (!open) view.cached.shrinkRetainingCapacity(first + NOTICE_BODY_LINES);
+        var more = head;
+        more.kind = .auto_notice_more;
+        more.first = false;
+        _ = try view.add(gpa, more);
+    }
+
     fn add_pieces(
         view: *View,
         gpa: Allocator,
@@ -2755,12 +2840,13 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             b.after = s.footer;
             return b;
         },
-        .auto_notice => {
+        // reference: src/gui/app_notices.odin:58-86 (a Small line each; the notice gap after)
+        .auto_notice, .auto_notice_body, .auto_notice_more => {
             if (line.first and timeline_layout.should_draw_unseen(line.row, view.unseen_at)) {
                 b.before += ctx.metrics.line;
             }
-            b.body = s.action_line + s.body_line;
-            b.after = s.notice;
+            b.body = s.action_line;
+            if (last) b.after = s.notice;
             return b;
         },
         .notice_details => {
@@ -5456,25 +5542,77 @@ fn draw_line(
             }
             var hbuf: [256]u8 = undefined;
             const parsed = timeline_layout.parse_automatic_notice(part, wrefs[0..wn], &hbuf);
-            _ = try ymui.column_begin(ctx, @src(), .{
+            // reference: src/gui/app_notices.odin:33-43 and 55-57 (the icon per kind; the
+            // header in Small, faint)
+            const icon: ymui.command.Icon = switch (parsed.kind) {
+                .message => .message_square,
+                .claim => .lock,
+                .wake => .alarm_clock,
+                .worker_end => .circle_check,
+                .worker_failed => .circle_x,
+            };
+            _ = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = (@as(u64, row.index) << 32) | line.start },
                 .tag = "auto_notice",
                 .width = .grow,
-                .gap = .none,
+                .align_y = .center,
             });
-            _ = try ymui.label(ctx, @src(), parsed.header, .{
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .{ .fixed = notice_indent(rich_scale(ctx)) },
+            });
+            _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+                .icon = icon,
+                .icon_size = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+            _ = try ymui.label(ctx, @src(), clip(parsed.header), .{
+                .role = .small,
+                .color = .faint,
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+        },
+        .auto_notice_body => {
+            var hbuf: [256]u8 = undefined;
+            const body = timeline_layout.parse_automatic_notice(part, &.{}, &hbuf).body;
+            try horizontal_gap(ctx, @src(), notice_indent(rich_scale(ctx)));
+            _ = try ymui.label(ctx, @src(), clip(body[line.piece_start..line.piece_end]), .{
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        },
+        // reference: src/gui/app_notices.odin:76-84 ("Show more" / "Show less" in accent)
+        .auto_notice_more => {
+            var parts: [timeline_layout.NOTICE_PARTS_MAX]timeline_layout.NoticePart = undefined;
+            var bit: u32 = 0;
+            for (timeline_layout.auto_notice_parts(row.body, &parts), 0..) |p, k| {
+                if (p.start == line.start) bit = @as(u32, 1) << @intCast(k);
+            }
+            const opened = view.notice_open.get(row.index) orelse 0;
+            const is_open = opened & bit != 0;
+            try horizontal_gap(ctx, @src(), notice_indent(rich_scale(ctx)));
+            const id = try ctx.make_id(@src(), .{ .number = line.start });
+            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+            try ymui.element.box_open(ctx, id, .{
+                .tag = "auto_notice_more",
+                .semantic = .button,
+                .height = .grow,
+                .align_y = .center,
+            });
+            _ = try ymui.label(ctx, @src(), if (is_open) "Show less" else "Show more", .{
                 .role = .small,
                 .color = .accent,
                 .wrap = .none,
             });
-            if (parsed.body.len > 0) {
-                _ = try ymui.label(ctx, @src(), clip(first_line(parsed.body)), .{
-                    .role = .ui,
-                    .color = .muted,
-                    .wrap = .none,
-                });
+            ymui.element.box_end(ctx);
+            if (hit.fired()) {
+                try view.notice_open.put(gpa, row.index, opened ^ bit);
+                view.check_from = @min(view.check_from, row.index);
+                ctx.refresh(@src());
             }
-            ymui.column_end(ctx);
         },
         .notice_details => {
             var is_open = view.notice_details_open.isSet(row.index);
