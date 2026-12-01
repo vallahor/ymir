@@ -26,6 +26,7 @@ const wire = ymir_client.wire;
 const queue_link = @import("queue_link.zig");
 const toasts_file = @import("toasts.zig");
 const EndSession = @import("EndSession.zig");
+const CleanupDialog = @import("CleanupDialog.zig");
 const Allocator = std.mem.Allocator;
 const Client = ymir_client.Client;
 const App = app_file.App;
@@ -564,33 +565,12 @@ fn perform_intent(
         .end_session => {
             const taken = app.end_taken orelse return;
             app.end_taken = null;
-            try end_session(app, client, arena, taken.session(), taken.trash);
+            try end_session(app, client, arena, project, taken.session(), taken.trash);
         },
         .read_plan => try read_plan(app, client, arena, project),
         .cancel_dialogs => try cancel_pending_dialogs(app, client, arena),
-        .quit_pause_workers => {
-            // S8 wire RPC `workers/pause` is not yet on 5b996bb6; settle cleanly so quit completes.
-            app.quit_dialog.pause_completed();
-        },
-        .cleanup_request => {
-            if (app.cleanup.take_request()) |req| {
-                // S8 wire RPCs `workers/cleanup_plan` and `workers/cleanup_resolve` are not yet on
-                // 5b996bb6; report unavailability cleanly into the modal state machine.
-                switch (req.action) {
-                    .plan => app.cleanup.apply_plan(
-                        req.generation,
-                        &.{},
-                        &.{},
-                        "Worker cleanup requires host support",
-                    ),
-                    .keep, .retry, .discard => app.cleanup.apply_result(
-                        req.generation,
-                        &.{},
-                        "Worker cleanup requires host support",
-                    ),
-                }
-            }
-        },
+        .quit_pause_workers => try quit_pause_workers(app, client, arena),
+        .cleanup_request => try dispatch_cleanup_request(app, client, arena, project),
         .rename_session => {
             if (app.pending_rename_id) |rid| {
                 const title = app.pending_rename_title[0..app.pending_rename_len];
@@ -620,6 +600,14 @@ fn perform_intent(
     if (app.nets.take_wanted()) |call| {
         try net_call(app, client, arena, call);
     }
+    if (app.pending_undo) |*undo| switch (undo.*) {
+        .untrash_session => |*u| {
+            const session_id = try arena.dupe(u8, u.dest.slice());
+            app.pending_undo = null;
+            try untrash_session(app, client, arena, project, session_id);
+        },
+        else => {},
+    };
     // Settings uses the current main session's runner. No session is not a host refusal.
     if (app.current()) |session| {
         if (app.settings_window.fff.take_command()) |command| {
@@ -717,9 +705,10 @@ fn trust(app: *App, client: *Client, arena: Allocator) Error!void {
 }
 
 fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    const backend = app.status.driver().backend_name();
     const params: wire.SessionCreateParams = switch (project) {
-        .id => |id| .{ .project = id },
-        .root => |root| .{ .root = root },
+        .id => |id| .{ .project = id, .backend = backend },
+        .root => |root| .{ .root = root, .backend = backend },
     };
     const created = try client.call(arena, .@"session/create", params);
     try app.add_session(created.session.id);
@@ -1073,10 +1062,83 @@ fn end_request(app: *App, client: *Client, arena: Allocator, session: []const u8
 
 /// The dialog's End session (src/gui/app_end_session.odin:108): the host ends the runner with
 /// force; a refusal says why in a toast.
+fn quit_pause_workers(app: *App, client: *Client, arena: Allocator) Error!void {
+    defer app.quit_dialog.pause_completed();
+    if (!client.serves(.@"workers/pause")) return;
+    const n = app.worker_count();
+    for (0..n) |i| {
+        const idx: u32 = @intCast(i);
+        if (app.workers.states[idx] != .running) continue;
+        const worker_id = try arena.dupe(u8, app.workers.session_id(idx));
+        const pause_params: wire.Params(.@"workers/pause") = .{ .session = worker_id };
+        _ = client.call(arena, .@"workers/pause", pause_params) catch |err| switch (err) {
+            error.Remote => continue,
+            else => |other| return other,
+        };
+    }
+}
+
+fn dispatch_cleanup_request(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+) Error!void {
+    const req = app.cleanup_pending orelse app.cleanup.take_request() orelse return;
+    app.cleanup_pending = null;
+    if (!client.serves(.@"x-ymir/workers/cleanup")) {
+        apply_cleanup_error(app, req, "Worker cleanup requires host support");
+        return;
+    }
+    const runs = try arena.alloc([]const u8, req.count);
+    for (0..req.count) |i| {
+        runs[i] = try arena.dupe(u8, req.id_at(@intCast(i)));
+    }
+    const wire_action: wire.XWorkerCleanupAction = switch (req.action) {
+        .plan => .plan,
+        .keep => .keep,
+        .retry => .retry,
+        .discard => .discard,
+    };
+    const params: wire.XWorkerCleanupParams = switch (project) {
+        .id => |id| .{ .action = wire_action, .runs = runs, .project = id },
+        .root => |root| .{ .action = wire_action, .runs = runs, .root = root },
+    };
+    const res = client.call(arena, .@"x-ymir/workers/cleanup", params) catch |err| switch (err) {
+        error.Remote => {
+            const msg = client.last_error.message();
+            const failed = if (msg.len > 0) msg else "Worker cleanup failed";
+            apply_cleanup_error(app, req, failed);
+            return;
+        },
+        else => |other| return other,
+    };
+    switch (req.action) {
+        .plan => {
+            const trees = try arena.alloc(CleanupDialog.DiscardTree, res.plan.len);
+            for (res.plan, 0..) |item, i| {
+                trees[i] = .{ .path = item.path, .branch = item.branch };
+            }
+            app.cleanup.apply_plan(req.generation, trees, &.{}, res.failed);
+        },
+        .keep, .retry, .discard => {
+            app.cleanup.apply_result(req.generation, res.ended, res.failed);
+        },
+    }
+}
+
+fn apply_cleanup_error(app: *App, req: CleanupDialog.PendingRequest, message: []const u8) void {
+    switch (req.action) {
+        .plan => app.cleanup.apply_plan(req.generation, &.{}, &.{}, message),
+        .keep, .retry, .discard => app.cleanup.apply_result(req.generation, &.{}, message),
+    }
+}
+
 fn end_session(
     app: *App,
     client: *Client,
     arena: Allocator,
+    project: Project,
     session: []const u8,
     trash: bool,
 ) Error!void {
@@ -1105,11 +1167,80 @@ fn end_session(
         else => |other| return other,
     };
     if (trash) {
-        // Wire dependency: host has no `session/trash` RPC yet.
-        app.toasts.push_error("Move to Trash is not available on this host", now);
+        if (!client.serves(.@"x-ymir/session/trash")) {
+            app.toasts.push_error("Move to Trash is not available on this host", now);
+            return;
+        }
+        const trash_params: wire.XSessionTrashParams = switch (project) {
+            .id => |id| .{ .session = target, .project = id, .force = true },
+            .root => |root| .{ .session = target, .root = root, .force = true },
+        };
+        const trashed = client.call(
+            arena,
+            .@"x-ymir/session/trash",
+            trash_params,
+        ) catch |err| switch (err) {
+            error.Remote => {
+                var buffer: [ymir_client.client.ERROR_MESSAGE_BYTES_MAX + 96]u8 = undefined;
+                const text = EndSession.format_in_use(&buffer, client.last_error.message());
+                app.toasts.push_error(text, now);
+                return;
+            },
+            else => |other| return other,
+        };
+        if (!trashed.trashed) {
+            const msg = if (trashed.held_outside)
+                EndSession.HELD_OUTSIDE_TEXT
+            else
+                "Could not move session to Trash";
+            app.toasts.push_error(msg, now);
+            return;
+        }
+        try load_sessions(app, client, arena, project);
+        const scope_arg = switch (project) {
+            .id => |id| id,
+            .root => |root| root,
+        };
+        app.toasts.push_undo("Moved to Trash", .untrash_session, target, scope_arg, 0, now);
         return;
     }
     app.toasts.push(.info, "Session ended", now +| toasts_file.ERROR_MS);
+}
+
+fn untrash_session(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+    session: []const u8,
+) Error!void {
+    const now = app.toasts.live_ms orelse 0;
+    const target = try arena.dupe(u8, session);
+    if (!client.serves(.@"x-ymir/session/untrash")) {
+        app.toasts.push_error("Restore from Trash is not available on this host", now);
+        return;
+    }
+    const params: wire.XSessionUntrashParams = switch (project) {
+        .id => |id| .{ .session = target, .project = id },
+        .root => |root| .{ .session = target, .root = root },
+    };
+    const res = client.call(arena, .@"x-ymir/session/untrash", params) catch |err| switch (err) {
+        error.Remote => {
+            const msg = client.last_error.message();
+            app.toasts.push_error(
+                if (msg.len > 0) msg else "Could not restore session from Trash",
+                now,
+            );
+            return;
+        },
+        else => |other| return other,
+    };
+    if (!res.restored) {
+        app.toasts.push_error("Could not restore session from Trash", now);
+        return;
+    }
+    try load_sessions(app, client, arena, project);
+    app.toasts.push(.info, "Session restored", now +| toasts_file.ERROR_MS);
 }
 
 /// `request/respond` with the card's answer. The card hides until `request.resolved` comes; a

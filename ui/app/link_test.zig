@@ -973,3 +973,217 @@ test "worker timeline: an empty view names why it has no rows" {
     app.set_worker_load("d", .missing);
     try testing.expectEqualStrings("Transcript file not found", app.worker_empty_text(&buffer));
 }
+
+// no reference test: Zig GUI link S8 stubs replaced (workers/pause, cleanup, trash, backend)
+test "link: quit_pause_workers calls workers/pause for running workers and settles quit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "quit-pause-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"workers/pause");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.workers.update(.{ .session = "yw_run", .state = "running" });
+    try app.workers.update(.{ .session = "yw_done", .state = "done" });
+    app.quit_dialog.begin_stop(1, 100);
+    app.intent = .quit_pause_workers;
+
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
+    try testing.expect(app.quit_dialog.stop_settled(100, 10_000));
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const req = try reader.interface.takeDelimiterExclusive('\n');
+    try testing.expect(std.mem.find(u8, req, "\"method\":\"workers/pause\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
+}
+
+// no reference test: Zig GUI link cleanup_request dispatches x-ymir/workers/cleanup
+test "link: cleanup_request dispatches x-ymir/workers/cleanup plan and discard results" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "cleanup-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"x-ymir/workers/cleanup");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"plan\":[" ++
+            "{\"run_id\":\"yw_1\",\"path\":\"/wt/1\",\"branch\":\"ymir/yw_1\"}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ended\":[\"yw_1\"],\"failed\":\"\"}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.cleanup.open_worker(.{ .id = "yw_1", .label = "lane", .needs_you = true });
+    app.cleanup.start(.plan);
+    app.cleanup_pending = app.cleanup.take_request();
+    app.intent = .cleanup_request;
+
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqual(@import("CleanupDialog.zig").PlanState.ready, app.cleanup.plan_state);
+    try testing.expect(app.cleanup.plan_line_count > 0);
+
+    app.cleanup.start(.discard);
+    app.cleanup_pending = app.cleanup.take_request();
+    app.intent = .cleanup_request;
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqual(@import("CleanupDialog.zig").JobState.done, app.cleanup.job_state);
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const req1 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, req1, "\"method\":\"x-ymir/workers/cleanup\"") != null);
+    try testing.expect(std.mem.find(u8, req1, "\"action\":\"plan\"") != null);
+    const req2 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, req2, "\"action\":\"discard\"") != null);
+}
+
+// no reference test: Zig GUI link end_session trash calls x-ymir/session/trash and untrash undo
+test "link: end_session trash calls x-ymir/session/trash and undo calls untrash" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "trash-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .empty;
+    client.served.insert(.@"session/close");
+    client.served.insert(.@"x-ymir/session/trash");
+    client.served.insert(.@"x-ymir/session/untrash");
+    client.served.insert(.@"project/sessions");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"closed\":true,\"ended\":true}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
+            "{\"trashed\":true,\"trash_path\":\"/t\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"sessions\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"restored\":true}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"sessions\":[{\"id\":\"s_9\"," ++
+            "\"title\":\"Restored\",\"status\":\"idle\",\"last_seq\":0}]}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var taken: @import("EndSession.zig").Taken = .{
+        .session_bytes = undefined,
+        .session_len = 3,
+        .trash = true,
+    };
+    @memcpy(taken.session_bytes[0..3], "s_9");
+    app.end_taken = taken;
+    app.intent = .end_session;
+
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqual(@as(u32, 0), app.session_count());
+    try testing.expectEqual(@as(u32, 1), app.toasts.count);
+    try testing.expectEqualStrings("Moved to Trash", app.toasts.items()[0].text());
+
+    app.pending_undo = .{ .untrash_session = .{
+        .dest = .from("s_9"),
+        .orig = .from("/repo"),
+    } };
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqual(@as(u32, 1), app.session_count());
+    try testing.expectEqualStrings("s_9", app.session_id(0));
+    try testing.expectEqual(@as(u32, 2), app.toasts.count);
+    try testing.expectEqualStrings("Session restored", app.toasts.items()[1].text());
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const r1 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, r1, "\"method\":\"session/close\"") != null);
+    const r2 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, r2, "\"method\":\"x-ymir/session/trash\"") != null);
+    const r3 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, r3, "\"method\":\"project/sessions\"") != null);
+    const r4 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, r4, "\"method\":\"x-ymir/session/untrash\"") != null);
+    const r5 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, r5, "\"method\":\"project/sessions\"") != null);
+}
+
+// no reference test: Zig GUI link session/create sends backend for claude-code / antigravity
+test "link: session/create sends backend for antigravity driver" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "backend-create-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"session/create");
+    client.served.insert(.@"session/subscribe");
+    client.served.insert(.@"session/read");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":\"s_ag\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":0,\"snapshot\":{" ++
+            "\"snapshot_seq\":0,\"session\":{\"id\":\"s_ag\"," ++
+            "\"status\":\"idle\",\"last_seq\":0}}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"session\":{\"id\":\"s_ag\"," ++
+            "\"status\":\"idle\",\"last_seq\":0}}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.status.set_setting(.{ .key = "driver", .value = .{ .string = "antigravity" } });
+    app.intent = .create;
+
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const r1 = try reader.interface.takeDelimiterExclusive('\n');
+    try testing.expect(std.mem.find(u8, r1, "\"method\":\"session/create\"") != null);
+    try testing.expect(std.mem.find(u8, r1, "\"backend\":\"antigravity\"") != null);
+}

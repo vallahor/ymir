@@ -274,8 +274,12 @@ fn draw_usage_popup(
         .height = .{ .fixed = small_height },
         .align_y = .center,
     });
-    _ = try ymui.label(ctx, @src(), usage.title(&buffer), FAINT);
-    if (!website) {
+    if (website) {
+        if (try draw_website_link(ctx, @src(), usage.title(&buffer), .small)) {
+            usage.open_website = true;
+        }
+    } else {
+        _ = try ymui.label(ctx, @src(), usage.title(&buffer), FAINT);
         try ymui.spacer(ctx, @src(), .none);
         if (usage.age(&buffer)) |text| _ = try ymui.label(ctx, @src(), text, FAINT);
     }
@@ -286,7 +290,9 @@ fn draw_usage_popup(
         note.color = .muted;
         _ = try ymui.label(ctx, @src(), ProviderUsage.WEBSITE_NOTE, note);
         try space(ctx, @src(), 0, 4 * scale);
-        if (try draw_website_link(ctx, ProviderUsage.WEBSITE_LABEL)) usage.open_website = true;
+        if (try draw_website_link(ctx, @src(), ProviderUsage.WEBSITE_LABEL, .bold)) {
+            usage.open_website = true;
+        }
         return id;
     }
     const stale = if (usage.snapshot) |snapshot| snapshot.state != .fresh else true;
@@ -380,9 +386,14 @@ fn draw_bar(
     }, .{ .fill = .strong, .radius = scale });
 }
 
-fn draw_website_link(ctx: *Context, title: []const u8) Error!bool {
-    const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+fn draw_website_link(
+    ctx: *Context,
+    src: std.builtin.SourceLocation,
+    title: []const u8,
+    role: @FieldType(ymui.element.LabelOptions, "role"),
+) Error!bool {
+    const id = try ctx.make_id(src, .none);
+    const hit = try ymui.element.interact(ctx, src, id, .{});
     try ymui.element.box_open(ctx, id, .{
         .semantic = .link,
         .accessible_label = title,
@@ -390,7 +401,7 @@ fn draw_website_link(ctx: *Context, title: []const u8) Error!bool {
         .fill = if (hit.ring or hit.hovered) .hover else .none,
     });
     defer ymui.box_end(ctx);
-    _ = try ymui.label(ctx, @src(), title, .{ .role = .bold, .color = .accent });
+    _ = try ymui.label(ctx, src, title, .{ .role = role, .color = .accent });
     return hit.fired();
 }
 

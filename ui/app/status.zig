@@ -114,8 +114,8 @@ pub const SETTINGS = [_]Setting{
         .key = "driver",
         .about = "the backend of new sessions",
         .scope = .global,
-        .values = &.{ "ymir", "claude-code" },
-        .labels = &.{ "ymir", "Claude Code" },
+        .values = &.{ "ymir", "claude-code", "antigravity" },
+        .labels = &.{ "ymir", "Claude Code", "Antigravity" },
     },
     .{
         .key = "codemode_preferred",
@@ -169,6 +169,21 @@ pub const SETTING_KEYS: [SETTINGS.len][]const u8 = keys: {
 };
 
 pub const THINKING_SETTING = setting_index("thinking").?;
+pub const DRIVER_SETTING = setting_index("driver").?;
+
+pub const Driver = enum(u8) {
+    ymir,
+    @"claude-code",
+    antigravity,
+
+    pub fn backend_name(d: Driver) ?[]const u8 {
+        return switch (d) {
+            .ymir => null,
+            .@"claude-code" => "claude-code",
+            .antigravity => "antigravity",
+        };
+    }
+};
 const THINKING_SOURCES: std.EnumArray(wire.SettingLayer, []const u8) = .init(.{
     .default = "",
     .session = "",
@@ -202,10 +217,23 @@ pub const MODE_CLAUDE_DETAILS = [_][]const u8{
     "Claude Code accepts edits; commands may still ask",
     "Claude Code bypasses prompts; no ymir hard-lock gate",
 };
+pub const MODE_ANTIGRAVITY_DETAILS = [_][]const u8{
+    "Antigravity read-only mode; no implementation",
+    "Antigravity default permission rules",
+    "Antigravity accepts edits; commands may still ask",
+    "Antigravity bypasses prompts; no ymir hard-lock gate",
+};
 
 pub fn mode_description(mode: Mode, claude_code: bool) []const u8 {
     const i = @backingInt(mode);
     return if (claude_code) MODE_CLAUDE_DETAILS[i] else MODE_DETAILS[i];
+}
+
+pub fn mode_description_for(mode: Mode, status: *const Status) []const u8 {
+    const i = @backingInt(mode);
+    if (status.is_claude_code()) return MODE_CLAUDE_DETAILS[i];
+    if (status.is_antigravity()) return MODE_ANTIGRAVITY_DETAILS[i];
+    return MODE_DETAILS[i];
 }
 
 pub const ModeHighlight = struct {
@@ -252,6 +280,7 @@ const THINKING_PROVIDERS = std.StaticStringMap(ThinkingProvider).initComptime(.{
     .{ "zai", .glm },
     .{ "zai-api", .glm },
     .{ "claude-code", .child },
+    .{ "antigravity", .child },
 });
 
 comptime {
@@ -261,6 +290,9 @@ comptime {
     assert(SETTINGS.len < std.math.maxInt(u8));
     for (std.enums.values(Thinking), SETTINGS[THINKING_SETTING].values) |level, name| {
         assert(std.mem.eql(u8, @tagName(level), name));
+    }
+    for (std.enums.values(Driver), SETTINGS[DRIVER_SETTING].values) |d, name| {
+        assert(std.mem.eql(u8, @tagName(d), name));
     }
     for (SETTINGS) |setting| assert(setting.values.len < std.math.maxInt(u8));
 }
@@ -482,8 +514,21 @@ pub const Status = struct {
         return status.model_bytes[0..status.model_len];
     }
 
+    pub fn driver(status: *const Status) Driver {
+        const index = status.current[DRIVER_SETTING] orelse return .ymir;
+        return @fromBackingInt(index);
+    }
+
     pub fn is_claude_code(status: *const Status) bool {
         return std.mem.startsWith(u8, status.model(), "claude-code/");
+    }
+
+    pub fn is_antigravity(status: *const Status) bool {
+        return std.mem.startsWith(u8, status.model(), "antigravity/");
+    }
+
+    pub fn is_child_backend(status: *const Status) bool {
+        return status.is_claude_code() or status.is_antigravity();
     }
 
     pub fn held_items(status: *const Status) []const u8 {
@@ -1070,7 +1115,7 @@ pub const Status = struct {
         _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = pad } });
         ymui.box_end(ctx);
         const busy = running or status.compact_blocked;
-        const can_compress = !status.is_claude_code();
+        const can_compress = !status.is_child_backend();
         var compact = false;
         var compress = false;
         if (can_compress) {
@@ -1365,4 +1410,28 @@ test "status: a setting value maps to its index; the model and the stats are kep
     try testing.expectEqual(0, status.model().len);
     try testing.expect(!status.no_key);
     try testing.expect(!status.terminal_focused);
+}
+
+// no reference test: Zig GUI antigravity and claude-code backend driver and thinking support
+test "status: driver setting, thinking provider and backend checks support antigravity" {
+    var status: Status = .{};
+    try testing.expectEqual(Driver.ymir, status.driver());
+    try testing.expectEqual(@as(?[]const u8, null), status.driver().backend_name());
+
+    status.set_setting(.{ .key = "driver", .value = .{ .string = "claude-code" } });
+    try testing.expectEqual(Driver.@"claude-code", status.driver());
+    try testing.expectEqualStrings("claude-code", status.driver().backend_name().?);
+
+    status.set_setting(.{ .key = "driver", .value = .{ .string = "antigravity" } });
+    try testing.expectEqual(Driver.antigravity, status.driver());
+    try testing.expectEqualStrings("antigravity", status.driver().backend_name().?);
+    try testing.expectEqualStrings("Antigravity", SETTINGS[DRIVER_SETTING].labels.?[2]);
+
+    status.set_setting(.{ .key = "model", .value = .{ .string = "antigravity/default" } });
+    try testing.expect(status.is_antigravity());
+    try testing.expect(!status.is_claude_code());
+    try testing.expect(status.is_child_backend());
+    try testing.expectEqual(ThinkingSet.initOne(.adaptive), status.thinking_options());
+    const desc = mode_description_for(.auto, &status);
+    try testing.expect(std.mem.find(u8, desc, "Antigravity") != null);
 }
