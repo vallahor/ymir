@@ -168,6 +168,7 @@ const INTERNAL = "\"error\":{\"code\":-32603,\"message\":\"the session runner ex
 const ACCEPTED = "\"result\":{\"item\":\"u_7\",\"queued\":true,\"seq\":7}";
 const CANCELLED = "\"result\":{\"seq\":6}";
 
+// no reference test: Zig ymui queue controls frame-region retention test
 test "queue controls: list fresh pending steers and local prompts without dropping frame regions" {
     var s: Screen = undefined;
     try s.init();

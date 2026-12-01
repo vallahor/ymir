@@ -379,6 +379,7 @@ test "bash tool status: sweep removes only private directories of dead owners" {
     for ([_][]const u8{ live, unknown, shared }) |name| try tmp.dir.access(io, name, .{});
 }
 
+// no reference test: grep for prior owner directory in a0301b53d src/ returned no match; Zig status dir recovery
 test "bash tool status: init recovers after a prior owner directory is removed" {
     if (WINDOWS) return error.SkipZigTest;
     const testing = std.testing;

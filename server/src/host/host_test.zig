@@ -4906,6 +4906,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
     try testing.expectEqual(@as(u8, 0), code);
 }
 
+// no reference test: Zig host JSON-RPC session/create backend forwarding (claude-code ref: src/agent/claude_test.odin:13)
 test "host: session/create accepts antigravity and claude-code backends and passes --backend" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

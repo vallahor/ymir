@@ -149,6 +149,8 @@ fn served_of(names: []const []const u8) std.EnumSet(wire.Method) {
     if (names.len == 0) {
         var legacy: std.EnumSet(wire.Method) = .full;
         legacy.remove(usage.METHOD);
+        legacy.remove(.@"x-ymir/session/trash");
+        legacy.remove(.@"x-ymir/session/untrash");
         return legacy;
     }
     var served: std.EnumSet(wire.Method) = .initOne(.initialize);

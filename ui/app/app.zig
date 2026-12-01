@@ -3454,7 +3454,10 @@ pub const App = struct {
                     if (masked_n >= masked_buf.len) break;
                     const body_slice = app.timeline.store.items[bodies[row_idx].start..][0..bodies[row_idx].len];
                     const should_mask = switch (kind) {
-                        .request => app.popup_style == .modal,
+                        .request => switch (details[row_idx].request.kind) {
+                            .tool, .command, .file_change => false,
+                            .select, .confirm, .input, .editor => app.popup_style == .modal,
+                        },
                         .notice => details[row_idx].notice == .@"error" and
                             app.toasts.is_dismissed_error(body_slice),
                         else => false,
@@ -3688,7 +3691,9 @@ pub const App = struct {
                 !app.diff.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette) or
-                    (popup == .card and !app.card.armed and !app.card.ask.active())),
+                    (popup == .card and !app.card.armed and !app.card.ask.active() and
+                        card_row != null and
+                        app.timeline.row(card_row.?).detail.request.kind == .confirm)),
             .timeline = &app.timeline,
             .height = center.prompt_height,
             .visible_lines = center.visible_lines,

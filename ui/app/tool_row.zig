@@ -1064,7 +1064,7 @@ pub const LuaDisplayCache = struct {
     }
 };
 
-// reference: ui/gui/testdata/headless/ymir_tool_rows.txt
+// reference: src/gui/app_compact_live.odin:53
 test "tool_row: comm tool visibility and ymir_tool_summary verbs and subjects" {
     try std.testing.expect(is_visible_comm_tool("msg"));
     try std.testing.expect(is_visible_comm_tool("ymir_msg"));
