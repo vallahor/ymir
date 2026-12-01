@@ -11,6 +11,8 @@ pub const Title = struct {
     workers: bool,
     worker: []const u8,
     worker_active: bool,
+    menu_kind: u8 = 0,
+    session_menu_open: bool = false,
 };
 
 pub const Toolbar = struct {
@@ -35,6 +37,8 @@ pub const Composer = struct {
     thinking: []const u8,
     running: bool,
     has_text: bool,
+    access_text: []const u8 = "",
+    access_color: u8 = 0,
 };
 
 pub const Search = struct { width: f32, active_only: bool };

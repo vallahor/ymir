@@ -17,6 +17,21 @@ pub const SESSION_BYTES_MAX = 128;
 pub const WHY_BYTES_MAX = 256;
 /// The card's width, in logical pixels.
 const WIDTH = 440;
+/// Wait bound for a writer lock after a runner was ended with force (host kills after 5 s).
+pub const END_LOCK_WAIT_MS: u64 = 8_000;
+pub const END_LOCK_POLL_MS: u64 = 20;
+pub const END_LOCK_TRIES_MAX: u32 = END_LOCK_WAIT_MS / END_LOCK_POLL_MS;
+
+pub const HELD_OUTSIDE_WHY = "an agent outside the session host holds it: " ++
+    "close the Ymir window that runs it";
+pub const STILL_OPEN_WHY = "the session did not close in this window";
+pub const HELD_OUTSIDE_TEXT = "This session is in use (" ++ HELD_OUTSIDE_WHY ++
+    "): stop its agent or close it, then try again";
+pub const STILL_OPEN_TEXT = "This session is in use (" ++ STILL_OPEN_WHY ++
+    "): stop its agent or close it, then try again";
+
+pub const LockStep = enum(u8) { acquired, retry, held_outside };
+pub const LockOutcome = enum(u8) { acquired, ask_busy, held_outside, host_error };
 
 open: bool = false,
 /// Move to Trash once it ended.
@@ -62,6 +77,47 @@ pub fn why_text(why: Why) []const u8 {
         .turn => "a turn runs",
         .open => "it is open in this window",
     };
+}
+
+/// Formats the standard trash/end refusal toast text.
+pub fn format_in_use(buffer: []u8, reason: []const u8) []const u8 {
+    if (reason.len == 0) {
+        return std.mem.print(
+            buffer,
+            "This session is in use: stop its agent or close it, then try again",
+            .{},
+        ) catch buffer[0..0];
+    }
+    return std.mem.print(
+        buffer,
+        "This session is in use ({s}): stop its agent or close it, then try again",
+        .{reason},
+    ) catch buffer[0..0];
+}
+
+/// Bounded writer-lock retry step (`app_end_session.odin:159`): waits only when a holder was
+/// ended; otherwise reports held-outside at once.
+pub fn end_lock_step(acquired: bool, ended: bool, tries: *u32) LockStep {
+    if (acquired) return .acquired;
+    if (!ended or tries.* >= END_LOCK_TRIES_MAX) return .held_outside;
+    tries.* += 1;
+    return .retry;
+}
+
+/// Decision step for writer-lock acquisition (`app_end_session.odin:139`): asks when busy on
+/// the host without force, waits only when a runner or local view ended, else held-outside.
+pub fn end_lock_decide(
+    immediate_lock: bool,
+    host_why: []const u8,
+    host_ended: bool,
+    closed_here: bool,
+    force: bool,
+    wait_acquired: bool,
+) LockOutcome {
+    if (immediate_lock) return .acquired;
+    if (host_why.len > 0) return if (force) .host_error else .ask_busy;
+    if ((host_ended or closed_here) and wait_acquired) return .acquired;
+    return .held_outside;
 }
 
 /// Asks before the end of `session`; `why` says why it is busy (a `why_text`, or the host's).

@@ -575,6 +575,13 @@ pub const Sessions = struct {
         return null;
     }
 
+    pub fn slot_for_const(s: *const Sessions, id: []const u8) ?*const Slot {
+        for (s.slots.items) |*slot| {
+            if (std.mem.eql(u8, id, slot.id[0..slot.len])) return slot;
+        }
+        return null;
+    }
+
     pub fn find(s: *Sessions, id: []const u8) ?*Queue {
         const slot = s.slot_for(id) orelse return null;
         return &slot.queue;

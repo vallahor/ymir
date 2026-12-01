@@ -25,6 +25,7 @@ const net_panel = @import("net_panel.zig");
 const wire = ymir_client.wire;
 const queue_link = @import("queue_link.zig");
 const toasts_file = @import("toasts.zig");
+const EndSession = @import("EndSession.zig");
 const Allocator = std.mem.Allocator;
 const Client = ymir_client.Client;
 const App = app_file.App;
@@ -523,8 +524,17 @@ fn perform_intent(
         .start_chat => try start_chat(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
         .compact => if (app.current()) |id| try compact(client, arena, id),
+        .compress => if (app.current()) |id| try silent_command(client, arena, id, "/compact"),
+        .held_continue => if (app.current()) |id|
+            try silent_command(client, arena, id, "/ymir-continue"),
+        .continue_command => |op| if (app.current()) |id| {
+            if (app.continuation.ready(app.agent_exited, app.switching)) {
+                try silent_command(client, arena, id, op.command_text());
+            }
+        },
         .queue_action => |action| try queue_link.act(app, client, arena, action),
         .interrupt => try interrupt(app, client, arena),
+        .stop_turn => |index| try stop_turn_at(app, client, arena, index),
         .respond => |answer| try respond(app, client, arena, answer),
         .remove_skill => |index| try set_skill(app, client, arena, index, false),
         .inject_skill => |index| try set_skill(app, client, arena, index, true),
@@ -700,6 +710,18 @@ fn compact(client: *Client, arena: Allocator, id: []const u8) Error!void {
     _ = try client.call(arena, .@"context/compact", .{ .session = id });
 }
 
+fn silent_command(
+    client: *Client,
+    arena: Allocator,
+    id: []const u8,
+    text: []const u8,
+) Error!void {
+    _ = try client.call(arena, .@"turn/start", .{
+        .session = id,
+        .input = .{ .text = text },
+    });
+}
+
 /// `turn/start` with the composer's text; while a turn runs the server queues it. With no open
 /// session one is made first. A refusal keeps the text and shows the reason.
 fn submit(
@@ -810,6 +832,16 @@ fn interrupt(app: *App, client: *Client, arena: Allocator) Error!void {
     };
 }
 
+fn stop_turn_at(app: *App, client: *Client, arena: Allocator, index: u32) Error!void {
+    if (index >= app.session_count()) return;
+    if (app.is_current(index)) return interrupt(app, client, arena);
+    const session = try arena.dupe(u8, app.session_id(index));
+    _ = client.call(arena, .@"turn/interrupt", .{ .session = session }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+}
+
 /// The row menu's End session of a session that is not open here
 /// (src/gui/app_end_session.odin:85): the host closes an idle runner at once; for a busy one it
 /// says why, and the dialog asks before an end with force.
@@ -835,21 +867,35 @@ fn end_session(
     session: []const u8,
     trash: bool,
 ) Error!void {
-    // No caller asks for the Trash: the wire has no method that moves a session there.
-    std.debug.assert(!trash);
-    const params: wire.Params(.@"session/close") = .{ .session = session, .force = true };
     const now = app.toasts.live_ms orelse 0;
+    const target = try arena.dupe(u8, session);
+    if (app.current()) |cur| {
+        if (std.mem.eql(u8, cur, target)) {
+            if (app.close_session(target, false, now) == .blocked) {
+                app.toasts.push_error(EndSession.STILL_OPEN_TEXT, now);
+                return;
+            }
+            if (app.current()) |after| if (std.mem.eql(u8, after, target)) {
+                app.toasts.push_error(EndSession.STILL_OPEN_TEXT, now);
+                return;
+            };
+        }
+    }
+    const params: wire.Params(.@"session/close") = .{ .session = target, .force = true };
     _ = client.call(arena, .@"session/close", params) catch |err| switch (err) {
         error.Remote => {
             var buffer: [ymir_client.client.ERROR_MESSAGE_BYTES_MAX + 96]u8 = undefined;
-            const text = std.mem.print(&buffer, "This session is in use ({s}): stop its " ++
-                "agent or close it, then try again", .{client.last_error.message()}) catch
-                unreachable; // The buffer holds the longest message.
+            const text = EndSession.format_in_use(&buffer, client.last_error.message());
             app.toasts.push_error(text, now);
             return;
         },
         else => |other| return other,
     };
+    if (trash) {
+        // Wire dependency: host has no `session/trash` RPC yet.
+        app.toasts.push_error("Move to Trash is not available on this host", now);
+        return;
+    }
     app.toasts.push(.info, "Session ended", now +| toasts_file.ERROR_MS);
 }
 
@@ -997,7 +1043,15 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         else => |other| return other,
     }
     try app.palette.fill(app.gpa, commands, models, settings);
+    app.continuation.set_from_commands(commands.commands);
     app.skills.removable = client.serves(.@"skills/set");
+    if (client.serves(.@"skills/set")) {
+        var guard: u32 = 0;
+        while (guard < @import("app.zig").AUTO_SKILLS_MAX) : (guard += 1) {
+            const skill_idx = app.auto_skills_tick() orelse break;
+            try set_skill(app, client, arena, skill_idx, true);
+        }
+    }
     // The providers' names and key states head the model groups.
     if (client.serves(.@"x-ymir/providers/list")) {
         const page = &app.palette.providers;
@@ -1792,17 +1846,31 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         _ = try app.timeline.apply(scratch, event);
         return .applied;
     }
+    app.session_up = true;
     if (event.type == .@"status.updated") {
         const status = decode(wire.StatusUpdatedData, scratch, event.data) orelse return .ignored;
-        if (status.@"x-ymir/exit" != null and !status.busy) {
+        if (status.@"x-ymir/exit") |exit_info| if (!status.busy) {
+            app.agent_exited = true;
+            app.prompt_wait = false;
+            app.clear_wait = false;
             app.timeline.turn_status = .failed;
             if (app.local_queue()) |q| q.due = false;
+            var exit_buf: [256]u8 = undefined;
+            const exit_msg = App.ymir_exit_text(
+                &exit_buf,
+                exit_info.code,
+                exit_info.signal,
+                status.status_line orelse "",
+            );
+            if (exit_msg.len > 0) {
+                app.toasts.push_error(exit_msg, app.toasts.live_ms orelse 0);
+            }
             queue_link.exited(app) catch |err| {
                 app.composer.set_notice(.failure, "Recovery held: {t}. Rows remain here.", .{err});
             };
             _ = try app.timeline.apply(scratch, event);
             return .applied;
-        }
+        };
         // A status line (an extension's notify, a refused settings file) shows above the
         // composer until the user dismisses it.
         if (status.status_line) |line| if (line.len > 0) {
@@ -1887,6 +1955,11 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
             app.status.update_stats(data);
             return .applied;
         },
+        .@"inbox.updated" => {
+            const data = decode(wire.InboxUpdatedData, scratch, event.data) orelse return change;
+            app.status.set_held(data.count, data.items);
+            return .applied;
+        },
         .@"x-ymir/grammar.progress" => {
             const data = decode(wire.GrammarProgressData, scratch, event.data) orelse return change;
             app.grammars.progress(data);
@@ -1948,8 +2021,19 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
             try slot.pending.load(app.gpa, rows);
             q.awaiting_steer = false;
         },
-        .@"turn.started" => q.due = false,
-        .@"turn.completed" => q.due = true,
+        .@"session.updated" => {
+            const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
+                return .ignored;
+            if (data.title) |title| app.set_session_title(event.session, title);
+        },
+        .@"turn.started" => {
+            q.due = false;
+            app.set_status(event.session, .running);
+        },
+        .@"turn.completed" => {
+            q.due = true;
+            app.set_status(event.session, .idle);
+        },
         .@"item.started", .@"item.completed" => {
             const item = event.item orelse return .ignored;
             slot.pending.delivered(item);
@@ -1959,7 +2043,21 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
         .@"status.updated" => {
             const status = decode(wire.StatusUpdatedData, scratch, event.data) orelse
                 return .ignored;
-            if (status.busy or status.@"x-ymir/exit" == null) return .ignored;
+            if (status.busy) return .ignored;
+            const exit_info = status.@"x-ymir/exit" orelse return .ignored;
+            q.awaiting_steer = false;
+            q.due = false;
+            app.set_status(event.session, .interrupted);
+            var exit_buf: [256]u8 = undefined;
+            const exit_msg = App.ymir_exit_text(
+                &exit_buf,
+                exit_info.code,
+                exit_info.signal,
+                status.status_line orelse "",
+            );
+            if (exit_msg.len > 0) {
+                app.toasts.push_error(exit_msg, app.toasts.live_ms orelse 0);
+            }
             queue_link.recover_parked(app.gpa, q, &slot.pending) catch |err| {
                 app.composer.set_notice(
                     .failure,
