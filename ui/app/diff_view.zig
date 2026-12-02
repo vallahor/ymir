@@ -979,34 +979,40 @@ pub fn strip_end(ctx: *Context) void {
 
 const PanelTab = enum { panel_tab, open_file_tab };
 
-fn tab_begin(
-    ctx: *Context,
-    sizes: Sizes,
-    tab: PanelTab,
-    insets: ymui.element.Insets,
-) Error!ymui.Id {
+/// An active panel tab: the full-height hit box, and in it the pill of the active color, as
+/// `center_tab` draws an active tab. The notebook outline fills the whole tab instead.
+/// reference: src/gui/app_tabs.odin:291 (tab_active) and :28-30, :542-544 (the pill).
+fn tab_begin(ctx: *Context, sizes: Sizes, tab: PanelTab) Error!ymui.Id {
     const outline = tab_outline(ctx);
-    const id = try ymui.row_begin(ctx, @src(), .{
+    const id = try ymui.column_begin(ctx, @src(), .{
         .tag = @tagName(tab),
         .height = .{ .fixed = sizes.tab_height },
-        .insets = insets,
-        .square_bottom = ctx.metrics.unit == .pixel,
-        .join = if (ctx.metrics.unit == .pixel and !outline) .flush_left else .none,
-        .fill = if (ctx.metrics.unit == .pixel) .tab_active else .raised,
-        .radius = if (outline) .none else .round,
+        .fill = if (outline) .tab_active else .none,
         .border = if (outline) .hairline else .none,
         .border_color = .tab_outline,
         .border_sides = .{ .bottom = false },
         .overlay_border = true,
-        .align_y = .center,
     });
     if (outline) try tab_opening(ctx);
+    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.hover_top } });
+    ymui.box_end(ctx);
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .height = .{ .fixed = sizes.hover_height },
+        .fill = if (outline) .none else if (ctx.metrics.unit == .pixel) .tab_active else .raised,
+        .radius = .inner,
+        .align_y = .center,
+    });
     const inset = switch (tab) {
         .panel_tab => sizes.tab_pad,
         .open_file_tab => @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1),
     };
     try space(ctx, @src(), inset);
     return id;
+}
+
+fn tab_end(ctx: *Context) void {
+    ymui.row_end(ctx);
+    ymui.column_end(ctx);
 }
 
 pub const TabAction = enum { none, select, close, pin };
@@ -1023,8 +1029,6 @@ pub const CenterTab = struct {
     icon: Icon = .none,
     /// The tag of the × that closes the tab; empty: no ×. A worker tab always has one.
     close_tag: []const u8 = "",
-    /// The strip's first tab: its left edge is the card's.
-    first: bool = true,
 };
 
 /// The width of a tab with an icon and a × but no label: what a label leaves to the rest.
@@ -1034,8 +1038,11 @@ pub fn tab_chrome(sizes: Sizes) f32 {
         sizes.tab_pad / 2 + sizes.tab_gap;
 }
 
-/// The hit box stays the full height, even when its background is the shorter hover pill.
-/// reference: src/gui/app_tabs.odin:262-330 (tab_strip_tab): pad, icon, label, ×, half a pad.
+/// The hit box stays the full height. The hover pill and the active tab's pill are the same
+/// box: only the color changes (the active one takes tab_active, an idle one no fill).
+/// reference: src/gui/app_tabs.odin:262-330 (tab_strip_tab): pad, icon, label, ×, half a pad;
+/// :291 tab_active; :28-30 and :542-544 the pill. Rounded: user decision 12-02 (the
+/// reference flat tab is square).
 pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Error!TabAction {
     const id = tab.id;
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .click = false });
@@ -1044,15 +1051,7 @@ pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) 
         .tag = tab.tag,
         .height = .{ .fixed = sizes.tab_height },
         .direction = .column,
-        .fill = if (tab.active)
-            if (ctx.metrics.unit == .pixel) .tab_active else .surface
-        else
-            .none,
-        .radius = if (outline) .none else .round,
-        .square_bottom = true,
-        .join = if (!tab.active or outline)
-            .none
-        else if (!tab.worker and tab.first) .flush_left else .curved,
+        .fill = if (outline) .tab_active else .none,
         .border = if (outline) .hairline else .none,
         .border_color = .tab_outline,
         .border_sides = .{ .bottom = false },
@@ -1063,7 +1062,9 @@ pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) 
     ymui.box_end(ctx);
     _ = try ymui.row_begin(ctx, @src(), .{
         .height = .{ .fixed = sizes.hover_height },
-        .fill = if (!tab.active and hit.hovered) .hover else .none,
+        .fill = if (tab.active and !outline)
+            if (ctx.metrics.unit == .pixel) .tab_active else .surface
+        else if (!tab.active and hit.hovered) .hover else .none,
         .radius = .inner,
         .align_y = .center,
     });
@@ -1269,7 +1270,7 @@ pub fn panel_strip(
 ) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
-    const base = try tab_begin(ctx, sizes, .panel_tab, .{ .top = .xs, .bottom = .tab_gap });
+    const base = try tab_begin(ctx, sizes, .panel_tab);
     const icon: Icon = switch (view.surface) {
         .diff => .file_diff,
         .git => .git_branch,
@@ -1317,11 +1318,11 @@ pub fn panel_strip(
         action = .close;
     }
     try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
-    ymui.row_end(ctx);
+    tab_end(ctx);
     if (opened) |name| {
         // reference: src/gui/app_panel.odin:98 and app_surfaces.odin:132-135,163: the File
         // tab shows the .File icon, the base name and an x that closes the file.
-        _ = try tab_begin(ctx, sizes, .open_file_tab, .{ .top = .xs, .bottom = .tab_gap });
+        _ = try tab_begin(ctx, sizes, .open_file_tab);
         _ = try ymui.label(ctx, @src(), Icon.file.glyph(), .{
             .color = .strong,
             .icon = .file,
@@ -1341,7 +1342,7 @@ pub fn panel_strip(
             ctx.refresh(@src());
         }
         try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
-        ymui.row_end(ctx);
+        tab_end(ctx);
     }
     // The panel tab drags the views panel; a click on it leaves a terminal for the surface.
     view.dock_views = base;

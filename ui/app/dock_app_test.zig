@@ -792,8 +792,8 @@ test "dock strip: each panel draws as the Diff tab does: icon, label and × at t
     try std.testing.expectEqual(session.height, strip.height);
     const fill = "color=tab_bar radius=none tag=";
     _ = try drawn(recorded, "rectangle", fill ++ "dock_tabs", null);
-    const active = try drawn(recorded, "rectangle", "tag=dock_tab_chat", null);
-    const main = try drawn(recorded, "rectangle", "tag=main_tab", null);
+    const active = try box(ctx, "dock_tab_chat");
+    const main = try box(ctx, "main_tab");
     try std.testing.expectEqual(main.height, active.height);
     try std.testing.expectEqual(strip.y + strip.height, active.y + active.height);
     try expect_tab(recorded, ctx, "dock_tab_chat", "icon=message_square", null);
@@ -820,6 +820,90 @@ test "dock strip: each panel draws as the Diff tab does: icon, label and × at t
     try std.testing.expectEqual(diff_icon.x - diff_tab.x, nets_icon.x - nets.x);
     try std.testing.expectEqual(diff_tab.height, nets.height);
     try std.testing.expectEqual(sizes.tab_height, diff_tab.height);
+}
+
+// reference: src/gui/app_tabs.odin:291 (an active flat tab takes tab_active, an idle tab no
+// fill); src/gui/app_tabs.odin:28-30 and :542-544 (the pill: TAB_PILL_TOP 2 below the tab top,
+// TAB_PILL_H 25, TAB_PILL_R 5). The rounded corners are the user decision of 12-02: the
+// reference flat tab is square (radius {} at :291).
+test "dock strip: the active tab is a rounded tab_active pill, an inactive tab has no box" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1637, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try split_stacks(&app);
+    _ = try t.settle(ctx, &app);
+    const recorded = t.recorded();
+    const sizes = @import("diff_view.zig").Sizes.of(&ctx.metrics);
+    try std.testing.expectEqual(2, sizes.hover_top);
+    try std.testing.expectEqual(25, sizes.hover_height);
+    try std.testing.expectEqual(5, ctx.metrics.radius(.inner));
+    // Main, a dock stack's tab, a single panel's tab and the views card's Diff tab.
+    for ([_][]const u8{ "main_tab", "dock_tab_chat", "dock_tab_plan", "panel_tab" }) |tag| {
+        const tab = try box(ctx, tag);
+        const pill = try drawn(recorded, "rectangle", "color=tab_active radius=inner", tab);
+        try std.testing.expectEqual(tab.x, pill.x);
+        try std.testing.expectEqual(tab.width, pill.width);
+        try std.testing.expectEqual(tab.y + sizes.hover_top, pill.y);
+        try std.testing.expectEqual(sizes.hover_height, pill.height);
+    }
+    for ([_][]const u8{ "dock_tab_nets", "dock_tab_terminal" }) |tag| {
+        const tab = try box(ctx, tag);
+        try std.testing.expectError(
+            error.NotDrawn,
+            drawn(recorded, "rectangle", "color=tab_active", tab),
+        );
+        const own = drawn(recorded, "rectangle", "tag=dock_tab_", tab);
+        try std.testing.expectError(error.NotDrawn, own);
+    }
+}
+
+/// The text `label` drawn anywhere under the bottom edge of the tab `tag`.
+fn below_tab(
+    recorded: []const u8,
+    ctx: *ui.Context,
+    tag: []const u8,
+    label: []const u8,
+) !ui.metrics.Rect {
+    const tab = try box(ctx, tag);
+    const area: ui.metrics.Rect = .{
+        .x = 0,
+        .y = tab.y + tab.height,
+        .width = ctx.metrics.size.width,
+        .height = ctx.metrics.size.height - tab.y - tab.height,
+    };
+    return drawn(recorded, "text", label, area);
+}
+
+// no reference test: git grep -n -e files_back -e '"Settings"' a0301b53d -- src/gui (odin/ymir)
+// shows no dock panel; the user decision of 12-02 removes the second title under a dock tab.
+test "dock strip: Files and Settings draw no second title under their tab" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1637, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    app.dock_open(.files, app.dock.find(.views).leaf);
+    try std.testing.expect(app.files.open(.{ .path = "src/main.zig" }));
+    _ = try t.settle(ctx, &app);
+    _ = try drawn(t.recorded(), "text", "\"Files\"", try box(ctx, "dock_tab_files"));
+    const files_title = below_tab(t.recorded(), ctx, "dock_tab_files", "\"Files\"");
+    try std.testing.expectError(error.NotDrawn, files_title);
+    // The active Files tab leaves the open file for the tree, as the title button did.
+    try t.click((try box(ctx, "dock_tab_files")).center());
+    _ = try t.settle(ctx, &app);
+    try std.testing.expectEqual(null, app.files.open_path());
+    app.dock_open(.settings, app.dock.find(.views).leaf);
+    _ = try t.settle(ctx, &app);
+    _ = try drawn(t.recorded(), "text", "\"Settings\"", try box(ctx, "dock_tab_settings"));
+    const settings_title = below_tab(t.recorded(), ctx, "dock_tab_settings", "\"Settings\"");
+    try std.testing.expectError(error.NotDrawn, settings_title);
+    _ = try below_tab(t.recorded(), ctx, "dock_tab_settings", "for full settings");
 }
 
 // no reference test: git grep -n -i 'dock' a0301b53d -- src/gui (odin/ymir) shows no dock
