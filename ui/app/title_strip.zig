@@ -65,7 +65,7 @@ pub fn draw(
     var action: Action = .none;
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "title",
-        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else .none,
+        .fill = if (ctx.metrics.unit == .pixel) .title_bar else .none,
         .width = .grow,
         .height = .{ .fixed = sizes.title },
         .align_y = .center,

@@ -1,5 +1,5 @@
 frame cell 120x10
-rectangle 0,0 120x10 color=background radius=none tag=app
+rectangle 0,0 120x10 color=tab_bar radius=none tag=app
 scissor_start 53,0 13x1
 text 54,0 11x1 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -8,8 +8,8 @@ rectangle 117,0 2x1 color=surface radius=round tag=panel_pair
 text 117,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 118,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 120x9
-rectangle 0,1 120x1 color=background radius=none tag=center_tabs
-rectangle 0,1 6x1 color=surface radius=round tag=main_tab
+rectangle 0,1 120x1 color=tab_bar radius=none tag=center_tabs
+rectangle 0,1 6x1 color=tab_active radius=round tag=main_tab
 text 1,1 4x1 role=small color=text "Main"
 text 7,1 1x1 role=ui color=muted "+" icon=plus
 text 49,2 22x1 role=ui color=muted "Send a prompt to start"

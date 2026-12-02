@@ -28,10 +28,10 @@ wait "expandPath"
 expect-fill 1200 600 #121112
 expect-fill 130 400 #121112
 expect-fill 550 400 #121112
-# title_bar.background, tab_bar.background, tab.active_background
+# title_bar.background, tab_bar.background; the active tab takes the content fill (user 12-02)
 expect-fill 600 10 #191319
 expect-fill 1200 49 #191319
-expect-fill 1060 49 #3f303f
+expect-fill 1060 49 #121112
 # border (pane_group.border): under the title bar, under the tab bar, the cards' edges (sidebar, center, right
 # panel), the sidebar's foot (status bar); none under the active tab
 expect-fill 600 31 #382536

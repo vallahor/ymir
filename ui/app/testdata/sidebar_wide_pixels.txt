@@ -1,6 +1,6 @@
 frame pixel 1000x200
-rectangle 0,0 1000x200 color=background radius=none tag=app
-rectangle 2,2 996x30 color=code radius=none tag=title
+rectangle 0,0 1000x200 color=tab_bar radius=none tag=app
+rectangle 2,2 996x30 color=title_bar radius=none tag=title
 scissor_start 440.5,5 98x24
 text 444.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -12,14 +12,14 @@ rectangle 973,7 20x20 color=selection radius=inner tag=toggle_diff
 text 975,9 16x16 role=ui color=strong "◨" icon=panel_right
 scissor_start 2,32 256x166
 rectangle 2,34 256x164 color=surface radius=card
-rectangle 14,46 130x32 color=code radius=round tag=side_search
+rectangle 14,46 130x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 48,54 48x16 role=ui color=muted "Search"
 text 155,55 14x14 role=ui color=muted "◉" icon=eye
 text 189,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 240x70
-rectangle 10,84 240x94 color=hover radius=card
+rectangle 10,84 240x94 color=background radius=card
 text 33,92 14x14 role=ui color=accent "△" icon=pyramid
 scissor_start 58,91 121x16
 text 58,91 112x16 role=medium color=text "Fix the parser"
@@ -40,15 +40,15 @@ scissor_end 0,0 0x0
 text 19,169 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 300x166
-rectangle 260,32 300x32 color=background radius=none tag=center_tabs
-rectangle 260,34 48x30 color=surface radius=round tag=main_tab
+rectangle 260,32 300x32 color=tab_bar radius=none tag=center_tabs
+rectangle 260,34 48x30 color=tab_active radius=round tag=main_tab
 text 270,41.5 28x14 role=small color=text "Main"
 text 316,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 260,64 300x134 color=surface radius=card
+rectangle 260,64 300x134 color=background radius=card
 composer_hill 394,72 32x18
 text 403,76 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,90 284x96
-rectangle 268,90 284x96 color=code radius=pill tag=prompt_card
+rectangle 268,90 284x96 color=input radius=pill tag=prompt_card
 scissor_start 274,94 272x56
 scissor_end 0,0 0x0
 scissor_start 268,150 284x36
@@ -70,14 +70,14 @@ border 268,90 284x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 562,32 436x166
-rectangle 562,32 436x32 color=background radius=none tag=panel_tabs
-rectangle 562,34 83x30 color=surface radius=round tag=panel_tab
+rectangle 562,32 436x32 color=tab_bar radius=none tag=panel_tabs
+rectangle 562,34 83x30 color=tab_active radius=round tag=panel_tab
 text 572,42.5 12x12 role=ui color=strong "±" icon=file_diff
 text 591,41.5 28x14 role=small color=text "Diff"
 text 627,42.5 12x12 role=ui color=muted "×" icon=close
 text 952,39 14x14 role=ui color=muted "+" icon=plus
 text 979,39 14x14 role=ui color=muted "⤢" icon=expand
-rectangle 562,64 436x134 color=surface radius=card
+rectangle 562,64 436x134 color=background radius=card
 scissor_start 562,64 436x34
 text 575,73 56x16 role=ui color=text "Changes"
 text 635,75 12x12 role=small color=faint "▾" icon=chevron_down

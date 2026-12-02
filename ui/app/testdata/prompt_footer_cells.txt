@@ -1,5 +1,5 @@
 frame cell 100x12
-rectangle 0,0 100x12 color=background radius=none tag=app
+rectangle 0,0 100x12 color=tab_bar radius=none tag=app
 scissor_start 41.5,0 16x1
 text 42.5,0 14x1 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0

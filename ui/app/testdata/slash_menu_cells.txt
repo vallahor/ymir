@@ -1,5 +1,5 @@
 frame cell 100x20
-rectangle 0,0 100x20 color=background radius=none tag=app
+rectangle 0,0 100x20 color=tab_bar radius=none tag=app
 scissor_start 41.5,0 16x1
 text 42.5,0 14x1 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
@@ -16,7 +16,7 @@ text 24,1 1x1 role=ui color=muted "◉" icon=eye
 text 25,1 1x1 role=ui color=muted "⊞" icon=folder_plus
 text 26,1 1x1 role=ui color=muted "✎" icon=square_pen
 scissor_start 0,2 27x17
-rectangle 0,2 27x2 color=hover radius=round
+rectangle 0,2 27x2 color=background radius=round
 text 0,2 1x1 role=ui color=muted "▱" icon=oct_folder
 scissor_start 2,2 23x1
 text 2,2 8x1 role=bold color=strong "Sessions"
@@ -33,8 +33,8 @@ text 0,19 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 28x19 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 72x19
-rectangle 28,1 72x1 color=background radius=none tag=center_tabs
-rectangle 28,1 6x1 color=surface radius=round tag=main_tab
+rectangle 28,1 72x1 color=tab_bar radius=none tag=center_tabs
+rectangle 28,1 6x1 color=tab_active radius=round tag=main_tab
 text 29,1 4x1 role=small color=text "Main"
 text 35,1 1x1 role=ui color=muted "+" icon=plus
 text 53,2 22x1 role=ui color=muted "Send a prompt to start"
@@ -65,7 +65,7 @@ text 28,19 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 popup_shadow 29,8 70x7 z=10
-rectangle 29,8 70x7 z=10 color=surface radius=card tag=menu
+rectangle 29,8 70x7 z=10 color=raised radius=card tag=menu
 scissor_start 30,9 68x1 z=10
 rectangle 30,9 68x1 z=10 color=selection radius=round tag=menu_selected
 scissor_start 30,9 8x1 z=10

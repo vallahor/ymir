@@ -63,8 +63,11 @@ test "themes: Targino has the values of its source table" {
     // theme's own adaptation for danger, success, warning and the diff fills).
     const ui_rows = [_]struct { ColorToken, []const u8 }{
         .{ .background, "#121112" }, // background, panel.background, editor.background
-        .{ .surface, "#191319" }, // elevated_surface.background
-        .{ .raised, "#3f303f" }, // tab.active_background
+        .{ .surface, "#121112" }, // panel.background (user decision: Option A theme)
+        .{ .raised, "#191319" }, // elevated_surface.background
+        .{ .title_bar, "#191319" }, // title_bar.background
+        .{ .tab_bar, "#191319" }, // tab_bar.background
+        .{ .tab_active, "#121112" }, // panel.background: the content (user decision 12-02)
         .{ .border, "#382536" }, // border
         .{ .text, "#a98d92" }, // text
         .{ .focus, "#a98d92" }, // text (the focus ring)
@@ -92,6 +95,9 @@ test "themes: Targino has the values of its source table" {
     // targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:77)
     try testing.expectEqual(try parse_hex("#2d1524"), targino.diff_selection_bg.?);
     try testing.expect(themes.theme(.nord).diff_selection_bg == null);
+    // The active tab and the content pane under it are one surface (user decision 12-02).
+    const theme = themes.theme(.targino);
+    try testing.expectEqual(theme.rgba(theme.panel_fill), theme.rgba(.tab_active));
     // no reference test: user decision (lesson 164) docs/lessons/decisions/
     // targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:200)
     // The tree-sitter groups of targino.nvim: a row for each role.
@@ -346,6 +352,11 @@ test "themes: all presets supply chrome roles and contrast keeps unset edges and
         try testing.expectEqualDeep(base, themes.theme_at_contrast(id, 100));
         for (std.enums.values(ColorToken)) |token| switch (token) {
             .clear, .none, .pane_border => try testing.expectEqual(0, base.rgba(token).a),
+            // Only macOS Classic Dark turns the tab outline on.
+            .tab_outline => {
+                const on = base.rgba(token).a != 0;
+                try testing.expectEqual(id == .macos_classic_dark, on);
+            },
             else => try testing.expect(base.rgba(token).a != 0),
         };
         const half = themes.theme_at_contrast(id, 50);
@@ -385,6 +396,11 @@ fn expect_gpui_preset(id: themes.ThemeId, name: []const u8, tone: themes.Tone) !
         const alpha = chosen.colors.get(token).a;
         switch (token) {
             .none, .clear, .pane_border => try testing.expectEqual(0, alpha),
+            .tab_outline => try testing.expectEqual(id == .macos_classic_dark, alpha != 0),
+            // The window roles fall back to the preset's own roles when it leaves them unset.
+            .title_bar, .tab_bar, .tab_active, .border_variant => {
+                try testing.expectEqual(0xff, themes.theme(id).rgba(token).a);
+            },
             .scrim => try testing.expect(alpha > 0),
             else => try testing.expectEqual(0xff, alpha),
         }
