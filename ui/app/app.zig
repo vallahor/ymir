@@ -341,6 +341,8 @@ pub const App = struct {
     dock: dock_file.Tree = .default,
     /// The areas of the tree's nodes in the last frame: the drop targets of a dragged tab.
     dock_placed: frame_layout.Placed = .{},
+    /// The split ratio at the start of a dock divider drag.
+    dock_grab_ratio: f32 = 0.5,
     /// The handle that drags each panel (a tab, or the sidebar's top edge), by its id.
     dock_handles: std.EnumArray(dock_file.Item, ymui.Id) = .initFill(.none),
     /// The sidebar card's top edge, which drags the sidebar panel.
@@ -3057,13 +3059,31 @@ pub const App = struct {
         app.modal_shown = modal;
         if (app.panel_maxed and !app.panels.shown(.right)) app.panel_maxed = false;
         try app.panels.splitters(ctx, &sizes, !app.panel_maxed and !modal);
-        const placed = frame_layout.place(
+        var placed = frame_layout.place(
             &app.dock,
             sizes,
             &app.panels,
             frame_metrics.size,
             app.panel_maxed,
         );
+        if (try frame_layout.dock_splitters(
+            &app.dock,
+            &placed,
+            ctx,
+            sizes,
+            &app.dock_grab_ratio,
+            !app.panel_maxed and !modal,
+        )) {
+            app.ui_state.docks.last = app.dock;
+            placed = frame_layout.place(
+                &app.dock,
+                sizes,
+                &app.panels,
+                frame_metrics.size,
+                app.panel_maxed,
+            );
+            ctx.refresh(@src());
+        }
         app.dock_placed = placed;
         const chat = placed.item_rect(&app.dock, .chat, diff_view.Sizes.of(frame_metrics).strip);
         const cards_height = chat.height;
@@ -3958,12 +3978,15 @@ pub const App = struct {
             if (!placed.shown[number] or !area.contains(point)) continue;
             if (stack.len == 1 and stack.items[0] == item) return null;
             var hover: DockHover = .{ .leaf = index };
-            if (stack.len > 1 and point.y < area.y + strip) {
-                var slot: u32 = 0;
-                for (stack.slice()) |each| {
-                    const tab = ctx.box_of(app.dock_handles.get(each)) orelse break;
-                    if (point.x < tab.center().x) break;
-                    slot += 1;
+            if (point.y < area.y + strip) {
+                var slot: u32 = stack.len;
+                if (stack.len > 1) {
+                    slot = 0;
+                    for (stack.slice()) |each| {
+                        const tab = ctx.box_of(app.dock_handles.get(each)) orelse break;
+                        if (point.x < tab.center().x) break;
+                        slot += 1;
+                    }
                 }
                 var row = area;
                 row.height = strip;
@@ -3975,6 +3998,26 @@ pub const App = struct {
                 if (!dock_hint_shown(item, drop)) continue;
                 if (!hints.get(drop).contains(point)) continue;
                 hover.drop = .{
+                    .drop = drop,
+                    .slot = stack.len,
+                    .area = frame_layout.drop_area(area, drop),
+                };
+            }
+            if (hover.drop == null) {
+                const scale = ctx.metrics.line / frame_layout.PIXEL_LINE;
+                const edge_x = @min(area.width * 0.2, 64 * scale);
+                const edge_y = @min(area.height * 0.2, 64 * scale);
+                const edge: ?frame_layout.Drop = if (point.x < area.x + edge_x)
+                    .left
+                else if (point.x > area.x + area.width - edge_x)
+                    .right
+                else if (point.y < area.y + edge_y)
+                    .top
+                else if (point.y > area.y + area.height - edge_y)
+                    .bottom
+                else
+                    null;
+                if (edge) |drop| hover.drop = .{
                     .drop = drop,
                     .slot = stack.len,
                     .area = frame_layout.drop_area(area, drop),
@@ -4244,7 +4287,19 @@ pub const App = struct {
             .views => "ymir: Views",
         });
         const sizes = app.panels.sizes_for(&ctx.metrics);
-        const placed = frame_layout.place_float(&app.dock, window.root, sizes, ctx.metrics.size);
+        var placed = frame_layout.place_float(&app.dock, window.root, sizes, ctx.metrics.size);
+        if (try frame_layout.dock_splitters(
+            &app.dock,
+            &placed,
+            ctx,
+            sizes,
+            &app.dock_grab_ratio,
+            true,
+        )) {
+            app.ui_state.docks.last = app.dock;
+            placed = frame_layout.place_float(&app.dock, window.root, sizes, ctx.metrics.size);
+            ctx.refresh(@src());
+        }
         app.dock_float_placed[slot] = placed;
         try frame_layout.cards_begin(ctx, @src());
         defer frame_layout.cards_end(ctx);
