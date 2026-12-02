@@ -1669,7 +1669,10 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
     if (current and i >= app.worker_count()) return;
     if (!current and i >= app.side.background.count) return;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    const title = if (current) app.worker_label(i) else if (app.find_session(run)) |s|
+    const bg_name = if (!current) app.side.background.meta[i].name.get() else "";
+    const title = if (current) app.worker_label(i) else if (bg_name.len > 0)
+        bg_name
+    else if (app.find_session(run)) |s|
         app.session_title(s)
     else
         "";
@@ -2787,7 +2790,10 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
     const current = app.is_current(child.owner);
     const i = child.index;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    const title = if (current) app.worker_label(i) else if (app.find_session(run)) |s|
+    const bg_name = if (!current) app.side.background.meta[i].name.get() else "";
+    const title = if (current) app.worker_label(i) else if (bg_name.len > 0)
+        bg_name
+    else if (app.find_session(run)) |s|
         app.session_title(s)
     else
         "";

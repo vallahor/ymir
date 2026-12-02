@@ -611,9 +611,10 @@ pub const App = struct {
         const identity = &app.workers.identities[index];
         if (identity.display_len > 0) return identity.display[0..identity.display_len];
         const id = app.workers.session_id(index);
-        const name = if (identity.name_len) |len|
-            identity.name[0..len]
-        else if (app.find_session(id)) |session|
+        const name = if (identity.name_len) |len| blk: {
+            if (len > 0) break :blk identity.name[0..len];
+            break :blk if (app.find_session(id)) |session| app.session_title(session) else "";
+        } else if (app.find_session(id)) |session|
             app.session_title(session)
         else
             "";
