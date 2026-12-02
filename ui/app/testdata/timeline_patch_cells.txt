@@ -67,7 +67,7 @@ text 5,21 7x1 role=mono color=text "    new" code=function
 text 12,21 3x1 role=mono color=text "();"
 text 4,22 2x1 role=mono color=text " }"
 text 1,23 1x1 role=ui color=muted "‹" icon=chevron_left
-text 3,23 56x1 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+text 3,23 18x1 role=ui color=muted "Hide Work · 1 tool"
 text 78,23 1x1 role=ui color=muted "▾" icon=chevron_down
 text 1,24 1x1 role=ui color=muted "✎" icon=square_pen
 text 3,24 6x1 role=ui color=muted "Edited"

@@ -17,7 +17,7 @@ rectangle 63,2 16x1 color=raised radius=round tag=user_bubble
 text 63.5,2 15x1 role=ui color=text "check the files"
 rectangle 1,3 78x1 color=selection radius=none
 text 1,3 1x1 role=ui color=muted "‹" icon=chevron_left
-text 3,3 56x1 role=ui color=muted "Hide Work · 3 tools · 0 retained calls · 0 running shown"
+text 3,3 35x1 role=ui color=muted "Hide Work · 3 tools · ran 1 command"
 text 78,3 1x1 role=ui color=muted "▾" icon=chevron_down
 rectangle 1,4 78x1 color=selection radius=none
 text 1,4 1x1 role=ui color=muted "◉" icon=eye

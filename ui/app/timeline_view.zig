@@ -311,7 +311,8 @@ const RowLines = struct {
     card_changed: bool = false,
     group: timeline_file.RowIndex = .none,
     tools: u32 = 0,
-    retained: u32 = 0,
+    /// The group's shell commands (`ran N commands` in its caption).
+    commands: u32 = 0,
     running: u32 = 0,
     failed: u32 = 0,
     failed_only: bool = false,
@@ -1947,7 +1948,7 @@ pub const View = struct {
                     if (failed_count > 0 and scan < count and
                         timeline.row(scan).kind == .agent_message)
                     {
-                        entry.retained = 0;
+                        entry.commands = 0;
                         entry.running = 0;
                         entry.tools = failed_count;
                         entry.failed = failed_count;
@@ -1967,7 +1968,7 @@ pub const View = struct {
                 i += 1;
                 continue;
             }
-            entry.retained = 0;
+            entry.commands = 0;
             entry.running = 0;
             entry.tools = 0;
             entry.failed = 0;
@@ -1982,8 +1983,11 @@ pub const View = struct {
                 if (!member.foldable) break;
                 member.group = .of(first);
                 const row = timeline.row(i);
-                if (row.detail.tool.depth == 0) entry.tools += 1;
-                entry.retained +|= row.detail.tool.retained;
+                if (row.detail.tool.depth == 0) {
+                    entry.tools += 1;
+                    const verb = row.detail.tool.verb;
+                    if (verb == .bash or verb == .shell_list) entry.commands += 1;
+                }
                 if (row.state == .running) entry.running += 1;
                 const body = if (view.groups_open.isSet(first)) member.count else 0;
                 starts[i + 1] = starts[i] +| body +| @intFromBool(i == first);
@@ -5562,6 +5566,32 @@ fn bubble_text(
     }
 }
 
+const WORK_CAPTION_BYTES_MAX = 128;
+
+/// The work row's caption in plain words: "Show Work · 3 tools · ran 1 command · 1 running".
+/// The parts the reference fold row has (src/gui/app_markdown.odin:1143-1156), plus the live
+/// count, since this row also shows while the turn runs; a zero count says nothing.
+fn work_caption(
+    buffer: *[WORK_CAPTION_BYTES_MAX]u8,
+    expanded: bool,
+    entry: RowLines,
+) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    // 4 counts of u32 fit: the longest caption is under 100 bytes.
+    w.print("{s} Work · {d} {s}", .{
+        if (expanded) "Hide" else "Show",
+        entry.tools,
+        if (entry.tools == 1) "tool" else "tools",
+    }) catch unreachable;
+    if (entry.commands > 0) w.print(" · ran {d} {s}", .{
+        entry.commands,
+        if (entry.commands == 1) "command" else "commands",
+    }) catch unreachable;
+    if (entry.running > 0) w.print(" · {d} running", .{entry.running}) catch unreachable;
+    if (entry.failed > 0) w.print(" · {d} failed", .{entry.failed}) catch unreachable;
+    return w.buffered();
+}
+
 fn draw_line(
     view: *View,
     gpa: Allocator,
@@ -5586,24 +5616,8 @@ fn draw_line(
             const entry = view.rows.items[line.row];
             const expanded = view.groups_open.isSet(line.row);
             _ = try work_icon(ctx, @src(), .chevron_left, .muted);
-            var buffer: [128]u8 = undefined;
-            const caption = if (entry.failed > 0)
-                std.mem.print(
-                    &buffer,
-                    "{s} Work · {d} tools · {d} failed",
-                    .{ if (expanded) "Hide" else "Show", entry.tools, entry.failed },
-                ) catch unreachable
-            else
-                std.mem.print(
-                    &buffer,
-                    "{s} Work · {d} tools · {d} retained calls · {d} running shown",
-                    .{
-                        if (expanded) "Hide" else "Show",
-                        entry.tools,
-                        entry.retained,
-                        entry.running,
-                    },
-                ) catch unreachable;
+            var buffer: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
+            const caption = work_caption(&buffer, expanded, entry);
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
             if (expanded) {
                 try ymui.spacer(ctx, @src(), .none);
