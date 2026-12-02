@@ -41,6 +41,7 @@ const wire = ymir_client.wire;
 const headless_run = @import("headless_run.zig");
 const rich_export = @import("rich_export.zig");
 const Startup = @import("startup.zig").Session;
+const rebuild_job = @import("rebuild_job.zig");
 
 /// The debug log of a Debug build (ymui logs each handled key) is noise for a window.
 pub const std_options: std.Options = .{
@@ -702,6 +703,7 @@ fn app_screen(
     try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
     try persistence.restore(&app, project_folder);
     try persistence.restore_workers(io, &app);
+    set_rebuild_source(&app, io, init.environ_map);
     app.alert_state.env_override = ymir_app.dialogs.AlertState.parse_env(
         init.environ_map.get("YMIR_NOTIFY"),
     );
@@ -722,18 +724,59 @@ fn app_screen(
     ctx.clipboard = gui.input.clipboard;
     var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
     const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
-    try app_loop(&renderer, ctx, &app, &connection, &arena_state, .{
+    while (try app_loop(&renderer, ctx, &app, &connection, &arena_state, .{
         .frames_max = options.frames_max,
         .report = report_or_null,
         .project_folder = project_folder,
         .state_dir = persistence.directory(),
         .state_root = persistence.root,
         .environ = init.environ_map,
-    });
+    }) == .reload) {
+        // Rebuild & reload: the state is saved, then the new binary takes this process
+        // (src/gui/app_rebuild.odin:151, dev_exec). It returns only when that failed.
+        persistence.save_on_exit(io, gpa, &app, app.project_root());
+        const why = reload_in_place(io, &app, project_folder);
+        app.rebuild.reload_failed(&app.composer, why, renderer.now_ms());
+    }
     persistence.save_on_exit(io, gpa, &app, app.project_root());
     try report.finish();
     return 0;
 }
+
+/// Rebuild & reload's folder: YMIR_SRC, else the checkout this binary was built from
+/// (src/gui/app_rebuild.odin:42, dev_init). The command works when it holds build.zig.
+fn set_rebuild_source(app: *App, io: std.Io, environ: *const std.process.Environ.Map) void {
+    const from_environ = environ.get("YMIR_SRC") orelse "";
+    const folder = if (from_environ.len > 0)
+        from_environ
+    else
+        @import("gui_build_options").source_root;
+    const Rebuild = ymir_app.Rebuild;
+    var buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const build_file = std.mem.print(&buffer, "{s}/" ++ Rebuild.BUILD_FILE, .{folder}) catch {
+        app.rebuild.set_source(folder, false);
+        return;
+    };
+    const found = if (std.Io.Dir.cwd().access(io, build_file, .{})) true else |_| false;
+    app.rebuild.set_source(folder, found);
+}
+
+/// Runs this program's binary again in this process, on the open session and the project
+/// folder (src/gui/app_rebuild.odin:162). Returns why it did not.
+fn reload_in_place(io: std.Io, app: *const App, project_folder: []const u8) []const u8 {
+    var exe_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const exe_len = std.process.executablePath(io, &exe_buffer) catch |err| return @errorName(err);
+    var argv_buffer: [4][]const u8 = undefined;
+    var argv: std.ArrayList([]const u8) = .initBuffer(&argv_buffer);
+    argv.appendAssumeCapacity(exe_buffer[0..exe_len]);
+    if (app.current()) |session| argv.appendSliceAssumeCapacity(&.{ "--session", session });
+    argv.appendAssumeCapacity(project_folder);
+    const err = std.process.replace(io, .{ .argv = argv.items });
+    return @errorName(err);
+}
+
+/// How the frame loop ended: the window closed, or Rebuild & reload asks a restart.
+const LoopEnd = enum(u8) { closed, reload };
 
 const Loop = struct {
     frames_max: ?u32,
@@ -852,7 +895,7 @@ fn app_loop(
     connection: *HostConnection,
     arena_state: *std.heap.ArenaAllocator,
     loop: Loop,
-) !void {
+) !LoopEnd {
     var github: @import("github_worker.zig") = .{ .source = .{
         .mode = if (loop.environ.get("YMIR_GITHUB_FAKE")) |folder|
             .{ .fixtures = .{ .folder = folder } }
@@ -866,6 +909,10 @@ fn app_loop(
     defer terminals.deinit(app.gpa);
     var skills_ctrl: @import("skills_job.zig").Controller = .{};
     defer skills_ctrl.deinit();
+    // Rebuild & reload's build. Its memory is the page allocator's: a build that still runs when
+    // the window closes is left to end with the process.
+    var build_job: ?*rebuild_job.Job = null;
+    defer if (build_job) |job| job.thread.detach();
     app.terminals.available = @TypeOf(terminals).supported;
     if (loop.state_root) |root| app.composer.set_paste_dir(root);
     const home = loop.environ.get("HOME");
@@ -1005,11 +1052,19 @@ fn app_loop(
                 if (action.flash) renderer.flash_window();
                 if (action.system_notify) notify_macos(renderer.io, notice.title(), notice.body());
             }
+            const build_changed = perform_rebuild(
+                app,
+                renderer.io,
+                &build_job,
+                loop.state_dir,
+                renderer.now_ms(),
+            );
+            if (app.rebuild.take_reload()) return .reload;
             const storage_changed = Persistence.refresh_storage(renderer.io, app, loop.state_dir);
             const skill_added = try skills_ctrl.tick(app, ctx, renderer.io, loop.environ, home);
             pending = if (app.intent != .none or export_request != null or
                 plan_exported or image_opened or storage_changed or skill_added or
-                fonts_loaded or checks_changed)
+                fonts_loaded or checks_changed or build_changed)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
@@ -1029,7 +1084,7 @@ fn app_loop(
                 }
             }
             if (frames_max) |limit| {
-                if (frames >= limit) return;
+                if (frames >= limit) return .closed;
             }
         }
         app.toasts.live_ms = renderer.now_ms();
@@ -1066,6 +1121,45 @@ fn app_loop(
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
         if (wake == .input) schedule.input = true;
     }
+    return .closed;
+}
+
+/// Starts the build that Rebuild & reload asks, and gives an ended build to the app; a failed
+/// build's output goes to <state>/build.log (src/gui/app_rebuild.odin:128). True when the app
+/// changed.
+fn perform_rebuild(
+    app: *App,
+    io: std.Io,
+    build_job: *?*rebuild_job.Job,
+    state_dir: ?std.Io.Dir,
+    now_ms: u64,
+) bool {
+    if (app.rebuild.take_build()) {
+        const gpa = std.heap.page_allocator;
+        const source = app.rebuild.source();
+        const run = rebuild_job.run_zig_build;
+        build_job.* = rebuild_job.Job.start(run, gpa, io, source) catch |err| {
+            std.log.warn("Cannot start the build: {t}", .{err});
+            app.rebuild.start_failed(&app.composer, now_ms);
+            return true;
+        };
+    }
+    const job = build_job.* orelse return false;
+    if (!job.ended()) return false;
+    build_job.* = null;
+    const outcome = job.finish() catch |err| {
+        std.log.warn("The build did not run: {t}", .{err});
+        app.rebuild.start_failed(&app.composer, now_ms);
+        return true;
+    };
+    defer std.heap.page_allocator.free(outcome.output);
+    if (!outcome.success) if (state_dir) |dir| {
+        dir.writeFile(io, .{ .sub_path = "build.log", .data = outcome.output }) catch |err| {
+            std.log.warn("Cannot write build.log: {t}", .{err});
+        };
+    };
+    app.rebuild.done(&app.composer, outcome.success, outcome.output, app.reload_busy(), now_ms);
+    return true;
 }
 
 fn load_system_font_catalog(app: *App, arena: std.mem.Allocator) bool {

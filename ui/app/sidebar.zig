@@ -2949,6 +2949,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
     var items_buf: [ctx_menu_file.ROWS_MAX]ctx_menu_file.MenuItem = undefined;
     var hidden_buf: [64]u8 = undefined;
     var cleanup_buf: [64]u8 = undefined;
+    var blocked_buf: [@import("Rebuild.zig").NOTE_BYTES_MAX]u8 = undefined;
     const items: []const ctx_menu_file.MenuItem = switch (menu.kind) {
         .session => blk: {
             const idx = app.find_session(menu.path()) orelse {
@@ -2967,6 +2968,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                 .turn_running = app.turn_runs(idx),
                 .is_listed_current = is_cur,
                 .pinned = pinned,
+                .dev_blocked = app.rebuild.blocked(&blocked_buf),
             }, &items_buf);
         },
         .project => blk: {
@@ -3089,6 +3091,10 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                     ctx.refresh(@src());
                 }
             }
+        },
+        .rebuild_reload => {
+            app.rebuild.start(&app.composer, ctx.now_ms);
+            ctx.refresh(@src());
         },
         .new_session_here => {
             app.intent = .create;

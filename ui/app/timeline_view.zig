@@ -2799,6 +2799,8 @@ pub const DrawOptions = struct {
     open: bool,
     /// The width of the timeline in the frame's unit: the messages wrap to it.
     width: f32,
+    /// Settings > Chat width: the widest column, logical pixels (src/gui/app_state.odin:326).
+    column_width: f32 = 736,
     /// The prompts that wait to be sent: the Scroll to end pill counts them.
     queued: u32 = 0,
     /// Stop sent the abort and the run has not ended: the working line says so.
@@ -3069,7 +3071,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     view.selection.begin(ctx);
     const cells = ctx.metrics.unit == .cell;
     const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
-    const max_column: f32 = if (cells) std.math.inf(f32) else (736.0 - 32.0) * rich_scale(ctx);
+    const column = options.column_width - 32.0;
+    const max_column: f32 = if (cells) std.math.inf(f32) else column * rich_scale(ctx);
     const width = @min(@max(1, options.width - 2 * inset), max_column);
     const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
     const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;

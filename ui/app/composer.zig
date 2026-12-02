@@ -1027,12 +1027,13 @@ pub const Composer = struct {
         return if (running) .queue else .send;
     }
 
-    /// The card stays centered when the timeline reaches its comfortable reading width.
-    pub fn card_width(metrics: *const ymui.Metrics, pane: f32) f32 {
+    /// The card stays centered when the timeline reaches its column width (Settings > Chat
+    /// width, `column` in logical pixels: src/gui/app_center.odin:58).
+    pub fn card_width(metrics: *const ymui.Metrics, pane: f32, column: f32) f32 {
         const inset: f32 = @floatFromInt(metrics.space(.md));
         const available = @max(0, pane - 2 * inset);
-        const comfortable_width = 736 * metrics.line / 20;
-        return if (metrics.unit == .pixel) @min(available, comfortable_width) else available;
+        const column_width = column * metrics.line / 20;
+        return if (metrics.unit == .pixel) @min(available, column_width) else available;
     }
 
     pub const Extent = struct { height: f32, visible_lines: u16 };

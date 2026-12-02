@@ -368,6 +368,8 @@ pub const App = struct {
     install_skills: @import("InstallSkills.zig") = .{},
     sandbox_view: @import("SandboxView.zig") = .{},
     code_checks: @import("CodeChecks.zig") = .{},
+    /// Rebuild & reload: the build in the source folder and the restart it asks.
+    rebuild: @import("Rebuild.zig") = .{},
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
@@ -2492,6 +2494,21 @@ pub const App = struct {
         app.ask(.{ .end_request = index });
     }
 
+    /// Settings > Chat width: the widest timeline and composer column, logical pixels.
+    pub fn column_width(app: *const App) f32 {
+        return state_file.column_width(app.client_settings.chat_width);
+    }
+
+    /// A session runs something: a restart in place waits (src/gui/app_rebuild.odin:73,
+    /// dev_busy).
+    pub fn reload_busy(app: *const App) bool {
+        if (app.command_running()) return true;
+        for (0..app.session_count()) |index| {
+            if (app.turn_runs(@intCast(index))) return true;
+        }
+        return false;
+    }
+
     pub fn turn_running(app: *const App) bool {
         if (app.current() == null) return false;
         return app.timeline.busy();
@@ -3007,7 +3024,8 @@ pub const App = struct {
         const notice_row = pixels and status_lines > 0 and app.composer.notice_len > 0;
         const status_height = @as(f32, @floatFromInt(status_lines + @intFromBool(notice_row))) *
             frame_metrics.line;
-        const width = composer_file.Composer.card_width(frame_metrics, cards.center);
+        const column = app.column_width();
+        const width = composer_file.Composer.card_width(frame_metrics, cards.center, column);
         const prompt = app.composer.extent(ctx, pane_height, width);
         const prompt_height = @min(prompt.height, available - status_height);
         const flow_lines: u16 = switch (app.popup_style) {
@@ -3241,6 +3259,7 @@ pub const App = struct {
             ctx.refresh(@src());
         }
         app.tick_notifications(ctx);
+        if (app.rebuild.tick(&app.composer, ctx.now_ms)) |wake_ms| ctx.wake_at(wake_ms, @src());
         try sidebar.sidebar_post(app, ctx);
         frame_layout.frame_end(ctx);
         for (std.enums.values(Pane)) |pane| {
@@ -3343,6 +3362,9 @@ pub const App = struct {
             };
             if (mouse.action != .press or card.contains(mouse.position)) continue;
             if (sub) |box| if (box.contains(mouse.position)) continue;
+            if (ctx.box_of(app.skills.detail_card)) |box| {
+                if (box.contains(mouse.position)) continue;
+            }
             ctx.drop_presses(@src());
             app.skills.close();
             ctx.refresh(@src());
@@ -3390,11 +3412,14 @@ pub const App = struct {
     ) Allocator.Error!void {
         ctx.refresh(@src());
         if (choice == .remove) return app.ask(.{ .remove_skill = choice.remove });
-        if (choice == .inject) return app.ask(.{ .inject_skill = choice.inject });
+        // Without `skills/set` Inject inserts the skill (src/gui/app_queue.odin:882).
+        if (choice == .inject and app.skills.removable) {
+            return app.ask(.{ .inject_skill = choice.inject });
+        }
         app.skills.close();
         app.status.more.close();
         switch (choice) {
-            .insert => |index| {
+            .insert, .inject => |index| {
                 const label = app.palette.text(app.palette.entries.items[index].name);
                 var edit: mention_file.Edit = .{ .count = 1 };
                 const replace = &edit.parts[0];
@@ -3411,7 +3436,7 @@ pub const App = struct {
             .manage => if (app.install_skills.available and ctx.metrics.unit == .pixel) {
                 app.show_settings_window(ctx, .skills);
             } else app.palette.open_settings(),
-            .remove, .inject => unreachable,
+            .remove => unreachable,
         }
     }
 
@@ -3453,6 +3478,7 @@ pub const App = struct {
                     .open = true,
                     .spacing = app.spacing,
                     .width = center.width,
+                    .column_width = app.column_width(),
                     .root = app.project_root(),
                     .empty = if (ready) "" else app.worker_empty_text(&buffer),
                 },
@@ -3657,7 +3683,8 @@ pub const App = struct {
             frame_layout.card_end(ctx);
             return;
         }
-        const width = composer_file.Composer.card_width(&ctx.metrics, center.width);
+        const column = app.column_width();
+        const width = composer_file.Composer.card_width(&ctx.metrics, center.width, column);
         const queue_width = if (pixels) width else center.width;
         const local = app.local_queue();
         const rows = if (local) |q| try q.prepare(app.gpa, ctx, queue_width) else 0;
@@ -3778,6 +3805,7 @@ pub const App = struct {
                 .open = app.current() != null,
                 .spacing = app.spacing,
                 .width = center.width,
+                .column_width = app.column_width(),
                 .queued = queued,
                 .stopping = stopping,
                 .root = app.project_root(),
@@ -4056,14 +4084,15 @@ pub const App = struct {
     }
 
     /// The status row's width in the window: the composer card's, inset 12 px on each side.
-    fn status_width(ctx: *const Context, center_width: f32) f32 {
-        const card = composer_file.Composer.card_width(&ctx.metrics, center_width);
+    fn status_width(app: *const App, ctx: *const Context, center_width: f32) f32 {
+        const column = app.column_width();
+        const card = composer_file.Composer.card_width(&ctx.metrics, center_width, column);
         return @max(0, card - 24 * ctx.metrics.line / 20);
     }
 
     /// The notice line above the status row: aligned with the row, its close at the right.
     fn draw_notice(app: *App, ctx: *Context, center: Center) Error!void {
-        const width = status_width(ctx, center.width);
+        const width = app.status_width(ctx, center.width);
         _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         defer ymui.row_end(ctx);
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -4089,7 +4118,7 @@ pub const App = struct {
         const pixels = ctx.metrics.unit == .pixel;
         var width = center.width;
         if (pixels) {
-            width = status_width(ctx, width);
+            width = app.status_width(ctx, width);
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         }
         defer if (pixels) ymui.row_end(ctx);
@@ -4207,6 +4236,7 @@ pub const App = struct {
     /// The `/` menu's keys, before the composer's.
     fn menu_keys(app: *App, ctx: *Context) Error!void {
         if (app.current() == null) return;
+        app.menu.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const choice = app.menu.take_keys(ctx, &app.palette, &app.status, text_now) orelse return;
         try app.menu_choice(ctx, choice);
@@ -4216,7 +4246,8 @@ pub const App = struct {
     /// asks for the lists of the session once.
     fn follow_menu(app: *App, ctx: *Context) Error!void {
         const was_active = app.menu.active;
-        if (app.menu.follow(app.composer.text())) ctx.refresh(@src());
+        app.menu.triggers = app.client_settings.triggers;
+        if (app.menu.follow(app.composer.text(), app.composer.caret)) ctx.refresh(@src());
         if (app.current() == null) return;
         if (!was_active and app.menu.active and !app.palette.loaded) app.ask(.palette_load);
         if (app.menu.take_pending(&app.palette, &app.status)) |choice| {
@@ -4244,6 +4275,12 @@ pub const App = struct {
                 const value = std.mem.print(&part.bytes, "/{s} ", .{name}) catch unreachable;
                 part.len = @intCast(value.len);
                 edit.caret = part.len;
+                // A `$` token goes and the skill opens the text (src/trigger/trigger.odin:194).
+                if (app.menu.trigger == .skill) {
+                    const prompt = app.composer.text();
+                    const caret = app.composer.caret;
+                    edit = slash_menu_file.skill_edit(prompt, app.menu.start, caret, value);
+                }
                 try app.composer.apply(app.gpa, edit, ctx.now_ms);
                 app.focus = .composer;
             },
@@ -4251,7 +4288,7 @@ pub const App = struct {
             .toggle_changes, .compact, .copy_session_path => unreachable,
             .manage_skills, .skills_menu, .session => unreachable,
         }
-        _ = app.menu.follow(app.composer.text());
+        _ = app.menu.follow(app.composer.text(), app.composer.caret);
     }
 
     /// The lines a popup takes in the frame flow.
@@ -4446,6 +4483,7 @@ pub const App = struct {
 
     /// The `@` popup's keys, before the composer's.
     fn mention_keys(app: *App, ctx: *Context) Error!void {
+        app.mention.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const choice = app.mention.take_keys(ctx, text_now, app.composer.caret) orelse return;
         try app.mention_choice(ctx, choice);
@@ -4455,6 +4493,7 @@ pub const App = struct {
     /// new path asks the server for the files, a new selector for the declarations.
     fn follow_mention(app: *App, ctx: *Context) Error!void {
         const was_visible = app.mention.visible();
+        app.mention.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const caret = app.composer.caret;
         if (app.mention.follow(text_now, caret) and app.current() != null) {
@@ -5150,6 +5189,29 @@ pub const App = struct {
                     ctx.refresh(@src());
                     continue;
                 }
+            }
+            if (key.action == .press and key.code == .codepoint and
+                (key.codepoint == 'r' or key.codepoint == 'R'))
+            {
+                var mods = key.mods;
+                mods.shift = false;
+                // Rebuild & reload (src/gui/app_input.odin, K_R with Cmd+Shift).
+                if (key.mods.shift and mods.is_command()) {
+                    ctx.handle(event, @src());
+                    app.rebuild.start(&app.composer, ctx.now_ms);
+                    ctx.refresh(@src());
+                    continue;
+                }
+            }
+            // Cmd+\ cycles the chat width (src/gui/app_input.odin:273, app_state.odin:379).
+            if (key.action == .press and key.code == .codepoint and key.codepoint == '\\' and
+                key.mods.is_command())
+            {
+                ctx.handle(event, @src());
+                const settings = &app.client_settings;
+                settings.chat_width = state_file.next_width(settings.chat_width);
+                ctx.refresh(@src());
+                continue;
             }
             if (palette_file.Palette.shortcut(key)) {
                 ctx.handle(event, @src());

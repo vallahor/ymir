@@ -523,6 +523,173 @@ test "app slash menu: Tab and Enter complete the command without sending it" {
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
+// reference: src/gui/app_mention.odin:360 (skill_rows) and src/trigger/trigger.odin:31 (`$`
+// opens the skills); the edit: src/trigger/trigger_test.odin:169.
+test "app mention: $ opens the skills; Enter puts /skill:NAME first and drops $query" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.palette.skill_rows = false;
+    try app.palette.fill(gpa, .{
+        .commands = &.{.{ .name = "review" }},
+        .skills = &.{ .{ .name = "brainstorm", .description = "Ideas" }, .{ .name = "pdf" } },
+    }, .{}, &.{});
+    try screen.t.write_text("fix the bug $brai");
+    try screen.settle();
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    const rows = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqual(1, rows.len);
+    try testing.expectEqualStrings("brainstorm", rows[0].label);
+    try testing.expect(screen.ctx.find_tag("menu_body") != null);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/skill:brainstorm fix the bug ", app.composer.text());
+    try testing.expectEqual(app.composer.len, app.composer.caret);
+    try testing.expectEqual(Intent.none, app.take_intent());
+    // A price is no skill (src/trigger/trigger_test.odin:78).
+    app.composer.set_text("");
+    try screen.t.write_text("it costs $20");
+    try screen.settle();
+    try testing.expect(!app.menu.active);
+}
+
+// reference: src/trigger/trigger_test.odin:92 (a files row with another symbol; an off row opens
+// nothing) and :106 (a symbol of two bytes); the table is Settings > Composer triggers
+// (src/gui/app_settings.odin:493, src/gui/app_mention.odin:218).
+test "app trigger: Settings > Composer triggers move the @, / and $ menus" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.palette.skill_rows = false;
+    try app.palette.fill(gpa, .{
+        .commands = &.{.{ .name = "review" }},
+        .skills = &.{.{ .name = "brainstorm" }},
+    }, .{}, &.{});
+    app.client_settings.triggers[4] = .{ .symbol = '#', .action = .files };
+    app.client_settings.triggers[0].action = .off;
+    try screen.t.write_text("a #src");
+    try screen.settle();
+    try testing.expect(app.mention.active);
+    try testing.expectEqualStrings("src", app.mention.query());
+    app.composer.set_text("");
+    try screen.t.write_text("@x");
+    try screen.settle();
+    try testing.expect(!app.mention.active);
+    // A commands symbol of two bytes; `/` is text then.
+    app.client_settings.triggers[1].symbol = 0xBF;
+    app.composer.set_text("");
+    try screen.t.write_text("¿rev");
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.slash, app.menu.trigger);
+    try testing.expectEqualStrings("rev", app.menu.word());
+    app.composer.set_text("");
+    try screen.t.write_text("/rev");
+    try screen.settle();
+    try testing.expect(!app.menu.active);
+    // The skills row with `%`.
+    app.client_settings.triggers[2].symbol = '%';
+    app.composer.set_text("");
+    try screen.t.write_text("use %brai");
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    try testing.expectEqualStrings("brai", app.menu.word());
+    app.composer.set_text("");
+    try screen.t.write_text("use $brai");
+    try screen.settle();
+    try testing.expect(!app.menu.active);
+}
+
+// reference: src/gui/app_input.odin:273 (Cmd+\ asks cycle_width), src/gui/app_state.odin:379
+// (next_width) and :326 (column_width: 736, 1152, full); src/state/state_test.odin:267.
+test "app key: Cmd+\\ cycles the chat width and the column follows it" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    const cmd_backslash: ymui.event.Data = .{ .key = .{
+        .code = .codepoint,
+        .codepoint = '\\',
+        .mods = .{ .super = true },
+    } };
+    try testing.expectEqual(.comfortable, app.client_settings.chat_width);
+    try screen.t.push(cmd_backslash);
+    try screen.settle();
+    try testing.expectEqual(.wide, app.client_settings.chat_width);
+    try screen.t.push(cmd_backslash);
+    try screen.settle();
+    try testing.expectEqual(.full, app.client_settings.chat_width);
+    try screen.t.push(cmd_backslash);
+    try screen.settle();
+    try testing.expectEqual(.comfortable, app.client_settings.chat_width);
+    // The composer card takes the column width of the setting.
+    const wide: Metrics = .pixels(.{ .width = 3000, .height = 900 }, 1);
+    const Composer = @import("composer.zig").Composer;
+    try testing.expectEqual(736, app.column_width());
+    const comfortable_card = Composer.card_width(&wide, 3000, app.column_width());
+    try testing.expectEqual(736 * wide.line / 20, comfortable_card);
+    try screen.t.push(cmd_backslash);
+    try screen.settle();
+    try testing.expectEqual(1152, app.column_width());
+    const wide_card = Composer.card_width(&wide, 3000, app.column_width());
+    try testing.expectEqual(1152 * wide.line / 20, wide_card);
+}
+
+// reference: src/gui/app_rebuild.odin:106 (dev_rebuild: the note and the job), :128 (dev_done:
+// the first error, else the restart), :151 (dev_exec: refused while busy), :67 (dev_blocked).
+test "app rebuild: Cmd+Shift+R asks zig build; a failure shows its first error; success reloads" {
+    const Rebuild = @import("Rebuild.zig");
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    const cmd_shift_r: ymui.event.Data = .{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'r',
+        .mods = .{ .super = true, .shift = true },
+    } };
+    app.rebuild.set_source("/src/ymir", true);
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(app.rebuild.take_build());
+    try testing.expectEqualStrings(Rebuild.TEXT_BUILDING, app.composer.notice());
+    // A second press while it builds starts nothing more.
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(!app.rebuild.take_build());
+    app.rebuild.done(&app.composer, false, Rebuild.ZIG_BUILD_FAILURE, false, screen.ctx.now_ms);
+    try testing.expectEqualStrings(
+        "main.zig:2:5: error: use of undeclared identifier 'foo'",
+        app.composer.notice(),
+    );
+    try testing.expect(!app.rebuild.take_reload());
+    // A good build asks the restart, unless a session runs something.
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(app.rebuild.take_build());
+    app.rebuild.done(&app.composer, true, "", true, screen.ctx.now_ms);
+    try testing.expectEqualStrings(Rebuild.TEXT_BUSY, app.composer.notice());
+    try testing.expect(!app.rebuild.take_reload());
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(app.rebuild.take_build());
+    app.rebuild.done(&app.composer, true, "", false, screen.ctx.now_ms);
+    try testing.expect(app.rebuild.take_reload());
+    // No build.zig in the folder: the note says why, and no build starts.
+    app.rebuild.set_source("/tmp/elsewhere", false);
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(!app.rebuild.take_build());
+    try testing.expectEqualStrings(
+        "Rebuild & reload needs ymir's sources (no build.zig in /tmp/elsewhere; " ++
+            "YMIR_SRC sets the folder)",
+        app.composer.notice(),
+    );
+}
+
 test "app slash menu: Escape closes it and keeps the text; the prompt takes the next keys" {
     var screen: Screen = .{};
     try screen.init(cells);
@@ -1406,6 +1573,38 @@ test "status More: a loaded skill has a Remove button when the server serves ski
     try screen.settle();
     try testing.expect(!screen.app.skills.shown);
     try testing.expect(std.mem.startsWith(u8, screen.app.composer.text(), "/skill:lint "));
+}
+
+// no reference test: git grep 'skill_tip\|skill_card\|Inject_Skill' a0301b53d --
+// 'src/gui/*_test.odin' gives none. The rules: src/gui/app_queue.odin:732 (Inject on every
+// available row), :882 (without the extension Inject inserts `/skill:NAME `), :687 and :832 (the hover card).
+test "status More: Inject shows without skills/set and inserts; a hovered skill shows its card" {
+    const commands: wire.CommandsListResult = .{ .skills = &.{
+        .{ .name = "lint", .on = true },
+        .{ .name = "pdf", .description = "Read PDF files" },
+    } };
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &commands);
+    defer screen.deinit();
+    _ = try open_more_skills(&screen);
+    const ctx = screen.ctx;
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try testing.expect(screen.app.skills.sub_shown);
+    try testing.expect(ctx.find_tag("skill_inject") != null);
+    // The row lit by the keys has its card (src/gui/app_queue.odin:695).
+    try testing.expect(ctx.find_tag("skill_card") != null);
+    try screen.t.move_to(ctx, "skill_selected");
+    try screen.settle();
+    const card = ctx.box_of(ctx.find_tag("skill_card") orelse return error.NoCard).?;
+    const sub = ctx.box_of(screen.app.skills.sub_card).?;
+    // Beside its menu, never over it.
+    try testing.expect(card.x >= sub.x + sub.width or card.x + card.width <= sub.x);
+    try screen.t.click_tag(ctx, "skill_inject");
+    try screen.settle();
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    try testing.expect(std.mem.startsWith(u8, screen.app.composer.text(), "/skill:pdf "));
 }
 
 test "status More: with no loaded skill the Skills card says so in a row, 8 px in" {
