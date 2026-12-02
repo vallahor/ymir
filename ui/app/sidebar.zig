@@ -55,6 +55,9 @@ pub const REASON_H: f32 = 16;
 pub const DIVIDER_H: f32 = 12;
 /// Horizontal nesting indent per worker depth level in logical pixels.
 pub const WORKER_INDENT: f32 = 14;
+/// The deepest indent: a worker below the fourth level keeps the fourth level's indent, so its
+/// label stays in the sidebar. The server starts no worker past the fourth level.
+pub const WORKER_INDENT_DEPTH_MAX: u32 = 3;
 /// Maximum collapsed session IDs tracked across listing refreshes.
 const COLLAPSED_MAX: usize = 64;
 
@@ -410,6 +413,9 @@ pub const Side = struct {
     revealed: u32 = 0,
     forest_cache: WorkerForestCache = .{},
     hover_card: HoverCard = .{},
+    /// The worker row that the pointer clicked: it shows no hover card over the opened tab
+    /// until the pointer leaves it.
+    card_closed: ymui.Id = .none,
     drag: DragState = .{},
     rename: RenameState = .{},
     target_menu: sidebar_actions.TargetMenu = .{},
@@ -2543,6 +2549,36 @@ fn side_target_row(
     return false;
 }
 
+/// Escape, a press outside the card or a lost focus closes the target menu
+/// (src/gui/app_ctxmenu.odin:131). The right press that opened it does not.
+fn target_menu_dismissed(menu: *sidebar_actions.TargetMenu, ctx: *Context) bool {
+    for (ctx.frame_events()) |*event| {
+        if (event.handled) continue;
+        switch (event.data) {
+            .key => |key| {
+                if (key.action != .press or key.code != .escape) continue;
+                ctx.handle(event, @src());
+            },
+            .mouse => |mouse| {
+                if (mouse.action != .press) continue;
+                const same_open_click = mouse.button == .right and
+                    mouse.position.x == menu.at.x and mouse.position.y == menu.at.y;
+                if (same_open_click) continue;
+                if (ctx.box_of(menu.card)) |box| {
+                    if (box.contains(mouse.position)) continue;
+                }
+                ctx.drop_presses(@src());
+            },
+            .focus_lost => {},
+            else => continue,
+        }
+        menu.clear();
+        ctx.refresh(@src());
+        return true;
+    }
+    return false;
+}
+
 /// Render the open target action context menu (Copy ID / Cite / Message) when open.
 fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     const menu = &app.side.target_menu;
@@ -2605,7 +2641,15 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     else
         true;
 
-    const layer = try ymui.layer_begin(ctx, @src(), .{ .trap = true, .card = .{
+    if (target_menu_dismissed(menu, ctx)) return;
+    // The card opens at the pointer and stays inside the window (src/gui/app_ctxmenu.odin:123).
+    const last = if (ctx.box_of(menu.card)) |box| box else Rect{};
+    const pad: f32 = 4;
+    const origin: ymui.metrics.Point = .{
+        .x = std.math.clamp(menu.at.x, pad, @max(ctx.metrics.size.width - last.width - pad, pad)),
+        .y = std.math.clamp(menu.at.y, pad, @max(ctx.metrics.size.height - last.height - pad, pad)),
+    };
+    const layer = try ymui.layer_begin(ctx, @src(), .{ .origin = origin, .trap = true, .card = .{
         .tag = "target_menu",
         .direction = .column,
         .width = .fit,
@@ -2615,6 +2659,7 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         .radius = .round,
     } });
     defer ymui.layer_end(ctx);
+    menu.card = layer;
 
     const actions = [_]struct {
         act: sidebar_actions.TargetAction,
@@ -2737,6 +2782,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
     const menu_hit = side_target_row(app, ctx, hit, null, child.owner, .worker, run, worker_kind, true);
     if (!menu_hit and hit.clicked) {
         app.selected = child.owner;
+        app.side.card_closed = id;
         if (current) {
             app.open_worker(i);
         } else {
@@ -2761,7 +2807,8 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         .radius = .round,
         .clip_x = true,
     });
-    const depth_indent = @as(f32, @floatFromInt(child.depth)) * sizes.worker_indent;
+    const indent_depth = @min(child.depth, WORKER_INDENT_DEPTH_MAX);
+    const depth_indent = @as(f32, @floatFromInt(indent_depth)) * sizes.worker_indent;
     try space(ctx, @src(), sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0);
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
@@ -2836,7 +2883,9 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
     ymui.box_end(ctx);
 
     // Record hover target for deferred rendering in `sidebar_post` (above other columns).
-    if (hit.hovered and !hit.pressed and !app.side.drag.dragging) {
+    if (!hit.hovered and app.side.card_closed == id) app.side.card_closed = .none;
+    const card_shown = app.side.card_closed != id;
+    if (card_shown and hit.hovered and !hit.pressed and !app.side.drag.dragging) {
         if (ctx.box_of(id)) |row| {
             app.side.hover_card = .{
                 .active = true,

@@ -1080,6 +1080,8 @@ const Runner = struct {
         if (runner.real) |real| {
             const arena = runner.arena_state.allocator();
             runner.app.toasts.live_ms = runner.screen.now_ms();
+            // A real host's workers end in wall time; the scripted host keeps 0.
+            runner.app.wall_ms = std.Io.Timestamp.now(runner.io, .real).toMilliseconds();
             host_changed = real.pump(runner.app, arena, runner.now_ms());
         } else if (runner.usage_host) |*host| {
             _ = try host.client.poll_message(runner.scratch());

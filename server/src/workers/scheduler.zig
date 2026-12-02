@@ -812,6 +812,18 @@ pub fn answer_read(scheduler: *Scheduler, gpa: std.mem.Allocator, index: u32) Er
 /// asked again every `limit_recheck_ms` as a held run is.
 pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
     var gated = run;
+    // A reviewer is a read-only leaf: the run under review keeps its review at any level.
+    const level = scheduler.actor.level_under(run.parent);
+    if (run.agent != .reviewer and level > actor_module.NEST_MAX) {
+        const text = std.mem.print(
+            &scheduler.refused_buffer,
+            "workers nest at most {d} levels: {s} is at level {d}",
+            .{ actor_module.NEST_MAX, run.parent, level - 1 },
+        ) catch scheduler.refused_buffer[0..0];
+        scheduler.refused_len = @intCast(text.len);
+        gated.deinit(scheduler.gpa);
+        return error.LimitRefused;
+    }
     scheduler.start_gate(&gated) catch |err| {
         gated.deinit(scheduler.gpa);
         return err;

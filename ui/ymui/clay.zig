@@ -265,6 +265,10 @@ pub const MeasureTextFunction = *const fn (
 ) callconv(.c) Dimensions;
 
 pub extern fn Clay_MinMemorySize() u32;
+/// The arena bytes that `ymui_clay_clips_capacity` takes for `capacity` clip records.
+pub extern fn ymui_clay_clips_bytes(capacity: i32) usize;
+/// Replaces Clay's 100 clip records of the current context; false if the arena is short.
+pub extern fn ymui_clay_clips_capacity(capacity: i32) bool;
 pub extern fn Clay_CreateArenaWithCapacityAndMemory(capacity: usize, memory: ?*anyopaque) Arena;
 pub extern fn Clay_SetPointerState(position: Vector2, pointer_down: bool) void;
 pub extern fn Clay_Initialize(arena: Arena, layout_dimensions: Dimensions, error_handler: ErrorHandler) ?*Context;

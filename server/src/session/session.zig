@@ -53,6 +53,16 @@ pub fn db_path(gpa: std.mem.Allocator, root: []const u8, session: []const u8) pa
     return gpa.dupeSentinel(u8, joined, 0);
 }
 
+/// A worker run's session.db: `<root>/.ymir/local/runs/<run>/session.db`, the file the host
+/// gives the run's runner.
+pub fn run_db_path(gpa: std.mem.Allocator, root: []const u8, run: []const u8) paths.Error![:0]u8 {
+    const folder = try paths.run_file(gpa, paths.Os.native, root, .run, run);
+    defer gpa.free(folder);
+    const joined = try paths.join(gpa, paths.Os.native, &.{ folder, "session.db" });
+    defer gpa.free(joined);
+    return gpa.dupeSentinel(u8, joined, 0);
+}
+
 /// RFC 3339 UTC with milliseconds, as every `at` is written: "2026-01-02T03:04:05.006Z".
 pub fn rfc3339_ms(buffer: *[24]u8, unix_ms: i64) []const u8 {
     const clamped: u64 = @intCast(std.math.clamp(unix_ms, 0, 253402300799999));

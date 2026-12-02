@@ -456,6 +456,12 @@ fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8) Err
     app.set_worker_load(id, .ready);
     // The recorded diff of a worker tab lists the edits of the timeline just read.
     if (app.diff.pick.recorded()) app.diff_pending = true;
+    // A run's session/read finds no session; its own title names it until a live title.
+    const worker = app.workers.find(id) orelse return;
+    const named = app.workers.identities[@backingInt(worker)].name_len != null;
+    if (!named and snapshot.session.title.len > 0) {
+        app.workers.set_name(worker, snapshot.session.title);
+    }
 }
 
 /// An event of the worker on screen goes into its own timeline. A gap reads it again.
@@ -599,10 +605,10 @@ fn perform_intent(
             const id = app.worker_tab_id(tab);
             try leave_worker(app, client, arena, id);
             const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err| {
-                // A roster entry can outlive an addressable session.
+                // A worker run has no session folder, so session/read finds none. Its
+                // subscribe reads the run folder and sets `.missing` when that is gone too.
                 if (err == error.Remote and client.last_error.kind == .not_found) {
-                    if (app.worker_loaded() == null) app.set_worker_load(id, .missing);
-                    return;
+                    return load_worker(app, client, arena, id);
                 }
                 return err;
             };

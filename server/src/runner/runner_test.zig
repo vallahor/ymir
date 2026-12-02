@@ -6572,6 +6572,28 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     try testing.expect(!main.busy());
 }
 
+// reference: src/agent_core/agent_core.odin:849 (notice_message: held mail is a notice);
+//   audit 1202 M10 showed it as a user prompt.
+test "runner mail: the turn of an idle main's mail stores it as a notice, not a prompt" {
+    const worker_db = @import("../workers/db.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var main = try fixture.open();
+    defer main.close();
+    main.mail_hold = false;
+    _ = try worker_db.mail_send(main.project_db, .{
+        .event_kind = .notice,
+        .sender = "ymir",
+        .recipient = "sup:s_1",
+        .text = "[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nall done",
+    }, T0);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(main.busy());
+    try run_turn(&main);
+    try testing.expectEqual(1, try notice_items(fixture));
+}
+
 const CONTINUE_LINE = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"turn/start\",\"params\":{" ++
     "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-continue\"}}}";
 

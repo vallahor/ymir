@@ -5134,3 +5134,92 @@ test "host: session/create accepts antigravity and claude-code backends and pass
         }
     }
 }
+
+// no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference GUI
+//   reads the worker's run folder itself; audit 1202 B4 "Transcript file not found")
+test "host worker transcript: a subscribe to a run id reads its run folder" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yr_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err| std.log.warn("base: {t}", .{err});
+    const base_real = try paths.real_path(gpa, io, base);
+    defer gpa.free(base_real);
+    var state_tmp = testing.tmpDir(.{});
+    defer state_tmp.cleanup();
+    const root = try paths.join(arena, .native, &.{ base_real, "repo" });
+    const listen_dir = try paths.join(arena, .native, &.{ base_real, "listen" });
+    const state_root = try state_tmp.dir.realPathFileAlloc(io, ".", arena);
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    // The host gives a worker runner this file (workers.zig `start_options`).
+    const run_folder = try paths.run_file(arena, .native, root, .run, "yw_r1");
+    const worker_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
+    {
+        var writer = try session_module.Writer.open(gpa, io, try arena.dupeSentinel(
+            u8,
+            worker_db,
+            0,
+        ), "yw_r1", 1);
+        writer.close();
+    }
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .state_root = state_root,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [1024]u8 = undefined;
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const reply = try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/subscribe",
+        "{\"session\":\"yw_r1\",\"snapshot\":\"full\"}",
+    );
+    const result = try result_of(reply);
+    try testing.expect(std.mem.find(u8, result, "\"id\":\"yw_r1\"") != null);
+    // The read made no session folder for the run: a runner never took it as a session.
+    const session_db = try session_module.db_path(arena, root, "yw_r1");
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, session_db, .{}));
+}

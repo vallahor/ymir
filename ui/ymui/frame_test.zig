@@ -514,3 +514,38 @@ test "ymui frame: settle stops at its limit" {
     try std.testing.expectError(error.NotSettled, t.settle(ctx, Forever{}));
     try std.testing.expectEqual(100, t.frames);
 }
+
+/// Clipped boxes with the keys `first ..< first + count`, as a list of truncated rows.
+const ClipRows = struct {
+    first: u32,
+    count: u32,
+
+    pub fn run(rows: ClipRows, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
+        for (rows.first..rows.first + rows.count) |key| {
+            _ = try element.box_begin(ctx, @src(), .{
+                .key = .{ .number = key },
+                .width = .{ .fixed = 4 },
+                .height = .{ .fixed = 1 },
+                .clip_x = true,
+            });
+            element.box_end(ctx);
+        }
+        element.box_end(ctx);
+    }
+};
+
+// no reference test: git grep -n -E 'scroll_container|clip' a0301b53d -- src/gui
+//   (the reference draws with no Clay layer; audit 1202 B1 restart crash is the source)
+test "ymui frame: clip elements of a full page and of a changed page lay out" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(40, 400));
+    defer t.deinit();
+    // A view change: the clips of the last frame and of this frame are open together.
+    _ = try renderer.run_frame(ctx, &t, ClipRows{ .first = 0, .count = 80 });
+    _ = try renderer.run_frame(ctx, &t, ClipRows{ .first = 80, .count = 80 });
+    try std.testing.expectEqual(0, ctx.clay_error_count);
+    _ = try renderer.run_frame(ctx, &t, ClipRows{ .first = 0, .count = 300 });
+    try std.testing.expectEqual(0, ctx.clay_error_count);
+}
