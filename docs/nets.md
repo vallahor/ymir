@@ -511,7 +511,14 @@ fold of the log. A replay of the log to an event gives the run as it was after t
 
 When the events after the last checkpoint reach the limit `history`, the engine writes a
 `checkpoint`. A replay can go back to the oldest checkpoint that the store keeps. On the wire the
-events are `x-ymir/net.started` and the like; the wire lane adds them to [wire.md](wire.md).
+server emits `x-ymir/net.updated` (with `kind` set to the event kind: `started`, `fired`,
+`settled`, `failed`, `edited`, `paused`, `resumed`, `stopped`, `ended`, or `checkpoint`) and serves
+`x-ymir/net/list`, `x-ymir/net/get`, `x-ymir/net/edit`, and `x-ymir/net/control` (see
+[wire.md](wire.md)). Host `NetDriver` (`server/src/host/net_driver.zig`) drives timers, worker
+completions, `wait`, and `msg` on the host loop, broadcasts `x-ymir/net.updated` to subscribed
+clients of the project, and dispatches open `bash` and `check` operations to the owning idle
+session runner via `host/net.drive` so every effect runs through that session's policy, sandbox,
+and tool catalog.
 
 ### Recovery
 
@@ -572,8 +579,12 @@ The model, the user and a plugin can edit the same run. A digest fences each edi
    command, withdraws a question) and settles each with `outcome = "interrupted"`.
 8. **Recover.** The engine recovers each run when the host starts. Nobody calls it.
 
-The `net{}` helper and its receipts are the contract of the codemode lane; the names above are the
-operations.
+The `net{}` helper (`server/src/codemode/net_helper.zig`) implements `check`, `start`, `status`,
+`edit`, `pause`, `resume`, `stop`, `step`, `drive`, and `list` with compact receipts. The GUI
+viewer (`ui/app/net_panel.zig`, opened from the right-pane `+` launcher with key `N`) lists runs,
+draws places, live tokens, transitions, and open operations, replays event history, controls
+`Pause`/`Step`/`Resume`/`Stop`, edits Markdown with live validation and digest fencing, and
+refreshes live on `x-ymir/net.updated`.
 
 | Operation | The model, in codemode | The user, in the GUI | A plugin |
 |---|---|---|---|
