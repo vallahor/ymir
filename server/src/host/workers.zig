@@ -29,6 +29,7 @@ const cleanup_module = @import("../workers/cleanup.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
+const frame = @import("../wire/frame.zig");
 const limit_module = @import("../workers/limit.zig");
 const plugin_host = @import("../plugin/host.zig");
 const plugin_consent = @import("../plugin/consent.zig");
@@ -770,10 +771,17 @@ fn find_run(h: *Host, id: []const u8) ?Found {
     return null;
 }
 
+/// The bytes a reply line keeps for its envelope (`jsonrpc`, `id`, `result`) and its end.
+const REPLY_ENVELOPE_BYTES_MAX = 4096;
+/// The passes that cut a too-large list: each drops a quarter of the runs that are left.
+const LIST_CUT_PASSES_MAX = 64;
+
 /// workers/list {session}: every run whose tree has `session` at its root, in start order.
+/// A list over the message limit drops its oldest runs: a reply over the limit makes the host
+/// close the client's link.
 pub fn serve_list(h: *Host, ref: host.Ref, id: []const u8, session: []const u8) void {
     const arena = h.arena.allocator();
-    const list = if (project_of_session(h, session)) |index|
+    var list = if (project_of_session(h, session)) |index|
         read_workers(h, arena, index, session) catch |err| {
             std.log.warn("workers: the worker list was not read: {t}", .{err});
             return host.reply_error(h, ref, id, .internal, "the worker list was not read");
@@ -781,8 +789,18 @@ pub fn serve_list(h: *Host, ref: host.Ref, id: []const u8, session: []const u8) 
     else
         &.{};
     var out: std.Io.Writer.Allocating = .init(arena);
-    codec.encode(&out.writer, protocol.WorkersListResult{ .workers = list }) catch
-        return host.reply_error(h, ref, id, .internal, "out of memory");
+    const room = frame.MESSAGE_BYTES_MAX - REPLY_ENVELOPE_BYTES_MAX - id.len;
+    for (0..LIST_CUT_PASSES_MAX) |_| {
+        out.clearRetainingCapacity();
+        codec.encode(&out.writer, protocol.WorkersListResult{ .workers = list }) catch
+            return host.reply_error(h, ref, id, .internal, "out of memory");
+        if (out.written().len <= room) break;
+        if (list.len > 0) {
+            const cut = @max(1, list.len / 4);
+            std.log.info("workers: the list is over the message limit; {d} runs cut", .{cut});
+            list = list[cut..];
+        }
+    } else return host.reply_error(h, ref, id, .internal, "the worker list is too large");
     host.reply_raw(h, ref, id, .result, out.written());
 }
 
