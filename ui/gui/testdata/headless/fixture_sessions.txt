@@ -12,6 +12,13 @@ wait-session f_new 3000
 click "the oldest prompt"
 wait-session old 3000
 wait-gone "The newest answer."
+# A1-23 lock: a session opened from the sidebar takes typed text with no extra click.
+# no reference test: git grep -n 'focus = ui.id(&a.ctx, "composer")' a0301b53d -- src/gui
+# finds no test of a sidebar open.
+type "typed after open"
+wait "typed after open"
+key cmd+a
+key backspace
 expect "the oldest prompt" #2
 agent@f_new {"type":"agent_start"}
 agent@f_new {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
