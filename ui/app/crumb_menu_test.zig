@@ -256,3 +256,30 @@ test "title strip: the title inset moves the breadcrumb past the buttons; the em
         try testing.expect(!inside(rect, pair.center()));
     }
 }
+
+// reference: src/gui/app_popups_test.odin:45
+test "worker breadcrumb: session title menu takes menu keys only and keeps composer typing" {
+    var s: Screen = undefined;
+    try s.init(&.{ first, second });
+    defer s.deinit();
+    try s.click("prompt");
+    try s.click("crumb_session");
+    try testing.expect(s.ctx.find_tag("crumb_choices") != null);
+    // Typing goes to the composer while the menu stays open.
+    try s.t.write_text("hi");
+    try s.settle();
+    try testing.expectEqualStrings("hi", s.app.composer.text());
+    try testing.expect(s.ctx.find_tag("crumb_choices") != null);
+    // Menu keys still navigate and Esc closes the menu.
+    try s.t.press_key(.down, .{});
+    try s.settle();
+    try s.expect_text("color=selection radius=none tag=crumb_pick_w_first");
+    try s.t.press_key(.escape, .{});
+    try s.settle();
+    try testing.expect(s.ctx.find_tag("crumb_choices") == null);
+    // Reopen and close with a click outside.
+    try s.click("crumb_session");
+    try testing.expect(s.ctx.find_tag("crumb_choices") != null);
+    try s.click("toggle_diff");
+    try testing.expect(s.ctx.find_tag("crumb_choices") == null);
+}
