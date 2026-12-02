@@ -28,6 +28,7 @@ pub const card = @import("card.zig");
 pub const dialogs = @import("dialogs.zig");
 pub const QuitDialog = @import("QuitDialog.zig");
 pub const CleanupDialog = @import("CleanupDialog.zig");
+pub const LayoutDialog = @import("LayoutDialog.zig");
 pub const state = @import("state.zig");
 pub const drafts = @import("drafts.zig");
 pub const recall = @import("recall.zig");

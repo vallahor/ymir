@@ -938,6 +938,8 @@ fn files_click(t: *Testing, app: *App, ctx: *Context, tag: []const u8) !void {
     _ = try t.settle(ctx, app);
 }
 
+// no reference test: git grep -n "plain-file" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no reference Files list host test.
 test "Files list: plain folder click opens text and Refresh finds a new path" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1013,15 +1015,15 @@ test "Files list: plain folder click opens text and Refresh finds a new path" {
     try testing.expect(files_label(ctx, "plain-file.txt"));
     // Check laid-out regions, not just the chosen view in app state.
     const regions = [_][]const u8{
-        "title",     "side_search", "timeline", "status", "prompt", "files_refresh", "surf_plus",
-        "panel_max",
+        "title",         "side_search", "timeline",       "status", "prompt",
+        "files_refresh", "dock_tabs",   "dock_tab_files",
     };
     for (regions) |tag| {
         const box = ctx.box_of(ctx.find_tag(tag) orelse return error.RegionMissing) orelse
             return error.RegionMissing;
         try testing.expect(box.width > 0 and box.height > 0);
     }
-    try files_click(&t, &app, ctx, "surf_plus");
+    try files_click(&t, &app, ctx, "center_plus");
     try files_click(&t, &app, ctx, "view_diff");
     try testing.expect(ctx.find_tag("diff_toolbar") != null);
     try testing.expect(ctx.find_tag("files_refresh") == null);

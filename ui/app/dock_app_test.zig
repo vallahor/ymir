@@ -563,3 +563,145 @@ test "dock layouts: dock_save_named saves under a custom name and lists it in th
     try std.testing.expectEqual(null, app.ui_state.docks.saved[0]);
     try std.testing.expectEqualStrings("Layout 1", app.ui_state.docks.name_of(0));
 }
+
+// no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock panels (zig-gui-tabs-dock-freely-like-imgui).
+test "dock launcher: + menu items open their own dock panel and second click focuses" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.app.terminals.available = true;
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    const Case = struct { tag: []const u8, item: dock.Item };
+    const cases = [_]Case{
+        .{ .tag = "view_files", .item = .files },
+        .{ .tag = "view_plan", .item = .plan },
+        .{ .tag = "view_nets", .item = .nets },
+        .{ .tag = "view_terminal", .item = .terminal },
+    };
+    const chat_leaf = f.app.dock.find(.chat).leaf;
+    for (cases) |c| {
+        f.app.dock.show(.chat);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click_tag(f.ctx, "center_plus");
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click_tag(f.ctx, c.tag);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try std.testing.expect(f.app.dock.contains(c.item));
+        const place = f.app.dock.find(c.item);
+        try std.testing.expectEqual(chat_leaf, place.leaf);
+        try std.testing.expectEqual(c.item, f.app.dock.leaf(chat_leaf).?.shown());
+        const len_after_first = f.app.dock.leaf(chat_leaf).?.len;
+
+        // Switch away, click again -> focuses existing panel without duplicate.
+        f.app.dock.show(.chat);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click_tag(f.ctx, "center_plus");
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click_tag(f.ctx, c.tag);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try std.testing.expectEqual(c.item, f.app.dock.leaf(chat_leaf).?.shown());
+        try std.testing.expectEqual(len_after_first, f.app.dock.leaf(chat_leaf).?.len);
+    }
+
+    // Diff focuses the views panel and shows diff surface.
+    f.app.dock.show(.chat);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "center_plus");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "view_diff");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(.views, f.app.dock.leaf(f.app.dock.find(.views).leaf).?.shown());
+    try std.testing.expectEqual(.diff, f.app.diff.surface);
+}
+
+fn type_string(t: *Testing, text: []const u8) !void {
+    for (text) |byte| try t.type_char(byte);
+}
+
+// no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no saved dock layouts or layout name modal.
+test "dock layouts: palette Save layout opens modal, refuses empty/dup, saves Enter, cancels Esc" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.dock.split(.views, f.app.dock.find(.chat).leaf, .bottom);
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // Open command palette and pick "Save layout".
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Save layout");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") != null);
+    try std.testing.expect(f.ctx.find_tag("layout_name_input") != null);
+
+    // Empty name refused with visible error message.
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") != null);
+    try std.testing.expect(f.ctx.find_tag("layout_name_error") != null);
+    try std.testing.expectEqual(null, f.app.ui_state.docks.saved[0]);
+
+    // Esc cancels without saving.
+    try f.t.press_key(.escape, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") == null);
+    try std.testing.expectEqual(null, f.app.ui_state.docks.saved[0]);
+
+    // Re-open, type "Work", Enter saves.
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Save layout");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Work");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") == null);
+    try std.testing.expect(f.app.ui_state.docks.saved[0] != null);
+    try std.testing.expectEqualStrings("Work", f.app.ui_state.docks.name_of(0));
+    try std.testing.expectEqualStrings("Load layout: Work", f.app.palette.load_layout_label(0));
+    try std.testing.expectEqualStrings("Delete layout: Work", f.app.palette.delete_layout_label(0));
+
+    // Duplicate name refused with visible error message.
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Save layout");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Work");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") != null);
+    try std.testing.expect(f.ctx.find_tag("layout_name_error") != null);
+    try std.testing.expectEqual(null, f.app.ui_state.docks.saved[1]);
+    try f.t.press_key(.escape, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // Reset, then Load "Work" via command palette, then Delete "Work" via command palette.
+    f.app.dock_command(.reset_layout);
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Load layout: Work");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Delete layout: Work");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(null, f.app.ui_state.docks.saved[0]);
+}
