@@ -49,6 +49,11 @@ pub const FAHRENHEIT: themes.Preset = .{
         .off = hex("#3e3e3e"), // scrollbar.thumb.background
         .splitter = hex("#252525"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
+        .tab_outline = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

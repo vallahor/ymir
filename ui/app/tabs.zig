@@ -166,14 +166,14 @@ pub fn draw(ctx: *ymui.context.Context, sizes: Sizes) ymui.context.Error!void {
         .tag = "center_tabs",
         .width = .grow,
         .height = .{ .fixed = sizes.strip },
-        .fill = .background,
+        .fill = .tab_bar,
         .align_y = .center,
         .gap = .sm,
     });
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "main_tab",
         .height = .{ .fixed = sizes.tab_height },
-        .fill = .surface,
+        .fill = .tab_active,
         .radius = .round,
         .align_y = .center,
     });

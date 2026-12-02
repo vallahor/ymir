@@ -1,5 +1,5 @@
 frame cell 80x16
-rectangle 0,0 80x16 color=background radius=none tag=app
+rectangle 0,0 80x16 color=tab_bar radius=none tag=app
 scissor_start 36,0 7x1
 text 37,0 5x1 role=ui color=strong "hello"
 scissor_end 0,0 0x0

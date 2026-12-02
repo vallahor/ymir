@@ -223,7 +223,7 @@ fn modal_begin(
         .height_max = frame.height,
         .padding = options.padding,
         .gap = .sm,
-        .fill = .surface,
+        .fill = .raised,
         .border = .thin,
         .radius = .card,
         .clip_x = true,

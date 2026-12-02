@@ -1,5 +1,5 @@
 frame cell 80x24
-rectangle 0,0 80x24 color=background radius=none tag=app
+rectangle 0,0 80x24 color=tab_bar radius=none tag=app
 scissor_start 33,0 13x1
 text 34,0 11x1 role=ui color=strong "New session"
 scissor_end 0,0 0x0

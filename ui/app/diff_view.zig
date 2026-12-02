@@ -919,12 +919,50 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     return if (action == .none) files_action else action;
 }
 
-fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
+/// The theme draws the notebook outline: its `tab_outline` color has alpha.
+fn tab_outline(ctx: *const Context) bool {
+    return ctx.metrics.unit == .pixel and ctx.options.theme.rgba(.tab_outline).a != 0;
+}
+
+/// Opens the active tab at the bottom. Clay paints a border after the children, so the strip
+/// line lies over the tab; a floating box paints after it. Its fill covers the line between
+/// the two sides, and its own side borders keep the corners where the sides meet the line.
+fn tab_opening(ctx: *Context) Error!void {
+    const id = try ctx.make_id(@src(), .none);
+    var declaration = ymui.element.box_declaration(ctx, .{
+        .width = .grow,
+        .height = .{ .fixed = 1 / ctx.metrics.density },
+        .fill = .tab_active,
+        .border = .hairline,
+        .border_color = .tab_outline,
+        .border_sides = .{ .top = false, .bottom = false },
+        .overlay_border = true,
+    });
+    declaration.floating = .{
+        .attach_to = .parent,
+        .attach_points = .{ .element = .left_bottom, .parent = .left_bottom },
+        .pointer_capture_mode = .passthrough,
+        .z_index = ctx.layer.z(),
+    };
+    try ctx.open(id, declaration, .{
+        .color = .tab_active,
+        .border = .hairline,
+        .border_color = .tab_outline,
+    });
+    ctx.close();
+}
+
+pub fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
+    const outline = tab_outline(ctx);
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = tag,
         .width = .grow,
         .height = .{ .fixed = sizes.strip },
-        .fill = if (ctx.metrics.unit == .pixel) .background else .none,
+        .fill = if (ctx.metrics.unit == .pixel) .tab_bar else .none,
+        .border = if (outline) .hairline else .none,
+        .border_color = .tab_outline,
+        .border_sides = .{ .left = false, .top = false, .right = false },
+        .overlay_border = true,
         .align_y = .end,
     });
     _ = try ymui.row_begin(ctx, @src(), .{
@@ -934,7 +972,7 @@ fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
     });
 }
 
-fn strip_end(ctx: *Context) void {
+pub fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
     ymui.row_end(ctx);
 }
@@ -947,16 +985,22 @@ fn tab_begin(
     tab: PanelTab,
     insets: ymui.element.Insets,
 ) Error!ymui.Id {
+    const outline = tab_outline(ctx);
     const id = try ymui.row_begin(ctx, @src(), .{
         .tag = @tagName(tab),
         .height = .{ .fixed = sizes.tab_height },
         .insets = insets,
         .square_bottom = ctx.metrics.unit == .pixel,
-        .join = if (ctx.metrics.unit == .pixel) .flush_left else .none,
-        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .raised,
-        .radius = .round,
+        .join = if (ctx.metrics.unit == .pixel and !outline) .flush_left else .none,
+        .fill = if (ctx.metrics.unit == .pixel) .tab_active else .raised,
+        .radius = if (outline) .none else .round,
+        .border = if (outline) .hairline else .none,
+        .border_color = .tab_outline,
+        .border_sides = .{ .bottom = false },
+        .overlay_border = true,
         .align_y = .center,
     });
+    if (outline) try tab_opening(ctx);
     const inset = switch (tab) {
         .panel_tab => sizes.tab_pad,
         .open_file_tab => @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1),
@@ -965,8 +1009,8 @@ fn tab_begin(
     return id;
 }
 
-const TabAction = enum { none, select, close, pin };
-const CenterTab = struct {
+pub const TabAction = enum { none, select, close, pin };
+pub const CenterTab = struct {
     id: ymui.Id,
     tag: []const u8,
     label: []const u8,
@@ -975,24 +1019,46 @@ const CenterTab = struct {
     icon_color: ColorToken = .muted,
     active: bool,
     underlined: bool = false,
+    /// The small icon before the label (a dock panel's kind); none: no icon.
+    icon: Icon = .none,
+    /// The tag of the × that closes the tab; empty: no ×. A worker tab always has one.
+    close_tag: []const u8 = "",
+    /// The strip's first tab: its left edge is the card's.
+    first: bool = true,
 };
 
+/// The width of a tab with an icon and a × but no label: what a label leaves to the rest.
+pub fn tab_chrome(sizes: Sizes) f32 {
+    // The icon is no wider than the × button.
+    return sizes.tab_pad + sizes.tab_close + 2 * sizes.tab_gap + sizes.tab_close +
+        sizes.tab_pad / 2 + sizes.tab_gap;
+}
+
 /// The hit box stays the full height, even when its background is the shorter hover pill.
-fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Error!TabAction {
+/// reference: src/gui/app_tabs.odin:262-330 (tab_strip_tab): pad, icon, label, ×, half a pad.
+pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Error!TabAction {
     const id = tab.id;
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .click = false });
+    const outline = tab.active and tab_outline(ctx);
     try ymui.element.box_open(ctx, id, .{
         .tag = tab.tag,
         .height = .{ .fixed = sizes.tab_height },
         .direction = .column,
         .fill = if (tab.active)
-            if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .surface
+            if (ctx.metrics.unit == .pixel) .tab_active else .surface
         else
             .none,
-        .radius = .round,
+        .radius = if (outline) .none else .round,
         .square_bottom = true,
-        .join = if (!tab.active) .none else if (!tab.worker) .flush_left else .curved,
+        .join = if (!tab.active or outline)
+            .none
+        else if (!tab.worker and tab.first) .flush_left else .curved,
+        .border = if (outline) .hairline else .none,
+        .border_color = .tab_outline,
+        .border_sides = .{ .bottom = false },
+        .overlay_border = true,
     });
+    if (outline) try tab_opening(ctx);
     _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.hover_top } });
     ymui.box_end(ctx);
     _ = try ymui.row_begin(ctx, @src(), .{
@@ -1016,17 +1082,27 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
         });
         try space(ctx, @src(), sizes.tab_gap);
     }
+    if (tab.icon != .none) {
+        _ = try ymui.label(ctx, @src(), tab.icon.glyph(), .{
+            .icon = tab.icon,
+            .icon_size = .small,
+            .color = if (tab.active) .text else .muted,
+            .wrap = .none,
+        });
+        try space(ctx, @src(), sizes.tab_gap);
+    }
     _ = try ymui.label(ctx, @src(), tab.label, .{
         .role = .small,
         .color = if (tab.active) .text else .muted,
         .wrap = .none,
     });
     var closed = false;
-    if (tab.worker) {
+    const close_tag = if (tab.worker) "worker_close" else tab.close_tag;
+    if (close_tag.len > 0) {
         try space(ctx, @src(), sizes.tab_gap);
-        closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, "worker_close");
+        closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
     }
-    try space(ctx, @src(), if (tab.worker) sizes.tab_pad / 2 else sizes.tab_pad);
+    try space(ctx, @src(), if (close_tag.len > 0) sizes.tab_pad / 2 else sizes.tab_pad);
     ymui.row_end(ctx);
     if (tab.underlined) {
         const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));

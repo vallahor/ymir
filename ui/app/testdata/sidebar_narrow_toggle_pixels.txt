@@ -1,6 +1,6 @@
 frame pixel 700x200
-rectangle 0,0 700x200 color=background radius=none tag=app
-rectangle 2,2 696x30 color=code radius=none tag=title
+rectangle 0,0 700x200 color=tab_bar radius=none tag=app
+rectangle 2,2 696x30 color=title_bar radius=none tag=title
 scissor_start 290.5,5 98x24
 text 294.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -9,15 +9,15 @@ rectangle 649,5 46x24 color=surface radius=group tag=panel_pair
 text 653,9 16x16 role=ui color=muted "◧" icon=panel_left
 text 675,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 696x166
-rectangle 2,32 696x32 color=background radius=none tag=center_tabs
-rectangle 2,34 48x30 color=surface radius=round tag=main_tab
+rectangle 2,32 696x32 color=tab_bar radius=none tag=center_tabs
+rectangle 2,34 48x30 color=tab_active radius=round tag=main_tab
 text 12,41.5 28x14 role=small color=text "Main"
 text 58,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 2,64 696x134 color=surface radius=card
+rectangle 2,64 696x134 color=background radius=card
 composer_hill 334,72 32x18
 text 343,76 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 10,90 680x96
-rectangle 10,90 680x96 color=code radius=pill tag=prompt_card
+rectangle 10,90 680x96 color=input radius=pill tag=prompt_card
 scissor_start 16,94 668x56
 scissor_end 0,0 0x0
 scissor_start 10,150 680x36

@@ -1,5 +1,5 @@
 frame cell 80x10
-rectangle 0,0 80x10 color=background radius=none tag=app
+rectangle 0,0 80x10 color=tab_bar radius=none tag=app
 scissor_start 33,0 13x1
 text 34,0 11x1 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -16,7 +16,7 @@ text 8,1 1x1 role=ui color=muted "◉" icon=eye
 text 9,1 1x1 role=ui color=muted "⊞" icon=folder_plus
 text 10,1 1x1 role=ui color=muted "✎" icon=square_pen
 scissor_start 0,2 11x7
-rectangle 0,2 11x4 color=hover radius=round
+rectangle 0,2 11x4 color=background radius=round
 text 0,2 1x1 role=ui color=muted "▱" icon=oct_folder
 scissor_start 2,2 7x1
 text 2,2 8x1 role=bold color=strong "Sessions"
@@ -40,8 +40,8 @@ text 0,9 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 8x9 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 8,1 72x9
-rectangle 8,1 72x1 color=background radius=none tag=center_tabs
-rectangle 8,1 6x1 color=surface radius=round tag=main_tab
+rectangle 8,1 72x1 color=tab_bar radius=none tag=center_tabs
+rectangle 8,1 6x1 color=tab_active radius=round tag=main_tab
 text 9,1 4x1 role=small color=text "Main"
 text 15,1 1x1 role=ui color=muted "+" icon=plus
 text 33,2 22x1 role=ui color=muted "Send a prompt to start"

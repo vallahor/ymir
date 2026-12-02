@@ -49,6 +49,11 @@ pub const HARPER: themes.Preset = .{
         .off = hex("#726e69"), // scrollbar.thumb.background
         .splitter = hex("#333333"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
+        .tab_outline = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

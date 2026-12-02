@@ -1292,7 +1292,7 @@ pub const Composer = struct {
             .overlay_border = pixels,
             .border = if (editing) .focus else .thin,
             .border_color = if (editing) .focus else .border,
-            .fill = if (pixels) ctx.options.theme.title_fill else .background,
+            .fill = if (pixels) .input else .background,
             .radius = .pill,
             .clip_y = true,
         });

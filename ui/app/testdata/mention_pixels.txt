@@ -1,6 +1,6 @@
 frame pixel 900x500
-rectangle 0,0 900x500 color=background radius=none tag=app
-rectangle 2,2 896x30 color=code radius=none tag=title
+rectangle 0,0 900x500 color=tab_bar radius=none tag=app
+rectangle 2,2 896x30 color=title_bar radius=none tag=title
 scissor_start 378.5,5 122x24
 text 382.5,9 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
@@ -11,14 +11,14 @@ text 853,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 875,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 256x466
 rectangle 2,34 256x464 color=surface radius=card
-rectangle 14,46 130x32 color=code radius=round tag=side_search
+rectangle 14,46 130x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 48,54 48x16 role=ui color=muted "Search"
 text 155,55 14x14 role=ui color=muted "◉" icon=eye
 text 189,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 240x370
-rectangle 10,84 240x66 color=hover radius=card
+rectangle 10,84 240x66 color=background radius=card
 text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
 scissor_start 50,92 162x16
 text 50,92 64x16 role=bold color=strong "Sessions"
@@ -34,17 +34,17 @@ scissor_end 0,0 0x0
 text 19,469 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 638x466
-rectangle 260,32 638x32 color=background radius=none tag=center_tabs
-rectangle 260,34 48x30 color=surface radius=round tag=main_tab
+rectangle 260,32 638x32 color=tab_bar radius=none tag=center_tabs
+rectangle 260,34 48x30 color=tab_active radius=round tag=main_tab
 text 270,41.5 28x14 role=small color=text "Main"
 rectangle 260,63 48x1 color=accent radius=none tag=active_tab_line
 text 316,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 260,64 638x434 color=surface radius=card
+rectangle 260,64 638x434 color=background radius=card
 text 491,106 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 280,370 598x20
 scissor_end 0,0 0x0
 scissor_start 268,390 622x96
-rectangle 268,390 622x96 color=code radius=pill tag=prompt_card
+rectangle 268,390 622x96 color=input radius=pill tag=prompt_card
 scissor_start 274,394 610x56
 text 280,400 56x16 role=ui color=text "see @sr"
 scissor_end 0,0 0x0
@@ -67,7 +67,7 @@ border 268,390 622x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=promp
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 popup_shadow 268,342 584x48 z=10
-rectangle 268,342 584x48 z=10 color=surface radius=card tag=mention
+rectangle 268,342 584x48 z=10 color=raised radius=card tag=mention
 scissor_start 272,346 576x20 z=10
 rectangle 272,346 576x20 z=10 color=selection radius=none tag=mention_selected
 text 272,346 16x16 z=10 role=mono color=accent "sr" tag=palette_match
