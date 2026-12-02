@@ -88,6 +88,9 @@ test "themes: Targino has the values of its source table" {
         errdefer std.debug.print("{t}\n", .{row[0]});
         try testing.expectEqual(try parse_hex(row[1]), targino.colors.get(row[0]));
     }
+    // reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:77
+    try testing.expectEqual(try parse_hex("#2d1524"), targino.diff_selection_bg.?);
+    try testing.expect(themes.theme(.nord).diff_selection_bg == null);
     // reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:200
     // The tree-sitter groups of targino.nvim: a row for each role.
     const code_rows = [_]struct { CodeRole, []const u8 }{

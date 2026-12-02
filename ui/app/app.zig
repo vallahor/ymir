@@ -2219,6 +2219,7 @@ pub const App = struct {
         theme.diff_add_gutter = chosen.diff_add_gutter;
         theme.diff_remove_gutter = chosen.diff_remove_gutter;
         theme.diff_selection_gutter = chosen.diff_selection_gutter;
+        theme.diff_selection_bg = chosen.diff_selection_bg;
         theme.diff_line_number = chosen.diff_line_number;
         theme.diff_add_ink = chosen.diff_add_ink;
         theme.diff_remove_ink = chosen.diff_remove_ink;
