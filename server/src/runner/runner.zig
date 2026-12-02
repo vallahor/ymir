@@ -4803,6 +4803,104 @@ test "image input: enforce the count and decoded byte limits" {
     );
 }
 
+/// A runner for the net drive tests: only the fields that the net queues and `busy` read.
+fn net_test_runner(gpa: std.mem.Allocator) Runner {
+    var runner: Runner = undefined;
+    runner.gpa = gpa;
+    runner.turn = .empty;
+    runner.net_runtime = null;
+    runner.net_drive_job = null;
+    runner.net_drive_queue = .empty;
+    runner.net_loop_queue = .empty;
+    return runner;
+}
+
+fn net_test_runner_deinit(runner: *Runner) void {
+    for (runner.net_drive_queue.items) |run_id| runner.gpa.free(run_id);
+    runner.net_drive_queue.deinit(runner.gpa);
+    for (runner.net_loop_queue.items) |run_id| runner.gpa.free(run_id);
+    runner.net_loop_queue.deinit(runner.gpa);
+    runner.turn.deinit(runner.gpa);
+}
+
+const NetTestApproval = struct {
+    fn wait(
+        context: *anyopaque,
+        approval: agent_module.Approval,
+    ) std.mem.Allocator.Error!agent_module.ApprovalWait.Outcome {
+        _ = context;
+        _ = approval;
+        return .deny;
+    }
+};
+
+// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d -- src
+test "runner net: the background job runtime has no coordinator and no approval" {
+    const testing = std.testing;
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    // The test holds the run, so the job's drive_run ends with RunBusy and touches nothing.
+    const claim = net_helper.claim_run("net_bg_1") orelse return error.TestClaimFailed;
+    defer claim.release();
+    var coordinator: @import("../workers/tools.zig") = undefined;
+    var approval_context: u8 = 0;
+    const runtime: net_helper.Runtime = .{
+        .owner = "s_1",
+        .workspace = "/w",
+        .coordinator = &coordinator,
+        .approval = .{ .context = &approval_context, .wait = NetTestApproval.wait },
+    };
+    const job = try NetDriveJob.start(testing.allocator, db, runtime, "net_bg_1");
+    defer job.finish();
+    try testing.expect(job.runtime.coordinator == null);
+    try testing.expect(job.runtime.approval == null);
+    try testing.expectEqualStrings("s_1", job.runtime.owner);
+    try testing.expectEqualStrings("/w", job.runtime.workspace);
+    try testing.expectEqualStrings("net_bg_1", job.run_id);
+    if (job.thread) |thread| thread.join();
+    job.thread = null;
+    try testing.expect(job.done.load(.acquire));
+    try testing.expectEqual(null, job.outcome);
+}
+
+// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d -- src
+test "runner net: the loop queue keeps at most NET_DRIVE_QUEUE_MAX runs, each once" {
+    const testing = std.testing;
+    var runner = net_test_runner(testing.allocator);
+    defer net_test_runner_deinit(&runner);
+    var name_buffer: [16]u8 = undefined;
+    for (0..NET_DRIVE_QUEUE_MAX + 4) |index| {
+        try runner.enqueue_net_loop_drive(try std.mem.print(&name_buffer, "net_{d}", .{index}));
+    }
+    try runner.enqueue_net_loop_drive("net_0");
+    try testing.expectEqual(NET_DRIVE_QUEUE_MAX, runner.net_loop_queue.items.len);
+    try testing.expectEqualStrings("net_0", runner.net_loop_queue.items[0]);
+    try testing.expectEqualStrings("net_15", runner.net_loop_queue.items[NET_DRIVE_QUEUE_MAX - 1]);
+    try testing.expect(runner.net_drive_runs());
+}
+
+// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d -- src
+test "runner net: a busy runner keeps its queued drives; an idle runner takes them" {
+    const testing = std.testing;
+    var runner = net_test_runner(testing.allocator);
+    defer net_test_runner_deinit(&runner);
+    try runner.enqueue_net_loop_drive("net_loop");
+    try runner.net_drive_queue.append(testing.allocator, try testing.allocator.dupe(u8, "net_bg"));
+    try runner.turn.appendSlice(testing.allocator, "t_1");
+    try testing.expect(runner.busy());
+    try runner.net_drive_poll();
+    try testing.expectEqual(1, runner.net_loop_queue.items.len);
+    try testing.expectEqual(1, runner.net_drive_queue.items.len);
+    runner.turn.clearRetainingCapacity();
+    try testing.expect(!runner.busy());
+    // No net runtime: the poll takes each queued run and drops it without a drive.
+    try runner.net_drive_poll();
+    try testing.expectEqual(0, runner.net_loop_queue.items.len);
+    try testing.expectEqual(0, runner.net_drive_queue.items.len);
+    try testing.expect(!runner.net_drive_runs());
+}
+
 fn turn_start(
     runner: *Runner,
     arena: std.mem.Allocator,
