@@ -196,6 +196,31 @@ test "sidebar worker tree: a default worker row is arrow, name, then status and 
     try T.expect(counts.y > title.y);
 }
 
+// reference: src/gui/app_ctxmenu.odin:131 (Escape closes the menu); the menu opens at the
+//   pointer (audit 1202 M7 drew it at x=12, y=805).
+test "sidebar worker menu: it opens at the pointer; Escape and an outside click close it" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    const position = try Testing.center_of(s.ctx, "child_0_0");
+    try s.open_menu("child_0_0");
+    const card = s.ctx.box_of(s.ctx.find_tag("target_menu").?).?;
+    try T.expectApproxEqAbs(position.x, card.x, 1);
+    try T.expectApproxEqAbs(position.y, card.y, 1);
+    try s.t.press_key(.escape, .{});
+    try s.frame();
+    try T.expect(!s.shown("target_menu"));
+    try s.open_menu("child_0_0");
+    try T.expect(s.shown("target_menu"));
+    try s.t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = card.x + card.width + 200, .y = card.y },
+    } });
+    try s.frame();
+    try T.expect(!s.shown("target_menu"));
+}
+
 // reference: src/gui/app_ctxmenu.odin:155 (Resume row for a paused worker), :292 (case 104).
 // no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d
 //   -- 'src/gui/*_test.odin'
@@ -248,6 +273,66 @@ test "sidebar worker card: hover shows the card beside the row, line by line" {
         bottom = box.y + box.height;
     }
     try T.expect(bottom <= card.y + card.height);
+}
+
+/// A full roster: a chain of 32 nested workers, then 32 workers of the session.
+fn full_tree(s: *Screen) !void {
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    var ids: [64][8]u8 = undefined;
+    var rows: [64]client.wire.WorkerInfo = undefined;
+    for (&rows, &ids, 0..) |*row, *id, i| {
+        const text = try std.mem.print(id, "yw_{d:0>2}", .{i});
+        const nested = i > 0 and i < 32;
+        row.* = .{
+            .session = text,
+            .state = "done",
+            .name = "audit worker",
+            .parent_id = if (nested) rows[i - 1].session else "",
+            .depth = if (nested) @intCast(i) else 0,
+        };
+    }
+    try s.load_workers(&rows);
+}
+
+// no reference test: git grep -n -E 'depth|indent' a0301b53d -- src/gui/app_sidebar.odin
+//   (it indents each level with no cap; audit 1202 M8 shows labels past the sidebar edge)
+test "sidebar worker tree: the indent stops at the fourth level" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try full_tree(&s);
+    try T.expectEqual(0, s.ctx.clay_error_count);
+    const list = s.ctx.box_of(s.ctx.find_tag("sessions") orelse return error.TagNotFound) orelse
+        return error.TagNotFound;
+    const first = try s.text_box("child_0_0", "audit worker");
+    const second = try s.text_box("child_0_1", "audit worker");
+    const fourth = try s.text_box("child_0_3", "audit worker");
+    try T.expect(second.x > first.x);
+    try T.expectEqual(fourth.x, (try s.text_box("child_0_4", "audit worker")).x);
+    for ([_][]const u8{ "child_0_3", "child_0_8", "child_0_12" }) |tag| {
+        const label = try s.text_box(tag, "audit worker");
+        try T.expectEqual(fourth.x, label.x);
+        try T.expect(label.x + label.width <= list.x + list.width);
+    }
+}
+
+// no reference test: git grep -n 'wtip_r' a0301b53d -- src/gui (the reference keeps the card
+//   while the pointer stays; audit 1202 B4 shows it over the opened tab)
+test "sidebar children: a click closes the hover card until the pointer leaves the row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+    try s.click("child_0_0");
+    try T.expect(s.app.active_worker_tab() != null);
+    try T.expect(!s.app.side.hover_card.active);
+    try s.t.move_to(s.ctx, "session_0");
+    try s.frame();
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
 }
 
 test "sidebar children: fold and expand without selecting a row" {
@@ -568,6 +653,55 @@ test "dismiss workers: cleanup waits for the transcript to close and skips live 
     try T.expect(s.shown("child_0_1"));
     try T.expect(s.shown("worker_tab_1"));
     try T.expectEqual(null, s.app.active_worker_tab());
+}
+
+// reference: src/gui/app_workers.odin:670 (worker_listed: an ended worker with no tab is not
+//   listed); audit 1202 M9: ended workers came back on each restart.
+test "dismiss workers: a restart lists no worker whose cleanup time passed while it was off" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.workers_cleanup_s = 10;
+    const ended_ms: i64 = 1_800_000_000_000;
+    var old = DONE;
+    old.ended_ms = ended_ms;
+    var recent: client.wire.WorkerInfo = .{ .session = "recent", .state = "done" };
+    recent.ended_ms = ended_ms + 15_000;
+    s.app.wall_ms = ended_ms + 20_000;
+    try s.load_workers(&.{ RUNNING, old, recent });
+    try s.frame();
+    try T.expect(s.shown("child_0_0"));
+    // The other ended 5 s ago: it goes 5 s later, not a whole delay after the start.
+    try T.expectEqual(2, s.app.listed_worker_count(0));
+    s.t.clock_ms += 5_000;
+    s.app.wall_ms += 5_000;
+    try s.frame();
+    try T.expectEqual(1, s.app.listed_worker_count(0));
+}
+
+// no reference test: git grep -n 'workers_sweep' a0301b53d -- src/gui (it sweeps each open
+//   session; audit 1202 M9: a restart with no open session kept a row's ended workers)
+test "dismiss workers: a background row's ended workers go by wall time, with no open session" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root session", .status = .idle },
+        .{ .id = "other", .title = "Other session", .status = .idle },
+    });
+    s.app.workers_cleanup_s = 10;
+    const ended_ms: i64 = 1_800_000_000_000;
+    var old: client.wire.WorkerInfo = .{ .session = "old", .state = "done" };
+    old.ended_ms = ended_ms;
+    var recent: client.wire.WorkerInfo = .{ .session = "recent", .state = "done" };
+    recent.ended_ms = ended_ms + 15_000;
+    try s.app.side.background.append("other", &.{ OTHER, old, recent });
+    s.app.wall_ms = ended_ms + 20_000;
+    try s.frame();
+    try T.expectEqual(2, s.app.listed_worker_count(1));
+    s.t.clock_ms += 5_000;
+    s.app.wall_ms += 5_000;
+    try s.frame();
+    try T.expectEqual(1, s.app.listed_worker_count(1));
 }
 
 test "worker tabs: the running roster adds tabs without taking focus or replacing a preview" {

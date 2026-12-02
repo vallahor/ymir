@@ -28,6 +28,28 @@ uint32_t ymui_open_text(Clay_String text, Clay_TextElementConfig config) {
     return ctx->layoutElements.internalArray[before].id;
 }
 
+// Clay keeps 100 clip (scroll container) records, from the last frame and this one, and
+// stops the layout with an internal error past them. ymui clips each truncated row, so a
+// full sidebar with the settings window passes 100. Give each element of two frames a
+// record, in the same arena, before the first frame.
+size_t ymui_clay_clips_bytes(int32_t capacity) {
+    return (size_t)capacity * sizeof(Clay__ScrollContainerDataInternal) + 64;
+}
+
+bool ymui_clay_clips_capacity(int32_t capacity) {
+    Clay_Context *ctx = Clay_GetCurrentContext();
+    Clay_Arena *arena = &ctx->internalArena;
+    // Drop the per-frame arrays, take the records, then lay the per-frame arrays out again.
+    arena->nextAllocation = ctx->arenaResetOffset;
+    Clay__ScrollContainerDataInternalArray clips =
+        Clay__ScrollContainerDataInternalArray_Allocate_Arena(capacity, arena);
+    if (!clips.internalArray) return false;
+    ctx->scrollContainerDatas = clips;
+    ctx->arenaResetOffset = arena->nextAllocation;
+    Clay__InitializeEphemeralMemory(ctx);
+    return true;
+}
+
 const uint32_t ymui_clay_layout[] = {
     sizeof(Clay_String),
     sizeof(Clay_ElementId),
