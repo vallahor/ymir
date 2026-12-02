@@ -89,6 +89,9 @@ pub fn main(init: std.process.Init) !u8 {
     defer out.flush() catch {};
     var options = options_of(args[1..]) catch return fail(err_out, USAGE, .{});
     options.display.log_drag = init.environ_map.get("YMIR_LOG_DRAG") != null;
+    if (init.environ_map.get("YMIR_TITLEBAR")) |value| {
+        if (std.mem.eql(u8, value, "0")) options.display.unified_title = false;
+    }
     var memory = gui.frame_stats.CountingAllocator.init(init.io, init.gpa);
     const gpa = if (options.metrics) memory.allocator() else init.gpa;
     switch (options.mode) {
