@@ -1790,6 +1790,20 @@ test "markdown: list items, bold and inline code wrap inside the column" {
     try testing.expect(texts > 6);
 }
 
+// no reference test: git grep -n -i "spans_max\|max_spans" a0301b53d -- src/gui finds no cap;
+// the reference keeps each inline span of a line in a dynamic array (app_markdown.odin)
+test "markdown: a long paragraph with many bold and code spans renders each one" {
+    const part = "Step **bold** and `code` here. ";
+    var bytes: [part.len * 40]u8 = undefined;
+    for (0..40) |index| @memcpy(bytes[index * part.len ..][0..part.len], part);
+    var f = try MarkdownFrame.init(&bytes);
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "**") == null);
+    try testing.expect(std.mem.find(u8, recorded, "`") == null);
+    try testing.expect(std.mem.find(u8, recorded, "\"code\"") != null);
+}
+
 /// The tooltip text over the element with `tag`, after the hover delay.
 fn tip_of(f: *MarkdownFrame, tag: []const u8) ![]const u8 {
     try f.renderer.move_to(f.ctx, tag);
