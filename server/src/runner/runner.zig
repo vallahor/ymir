@@ -52,6 +52,7 @@ const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_db = @import("../workers/db.zig");
 const run_module = @import("../workers/run.zig");
 const diff_meta = @import("../git/diff_meta.zig");
+const untracked = @import("../git/untracked.zig");
 const NoteSources = @import("note_sources.zig");
 const Continuation = @import("continuation.zig");
 const oracle_module = @import("../workers/oracle.zig");
@@ -5726,6 +5727,9 @@ pub fn grammar_poll(runner: *Runner) !void {
     );
 }
 
+/// The leading `git` arguments of `vcs_diff` that make a read-only Git call safe before trust.
+const GIT_SAFE_ARGS = 15;
+
 fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.VcsDiffParams, arena, message) orelse return;
     if (params.path) |path| {
@@ -5801,6 +5805,7 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         "core.pager=cat",
         "-c",
         "diff.external=",
+        // GIT_SAFE_ARGS ends here.
         if (against == null) "diff-files" else "diff-index",
         "--patch",
         "--relative",
@@ -5815,6 +5820,7 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         "--output-indicator-old=-",
         "--output-indicator-context= ",
     };
+    std.debug.assert(std.mem.eql(u8, fixed[GIT_SAFE_ARGS - 1], "diff.external="));
     var args: [fixed.len + 3][]const u8 = undefined;
     @memcpy(args[0..fixed.len], &fixed);
     var len: usize = fixed.len;
@@ -5867,18 +5873,44 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
             "The working tree or comparison revision is unavailable.",
         );
     }
-    if (!std.unicode.utf8ValidateSlice(out.stdout)) return runner.reply_unsupported(
+    // Untracked files are no part of the tracked diff: add them as new files after it.
+    var text: std.ArrayList(u8) = .fromOwnedSlice(out.stdout);
+    var ls_args: [GIT_SAFE_ARGS + 6][]const u8 = undefined;
+    @memcpy(ls_args[0..GIT_SAFE_ARGS], fixed[0..GIT_SAFE_ARGS]);
+    ls_args[GIT_SAFE_ARGS..].* = .{
+        "ls-files", "--others", "--exclude-standard", "-z", "--", params.path orelse ".",
+    };
+    const listed = std.process.run(arena, runner.io, .{
+        .argv = &ls_args,
+        .stdout_limit = .limited(512 * 1024),
+        .stderr_limit = .limited(4096),
+        .timeout = timeout.toDeadline(runner.io),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The tracked diff stands alone when the list fails.
+        else => null,
+    };
+    if (listed) |names| if (names.term.success()) try untracked.append_patches(
+        runner.io,
+        arena,
+        target_dir,
+        names.stdout,
+        &text,
+        512 * 1024,
+    );
+    const diff_text = text.items;
+    if (!std.unicode.utf8ValidateSlice(diff_text)) return runner.reply_unsupported(
         message.id,
         message.method,
         "diff is not UTF-8",
     );
-    const parsed_files = try diff_meta.parse_diff_files(arena, out.stdout);
+    const parsed_files = try diff_meta.parse_diff_files(arena, diff_text);
     const diff_files = if (runner.highlighter) |highlighter|
-        try highlight.attach_diff_highlights(highlighter, arena, out.stdout, parsed_files)
+        try highlight.attach_diff_highlights(highlighter, arena, diff_text, parsed_files)
     else
         parsed_files;
     try runner.reply(message.id, protocol.VcsDiffResult{
-        .diff = out.stdout,
+        .diff = diff_text,
         .files = diff_files,
         .worktree = worktree_out,
         .base = base_out,

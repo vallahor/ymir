@@ -8963,3 +8963,65 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
     const g_res = (try codec.decode(Reply, arena, g_raw, null)).result;
     try testing.expect(g_res.removed);
 }
+
+// reference: src/git/git_test.odin:320 (test_read_changes: untracked new.txt is added; the binary
+// bin.dat and the oversized big.txt are left out) and :696 (an untracked symlink is not followed)
+test "runner: vcs/diff lists untracked files as added; binary, big and linked ones stay out" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const run_git = struct {
+        fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, argv);
+            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        }
+    }.call;
+    const dir = fixture.tmp.dir;
+    try run_git(arena, fixture.root, &.{ "init", "-q", "-b", "main" });
+    try run_git(arena, fixture.root, &.{ "config", "user.email", "t@example.com" });
+    try run_git(arena, fixture.root, &.{ "config", "user.name", "Test" });
+    try dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n2\n" });
+    try run_git(arena, fixture.root, &.{ "add", "-A" });
+    try run_git(arena, fixture.root, &.{ "commit", "-q", "-m", "init" });
+    try dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n2\n3\n" });
+    try dir.writeFile(testing.io, .{ .sub_path = "new.txt", .data = "n1\nn2\n" });
+    try dir.writeFile(testing.io, .{ .sub_path = "bin.dat", .data = "a\x00b" });
+    const big = try arena.alloc(u8, 256 * 1024 + 1);
+    @memset(big, 'x');
+    try dir.writeFile(testing.io, .{ .sub_path = "big.txt", .data = big });
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(testing.io, .{ .sub_path = "secret", .data = "hidden\n" });
+    const secret = try outside.dir.realPathFileAlloc(testing.io, "secret", arena);
+    try dir.symLink(testing.io, secret, "link.txt", .{});
+
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+    const Reply = struct { result: protocol.VcsDiffResult };
+    const raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"against\":\"HEAD\"}}",
+    );
+    defer testing.allocator.free(raw);
+    const result = (try codec.decode(Reply, arena, raw, null)).result;
+    try testing.expectEqual(@as(usize, 2), result.files.len);
+    try testing.expectEqualStrings("a.txt", result.files[0].path);
+    try testing.expectEqualStrings("new.txt", result.files[1].path);
+    try testing.expectEqual(protocol.VcsFileStatus.added, result.files[1].status);
+    try testing.expectEqual(@as(i64, 2), result.files[1].added);
+    try testing.expect(std.mem.find(u8, result.diff, "--- /dev/null\n+++ b/new.txt\n" ++
+        "@@ -0,0 +1,2 @@\n+n1\n+n2\n") != null);
+    try testing.expect(std.mem.find(u8, result.diff, "hidden") == null);
+}
