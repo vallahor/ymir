@@ -1,6 +1,7 @@
-# A1-07: Stop keeps the streamed text and ends the message with "Interrupted"; the user's own stop
-# shows no error toast.
-# reference: src/agent/adapter.odin:487 (no message error notice for stopReason aborted) and :498
+# A1-07: Stop keeps the streamed text; an "Interrupted" notice row shows under it; the user's own
+# stop shows no toast.
+# reference: src/agent/adapter.odin:487 (no message error notice for stopReason aborted), :498,
+# :132 and :189 (run_settled adds the marker "Interrupted" as a System item)
 include lib/start_turn.txt
 call start_turn "go"
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
