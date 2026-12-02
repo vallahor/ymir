@@ -1063,6 +1063,11 @@ fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
             });
             try self.send_lines(out.lines);
             try self.handle_adapter_events(out.events);
+            // Claude Code prints its init line only after the first user line, so a
+            // stream-json child takes prompts at once; its init line updates the metadata.
+            if (self.desc.wire == .stream_json and self.state == .starting) {
+                try self.on_ready(.{ .session_id = "" });
+            }
         },
         .failed => |err_text| {
             self.child_alive = false;
@@ -1165,16 +1170,13 @@ fn handle_adapter_events(self: *Session, events: []const wire.Event) Allocator.E
             .err => |err_ev| {
                 switch (err_ev.class) {
                     .fatal => {
+                        const was = self.state;
                         self.stop_child_now();
                         self.state = .dead;
                         try self.push_event(.{
                             .notice = .{ .level = .@"error", .text = err_ev.message },
                         });
-                        if (self.held_prompt) |*hp| {
-                            hp.deinit(self.gpa);
-                            self.held_prompt = null;
-                            try self.emit_turn_failure(err_ev.message);
-                        }
+                        try self.fail_turn(was, err_ev.message);
                     },
                     .turn => {
                         try self.push_event(.{
@@ -1217,16 +1219,13 @@ fn on_ready(self: *Session, r: wire.ReadyEvent) Allocator.Error!void {
                 "{s} offered tools other than codemode ({s}); the backend does not run",
                 .{ self.desc.product, joined },
             );
+            const was = self.state;
             self.stop_child_now();
             self.state = .dead;
             try self.push_event(.{
                 .notice = .{ .level = .@"error", .text = msg },
             });
-            if (self.held_prompt) |*hp| {
-                hp.deinit(self.gpa);
-                self.held_prompt = null;
-                try self.emit_turn_failure(msg);
-            }
+            try self.fail_turn(was, msg);
             return;
         }
     }
@@ -1238,6 +1237,8 @@ fn on_ready(self: *Session, r: wire.ReadyEvent) Allocator.Error!void {
     }
 
     self.start_attempts = 0;
+    // A stream-json init line that comes after the start made the child ready.
+    if (self.state != .starting) return;
     self.state = .ready;
 
     // Rule 1: send held prompt if one arrived before `ready`.
@@ -1676,6 +1677,26 @@ fn close_open_assistant_message(
     });
     self.assistant_text.clearRetainingCapacity();
     self.assistant_thinking.clearRetainingCapacity();
+}
+
+/// Fails the held prompt, or ends the turn that ran in state `was`, after a fatal error.
+fn fail_turn(self: *Session, was: State, err_msg: []const u8) Allocator.Error!void {
+    assert(self.state == .dead);
+    if (self.held_prompt) |*hp| {
+        hp.deinit(self.gpa);
+        self.held_prompt = null;
+        try self.emit_turn_failure(err_msg);
+        return;
+    }
+    switch (was) {
+        .in_turn, .cancelling => {
+            try self.close_open_assistant_message(.@"error", err_msg);
+            try self.drain_unanswered_steers_with_warnings();
+            try self.push_event(.agent_end);
+            try self.push_event(.{ .agent_settled = .{ .aborted = false } });
+        },
+        .idle, .starting, .ready, .folding, .dead => {},
+    }
 }
 
 fn emit_turn_failure(self: *Session, err_msg: []const u8) Allocator.Error!void {

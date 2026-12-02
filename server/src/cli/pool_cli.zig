@@ -465,7 +465,11 @@ pub fn execute(
         },
         .@"import-env" => {
             var merged: std.process.Environ.Map = .init(arena);
-            const env_path = try std.fs.path.join(arena, &.{ state_root, "env" });
+            const env_path = try env_file.file_path(
+                arena,
+                environ.get(env_file.PATH_ENV),
+                environ.get("HOME"),
+            );
             if (std.Io.Dir.cwd().readFileAlloc(
                 io,
                 env_path,

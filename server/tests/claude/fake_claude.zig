@@ -15,7 +15,9 @@
 //! - `tool`: asks `can_use_tool` for a Bash call first (the command is the user text) and
 //!   replies with the behavior of the answer.
 //! Each start adds a line `start` to `starts.txt` in the working folder, and each control
-//! request adds its subtype to `controls.txt`.
+//! request adds its subtype to `controls.txt`. As Claude Code 2.1.332 does, it prints nothing
+//! before the first user line, and its init line names the `ymir` MCP server as connected.
+//! `--version` prints the version that the backend driver's probe accepts.
 const std = @import("std");
 
 const Mode = enum { reply, args, settings, hang, crash, slow, tool };
@@ -23,11 +25,17 @@ const Mode = enum { reply, args, settings, hang, crash, slow, tool };
 const LINES_MAX: u32 = 10_000;
 const LINE_BYTES_MAX: usize = 1 << 20;
 const SESSION_DEFAULT = "fake-session-1";
+const VERSION_TEXT = "2.1.332 (Claude Code)\n";
+const MCP_CONNECTED = "\"mcp_servers\":[{{\"name\":\"ymir\",\"status\":\"connected\"}}]";
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) {
+        try std.Io.File.stdout().writeStreamingAll(io, VERSION_TEXT);
+        return 0;
+    }
     const mode_text = init.environ_map.get("FAKE_CLAUDE_MODE") orelse "reply";
     const mode = std.meta.stringToEnum(Mode, mode_text) orelse return 2;
     var session_id: []const u8 = SESSION_DEFAULT;
@@ -76,7 +84,7 @@ pub fn main(init: std.process.Init) !u8 {
             continue;
         }
         if (!std.mem.eql(u8, kind.string, "user")) continue;
-        const text = message.object.get("message").?.object.get("content").?.string;
+        const text = try content_text(a, message.object.get("message").?.object.get("content").?);
 
         switch (mode) {
             .hang => continue,
@@ -92,7 +100,8 @@ pub fn main(init: std.process.Init) !u8 {
                 try send(
                     out,
                     a,
-                    "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f}}}",
+                    "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f}," ++
+                        MCP_CONNECTED ++ "}}",
                     .{std.json.fmt(session_id, .{})},
                 );
                 try send(out, a, "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\"," ++
@@ -104,7 +113,8 @@ pub fn main(init: std.process.Init) !u8 {
         try send(
             out,
             a,
-            "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f},\"model\":\"sonnet\"}}",
+            "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f},\"model\":\"sonnet\"," ++
+                MCP_CONNECTED ++ "}}",
             .{std.json.fmt(session_id, .{})},
         );
         const reply = switch (mode) {
@@ -162,6 +172,23 @@ fn ask_tool(
         return a.print("tool {s}: {s}", .{ behavior, why });
     }
     return error.EndOfStream;
+}
+
+/// The text of a user message: a string, or the text blocks of an array joined.
+fn content_text(a: std.mem.Allocator, content: std.json.Value) ![]const u8 {
+    switch (content) {
+        .string => |text| return text,
+        .array => |blocks| {
+            var text: std.ArrayList(u8) = .empty;
+            for (blocks.items) |block| {
+                const kind = block.object.get("type") orelse continue;
+                if (!std.mem.eql(u8, kind.string, "text")) continue;
+                try text.appendSlice(a, block.object.get("text").?.string);
+            }
+            return text.items;
+        },
+        else => return error.BadContent,
+    }
 }
 
 /// Adds `text` and a newline to the file `name` in the working folder.
