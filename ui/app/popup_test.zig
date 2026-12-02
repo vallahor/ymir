@@ -554,6 +554,58 @@ test "app mention: $ opens the skills; Enter puts /skill:NAME first and drops $q
     try testing.expect(!app.menu.active);
 }
 
+// reference: src/gui/app_rebuild.odin:106 (dev_rebuild: the note and the job), :128 (dev_done:
+// the first error, else the restart), :151 (dev_exec: refused while busy), :67 (dev_blocked).
+test "app rebuild: Cmd+Shift+R asks zig build; a failure shows its first error; success reloads" {
+    const Rebuild = @import("Rebuild.zig");
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    const cmd_shift_r: ymui.event.Data = .{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'r',
+        .mods = .{ .super = true, .shift = true },
+    } };
+    app.rebuild.set_source("/src/ymir", true);
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(app.rebuild.take_build());
+    try testing.expectEqualStrings(Rebuild.TEXT_BUILDING, app.composer.notice());
+    // A second press while it builds starts nothing more.
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(!app.rebuild.take_build());
+    app.rebuild.done(&app.composer, false, Rebuild.ZIG_BUILD_FAILURE, false, screen.ctx.now_ms);
+    try testing.expectEqualStrings(
+        "main.zig:2:5: error: use of undeclared identifier 'foo'",
+        app.composer.notice(),
+    );
+    try testing.expect(!app.rebuild.take_reload());
+    // A good build asks the restart, unless a session runs something.
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(app.rebuild.take_build());
+    app.rebuild.done(&app.composer, true, "", true, screen.ctx.now_ms);
+    try testing.expectEqualStrings(Rebuild.TEXT_BUSY, app.composer.notice());
+    try testing.expect(!app.rebuild.take_reload());
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(app.rebuild.take_build());
+    app.rebuild.done(&app.composer, true, "", false, screen.ctx.now_ms);
+    try testing.expect(app.rebuild.take_reload());
+    // No build.zig in the folder: the note says why, and no build starts.
+    app.rebuild.set_source("/tmp/elsewhere", false);
+    try screen.t.push(cmd_shift_r);
+    try screen.settle();
+    try testing.expect(!app.rebuild.take_build());
+    try testing.expectEqualStrings(
+        "Rebuild & reload needs ymir's sources (no build.zig in /tmp/elsewhere; " ++
+            "YMIR_SRC sets the folder)",
+        app.composer.notice(),
+    );
+}
+
 test "app slash menu: Escape closes it and keeps the text; the prompt takes the next keys" {
     var screen: Screen = .{};
     try screen.init(cells);

@@ -361,6 +361,8 @@ pub const App = struct {
     install_skills: @import("InstallSkills.zig") = .{},
     sandbox_view: @import("SandboxView.zig") = .{},
     code_checks: @import("CodeChecks.zig") = .{},
+    /// Rebuild & reload: the build in the source folder and the restart it asks.
+    rebuild: @import("Rebuild.zig") = .{},
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
@@ -2408,6 +2410,16 @@ pub const App = struct {
         app.ask(.{ .end_request = index });
     }
 
+    /// A session runs something: a restart in place waits (src/gui/app_rebuild.odin:73,
+    /// dev_busy).
+    pub fn reload_busy(app: *const App) bool {
+        if (app.command_running()) return true;
+        for (0..app.session_count()) |index| {
+            if (app.turn_runs(@intCast(index))) return true;
+        }
+        return false;
+    }
+
     pub fn turn_running(app: *const App) bool {
         if (app.current() == null) return false;
         return app.timeline.busy();
@@ -3149,6 +3161,7 @@ pub const App = struct {
             ctx.refresh(@src());
         }
         app.tick_notifications(ctx);
+        if (app.rebuild.tick(&app.composer, ctx.now_ms)) |wake_ms| ctx.wake_at(wake_ms, @src());
         try sidebar.sidebar_post(app, ctx);
         frame_layout.frame_end(ctx);
         for (std.enums.values(Pane)) |pane| {
@@ -5055,6 +5068,19 @@ pub const App = struct {
                     app.files.open_len = 0;
                     app.focus = .diff_view;
                     ctx.focus = .none;
+                    ctx.refresh(@src());
+                    continue;
+                }
+            }
+            if (key.action == .press and key.code == .codepoint and
+                (key.codepoint == 'r' or key.codepoint == 'R'))
+            {
+                var mods = key.mods;
+                mods.shift = false;
+                // Rebuild & reload (src/gui/app_input.odin, K_R with Cmd+Shift).
+                if (key.mods.shift and mods.is_command()) {
+                    ctx.handle(event, @src());
+                    app.rebuild.start(&app.composer, ctx.now_ms);
                     ctx.refresh(@src());
                     continue;
                 }
