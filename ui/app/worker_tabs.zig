@@ -665,7 +665,7 @@ pub const Tabs = struct {
         if (self.meta[i].ctx_window <= 0 and self.meta[i].model.len > 0) {
             self.meta[i].ctx_window = worker_activity.model_window(&.{}, self.meta[i].model.get());
         }
-        if (data.name.len > 0 and self.identities[i].name_len == null) {
+        if (data.name.len > 0 and (self.identities[i].name_len orelse 0) == 0) {
             self.set_name(worker, data.name);
         }
         const plan = data.plan orelse 0;
@@ -734,7 +734,7 @@ pub const Tabs = struct {
             for (saved[0..saved_count]) |old| {
                 if (!std.mem.eql(u8, old.id.get(), entry.session)) continue;
                 self.identities[i] = old.identity;
-                if (entry.name.len > 0 and self.identities[i].name_len == null) {
+                if (entry.name.len > 0 and (self.identities[i].name_len orelse 0) == 0) {
                     self.set_name(worker, entry.name);
                 }
                 self.own_plans[i] = old.own_plan;

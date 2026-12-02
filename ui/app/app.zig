@@ -127,6 +127,8 @@ pub const Intent = union(enum) {
     held_continue,
     /// Send `/continue_at <op>` silently without modifying the composer draft.
     continue_command: Continuation.Operation,
+    /// Resend the user prompt at this row index for a failed turn without modifying the draft.
+    retry_turn: u32,
     queue_action: queue_file.Action,
     /// Interrupt the running shell line, else the running turn.
     interrupt,
@@ -616,9 +618,10 @@ pub const App = struct {
         const identity = &app.workers.identities[index];
         if (identity.display_len > 0) return identity.display[0..identity.display_len];
         const id = app.workers.session_id(index);
-        const name = if (identity.name_len) |len|
-            identity.name[0..len]
-        else if (app.find_session(id)) |session|
+        const name = if (identity.name_len) |len| blk: {
+            if (len > 0) break :blk identity.name[0..len];
+            break :blk if (app.find_session(id)) |session| app.session_title(session) else "";
+        } else if (app.find_session(id)) |session|
             app.session_title(session)
         else
             "";
@@ -3522,6 +3525,7 @@ pub const App = struct {
                     .width = center.width,
                     .column_width = app.column_width(),
                     .root = app.project_root(),
+                    .now_unix_ms = app.wall_ms,
                     .empty = if (ready) "" else app.worker_empty_text(&buffer),
                 },
             );
@@ -4826,6 +4830,7 @@ pub const App = struct {
                 .root = app.project_root(),
                 .paths = &app.paths,
                 .session = app.current(),
+                .now_unix_ms = app.wall_ms,
                 .has_dialog = center.card_row != null,
                 .workers = worker_refs_buf[0..worker_n],
                 .rail_hidden = app.client_settings.rail_hidden,
@@ -4837,6 +4842,15 @@ pub const App = struct {
             }
             if (app.view.take_open_worker()) |worker_index| app.open_worker(worker_index);
             if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
+            if (app.view.take_retry_row()) |prompt_row| {
+                if (app.current() != null and !app.turn_running() and !app.switching and
+                    !app.awaiting())
+                {
+                    app.ask(.{ .retry_turn = prompt_row });
+                    app.focus = .composer;
+                    ctx.refresh(@src());
+                }
+            }
             if (app.view.take_cite()) |body| {
                 if (try app.composer.append_cite(app.gpa, body, ctx.now_ms)) {
                     app.focus = .composer;

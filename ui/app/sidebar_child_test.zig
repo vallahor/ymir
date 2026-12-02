@@ -758,3 +758,31 @@ test "dismiss workers: a worker tooltip appears on hover but not through the men
     try s.frame();
     try T.expect(!s.shown("worker_card"));
 }
+
+// reference: src/gui/app_sidebar.odin:579, src/gui/app_tabs.odin:401-405,
+// src/gui/app_header.odin:673
+test "ellipsis: long worker row, worker tab, and session crumb truncate with ellipsis" {
+    var s = try Screen.init();
+    defer s.deinit();
+    const long_session =
+        "Very long session title that overflows the breadcrumb pill maximum width easily";
+    const long_worker =
+        "Very long worker title that overflows both the sidebar row and the center tab strip";
+    try s.app.set_sessions(&.{.{ .id = "root", .title = long_session, .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_workers(&.{.{
+        .session = "w_long",
+        .state = "running",
+        .name = long_worker,
+    }});
+    try s.frame();
+    const recorded = s.t.recorded();
+    // None of the three clipped labels draws the full raw string without an ellipsis.
+    try T.expect(std.mem.find(u8, recorded, long_worker) == null);
+    try T.expect(std.mem.find(u8, recorded, long_session) == null);
+    // The worker tab truncates at 28 codepoints with "…" (app_tabs.odin:397-405).
+    try T.expect(std.mem.find(u8, recorded, "Very long worker title that…") != null);
+    // At least one sidebar worker row and session crumb end with "…".
+    try T.expect(std.mem.find(u8, recorded, "Very long session title") != null);
+    try T.expect(std.mem.find(u8, recorded, "…\"") != null);
+}

@@ -351,6 +351,7 @@ test "ymui buttons: the sizes give the control heights and their side padding" {
     }
 }
 
+// no reference test: ymui framed button geometry (Zig-only kit; commit f705cf4e)
 test "ymui buttons: the geometry of a button with icons in pixels" {
     var probe: Probe(Pair) = try .init(pixels, .{});
     defer probe.deinit();
@@ -366,11 +367,12 @@ test "ymui buttons: the geometry of a button with icons in pixels" {
     const leading = probe.shown(command.Icon.check.glyph()).?;
     const label = probe.shown("Save").?;
     const trailing = probe.shown(command.Icon.chevron_down.glyph()).?;
-    try std.testing.expectEqual(Rect{ .x = 4, .y = 4, .width = 68, .height = 22 }, box);
-    try std.testing.expectEqual(4, leading.x - box.x);
+    // Secondary keeps 4 px of clear side padding inside its 1 px border (5 px from outer edge).
+    try std.testing.expectEqual(Rect{ .x = 4, .y = 4, .width = 70, .height = 22 }, box);
+    try std.testing.expectEqual(5, leading.x - box.x);
     try std.testing.expectEqual(2, label.x - leading.x - leading.width);
     try std.testing.expectEqual(2, trailing.x - label.x - label.width);
-    try std.testing.expectEqual(4, box.x + box.width - trailing.x - trailing.width);
+    try std.testing.expectEqual(5, box.x + box.width - trailing.x - trailing.width);
     try std.testing.expectEqual(box.center().y, leading.center().y);
     try std.testing.expectEqual(box.center().y, label.center().y);
 }

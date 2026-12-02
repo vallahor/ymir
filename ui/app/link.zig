@@ -458,7 +458,7 @@ fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8) Err
     if (app.diff.pick.recorded()) app.diff_pending = true;
     // A run's session/read finds no session; its own title names it until a live title.
     const worker = app.workers.find(id) orelse return;
-    const named = app.workers.identities[@backingInt(worker)].name_len != null;
+    const named = (app.workers.identities[@backingInt(worker)].name_len orelse 0) > 0;
     if (!named and snapshot.session.title.len > 0) {
         app.workers.set_name(worker, snapshot.session.title);
     }
@@ -613,7 +613,7 @@ fn perform_intent(
                 return err;
             };
             if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
-            app.workers.set_name(worker, read.session.title);
+            if (read.session.title.len > 0) app.workers.set_name(worker, read.session.title);
             app.workers.set_display(worker, .null);
             for (read.settings) |setting| {
                 if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
@@ -636,6 +636,16 @@ fn perform_intent(
         .continue_command => |op| if (app.current()) |id| {
             if (app.continuation.ready(app.agent_exited, app.switching)) {
                 try silent_command(client, arena, id, op.command_text());
+            }
+        },
+        .retry_turn => |prompt_row| if (app.current()) |id| {
+            if (prompt_row < app.timeline.row_count()) {
+                const row = app.timeline.row(prompt_row);
+                if (row.kind == .user_message and !row.automatic and
+                    std.mem.trim(u8, row.body, " \t\r\n").len > 0)
+                {
+                    try silent_command(client, arena, id, row.body);
+                }
             }
         },
         .queue_action => |action| try queue_link.act(app, client, arena, action),
@@ -2572,7 +2582,8 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
             .@"session.updated" => {
                 const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
                     return shown;
-                app.workers.set_name(worker, data.title orelse return shown);
+                const title = data.title orelse return shown;
+                if (title.len > 0) app.workers.set_name(worker, title);
             },
             .@"settings.updated" => {
                 const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse

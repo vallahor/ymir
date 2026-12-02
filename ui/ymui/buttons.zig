@@ -86,12 +86,14 @@ pub fn button(
     // A loading danger button keeps its normal tint. It is still disabled for input.
     const disabled_look = options.disabled or (options.loading and options.variant != .danger);
     const states = hit.states(options.on, disabled_look);
-    const resolved = try element.resolve_hover(ctx, src, id, options.variant.style(), states);
+    const style_id = options.variant.style();
+    const resolved = try element.resolve_hover(ctx, src, id, style_id, states);
     try element.styled_open(ctx, id, resolved, frame_options(ctx, .{
         .size = options.size,
         .tag = options.tag,
         .accessible_label = text,
         .width = if (options.full_width) .grow else .fit,
+        .resting_border = ctx.options.theme.style_of(style_id).border,
         .square = false,
     }));
     const icon_size = progress.icon_size_of(options.size);
@@ -213,6 +215,9 @@ const Frame = struct {
     tag: []const u8,
     accessible_label: []const u8,
     width: element.Sizing,
+    /// Resting border added to side padding in pixels so framed and frameless buttons share the
+    /// same clear inset inside their visible edge.
+    resting_border: metrics.BorderKind = .none,
     /// As wide as high, with no side padding.
     square: bool,
 };
@@ -235,6 +240,7 @@ fn frame_options(ctx: *const Context, frame: Frame) element.BoxOptions {
         .height = if (pixel) .{ .fixed = height } else .fit,
         .padding = if (pixel) .none else .xs,
         .padding_x = if (frame.square) null else padding_x,
+        .pad_border_x = if (frame.square) .none else frame.resting_border,
         .gap = .xs,
         .align_x = .center,
         .align_y = .center,
