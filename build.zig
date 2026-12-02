@@ -405,7 +405,12 @@ pub fn build(b: *std.Build) void {
         pty,
         fff_install,
     );
-    add_release(b, target, optimize, version, exe, gui_exe);
+    // A ReleaseFast ymir.exe crashes on Windows in std's ParkingMutex
+    // (.ymir/local/runs/yw_57be6cc4a13956f0/std-parking-mutex.md); a tester release can take a
+    // Debug GUI with a ReleaseFast server until a workaround lands.
+    const gui_debug = b.option(bool, "release_gui_debug", "Release: build ymir.exe in Debug " ++
+        "(the zip name ends in -debug)") orelse false;
+    add_release(b, target, optimize, version, exe, gui_exe, gui_debug);
 }
 
 /// The step that installs fff, the file finder library that ymir-server loads from beside its
@@ -454,6 +459,7 @@ fn add_release(
     version: []const u8,
     server_exe: *std.Build.Step.Compile,
     gui_exe: ?*std.Build.Step.Compile,
+    gui_debug: bool,
 ) void {
     const release_step = b.step("release", "Make the Windows release folder and zip " ++
         "(-Dtarget=ARCH-windows -Dgui -Doptimize=ReleaseFast)");
@@ -471,7 +477,11 @@ fn add_release(
         return;
     }
     const arch = @tagName(target.result.cpu.arch);
-    const name = b.fmt("ymir-{s}-windows-{s}", .{ version, arch });
+    // The GUI's root module sets the mode of its std (and so of Io.Threaded); the imported
+    // modules keep theirs.
+    if (gui_debug) gui_exe.?.root_module.optimize = .debug;
+    const suffix: []const u8 = if (gui_debug) "-debug" else "";
+    const name = b.fmt("ymir-{s}-windows-{s}{s}", .{ version, arch, suffix });
     const folder = b.fmt("release/{s}", .{name});
     const files = b.allocator.create(std.ArrayList(*std.Build.Step)) catch @panic("OOM");
     files.* = .empty;
