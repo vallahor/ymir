@@ -13,6 +13,14 @@ pub const ITEMS_MAX: u32 = std.enums.values(Item).len;
 /// A full binary tree with one panel per leaf: no operation needs more nodes.
 pub const NODES_MAX: u32 = 2 * ITEMS_MAX - 1;
 
+/// The saved layouts a user keeps, by name: "Layout 1" to "Layout 9".
+pub const LAYOUTS_MAX: u32 = 9;
+pub const LAYOUT_NAMES: [LAYOUTS_MAX][]const u8 = names: {
+    var names: [LAYOUTS_MAX][]const u8 = undefined;
+    for (&names, 1..) |*name, number| name.* = std.fmt.comptimePrint("Layout {d}", .{number});
+    break :names names;
+};
+
 pub const Index = enum(u32) {
     none = std.math.maxInt(u32),
     _,

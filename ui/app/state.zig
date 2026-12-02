@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const drafts = @import("drafts.zig");
+const dock = @import("dock.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -79,6 +80,16 @@ pub const Layout = struct {
     sidebar_hidden: bool = false,
     right_hidden: bool = false,
     rail_hidden: bool = false,
+};
+
+/// The version of the "dock" object: one of another version loads the default tree.
+pub const DOCK_VERSION: i64 = 1;
+
+/// The dock trees: the last one, restored at start, and the saved layouts by slot of
+/// `dock.LAYOUT_NAMES`. A tree that is absent or not whole is null: the default is used.
+pub const Docks = struct {
+    last: ?dock.Tree = null,
+    saved: [dock.LAYOUTS_MAX]?dock.Tree = @splat(null),
 };
 
 /// The vertical rhythm in logical pixels; scale (percent) multiplies every gap but worker_row.
@@ -205,6 +216,7 @@ pub const State = struct {
     auto_skills_project: std.array_hash_map.String(StringList) = .empty,
     /// A tab strip's order by "<strip>|<session file>": tab ids, "*id" for a pinned one.
     tab_orders: std.array_hash_map.String(StringList) = .empty,
+    docks: Docks = .{},
 
     pub fn deinit(state: *State, gpa: Allocator) void {
         inline for (.{
@@ -735,6 +747,7 @@ pub fn parse(gpa: Allocator, data: []const u8, env: Env) ParseError!State {
         }
     }
     if (try strict_object(root.get("layout"))) |object| read_layout(object, &state.layout);
+    if (object_of(root.get("dock"))) |object| state.docks = read_docks(object);
     if (try strict_object(root.get("settings"))) |object| {
         try read_settings(gpa, object, &state.settings);
     }
@@ -878,6 +891,79 @@ fn read_layout(object: ObjectMap, layout: *Layout) void {
     };
 }
 
+/// The trees of a "dock" object of DOCK_VERSION; another version, a name that is not of
+/// `dock.LAYOUT_NAMES` and a tree that is not whole give no tree.
+fn read_docks(object: ObjectMap) Docks {
+    var docks: Docks = .{};
+    const version = whole(object.get("version") orelse return docks) orelse return docks;
+    if (version != DOCK_VERSION) return docks;
+    docks.last = read_tree(object.get("tree"));
+    const saved = object_of(object.get("saved")) orelse return docks;
+    for (saved.keys(), saved.values()) |key, value| {
+        for (dock.LAYOUT_NAMES, &docks.saved) |name, *slot| {
+            if (std.mem.eql(u8, name, key)) slot.* = read_tree(value);
+        }
+    }
+    return docks;
+}
+
+/// {"root": n, "nodes": [node or null for a free node]}; the parents follow from the splits.
+fn read_tree(value: ?Value) ?dock.Tree {
+    const object = object_of(value) orelse return null;
+    const root = whole(object.get("root") orelse return null) orelse return null;
+    const nodes = object_list(object.get("nodes"));
+    if (nodes.len > dock.NODES_MAX) return null;
+    if (root < 0 or root >= nodes.len) return null;
+    var tree: dock.Tree = .{ .root = .at(@intCast(root)) };
+    for (nodes, 0..) |node, number| tree.nodes[number] = read_node(node) orelse return null;
+    for (tree.nodes, 0..) |node, number| {
+        if (node != .split) continue;
+        for ([_]dock.Index{ node.split.first, node.split.second }) |child| {
+            tree.parents[@backingInt(child)] = .at(@intCast(number));
+        }
+    }
+    return if (tree.valid()) tree else null;
+}
+
+/// {"leaf": {"items": [names], "active": slot}} or {"split": {"axis", "ratio", "first",
+/// "second"}}; null is a free node. Anything else is not a node.
+fn read_node(value: Value) ?dock.Node {
+    if (value == .null) return .free;
+    const object = object_of(value) orelse return null;
+    if (object_of(object.get("leaf"))) |leaf| {
+        const items = object_list(leaf.get("items"));
+        if (items.len == 0 or items.len > dock.ITEMS_MAX) return null;
+        var result: dock.Leaf = .{ .len = @intCast(items.len) };
+        for (items, 0..) |item, slot| {
+            result.items[slot] = enum_of(dock.Item, item) orelse return null;
+        }
+        const active = whole(leaf.get("active") orelse return null) orelse return null;
+        if (active < 0 or active >= items.len) return null;
+        result.active = @intCast(active);
+        return .{ .leaf = result };
+    }
+    const split = object_of(object.get("split")) orelse return null;
+    const axis = enum_of(dock.Axis, split.get("axis") orelse return null) orelse return null;
+    const ratio: f64 = switch (split.get("ratio") orelse return null) {
+        .float => |number| number,
+        .integer => |number| @floatFromInt(number),
+        else => return null,
+    };
+    if (!(ratio > 0 and ratio < 1)) return null;
+    var children: [2]dock.Index = undefined;
+    for (&children, [_][]const u8{ "first", "second" }) |*child, name| {
+        const number = whole(split.get(name) orelse return null) orelse return null;
+        if (number < 0 or number >= dock.NODES_MAX) return null;
+        child.* = .at(@intCast(number));
+    }
+    return .{ .split = .{
+        .axis = axis,
+        .ratio = @floatCast(ratio),
+        .first = children[0],
+        .second = children[1],
+    } };
+}
+
 fn read_settings(gpa: Allocator, object: ObjectMap, settings: *Settings) Allocator.Error!void {
     const info = @typeInfo(Settings).@"struct";
     inline for (info.field_names, info.field_types) |name, F| if (object.get(name)) |value| {
@@ -991,6 +1077,77 @@ fn write_state(
         try w.objectField(name);
         try write_map(gpa, &w, &@field(state, name));
     }
+    if (docks_kept(&state.docks)) {
+        try w.objectField("dock");
+        try write_docks(&w, &state.docks);
+    }
+    try w.endObject();
+}
+
+/// A state with no dock tree leaves the "dock" object out.
+fn docks_kept(docks: *const Docks) bool {
+    if (docks.last != null) return true;
+    for (docks.saved) |saved| {
+        if (saved != null) return true;
+    }
+    return false;
+}
+
+fn write_docks(w: *std.json.Stringify, docks: *const Docks) std.Io.Writer.Error!void {
+    try w.beginObject();
+    try w.objectField("version");
+    try w.write(DOCK_VERSION);
+    if (docks.last) |tree| {
+        try w.objectField("tree");
+        try write_tree(w, &tree);
+    }
+    try w.objectField("saved");
+    try w.beginObject();
+    for (docks.saved, dock.LAYOUT_NAMES) |saved, name| {
+        const tree = saved orelse continue;
+        try w.objectField(name);
+        try write_tree(w, &tree);
+    }
+    try w.endObject();
+    try w.endObject();
+}
+
+fn write_tree(w: *std.json.Stringify, tree: *const dock.Tree) std.Io.Writer.Error!void {
+    try w.beginObject();
+    try w.objectField("root");
+    try w.write(@backingInt(tree.root));
+    try w.objectField("nodes");
+    try w.beginArray();
+    for (tree.nodes) |node| switch (node) {
+        .free => try w.write(null),
+        .leaf => |leaf| {
+            try w.beginObject();
+            try w.objectField("leaf");
+            try w.beginObject();
+            try w.objectField("items");
+            try w.write(leaf.slice());
+            try w.objectField("active");
+            try w.write(leaf.active);
+            try w.endObject();
+            try w.endObject();
+        },
+        .split => |joint| {
+            try w.beginObject();
+            try w.objectField("split");
+            try w.beginObject();
+            try w.objectField("axis");
+            try w.write(joint.axis);
+            try w.objectField("ratio");
+            try w.write(joint.ratio);
+            try w.objectField("first");
+            try w.write(@backingInt(joint.first));
+            try w.objectField("second");
+            try w.write(@backingInt(joint.second));
+            try w.endObject();
+            try w.endObject();
+        },
+    };
+    try w.endArray();
     try w.endObject();
 }
 
