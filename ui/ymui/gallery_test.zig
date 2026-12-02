@@ -181,6 +181,7 @@ test "ymui gallery: resolved control paint in normal, hot and keyboard focus sta
 }
 
 const ChatGallery = @import("gallery_kit.zig");
+const buttons = @import("buttons.zig");
 
 test "ymui gallery chat: Add message uses standard button insets" {
     const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
@@ -203,7 +204,11 @@ test "ymui gallery chat: Add message uses standard button insets" {
         }
         const box = button orelse return error.BoxNotFound;
         const glyph = icon orelse return error.LabelNotFound;
-        const inset = ctx.metrics.gap(.md);
+        // A framed button adds its resting border to the side padding (f705cf4e), so the
+        // clear inset inside the stroke stays gap(.md).
+        const resting = ctx.options.theme.style_of(buttons.Variant.secondary.style()).border;
+        const stroke: f32 = @floatFromInt(ctx.metrics.border(resting));
+        const inset = ctx.metrics.gap(.md) + stroke;
         try std.testing.expectEqual(inset, glyph.x - box.x);
         try std.testing.expectEqual(inset, box.x + box.width - label.x - label.width);
         try std.testing.expectEqual(ctx.metrics.control_height(.medium), box.height);
