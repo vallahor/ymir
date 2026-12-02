@@ -358,6 +358,50 @@ test "session browsing: the first completed turn reads the server title" {
     try testing.expectEqual(0, s.title_count("New session"));
 }
 
+// reference: src/gui/main.odin:1216 (a settled run requests get_session_stats again).
+test "session stats: the token counters follow each completed turn" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const hello =
+        \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},
+        \\ "client":{"id":"client","level":"drive"},"capabilities":{"methods":["initialize",
+        \\ "project/sessions","session/subscribe","session/read","session/unsubscribe",
+        \\ "workers/list","session/stats"]}}
+    ;
+    try s.reply(0, hello);
+    _ = try s.client.handshake(s.arena.allocator());
+    try s.reply(0, PAGE);
+    try s.reply(1, ROSTER);
+    try s.reply(2, "{\"workers\":[]}");
+    try link.start_sessions(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    try s.open();
+    const turns = [_][]const u8{
+        \\{"session":"root","seq":8,"type":"turn.completed","data":{"status":"completed",
+        \\ "usage":{"input":1200,"output":300}}}
+        ,
+        \\{"session":"root","seq":9,"type":"turn.completed","data":{"status":"completed",
+        \\ "usage":{"input":1300,"output":400}}}
+        ,
+    };
+    const totals = [_][]const u8{
+        \\{"input":1200,"output":300,"cache_read":50,"cache_write":10,"context_window":0}
+        ,
+        \\{"input":2500,"output":700,"cache_read":90,"cache_write":20,"context_window":0}
+        ,
+    };
+    const expected = [_][4]i64{ .{ 1200, 300, 50, 10 }, .{ 2500, 700, 90, 20 } };
+    for (turns, totals, expected) |turn, total, want| {
+        try send_event(s.peer.?, turn);
+        try s.reply(0, total);
+        try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+        s.reset();
+        const status = &s.app.status;
+        const got = [4]i64{ status.input, status.output, status.cache_read, status.cache_write };
+        try testing.expectEqual(want, got);
+    }
+}
+
 // no reference test: GUI tests for Show More or paging through project/sessions.
 test "session browsing: Show More opens access to two older sessions" {
     var s: Screen = undefined;
