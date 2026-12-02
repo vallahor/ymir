@@ -125,6 +125,8 @@ pub const Window = struct {
     /// The GUI's executable path for the About page, under the home folder as ~ (`set_executable`).
     about_exe_bytes: [about_file.EXE_BYTES_MAX]u8 = undefined,
     about_exe_len: u16 = 0,
+    /// The host's built-in grammars for the About page (`set_grammars`).
+    about_grammars: about_file.Grammars = .{},
     flash_len: u8 = 0,
     revision: ?u32 = null,
     /// The open list of the page's select fields.
@@ -232,6 +234,7 @@ pub const Window = struct {
         const saved_tools_env = window.tools_env;
         const saved_exe_bytes = window.about_exe_bytes;
         const saved_exe_len = window.about_exe_len;
+        const saved_grammars = window.about_grammars;
         window.* = .{
             .search_undo = window.search_undo,
             .prices = saved_prices,
@@ -239,6 +242,7 @@ pub const Window = struct {
             .tools_env = saved_tools_env,
             .about_exe_bytes = saved_exe_bytes,
             .about_exe_len = saved_exe_len,
+            .about_grammars = saved_grammars,
         };
     }
 
@@ -254,6 +258,11 @@ pub const Window = struct {
         }
         @memcpy(window.about_exe_bytes[0..shown.len], shown);
         window.about_exe_len = @intCast(shown.len);
+    }
+
+    /// Keeps the host's built-in grammars (`server_info.grammars`) for the About page.
+    pub fn set_grammars(window: *Window, grammars: []const wire.GrammarLicence) void {
+        window.about_grammars.set(grammars);
     }
 
     fn about_exe(window: *const Window) []const u8 {
@@ -1062,7 +1071,14 @@ pub const Window = struct {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
             const extent = @max(0, ctx.metrics.size.height - sizes.header - sizes.search - reserve);
-            try about_file.draw(ctx, sizes.row, extent, window.reveal > 0, window.about_exe());
+            try about_file.draw(
+                ctx,
+                sizes.row,
+                extent,
+                window.reveal > 0,
+                window.about_exe(),
+                &window.about_grammars,
+            );
             window.reveal = 0;
             return null;
         };

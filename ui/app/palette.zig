@@ -3232,7 +3232,8 @@ test "palette: a worker's Change model picks for the worker until the next open"
     // The thinking band of the open models level is the worker's; a theme is not.
     palette.open_worker_models(worker);
     try testing.expect(palette.worker_pick(.{ .thinking = .high }) != null);
-    try testing.expectEqual(null, palette.worker_pick(.{ .setting = .{ .setting = 0, .value = 0 } }));
+    const theme: Chosen = .{ .setting = .{ .setting = 0, .value = 0 } };
+    try testing.expectEqual(null, palette.worker_pick(theme));
     // The session's model chip opens the models level for the session again.
     palette.close();
     palette.open_footer(.model);
