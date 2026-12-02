@@ -3402,7 +3402,8 @@ fn ping_turn(round: PingRound, bodies: *std.ArrayList([]u8), priced: bool) !Ping
         .kind = .manual,
         .source_url = "",
         .fetched_at = 0,
-        .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3,\"cache_write\":3.75}}",
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3," ++
+            "\"cache_write\":3.75}}",
     });
     var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
     var tmp = testing.tmpDir(.{});
