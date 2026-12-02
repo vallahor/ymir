@@ -2982,7 +2982,6 @@ pub fn run(
             break :root null;
         };
         real_connection = try .init(gpa, io, root, project_root, options.startup);
-        real_connection.create_at_start = true;
         runner.real = &real_connection;
     } else {
         if (fixture_files) {

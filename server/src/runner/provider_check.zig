@@ -159,7 +159,7 @@ pub fn custom_of(
         if (!std.mem.startsWith(u8, name, CUSTOM_PREFIX)) continue;
         if (!std.mem.endsWith(u8, name, "_URL")) continue;
         if (name.len <= CUSTOM_PREFIX.len + "_URL".len) continue;
-        if (keys.source(name) != .file) continue;
+        if (keys.source(name) == .none) continue;
         try list.append(arena, .{
             .name = try std.ascii.allocLowerString(
                 arena,
@@ -510,4 +510,26 @@ test "provider check: a test build never starts claude for its login status" {
     const missing = try claude_status(arena, io, &env);
     try testing.expect(missing.known and !missing.logged_in);
     try testing.expectEqual(runs + 1, test_refused_runs.load(.monotonic));
+}
+
+// no reference test: git grep -n 'custom_names' a0301b53d -- 'src/*_test.odin' finds none.
+test "provider check: custom_of includes shell-configured custom providers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ base, "env" });
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    try shell.put("YMIR_PROVIDER_FAKE_URL", "http://127.0.0.1:9/v1");
+    var keys: provider_keys.Keys = try .init(gpa, io, &shell, path);
+    defer keys.deinit();
+    const names = try custom_of(arena, &keys);
+    try testing.expectEqual(1, names.len);
+    try testing.expectEqualStrings("fake", names[0].name);
+    try testing.expectEqualStrings("http://127.0.0.1:9/v1", names[0].url);
 }

@@ -110,7 +110,21 @@ fn read(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []c
     while (selected.next()) |key| {
         const merged = try layers.merge(arena, &loaded.stack, @tagName(key));
         const value = try setting_value(arena, &merged);
-        if (merged.value == null and value.chain.len == 0) continue;
+        if (merged.value == null and value.chain.len == 0) {
+            if (key == .model) {
+                if (env_model(h.config.worker_env)) |model| {
+                    const encoded = try std.json.Stringify.valueAlloc(arena, model, .{});
+                    settings[count] = .{
+                        .key = "model",
+                        .value = .{ .json = encoded },
+                        .scope = .default,
+                        .chain = &.{},
+                    };
+                    count += 1;
+                }
+            }
+            continue;
+        }
         settings[count] = value;
         count += 1;
     }
@@ -240,4 +254,26 @@ fn setting_text(arena: std.mem.Allocator, key: WriteKey, text: []const u8) !?[]c
     if (try layers.write_check(arena, .project, @tagName(key), compact) != .ok)
         return error.BadValue;
     return compact;
+}
+
+fn env_model(worker_env: []const []const u8) ?[]const u8 {
+    const prefix = "YMIR_MODEL=";
+    for (worker_env) |entry| {
+        if (!std.mem.startsWith(u8, entry, prefix)) continue;
+        const value = std.mem.trim(u8, entry[prefix.len..], " \t\r\n");
+        if (value.len > 0) return value;
+    }
+    return null;
+}
+
+// no reference test: git grep -n 'YMIR_MODEL' a0301b53d -- 'src/*_test.odin' finds no draft
+// settings/read test for env model fallback.
+test "project settings: env_model reads YMIR_MODEL from worker_env" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?[]const u8, null), env_model(&.{}));
+    try testing.expectEqual(@as(?[]const u8, null), env_model(&.{"YMIR_MODEL=   "}));
+    try testing.expectEqualStrings(
+        "fake/m",
+        env_model(&.{ "OTHER=1", "YMIR_MODEL=fake/m" }).?,
+    );
 }

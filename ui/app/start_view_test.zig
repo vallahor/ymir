@@ -124,7 +124,7 @@ test "start view: Continue last and the project's recent sessions; a click opens
     try testing.expect(screen.has("\"Continue last\""));
     try testing.expect(screen.has("\"Recent sessions\""));
     try testing.expect(screen.has("\"Fix the build\""));
-    try testing.expect(screen.has("\"(empty)\""));
+    try testing.expect(screen.has("\"New session\""));
     try testing.expect(!screen.has("\"Sixth\""));
     try screen.t.click_tag(screen.ctx, "start_session_2");
     try screen.settle();
@@ -361,4 +361,28 @@ test "start view: fills tab without timeline or composer and never clips with 5 
         } } },
         app.take_intent(),
     );
+}
+
+// no reference test: git grep -n 'start_session_0' a0301b53d -- 'src/*_test.odin' finds none.
+test "start view: untitled recent session shows New session and active model hides setup banner" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const app = &screen.app;
+    app.palette.providers.loaded = true;
+    app.palette.providers.claude.known = true;
+    app.take_setting(.{
+        .key = "model",
+        .value = .{ .string = "fake/m" },
+        .scope = .default,
+    });
+    try app.set_sessions(&.{
+        .{ .id = "s_1234567890abcdef", .title = "", .status = .idle },
+    });
+    try screen.settle();
+    try testing.expect(screen.has("\"New session\""));
+    try testing.expect(!screen.has("(empty)"));
+    try testing.expect(screen.has("\"m ▾\""));
+    try testing.expect(!screen.has("Select model"));
+    try testing.expect(!screen.has("No model provider is set up yet"));
 }

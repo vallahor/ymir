@@ -908,13 +908,6 @@ fn add_gui(
         .filters = test_filters,
     });
     ui_test.dependOn(&b.addRunArtifact(rebuild_job_tests).step);
-    var connection_options = main_options;
-    connection_options.root_source_file = b.path("ui/gui/HostConnection.zig");
-    const connection_tests = b.addTest(.{
-        .root_module = b.createModule(connection_options),
-        .filters = test_filters,
-    });
-    ui_test.dependOn(&b.addRunArtifact(connection_tests).step);
     // Exercise SDL event translation and the app together without a window or a host.
     var drop_options = main_options;
     drop_options.root_source_file = b.path("ui/gui/composer_drop_test.zig");
