@@ -1943,7 +1943,10 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         .clip_x = true,
         .clip_y = true,
     });
-    if (options.project_open and view.count == 0 and ctx.metrics.unit == .pixel) {
+    // While a load runs the toolbar spins; the source's own empty text shows after it. With
+    // no load (no session yet) the panel is the session's: src/gui/app_panel.odin:192,236.
+    const empty = options.project_open and view.count == 0 and !options.loading;
+    if (empty and ctx.metrics.unit == .pixel) {
         _ = try ymui.column_begin(ctx, @src(), .{
             .width = .grow,
             .height = .grow,
