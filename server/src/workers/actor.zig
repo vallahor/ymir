@@ -54,6 +54,9 @@ comptime {
 }
 /// The deepest parent chain walked (session lookup, cancel of a tree).
 pub const DEPTH_MAX: u32 = 32;
+/// The worker levels under a session: a run at level `NEST_MAX` starts no workers. A start
+/// that a model repeats in each worker would else nest past the sidebar width.
+pub const NEST_MAX: u32 = 4;
 /// The parent prefix of a run that a session started.
 pub const SESSION_PREFIX = "sup:";
 
@@ -1286,6 +1289,19 @@ pub fn session_of(actor: *Actor, index: u32) []const u8 {
         current = actor.find(parent) orelse return "";
     }
     return "";
+}
+
+/// The level of a run that `parent` starts: 1 for a session's own run, 2 under it, ...
+/// An unknown worker parent counts as one level.
+pub fn level_under(actor: *Actor, parent: []const u8) u32 {
+    var level: u32 = 1;
+    var current = parent;
+    while (level < DEPTH_MAX) : (level += 1) {
+        if (current.len == 0 or std.mem.startsWith(u8, current, SESSION_PREFIX)) return level;
+        const index = actor.find(current) orelse return level + 1;
+        current = actor.get(index).parent;
+    }
+    return level;
 }
 
 /// The totals of every run in the tree of the session at the root of `index`; a run
