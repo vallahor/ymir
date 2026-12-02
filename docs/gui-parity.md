@@ -231,7 +231,7 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F117 | Keys | `gui/app_state`, `gui/main` | ⌘K, ⌘,, ⌘B, ⌘D, ⌘\\, ⌘F, ⌘W, ⌘O, ⌘N, ⌘⇧N, ⌘⇧[, ⌘⇧], ⌘⇧R, ⌘⇧D, ⇧Esc, Ctrl+Tab. | none | partial: `ui/app/app.zig` command_of | M |
+| F117 | Keys | `gui/app_state`, `gui/main` | ⌘K, ⌘,, ⌘B, ⌘D, ⌘\\, ⌘F, ⌘W, ⌘O, ⌘N, ⌘⇧N, ⌘⇧[, ⌘⇧], ⌘⇧R, ⌘⇧D, ⇧Esc, Ctrl+Tab. | none | partial: `ui/app/app.zig` command_of; ⌘⇧R (Rebuild & reload) and ⌘\\ (`app_input.odin:273`: the next chat width, `state.next_width`; the timeline and the composer card take `state.column_width`, 736/1152/full, `app_state.odin:326`) in take_keys. Test: `ui/app/popup_test.zig` "app key: Cmd+\\ cycles the chat width…" | M |
 | F118 | Timeline selection | `gui/app_select` [593] | Drag over messages, double click a word, triple click a paragraph, ⌘C, Esc; right click: Copy, Cite. | none | partial: row select, composer selection (`ui/app/pointer_test.zig`) | M |
 | F119 | Popups and focus | `gui/app_popups` [146], `ui/input_layers` [288], `ui/menu` [76], `ui/tooltip` [47] | One registry of menus and modals, Esc rules, keyboard in menus, tooltips, the focus ring after Tab. | none | partial: `ui/ymui/layer.zig`, `ui/ymui/focus.zig` | S |
 | F120 | Themes | `gui/app_themes`, `themes/` | Built-in themes and the user's theme files, reloaded on change. | none | partial: `ui/ymui/themes.zig` (built-in only) | S |
