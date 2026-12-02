@@ -505,10 +505,10 @@ test "settings window: About shows the build, the state folder and the licenses"
     }
 }
 
-// reference: src/gui/app_settings_nav.odin:521-527 (a heading per group, the row
-// "name · version · licence" with the repository under it, "None installed" for an empty group),
-// src/i18n/i18n.odin:2442-2444 (the texts), src/vendor/grammars/grammars.txt:4 (the odin row)
-// and src/syntax_tree/licences.odin:60-61 (its version and repository).
+// A heading per group, the row "name · version · licence" with the repository under it, "None
+// installed" for an empty group; the texts: src/i18n/i18n.odin:2442-2444, the odin row:
+// src/vendor/grammars/grammars.txt:4, its version and repository: src/syntax_tree/licences.odin:60.
+// reference: src/gui/app_settings_nav.odin:521-527
 test "settings window: About lists the host's built-in grammars with their licences" {
     const wire = @import("ymir_client").wire;
     const rows = [_]wire.GrammarLicence{.{
@@ -537,7 +537,8 @@ test "settings window: About lists the host's built-in grammars with their licen
         // The page's scroll column: the grammar rows come after the licences in it.
         const bounds = try s.rect("settings_rows");
         var seen: [expected.len]?ymui.metrics.Rect = @splat(null);
-        for (0..NAV_WHEELS_MAX) |_| {
+        // The build, state and licence rows come before the grammars: more wheel steps.
+        for (0..4 * NAV_WHEELS_MAX) |_| {
             for (s.ctx.commands.items) |cmd| {
                 if (cmd.kind != .text) continue;
                 const span = cmd.kind.text.text;
@@ -589,25 +590,43 @@ test "settings about: the About page draws the build version under the ymir titl
         const page = try s.rect("settings_content");
         const row = try s.rect("about_version");
         var title: ?ymui.metrics.Rect = null;
-        var description: ?ymui.metrics.Rect = null;
         for (s.ctx.commands.items) |cmd| {
             if (cmd.kind != .text) continue;
             const span = cmd.kind.text.text;
             const bytes = s.ctx.text.items[span.start..][0..span.len];
             if (std.mem.eql(u8, bytes, "ymir")) title = cmd.box;
-            if (std.mem.eql(u8, bytes, expected)) description = cmd.box;
         }
         const title_box = title orelse return error.TitleNotDrawn;
-        const box = description orelse return error.VersionNotDrawn;
+        // The description lines: the row's text under the title. The page column of the
+        // narrow frame wraps the description at a word, as the reference's text does.
+        var joined_buffer: [256]u8 = undefined;
+        var joined: std.ArrayList(u8) = .initBuffer(&joined_buffer);
+        var first: ?ymui.metrics.Rect = null;
+        var last: ymui.metrics.Rect = undefined;
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            const line = cmd.box;
+            if (line.y < title_box.y + title_box.height) continue;
+            if (line.y + line.height > row.y + row.height) continue;
+            if (line.x < row.x or line.x >= row.x + row.width) continue;
+            const span = cmd.kind.text.text;
+            const bytes = s.ctx.text.items[span.start..][0..span.len];
+            if (first != null) try joined.appendBounded(' ');
+            try joined.appendSliceBounded(bytes);
+            if (first == null) first = line;
+            last = line;
+        }
+        const box = first orelse return error.VersionNotDrawn;
+        try testing.expectEqualStrings(expected, joined.items);
         try testing.expect(box.width > 0 and box.height > 0);
         try testing.expect(box.x >= page.x and box.y >= page.y);
-        try testing.expect(box.y + box.height <= page.y + page.height);
+        try testing.expect(last.y + last.height <= page.y + page.height);
         // The description is under the title, at the same left edge.
-        try testing.expect(box.y >= title_box.y + title_box.height);
         try testing.expectEqual(title_box.x, box.x);
+        try testing.expectEqual(title_box.x, last.x);
         // Padding 10 above the 28-high title line, gap 3, the description, padding 10.
         try testing.expectEqual(row.y + 10 + 28 + 3, box.y);
-        try testing.expectEqual(row.y + row.height, box.y + box.height + 10);
+        try testing.expectEqual(row.y + row.height, last.y + last.height + 10);
         // The hairline: a border of the row box, at the bottom only.
         var hairline = false;
         for (s.ctx.commands.items) |cmd| {
