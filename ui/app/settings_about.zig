@@ -5,6 +5,9 @@ const builtin = @import("builtin");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
 
+/// The longest executable path that the About page keeps.
+pub const EXE_BYTES_MAX = 512;
+
 pub const GrammarLicense = struct {
     name: []const u8,
     version: []const u8,
@@ -143,14 +146,16 @@ pub fn draw_full(ctx: *ymui.Context, info: AboutInfo) ymui.context.Error!bool {
     return reveal_clicked;
 }
 
-/// The height of the "ymir" row that `draw` puts above the licences: the title line and the
-/// description line.
-pub fn version_row_height(row_height: f32) f32 {
-    return 2 * row_height;
-}
-
 /// Draws the About page: the "ymir" row with this build's version, then the component licences.
-pub fn draw(ctx: *ymui.Context, row_height: f32, rows: u16, opened: bool) ymui.context.Error!void {
+/// `extent`: the height under the page header row; `exe_shown`: the executable path, already
+/// shortened ("" shows "ymir").
+pub fn draw(
+    ctx: *ymui.Context,
+    row_height: f32,
+    extent: f32,
+    opened: bool,
+    exe_shown: []const u8,
+) ymui.context.Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
         .height = .{ .fixed = row_height },
@@ -162,25 +167,25 @@ pub fn draw(ctx: *ymui.Context, row_height: f32, rows: u16, opened: bool) ymui.c
     _ = try ymui.label(ctx, @src(), "Component licenses", .{ .color = .muted });
     ymui.row_end(ctx);
 
-    // The "ymir" row of the reference: the title in the UI font and text color, the
-    // description under it in the small font and the dim (muted) color.
-    // reference: src/gui/app_settings_nav.odin:508, src/gui/app_settings.odin:80,88.
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "about_version",
-        .width = .grow,
-        .height = .{ .fixed = version_row_height(row_height) },
-        .padding_x = .sm,
-        .gap = .xs,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), "ymir", .{ .wrap = .none });
+    // The "ymir" row of the reference, drawn by the settings row (padding, gap, hairline),
+    // with its own height from its content; the inset keeps it at the edge of the header.
+    // reference: src/gui/app_settings_nav.odin:508.
+    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding_x = .sm });
     var build_buf: [384]u8 = undefined;
-    _ = try ymui.label(ctx, @src(), build_description(&build_buf, .{}), .{
-        .role = .small,
-        .color = .muted,
-        .wrap = .none,
+    const row = try controls.settings_row_begin(ctx, @src(), .{
+        .tag = "about_version",
+        .title = "ymir",
+        .description = build_description(&build_buf, .{ .exe_path = exe_shown }),
     });
+    controls.settings_row_end(ctx);
     ymui.column_end(ctx);
+    // The list takes the rest; the row's height comes from the last layout.
+    const version_height = if (ctx.box_of(row.id)) |box| box.height else estimate: {
+        ctx.refresh(@src());
+        break :estimate 2 * row_height;
+    };
+    const room = @max(0, extent - version_height);
+    const rows: u16 = @intFromFloat(@min(65535, @max(1, @floor(room / row_height))));
 
     const list = try ymui.scroll.scroll_list_begin(ctx, @src(), CREDITS.len, .{
         .tag = "about_credits",
