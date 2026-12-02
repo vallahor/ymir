@@ -1078,6 +1078,10 @@ fn install_gui(
     const main = b.createModule(gui_install.main_options);
     main.linkLibrary(gui_install.sdl.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
+    // The app runs on the main thread. Windows paths make its Debug frames larger than the
+    // 16 MiB default stack (`std.fs.max_path_bytes` is about 96 KiB there): a stack overflow
+    // at start.
+    if (exe.rootModuleTarget().os.tag == .windows) exe.stack_size = GUI_WINDOWS_STACK_BYTES;
     gui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     // ymir starts the ymir-server beside it, and that server loads fff beside it.
     gui_step.dependOn(&b.addInstallArtifact(server_exe, .{}).step);
@@ -1143,6 +1147,9 @@ fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.Resolve
 
 /// The licences of the theme palettes (ui/ymui/themes.zig), in licenses/: both front ends
 /// install them. tools/release.lua lists them too.
+/// The main thread stack of the GUI on Windows (reserved; Windows commits it on use).
+const GUI_WINDOWS_STACK_BYTES = 64 << 20;
+
 const THEME_LICENSES = [_][]const u8{
     "catppuccin-palette-LICENSE",
     "rose-pine-neovim-LICENSE",
