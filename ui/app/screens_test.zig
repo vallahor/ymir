@@ -665,12 +665,13 @@ test "empty center panel: hint and tab underline at both scales" {
         _ = try t.settle(ctx, &app);
         const theme = &ctx.options.theme;
         theme.colors.set(.pane_border, theme.rgba(.border));
-        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
-        const track = try box_of(ctx, "timeline");
+        const start_frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const view = try box_of(ctx, "start_view");
         const strip = try box_of(ctx, "center_tabs");
         const tab = try box_of(ctx, "main_tab");
         const line = try box_of(ctx, "active_tab_line");
-        try testing.expectEqual(strip.y + strip.height, track.y);
+        try testing.expectEqual(strip.y + strip.height, view.y);
+        try testing.expect(view.height > 400);
         try testing.expectEqual(tab.x, line.x);
         try testing.expectEqual(tab.width, line.width);
         try testing.expectEqual(tab.y + tab.height, line.y + line.height);
@@ -678,11 +679,48 @@ test "empty center panel: hint and tab underline at both scales" {
         try testing.expect(line.width < strip.width);
         try testing.expectEqual(null, app.current());
         try testing.expectEqual(app_file.Intent.none, app.take_intent());
+        try testing.expect(ctx.find_tag("timeline") == null);
+        try testing.expect(ctx.find_tag("composer_area") == null);
         try testing.expect(ctx.find_tag("prompt_card") == null);
-        try testing.expect(ctx.find_tag("start_view") != null);
+        try testing.expect(ctx.find_tag("status_more") == null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "Send a prompt to start") == null);
         try testing.expect(std.mem.find(u8, t.recorded(), "Select model") != null);
-        try expect_empty_panel_ink(&frame, theme, track, line);
+        try expect_tab_underline_ink(&start_frame, theme, view, line);
+
+        // An open session with an empty timeline still draws the centered hint and underline.
+        try app.set_sessions(&.{.{ .id = "s_empty", .title = "Empty", .status = .idle }});
+        try app.set_current("s_empty");
+        _ = try t.settle(ctx, &app);
+        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const track = try box_of(ctx, "timeline");
+        const session_line = try box_of(ctx, "active_tab_line");
+        try testing.expectEqual(strip.y + strip.height, track.y);
+        try expect_empty_panel_ink(&frame, theme, track, session_line);
     }
+}
+
+fn expect_tab_underline_ink(
+    frame: *const ymui.command.Frame,
+    theme: *const ymui.command.Theme,
+    body: ymui.metrics.Rect,
+    line: ymui.metrics.Rect,
+) !void {
+    var lines: u32 = 0;
+    for (frame.commands) |command| switch (command.kind) {
+        .rectangle => |fill| {
+            if (command.box.y != line.y or command.box.height != line.height) continue;
+            if (!std.meta.eql(fill.color, theme.rgba(.accent))) continue;
+            try testing.expectEqual(line, command.box);
+            lines += 1;
+        },
+        .border => |border| {
+            if (command.box.y == body.y and command.box.width == body.width) {
+                try testing.expectEqual(0, border.width.top);
+            }
+        },
+        else => {},
+    };
+    try testing.expectEqual(1, lines);
 }
 
 fn expect_empty_panel_ink(
