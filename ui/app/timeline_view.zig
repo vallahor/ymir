@@ -3433,11 +3433,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
         } else {
             const step = ymui.anim_step(ctx, @src());
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .height = .{ .fixed = ctx.metrics.line },
-                .gap = .sm,
-                .align_y = .center,
-            });
+            // The row is as high as the one-line label, so the dot centers on the text line.
+            _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
             try working_dot(ctx, step);
             try shimmer_label(ctx, caption, step);
             ymui.row_end(ctx);

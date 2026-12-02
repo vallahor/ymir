@@ -1498,6 +1498,8 @@ test "composer: the drafts keep their count and byte limits; the oldest go" {
     try testing.expectEqual(TEXT_BYTES_MAX, composer.len);
 }
 
+// reference: src/gui/main.odin:908-910 (a busy Queue send adds a queue row and empties the
+// composer: compose_accepted, src/gui/app_history.odin:144; no composer notice)
 test "composer: a sent text empties the box; a refused one stays with its reason" {
     const gpa = testing.allocator;
     var composer: Composer = .{};
@@ -1513,7 +1515,8 @@ test "composer: a sent text empties the box; a refused one stays with its reason
     try testing.expectEqual(NoticeLevel.failure, composer.notice_level);
     composer.sent(true);
     try testing.expectEqualStrings("", composer.text());
-    try testing.expectEqual(NoticeLevel.info, composer.notice_level);
+    try testing.expectEqual(0, composer.notice_len);
+    composer.set_notice(.failure, "{s}", .{"stale"});
     composer.sent(false);
     try testing.expectEqual(0, composer.notice_len);
     // A history entry sent: the user's own text comes back.
