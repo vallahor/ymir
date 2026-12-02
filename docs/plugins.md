@@ -83,8 +83,10 @@ and its `ymir.json` texts and the strings in them are at most 65 MiB, not 1 MiB.
 1. **Package.** A package is a folder with `plugin.json` at its root:
    `{"id","version","contract":1,"experimental":true,"runtime":"lua"|"native","entry","modules","roles"}`.
    `modules` is for Lua only. A manifest with an unknown field is refused. Every path stays inside the package; a
-   symbolic link in a path is refused (`server/src/plugin/package.zig:check_path`). On Windows, packages do not
-   load yet: the server refuses them.
+   symbolic link in a path is refused (`server/src/plugin/package.zig:open_inside`). On Windows, a junction or
+   another reparse point is refused too, and so are reserved device names (`CON`, `NUL`, `COM1`...), names that
+   end with a dot or a space, 8.3 short names and two paths that differ only in letter case. A native library
+   loads from its full path in the store; the loader searches only its folder and System32.
 2. **Install, trust and enable.** A package runs only after the user trusts and enables it for the working tree.
    Opening a repository never runs its plugin files (`server/src/plugin/host.zig`).
    - `ymir-server plugin install DIR` copies the manifest, entry and modules. New native packages
