@@ -153,7 +153,8 @@ test "net panel: launcher opens Nets, lists runs, filters states and draws graph
     try s.click("surf_plus");
     try testing.expect(s.ctx.find_tag("view_nets") != null);
     try s.click("view_nets");
-    try testing.expectEqual(.nets, s.app.diff.surface);
+    try testing.expect(s.app.dock.contains(.nets));
+    try testing.expectEqual(.nets, s.app.dock.leaf(s.app.dock.find(.nets).leaf).?.shown());
     try testing.expectEqual(net_panel.Wanted{ .list = null }, s.app.nets.take_wanted().?);
 
     try s.app.nets.apply_list(.{ .runs = &.{
