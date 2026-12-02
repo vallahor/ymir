@@ -2202,9 +2202,10 @@ fn pool_call(
 }
 
 /// The Plugins page's call, always for the project (consent is per working tree, not per
-/// session): the list, or an install, trust, enable or disable. The reply is the new list; a
-/// refusal shows its reason. A change asks Providers for its list again: an enabled provider
-/// plugin adds its row.
+/// session): the list, or an install, trust, enable or disable. A trust, enable or disable
+/// takes the page's scope ("All projects" is `global`); an install has none. The reply is the
+/// new list; a refusal shows its reason. A change asks Providers for its list again: an
+/// enabled provider plugin adds its row.
 fn plugin_call(
     app: *App,
     client: *Client,
@@ -2231,6 +2232,10 @@ fn plugin_call(
             .plugin = try arena.dupe(u8, plugin),
             .project = project_id,
             .root = root,
+            .scope = switch (call) {
+                .list, .install => .project,
+                .trust, .enable, .disable => page.scope,
+            },
         };
         break :set client.call(arena, .@"x-ymir/plugin/set", params);
     } else client.call(arena, .@"x-ymir/plugin/inspect", .{
