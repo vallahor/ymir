@@ -887,12 +887,16 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     try testing.expectEqual(1, app.active_worker_tab());
     app.activate_worker_tab(null);
     try testing.expectEqual(null, app.active_worker_tab());
+    // Leaving the unpinned w_a tab closes it (user decision 2026-12-02).
+    try testing.expectEqual(1, app.worker_tab_count());
     app.activate_worker_tab(0);
     try testing.expect(!app.workers.load(&.{ snap.workers[1], snap.workers[0] }));
     try testing.expect(app.worker_tab_pinned(0));
     try testing.expectEqualStrings("w_b", app.worker_tab_id(app.active_worker_tab().?));
     app.close_worker_tab(0);
     try testing.expectEqual(null, app.active_worker_tab());
+    try testing.expectEqual(0, app.worker_tab_count());
+    app.open_worker(1);
     try testing.expectEqualStrings("w_a", app.worker_tab_id(0));
     try testing.expectEqualStrings("Unnamed worker", app.worker_tab_label(0));
     try app.set_current("s_2");
@@ -936,7 +940,8 @@ test "worker tabs: the bar changes ends without changing content and Back restor
     try t.click_tag(ctx, "worker_bar_back");
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(null, app.active_worker_tab());
-    try testing.expectEqual(1, app.worker_tab_count());
+    // Back closes the unpinned tab (user decision 2026-12-02).
+    try testing.expectEqual(0, app.worker_tab_count());
     try testing.expect(ctx.find_tag("prompt") != null);
 }
 

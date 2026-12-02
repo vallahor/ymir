@@ -1015,6 +1015,8 @@ pub const CenterTab = struct {
     tag: []const u8,
     label: []const u8,
     worker: bool = false,
+    /// A worker tab's role icon (a supervisor's diamond); null: none.
+    role_icon: ?Icon = null,
     pinned: bool = false,
     icon_color: ColorToken = .muted,
     active: bool,
@@ -1068,9 +1070,9 @@ pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) 
         .align_y = .center,
     });
     try space(ctx, @src(), sizes.tab_pad);
-    if (tab.worker) {
-        _ = try ymui.label(ctx, @src(), Icon.square.glyph(), .{
-            .icon = .square,
+    if (tab.role_icon) |role_icon| {
+        _ = try ymui.label(ctx, @src(), role_icon.glyph(), .{
+            .icon = role_icon,
             .color = tab.icon_color,
         });
         try space(ctx, @src(), sizes.tab_gap);
@@ -1207,6 +1209,7 @@ pub fn main_strip(
             .label = worker_tab_caption(app.worker_tab_label(worker), &label_buf),
             .active = active == worker,
             .worker = true,
+            .role_icon = app.workers.role_icon(worker),
             .icon_color = app.workers.icon_color(worker),
             .pinned = app.worker_tab_pinned(worker),
         });
