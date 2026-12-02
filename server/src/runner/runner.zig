@@ -127,6 +127,8 @@ state_root: []u8,
 /// The project id from `<root>/.ymir/local/project.json`; empty when the project has none.
 project_id: []u8,
 settings_files: files.Files,
+/// `Options.state_db_named`.
+state_db_named: bool,
 /// Copies of `Options.checks_files`, in `settings_arena`.
 checks_files: []const []const u8 = &.{},
 /// The invocation grant, reported in session/read while this runner lives.
@@ -550,7 +552,27 @@ pub const Options = struct {
     /// The `net_allow` hosts of the shared settings file that the user accepted with the
     /// trust; null: every host. Not read while the tree is untrusted.
     trust_hosts: ?[]const []const u8 = null,
+    /// YMIR_STATE_DB names the user's ymir.db (`names_state_db`); false: settings/write
+    /// refuses the global scope.
+    state_db_named: bool = true,
 };
+
+/// The refusal of a global settings/write when YMIR_STATE_DB names no ymir.db.
+/// Reference: src/runner/settings.odin:299 (`global_write`).
+pub const NO_STATE_DB = "no global settings here: the runner knows no ymir.db (YMIR_STATE_DB)";
+
+/// Whether `value` (YMIR_STATE_DB, else its old name YMIR_VAULT) is a JSON object with a
+/// nonempty `db` string. Reference: src/runner/settings.odin:54-61 (`state_db_path`).
+pub fn names_state_db(arena: std.mem.Allocator, value: []const u8) error{OutOfMemory}!bool {
+    const Env = struct { db: []const u8 = "" };
+    const parsed = std.json.parseFromSliceLeaky(Env, arena, value, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return parsed.db.len > 0;
+}
 
 /// `command` run in `folder` first: the line ends with 126 when the folder is gone.
 fn in_folder(arena: std.mem.Allocator, folder: []const u8, command: []const u8) ![]const u8 {
@@ -810,6 +832,7 @@ pub fn open(
         .home = &.{},
         .project_id = project_id,
         .settings_files = .{},
+        .state_db_named = options.state_db_named,
         .settings_arena = .init(gpa),
         .settings = undefined,
         .settings_set_arena = .init(gpa),
@@ -8126,6 +8149,12 @@ fn store_settings(
     pairs: []const files.Pair,
     author: protocol.Author,
 ) !Stored {
+    // The key checks came first (settings_write); the reference refuses here, before any
+    // write (src/runner/settings.odin:281-282).
+    if (scope == .global and !runner.state_db_named) return .{ .refused = .{
+        .kind = .unsupported,
+        .text = NO_STATE_DB,
+    } };
     const layer = write_layer(scope);
     var has_mode = false;
     for (pairs) |pair| {

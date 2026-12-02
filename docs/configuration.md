@@ -13,7 +13,10 @@ A setting comes from the most specific layer that sets it, in this order (the la
 
 1. **default**: the value in the table below.
 2. **global**: `~/.ymir/settings.json`. On Windows: `%USERPROFILE%\.ymir\settings.json`. With
-   `--state DIR` or `YMIR_STATE_DIR`: `DIR/settings.json`.
+   `--state DIR` or `YMIR_STATE_DIR`: `DIR/settings.json`. A session writes this file only
+   when its environment has `YMIR_STATE_DB` (`{"db":"<state>/ymir.db"}`), which the host gives
+   each runner and worker; else `settings/write` refuses the global scope with "no global
+   settings here: the runner knows no ymir.db (YMIR_STATE_DB)".
 3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It only
    narrows security: `mode`, `sandbox_level`, `sandbox_net` and `sandbox_bash` apply only when
    they are not wider than the layers below, `sandbox` applies only as `"on"`, and `policy` keeps only its deny and

@@ -2726,6 +2726,56 @@ test "runner: settings/schema lists every key of the table with its type, scopes
     try testing.expect(count(out, "{\"key\":\"codemode_preferred\",\"type\":\"boolean\",") == 1);
 }
 
+// reference: src/runner/settings.odin:54 (state_db_path: the env's "db", "" when not JSON)
+test "runner: YMIR_STATE_DB names a ymir.db only as an object with a db string" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try testing.expect(try Runner.names_state_db(arena, "{\"db\":\"/s/ymir.db\",\"at\":1}"));
+    try testing.expect(!try Runner.names_state_db(arena, ""));
+    try testing.expect(!try Runner.names_state_db(arena, "/s/ymir.db"));
+    try testing.expect(!try Runner.names_state_db(arena, "{\"db\":\"\"}"));
+    try testing.expect(!try Runner.names_state_db(arena, "{\"keep\":3}"));
+}
+
+// A key check comes first; then a runner that knows no ymir.db refuses a global write.
+// no reference test: git grep -n "no global settings" a0301b53d -- src (the text only:
+// src/runner/settings.odin:299; the probe of the reference binary gives these bytes)
+test "runner: a global write without YMIR_STATE_DB is refused after the key checks" {
+    const gpa = testing.allocator;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| gpa.free(name);
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .global = names[0], .session = names[1] };
+    options.state_db_named = false;
+    var runner = try Runner.open(gpa, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const refused = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":3,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"global","values":{"model":"a/b"}}}
+    );
+    defer gpa.free(refused);
+    try testing.expectEqual(1, count(refused, "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":" ++
+        "{\"code\":-32004,\"message\":\"no global settings here: the runner knows no " ++
+        "ymir.db (YMIR_STATE_DB)\",\"data\":{\"kind\":\"unsupported\"}}}"));
+    try testing.expectEqual(0, count(refused, "settings.updated"));
+    try testing.expect(layer_value(&runner, .global, "model") == null);
+    const bad = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":4,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"global","values":{"thinking":"turbo"}}}
+    );
+    defer gpa.free(bad);
+    try testing.expectEqual(1, count(bad, "\"code\":-32602"));
+    const session_write = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":5,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"session","values":{"thinking":"max"}}}
+    );
+    defer gpa.free(session_write);
+    try testing.expectEqual(1, count(session_write, "\"id\":5,\"result\":"));
+}
+
 test "runner: Settings keys write and reset through the existing scopes" {
     const layers = @import("../settings/layers.zig");
     const gpa = testing.allocator;
