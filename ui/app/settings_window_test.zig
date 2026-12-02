@@ -438,6 +438,42 @@ test "settings window: About shows the bundled GUI component licenses" {
     }
 }
 
+// reference: src/gui/app_settings_nav.odin:508 (the "ymir" row: path · version · build · compiler)
+test "settings about: the About page draws the build version under the ymir title" {
+    const builtin = @import("builtin");
+    const mode = if (builtin.mode == .debug) "debug" else "release";
+    const version = @import("ymir_client").client.VERSION;
+    const expected = "ymir · " ++ version ++ " · " ++ mode ++ " · Zig " ++
+        builtin.zig_version_string;
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+        s.renderer.frame_metrics = metrics;
+        try s.settle();
+        try s.nav("about");
+        const page = try s.rect("settings_content");
+        var title: ?ymui.metrics.Rect = null;
+        var description: ?ymui.metrics.Rect = null;
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            const span = cmd.kind.text.text;
+            const bytes = s.ctx.text.items[span.start..][0..span.len];
+            if (std.mem.eql(u8, bytes, "ymir")) title = cmd.box;
+            if (std.mem.eql(u8, bytes, expected)) description = cmd.box;
+        }
+        const title_box = title orelse return error.TitleNotDrawn;
+        const box = description orelse return error.VersionNotDrawn;
+        try testing.expect(box.width > 0 and box.height > 0);
+        try testing.expect(box.x >= page.x and box.y >= page.y);
+        try testing.expect(box.y + box.height <= page.y + page.height);
+        // The description is under the title, at the same left edge.
+        try testing.expect(box.y >= title_box.y + title_box.height);
+        try testing.expectEqual(title_box.x, box.x);
+        try s.nav("general");
+    }
+}
+
 test "settings window: a sparse schema keeps every page; a page with no rows says so" {
     var s: Screen = undefined;
     try s.init();
