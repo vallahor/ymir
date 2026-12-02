@@ -57,6 +57,7 @@ const ask = @import("ask.zig");
 const turn_card = @import("turn_card.zig");
 const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
+const timeline_rail = @import("timeline_rail.zig");
 const mention_chips = @import("mention_chips.zig");
 const ctx_menu = @import("ctx_menu.zig");
 const builtin = @import("builtin");
@@ -474,6 +475,10 @@ pub const View = struct {
     unseen_since_s: i64 = 0,
     unseen_reveal: bool = false,
     loaded_seen_checked: bool = false,
+    /// The minimap rail at the left of the column (`timeline_rail.zig`).
+    rail: timeline_rail.Rail = .{},
+    /// The row that a click on the rail brings to the top in the next frame.
+    rail_go: ?u32 = null,
     /// Per-session last-seen row counts persisted across `reset()` so background updates show
     /// the "New since" divider upon returning to a session.
     session_seen: std.ArrayList(SessionSeen) = .empty,
@@ -829,6 +834,7 @@ pub const View = struct {
         view.user_folds.deinit(gpa);
         view.notice_open.deinit(gpa);
         view.session_seen.deinit(gpa);
+        view.rail.users.deinit(gpa);
         view.fence_wrap.deinit(gpa);
         view.code_scrolls.deinit(gpa);
         view.output_scrolls.deinit(gpa);
@@ -884,6 +890,8 @@ pub const View = struct {
         view.goto_pending = null;
         view.pulse = null;
         view.goto_target = null;
+        view.rail.reset();
+        view.rail_go = null;
         view.forget();
     }
 
@@ -2811,6 +2819,8 @@ pub const DrawOptions = struct {
     wrap_lines: bool = false,
     /// Optional worker lookup for delegate refs and tool header worker links.
     workers: []const WorkerRef = &.{},
+    /// The user turned the minimap rail off (Settings, Outline).
+    rail_hidden: bool = false,
 };
 
 const Band = struct {
@@ -3067,7 +3077,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.metrics.line;
     const full_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
     var row_budget = full_budget;
-    _ = try ymui.column_begin(ctx, @src(), .{
+    const outer = try ymui.column_begin(ctx, @src(), .{
         .width = .grow,
         .align_x = .center,
         .height = .{ .fixed = outer_height },
@@ -3180,7 +3190,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     const finding = view.find.shown;
     const goto_force = view.goto_pending != null;
-    const unseen_jump: ?u32 = if (view.unseen_reveal) blk: {
+    // reference: src/gui/app_layout.odin:984-990 (a rail click puts its message at the top)
+    const rail_jump: ?u32 = if (view.rail_go) |rail_row| blk: {
+        view.rail_go = null;
+        if (rail_row + 1 < view.line_starts.items.len) {
+            view.away = true;
+            view.cursor = null;
+            break :blk @min(view.line_starts.items[rail_row], count - 1);
+        }
+        break :blk null;
+    } else null;
+    const unseen_line: ?u32 = if (view.unseen_reveal) blk: {
         view.unseen_reveal = false;
         if (view.unseen_at) |unseen_idx| {
             const u_row = unseen_idx - 1;
@@ -3191,6 +3211,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         break :blk null;
     } else null;
+    const unseen_jump = unseen_line orelse rail_jump;
     const resize_top: ?u32 = if (pre_resize) |anc| blk: {
         if (anc.row >= view.rows.items.len or anc.row + 1 >= view.line_starts.items.len) {
             break :blk null;
@@ -3626,6 +3647,26 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     if (sideways != 0) view.wheel_sideways(sideways);
     ymui.scroll.scroll_list_end(ctx);
+    if (!cells) {
+        const area = if (ctx.target_of(outer)) |target| target.box else null;
+        const list = if (ctx.target_of(window.id)) |target| target.box else null;
+        if (area != null and list != null and message_count > 0) {
+            const top_line = @min(window.first, message_count - 1);
+            const last_line = if (end > window.first) end - 1 else message_count - 1;
+            const picked = try timeline_rail.draw(&view.rail, gpa, ctx, .{
+                .timeline = timeline,
+                .area = area.?,
+                .left = list.?.x,
+                .first_row = view.line_at(top_line).row,
+                .last_row = view.line_at(last_line).row,
+                .hidden = options.rail_hidden,
+            });
+            if (picked) |row| {
+                view.rail_go = row;
+                ctx.refresh(@src());
+            }
+        } else view.rail.reset();
+    } else view.rail.reset();
     view.last_first = window.first;
     view.last_list = window.id;
     if (!cells and !view.ctx_menu.open and view.selection.is_citable(timeline)) {

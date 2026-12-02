@@ -1998,6 +1998,7 @@ test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed sc
     try testing.expect(view.tool_out_full(0));
     try testing.expect(view.out_wraps(0, true));
     try testing.expect(!view.out_wraps(0, false));
+
     view.output_wrap_set.set(0);
     view.output_wrap.setValue(0, false);
     try testing.expect(!view.out_wraps(0, true));
@@ -2089,4 +2090,113 @@ test "timeline view: unwrapped code block clips overflow until wrap toggle is cl
     try click(&f, try Testing.center_of(f.ctx, "wrap_fence"));
     const wrapped = try f.record();
     try testing.expect(std.mem.find(u8, wrapped, "LASTWORD") != null);
+}
+
+/// A 1000 px wide frame of `turns` turns: a user message "Question <n>" and a reply
+/// "Answer <n>". The column is 704 px wide, so 148 px of room stay at its left.
+fn rail_frame(turns: u32, reply_lines: u32) !MarkdownFrame {
+    var f: MarkdownFrame = .{
+        .ctx = try Context.create(gpa, .{}),
+        .renderer = .init(gpa, .pixels(.{ .width = 1000, .height = 480 }, 1)),
+    };
+    errdefer f.deinit();
+    const arena = f.arena.allocator();
+    var items: std.ArrayList(u8) = .empty;
+    var reply: std.ArrayList(u8) = .empty;
+    for (0..reply_lines) |line| try reply.print(arena, "\\n\\nmore {d}", .{line});
+    for (1..turns + 1) |n| {
+        if (n > 1) try items.append(arena, ',');
+        try items.print(arena, "{{\"id\":\"u{d}\",\"kind\":\"user_message\"," ++
+            "\"status\":\"completed\",\"data\":{{\"text\":\"Question {d}\"}}}}," ++
+            "{{\"id\":\"a{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":\"Answer {d}{s}\"}}}}", .{ n, n, n, n, reply.items });
+    }
+    const json = try arena.print("{{\"snapshot_seq\":1," ++
+        "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+        "\"items\":[{s}]}}", .{items.items});
+    try f.load(json);
+    return f;
+}
+
+/// The recorded rectangles with `tag`, in order.
+fn tagged_lines(output: []const u8, tag: []const u8, out: [][]const u8) usize {
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "rectangle ")) continue;
+        if (!std.mem.endsWith(u8, line, tag)) continue;
+        if (count < out.len) out[count] = line;
+        count += 1;
+    }
+    return count;
+}
+
+// reference: src/gui/app_rail.odin:64-78 (one strip per non-empty user message, at least
+// rail.MIN_ITEMS, box RAIL_LEFT from the timeline's left and centred, (n - 1) * RAIL_SPACING
+// high) and 152-171 (2 px strips, idle width RAIL_STRIP_W * rail.scale_of(-1)), rail.odin:46-49
+test "timeline rail: one strip per user message, centred at the timeline's left" {
+    var f = try rail_frame(3, 0);
+    defer f.deinit();
+    _ = try f.record();
+    const output = try f.record();
+    var lines: [8][]const u8 = undefined;
+    try testing.expectEqual(3, tagged_lines(output, "tag=rail_strip", &lines));
+    // h = 2 * 8 = 16, box.y = round((480 - 16) / 2) = 232, strip j at round(232 + j * 8 - 1).
+    try testing.expect(std.mem.startsWith(u8, lines[0], "rectangle 12,231 7.992x2 "));
+    try testing.expect(std.mem.startsWith(u8, lines[1], "rectangle 12,239 7.992x2 "));
+    try testing.expect(std.mem.startsWith(u8, lines[2], "rectangle 12,247 7.992x2 "));
+
+    var one = try rail_frame(1, 0);
+    defer one.deinit();
+    _ = try one.record();
+    try testing.expectEqual(0, tagged_lines(try one.record(), "tag=rail_strip", &lines));
+}
+
+// reference: src/gui/app_rail.odin:82-89 (the pointer picks the message), 146-157 (the
+// active strip full width), 220-271 (the card: prompt, then the reply, RAIL_CARD_X right of
+// the box, RAIL_CARD_W wide, top-aligned on the first strip)
+test "timeline rail: the strip under the pointer widens and shows its prompt and reply" {
+    var f = try rail_frame(3, 0);
+    defer f.deinit();
+    _ = try f.record();
+    _ = try f.record();
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 232 } } });
+    _ = try f.record();
+    const output = try f.record();
+    var lines: [8][]const u8 = undefined;
+    try testing.expectEqual(3, tagged_lines(output, "tag=rail_strip", &lines));
+    try testing.expect(std.mem.startsWith(u8, lines[0], "rectangle 12,231 24x2 "));
+    try testing.expect(std.mem.startsWith(u8, lines[1], "rectangle 12,239 16.008x2 "));
+    // The card: 2 * 12 padding + a 20 px prompt line + 4 + one 20 px reply line = 68.
+    try testing.expectEqual(1, tagged_lines(output, "tag=rail_card", &lines));
+    try testing.expect(std.mem.startsWith(u8, lines[0], "rectangle 44,232 320x68 "));
+    const card = output[std.mem.find(u8, output, "tag=rail_card").?..];
+    try testing.expect(std.mem.find(u8, card, "\"Question 1\"") != null);
+    try testing.expect(std.mem.find(u8, card, "\"Answer 1\"") != null);
+}
+
+// reference: src/gui/app_rail.odin:91-95 (a click on the strips scrolls to the message) and
+// 181-185 (`rail_go`), app_layout.odin:986 (the message goes under the view's top)
+test "timeline rail: a click on the first strip brings the first prompt to the top" {
+    var f = try rail_frame(12, 6);
+    defer f.deinit();
+    _ = try f.record();
+    const before = try f.record();
+    try testing.expect(std.mem.find(u8, before, "\"Question 1\"") == null);
+    // 12 strips: h = 11 * 8 = 88, box.y = round((480 - 88) / 2) = 196.
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 196 } } });
+    _ = try f.record();
+    try testing.expect(f.view.rail.active == 1);
+    try click(&f, .{ .x = 20, .y = 196 });
+    try testing.expect(f.view.rail_go != null or f.view.away);
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 600, .y = 470 } } });
+    _ = try f.record();
+    const after = try f.record();
+    const at = std.mem.find(u8, after, "\"Question 1\"") orelse return error.TextNotShown;
+    const line_start = std.mem.findLast(u8, after[0..at], "\n").? + 1;
+    var parts = std.mem.splitAny(u8, after[line_start..at], " ,");
+    _ = parts.next();
+    _ = parts.next();
+    const y = try std.fmt.parseFloat(f32, parts.next().?);
+    try testing.expect(y < 60);
 }
