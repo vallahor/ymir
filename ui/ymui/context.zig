@@ -341,7 +341,10 @@ pub const Context = struct {
         assert(options.depth_max > 0);
         const ctx = try gpa.create(Context);
         errdefer gpa.destroy(ctx);
-        const clay_memory = try gpa.alignedAlloc(u8, .@"64", clay.Clay_MinMemorySize());
+        // A clip record for each element of the last frame and of this one.
+        const clips_max: i32 = @intCast(2 * options.elements_max);
+        const clay_bytes = clay.Clay_MinMemorySize() + clay.ymui_clay_clips_bytes(clips_max);
+        const clay_memory = try gpa.alignedAlloc(u8, .@"64", clay_bytes);
         errdefer gpa.free(clay_memory);
         var events: std.ArrayList(Event) = try .initCapacity(gpa, options.events_max);
         errdefer events.deinit(gpa);
@@ -390,6 +393,7 @@ pub const Context = struct {
             .error_handler_function = on_clay_error,
             .user_data = ctx,
         }) orelse return error.OutOfMemory;
+        if (!clay.ymui_clay_clips_capacity(clips_max)) return error.OutOfMemory;
         // Clay makes the new context current; the caller's current one stays.
         if (previous != null) clay.Clay_SetCurrentContext(previous);
         ctx.* = .{
