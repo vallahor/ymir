@@ -87,8 +87,9 @@ pub const BLOCK_LINES_COLLAPSED: u32 = 8;
 pub const PATCH_LINES_COLLAPSED: u32 = 24;
 /// The parts of one code line; the rest of the line is one plain part.
 pub const CODE_PARTS_MAX: u32 = 64;
-/// The inline parts of one markdown line; the rest of the line is one plain part.
-pub const INLINE_SPANS_MAX: u32 = 64;
+/// The inline parts of one markdown line; the rest of the line is one plain part. A line is a
+/// whole paragraph, and a long answer has hundreds of code and bold spans in one.
+pub const INLINE_SPANS_MAX: u32 = 1024;
 /// The stale lines of the wrap cache before it starts again, if they are half of it.
 pub const WRAP_STALE_MIN: u32 = 4096;
 /// The bytes of a code block's Run command; a longer one does not run.
