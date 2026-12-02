@@ -615,6 +615,7 @@ fn perform_intent(
             try load_project_catalog(app, client, arena, project)
         else
             try load_palette(app, client, arena),
+        .set_worker_model => |pick| try set_worker_model(app, client, arena, pick),
         .write_setting => |chosen| {
             if (app.current() == null) {
                 try write_project_draft(app, client, arena, project, chosen);
@@ -1220,6 +1221,45 @@ fn worker_resume(app: *App, client: *Client, arena: Allocator) Error!void {
         else => |other| return other,
     };
     app.toasts.push(.info, try arena.print("Resume: {s}", .{run}), until);
+}
+
+/// A worker's model pick (`workers/set_model`): a toast says the change, or why the host
+/// refused it.
+/// reference: src/gui/app_worker_model.odin:222-224 (wm_tick), :117 (worker_apply_text).
+fn set_worker_model(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    pick: palette_file.WorkerPick,
+) Error!void {
+    var params: wire.Params(.@"workers/set_model") = .{
+        .session = try arena.dupe(u8, pick.worker.get()),
+    };
+    const sent = switch (pick.chosen) {
+        .model, .typed => blk: {
+            const write = app.palette.write_of(pick.chosen) orelse return;
+            if (write.value != .string) return;
+            params.model = try arena.dupe(u8, write.value.string);
+            break :blk params.model.?;
+        },
+        .thinking => |level| blk: {
+            params.thinking = @tagName(level);
+            break :blk params.thinking.?;
+        },
+        else => return,
+    };
+    const now = app.toasts.live_ms orelse 0;
+    var text_buffer: [toasts_file.TEXT_BYTES_MAX]u8 = undefined;
+    _ = client.call(arena, .@"workers/set_model", params) catch |err| switch (err) {
+        error.Remote => {
+            const why = client.last_error.message();
+            const text = std.mem.print(&text_buffer, "Change model…: {s}", .{why}) catch why;
+            return app.toasts.push_error(text, now);
+        },
+        else => |other| return other,
+    };
+    const text = std.mem.print(&text_buffer, "{s} → {s}", .{ params.session, sent }) catch sent;
+    app.toasts.push(.info, text, now +| toasts_file.ERROR_MS);
 }
 
 fn dispatch_cleanup_request(

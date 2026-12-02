@@ -134,6 +134,8 @@ pub const Window = struct {
     /// The GUI's executable path for the About page, under the home folder as ~ (`set_executable`).
     about_exe_bytes: [about_file.EXE_BYTES_MAX]u8 = undefined,
     about_exe_len: u16 = 0,
+    /// The host's built-in grammars for the About page (`set_grammars`).
+    about_grammars: about_file.Grammars = .{},
     flash_len: u8 = 0,
     revision: ?u32 = null,
     /// The open list of the page's select fields.
@@ -239,6 +241,7 @@ pub const Window = struct {
         const saved_about = window.about;
         const saved_exe_bytes = window.about_exe_bytes;
         const saved_exe_len = window.about_exe_len;
+        const saved_grammars = window.about_grammars;
         window.* = .{
             .search_undo = window.search_undo,
             .prices = saved_prices,
@@ -246,6 +249,7 @@ pub const Window = struct {
             .about = saved_about,
             .about_exe_bytes = saved_exe_bytes,
             .about_exe_len = saved_exe_len,
+            .about_grammars = saved_grammars,
         };
     }
 
@@ -266,6 +270,11 @@ pub const Window = struct {
         }
         @memcpy(window.about_exe_bytes[0..shown.len], shown);
         window.about_exe_len = @intCast(shown.len);
+    }
+
+    /// Keeps the host's built-in grammars (`server_info.grammars`) for the About page.
+    pub fn set_grammars(window: *Window, grammars: []const wire.GrammarLicence) void {
+        window.about_grammars.set(grammars);
     }
 
     fn about_exe(window: *const Window) []const u8 {
@@ -1080,7 +1089,8 @@ pub const Window = struct {
             // `set_executable` kept (already shortened).
             var about = window.about;
             if (about.exe_path.len == 0) about.exe_path = window.about_exe();
-            if (try settings_about.draw_full(ctx, about)) window.reveal_state = true;
+            const reveal_clicked = try settings_about.draw_full(ctx, about, &window.about_grammars);
+            if (reveal_clicked) window.reveal_state = true;
             return null;
         };
         const reveal: ?ymui.Id = if (window.reveal > 0 and window.anchor_id != .none)

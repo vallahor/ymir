@@ -2658,6 +2658,19 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
             return;
         }
     }
+    // A Ymir worker's "Change model…": the models level picks the worker's model.
+    // reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu) and src/i18n/i18n.odin:2112.
+    if (menu.target.kind == .worker and menu.target.worker_kind == .ymir) {
+        if (menu.target.id) |worker| {
+            if (try ymui.list_item(ctx, @src(), "Change model…", .{ .tag = "target_model" })) {
+                app.palette.open_worker_models(worker);
+                if (app.intent == .none) app.intent = .palette_load;
+                menu.clear();
+                ctx.refresh(@src());
+                return;
+            }
+        }
+    }
     if (menu.target.kind == .worker and paused) {
         if (try ymui.list_item(ctx, @src(), "Resume", .{ .tag = "target_resume" })) {
             if (menu.target.id) |id| app.request_resume(id);

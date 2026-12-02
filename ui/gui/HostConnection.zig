@@ -240,6 +240,7 @@ fn finish(connection: *HostConnection, app: *App, result: Failure!Attached, now:
     @memcpy(connection.server_build[0..shown.len], shown);
     connection.server_build_len = @intCast(shown.len);
     connection.server_pid = server.pid;
+    app.settings_window.set_grammars(server.grammars);
     app.host_status.set_detail("");
     if (!attached.compatible) {
         app.host_status.state = .incompatible;

@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const wire = @import("ymir_client").wire;
 
 /// The longest executable path that the About page keeps.
 pub const EXE_BYTES_MAX = 512;
@@ -14,6 +15,64 @@ pub const GrammarLicense = struct {
     licence: []const u8,
     repo: []const u8,
     installed: bool,
+};
+
+/// The most built-in grammars the About page keeps from the host.
+pub const GRAMMARS_MAX = 64;
+/// The bytes of their texts together.
+pub const GRAMMAR_BYTES_MAX = 8192;
+
+/// The host's built-in grammars (`server_info.grammars`), copied: the handshake's memory does
+/// not outlive the attach. Rows past a limit are dropped.
+pub const Grammars = struct {
+    const Span = struct { start: u16, len: u16 };
+    const Row = struct { name: Span, version: Span, licence: Span, repo: Span };
+
+    rows: [GRAMMARS_MAX]Row = undefined,
+    count: u8 = 0,
+    bytes: [GRAMMAR_BYTES_MAX]u8 = undefined,
+    len: u16 = 0,
+
+    pub fn set(grammars: *Grammars, from: []const wire.GrammarLicence) void {
+        grammars.count = 0;
+        grammars.len = 0;
+        for (from) |row| {
+            if (grammars.count == GRAMMARS_MAX) return;
+            const all = row.name.len + row.version.len + row.licence.len + row.repo.len;
+            if (all > GRAMMAR_BYTES_MAX - grammars.len) return;
+            grammars.rows[grammars.count] = .{
+                .name = grammars.keep(row.name),
+                .version = grammars.keep(row.version),
+                .licence = grammars.keep(row.licence),
+                .repo = grammars.keep(row.repo),
+            };
+            grammars.count += 1;
+        }
+    }
+
+    fn keep(grammars: *Grammars, text: []const u8) Span {
+        const start = grammars.len;
+        @memcpy(grammars.bytes[start..][0..text.len], text);
+        grammars.len += @intCast(text.len);
+        return .{ .start = start, .len = @intCast(text.len) };
+    }
+
+    fn slice(grammars: *const Grammars, span: Span) []const u8 {
+        return grammars.bytes[span.start..][0..span.len];
+    }
+
+    /// The host sends only built-in grammars.
+    pub fn get(grammars: *const Grammars, index: u32) GrammarLicense {
+        std.debug.assert(index < grammars.count);
+        const row = grammars.rows[index];
+        return .{
+            .name = grammars.slice(row.name),
+            .version = grammars.slice(row.version),
+            .licence = grammars.slice(row.licence),
+            .repo = grammars.slice(row.repo),
+            .installed = false,
+        };
+    }
 };
 
 pub const AboutInfo = struct {
@@ -80,8 +139,13 @@ fn build_description(buf: []u8, info: AboutInfo) []const u8 {
 
 /// Draws the full About page: build details, state folder with Show in Finder, component
 /// licenses, and installed / built-in grammar licenses. Returns true when Show in Finder clicked.
+/// `host_grammars`: the host's built-in grammars (`server_info.grammars`), after `info.grammars`.
 /// reference: src/gui/app_settings_nav.odin:504 (settings_about).
-pub fn draw_full(ctx: *ymui.Context, info: AboutInfo) ymui.context.Error!bool {
+pub fn draw_full(
+    ctx: *ymui.Context,
+    info: AboutInfo,
+    host_grammars: *const Grammars,
+) ymui.context.Error!bool {
     var reveal_clicked = false;
     try controls.section_header(ctx, @src(), "About", .{ .tag = "settings_page" });
 
@@ -125,17 +189,13 @@ pub fn draw_full(ctx: *ymui.Context, info: AboutInfo) ymui.context.Error!bool {
         var count: u32 = 0;
         for (info.grammars, 0..) |g, gi| {
             if (g.installed != installed) continue;
-            var row_buf: [192]u8 = undefined;
-            const lic = if (g.licence.len > 0) g.licence else "?";
-            const label = std.mem.print(&row_buf, "{s} · {s} · {s}", .{
-                g.name, g.version, lic,
-            }) catch g.name;
-            _ = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = @as(u32, @intCast(group_i * 1000 + gi)) },
-                .title = label,
-                .description = g.repo,
-            });
-            controls.settings_row_end(ctx);
+            try grammar_row(ctx, @intCast(group_i * 1000 + gi), g);
+            count += 1;
+        }
+        for (0..host_grammars.count) |gi| {
+            const g = host_grammars.get(@intCast(gi));
+            if (g.installed != installed) continue;
+            try grammar_row(ctx, @intCast(0x4000 + group_i * 1000 + gi), g);
             count += 1;
         }
         if (count == 0) {
@@ -147,6 +207,22 @@ pub fn draw_full(ctx: *ymui.Context, info: AboutInfo) ymui.context.Error!bool {
         }
     }
     return reveal_clicked;
+}
+
+/// A grammar row: "name · version · licence" with the repository under it.
+/// reference: src/gui/app_settings_nav.odin:521-527.
+fn grammar_row(ctx: *ymui.Context, key: u32, g: GrammarLicense) ymui.context.Error!void {
+    var row_buf: [192]u8 = undefined;
+    const lic = if (g.licence.len > 0) g.licence else "?";
+    const label = std.mem.print(&row_buf, "{s} · {s} · {s}", .{
+        g.name, g.version, lic,
+    }) catch g.name;
+    _ = try controls.settings_row_begin(ctx, @src(), .{
+        .key = .{ .number = key },
+        .title = label,
+        .description = g.repo,
+    });
+    controls.settings_row_end(ctx);
 }
 
 // reference: src/gui/app_settings_nav.odin:531
@@ -188,7 +264,7 @@ test "settings about: draw_full renders build details, state reveal, and grammar
         pub fn run(h: *@This(), c: *ymui.Context) ymui.context.Error!void {
             _ = try ymui.column_begin(c, @src(), .{ .width = .grow, .height = .grow });
             defer ymui.column_end(c);
-            if (try draw_full(c, h.info)) h.revealed = true;
+            if (try draw_full(c, h.info, &.{})) h.revealed = true;
         }
     };
     var h: Harness = .{ .info = .{

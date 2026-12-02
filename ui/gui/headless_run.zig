@@ -1407,6 +1407,7 @@ const Runner = struct {
             .cleanup_request,
             .rename_session,
             .refresh_projects,
+            .set_worker_model,
             => return .{},
         }
     }
@@ -1570,6 +1571,8 @@ const Runner = struct {
         _ = app.grammars.take_census_wanted();
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
+            // The scripted host has no workers to change.
+            .set_worker_model => {},
             // The scripted host does not serve `session/close`.
             .end_request, .end_session => app.end_taken = null,
             .cancel_dialogs => app.pending_dialog_cancels.clear(),
