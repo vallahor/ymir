@@ -4132,6 +4132,7 @@ pub const App = struct {
     /// The `/` menu's keys, before the composer's.
     fn menu_keys(app: *App, ctx: *Context) Error!void {
         if (app.current() == null) return;
+        app.menu.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const choice = app.menu.take_keys(ctx, &app.palette, &app.status, text_now) orelse return;
         try app.menu_choice(ctx, choice);
@@ -4141,6 +4142,7 @@ pub const App = struct {
     /// asks for the lists of the session once.
     fn follow_menu(app: *App, ctx: *Context) Error!void {
         const was_active = app.menu.active;
+        app.menu.triggers = app.client_settings.triggers;
         if (app.menu.follow(app.composer.text(), app.composer.caret)) ctx.refresh(@src());
         if (app.current() == null) return;
         if (!was_active and app.menu.active and !app.palette.loaded) app.ask(.palette_load);
@@ -4377,6 +4379,7 @@ pub const App = struct {
 
     /// The `@` popup's keys, before the composer's.
     fn mention_keys(app: *App, ctx: *Context) Error!void {
+        app.mention.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const choice = app.mention.take_keys(ctx, text_now, app.composer.caret) orelse return;
         try app.mention_choice(ctx, choice);
@@ -4386,6 +4389,7 @@ pub const App = struct {
     /// new path asks the server for the files, a new selector for the declarations.
     fn follow_mention(app: *App, ctx: *Context) Error!void {
         const was_visible = app.mention.visible();
+        app.mention.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const caret = app.composer.caret;
         if (app.mention.follow(text_now, caret) and app.current() != null) {

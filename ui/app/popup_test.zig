@@ -554,6 +554,55 @@ test "app mention: $ opens the skills; Enter puts /skill:NAME first and drops $q
     try testing.expect(!app.menu.active);
 }
 
+// reference: src/trigger/trigger_test.odin:92 (a files row with another symbol; an off row opens
+// nothing) and :106 (a symbol of two bytes); the table is Settings > Composer triggers
+// (src/gui/app_settings.odin:493, src/gui/app_mention.odin:218).
+test "app trigger: Settings > Composer triggers move the @, / and $ menus" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.palette.skill_rows = false;
+    try app.palette.fill(gpa, .{
+        .commands = &.{.{ .name = "review" }},
+        .skills = &.{.{ .name = "brainstorm" }},
+    }, .{}, &.{});
+    app.client_settings.triggers[4] = .{ .symbol = '#', .action = .files };
+    app.client_settings.triggers[0].action = .off;
+    try screen.t.write_text("a #src");
+    try screen.settle();
+    try testing.expect(app.mention.active);
+    try testing.expectEqualStrings("src", app.mention.query());
+    app.composer.set_text("");
+    try screen.t.write_text("@x");
+    try screen.settle();
+    try testing.expect(!app.mention.active);
+    // A commands symbol of two bytes; `/` is text then.
+    app.client_settings.triggers[1].symbol = 0xBF;
+    app.composer.set_text("");
+    try screen.t.write_text("¿rev");
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.slash, app.menu.trigger);
+    try testing.expectEqualStrings("rev", app.menu.word());
+    app.composer.set_text("");
+    try screen.t.write_text("/rev");
+    try screen.settle();
+    try testing.expect(!app.menu.active);
+    // The skills row with `%`.
+    app.client_settings.triggers[2].symbol = '%';
+    app.composer.set_text("");
+    try screen.t.write_text("use %brai");
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    try testing.expectEqualStrings("brai", app.menu.word());
+    app.composer.set_text("");
+    try screen.t.write_text("use $brai");
+    try screen.settle();
+    try testing.expect(!app.menu.active);
+}
+
 // reference: src/gui/app_rebuild.odin:106 (dev_rebuild: the note and the job), :128 (dev_done:
 // the first error, else the restart), :151 (dev_exec: refused while busy), :67 (dev_blocked).
 test "app rebuild: Cmd+Shift+R asks zig build; a failure shows its first error; success reloads" {
