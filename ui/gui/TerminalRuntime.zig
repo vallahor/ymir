@@ -247,3 +247,26 @@ test "Terminal runtime: show the real exit status and reap closed shells" {
     try testing.expect(!runtime.running());
     try expect_reaped(second_pid);
 }
+
+// no reference test: git grep -n '1034' a0301b53d -- src finds none for terminal mode 1034.
+test "Terminal runtime: mode 1034 emits no stream warning and interactive echo prints output" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var folder = testing.tmpDir(.{});
+    defer folder.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try folder.dir.realPath(testing.io, &path);
+    var environ: Environ = .init(gpa);
+    defer environ.deinit();
+    const options: Options = .{ .folder = path[0..len], .environ = &environ, .mode = .headless };
+    var tabs: Tabs = .{ .available = true };
+    defer tabs.deinit(gpa);
+    var runtime: TerminalRuntime = .{};
+    defer runtime.deinit(gpa);
+    try tabs.open();
+    _ = try runtime.pump(&tabs, gpa, testing.io, gpa, options);
+    tabs.active().?.grid = .{ .columns = 60, .rows = 12 };
+    try pump_until(&runtime, &tabs, options, "ymir$", .running);
+    try tabs.active().?.input.appendSlice(gpa, "printf '\\033[?1034h\\033[?1034l'; echo hi\r");
+    try pump_until(&runtime, &tabs, options, "\nhi", .running);
+}

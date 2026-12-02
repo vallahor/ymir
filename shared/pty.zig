@@ -75,6 +75,7 @@ const PosixProcess = struct {
     before: posix.termios,
     terminal: vt.Terminal,
     stream: Stream,
+    meta_mode_match: u8,
     end: ?End,
 
     /// Starts `options.argv` in a new pseudo terminal of `options.columns` × `options.rows`.
@@ -141,6 +142,7 @@ const PosixProcess = struct {
         p.master = master;
         p.slave = slave;
         p.stream = p.terminal.vtStream();
+        p.meta_mode_match = 0;
         p.end = null;
     }
 
@@ -219,11 +221,48 @@ const PosixProcess = struct {
         };
     }
 
+    const META_MODE_PREFIX = "\x1b[?1034";
+
     fn feed(p: *PosixProcess, bytes: []const u8) void {
         // CAN only ends a sequence that a write cut; the model logs it as a warning, so it
         // does not get it.
         var parts = std.mem.splitScalar(u8, bytes, 0x18);
-        while (parts.next()) |part| p.stream.nextSlice(part);
+        while (parts.next()) |part| p.feed_without_meta_mode(part);
+    }
+
+    /// Ignore xterm 8-bit meta mode (DEC private mode 1034, set/reset by readline/zsh):
+    /// ghostty-vt does not implement it and logs a warning to stderr on every terminal open.
+    fn feed_without_meta_mode(p: *PosixProcess, bytes: []const u8) void {
+        var plain_start: usize = 0;
+        for (bytes, 0..) |byte, i| {
+            if (p.meta_mode_match == META_MODE_PREFIX.len) {
+                if (byte == 'h' or byte == 'l') {
+                    p.meta_mode_match = 0;
+                    plain_start = i + 1;
+                    continue;
+                }
+                p.stream.nextSlice(META_MODE_PREFIX);
+                p.meta_mode_match = 0;
+                plain_start = i;
+            }
+            if (byte == META_MODE_PREFIX[p.meta_mode_match]) {
+                if (p.meta_mode_match == 0 and i > plain_start) {
+                    p.stream.nextSlice(bytes[plain_start..i]);
+                }
+                p.meta_mode_match += 1;
+                plain_start = i + 1;
+            } else if (p.meta_mode_match > 0) {
+                p.stream.nextSlice(META_MODE_PREFIX[0..p.meta_mode_match]);
+                p.meta_mode_match = 0;
+                if (byte == META_MODE_PREFIX[0]) {
+                    p.meta_mode_match = 1;
+                    plain_start = i + 1;
+                } else {
+                    plain_start = i;
+                }
+            }
+        }
+        if (plain_start < bytes.len) p.stream.nextSlice(bytes[plain_start..]);
     }
 
     fn reap(p: *PosixProcess) void {
