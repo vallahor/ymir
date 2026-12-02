@@ -1,0 +1,25 @@
+# A1-03: Esc during a queue edit cancels the edit, not the running turn, also after a click moved
+# the focus to the timeline. A1-02: Enter in a queue edit saves the row in place.
+# reference: src/gui/app_center.odin:272 (Esc cancels a queue edit whatever has the focus)
+include lib/start_turn.txt
+call start_turn "go"
+wait "Working for"
+type "queued one"
+key enter
+wait "Send now"
+key alt+up
+wait "Editing in the composer"
+type " edited"
+key enter
+wait-gone "Editing in the composer"
+expect "queued one edited"
+expect "Send now"
+expect "Working for"
+key alt+up
+wait "Editing in the composer"
+click 700 200
+key escape
+wait-gone "Editing in the composer"
+expect "Working for"
+expect "Send now"
+expect-not "Stopping…"

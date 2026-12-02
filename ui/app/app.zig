@@ -5488,6 +5488,14 @@ pub const App = struct {
                 ctx.refresh(@src());
                 continue;
             }
+            // A queue edit ends first, whatever has the focus: a click in the timeline during the
+            // edit must not make Esc stop the run (src/gui/app_center.odin:272).
+            if (app.composer.editing != .none) {
+                ctx.handle(event, @src());
+                app.composer.end_edit();
+                ctx.refresh(@src());
+                continue;
+            }
             if (!app.turn_running() and !app.command_running()) continue;
             ctx.handle(event, @src());
             app.ask(.interrupt);
