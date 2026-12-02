@@ -314,14 +314,15 @@ test "highlight capture names: the table, a shorter name, and plain for the rest
     try testing.expectEqual(Role.constant_builtin, highlight.role_of_capture("constant.builtin"));
     try testing.expectEqual(Role.string_escape, highlight.role_of_capture("escape"));
     try testing.expectEqual(Role.property, highlight.role_of_capture("string.special.key"));
-    try testing.expectEqual(Role.string, highlight.role_of_capture("string.special.regex"));
+    try testing.expectEqual(Role.string_special, highlight.role_of_capture("string.special.regex"));
     try testing.expectEqual(Role.punct_bracket, highlight.role_of_capture("punctuation.bracket"));
-    try testing.expectEqual(Role.punctuation, highlight.role_of_capture("punctuation.delimiter"));
+    try testing.expectEqual(Role.punct_delimiter, highlight.role_of_capture("punctuation.delimiter"));
     try testing.expectEqual(Role.plain, highlight.role_of_capture("variable"));
-    try testing.expectEqual(Role.plain, highlight.role_of_capture("variable.parameter"));
-    try testing.expectEqual(Role.plain, highlight.role_of_capture("operator"));
-    try testing.expectEqual(Role.plain, highlight.role_of_capture("label"));
-    try testing.expectEqual(Role.plain, highlight.role_of_capture("module"));
+    try testing.expectEqual(Role.parameter, highlight.role_of_capture("variable.parameter"));
+    try testing.expectEqual(Role.operator, highlight.role_of_capture("operator"));
+    try testing.expectEqual(Role.label, highlight.role_of_capture("label"));
+    try testing.expectEqual(Role.module, highlight.role_of_capture("module"));
+    try testing.expectEqual(Role.plain, highlight.role_of_capture("unknown.capture"));
     try testing.expectEqual(Role.plain, highlight.role_of_capture(""));
 }
 
