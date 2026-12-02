@@ -316,7 +316,10 @@ test "highlight capture names: the table, a shorter name, and plain for the rest
     try testing.expectEqual(Role.property, highlight.role_of_capture("string.special.key"));
     try testing.expectEqual(Role.string_special, highlight.role_of_capture("string.special.regex"));
     try testing.expectEqual(Role.punct_bracket, highlight.role_of_capture("punctuation.bracket"));
-    try testing.expectEqual(Role.punct_delimiter, highlight.role_of_capture("punctuation.delimiter"));
+    try testing.expectEqual(
+        Role.punct_delimiter,
+        highlight.role_of_capture("punctuation.delimiter"),
+    );
     try testing.expectEqual(Role.plain, highlight.role_of_capture("variable"));
     try testing.expectEqual(Role.parameter, highlight.role_of_capture("variable.parameter"));
     try testing.expectEqual(Role.operator, highlight.role_of_capture("operator"));
@@ -595,7 +598,10 @@ test "syntax highlight: role_of_capture resolves longest dotted prefix and defau
     try testing.expectEqual(Role.operator, highlight.role_of_capture("@operator"));
     try testing.expectEqual(Role.keyword_operator, highlight.role_of_capture("keyword.operator"));
     try testing.expectEqual(Role.keyword_directive, highlight.role_of_capture("keyword.directive"));
-    try testing.expectEqual(Role.punct_delimiter, highlight.role_of_capture("punctuation.delimiter"));
+    try testing.expectEqual(
+        Role.punct_delimiter,
+        highlight.role_of_capture("punctuation.delimiter"),
+    );
     try testing.expectEqual(Role.punct_bracket, highlight.role_of_capture("punctuation.bracket"));
     try testing.expectEqual(Role.punct_special, highlight.role_of_capture("punctuation.special"));
     try testing.expectEqual(Role.string_special, highlight.role_of_capture("string.special"));
@@ -619,9 +625,15 @@ test "syntax highlight: role_of_capture resolves longest dotted prefix and defau
     try testing.expectEqual(Role.tag_attribute, highlight.role_of_capture("tag.attribute"));
     try testing.expectEqual(Role.tag_tsx, highlight.role_of_capture("tag.tsx"));
     // Longest dotted prefix fallback.
-    try testing.expectEqual(Role.keyword_operator, highlight.role_of_capture("keyword.operator.lua"));
+    try testing.expectEqual(
+        Role.keyword_operator,
+        highlight.role_of_capture("keyword.operator.lua"),
+    );
     try testing.expectEqual(Role.keyword, highlight.role_of_capture("keyword.unknown.sub"));
-    try testing.expectEqual(Role.punct_delimiter, highlight.role_of_capture("punctuation.delimiter.semi"));
+    try testing.expectEqual(
+        Role.punct_delimiter,
+        highlight.role_of_capture("punctuation.delimiter.semi"),
+    );
     try testing.expectEqual(Role.punctuation, highlight.role_of_capture("punctuation.unknown"));
     try testing.expectEqual(Role.string_special, highlight.role_of_capture("string.special.url"));
     // Default when no prefix matches.

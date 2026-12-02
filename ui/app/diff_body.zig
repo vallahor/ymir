@@ -689,7 +689,7 @@ fn stripe(
 }
 
 // reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:77
-test "diff body: Targino selection uses Visual bg #2d1524 with syntax fg unchanged; other themes keep theirs" {
+test "diff body: Targino selection uses Visual bg #2d1524; other themes keep theirs" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const diff_text =
