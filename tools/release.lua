@@ -2,7 +2,7 @@
 --
 --   ymir-server script tools/release.lua [--dry] [--debug] [--gui] [--zig ZIG] [--version V] [--out DIR]
 --                                        [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]
---                                        [--target ARCH-linux]
+--                                        [--target ARCH-linux] [--channel stable|nightly]
 --
 -- Run it from the repository root. It builds ymir-server and ymir-tui for the host target, or
 -- the Linux target that --target names, with ReleaseFast
@@ -29,8 +29,12 @@
 --   --debug    builds Debug instead of ReleaseFast: a check of this script, never a release.
 --   --gui      builds the GUI variant of ymir (-Dgui) and ships its licences in licenses/.
 --   --zig      the zig binary (default: zig on PATH).
---   --version  the version (default from git: the tag vX.Y.Z at HEAD, else 0.0.0-dev+COMMIT; +dirty or .dirty
---              when the tree has changes).
+--   --version  the version YEAR.wWEEK.dDAY.LN-CHANNEL (shared/Version.zig, lesson 150).
+--              Default: the tag v<version> of the channel at HEAD, else today's UTC date with the
+--              next free build counter of the day and channel among the git tags (a1 ... z9);
+--              +dirty when the tree has changes.
+--              The build checks the version with shared/Version.zig (-Dversion).
+--   --channel  stable or nightly (default nightly), for the default version.
 --   --out      the output folder (default zig-out/release). The script replaces OUT/ymir-VERSION-OS-ARCH.
 --   --fff      the fff library to ship (default: the YMIR_FFF_LIB variable). --no-fff ships none.
 --   --repo     repository for `ymir-server update --check` (default vallahor/ymir).
@@ -44,7 +48,8 @@ local FFF_VERSION = "0.11.0"
 local BUILD_SECONDS = 3600
 local USAGE = "usage: ymir-server script tools/release.lua [--dry] [--debug] [--gui] [--zig ZIG] [--version V] [--out DIR]\n"
   .. "                                             [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]\n"
-  .. "                                             [--target ARCH-linux]\n"
+  .. "                                             [--target ARCH-linux]"
+  .. " [--channel stable|nightly]\n"
 
 -- The zig target of each Linux release. The glibc version is the lowest one that the symbols of
 -- the binaries need (pow in libm, GLIBC_2.29; docs/install.md). Without it, Zig links the glibc of
@@ -185,6 +190,7 @@ end
 local FLAGS = { dry = true, debug = true, gui = true, ["no-fff"] = true }
 local VALUES = {
   zig = true, version = true, out = true, fff = true, repo = true, jobs = true, target = true,
+  channel = true,
 }
 local opts = {}
 local i = 1
@@ -207,7 +213,15 @@ if opts.repo and not opts.repo:match("^[%w%-%._]+/[%w%-%._]+$") then usage("--re
 if opts.target and not opts.target:match("^[%w_]+%-linux$") then
   usage("--target takes ARCH-linux")
 end
-if opts.version and not opts.version:match("^[%w%.%-%+]+$") then usage("--version takes letters, digits and . - +") end
+local VERSION_SHAPE = "^[1-9]%d*%.w[1-9]%d?%.d[1-7]%.%l[1-9]%-%l+[%w%.%+]*$"
+if opts.version and not opts.version:match(VERSION_SHAPE) then
+  usage("--version takes YEAR.wWEEK.dDAY.LN-CHANNEL")
+end
+if opts.channel and opts.channel ~= "stable" and opts.channel ~= "nightly" then
+  usage("--channel takes stable or nightly")
+end
+if opts.channel and opts.version then usage("--channel and --version exclude each other") end
+local channel = opts.channel or "nightly"
 local zig = opts.zig or "zig"
 local out = opts.out or path.join("zig-out", "release")
 local optimize = opts.debug and "Debug" or "ReleaseFast"
@@ -231,14 +245,50 @@ local function git(args)
   return (r.stdout:gsub("%s+$", ""))
 end
 
--- The version: --version, else the tag vX.Y.Z at HEAD, else 0.0.0-dev+COMMIT.
+-- The scheme of shared/Version.zig (lesson 150): YEAR.wWEEK.dDAY.LN-CHANNEL for a UTC date.
+-- Week 1 holds January 1 and a new week starts on each Monday, which is d1 (Version.WEEK_START):
+-- keep the two the same. A wrong copy fails the build, which parses -Dversion with
+-- shared/Version.zig.
+local COUNTER_DIGITS = 9
+local COUNTER_MAX = 26 * COUNTER_DIGITS - 1
+
+-- YEAR.wWEEK.dDAY of today in UTC.
+local function today()
+  local t = os.date("!*t")
+  local monday_based = (t.wday + 5) % 7 -- os.date: wday 1 is Sunday
+  local first = (monday_based - (t.yday - 1)) % 7 -- the week day of January 1
+  return ("%d.w%d.d%d"):format(t.year, (t.yday - 1 + first) // 7 + 1, monday_based + 1)
+end
+
+-- The version: --version, else the tag v<version> of the channel at HEAD, else today with the
+-- next free build counter of the day and channel among the git tags.
 local function version_of()
   if opts.version then return opts.version end
-  local tag = git({ "describe", "--tags", "--exact-match", "--match", "v[0-9]*" })
-  local version = tag and tag:match("^v(%d+%.%d+%.%d+[%w%.%-%+]*)$")
-  if not version then version = "0.0.0-dev+" .. (git({ "rev-parse", "--short", "HEAD" }) or "unknown") end
+  local version
+  local tag = git({ "describe", "--tags", "--exact-match", "--match", "v*-" .. channel })
+  if tag and tag:match("^v%d+%.w%d+%.d%d%.%l%d%-" .. channel .. "$") then version = tag:sub(2) end
+  if not version then
+    local prefix = today()
+    local next_counter = 0
+    local tags = git({ "tag", "--list", "v" .. prefix .. ".*-" .. channel }) or ""
+    local pattern = "^v" .. prefix:gsub("%.", "%%.") .. "%.(%l)([1-9])%-" .. channel .. "$"
+    for line in tags:gmatch("[^\n]+") do
+      local letter, digit = line:match(pattern)
+      if letter then
+        local counter = (letter:byte() - 97) * COUNTER_DIGITS + tonumber(digit) - 1
+        if counter + 1 > next_counter then next_counter = counter + 1 end
+      end
+    end
+    if next_counter > COUNTER_MAX then
+      local why = "the %s builds of %s are past z9: no build counter is free today"
+      stop(why:format(channel, prefix))
+    end
+    local letter = string.char(97 + next_counter // COUNTER_DIGITS)
+    local counter = letter .. (next_counter % COUNTER_DIGITS + 1)
+    version = ("%s.%s-%s"):format(prefix, counter, channel)
+  end
   local status = git({ "status", "--porcelain" })
-  if status and status ~= "" then version = version .. (version:find("+", 1, true) and ".dirty" or "+dirty") end
+  if status and status ~= "" then version = version .. "+dirty" end
   return version
 end
 
@@ -350,7 +400,10 @@ local folder = path.join(out, name)
 local archive = path.join(out, name .. ".zip")
 local release_sums = path.join(out, "SHA256SUMS")
 
-local build = { zig, "build", "-Doptimize=" .. optimize, "-Dbuild_id=" .. version, "--prefix", stage }
+local build = {
+  zig, "build", "-Doptimize=" .. optimize, "-Dversion=" .. version, "-Dbuild_id=" .. version,
+  "--prefix", stage,
+}
 if opts.gui then
   build[#build + 1] = "install"
   build[#build + 1] = "gui"
@@ -415,6 +468,7 @@ for _, f in ipairs(files) do
 end
 
 print(("release %s%s"):format(name, opts.dry and " (dry: nothing is built or written)" or ""))
+print("version   " .. version .. " (tag v" .. version:gsub("%+.*", "") .. ")")
 print("optimize  " .. optimize .. (opts.debug and " (a check of the script, not a release)" or ""))
 print("build     " .. table.concat(build, " "))
 print("folder    " .. folder)

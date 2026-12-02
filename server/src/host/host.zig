@@ -59,7 +59,8 @@ pub const FD_NONE: Fd = if (builtin.os.tag == .windows) std.os.windows.INVALID_H
 pub const ErrorKind = errors.ErrorKind;
 pub const Level = methods.Level;
 
-pub const VERSION = "0.1.0-dev";
+/// The product version of this build (`-Dversion`, shared/Version.zig), or `dev`.
+pub const VERSION: []const u8 = @import("build_options").version;
 pub const PROTOCOL_VERSION: i64 = 1;
 /// `capabilities.limits.queue`: the prompts a session queues.
 pub const QUEUE: u32 = 64;

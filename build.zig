@@ -1,4 +1,5 @@
 const std = @import("std");
+const Version = @import("shared/Version.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -8,6 +9,14 @@ pub fn build(b: *std.Build) void {
     const gui_enabled = b.option(bool, "gui", "Build ymir with SDL3 and its fonts") orelse false;
     const build_id = b.option([]const u8, "build_id", "Build id that the server reports") orelse
         "dev";
+    // Without -Dversion a build is a local build, `dev`: the same commit gives the same binary,
+    // with no date or git call in the build, and `update --check` says that it has no version.
+    // tools/release.lua passes the calendar version (lesson 150).
+    const version = b.option([]const u8, "version", "Product version " ++
+        "YEAR.MONTH.DAY.wW.dD.LN-CHANNEL (default dev: a local build)") orelse Version.DEV;
+    _ = Version.parse_build(version) catch |err| {
+        std.process.fatal("-Dversion={s}: {t} (shared/Version.zig)", .{ version, err });
+    };
     const release_repo = b.option([]const u8, "release_repo", "GitHub repository (OWNER/REPO) " ++
         "for update --check (release script default: vallahor/ymir)") orelse "";
     const test_filters = b.option([]const []const u8, "filter", "Run only tests whose name " ++
@@ -15,6 +24,7 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption([]const u8, "build_id", build_id);
+    options.addOption([]const u8, "version", version);
     options.addOption([]const u8, "release_repo", release_repo);
     // The zig that runs this build: the grammar compile test runs it (a zig found on PATH can be a
     // version manager's shim that needs more than PATH).
@@ -141,6 +151,13 @@ pub fn build(b: *std.Build) void {
         pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
     }
     for (modules) |module| module.addImport("pty", pty);
+    // The product version scheme: one parser for build.zig, the server and the clients.
+    const version_module = b.createModule(.{
+        .root_source_file = b.path("shared/Version.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for (modules) |module| module.addImport("ymir_version", version_module);
     server.addOptions("test_options", no_fixture_options);
     server_test.addOptions("test_options", fixture_options);
     conformance_server.addOptions("test_options", no_fixture_options);
@@ -364,6 +381,9 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Type check the server and its tests");
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
+    const version_tests = b.addTest(.{ .root_module = version_module, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(version_tests).step);
+    check.dependOn(&b.addTest(.{ .root_module = version_module }).step);
 
     add_ui(
         b,
@@ -376,6 +396,7 @@ pub fn build(b: *std.Build) void {
         conformance_exe,
         gui_enabled,
         build_id,
+        version,
         server,
         state_db,
         state_paths,
@@ -457,6 +478,7 @@ fn add_ui(
     conformance_exe: *std.Build.Step.Compile,
     gui_enabled: bool,
     build_id: []const u8,
+    version: []const u8,
     server: *std.Build.Module,
     state_db: *std.Build.Module,
     state_paths: *std.Build.Module,
@@ -502,6 +524,7 @@ fn add_ui(
     // The build id the host of this build reports: a client names a host of another build.
     const client_build_options = b.addOptions();
     client_build_options.addOption([]const u8, "build_id", build_id);
+    client_build_options.addOption([]const u8, "version", version);
     const wire_hash = std.hash.Fnv1a_64.hash(@embedFile("docs/api/schema-v1.json"));
     client_build_options.addOption([]const u8, "wire_id", b.fmt("{x:0>16}", .{wire_hash}));
     client.addOptions("build_options", client_build_options);

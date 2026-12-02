@@ -100,14 +100,14 @@ pub const Outcome = union(enum) {
 const Asset = struct { name: []const u8, browser_download_url: []const u8 };
 const Release = struct { tag_name: []const u8, assets: []const Asset = &.{} };
 
-/// Installs the latest release of `repo` from `source` into `place`, when it is newer than
-/// `build_id` (or `build_id` is no version).
+/// Installs the latest release of `repo` from `source` into `place`, when `version`, this
+/// build's version, takes it (`Version.offers`), or when `version` is no version.
 pub fn install(
     arena: Allocator,
     io: Io,
     source: Source,
     repo: []const u8,
-    build_id: []const u8,
+    version: []const u8,
     target: Target,
     place: Place,
 ) Allocator.Error!Outcome {
@@ -122,12 +122,12 @@ pub fn install(
     const release = try release_of(arena, text) orelse return .{ .failure = no_release };
     const tag = release.tag_name;
     const latest = update.version_of(tag) orelse return .{ .failure = update.NO_VERSION };
-    if (update.version_of(build_id)) |current| {
-        if (latest.order(current) != .gt) return .{ .current = tag };
+    if (update.version_of(version)) |current| {
+        if (!current.offers(latest)) return .{ .current = tag };
     }
-    const version = if (std.mem.startsWith(u8, tag, "v")) tag[1..] else tag;
+    const latest_text = if (std.mem.startsWith(u8, tag, "v")) tag[1..] else tag;
     const folder = try arena.print("ymir-{s}-{t}-{t}", .{
-        version,
+        latest_text,
         target.os,
         target.arch,
     });
@@ -422,7 +422,7 @@ fn undo(
 /// exit code.
 pub fn report(
     outcome: Outcome,
-    build_id: []const u8,
+    version: []const u8,
     place_path: []const u8,
     out: *Writer,
     err: *Writer,
@@ -430,11 +430,11 @@ pub fn report(
     switch (outcome) {
         .current => |tag| {
             const text = "ymir-server {s} is up to date (latest release {s}); nothing to install\n";
-            try out.print(text, .{ build_id, tag });
+            try out.print(text, .{ version, tag });
         },
         .installed => |installed| {
             const text = "installed {s} in {s} (this build: {s})\n";
-            try out.print(text, .{ installed.tag, place_path, build_id });
+            try out.print(text, .{ installed.tag, place_path, version });
             for (installed.changes) |change| switch (change.action) {
                 .replaced => {
                     const line = "  replaced {s}; the old one is {s}" ++ OLD_SUFFIX ++ "\n";
@@ -462,7 +462,7 @@ pub fn run(
     out: *Writer,
     err: *Writer,
     repo: []const u8,
-    build_id: []const u8,
+    version: []const u8,
 ) !u8 {
     const path = std.process.executableDirPathAlloc(io, arena) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -477,8 +477,8 @@ pub fn run(
     };
     defer dir.close(io);
     const place: Place = .{ .dir = dir, .path = path };
-    const outcome = try install(arena, io, source, repo, build_id, .native, place);
-    return report(outcome, build_id, path, out, err);
+    const outcome = try install(arena, io, source, repo, version, .native, place);
+    return report(outcome, version, path, out, err);
 }
 
 const testing = std.testing;
@@ -488,17 +488,21 @@ const HEX_0: [64]u8 = @splat('0');
 const HEX_C: [64]u8 = @splat('c');
 const TEST_TARGET: Target = .{ .os = .linux, .arch = .x86_64, .swap = .copy_aside };
 const TEST_REPO = "o/ymir";
-const TEST_FOLDER = "ymir-1.3.0-linux-x86_64";
+/// The latest release of the tests, a build before it and one after it.
+const LATEST = "2026.w49.d3.a2-stable";
+const OLDER = "2026.w49.d3.a1-stable";
+const NEWER = "2026.w49.d4.a1-stable";
+const TEST_FOLDER = "ymir-" ++ LATEST ++ "-linux-x86_64";
 const TEST_ARCHIVE = TEST_FOLDER ++ ".zip";
-const DOWNLOAD = "https://github.com/o/ymir/releases/download/v1.3.0/";
+const DOWNLOAD = "https://github.com/o/ymir/releases/download/v" ++ LATEST ++ "/";
 const API = "https://api.github.com/repos/o/ymir/releases/latest";
 const ARCHIVE_URL = DOWNLOAD ++ TEST_ARCHIVE;
 const SUMS_URL = DOWNLOAD ++ SUMS_NAME;
 
 fn release_json(comptime archive_url: []const u8, comptime sums_url: []const u8) []const u8 {
-    return "{\"tag_name\":\"v1.3.0\",\"name\":\"1.3.0\",\"assets\":[" ++
-        "{\"name\":\"ymir-1.3.0-macos-aarch64.zip\",\"browser_download_url\":\"" ++
-        DOWNLOAD ++ "ymir-1.3.0-macos-aarch64.zip\"}," ++
+    return "{\"tag_name\":\"v" ++ LATEST ++ "\",\"name\":\"" ++ LATEST ++ "\",\"assets\":[" ++
+        "{\"name\":\"ymir-" ++ LATEST ++ "-macos-aarch64.zip\",\"browser_download_url\":\"" ++
+        DOWNLOAD ++ "ymir-" ++ LATEST ++ "-macos-aarch64.zip\"}," ++
         "{\"name\":\"" ++ SUMS_NAME ++ "\",\"browser_download_url\":\"" ++ sums_url ++ "\"}," ++
         "{\"name\":\"" ++ TEST_ARCHIVE ++ "\",\"browser_download_url\":\"" ++
         archive_url ++ "\"}]}";
@@ -557,7 +561,7 @@ fn sums_of(arena: Allocator, archive: []const u8) ![]const u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(archive, &digest, .{});
 
-    return arena.print("{s}  ymir-1.3.0-macos-aarch64.zip\n{s}  {s}\n", .{
+    return arena.print("{s}  ymir-" ++ LATEST ++ "-macos-aarch64.zip\n{s}  {s}\n", .{
         &HEX_A,
         std.fmt.bytesToHex(digest, .lower),
         TEST_ARCHIVE,
@@ -622,9 +626,9 @@ test "update install: a good archive replaces the installed programs and keeps t
         var target = TEST_TARGET;
         target.swap = swap;
         const place: Place = .{ .dir = bin, .path = "bin" };
-        const outcome = try install(arena, io, map.source(), TEST_REPO, "1.2.0", target, place);
+        const outcome = try install(arena, io, map.source(), TEST_REPO, OLDER, target, place);
         const installed = outcome.installed;
-        try testing.expectEqualStrings("v1.3.0", installed.tag);
+        try testing.expectEqualStrings("v" ++ LATEST, installed.tag);
         try testing.expectEqual(3, installed.changes.len);
         try testing.expectEqualStrings("ymir-server", installed.changes[0].name);
         try testing.expectEqual(Action.replaced, installed.changes[0].action);
@@ -701,7 +705,7 @@ test "update install: a wrong checksum or a cut download replaces nothing" {
         };
         const place: Place = .{ .dir = bin, .path = "bin" };
         const outcome =
-            try install(arena, io, map.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
+            try install(arena, io, map.source(), TEST_REPO, OLDER, TEST_TARGET, place);
         try testing.expectEqualStrings(case.failure, outcome.failure);
         try expect_unchanged(io, bin);
     }
@@ -720,14 +724,14 @@ test "update install: no archive for this system, a file off the release page or
     // A Windows build looks for its own archive, which the release does not have.
     var map: MapSource = .{ .urls = &.{API}, .answers = &.{.{ .data = RELEASE }} };
     const windows: Target = .{ .os = .windows, .arch = .x86_64, .swap = .rename_aside };
-    const none = try install(arena, io, map.source(), TEST_REPO, "1.2.0", windows, place);
-    try testing.expectEqualStrings("the release v1.3.0 has no archive for windows-x86_64 " ++
-        "(ymir-1.3.0-windows-x86_64.zip); nothing changed", none.failure);
+    const none = try install(arena, io, map.source(), TEST_REPO, OLDER, windows, place);
+    try testing.expectEqualStrings("the release v" ++ LATEST ++ " has no archive for " ++
+        "windows-x86_64 (ymir-" ++ LATEST ++ "-windows-x86_64.zip); nothing changed", none.failure);
     try testing.expectEqual(1, map.calls);
     // A file that is not on the repository's release page is not fetched.
     const elsewhere = release_json("https://example.com/" ++ TEST_ARCHIVE, SUMS_URL);
     var off: MapSource = .{ .urls = &.{API}, .answers = &.{.{ .data = elsewhere }} };
-    const refused = try install(arena, io, off.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
+    const refused = try install(arena, io, off.source(), TEST_REPO, OLDER, TEST_TARGET, place);
     const off_page = "the release file https://example.com/";
     try testing.expect(std.mem.startsWith(u8, refused.failure, off_page));
     try testing.expectEqual(1, off.calls);
@@ -742,7 +746,7 @@ test "update install: no archive for this system, a file off the release page or
         },
     };
     const empty =
-        try install(arena, io, no_server.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
+        try install(arena, io, no_server.source(), TEST_REPO, OLDER, TEST_TARGET, place);
     try testing.expectEqualStrings(
         "the archive has no " ++ TEST_FOLDER ++ "/ymir-server; nothing changed",
         empty.failure,
@@ -760,15 +764,15 @@ test "update install: an up-to-date build fetches nothing past the release objec
     var bin = try old_bin(io, &tmp);
     defer bin.close(io);
     const place: Place = .{ .dir = bin, .path = "bin" };
-    for ([_][]const u8{ "1.3.0", "1.4.0" }) |build_id| {
+    for ([_][]const u8{ LATEST, NEWER }) |version| {
         var map: MapSource = .{ .urls = &.{API}, .answers = &.{.{ .data = RELEASE }} };
         const outcome =
-            try install(arena, io, map.source(), TEST_REPO, build_id, TEST_TARGET, place);
-        try testing.expectEqualStrings("v1.3.0", outcome.current);
+            try install(arena, io, map.source(), TEST_REPO, version, TEST_TARGET, place);
+        try testing.expectEqualStrings("v" ++ LATEST, outcome.current);
         try testing.expectEqual(1, map.calls);
     }
     var no_repo: MapSource = .{ .urls = &.{}, .answers = &.{} };
-    const outcome = try install(arena, io, no_repo.source(), "", "1.2.0", TEST_TARGET, place);
+    const outcome = try install(arena, io, no_repo.source(), "", OLDER, TEST_TARGET, place);
     try testing.expectEqualStrings(update.NO_REPO, outcome.failure);
     try testing.expectEqual(0, no_repo.calls);
     try expect_unchanged(io, bin);
@@ -795,7 +799,7 @@ test "update install: a failed swap puts the files replaced before back" {
         },
     };
     const place: Place = .{ .dir = bin, .path = "bin" };
-    const outcome = try install(arena, io, map.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
+    const outcome = try install(arena, io, map.source(), TEST_REPO, OLDER, TEST_TARGET, place);
     try testing.expect(std.mem.startsWith(u8, outcome.failure, "cannot replace ymir-tui: IsDir;"));
     try testing.expectEqual(.directory, (try bin.statFile(io, "ymir-tui", .{})).kind);
     try testing.expect(!exists(io, bin, "ymir-tui.old"));
@@ -840,7 +844,7 @@ fn install_archive(arena: Allocator, tmp: *testing.TmpDir, archive: []const u8) 
         },
     };
     const place: Place = .{ .dir = bin, .path = "bin" };
-    return install(arena, io, map.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
+    return install(arena, io, map.source(), TEST_REPO, OLDER, TEST_TARGET, place);
 }
 
 test "update install: an absolute, dot-dot or repeated entry name replaces nothing" {
