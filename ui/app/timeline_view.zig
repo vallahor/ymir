@@ -1986,7 +1986,10 @@ pub const View = struct {
         while (i < count) {
             const first = i;
             const entry = &view.rows.items[first];
-            const fold = if (first < view.folds.items.len) view.folds.items[first] else turn_fold.Fold{};
+            const fold = if (first < view.folds.items.len)
+                view.folds.items[first]
+            else
+                turn_fold.Fold{};
             if (fold.hidden) {
                 entry.group = .none;
                 entry.failed = 0;
