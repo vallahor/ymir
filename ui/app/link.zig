@@ -186,6 +186,25 @@ pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const 
     return std.mem.eql(u8, root, app.project_root());
 }
 
+/// A folder picked while the host is away joins the saved projects and the sidebar, as the
+/// reference lists a picked folder with no host call (src/gui/app_palette.odin:176-181,
+/// unhide_project). Its sessions load at the next attach (`load_project_groups`).
+pub fn list_folder(app: *App, io: std.Io, path: []const u8) void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = ymir_client.discover.real_folder(io, path, &buffer) catch |err| {
+        app.composer.set_notice(.failure, "Open folder: {t}", .{err});
+        return;
+    };
+    list_folder_root(app, root) catch |err|
+        app.composer.set_notice(.failure, "Open folder: {t}", .{err});
+}
+
+fn list_folder_root(app: *App, root: []const u8) (Allocator.Error || error{TooManyProjects})!void {
+    try state_file.seed_projects(app.gpa, &app.ui_state, app.project_root());
+    try state_file.add_project(app.gpa, &app.ui_state, root);
+    _ = try sidebar.add_project_group(app, root);
+}
+
 fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []const u8) Error!void {
     const project: Project = .{ .root = root };
     const first = try project_sessions(client, arena, project, SESSIONS_PAGE, null);
