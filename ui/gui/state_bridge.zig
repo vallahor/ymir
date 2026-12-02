@@ -214,6 +214,7 @@ pub fn restore_with_images(
         try app.composer.put_draft(app.gpa, draft.key.bytes, value, caret, 0);
     }
     app.composer.arrive(app.new_draft_key);
+    if (state.dock) |d| app.ui_state.docks = d.docks;
 }
 
 /// Replace only the fields the App owns. Allocate in the save arena, leaving the
@@ -421,6 +422,10 @@ pub fn capture(
     try capture_draft(arena, &drafts, state, key, stored, value.len, now_ms);
     next.drafts = drafts.items;
     if (next.drafts.len > screens.composer.DRAFTS_MAX) next.drafts = next.drafts[1..];
+    next.dock = if (screens.state.docks_kept(&app.ui_state.docks))
+        .{ .docks = app.ui_state.docks }
+    else
+        null;
     state.* = next;
 }
 
@@ -830,4 +835,31 @@ test "GUI state: open sessions sort by viewed_ms capped at 8 and restore names/s
     try std.testing.expectEqual(@as(i32, 25), restored.status.full_access_highlight_s);
     try std.testing.expectEqualStrings("Pinned Name", restored.session_name("s_9").?);
     try std.testing.expectEqual(@as(u8, 2), restored.auto_skills_len);
+}
+
+// no reference test: git grep -n -i "dock" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock layout persistence.
+test "GUI state: dock tree, floating windows and saved layouts survive capture and restore" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var tree: screens.dock.Tree = .default;
+    try tree.open(.terminal, tree.find(.views).leaf);
+    _ = try tree.float(.chat, .{ .x = 40, .y = 60, .width = 640, .height = 500 });
+    app.ui_state.docks.last = tree;
+    app.ui_state.docks.saved[0] = tree;
+    var state: State = .{};
+    try capture(arena.allocator(), &state, &app, "/project", 100);
+    const bytes = try saved.encode(gpa, &state);
+    defer gpa.free(bytes);
+    const decoded = try saved.decode(arena.allocator(), bytes);
+    var restored: App = .init(gpa);
+    defer restored.deinit();
+    try restore(&restored, &decoded, "/project");
+    const got = restored.ui_state.docks.last orelse return error.MissingDock;
+    try std.testing.expect(got.contains(.terminal));
+    try std.testing.expect(got.float_of(got.find(.chat).leaf) != null);
+    try std.testing.expect(restored.ui_state.docks.saved[0] != null);
 }

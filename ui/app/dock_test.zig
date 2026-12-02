@@ -99,8 +99,15 @@ test "dock: closing an empty leaf merges its split, and the last leaf stays" {
 // in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
 test "dock: limits of the operations" {
     var tree: Tree = .default;
-    // Every item in its own leaf fills the node array.
-    try testing.expectEqual(dock.NODES_MAX, tree.used());
+    // Default tree has 3 panels (5 nodes); putting every panel in its own leaf fills NODES_MAX.
+    try testing.expectEqual(@as(u32, 5), tree.used());
+    var full = tree;
+    for (std.enums.values(dock.Item)) |item| {
+        if (!item.optional()) continue;
+        try full.open(item, full.find(.views).leaf);
+        try full.split(item, full.find(.views).leaf, .right);
+    }
+    try testing.expectEqual(dock.NODES_MAX, full.used());
     const chat = tree.find(.chat).leaf;
     try testing.expectError(error.Unchanged, tree.split(.chat, chat, .left));
     const split = tree.parents[@backingInt(chat)];
@@ -112,7 +119,7 @@ test "dock: limits of the operations" {
     try tree.move(.views, chat, 1);
     try tree.split(.views, chat, .right);
     try testing.expect(tree.valid());
-    try testing.expectEqual(dock.NODES_MAX, tree.used());
+    try testing.expectEqual(@as(u32, 5), tree.used());
 }
 
 /// The tree under `node` as text: "h0.20(sidebar,v0.50(chat,views))", a stack "[chat|views]".
@@ -225,20 +232,29 @@ test "dock floats: a home that floats too gives the default place" {
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
-test "dock floats: the chat stays in the main window; limits and broken floats" {
+test "dock floats: chat floats too; last main panel stays; limits and broken floats" {
     var tree: Tree = .default;
-    try testing.expectError(error.Pinned, tree.float(.chat, RECT));
+    const chat_slot = try tree.float(.chat, RECT);
+    try testing.expectEqual(chat_slot, tree.float_of(tree.find(.chat).leaf));
+    try testing.expect(tree.valid());
+    tree.unfloat(chat_slot);
+    try testing.expectEqual(null, tree.float_of(tree.find(.chat).leaf));
+    try testing.expect(tree.valid());
     const slot = try tree.float(.views, RECT);
     const root = tree.floats[slot].root;
-    try testing.expectError(error.Pinned, tree.move(.chat, root, 0));
-    try testing.expectError(error.Pinned, tree.split(.chat, root, .left));
-    // A panel alone in its window does not float again.
-    try testing.expectError(error.Unchanged, tree.float(.views, RECT));
+    try tree.move(.chat, root, 0);
+    try testing.expectEqual(slot, tree.float_of(tree.find(.chat).leaf));
+    try testing.expect(tree.valid());
+    // The last remaining panel in the main window cannot float or move into a float.
+    try testing.expectError(error.Last, tree.float(.sidebar, RECT));
+    try testing.expectError(error.Last, tree.move(.sidebar, root, 0));
+    try testing.expectError(error.Last, tree.split(.sidebar, root, .left));
     // A panel of a window with two panels floats in a second window.
-    try tree.move(.sidebar, root, 1);
-    const second = try tree.float(.sidebar, RECT);
+    const second = try tree.float(.chat, RECT);
     try testing.expect(second != slot);
     try testing.expect(tree.valid());
+    // A panel alone in its window does not float again.
+    try testing.expectError(error.Unchanged, tree.float(.views, RECT));
     var broken = tree;
     broken.floats[second].rect.width = 0;
     try testing.expect(!broken.valid());
@@ -249,7 +265,7 @@ test "dock floats: the chat stays in the main window; limits and broken floats" 
     broken.floats[second].root = .none;
     try testing.expect(!broken.valid());
     // The last panel of a window moved out closes the window.
-    try tree.move(.sidebar, tree.root, 0);
+    try tree.move(.chat, tree.root, 0);
     try testing.expectEqual(dock.Index.none, tree.floats[second].root);
     try testing.expect(tree.valid());
 }
@@ -391,4 +407,67 @@ test "dock layouts: an unknown version or a broken tree loads no tree and keeps 
     const tree = state.docks.last orelse return error.NoTree;
     const items = tree.nodes[0].leaf.slice();
     try std.testing.expectEqualSlices(dock.Item, &.{ .sidebar, .chat, .views }, items);
+}
+
+// no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
+test "dock panels: every tab kind opens, moves, splits, floats, closes, reopens and persists" {
+    const kinds = [_]dock.Item{ .files, .file, .terminal, .nets, .plan, .worker, .settings };
+    for (kinds) |kind| {
+        var tree: Tree = .default;
+        try testing.expect(!tree.contains(kind));
+        try tree.open(kind, tree.find(.views).leaf);
+        try testing.expect(tree.contains(kind));
+        try testing.expect(tree.valid());
+        try tree.move(kind, tree.find(.chat).leaf, 0);
+        try testing.expectEqual(tree.find(.chat).leaf, tree.find(kind).leaf);
+        try tree.split(kind, tree.find(.chat).leaf, .bottom);
+        try testing.expect(tree.valid());
+        const slot = try tree.float(kind, RECT);
+        try testing.expectEqual(slot, tree.float_of(tree.find(kind).leaf));
+        try testing.expect(tree.valid());
+        var state = state_file.defaults(.{});
+        defer state.deinit(gpa);
+        state.docks.last = tree;
+        const json = try state_file.marshal(gpa, &state);
+        defer gpa.free(json);
+        var loaded = try state_file.parse(gpa, json, .{});
+        defer loaded.deinit(gpa);
+        try expect_same(&tree, &(loaded.docks.last orelse return error.NoTree));
+        tree.unfloat(slot);
+        try testing.expectEqual(null, tree.float_of(tree.find(kind).leaf));
+        try testing.expect(tree.valid());
+        try tree.close_item(kind);
+        try testing.expect(!tree.contains(kind));
+        try testing.expect(tree.valid());
+        try tree.open(kind, tree.find(.views).leaf);
+        try testing.expect(tree.contains(kind));
+        try testing.expect(tree.valid());
+    }
+}
+
+// no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no saved dock layouts.
+test "dock layouts: custom named layouts save, load and preserve their names" {
+    var state = state_file.defaults(.{});
+    defer state.deinit(gpa);
+    var coding: dock.Tree = .default;
+    try coding.open(.terminal, coding.find(.views).leaf);
+    try coding.split(.terminal, coding.find(.chat).leaf, .bottom);
+    state.docks.saved[0] = coding;
+    state.docks.names[0] = .from("Coding");
+    const json = try state_file.marshal(gpa, &state);
+    defer gpa.free(json);
+    try testing.expect(std.mem.find(u8, json, "\"Coding\"") != null);
+    var loaded = try state_file.parse(gpa, json, .{});
+    defer loaded.deinit(gpa);
+    var found = false;
+    for (loaded.docks.saved, 0..) |saved, slot| {
+        const tree = saved orelse continue;
+        if (std.mem.eql(u8, loaded.docks.name_of(slot), "Coding")) {
+            try expect_same(&coding, &tree);
+            found = true;
+        }
+    }
+    try testing.expect(found);
 }

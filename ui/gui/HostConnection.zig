@@ -328,16 +328,14 @@ fn execute(connection: *HostConnection, attempt: Attempt) Failure!Attached {
     };
     try client.replay(arena);
     var method: wire.Method = .@"project/sessions";
+    // A bare launch from a non-project or refused folder (e.g. `/` or `$HOME`) still connects
+    // to the host so `activate` loads the user's saved project groups into the sidebar.
     const page = link.fetch_sessions(client, arena, project, &method) catch |err| switch (err) {
-        error.Remote => {
-            if (client.last_error.kind != .invalid_params) return err;
-            // A folder that is no project: the app still lists the saved projects.
-            return .{
-                .server = hello.server_info,
-                .project = project,
-                .compatible = true,
-                .folder_is_project = false,
-            };
+        error.Remote => return .{
+            .server = hello.server_info,
+            .project = project,
+            .compatible = true,
+            .folder_is_project = false,
         },
         else => |rest| return rest,
     };
@@ -354,9 +352,10 @@ fn spawn(connection: *HostConnection, socket: []const u8) Failure!void {
         try discover.server_next_to_self(io, &buffer);
     var host = discover.start_host(io, .{
         .server_path = server,
-        .args = &.{ "--state", connection.root.?, "--project", connection.folder },
+        // The reference starts the host with `--state` only, no `--project`
+        // (host_conn_unix.odin:163): a bare launch from `/` or `$HOME` must still start it.
+        .args = &.{ "--state", connection.root.? },
         .environ_map = connection.host_environ,
-        // The reference starts the host in the state folder (host_conn_unix.odin:163).
         .cwd = connection.root.?,
         .diagnostics = &connection.diagnostics,
     }) catch |err| switch (err) {
@@ -684,6 +683,65 @@ test "host connection: the first attach waits for a project settings reply of 40
     try connection.activate(&app, null, true);
     try late.await(io);
     try std.testing.expectEqualStrings("", app.composer.notice());
+}
+
+// reference: src/host_conn/host_conn_unix.odin:163 (start_host passes --host --state STATE
+// with no --project), src/gui/app_project_list.odin:17-31 (saved projects load on bare launch)
+test "host connection: bare launch from refused folder starts host and loads saved projects" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const fixture_file = ymir_client.fixture;
+    var fixture: fixture_file.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Stop the pre-started host so bare launch must spawn ymir-server itself.
+    var old_host = fixture.host.?;
+    fixture.host = null;
+    _ = try old_host.stop(io);
+
+    var home_buffer: [128]u8 = undefined;
+    const home = try std.mem.print(&home_buffer, "{s}/h", .{fixture.root()});
+    var environ_map: std.process.Environ.Map = .init(gpa);
+    defer environ_map.deinit();
+    try environ_map.put("PATH", "/usr/bin:/bin");
+    try environ_map.put("HOME", home);
+    try environ_map.put("TMPDIR", fixture.root());
+    try environ_map.put(discover.STATE_ENV, fixture.state_dir());
+    var pid_buffer: [24]u8 = undefined;
+    const self_pid = try std.mem.print(&pid_buffer, "{d}", .{fixture_file.self_pid()});
+    try environ_map.put(fixture_file.HARNESS_ENV, self_pid);
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project_root(home);
+    try ymir_app.state.add_pin(gpa, &app.ui_state.projects, fixture.project());
+
+    var connection: HostConnection = try .init(
+        gpa,
+        io,
+        fixture.state_dir(),
+        home,
+        .normal,
+    );
+    defer connection.deinit();
+    connection.server_path = fixture.server_path();
+    connection.host_environ = &environ_map;
+    var now: u64 = 1000;
+    try connection.settle_online(&app, arena, &now);
+    const new_pid = connection.server_pid;
+    defer if (new_pid > 1) std.posix.kill(@intCast(-new_pid), .KILL) catch |err|
+        std.log.warn("host connection test: the new host stays: {t}", .{err});
+    try std.testing.expect(new_pid > 1);
+    var found = false;
+    for (app.side.projects[0..app.side.project_count]) |group| {
+        if (std.mem.eql(u8, group.cwd.get(), fixture.project())) found = true;
+    }
+    try std.testing.expect(found);
 }
 
 /// Never signal a PID based on untrusted initialize JSON alone.
