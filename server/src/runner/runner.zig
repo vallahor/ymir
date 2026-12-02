@@ -110,6 +110,8 @@ reload: agent_module.ReloadSink,
 backend_sink: agent_module.BackendSink,
 worker: bool = false,
 worker_model: []const u8 = "",
+/// The level the parent gave this worker run; null: none.
+run_thinking: ?layers.ThinkingParent = null,
 writer: session.Writer,
 project_db: store.Db,
 standalone_claimant: ?worker_db.StandaloneClaimant = null,
@@ -502,6 +504,8 @@ pub const Options = struct {
     worker: bool = false,
     /// The worker's authoritative `provider/id` model from `project.db`; empty when none.
     worker_model: []const u8 = "",
+    /// The level the parent gave this worker run; null: none.
+    run_thinking: ?layers.ThinkingParent = null,
     /// The authorized account reader for this runner; null: usage is unsupported.
     usage_reader: ?UsageCache.Reader = null,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
@@ -793,6 +797,7 @@ pub fn open(
         .backend_sink = options.backend_sink,
         .worker = options.worker,
         .worker_model = options.worker_model,
+        .run_thinking = options.run_thinking,
         .writer = writer,
         .project_db = project_db,
         .session_id = session_id,
@@ -4229,8 +4234,11 @@ fn model_settings(
     try codec.write_string(w, runner.session_id);
     try w.writeAll(",\"sessionId\":");
     try codec.write_string(w, runner.session_id);
-    try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTr" ++
-        "ust\":{\"root\":");
+    const thinking = layers.thinking_in_force(&runner.settings.stack, runner.run_thinking);
+    try w.print(
+        ",\"thinkingLevel\":\"{t}\",\"thinkingSource\":\"{t}\",\"workspaceTrust\":{{\"root\":",
+        .{ thinking.level, thinking.source },
+    );
     try codec.write_string(w, runner.untrusted_root orelse runner.invocation_root orelse "");
     try w.print(",\"trusted\":{}", .{runner.untrusted_root == null});
     const pending = try runner.pending_hosts(arena);

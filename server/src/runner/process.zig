@@ -1452,6 +1452,10 @@ pub fn run(
         .db_path = session_db,
         .worker = worker_run != null,
         .worker_model = worker_model,
+        .run_thinking = if (run_thinking) |level| .{
+            .level = level,
+            .from = if (worker_run.?.thinking_from == .workers) .workers else .worker_start,
+        } else null,
         .plugins = plugins,
         .backend = backend orelse initial_backend(
             effective_start_model,
@@ -2120,6 +2124,12 @@ const WorkerModelControl = struct {
         if (control.antigravity_driver) |drv| try drv.set_thinking(level);
     }
 
+    /// The parent's new `start{effort=}` level is the one that session/read shows.
+    fn show_thinking(control: *WorkerModelControl, level: Native.thinking_module.Level) void {
+        const runner = control.runner orelse return;
+        runner.run_thinking = .{ .level = level, .from = .worker_start };
+    }
+
     fn refresh_worker_model(control: *WorkerModelControl) worker_db.Error!void {
         var scratch_state: std.heap.ArenaAllocator = .init(control.owned.child_allocator);
         defer scratch_state.deinit();
@@ -2143,7 +2153,10 @@ const WorkerModelControl = struct {
         if (pick.thinking_from == .worker_start) {
             if (pick.thinking) |level| {
                 if (level != control.thinking or control.thinking_from != .worker_start) {
-                    if (level.level_of()) |thinking| try control.apply_thinking_drivers(thinking);
+                    if (level.level_of()) |thinking| {
+                        try control.apply_thinking_drivers(thinking);
+                        control.show_thinking(thinking);
+                    }
                     control.thinking = level;
                     control.thinking_from = .worker_start;
                 }
@@ -2180,7 +2193,10 @@ const WorkerModelControl = struct {
         if (pick.thinking_from == .worker_start) {
             if (pick.thinking) |level| {
                 if (level != control.thinking or control.thinking_from != .worker_start) {
-                    if (level.level_of()) |thinking| try control.apply_thinking_drivers(thinking);
+                    if (level.level_of()) |thinking| {
+                        try control.apply_thinking_drivers(thinking);
+                        control.show_thinking(thinking);
+                    }
                     control.thinking = level;
                     control.thinking_from = .worker_start;
                 }
@@ -2248,6 +2264,7 @@ const WorkerModelControl = struct {
                     if (level.level_of()) |thinking| {
                         native.set_thinking(thinking);
                         try control.apply_thinking_drivers(thinking);
+                        control.show_thinking(thinking);
                     }
                     control.thinking = level;
                     control.thinking_from = .worker_start;
