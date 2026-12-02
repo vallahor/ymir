@@ -336,6 +336,9 @@ pub const View = struct {
     selection: @import("timeline_selection.zig") = .{},
     /// The row under the cursor; null: the view follows the end.
     cursor: ?u32 = null,
+    /// A press in the text put the cursor: the list does not reveal its row, so the pressed
+    /// line stays under the pointer. A key that moves the cursor reveals again.
+    cursor_pointed: bool = false,
     /// The rows whose output shows; `set_open` changes it.
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -1102,7 +1105,10 @@ pub const View = struct {
                 }
             }
         }
-        if (!std.meta.eql(view.cursor, before)) view.shift = 0;
+        if (!std.meta.eql(view.cursor, before)) {
+            view.shift = 0;
+            view.cursor_pointed = false;
+        }
     }
 
     /// Moves `shift` by a sideways wheel of `delta` units, positive to the right; a unit is
@@ -3258,6 +3264,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else if (finding)
         null
     else if (view.cursor == null and view.away)
+        null
+    else if (view.cursor != null and view.cursor_pointed)
         null
     else
         view.reveal(count);

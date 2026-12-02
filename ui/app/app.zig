@@ -2957,6 +2957,7 @@ pub const App = struct {
                 &app.timeline,
                 app.view.last_list,
                 &app.view.cursor,
+                &app.view.cursor_pointed,
                 !finding and !app.panel_maxed and !app.skills.shown and app.focus == .timeline,
             );
             if (app.skills.shown) {

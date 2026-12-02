@@ -392,6 +392,7 @@ pub fn input(
     timeline: *const model.Timeline,
     list: ymui.Id,
     cursor: *?u32,
+    cursor_pointed: *bool,
     enabled: bool,
 ) Error!void {
     if (s.anchor == null and s.capture != .none) s.clear(ctx);
@@ -424,12 +425,13 @@ pub fn input(
                     if (ctx.match(event, lane, @src()) != .yes) continue;
                     const at = s.hit(ctx, timeline, lane.box, mouse.position, false) orelse
                         continue;
-                    // The press leaves the keyboard cursor alone: a cursor on a long row makes
-                    // the list reveal the row's top, which scrolls the pressed line away and
-                    // ends the drag (src/gui/app_select.odin:438, sel_post: a press sets only
-                    // the selection).
+                    // A press moves no view (src/gui/app_select.odin:438, sel_post): a cursor
+                    // on a long row reveals its top, which scrolls the pressed line away and
+                    // ends the drag. A click with no range puts the cursor on release.
                     const row_i = @backingInt(at.position.row);
                     if (mouse.clicks == 2 or mouse.clicks == 3) {
+                        cursor.* = row_i;
+                        cursor_pointed.* = true;
                         const body = timeline.row(row_i).body;
                         const lo, const hi = if (mouse.clicks == 2)
                             word_bounds(body, at.position.byte)
@@ -457,7 +459,14 @@ pub fn input(
                     s.extend(ctx, timeline, lane, mouse.position);
                     ctx.capture_release(s.capture);
                     s.capture = .none;
-                    if (s.ordered(timeline) == null) s.clear(ctx);
+                    if (s.ordered(timeline) == null) {
+                        // A click: the pane's Copy takes the row, and the view stays in place.
+                        if (s.anchor) |anchor| {
+                            cursor.* = @backingInt(anchor.row);
+                            cursor_pointed.* = true;
+                        }
+                        s.clear(ctx);
+                    }
                 }
             },
             .motion => |motion| {
