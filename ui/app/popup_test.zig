@@ -2574,7 +2574,13 @@ test "palette actions: folder picker, plugins, copy path, layout and compact emi
     try testing.expectEqualStrings(sample_path, screen.t.clipboard_text());
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "Copied session path") != null);
 
+    // Save layout opens the name dialog (lane DK4 LayoutDialog); its Enter saves.
     try run_palette_action(&screen, "Save layout");
+    for ("Review") |byte| try screen.t.type_char(byte);
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("Review", app.ui_state.docks.name_of(0));
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "Saved layout") != null);
 
     try run_palette_action(&screen, "Reset layout");

@@ -339,6 +339,7 @@ pub const SessionCatalog = struct {
                 .workspace = inputs.root,
                 .gate = inputs.gate,
                 .checker = &session.check,
+                .check_mutex = &session.check_catalog.check_mutex,
                 .admission = &session.harness.admission,
                 .coordinator = &coordination.coordinator,
             };

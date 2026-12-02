@@ -113,7 +113,8 @@ ymir-server update --check
 
 It reads the latest release of the repository that the build names (the build option `-Drelease_repo`) from GitHub
 and compares its tag with this build's version (`server/src/update.zig`): by date, then by build
-counter. A stable build takes only a stable release; a nightly build takes either channel. A `dev`
+counter. A build takes only a release of its own channel: stable takes stable, nightly takes
+nightly. A `dev`
 build has no version to compare. It only reports. A build with no
 repository says so and stops. Source builds name no repository by default. Releases made with
 `tools/release.lua` use `vallahor/ymir` unless `--repo OWNER/REPO` overrides it. The check waits

@@ -13,7 +13,10 @@ A setting comes from the most specific layer that sets it, in this order (the la
 
 1. **default**: the value in the table below.
 2. **global**: `~/.ymir/settings.json`. On Windows: `%USERPROFILE%\.ymir\settings.json`. With
-   `--state DIR` or `YMIR_STATE_DIR`: `DIR/settings.json`.
+   `--state DIR` or `YMIR_STATE_DIR`: `DIR/settings.json`. A session writes this file only
+   when its environment has `YMIR_STATE_DB` (`{"db":"<state>/ymir.db"}`), which the host gives
+   each runner and worker; else `settings/write` refuses the global scope with "no global
+   settings here: the runner knows no ymir.db (YMIR_STATE_DB)".
 3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It only
    narrows security: `mode`, `sandbox_level`, `sandbox_net` and `sandbox_bash` apply only when
    they are not wider than the layers below, `sandbox` applies only as `"on"`, and `policy` keeps only its deny and
@@ -89,7 +92,7 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `mode` | one of "read-only", "ask", "auto", "full" | `"auto"` | global, project shared, project local, session | The security mode: what asks. read-only denies writes, ask asks for every action that is not a read inside the workspace, auto and full allow all. The shared project file applies it only when it is not wider than the layers below. |
 | `model` | a string "provider/id" | none | global, project shared, project local, session | The model a session runs. |
 | `fallback` | a string "provider/id" | none | global, project shared, project local, session | The model to use when model is not usable here. |
-| `thinking` | one of "adaptive", "off", "low", "medium", "high", "xhigh" | `"adaptive"` | global, project shared, project local, session | The thinking level of requests. |
+| `thinking` | one of "adaptive", "off", "low", "medium", "high", "xhigh", "minimal", "max" | `"adaptive"` | global, project shared, project local, session | The thinking level of requests. |
 | `context` | a JSON object | none | global, project shared, project local, session | Context window limits; each layer's object merges field by field into the fold policy. at: the context size in tokens past which the agent summarizes its older steps, at most 85% of the model's window. The environment variable CTX_AT (the bench's) overrides at in a main session. |
 | `tools_mode` | one of "all", "codemode" | `"codemode"` | global, project shared, project local, session | The tools the provider gets: all sends every tool and codemode, codemode sends codemode alone. The environment variable YMIR_TOOLS overrides it. |
 | `tools_mode_models` | an object of "provider/id" to "all" or "codemode" | none | global, project shared, project local, session | A model's own tools mode, over tools_mode. A layer replaces the object of the layers below whole. |

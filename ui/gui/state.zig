@@ -2,6 +2,7 @@
 const std = @import("std");
 const ids = @import("state_ids.zig");
 const schema = @import("state_settings.zig");
+const app_state = @import("ymir_app").state;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 pub const MAX_BYTES = 1 << 20;
@@ -58,6 +59,13 @@ fn Map(comptime K: type, comptime V: type) type {
     };
 }
 pub const TabOrders = Map(StripKey, []const Tab);
+pub const Dock = struct {
+    docks: app_state.Docks = .{},
+
+    pub fn jsonStringify(self: Dock, out: *std.json.Stringify) !void {
+        try app_state.write_docks(out, &self.docks);
+    }
+};
 pub const State = struct {
     version: u32 = 1,
     pinned_projects: []const ProjectId = &.{},
@@ -82,6 +90,7 @@ pub const State = struct {
     auto_skills: []const ids.SkillId = &.{},
     auto_skills_project: Map(ProjectId, []const ids.SkillId) = .{},
     tab_orders: TabOrders = .{},
+    dock: ?Dock = null,
 };
 
 const ReadError = error{ InvalidState, UnknownEnum, OutOfMemory };
@@ -114,6 +123,10 @@ fn width(px: f32, fallback: f32) f32 {
 
 fn read_value(comptime T: type, arena: Allocator, v: Value) ReadError!T {
     if (T == []const u8) return if (v == .string) arena.dupe(u8, v.string) else error.InvalidState;
+    if (T == Dock) {
+        if (v != .object) return error.InvalidState;
+        return .{ .docks = app_state.read_docks(v.object) };
+    }
     if (T == Tab) {
         if (v != .string) return error.InvalidState;
         const pin = std.mem.startsWith(u8, v.string, "*");

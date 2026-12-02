@@ -20,6 +20,9 @@ const git_facts = @import("../workers/git_facts.zig");
 const run_module = @import("../workers/run.zig");
 const codemode = @import("../codemode/codemode.zig");
 const NestedPolicy = @import("../codemode/agent_tool.zig").NestedPolicy;
+const Check = @import("../checks/Check.zig");
+const checks_config = @import("../codemode/checks_config.zig");
+const Admission = @import("../sandbox/admission.zig");
 
 const BASH = "/bin/bash";
 const PLAIN: guard.Guard = .{ .kind = .passthrough, .available = false };
@@ -218,6 +221,84 @@ test "nets handlers: a bash command gives its exit code, counts, output end and 
     try testing.expectEqualStrings("ymir/w", record.branch);
     try testing.expectEqual(40, record.tip.len);
     try testing.expect(record.dirty);
+}
+
+/// Runs one net check on its own thread and notes its end.
+const CheckThread = struct {
+    checker: *const Check,
+    check_mutex: *std.Io.Mutex,
+    admission: *Admission,
+    paths: []const []const u8,
+    stop: *const std.atomic.Value(bool),
+    ended: std.atomic.Value(bool) = .init(false),
+    outcome: ?handlers.Outcome = null,
+
+    fn run(thread: *CheckThread) void {
+        defer thread.ended.store(true, .release);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const policy: handlers.Policy = .{ .gate = .none, .asker = null, .stop = thread.stop };
+        const record = handlers.check(
+            arena_state.allocator(),
+            testing.io,
+            policy,
+            thread.checker,
+            thread.check_mutex,
+            thread.admission,
+            thread.paths,
+            OP,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return,
+        };
+        thread.outcome = record.outcome;
+    }
+};
+
+// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d
+// -- src (none: the reference has no background net drive thread)
+test "nets handlers: a check waits for the session's check lock" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    const config: checks_config.Config = .{};
+    const checker: Check = .{
+        .io = io,
+        .clock = fixture.system.clock(),
+        .root = fixture.tree,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = PLAIN,
+        .gate = .none,
+        .checks = &config,
+        // A path list over the limit ends the check before it reads the LSP table.
+        .lsp_tool = undefined,
+    };
+    const paths = try arena.alloc([]const u8, 2049);
+    for (paths) |*path| path.* = "a.zig";
+    var admission: Admission = .{};
+    var check_mutex: std.Io.Mutex = .init;
+    var thread: CheckThread = .{
+        .checker = &checker,
+        .check_mutex = &check_mutex,
+        .admission = &admission,
+        .paths = paths,
+        .stop = &fixture.no_stop,
+    };
+    check_mutex.lockUncancelable(io);
+    const spawned = std.Thread.spawn(.{}, CheckThread.run, .{&thread}) catch |err| {
+        check_mutex.unlock(io);
+        return err;
+    };
+    try io.sleep(.fromMilliseconds(300), .awake);
+    const ended_while_locked = thread.ended.load(.acquire);
+    check_mutex.unlock(io);
+    spawned.join();
+    try testing.expect(!ended_while_locked);
+    try testing.expect(thread.ended.load(.acquire));
+    try testing.expectEqual(handlers.Outcome.failed, thread.outcome.?);
 }
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)

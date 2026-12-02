@@ -117,7 +117,6 @@ pub const Change = enum { trust, enable, disable };
 
 /// Why an install is refused.
 pub const InstallError = error{
-    InstallUnsupported,
     SourceOpen,
     SourceRefused,
     FolderMake,
@@ -170,7 +169,6 @@ pub const Diagnostics = struct {
 pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocator.Error![]const u8 {
     const d = diagnostics;
     return switch (err) {
-        error.InstallUnsupported => "plugin packages do not install on Windows yet",
         error.SourceOpen => arena.print("{s}: the folder does not open", .{d.subject}),
         error.SourceRefused, error.PluginUnusable => d.cause,
         error.FolderMake => "the plugin folder cannot be made",
@@ -270,7 +268,6 @@ pub fn install(
     source: []const u8,
     diagnostics: ?*Diagnostics,
 ) (InstallError || Allocator.Error)!void {
-    if (builtin.os.tag == .windows) return error.InstallUnsupported;
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
     const io = host.io;
@@ -303,6 +300,17 @@ pub fn install(
         .{ .cause = "native is reserved for the native plugin folder" },
         error.SourceRefused,
     );
+    // The id names the package folder: a device name such as `con` or `com1` is no folder on
+    // Windows.
+    switch (Package.NAME_RULES) {
+        .posix => {},
+        .windows => if (!Package.windows_name_valid(id)) return refuse(
+            InstallError,
+            diagnostics,
+            .{ .cause = try scratch.print("the id {s} is a reserved Windows name", .{id}) },
+            error.SourceRefused,
+        ),
+    }
     Io.Dir.cwd().createDirPath(io, host.plugins_dir) catch return error.FolderMake;
     const stat = Io.Dir.cwd().statFile(
         io,
@@ -315,7 +323,7 @@ pub fn install(
         .{ .subject = host.plugins_dir },
         error.FolderNotFolder,
     );
-    var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{ .follow_symlinks = false }) catch
+    var plugins = Package.open_folder(io, Io.Dir.cwd(), host.plugins_dir, .{}) catch
         return error.FolderOpen;
     defer plugins.close(io);
     var native = try open_native(plugins, io, read.manifest.runtime == .native);
@@ -373,9 +381,8 @@ fn open_native(plugins: Io.Dir, io: Io, create: bool) InstallError!?Io.Dir {
         error.PathAlreadyExists => {},
         else => return error.FolderMake,
     };
-    var folder = plugins.openDir(io, NATIVE_FOLDER, .{
+    var folder = Package.open_folder(io, plugins, NATIVE_FOLDER, .{
         .iterate = true,
-        .follow_symlinks = false,
     }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return error.FolderOpen,
@@ -505,10 +512,11 @@ const Purpose = enum { inspect, reload };
 
 fn scan(host: *Host, arena: Allocator, purpose: Purpose) Allocator.Error![]Found {
     const io = host.io;
-    var plugins = Io.Dir.cwd().openDir(
+    var plugins = Package.open_folder(
         io,
+        Io.Dir.cwd(),
         host.plugins_dir,
-        .{ .iterate = true, .follow_symlinks = false },
+        .{ .iterate = true },
     ) catch return &.{};
     defer plugins.close(io);
     var native = open_native(plugins, io, false) catch |err| {
@@ -601,7 +609,7 @@ fn gather_ids(
 /// The installed package `id`: its manifest, or why it cannot load.
 fn find(host: *Host, arena: Allocator, id: []const u8) Allocator.Error!Found {
     const io = host.io;
-    var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{ .follow_symlinks = false }) catch
+    var plugins = Package.open_folder(io, Io.Dir.cwd(), host.plugins_dir, .{}) catch
         return .{ .id = id, .@"error" = "the plugin is not installed" };
     defer plugins.close(io);
     var native = open_native(plugins, io, false) catch
@@ -625,7 +633,7 @@ fn find_at(
     if (split and flat) return .{ .id = id, .@"error" = "the plugin id has two packages" };
     const location: Location = if (split) .native else .flat;
     const parent = if (split) native.? else plugins;
-    var dir = parent.openDir(io, id, .{ .follow_symlinks = false }) catch return .{
+    var dir = Package.open_folder(io, parent, id, .{}) catch return .{
         .id = id,
         .@"error" = "the plugin is not installed or its folder does not open",
     };
@@ -669,14 +677,14 @@ fn package_path(
 
 fn open_package(host: *const Host, found: Found) Io.Dir.OpenError!Io.Dir {
     const io = host.io;
-    var root = try Io.Dir.cwd().openDir(io, host.plugins_dir, .{ .follow_symlinks = false });
+    var root = try Package.open_folder(io, Io.Dir.cwd(), host.plugins_dir, .{});
     defer root.close(io);
     switch (found.location) {
-        .flat => return root.openDir(io, found.id, .{ .follow_symlinks = false }),
+        .flat => return Package.open_folder(io, root, found.id, .{}),
         .native => {
-            var folder = try root.openDir(io, NATIVE_FOLDER, .{ .follow_symlinks = false });
+            var folder = try Package.open_folder(io, root, NATIVE_FOLDER, .{});
             defer folder.close(io);
-            return folder.openDir(io, found.id, .{ .follow_symlinks = false });
+            return Package.open_folder(io, folder, found.id, .{});
         },
     }
 }
@@ -792,7 +800,6 @@ fn load_native(
     item: Found,
     diagnostics: ?*Package.Diagnostics,
 ) (ReloadError || Allocator.Error)!void {
-    if (builtin.os.tag == .windows) return error.WindowsUnsupported;
     // A selected package was hashed for its trust.
     const fingerprint = item.fingerprint.?;
     package.arena = .init(host.gpa);
@@ -1357,7 +1364,8 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
 
 const CopyError = error{ FileRead, FileFolder, FileWrite };
 
-/// Copies `path` of the package into the stage, with its folders.
+/// Copies the bytes of `path` of the package into a new file of the stage, with its folders:
+/// a copy, never a link. The source opens one checked part at a time (Package.open_file).
 fn copy_file(
     scratch: Allocator,
     io: Io,
@@ -1366,14 +1374,18 @@ fn copy_file(
     path: []const u8,
     diagnostics: ?*Diagnostics,
 ) (CopyError || Allocator.Error)!void {
-    const bytes = from.readFileAlloc(
-        io,
-        path,
+    const file = Package.open_file(io, from, path) catch
+        return refuse(CopyError, diagnostics, .{ .subject = path }, error.FileRead);
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    const bytes = reader.interface.allocRemaining(
         scratch,
         .limited(FILE_BYTES_MAX),
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return refuse(CopyError, diagnostics, .{ .subject = path }, error.FileRead),
+        error.ReadFailed,
+        error.StreamTooLong,
+        => return refuse(CopyError, diagnostics, .{ .subject = path }, error.FileRead),
     };
     if (std.fs.path.dirname(path)) |folder| {
         to.createDirPath(io, folder) catch
@@ -1395,7 +1407,7 @@ fn feed_part(hash: *std.crypto.hash.sha2.Sha256, name: []const u8, length: u64) 
 }
 
 fn hash_file(hash: *std.crypto.hash.sha2.Sha256, io: Io, dir: Io.Dir, path: []const u8) bool {
-    const file = dir.openFile(io, path, .{}) catch return false;
+    const file = Package.open_file(io, dir, path) catch return false;
     defer file.close(io);
     const stat = file.stat(io) catch return false;
     if (stat.size > FILE_BYTES_MAX) return false;

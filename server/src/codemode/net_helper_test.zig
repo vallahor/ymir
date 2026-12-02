@@ -914,6 +914,93 @@ test "net helper: effect-bearing net persists across reopen and drives bash hand
     try testing.expect(std.mem.find(u8, fake.last_args, "echo hello net") != null);
 }
 
+// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d
+// -- src (none: the reference has no background net drive, so no second driver of a run)
+test "net helper: a run that another driver holds is not driven again" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: FakeCatalog = .{ .gpa = gpa, .bash_exit = 0, .bash_output = "hello net\n" };
+    defer fake.deinit();
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var clk: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    const workspace = try std.Io.Dir.cwd().realPathFileAlloc(
+        testing.io,
+        try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{&tdb.tmp.sub_path}),
+        arena,
+    );
+    const started = try engine.start(
+        gpa,
+        arena,
+        tdb.db,
+        "nr_claimed",
+        NET_EFFECT,
+        &.{.{ .place = "job", .token = "{cmd = \"echo hello net\"}" }},
+        "tester",
+        clk.wall,
+    );
+    var run = switch (started) {
+        .run => |r| r,
+        .refused, .failed => return error.TestUnexpectedResult,
+    };
+    defer run.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+    _ = try engine.round(&run, gpa, tdb.db, clk.wall, &began);
+    try testing.expectEqual(@as(usize, 1), run.ops.items.len);
+    const net_rt: net_helper.Runtime = .{
+        .db = tdb.db,
+        .gpa = gpa,
+        .owner = "tester",
+        .clock = clk.clock(),
+        .io = testing.io,
+        .catalog = fake.catalog(),
+        .workspace = workspace,
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // Another driver (a background job) holds the run: no drive runs its bash op.
+    const held = net_helper.claim_run("nr_claimed") orelse return error.TestUnexpectedResult;
+    try testing.expectError(error.RunBusy, net_helper.drive_run(
+        gpa,
+        arena,
+        tdb.db,
+        net_rt,
+        null,
+        &stop,
+        "nr_claimed",
+        .background,
+    ));
+    const script = try run_script(arena, &fake, net_rt, "net{drive = \"nr_claimed\"}");
+    try testing.expect(script.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        script.text,
+        "net: run \"nr_claimed\" has another drive now; drive it again later",
+    ) != null);
+    try testing.expectEqual(@as(u32, 0), fake.bash_calls);
+    try testing.expect(net_helper.claim_run("nr_claimed") == null);
+
+    // The holder ends: the next drive claims the run and settles the op once.
+    held.release();
+    const outcome = try net_helper.drive_run(
+        gpa,
+        arena,
+        tdb.db,
+        net_rt,
+        null,
+        &stop,
+        "nr_claimed",
+        .background,
+    );
+    try testing.expectEqual(@as(u32, 1), outcome.settled);
+    try testing.expectEqual(@as(u32, 1), fake.bash_calls);
+    const again = net_helper.claim_run("nr_claimed") orelse return error.TestUnexpectedResult;
+    again.release();
+}
+
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "net helper: drive runs msg, ask_user, wait, and timer through Coordination and clock" {
     const gpa = testing.allocator;

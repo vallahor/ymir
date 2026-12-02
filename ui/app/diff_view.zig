@@ -195,6 +195,7 @@ pub const Action = union(enum) {
 pub const Launcher = enum { closed, center, right, worker, session };
 pub const Surface = enum(u8) { diff, git, files, plan, nets, pulls };
 pub const LauncherChoice = enum(u8) { diff, files, plan, nets, terminal };
+pub const LauncherRequest = struct { choice: LauncherChoice, owner: Launcher };
 const TerminalTabs = @import("TerminalTabs.zig");
 
 /// Optional inline staging action requested from a file row in `DiffView`.
@@ -448,6 +449,7 @@ pub const DiffView = struct {
     surface: Surface = .diff,
     git_is_jj: bool = false,
     launcher_choice: ?LauncherChoice = null,
+    launcher_request: ?LauncherRequest = null,
     terminal_requested: bool = false,
     pull_tab: ?@import("github.zig").Number = null,
     source: enum { pending, git, recorded } = .pending,
@@ -1383,7 +1385,7 @@ fn view_launcher(
         .selected = view.launcher_choice == .files,
     });
     if (files_picked) {
-        view.surface = .files;
+        view.launcher_request = .{ .choice = .files, .owner = owner };
         view.launcher = .closed;
         ctx.refresh(@src());
     }
@@ -1393,7 +1395,7 @@ fn view_launcher(
         .selected = view.launcher_choice == .plan,
     });
     if (plan_picked) {
-        view.surface = .plan;
+        view.launcher_request = .{ .choice = .plan, .owner = owner };
         view.launcher = .closed;
         ctx.refresh(@src());
     }
@@ -1403,7 +1405,7 @@ fn view_launcher(
         .selected = view.launcher_choice == .nets,
     });
     if (nets_picked) {
-        view.surface = .nets;
+        view.launcher_request = .{ .choice = .nets, .owner = owner };
         view.launcher = .closed;
         ctx.refresh(@src());
     }
@@ -1414,7 +1416,7 @@ fn view_launcher(
                 .icon = .terminal,
                 .selected = view.launcher_choice == .terminal,
             })) {
-                view.terminal_requested = true;
+                view.launcher_request = .{ .choice = .terminal, .owner = owner };
                 view.launcher = .closed;
                 ctx.refresh(@src());
             }
@@ -1446,7 +1448,7 @@ fn view_launcher(
         }
     };
     if (picked) {
-        view.surface = .diff;
+        view.launcher_request = .{ .choice = .diff, .owner = owner };
         view.launcher = .closed;
         ctx.refresh(@src());
     }

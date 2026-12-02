@@ -42,10 +42,9 @@ pub const Round = struct {
     errors: u32 = 0,
     /// The tokens of all pings.
     usage: types.Usage = .{},
-    /// The cost the provider reported for its pings, in US$.
+    /// The cost the provider reported for its pings, in US$. A ping with none adds nothing: the
+    /// cost holds no estimate (src/agent_core/keepwarm.odin:267).
     cost_reported: f64 = 0,
-    /// The tokens of the pings with no reported cost: the agent prices them.
-    unpriced: types.Usage = .{},
 };
 
 pub const KEEPWARM_PERCENT: i64 = 90;
@@ -137,7 +136,7 @@ pub fn pinged(keepwarm: *Keepwarm, now_ms: i64, usage: ?types.Usage) bool {
     const round = &keepwarm.round;
     round.pings += 1;
     add(&round.usage, got);
-    if (got.cost) |cost| round.cost_reported += cost else add(&round.unpriced, got);
+    if (got.cost) |cost| round.cost_reported += cost;
     keepwarm.touched_ms = now_ms;
     return got.cache_read > 0;
 }
@@ -157,6 +156,7 @@ fn add(sum: *types.Usage, usage: types.Usage) void {
 
 const testing = std.testing;
 
+// reference: src/agent_core/keepwarm_test.odin:198 (the interval and the saving floor), :214
 test "agent keepwarm: the interval, the worth and the stop rules" {
     try testing.expectEqual(@as(i64, 270_000), every_ms(CACHE_LIFE_MS));
     try testing.expectEqual(@as(i64, 10_000), every_ms(20_000));
@@ -177,11 +177,10 @@ test "agent keepwarm: the interval, the worth and the stop rules" {
     try testing.expectEqual(@as(?i64, 541_000), keepwarm.next_ms());
     try testing.expectEqual(@as(u32, 1), keepwarm.round.pings);
     try testing.expectEqual(@as(u64, 50_000), keepwarm.round.usage.cache_read);
-    try testing.expectEqual(@as(u64, 50_000), keepwarm.round.unpriced.cache_read);
+    try testing.expectEqual(@as(f64, 0), keepwarm.round.cost_reported);
     // A reported cost is kept as it is.
     try testing.expect(keepwarm.pinged(541_000, .{ .cache_read = 5, .cost = 0.25 }));
     try testing.expectEqual(@as(f64, 0.25), keepwarm.round.cost_reported);
-    try testing.expectEqual(@as(u64, 50_000), keepwarm.round.unpriced.cache_read);
     // A cold ping and a failed one end the round's pings; a failure counts as an error.
     try testing.expect(!keepwarm.pinged(811_000, .{ .cache_write = 50_000 }));
     try testing.expect(!keepwarm.pinged(811_000, null));

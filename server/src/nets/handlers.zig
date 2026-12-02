@@ -538,12 +538,14 @@ pub fn record_of_bash(
 }
 
 /// Runs the check tool on `paths` (empty: the changed files), after the policy check of the
-/// call `check {paths}`.
+/// call `check {paths}`. `check_mutex` is the session's check lock (`CheckCatalog`): a net
+/// drive thread and a turn do not use the checkers and the LSP client at once.
 pub fn check(
     arena: Allocator,
     io: Io,
     policy: Policy,
     checker: *const Check,
+    check_mutex: *Io.Mutex,
     admission: *Admission,
     paths: []const []const u8,
     op: []const u8,
@@ -558,7 +560,11 @@ pub fn check(
     }
     const began = Io.Timestamp.now(io, .awake);
     var notes: []const Check.Note = &.{};
-    const done = try checker.checked(arena, call_args, false, policy.stop, admission, &notes);
+    // The same lock as the check tool's catalog route: one check at a time per session.
+    check_mutex.lockUncancelable(io);
+    const checked = checker.checked(arena, call_args, false, policy.stop, admission, &notes);
+    check_mutex.unlock(io);
+    const done = try checked;
     const elapsed_ns = began.untilNow(io, .awake).nanoseconds;
     var record = record_of_check(done);
     record.duration_ms = @intCast(@divFloor(@max(0, elapsed_ns), std.time.ns_per_ms));

@@ -87,11 +87,17 @@ pub const Layout = struct {
 pub const DOCK_VERSION: i64 = 2;
 const DOCK_VERSION_FIRST: i64 = 1;
 
-/// The dock trees: the last one, restored at start, and the saved layouts by slot of
-/// `dock.LAYOUT_NAMES`. A tree that is absent or not whole is null: the default is used.
+/// The dock trees: the last one, restored at start, and the saved layouts with optional custom
+/// names (defaulting to `dock.LAYOUT_NAMES`). A tree that is absent or not whole is null.
 pub const Docks = struct {
     last: ?dock.Tree = null,
     saved: [dock.LAYOUTS_MAX]?dock.Tree = @splat(null),
+    names: [dock.LAYOUTS_MAX]dock.LayoutName = @splat(.{}),
+
+    pub fn name_of(docks: *const Docks, slot: usize) []const u8 {
+        if (docks.names[slot].len > 0) return docks.names[slot].slice();
+        return dock.LAYOUT_NAMES[slot];
+    }
 };
 
 /// The vertical rhythm in logical pixels; scale (percent) multiplies every gap but worker_row.
@@ -905,15 +911,29 @@ fn read_layout(object: ObjectMap, layout: *Layout) void {
 
 /// The trees of a "dock" object of DOCK_VERSION; another version, a name that is not of
 /// `dock.LAYOUT_NAMES` and a tree that is not whole give no tree.
-fn read_docks(object: ObjectMap) Docks {
+pub fn read_docks(object: ObjectMap) Docks {
     var docks: Docks = .{};
     const version = whole(object.get("version") orelse return docks) orelse return docks;
     if (version < DOCK_VERSION_FIRST or version > DOCK_VERSION) return docks;
     docks.last = read_tree(object.get("tree"), version);
     const saved = object_of(object.get("saved")) orelse return docks;
     for (saved.keys(), saved.values()) |key, value| {
-        for (dock.LAYOUT_NAMES, &docks.saved) |name, *slot| {
-            if (std.mem.eql(u8, name, key)) slot.* = read_tree(value, version);
+        var matched = false;
+        for (dock.LAYOUT_NAMES, &docks.saved, &docks.names) |name, *slot, *label| {
+            if (std.mem.eql(u8, name, key)) {
+                slot.* = read_tree(value, version);
+                label.* = .{};
+                matched = true;
+                break;
+            }
+        }
+        if (matched or key.len == 0 or key.len > dock.LAYOUT_NAME_BYTES_MAX) continue;
+        const parsed = read_tree(value, version) orelse continue;
+        for (&docks.saved, &docks.names) |*slot, *label| {
+            if (slot.* != null) continue;
+            slot.* = parsed;
+            label.* = .from(key);
+            break;
         }
     }
     return docks;
@@ -1150,7 +1170,7 @@ fn write_state(
 }
 
 /// A state with no dock tree leaves the "dock" object out.
-fn docks_kept(docks: *const Docks) bool {
+pub fn docks_kept(docks: *const Docks) bool {
     if (docks.last != null) return true;
     for (docks.saved) |saved| {
         if (saved != null) return true;
@@ -1158,7 +1178,7 @@ fn docks_kept(docks: *const Docks) bool {
     return false;
 }
 
-fn write_docks(w: *std.json.Stringify, docks: *const Docks) std.Io.Writer.Error!void {
+pub fn write_docks(w: *std.json.Stringify, docks: *const Docks) std.Io.Writer.Error!void {
     try w.beginObject();
     try w.objectField("version");
     try w.write(DOCK_VERSION);
@@ -1168,9 +1188,9 @@ fn write_docks(w: *std.json.Stringify, docks: *const Docks) std.Io.Writer.Error!
     }
     try w.objectField("saved");
     try w.beginObject();
-    for (docks.saved, dock.LAYOUT_NAMES) |saved, name| {
+    for (docks.saved, 0..) |saved, slot| {
         const tree = saved orelse continue;
-        try w.objectField(name);
+        try w.objectField(docks.name_of(slot));
         try write_tree(w, &tree);
     }
     try w.endObject();

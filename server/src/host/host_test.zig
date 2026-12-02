@@ -5388,7 +5388,9 @@ test "host net drive: bash sleep 30 does not block prompts and Stop ends the op"
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
     defer host.fd_module.close(client.fd);
     var buffer: [512]u8 = undefined;
-    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
+    _ = try result_of(
+        try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"),
+    );
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
     _ = try result_of(try send_request(
         &client,
@@ -5587,7 +5589,8 @@ test "host net drive: busy owner runs op after turn.completed" {
     defer memory.deinit();
     const arena = memory.allocator();
     const root = try safe_root.create(arena, io, null);
-    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("net drive test: remove {s}: {t}", .{ root, err });
     const listen_dir = try arena.print("{s}/l", .{root});
     try std.Io.Dir.cwd().createDirPath(io, listen_dir);
     const db_path = try session_module.db_path(arena, root, SESSION);
@@ -5625,7 +5628,9 @@ test "host net drive: busy owner runs op after turn.completed" {
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
     defer host.fd_module.close(client.fd);
     var buffer: [512]u8 = undefined;
-    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
+    _ = try result_of(
+        try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"),
+    );
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
     _ = try result_of(try send_request(
         &client,
@@ -5634,7 +5639,8 @@ test "host net drive: busy owner runs op after turn.completed" {
         "session/subscribe",
         "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
     ));
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/read\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
     for (0..500) |_| {
         if (stub.runner_fd.load(.acquire) >= 0) break;
         sleep_ms(10);
@@ -5647,19 +5653,27 @@ test "host net drive: busy owner runs op after turn.completed" {
     const id_s = (std.mem.find(u8, fwd, "\"id\":") orelse return error.NoId) + 5;
     var id_e = id_s;
     while (id_e < fwd.len and fwd[id_e] >= '0' and fwd[id_e] <= '9') id_e += 1;
-    try runner_in.send(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{fwd[id_s..id_e]}));
+    try runner_in.send(try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n",
+        .{fwd[id_s..id_e]},
+    ));
     _ = try client.expect("\"id\":20,");
 
     // Runner enters an open turn.
     try runner_in.send(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"seq\":1,\"type\":\"turn.started\",\"at\":1,\"turn\":\"t_1\",\"data\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"seq\":1," ++
+            "\"type\":\"turn.started\",\"at\":1,\"turn\":\"t_1\",\"data\":{}}}\n",
     );
     _ = try client.expect("\"type\":\"turn.started\"");
 
     // Seed a net run with an open bash op and poke the host while the turn is open.
     try seed_net_bash_run(gpa, arena, root, "nr_busy_1", "sup:s_1", "echo ok");
     try runner_in.send(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"seq\":2,\"type\":\"x-ymir/net.updated\",\"at\":2,\"data\":{\"run\":\"nr_busy_1\",\"name\":\"drive-test\",\"kind\":\"fired\",\"state\":\"running\",\"digest\":\"d\",\"net_seq\":2,\"firings\":1}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"seq\":2," ++
+            "\"type\":\"x-ymir/net.updated\",\"at\":2,\"data\":{\"run\":\"nr_busy_1\"," ++
+            "\"name\":\"drive-test\",\"kind\":\"fired\",\"state\":\"running\",\"digest\":\"d\"," ++
+            "\"net_seq\":2,\"firings\":1}}}\n",
     );
     _ = try client.expect("\"type\":\"x-ymir/net.updated\"");
 
@@ -5669,7 +5683,9 @@ test "host net drive: busy owner runs op after turn.completed" {
 
     // Once turn.completed arrives, the host must dispatch host/net.drive.
     try runner_in.send(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"seq\":3,\"type\":\"turn.completed\",\"at\":3,\"turn\":\"t_1\",\"data\":{\"status\":\"completed\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"seq\":3," ++
+            "\"type\":\"turn.completed\",\"at\":3,\"turn\":\"t_1\"," ++
+            "\"data\":{\"status\":\"completed\"}}}\n",
     );
     const drive = try runner_in.expect("\"method\":\"host/net.drive\"");
     try testing.expect(std.mem.find(u8, drive, "\"run\":\"nr_busy_1\"") != null);
@@ -5685,7 +5701,8 @@ test "host net drive: runner dies and restarts then op is re-dispatched" {
     defer memory.deinit();
     const arena = memory.allocator();
     const root = try safe_root.create(arena, io, null);
-    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("net drive test: remove {s}: {t}", .{ root, err });
     const listen_dir = try arena.print("{s}/l", .{root});
     try std.Io.Dir.cwd().createDirPath(io, listen_dir);
     const db_path = try session_module.db_path(arena, root, SESSION);
@@ -5724,7 +5741,9 @@ test "host net drive: runner dies and restarts then op is re-dispatched" {
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
     defer host.fd_module.close(client.fd);
     var buffer: [512]u8 = undefined;
-    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
+    _ = try result_of(
+        try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"),
+    );
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
     _ = try result_of(try send_request(
         &client,
@@ -5733,7 +5752,8 @@ test "host net drive: runner dies and restarts then op is re-dispatched" {
         "session/subscribe",
         "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
     ));
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/read\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
     for (0..500) |_| {
         if (stub.runner_fd.load(.acquire) >= 0) break;
         sleep_ms(10);
@@ -5749,7 +5769,8 @@ test "host net drive: runner dies and restarts then op is re-dispatched" {
     _ = try client.expect("the session runner exited");
 
     // Next runner RPC restarts the runner; host must re-dispatch host/net.drive on runner/ready.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/read\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
     for (0..500) |_| {
         if (stub.starts.load(.acquire) >= 2) break;
         sleep_ms(10);

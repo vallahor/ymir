@@ -1,7 +1,7 @@
 //! `ymir-server update --check`: reads the latest release of this build's GitHub repository
 //! (the build option `-Drelease_repo`, OWNER/REPO) and says whether it is newer than this build.
 //! Both versions follow the calendar scheme of shared/Version.zig (lesson 150); a stable build
-//! takes only a stable release, a nightly build either channel (`Version.offers`).
+//! takes only a release of its own channel (`Version.offers`).
 //! The check runs only when a person runs the command; the server never checks by itself. It
 //! sends one GET to api.github.com and nothing about the machine or its projects.
 //!
@@ -477,13 +477,16 @@ test "update: a newer, equal or older latest tag against a versioned build" {
     const week_10 = "2026.w10.d1.a1-stable";
     const week_9 = try check_with(arena, tagged("v2026.w9.d1.a1-stable"), "o/r", week_10);
     try testing.expectEqualStrings("v2026.w9.d1.a1-stable", week_9.current);
-    // A stable build takes only a stable release; a nightly build takes either channel.
+    // A build takes only a release of its own channel (decision update-channels-stay-separate).
     const nightly_tag = "v2026.w49.d4.a1-nightly";
     const stable_build = try check_with(arena, tagged(nightly_tag), "o/r", build);
     try testing.expectEqualStrings(nightly_tag, stable_build.current);
     const nightly = "2026.w49.d3.a1-nightly";
     const nightly_build = try check_with(arena, tagged(nightly_tag), "o/r", nightly);
     try testing.expectEqualStrings(nightly_tag, nightly_build.newer);
+    const stable_tag = "v2026.w49.d4.a1-stable";
+    const stable_release = try check_with(arena, tagged(stable_tag), "o/r", nightly);
+    try testing.expectEqualStrings(stable_tag, stable_release.current);
 }
 
 // no reference test: git grep -n "@(test)" a0301b53d -- src/update (newer, parse and fetch only;

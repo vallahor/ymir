@@ -55,6 +55,8 @@ pub const Runtime = struct {
     gate: seam.Gate = .none,
     approval: ?seam.ApprovalWait = null,
     checker: ?*const Check = null,
+    /// The session's check lock (`CheckCatalog.check_mutex`); a check needs it.
+    check_mutex: ?*std.Io.Mutex = null,
     admission: ?*Admission = null,
     coordinator: ?*Coordinator = null,
 };
@@ -510,6 +512,72 @@ fn op_step(
     return ret1(ev, value.table_value(out));
 }
 
+/// The most runs that drivers of this process hold at once.
+const DRIVERS_MAX = 16;
+/// The most tries for the lock of `drivers`; it guards a scan of `DRIVERS_MAX` slots only.
+const DRIVERS_SPINS_MAX: u32 = 1 << 20;
+
+/// The runs that a driver of this process works on now: one driver per run. Two drivers keep
+/// two copies of a run. The later commit fails on the `net_event` seq key, so no event is
+/// doubled, but that driver's settle is lost and its effect runs again on the next drive. A
+/// background job, a loop drive and an in-script drive each claim the run first.
+const Drivers = struct {
+    lock: std.atomic.Mutex = .unlocked,
+    /// The Wyhash of each held run id; null: a free slot.
+    runs: [DRIVERS_MAX]?u64 = @splat(null),
+};
+
+var drivers: Drivers = .{};
+
+fn drivers_lock() bool {
+    var spins: u32 = 0;
+    while (spins < DRIVERS_SPINS_MAX) : (spins += 1) {
+        if (drivers.lock.tryLock()) return true;
+        std.atomic.spinLoopHint();
+    }
+    return false;
+}
+
+/// A claim of one run by one driver; `release` ends it.
+pub const Claim = struct {
+    slot: u32,
+
+    pub fn release(claim: Claim) void {
+        assert(claim.slot < DRIVERS_MAX);
+        if (!drivers_lock()) {
+            std.log.warn("net: the driver table stays locked; run slot {d} stays held", .{
+                claim.slot,
+            });
+            return;
+        }
+        defer drivers.lock.unlock();
+        assert(drivers.runs[claim.slot] != null);
+        drivers.runs[claim.slot] = null;
+    }
+};
+
+/// Claims `run_id` for one driver; null: another driver holds it, or `DRIVERS_MAX` runs are
+/// held.
+pub fn claim_run(run_id: []const u8) ?Claim {
+    if (!drivers_lock()) return null;
+    defer drivers.lock.unlock();
+    const key = std.hash.Wyhash.hash(0, run_id);
+    var free: ?u32 = null;
+    for (drivers.runs, 0..) |held, index| {
+        if (held) |run| {
+            if (run == key) return null;
+        } else if (free == null) {
+            free = @intCast(index);
+        }
+    }
+    const slot = free orelse return null;
+    drivers.runs[slot] = key;
+    return .{ .slot = slot };
+}
+
+/// The error of `drive_run`: `RunBusy` when another driver holds the run.
+pub const DriveError = engine.Error || error{RunBusy};
+
 /// Which effect handlers `drive_run` may execute.
 /// - `all`: every runner- and session-scoped handler (in-script `net{drive = ...}`).
 /// - `background`: only `bash` and `check` (safe off the runner loop while a turn runs).
@@ -544,7 +612,9 @@ pub fn drive_run(
     stop: *const std.atomic.Value(bool),
     run_id: []const u8,
     scope: DriveScope,
-) engine.Error!DriveRunOutcome {
+) DriveError!DriveRunOutcome {
+    const claim = claim_run(run_id) orelse return error.RunBusy;
+    defer claim.release();
     var run = try engine.recover(gpa, db, run_id);
     defer run.deinit(gpa);
     const initial_seq = run.seq;
@@ -641,6 +711,11 @@ fn op_drive(
     from_lua: bool,
 ) LuaFailure![]const Value {
     const db, const gpa = try require_store(ev, runtime, from_lua);
+    const claim = claim_run(run_id) orelse return fail(ev, from_lua, try ev.arena.print(
+        "net: run \"{s}\" has another drive now; drive it again later",
+        .{run_id},
+    ));
+    defer claim.release();
     var run = try recover_run(ev, gpa, db, run_id, from_lua);
     defer run.deinit(gpa);
 
@@ -855,6 +930,7 @@ fn drive_one_op(
         .check => blk: {
             const io = runtime.io orelse break :blk null;
             const checker = runtime.checker orelse break :blk null;
+            const check_mutex = runtime.check_mutex orelse break :blk null;
             const admission = runtime.admission orelse break :blk null;
             const args = switch (try engine.parse_op_args(gpa, scratch, .check, op.args)) {
                 .args => |parsed| parsed.check,
@@ -868,6 +944,7 @@ fn drive_one_op(
                 io,
                 policy,
                 checker,
+                check_mutex,
                 admission,
                 args.paths,
                 op_id,

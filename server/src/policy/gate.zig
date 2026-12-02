@@ -53,8 +53,11 @@ runs: check_module.Runs = .{},
 /// its strings live in `grant_arena`.
 granted: std.ArrayList([]const u8) = .empty,
 grant_arena: std.heap.ArenaAllocator,
-/// The texts of the last check.
-arena: std.heap.ArenaAllocator,
+/// The texts of the last check of each thread that checks. A turn and a net drive job check
+/// at once, so a check resets only the arena of its own thread (`results_arena`).
+results: [RESULT_THREADS_MAX]Results,
+/// Counts the checks: the thread with the oldest check gives its arena to a new thread.
+results_clock: u64 = 0,
 /// The rules this session refused by: the first refusal by a rule gets the guide line.
 guide: section.Guide = .{},
 /// The guide line is on (`YMIR_POLICY_SECTION` is not 0).
@@ -71,6 +74,17 @@ secret_offer: ?secrets_module.Offer = null,
 sandbox_switch: ?Procs.SandboxSwitch = null,
 /// A sandboxed shell really runs in the OS sandbox: a backend works, and it is not nested.
 sandbox_active: bool = false,
+
+/// The most threads whose last texts stay valid at once.
+const RESULT_THREADS_MAX = 8;
+
+/// The arena of one thread's last check.
+const Results = struct {
+    thread: ?std.Thread.Id = null,
+    /// The `results_clock` of the thread's last check.
+    used_at: u64 = 0,
+    arena: std.heap.ArenaAllocator,
+};
 
 /// The refusal when the check itself fails: nothing runs without a decision.
 pub const OUT_OF_MEMORY_TEXT =
@@ -91,7 +105,7 @@ pub fn init(
     session: check_module.Session,
     clock: Clock,
 ) PolicyGate {
-    return .{
+    var gate: PolicyGate = .{
         .gpa = gpa,
         .io = io,
         .policy = policy,
@@ -99,12 +113,14 @@ pub fn init(
         .clock = clock,
         .resolver = .{ .io = io },
         .grant_arena = .init(gpa),
-        .arena = .init(gpa),
+        .results = undefined,
     };
+    for (&gate.results) |*results| results.* = .{ .arena = .init(gpa) };
+    return gate;
 }
 
 pub fn deinit(gate: *PolicyGate) void {
-    gate.arena.deinit();
+    for (&gate.results) |*results| results.arena.deinit();
     gate.grant_arena.deinit();
     gate.policy.deinit();
     gate.* = undefined;
@@ -644,7 +660,7 @@ fn secret_round(
         .denied => |note| {
             gate.mutex.lockUncancelable(gate.io);
             defer gate.mutex.unlock(gate.io);
-            return .{ .done = .{ .deny = try gate.arena.allocator().print(
+            return .{ .done = .{ .deny = try gate.results_arena(.keep).print(
                 "Blocked by a hard lock: {s} ({s})",
                 .{ lock, note },
             ) } };
@@ -729,8 +745,7 @@ fn decide_locked(
     /// The hard lock of a refused call, in `scratch`; empty: none.
     lock: *[]const u8,
 ) std.mem.Allocator.Error!Decided {
-    _ = gate.arena.reset(.retain_capacity);
-    const arena = gate.arena.allocator();
+    const arena = gate.results_arena(.reset);
     // The audit row names a script's call as the client sees it: <script call>/<number>.
     const call: check_module.Call = .{
         .tool = tool_call.name,
@@ -1004,7 +1019,35 @@ fn ask_settle(
     if (got.allowed()) return .allow;
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
-    return .{ .deny = try up_text(gate.arena.allocator(), up, got) };
+    return .{ .deny = try up_text(gate.results_arena(.keep), up, got) };
+}
+
+/// The arena of the calling thread's check texts; `.reset` starts a new check. Call it with
+/// the mutex held. The texts stay valid until the next check of the same thread, or until
+/// `RESULT_THREADS_MAX` other threads checked after it.
+fn results_arena(gate: *PolicyGate, start: enum { reset, keep }) std.mem.Allocator {
+    const thread = std.Thread.getCurrentId();
+    gate.results_clock += 1;
+    var chosen: *Results = &gate.results[0];
+    for (&gate.results) |*results| {
+        if (results.thread == thread) {
+            chosen = results;
+            break;
+        }
+        if (results.used_at < chosen.used_at) chosen = results;
+    }
+    if (chosen.thread != thread) {
+        // A new thread: no text of the oldest thread's check is read any more.
+        _ = chosen.arena.reset(.retain_capacity);
+        chosen.thread = thread;
+    }
+    chosen.used_at = gate.results_clock;
+    switch (start) {
+        .reset => _ = chosen.arena.reset(.retain_capacity),
+        .keep => {},
+    }
+    assert(chosen.thread == thread);
+    return chosen.arena.allocator();
 }
 
 /// The answer when the approval table fails: a deny.
@@ -1423,6 +1466,61 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d
+// -- src (none: the reference has no background net drive, so no second checking thread)
+test "policy gate: two threads decide at once; each keeps its own refusal text" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"file.write /p/docs/**\"}," ++
+            "{\"deny\":\"file.write /p/notes/long/**\"}]}"},
+        .{ .workspace = "/p", .project = "/p" },
+    );
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    const seam = gate.user_gate();
+    const docs_args = "{\"path\":\"/p/docs/a.md\",\"content\":\"\"}";
+    const notes_args = "{\"path\":\"/p/notes/long/b.md\",\"content\":\"\"}";
+    const docs_text = try testing.allocator.dupe(
+        u8,
+        seam.check(.{ .id = "c1", .name = "write", .args = docs_args }).deny,
+    );
+    defer testing.allocator.free(docs_text);
+    const notes_text = try testing.allocator.dupe(
+        u8,
+        seam.check(.{ .id = "c2", .name = "write", .args = notes_args }).deny,
+    );
+    defer testing.allocator.free(notes_text);
+    try testing.expect(!std.mem.eql(u8, docs_text, notes_text));
+    const Decider = struct {
+        const ROUNDS_MAX = 2000;
+        fn run(
+            gate_seam: agent_module.Gate,
+            args: []const u8,
+            expected: []const u8,
+            broken: *std.atomic.Value(u32),
+        ) void {
+            for (0..ROUNDS_MAX) |_| {
+                const result = gate_seam.check(.{ .id = "c", .name = "write", .args = args });
+                const intact = switch (result) {
+                    .deny => |text| std.mem.eql(u8, text, expected),
+                    .allow, .ask => false,
+                };
+                if (!intact) _ = broken.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var broken: std.atomic.Value(u32) = .init(0);
+    const other = try std.Thread.spawn(
+        .{},
+        Decider.run,
+        .{ seam, @as([]const u8, notes_args), @as([]const u8, notes_text), &broken },
+    );
+    Decider.run(seam, docs_args, docs_text, &broken);
+    other.join();
+    try testing.expectEqual(0, broken.load(.monotonic));
 }
 
 test "policy gate: a deny row has the call, the rule and the action; a preview writes none" {

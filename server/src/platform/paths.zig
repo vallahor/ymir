@@ -14,6 +14,8 @@ pub const COMPONENTS_MAX = shared.COMPONENTS_MAX;
 pub const STATE_FOLDER = shared.STATE_FOLDER;
 pub const SETTINGS_FILE = shared.SETTINGS_FILE;
 pub const STATE_ENV = shared.STATE_ENV;
+/// The JSON object `{"db": PATH}` that names the user's ymir.db to a runner.
+pub const STATE_DB_ENV = "YMIR_STATE_DB";
 pub const Error = shared.Error;
 pub const is_absolute = shared.is_absolute;
 pub const normalize = shared.normalize;
