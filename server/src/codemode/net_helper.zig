@@ -510,6 +510,108 @@ fn op_step(
     return ret1(ev, value.table_value(out));
 }
 
+pub const DriveRunOutcome = struct {
+    advanced: bool = false,
+    settled: u32 = 0,
+    run_id: []const u8 = "",
+    name: []const u8 = "",
+    state: net_store.RunState = .running,
+    digest: [64]u8 = undefined,
+    seq: i64 = 0,
+    firings: i64 = 0,
+    failure: []const u8 = "",
+};
+
+/// Drives a durable net run from outside Lua (used by the runner on `host/net.drive`) through
+/// the session's policy, sandbox, and tool catalog.
+pub fn drive_run(
+    gpa: Allocator,
+    arena: Allocator,
+    db: store_module.Db,
+    runtime: Runtime,
+    coordination: ?helpers.Coordination,
+    stop: *const std.atomic.Value(bool),
+    run_id: []const u8,
+) engine.Error!DriveRunOutcome {
+    var run = try engine.recover(gpa, db, run_id);
+    defer run.deinit(gpa);
+    const initial_seq = run.seq;
+
+    var settled_total: u32 = 0;
+    var attempted: std.ArrayList(u32) = .empty;
+    defer attempted.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+
+    var round_index: u32 = 0;
+    while (round_index < DRIVE_ROUNDS_MAX) : (round_index += 1) {
+        if (stop.load(.acquire)) break;
+        const now_ms = current_ms(runtime);
+        const ticked = try engine.tick(&run, gpa, db, now_ms);
+        settled_total += ticked;
+
+        if (run.state == .running) {
+            var pure_rounds: u32 = 0;
+            while (pure_rounds < START_ROUNDS_MAX) : (pure_rounds += 1) {
+                began.clearRetainingCapacity();
+                const progress = try engine.round(&run, gpa, db, now_ms, &began);
+                if (progress != .fired) break;
+            }
+        }
+
+        if (run.state != .running and run.state != .paused) break;
+
+        var settled_here: u32 = ticked;
+        var op_pos: usize = 0;
+        var op_steps: u32 = 0;
+        while (op_pos < run.ops.items.len and op_steps < DRIVE_ROUNDS_MAX) : (op_steps += 1) {
+            if (stop.load(.acquire)) break;
+            const op = run.ops.items[op_pos];
+            if (op.res.len > 0 or contains_u32(attempted.items, op.number)) {
+                op_pos += 1;
+                continue;
+            }
+            const driven = try drive_one_op(
+                &run,
+                gpa,
+                db,
+                runtime,
+                coordination,
+                stop,
+                op,
+                now_ms,
+            );
+            switch (driven) {
+                .settled => {
+                    settled_here += 1;
+                    settled_total += 1;
+                },
+                .left_open => {
+                    try attempted.append(gpa, op.number);
+                    op_pos += 1;
+                },
+                .failed_settle => {
+                    try attempted.append(gpa, op.number);
+                    break;
+                },
+            }
+        }
+        if (settled_here == 0) break;
+    }
+
+    return .{
+        .advanced = run.seq > initial_seq,
+        .settled = settled_total,
+        .run_id = try arena.dupe(u8, run.id),
+        .name = try arena.dupe(u8, run.net.name),
+        .state = run.state,
+        .digest = run.digest,
+        .seq = run.seq,
+        .firings = run.firings,
+        .failure = try arena.dupe(u8, run.failure),
+    };
+}
+
 fn op_drive(
     ev: *Eval,
     runtime: Runtime,

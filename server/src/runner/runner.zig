@@ -61,6 +61,7 @@ const trust_module = @import("../settings/trust.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const Procs = @import("../harness/procs.zig");
 const net_wire = @import("net_wire.zig");
+const net_helper = @import("../codemode/net_helper.zig");
 const net_store = @import("../nets/store.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
@@ -237,6 +238,8 @@ command_stop: std.atomic.Value(bool) = .init(false),
 /// The client and the model share one session's skill selection and payload.
 skills: ?*@import("skill_session.zig") = null,
 coordinator: ?*@import("../workers/tools.zig") = null,
+/// Session-scoped net runtime for driving runner-scoped ops (`host/net.drive`).
+net_runtime: ?*const net_helper.Runtime = null,
 /// The process loop gates automatic turns while it owns a saved wait.
 holds_mail_wait: bool = false,
 mail_wait_cancelled: bool = false,
@@ -408,6 +411,9 @@ pub const HostNote = enum {
     /// `{data: WorkerUpdatedData}`: a worker of this session changed. The runner stores the
     /// `worker.updated` event, so it has a seq like the session's own events.
     @"host/worker.updated",
+    /// `{run: string}`: the host NetDriver asks this runner to drive open runner-scoped ops
+    /// (`.bash`, `.check`) of `run` through the session's policy and tool catalog.
+    @"host/net.drive",
 };
 /// Words of an x-ymir/start environment name that may hold a credential; codemode's os.getenv
 /// check (codemode/capability.zig) reads the same list.
@@ -3964,6 +3970,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         const note = std.meta.stringToEnum(HostNote, message.method) orelse return;
         return switch (note) {
             .@"host/worker.updated" => runner.worker_updated(arena, message),
+            .@"host/net.drive" => runner.net_drive(arena, message),
         };
     }
     if (message.kind != .request) return;
@@ -4047,6 +4054,52 @@ fn worker_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     const Note = struct { data: protocol.WorkerUpdatedData };
     const note = codec.decode(Note, arena, message.params.json, null) catch return;
     _ = try runner.publish(.@"worker.updated", null, null, null, note.data, null);
+}
+
+/// The host NetDriver's request to drive open runner-scoped ops (`.bash`, `.check`) of a durable
+/// net through this session's policy, sandbox, and tool catalog when the runner is idle.
+fn net_drive(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    if (runner.busy()) return;
+    const rt = runner.net_runtime orelse return;
+    const Note = struct { run: []const u8 };
+    const note = codec.decode(Note, arena, message.params.json, null) catch return;
+    if (note.run.len == 0) return;
+    const driven = net_helper.drive_run(
+        runner.gpa,
+        arena,
+        runner.project_db,
+        rt.*,
+        null,
+        &runner.command_stop,
+        note.run,
+    ) catch |err| {
+        std.log.warn("runner: host/net.drive {s} failed: {t}", .{ note.run, err });
+        return;
+    };
+    if (!driven.advanced) return;
+    const ev: protocol.XNetUpdatedData = .{
+        .run = driven.run_id,
+        .name = driven.name,
+        .kind = switch (driven.state) {
+            .ended => .ended,
+            .failed => .failed,
+            .stopped => .stopped,
+            .paused => .paused,
+            .running => if (driven.settled > 0) .settled else .fired,
+        },
+        .state = switch (driven.state) {
+            .running => .running,
+            .paused => .paused,
+            .failed => .failed,
+            .stopped => .stopped,
+            .ended => .ended,
+        },
+        .digest = &driven.digest,
+        .net_seq = driven.seq,
+        .firings = driven.firings,
+        .@"error" = driven.failure,
+    };
+    _ = try runner.publish(.@"x-ymir/net.updated", null, null, null, ev, null);
 }
 
 fn reply(

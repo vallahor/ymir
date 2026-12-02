@@ -1505,7 +1505,10 @@ pub fn run(
         }
     }
     // The backlog's project key: the runner's, so the wire methods and the agent see one list.
-    if (coordinated) coordination.backlog_project = try arena.dupe(u8, runner.backlog_project());
+    if (coordinated) {
+        coordination.backlog_project = try arena.dupe(u8, runner.backlog_project());
+        runner.net_runtime = &session_catalog.codemode.net;
+    }
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
     var claude_session: ClaudeSession = .{ .db = runner.writer.db, .clock = system_clock.clock() };

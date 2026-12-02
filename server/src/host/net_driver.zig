@@ -63,6 +63,27 @@ pub const UpdatedSink = struct {
     }
 };
 
+/// Asks the owning session runner to drive runner-scoped ops (`.bash`, `.check`) through its
+/// policy, sandbox, and tool catalog. Returns true when a dispatch was queued.
+pub const DriveRunnerSink = struct {
+    context: *anyopaque,
+    drive_fn: *const fn (
+        context: *anyopaque,
+        project_index: u32,
+        owner: []const u8,
+        run_id: []const u8,
+    ) bool,
+
+    pub fn drive(
+        self: DriveRunnerSink,
+        project_index: u32,
+        owner: []const u8,
+        run_id: []const u8,
+    ) bool {
+        return self.drive_fn(self.context, project_index, owner, run_id);
+    }
+};
+
 /// One open project database watched by `Driver`.
 pub const ProjectDb = struct {
     index: u32,
@@ -92,10 +113,13 @@ pub const Driver = struct {
     timer_token: Token,
     ring: ?RingSink = null,
     updated: ?UpdatedSink = null,
+    drive_runner: ?DriveRunnerSink = null,
     timer_id: ?Loop.TimerId = null,
     armed_deadline_ms: ?i64 = null,
     /// Single-flight guard per net run ID: prevents re-entrant double-driving of the same run.
     in_flight: std.StringHashMapUnmanaged(void) = .empty,
+    /// Last run `seq` dispatched to `drive_runner`, preventing duplicate host/net.drive notes.
+    dispatched_seq: std.StringHashMapUnmanaged(i64) = .empty,
     stopped: bool = false,
 
     pub fn init(
@@ -128,6 +152,9 @@ pub const Driver = struct {
         var keys = self.in_flight.keyIterator();
         while (keys.next()) |key| self.gpa.free(key.*);
         self.in_flight.deinit(self.gpa);
+        var dkeys = self.dispatched_seq.keyIterator();
+        while (dkeys.next()) |key| self.gpa.free(key.*);
+        self.dispatched_seq.deinit(self.gpa);
     }
 
     /// Drives every active (`running` or `paused`) net run in `db`.
@@ -357,6 +384,12 @@ pub const Driver = struct {
             );
         }
 
+        if (run.state == .running and owner.len > 0 and has_open_runner_op(&run)) {
+            self.maybe_dispatch_runner(project_index, owner, run_id, run.seq);
+        } else {
+            self.clear_dispatched(run_id);
+        }
+
         const next_deadline_ms: ?i64 = if (run.state == .running or run.state == .paused)
             engine.next_deadline(&run)
         else
@@ -552,6 +585,34 @@ pub const Driver = struct {
         };
         if (self.ring) |sink| sink.ring(project_index, owner);
     }
+
+    fn maybe_dispatch_runner(
+        self: *Driver,
+        project_index: u32,
+        owner: []const u8,
+        run_id: []const u8,
+        seq: i64,
+    ) void {
+        const sink = self.drive_runner orelse return;
+        if (self.dispatched_seq.get(run_id)) |last| {
+            if (last == seq) return;
+        }
+        if (!sink.drive(project_index, owner, run_id)) return;
+        if (self.dispatched_seq.getPtr(run_id)) |ptr| {
+            ptr.* = seq;
+            return;
+        }
+        const key = self.gpa.dupe(u8, run_id) catch return;
+        self.dispatched_seq.put(self.gpa, key, seq) catch {
+            self.gpa.free(key);
+        };
+    }
+
+    fn clear_dispatched(self: *Driver, run_id: []const u8) void {
+        if (self.dispatched_seq.fetchRemove(run_id)) |kv| {
+            self.gpa.free(kv.key);
+        }
+    }
 };
 
 // ---- Host integration
@@ -566,6 +627,7 @@ pub fn init_host(h: *Host) Driver {
         .{ .context = h, .ring_fn = host_ring },
     );
     driver.updated = .{ .context = h, .updated_fn = host_net_updated };
+    driver.drive_runner = .{ .context = h, .drive_fn = host_drive_runner };
     return driver;
 }
 
@@ -664,6 +726,36 @@ fn host_net_updated(
 ) void {
     const h: *Host = @ptrCast(@alignCast(context));
     host.net_updated(h, project_index, data);
+}
+
+fn host_drive_runner(
+    context: *anyopaque,
+    project_index: u32,
+    owner: []const u8,
+    run_id: []const u8,
+) bool {
+    const h: *Host = @ptrCast(@alignCast(context));
+    const session = if (std.mem.startsWith(u8, owner, "sup:")) owner[4..] else owner;
+    if (session.len == 0) return false;
+    for (h.runners, 0..) |entry, slot| {
+        if (entry.state != .live or !entry.ready) continue;
+        if (entry.project != project_index) continue;
+        if (std.mem.eql(u8, entry.session, session)) {
+            return host.runners.send_net_drive(h, @intCast(slot), run_id);
+        }
+    }
+    return false;
+}
+
+fn has_open_runner_op(run: *const engine.Run) bool {
+    for (run.ops.items) |op| {
+        if (op.res.len > 0) continue;
+        switch (run.handler_of(op)) {
+            .bash, .check => return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn wire_state(state: net_store.RunState) protocol.XNetRunState {

@@ -633,3 +633,106 @@ test "net_driver: notifies updated sink when a timer advances a net run" {
     try testing.expectEqual(protocol.XNetEventKind.ended, updates.last_kind);
     try testing.expect(updates.last_seq > 2);
 }
+
+const NET_BASH =
+    \\# net bash-bg
+    \\
+    \\## Purpose
+    \\
+    \\Run a shell command through the owning runner.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| job | 1 | command |
+    \\| done | - | finished |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| run_cmd | job | done | bash | execute |
+    \\
+    \\## Code
+    \\
+    \\```lua run_cmd.run
+    \\return {cmd = tok.job.cmd, timeout = 30}
+    \\```
+    \\
+    \\```lua run_cmd.done
+    \\return {done = {{exit = res.exit}}}
+    \\```
+    \\
+;
+
+// no reference test: rg -n "NetDriver|net_driver" server/src (new host driver, no reference route)
+test "net_driver: dispatches runner-scoped bash op once per seq to drive_runner sink" {
+    const gpa = testing.allocator;
+    var test_db = try TestDb.init();
+    defer test_db.deinit();
+
+    const DriveRecorder = struct {
+        count: u32 = 0,
+        last_project: u32 = 0,
+        last_owner: [64]u8 = undefined,
+        last_owner_len: usize = 0,
+        last_run: [64]u8 = undefined,
+        last_run_len: usize = 0,
+
+        fn record(
+            context: *anyopaque,
+            project_index: u32,
+            owner: []const u8,
+            run_id: []const u8,
+        ) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.count += 1;
+            self.last_project = project_index;
+            const on = @min(owner.len, self.last_owner.len);
+            @memcpy(self.last_owner[0..on], owner[0..on]);
+            self.last_owner_len = on;
+            const rn = @min(run_id.len, self.last_run.len);
+            @memcpy(self.last_run[0..rn], run_id[0..rn]);
+            self.last_run_len = rn;
+            return true;
+        }
+    };
+
+    var fake: FakeClock = .{ .monotonic = 1_000 * std.time.ns_per_ms, .wall = 10_000 };
+    var loop = try Loop.init(gpa, testing.io, fake.clock(), .{});
+    defer loop.deinit();
+
+    var drives: DriveRecorder = .{};
+    var driver = net_driver.Driver.init(
+        gpa,
+        testing.io,
+        &loop,
+        fake.clock(),
+        host.token(.net_timer, 0, 0, 0),
+        null,
+    );
+    driver.drive_runner = .{ .context = &drives, .drive_fn = DriveRecorder.record };
+    defer driver.deinit();
+
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_bash_1",
+        NET_BASH,
+        &.{.{ .place = "job", .token = "{cmd = \"echo hi\"}" }},
+        "sup:s_owner",
+        fake.wall,
+    );
+
+    const projects = [_]net_driver.ProjectDb{.{ .index = 1, .db = test_db.db }};
+    _ = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 1), drives.count);
+    try testing.expectEqual(@as(u32, 1), drives.last_project);
+    try testing.expectEqualStrings("sup:s_owner", drives.last_owner[0..drives.last_owner_len]);
+    try testing.expectEqualStrings("nr_bash_1", drives.last_run[0..drives.last_run_len]);
+
+    // Repeated wake at the same seq does not spam duplicate dispatches.
+    _ = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 1), drives.count);
+}
