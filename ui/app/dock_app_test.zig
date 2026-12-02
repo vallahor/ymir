@@ -272,12 +272,36 @@ test "dock float: a drop outside the main window opens a window for the panel th
     try std.testing.expect(f.ctx.find_tag("sidebar_card") == null);
     const last = f.app.ui_state.docks.last orelse return error.NoTree;
     try std.testing.expect(last.float_of(last.find(.sidebar).leaf) != null);
-    // The chat stays in the main window: its drop outside does nothing.
+    // The chat floats too when dropped outside the main window.
     try f.app.dock.move(.views, f.app.dock.find(.chat).leaf, 1);
     _ = try f.t.settle(f.ctx, &f.app);
     const tab = (try box(f.ctx, "dock_tab_chat")).center();
     try drag(&f.t, f.ctx, &f.app, tab, .{ .x = -80, .y = 300 });
-    try std.testing.expectEqual(null, f.app.dock.float_of(f.app.dock.find(.chat).leaf));
+    try std.testing.expect(f.app.dock.float_of(f.app.dock.find(.chat).leaf) != null);
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock float: chat floats in its own window, draws, and docks back" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const from = (try box(f.ctx, "main_tab")).center();
+    const to = hint(f.ctx, &f.app, .views, .window);
+    try drag(&f.t, f.ctx, &f.app, from, to);
+    const slot = f.app.dock.float_of(f.app.dock.find(.chat).leaf) orelse return error.NotFloating;
+    try std.testing.expect(f.ctx.find_tag("center_card") == null);
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 500 }, 1));
+    defer t.deinit();
+    var screen = f.app.float_screen(slot);
+    _ = try t.settle(ctx, &screen);
+    try std.testing.expect(ctx.find_tag("center_card") != null);
+    f.app.dock_float_close(slot);
+    try std.testing.expectEqual(dock.Index.none, f.app.dock.floats[slot].root);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("center_card") != null);
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
@@ -383,4 +407,159 @@ test "dock drag: dragging the Git tab to the bottom edge splits and Reset layout
     f.app.dock_command(.reset_layout);
     _ = try f.t.settle(f.ctx, &f.app);
     try std.testing.expectEqual(.horizontal, (try parent_split(&f.app, .views)).axis);
+}
+
+// no reference test: git grep -n -i "dock_split" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock split tree (fixed right panel only).
+test "dock split: dragging a vertical dock divider changes the split ratio and saves it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.dock.split(.views, f.app.dock.find(.chat).leaf, .bottom);
+    _ = try f.t.settle(f.ctx, &f.app);
+    const chat_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    const start: ui.event.Point = .{
+        .x = chat_rect.x + chat_rect.width / 2,
+        .y = chat_rect.y + chat_rect.height + 1,
+    };
+    const end: ui.event.Point = .{ .x = start.x, .y = start.y + 100 };
+    try drag(&f.t, f.ctx, &f.app, start, end);
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    try std.testing.expect(joint.ratio > 0.55);
+    const last = f.app.ui_state.docks.last orelse return error.NoTree;
+    const saved = last.split_of(last.parents[@backingInt(last.find(.views).leaf)]).?;
+    try std.testing.expectEqual(joint.ratio, saved.ratio);
+}
+
+// no reference test: git grep -n -i "dock_split" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock split tree (fixed right panel only).
+test "dock split: dragging a horizontal dock divider in a floating window changes its ratio" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const rect: dock.WindowRect = .{ .x = 100, .y = 100, .width = 600, .height = 500 };
+    const slot = try f.app.dock.float(.views, rect);
+    try f.app.dock.split(.sidebar, f.app.dock.floats[slot].root, .right);
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 600, .height = 500 }, 1));
+    defer t.deinit();
+    var screen = f.app.float_screen(slot);
+    _ = try t.settle(ctx, &screen);
+    const views_rect = f.app.dock_float_placed[slot].rects[@backingInt(f.app.dock.find(.views).leaf)];
+    const start: ui.event.Point = .{
+        .x = views_rect.x + views_rect.width + 1,
+        .y = views_rect.y + views_rect.height / 2,
+    };
+    const end: ui.event.Point = .{ .x = start.x - 100, .y = start.y };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try t.push(.{ .motion = .{ .button = .left, .position = end } });
+    _ = try ui.renderer.run_frame(ctx, &t, &screen);
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+    _ = try t.settle(ctx, &screen);
+    const joint = try parent_split(&f.app, .sidebar);
+    try std.testing.expectEqual(.horizontal, joint.axis);
+    try std.testing.expect(joint.ratio < 0.4);
+}
+
+// no reference test: git grep -n -i "dock_drop" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock drop zones (fixed right panel only).
+test "dock split: dropping on a pane outer edge splits it and dropping on its strip joins it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const chat_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    const from = (try box(f.ctx, "panel_tab")).center();
+    const bottom_edge: ui.event.Point = .{
+        .x = chat_rect.x + chat_rect.width / 2,
+        .y = chat_rect.y + chat_rect.height - 12,
+    };
+    try drag(&f.t, f.ctx, &f.app, from, bottom_edge);
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    try std.testing.expectEqual(f.app.dock.find(.views).leaf, joint.second);
+    const chat_after = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    const from2 = (try box(f.ctx, "panel_tab")).center();
+    const strip_point: ui.event.Point = .{
+        .x = chat_after.x + chat_after.width - 24,
+        .y = chat_after.y + 12,
+    };
+    try drag(&f.t, f.ctx, &f.app, from2, strip_point);
+    try std.testing.expectEqual(f.app.dock.find(.chat).leaf, f.app.dock.find(.views).leaf);
+}
+
+// no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
+test "dock panels: every tab kind draws, drags to another strip, splits, floats and closes" {
+    const kinds = [_]dock.Item{ .files, .file, .terminal, .nets, .plan, .worker, .settings };
+    inline for (kinds) |kind| {
+        const tag = "dock_tab_" ++ @tagName(kind);
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.app.dock_open(kind, f.app.dock.find(.views).leaf);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try std.testing.expect(f.ctx.find_tag(tag) != null);
+        // Drag to chat tab strip.
+        const chat_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+        try drag(
+            &f.t,
+            f.ctx,
+            &f.app,
+            (try box(f.ctx, tag)).center(),
+            .{ .x = chat_rect.x + chat_rect.width - 24, .y = chat_rect.y + 12 },
+        );
+        try std.testing.expectEqual(f.app.dock.find(.chat).leaf, f.app.dock.find(kind).leaf);
+        // Drag to bottom edge to split.
+        const chat_after = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+        try drag(
+            &f.t,
+            f.ctx,
+            &f.app,
+            (try box(f.ctx, tag)).center(),
+            .{ .x = chat_after.x + chat_after.width / 2, .y = chat_after.y + chat_after.height - 12 },
+        );
+        const joint = try parent_split(&f.app, kind);
+        try std.testing.expectEqual(.vertical, joint.axis);
+        // Drag outside main window to float.
+        try drag(&f.t, f.ctx, &f.app, (try box(f.ctx, tag)).center(), .{ .x = -80, .y = 300 });
+        const slot = f.app.dock.float_of(f.app.dock.find(kind).leaf) orelse return error.NotFloating;
+        const ctx = try ui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 500, .height = 400 }, 1));
+        defer t.deinit();
+        var screen = f.app.float_screen(slot);
+        _ = try t.settle(ctx, &screen);
+        try std.testing.expect(ctx.find_tag(tag) != null);
+        // Close floating window -> docks back.
+        f.app.dock_float_close(slot);
+        try std.testing.expectEqual(dock.Index.none, f.app.dock.floats[slot].root);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try std.testing.expect(f.ctx.find_tag(tag) != null);
+        // Close panel -> removed from dock tree.
+        f.app.dock_close(kind);
+        try std.testing.expect(!f.app.dock.contains(kind));
+        try std.testing.expect(f.app.dock.valid());
+    }
+}
+
+// no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no saved dock layouts.
+test "dock layouts: dock_save_named saves under a custom name and lists it in the palette" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.dock.split(.views, app.dock.find(.chat).leaf, .bottom);
+    app.dock_save_named("Review");
+    try std.testing.expectEqualStrings("Review", app.ui_state.docks.name_of(0));
+    try std.testing.expect(app.palette.layouts_saved.isSet(0));
+    try std.testing.expectEqualStrings("Load layout: Review", app.palette.load_layout_label(0));
+    try std.testing.expectEqualStrings("Delete layout: Review", app.palette.delete_layout_label(0));
+    app.dock_command(.reset_layout);
+    app.dock_command(.{ .load_layout = 0 });
+    const joint = try parent_split(&app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    app.dock_command(.{ .delete_layout = 0 });
+    try std.testing.expectEqual(null, app.ui_state.docks.saved[0]);
+    try std.testing.expectEqualStrings("Layout 1", app.ui_state.docks.name_of(0));
 }
