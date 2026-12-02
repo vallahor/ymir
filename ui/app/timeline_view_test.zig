@@ -1069,6 +1069,8 @@ test "timeline notice: the body wraps at the drawn column and no line passes it"
     var buffer: [16]ymui.metrics.Rect = undefined;
     const boxes = try notice_texts(&result, &buffer);
     for (boxes) |box| try testing.expect(box.x + box.width <= right + 0.5);
+    // The header and the body start at one x.
+    try testing.expectApproxEqAbs(boxes[0].x, first.x, 0.01);
     // The first wrapped line of the bullet fills the column: one more " word" does not fit.
     const bullet = boxes[2];
     try testing.expectApproxEqAbs(first.x, bullet.x, 0.01);
