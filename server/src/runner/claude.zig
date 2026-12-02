@@ -31,7 +31,6 @@ const policy_layers = @import("../policy/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const secret_mask = @import("../agent/secret_mask.zig");
 const claude_settings = @import("claude_settings.zig");
-const Registry = @import("../plugin/registry.zig");
 const products = @import("../backend/products.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -47,18 +46,16 @@ pub fn backend_of(text: []const u8) error{Backend}!Backend {
     return std.meta.stringToEnum(Backend, text) orelse error.Backend;
 }
 
-/// Resolves the target backend for a `provider/id` model name under `route`, or null if `model`
-/// does not have a valid `provider/id` shape.
-pub fn backend_for_model(model: []const u8, route: Route) ?Backend {
+/// Resolves the target backend for a `provider/id` model name, or null if `model` does not have
+/// a valid `provider/id` shape. A `claude-code/<id>` model always runs in Claude Code (lesson
+/// 165; a0301b53d src/agent/claude.odin:13).
+pub fn backend_for_model(model: []const u8) ?Backend {
     const slash = std.mem.findScalar(u8, model, '/') orelse return null;
     if (slash == 0 or slash + 1 >= model.len) return null;
     const provider = model[0..slash];
     if (products.parse_id(provider)) |id| {
         return switch (id) {
-            .@"claude-code" => switch (route) {
-                .native => .ymir,
-                .child => .@"claude-code",
-            },
+            .@"claude-code" => .@"claude-code",
             .antigravity => .antigravity,
         };
     }
@@ -184,40 +181,17 @@ pub fn claude_argv(
     return list.items;
 }
 
-/// How a claude-code session runs: `native` (ymir's own agent on a provider plugin with the
-/// `claude-subscription` credential strategy) or `child` (the `claude` CLI).
-pub const Route = enum { native, child };
-
-/// The route of a claude-code session with the published plugin set `entries`: native when an
-/// enabled provider plugin has the `claude-subscription` strategy.
-pub fn route_of(entries: []const Registry.Entry) Route {
-    for (entries) |entry| {
-        if (entry.descriptor != .provider) continue;
-        const strategy = entry.descriptor.provider.credential_strategy orelse continue;
-        switch (strategy) {
-            .@"claude-subscription" => return .native,
-            .@"chatgpt-oauth" => {},
-        }
-    }
-    return .child;
-}
-
 /// The agent of the session's backend: `native` (ymir's agent or the fake agent) or the
 /// claude child. The backend is settled at the runner's open, before the first call; its
 /// stats show which route runs (the claude child's provider is `claude-code`).
 pub const BackendAgent = struct {
     backend: Backend = .ymir,
-    route: Route = .child,
     native: agent_module.Agent,
     claude: *ClaudeAgent,
     /// Optional codemode-only Claude Code driver (`backend_driver.zig`); null uses `claude`.
     claude_driver: ?agent_module.Agent = null,
     /// Optional codemode-only Antigravity driver (`backend_driver.zig`).
     antigravity_driver: ?agent_module.Agent = null,
-    /// The published plugin set; null: no plugins, so the child route.
-    registry: ?*const Registry = null,
-    /// The registry generation of `route`; null: not settled yet.
-    generation: ?u32 = null,
     /// True when `native.models()` already includes discovery-gated external backend catalogs.
     discovered_in_native: bool = false,
     /// True after a non-native backend ran a prompt, so native must reload session.db history.
@@ -234,17 +208,11 @@ pub const BackendAgent = struct {
         return .{ .context = backend_agent, .vtable = &vtable };
     }
 
-    /// Resolves the target backend for `model` (`provider/id`) using the current plugin route,
-    /// verifying that the target driver exists. Returns null for `.fake` or invalid names.
+    /// Resolves the target backend for `model` (`provider/id`), verifying that the target
+    /// driver exists. Returns null for `.fake` or invalid names.
     pub fn target_backend_of(backend_agent: *BackendAgent, model: []const u8) ?Backend {
         if (backend_agent.backend == .fake) return null;
-        if (backend_agent.registry) |registry| {
-            if (backend_agent.generation != registry.generation) {
-                backend_agent.generation = registry.generation;
-                backend_agent.route = route_of(registry.entries);
-            }
-        }
-        const target = backend_for_model(model, backend_agent.route) orelse return null;
+        const target = backend_for_model(model) orelse return null;
         return switch (target) {
             .ymir => .ymir,
             .fake => null,
@@ -256,22 +224,13 @@ pub const BackendAgent = struct {
         };
     }
 
-    /// Settles the route on the published plugin set: at the session's open, and at each turn
-    /// start, where a plugin reload may have published a new generation. The runner reloads
-    /// at an idle point on its own thread, so no turn runs here. On the child route of a
-    /// claude-code session the child starts here; on the native route the idle child ends.
+    /// At the session's open and at each turn start: the child of a claude-code session with
+    /// no driver starts here.
     pub fn refresh(backend_agent: *BackendAgent) error{OutOfMemory}!void {
-        if (backend_agent.registry) |registry| {
-            if (backend_agent.generation != registry.generation) {
-                backend_agent.generation = registry.generation;
-                backend_agent.route = route_of(registry.entries);
-            }
-        }
         switch (backend_agent.backend) {
             .ymir, .fake, .antigravity => {},
-            .@"claude-code" => switch (backend_agent.route) {
-                .native => backend_agent.claude.close(),
-                .child => if (backend_agent.claude_driver == null) try backend_agent.claude.open(),
+            .@"claude-code" => if (backend_agent.claude_driver == null) {
+                try backend_agent.claude.open();
             },
         }
     }
@@ -357,10 +316,7 @@ pub const BackendAgent = struct {
     fn current(backend_agent: *BackendAgent) agent_module.Agent {
         return switch (backend_agent.backend) {
             .ymir, .fake => backend_agent.native,
-            .@"claude-code" => switch (backend_agent.route) {
-                .native => backend_agent.native,
-                .child => backend_agent.claude_driver orelse backend_agent.claude.agent(),
-            },
+            .@"claude-code" => backend_agent.claude_driver orelse backend_agent.claude.agent(),
             .antigravity => backend_agent.antigravity_driver orelse backend_agent.native,
         };
     }
@@ -368,7 +324,7 @@ pub const BackendAgent = struct {
     pub fn uses_native(backend_agent: *const BackendAgent) bool {
         return switch (backend_agent.backend) {
             .ymir, .fake => true,
-            .@"claude-code" => backend_agent.route == .native,
+            .@"claude-code" => false,
             .antigravity => backend_agent.antigravity_driver == null,
         };
     }
@@ -445,11 +401,9 @@ pub const BackendAgent = struct {
         return from(context).current().compact(arena);
     }
 
-    /// The runner gives the model at the start of each turn: the route settles first.
+    /// The runner gives the model at the start of each turn.
     fn forward_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
         const backend_agent = from(context);
-        const generation = if (backend_agent.registry) |registry| registry.generation else null;
-        if (generation != backend_agent.generation) try backend_agent.refresh();
         try backend_agent.current().select_model(model);
         return backend_agent.refresh();
     }
@@ -478,20 +432,15 @@ pub const BackendAgent = struct {
         if (!backend_agent.has_drivers()) {
             return switch (backend_agent.backend) {
                 .ymir, .fake => backend_agent.native.models(arena),
-                .@"claude-code" => switch (backend_agent.route) {
-                    .native => backend_agent.native.models(arena),
-                    .child => &MODELS,
-                },
+                .@"claude-code" => &MODELS,
                 .antigravity => backend_agent.native.models(arena),
             };
         }
         var out: std.ArrayList(agent_module.Model) = .empty;
         try append_unique_models(arena, &out, try backend_agent.native.models(arena));
         if (!backend_agent.discovered_in_native) {
-            if (backend_agent.route == .child) {
-                if (backend_agent.claude_driver) |drv| {
-                    try append_unique_models(arena, &out, try drv.models(arena));
-                }
+            if (backend_agent.claude_driver) |drv| {
+                try append_unique_models(arena, &out, try drv.models(arena));
             }
             if (backend_agent.antigravity_driver) |drv| {
                 try append_unique_models(arena, &out, try drv.models(arena));
@@ -503,10 +452,8 @@ pub const BackendAgent = struct {
                 .antigravity => if (backend_agent.antigravity_driver) |drv| {
                     try append_unique_models(arena, &out, try drv.models(arena));
                 },
-                .@"claude-code" => if (backend_agent.route == .child) {
-                    if (backend_agent.claude_driver) |drv| {
-                        try append_unique_models(arena, &out, try drv.models(arena));
-                    }
+                .@"claude-code" => if (backend_agent.claude_driver) |drv| {
+                    try append_unique_models(arena, &out, try drv.models(arena));
                 },
                 .ymir, .fake => {},
             }
@@ -523,10 +470,7 @@ pub const BackendAgent = struct {
         if (!backend_agent.has_drivers()) {
             return switch (backend_agent.backend) {
                 .ymir, .fake => backend_agent.native.usable(arena, model),
-                .@"claude-code" => switch (backend_agent.route) {
-                    .native => backend_agent.native.usable(arena, model),
-                    .child => agent_module.listed(&MODELS, model),
-                },
+                .@"claude-code" => agent_module.listed(&MODELS, model),
                 .antigravity => backend_agent.native.usable(arena, model),
             };
         }
@@ -536,13 +480,10 @@ pub const BackendAgent = struct {
                     drv.usable(arena, model)
                 else
                     false,
-                .@"claude-code" => if (backend_agent.route == .child)
-                    if (backend_agent.claude_driver) |drv|
-                        drv.usable(arena, model)
-                    else
-                        agent_module.listed(&MODELS, model)
+                .@"claude-code" => if (backend_agent.claude_driver) |drv|
+                    drv.usable(arena, model)
                 else
-                    backend_agent.native.usable(arena, model),
+                    agent_module.listed(&MODELS, model),
                 .ymir, .fake => backend_agent.native.usable(arena, model),
             };
         }
@@ -800,7 +741,7 @@ pub const ClaudeAgent = struct {
         claude.close();
     }
 
-    /// Ends the child when no turn runs: the session moved to the native route.
+    /// Ends the child when no turn runs: the session moved to another backend.
     pub fn close(claude: *ClaudeAgent) void {
         if (claude.running) return;
         claude.stop_child();

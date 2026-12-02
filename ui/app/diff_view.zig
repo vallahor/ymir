@@ -919,7 +919,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     return if (action == .none) files_action else action;
 }
 
-fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
+pub fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = tag,
         .width = .grow,
@@ -934,7 +934,7 @@ fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
     });
 }
 
-fn strip_end(ctx: *Context) void {
+pub fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
     ymui.row_end(ctx);
 }
@@ -965,8 +965,8 @@ fn tab_begin(
     return id;
 }
 
-const TabAction = enum { none, select, close, pin };
-const CenterTab = struct {
+pub const TabAction = enum { none, select, close, pin };
+pub const CenterTab = struct {
     id: ymui.Id,
     tag: []const u8,
     label: []const u8,
@@ -975,10 +975,24 @@ const CenterTab = struct {
     icon_color: ColorToken = .muted,
     active: bool,
     underlined: bool = false,
+    /// The small icon before the label (a dock panel's kind); none: no icon.
+    icon: Icon = .none,
+    /// The tag of the × that closes the tab; empty: no ×. A worker tab always has one.
+    close_tag: []const u8 = "",
+    /// The strip's first tab: its left edge is the card's.
+    first: bool = true,
 };
 
+/// The width of a tab with an icon and a × but no label: what a label leaves to the rest.
+pub fn tab_chrome(sizes: Sizes) f32 {
+    // The icon is no wider than the × button.
+    return sizes.tab_pad + sizes.tab_close + 2 * sizes.tab_gap + sizes.tab_close +
+        sizes.tab_pad / 2 + sizes.tab_gap;
+}
+
 /// The hit box stays the full height, even when its background is the shorter hover pill.
-fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Error!TabAction {
+/// reference: src/gui/app_tabs.odin:262-330 (tab_strip_tab): pad, icon, label, ×, half a pad.
+pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Error!TabAction {
     const id = tab.id;
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .click = false });
     try ymui.element.box_open(ctx, id, .{
@@ -991,7 +1005,9 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
             .none,
         .radius = .round,
         .square_bottom = true,
-        .join = if (!tab.active) .none else if (!tab.worker) .flush_left else .curved,
+        .join = if (!tab.active)
+            .none
+        else if (!tab.worker and tab.first) .flush_left else .curved,
     });
     _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.hover_top } });
     ymui.box_end(ctx);
@@ -1016,17 +1032,27 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
         });
         try space(ctx, @src(), sizes.tab_gap);
     }
+    if (tab.icon != .none) {
+        _ = try ymui.label(ctx, @src(), tab.icon.glyph(), .{
+            .icon = tab.icon,
+            .icon_size = .small,
+            .color = if (tab.active) .text else .muted,
+            .wrap = .none,
+        });
+        try space(ctx, @src(), sizes.tab_gap);
+    }
     _ = try ymui.label(ctx, @src(), tab.label, .{
         .role = .small,
         .color = if (tab.active) .text else .muted,
         .wrap = .none,
     });
     var closed = false;
-    if (tab.worker) {
+    const close_tag = if (tab.worker) "worker_close" else tab.close_tag;
+    if (close_tag.len > 0) {
         try space(ctx, @src(), sizes.tab_gap);
-        closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, "worker_close");
+        closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
     }
-    try space(ctx, @src(), if (tab.worker) sizes.tab_pad / 2 else sizes.tab_pad);
+    try space(ctx, @src(), if (close_tag.len > 0) sizes.tab_pad / 2 else sizes.tab_pad);
     ymui.row_end(ctx);
     if (tab.underlined) {
         const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));
@@ -1124,10 +1150,11 @@ pub fn main_strip(
         ids[i] = try ctx.make_id(@src(), .{
             .number = app.workers.view_keys[app.workers.index_at(worker)],
         });
+        var label_buf: [WORKER_TAB_BYTES_MAX]u8 = undefined;
         const result = try center_tab(view, ctx, sizes, .{
             .id = ids[i],
             .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
-            .label = app.worker_tab_label(worker),
+            .label = worker_tab_caption(app.worker_tab_label(worker), &label_buf),
             .active = active == worker,
             .worker = true,
             .icon_color = app.workers.icon_color(worker),
@@ -1149,6 +1176,28 @@ pub fn main_strip(
     }
     ctx.refresh(@src());
     return picked;
+}
+
+const WORKER_TAB_RUNES: usize = 28;
+const WORKER_TAB_BYTES_MAX: usize = WORKER_TAB_RUNES * 4 + 3;
+
+/// Truncate a worker tab label to `WORKER_TAB_RUNES` codepoints with "…" (app_tabs.odin:397-407).
+fn worker_tab_caption(raw: []const u8, buffer: *[WORKER_TAB_BYTES_MAX]u8) []const u8 {
+    var count: usize = 0;
+    var index: usize = 0;
+    while (index < raw.len) {
+        if (count == WORKER_TAB_RUNES) {
+            const trimmed = std.mem.trimEnd(u8, raw[0..index], " \t\r\n");
+            const ellipsis = "…";
+            @memcpy(buffer[0..trimmed.len], trimmed);
+            @memcpy(buffer[trimmed.len..][0..ellipsis.len], ellipsis);
+            return buffer[0 .. trimmed.len + ellipsis.len];
+        }
+        const seq = std.unicode.utf8ByteSequenceLength(raw[index]) catch 1;
+        index = @min(raw.len, index + seq);
+        count += 1;
+    }
+    return raw;
 }
 
 /// Resolve both directions after all sources have seen the release. The insertion

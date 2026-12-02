@@ -1143,6 +1143,48 @@ test "worker timeline: a finished worker with no session reads its transcript by
     try testing.expectEqualStrings("audit worker", app.worker_label(0));
 }
 
+// reference: src/gui/app_worker_refresh_test.odin:485 (worker_tab_label uses worker name at once)
+test "worker objective: workers/list name shows on tab at once and survives empty session/read" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-name",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":{\"id\":\"yw_n\"," ++
+            "\"title\":\"\",\"status\":\"running\"},\"settings\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_n\",\"title\":\"\"," ++
+            "\"status\":\"running\",\"last_seq\":1},\"items\":[]}}}\n",
+    );
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "yw_n", .state = "running", .name = "Refactor parser" });
+    app.open_worker(0);
+    // Before worker_read completes, the tab already shows the workers/list run name.
+    try testing.expectEqualStrings("Refactor parser", app.worker_tab_label(0));
+    // An empty session/read title must not wipe the run name back to "Unnamed worker".
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
+    try testing.expectEqualStrings("Refactor parser", app.worker_tab_label(0));
+    // A worker that first saw an empty name adopts the run name once worker.updated brings it.
+    try app.workers.update(.{ .session = "yw_late", .state = "running" });
+    app.workers.set_name(app.workers.find("yw_late").?, "");
+    try testing.expectEqualStrings("Unnamed worker", app.worker_label(1));
+    try app.workers.update(.{ .session = "yw_late", .state = "running", .name = "Late title" });
+    try testing.expectEqualStrings("Late title", app.worker_label(1));
+}
+
 // reference: src/gui/app_workers.odin:339 (worker_empty_text); the texts are
 // src/i18n/i18n.odin:800-802, 905 and 909 (EN).
 test "worker timeline: an empty view names why it has no rows" {
@@ -1302,6 +1344,78 @@ test "link: a worker's model pick calls workers/set_model and toasts the change"
         "Change model…: no worker \"yw_run\"",
         app.toasts.list[1].text(),
     );
+}
+
+// reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu: "Change model…" on a Ymir worker row)
+// and src/gui/app_worker_model.odin:53 (worker_model_open: palette picks for that worker).
+test "link: clicking Change model on a worker menu sends workers/set_model" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-model-click-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"workers/set_model");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+
+    try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try app.set_current("root");
+    _ = app.load_workers(&.{.{
+        .session = "yw_run",
+        .state = "running",
+        .name = "Tune the model",
+    }});
+    try app.palette.fill(gpa, .{}, .{ .models = &.{.{
+        .provider = "openai",
+        .id = "gpt-5",
+        .name = "OpenAI GPT",
+    }} }, &.{});
+    _ = try t.settle(ctx, &app);
+
+    // Right-click the Ymir worker row, then click "Change model…" in its context menu.
+    const row_center = try Testing.center_of(ctx, "child_0_0");
+    try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = row_center } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("target_model") != null);
+    try t.click_tag(ctx, "target_model");
+    _ = try t.settle(ctx, &app);
+
+    // Clicking "Change model…" opens the models palette targeting yw_run and asks for a load.
+    try testing.expectEqual(.palette_load, std.meta.activeTag(app.intent));
+    try testing.expectEqual(.models, app.palette.level);
+    app.intent = .none;
+
+    // Pick the first model in the open palette and run the link to send workers/set_model.
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(.set_worker_model, std.meta.activeTag(app.intent));
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const req = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, req, "\"method\":\"workers/set_model\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"model\":\"openai/gpt-5\"") != null);
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expectEqualStrings("yw_run → openai/gpt-5", app.toasts.list[0].text());
 }
 
 // no reference test: Zig GUI link cleanup_request dispatches x-ymir/workers/cleanup
@@ -1478,4 +1592,54 @@ test "link: session/create sends backend for antigravity driver" {
     const r1 = try reader.interface.takeDelimiterExclusive('\n');
     try testing.expect(std.mem.find(u8, r1, "\"method\":\"session/create\"") != null);
     try testing.expect(std.mem.find(u8, r1, "\"backend\":\"antigravity\"") != null);
+}
+
+// no reference test: git grep -n -i retry a0301b53d -- src/gui (no failed-turn retry; user 12-02)
+test "link: failed turn retry resends the same prompt and keeps the composer draft" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "retry-turn-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"turn/start");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"turn\":\"t2\"}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_1");
+    app.composer.set_text("unsent draft");
+    const wire = ymir_client.wire;
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(),
+        \\{"snapshot_seq":2,"session":{"id":"s_1","status":"idle","last_seq":2},
+        \\"turn":{"id":"t1","status":"failed"},"items":[
+        \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\"data":{"text":"fix the parser"}},
+        \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+        \\"data":{"text":"","x-ymir/error":"500 Internal Server Error"}}]}
+    , .{ .ignore_unknown_fields = true });
+    try app.timeline.load(arena.allocator(), snapshot);
+    app.intent = .{ .retry_turn = 0 };
+
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const r1 = try reader.interface.takeDelimiterExclusive('\n');
+    try testing.expect(std.mem.find(u8, r1, "\"method\":\"turn/start\"") != null);
+    try testing.expect(std.mem.find(u8, r1, "\"session\":\"s_1\"") != null);
+    try testing.expect(std.mem.find(u8, r1, "\"text\":\"fix the parser\"") != null);
+    try testing.expectEqualStrings("unsent draft", app.composer.text());
 }

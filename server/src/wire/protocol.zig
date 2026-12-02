@@ -236,6 +236,28 @@ pub const HighlightRole = enum(u8) {
     variable_builtin,
     property,
     attribute,
+    operator,
+    keyword_operator,
+    keyword_directive,
+    punct_delimiter,
+    punct_special,
+    string_special,
+    function_macro,
+    namespace,
+    module,
+    label,
+    macro,
+    todo,
+    debug,
+    lifetime,
+    text_literal,
+    text_uri,
+    parameter,
+    parameter_reference,
+    tag,
+    tag_delimiter,
+    tag_attribute,
+    tag_tsx,
 };
 
 /// One highlight span: `[start, len, role]`, a byte range of the field's text and the index
@@ -884,12 +906,15 @@ pub const InitializeParams = struct {
     pub const omit_empty = .{"capabilities"};
 };
 
-/// A grammar built into the server, for a client's About page: `repo` is host/owner/name.
+/// A grammar built into or installed on the server, for a client's About page: `repo` is
+/// host/owner/name.
 pub const GrammarLicence = struct {
     name: []const u8,
     version: []const u8,
     licence: []const u8,
     repo: []const u8,
+    installed: bool = false,
+    local: bool = false,
 };
 
 pub const ServerInfo = struct {

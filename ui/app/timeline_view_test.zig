@@ -727,6 +727,7 @@ test "turn card: a closed turn shows its changed files under one card" {
 test "turn card: the counts of an edit row have the tool count tip" {
     var f = try turn_frame(&.{"a.zig"}, false);
     defer f.deinit();
+    f.view.turn_folds_open.set(1);
     _ = try f.record();
     _ = try tip_of(&f, "tool_counts");
     var joined: std.Io.Writer.Allocating = .init(gpa);
@@ -744,6 +745,7 @@ test "turn card: the counts of an edit row have the tool count tip" {
 test "turn card: one file says 1 changed file" {
     var f = try turn_frame(&.{"a.zig"}, false);
     defer f.deinit();
+    f.view.turn_folds_open.set(1);
     const recorded = try f.record();
     try testing.expect(std.mem.find(u8, recorded, "\"1 changed file\"") != null);
     // The edit row and the open card's tree row.
@@ -754,6 +756,7 @@ test "turn card: one file says 1 changed file" {
 test "turn card: more than six top rows start closed" {
     var f = try turn_frame(&.{ "a", "b", "c", "d", "e", "f", "g" }, false);
     defer f.deinit();
+    f.view.turn_folds_open.set(1);
     // A view tall enough for the seven patches and the card.
     f.renderer.deinit();
     f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 1600 }, 1));
@@ -902,6 +905,42 @@ test "timeline reasoning: a completed thought reads Thought for its time until t
         "\"at\":\"2026-12-02T10:00:12.000Z\",\"data\":{\"text\":\"Done.\"}}]}");
     const recorded = try f.record();
     try testing.expect(std.mem.find(u8, recorded, "\"Thought for 12s\"") != null);
+}
+
+// reference: src/gui/app_thinking.odin:26-31 (live thought ticks "Thinking for %s" at 1 Hz)
+test "timeline reasoning: a running thought ticks Thinking for Ns at 1 Hz from app wall clock" {
+    const App = @import("app.zig").App;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s", .title = "Chat", .status = .idle }});
+    try app.set_current("s");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(),
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},
+        \\"items":[{"id":"r","kind":"reasoning","status":"running",
+        \\"at":"1970-01-01T00:00:10.000Z","data":{"text":"Check the parser."}}]}
+    , .{});
+    try app.timeline.load(arena.allocator(), snap);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+
+    // Under 1s: shows "Thinking" and schedules wake for the 1s boundary.
+    app.wall_ms = 10_400;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Thinking\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Thinking for ") == null);
+    try testing.expectEqual(@as(?u64, ctx.now_ms + 600), ctx.wake_at_ms);
+
+    // At 5.25s: shows "Thinking for 5s" and schedules wake 750 ms later (1 Hz).
+    app.wall_ms = 15_250;
+    t.clock_ms = 2_000;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Thinking for 5s\"") != null);
+    try testing.expectEqual(@as(?u64, ctx.now_ms + 750), ctx.wake_at_ms);
 }
 
 // reference: src/agent/api_events.odin:149-158 (request.opened is a dialog, never a timeline
@@ -2453,4 +2492,230 @@ test "timeline rail: a click on the first strip brings the first prompt to the t
     _ = parts.next();
     const y = try std.fmt.parseFloat(f32, parts.next().?);
     try testing.expect(y < 60);
+}
+
+// no reference test: git grep -n -i retry a0301b53d -- src/gui (no failed-turn retry; user 12-02)
+test "failed turn retry: shown only on a failed last turn and clicking requests its prompt row" {
+    // 1. Failed last turn: Retry shows without hover, stays next to actions on hover, and fires.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":2,"session":{"id":"s","status":"idle","last_seq":2},
+            \\"turn":{"id":"t1","status":"failed"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"at":"2025-10-29T14:03:22Z","data":{"text":"fix the parser"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+            \\"at":"2025-10-29T14:04:25Z",
+            \\"data":{"text":"","x-ymir/error":"500 Internal Server Error"}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expect(f.ctx.find_tag("retry_turn") != null);
+        try testing.expect(f.ctx.find_tag("copy_message") == null);
+
+        // Hovering the error row shows Copy and Copy-turn-MD next to Retry.
+        const layout = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+        const err_center = try label_center(&layout, "500 Internal Server Error");
+        try f.renderer.push(.{ .motion = .{ .position = err_center } });
+        _ = try f.record();
+        try testing.expect(f.ctx.find_tag("retry_turn") != null);
+        try testing.expect(f.ctx.find_tag("copy_message") != null);
+
+        // Clicking Retry consumes the prompt row index (0) once.
+        try f.renderer.click_tag(f.ctx, "retry_turn");
+        _ = try f.record();
+        try testing.expectEqual(@as(?u32, 0), f.view.take_retry_row());
+        try testing.expectEqual(@as(?u32, null), f.view.take_retry_row());
+    }
+
+    // 2. Normal completed turn: no Retry.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":2,"session":{"id":"s","status":"idle","last_seq":2},
+            \\"turn":{"id":"t1","status":"completed"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"fix the parser"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"completed",
+            \\"data":{"text":"Done."}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+
+    // 3. Stopped turn (both runner notice form and headless aborted form): no Retry.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":3,"session":{"id":"s","status":"interrupted","last_seq":3},
+            \\"turn":{"id":"t1","status":"interrupted"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"go on"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"completed",
+            \\"data":{"text":"Partial"}},
+            \\{"id":"n1","turn":"t1","kind":"notice","status":"completed",
+            \\"data":{"level":"info","code":"notify","text":"Interrupted"}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":2,"session":{"id":"s","status":"idle","last_seq":2},
+            \\"turn":{"id":"t1","status":"completed"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"go on"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+            \\"data":{"text":"Partial","x-ymir/error":"Interrupted"}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+
+    // 4. Earlier failed turn followed by a newer turn: no Retry on the older failed turn.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":4,"session":{"id":"s","status":"idle","last_seq":4},
+            \\"turn":{"id":"t2","status":"completed"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"fix the parser"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+            \\"data":{"text":"","x-ymir/error":"500 Internal Server Error"}},
+            \\{"id":"u2","turn":"t2","kind":"user_message","status":"completed",
+            \\"data":{"text":"fix the parser"}},
+            \\{"id":"a2","turn":"t2","kind":"agent_message","status":"completed",
+            \\"data":{"text":"Fixed."}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+
+    // 5. While a turn is running: no Retry.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":2,"session":{"id":"s","status":"running","last_seq":2},
+            \\"turn":{"id":"t1","status":"running"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"fix the parser"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+            \\"data":{"text":"","x-ymir/error":"500 Internal Server Error"}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+}
+
+// reference: src/gui/app_markdown.odin:1146 (fold_row renders Show Work and toggles on click)
+// no reference test: user-approved difference from a0301b53d (turn fold rule)
+test "timeline view: finished turn fold shows Show Work, keeps retained replies, and expands" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const raw_json =
+        "{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[" ++
+        "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:16:40Z\",\"data\":{\"text\":\"Ship it\"}}," ++
+        "{\"id\":\"a0\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:16:41Z\",\"data\":{\"text\":\"Checking files.\"}}," ++
+        "{\"id\":\"w1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:16:42Z\",\"data\":{\"tool\":\"edit\"," ++
+        "\"args\":{\"path\":\"src/a.zig\"}}}," ++
+        "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:25:00Z\",\"data\":{\"text\":" ++
+        "\"Closed #25391, #24213, and #16016 as fixed, plus #16252 since it no longer occurs, " ++
+        "each with a reason comment; #25623 was already closed, and #25632 is now updated " ++
+        "with main merged in at 0a511f7.\"}}," ++
+        "{\"id\":\"w2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:30:00Z\",\"data\":{\"tool\":\"ymir_wait\"}}," ++
+        "{\"id\":\"a2\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:32:30Z\",\"data\":{\"text\":\"Watching #25632.\"}}" ++
+        "]}";
+    const snap = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena,
+        raw_json,
+        .{ .ignore_unknown_fields = true },
+    );
+    try f.timeline.load(arena, snap);
+    const collapsed = try f.record();
+    try testing.expect(std.mem.find(u8, collapsed, "Show Work · 15m 50s") != null);
+    try testing.expect(std.mem.find(u8, collapsed, "Checking files.") == null);
+    try testing.expect(std.mem.find(u8, collapsed, "Closed #25391") != null);
+    try testing.expect(std.mem.find(u8, collapsed, "Watching #25632.") != null);
+
+    // Click the turn fold row to expand the hidden work.
+    try click(&f, try label_center(&try f.frame(), "Show Work · 15m 50s"));
+    const expanded = try f.record();
+    try testing.expect(std.mem.find(u8, expanded, "Checking files.") != null);
+}
+
+// reference: src/agent/fold.odin:47-62 (folds_into: a running turn is never folded; the
+// fold comes when the run ends, with no new item)
+test "timeline view: a live turn folds when turn.completed ends it" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},
+        \\"turn":{"id":"t1","status":"running"},"items":[
+        \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\"data":{"text":"Ship it"}},
+        \\{"id":"a0","turn":"t1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Checking files."}},
+        \\{"id":"w1","turn":"t1","kind":"tool_call","status":"completed",
+        \\"data":{"tool":"edit","args":{"path":"src/a.zig"}}},
+        \\{"id":"a1","turn":"t1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"All done."}}]}
+    , .{ .ignore_unknown_fields = true });
+    try f.timeline.load(arena, snap);
+    const live = try f.record();
+    // The live turn shows its tool group row, not the turn fold row.
+    try testing.expect(std.mem.find(u8, live, "\"Show Work\"") == null);
+    try testing.expect(std.mem.find(u8, live, "Checking files.") != null);
+    try apply(&f.timeline, arena,
+        \\{"seq":2,"session":"s","type":"turn.completed","data":{"turn":"t1","status":"completed"}}
+    );
+    const ended = try f.record();
+    try testing.expect(std.mem.find(u8, ended, "\"Show Work\"") != null);
+    try testing.expect(std.mem.find(u8, ended, "Checking files.") == null);
+    try testing.expect(std.mem.find(u8, ended, "All done.") != null);
+}
+
+// reference: turn fold rule apps/web/src/components/chat/MessagesTimeline.logic.test.ts:3146
+// no reference test: user-approved difference from a0301b53d (turn fold rule)
+test "timeline view: blank-only settled turn renders (empty response)" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Audit PRs"}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"bash"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":""}}
+        \\]}
+    , .{ .ignore_unknown_fields = true });
+    try f.timeline.load(arena, snap);
+    const out = try f.record();
+    try testing.expect(std.mem.find(u8, out, "(empty response)") != null);
 }

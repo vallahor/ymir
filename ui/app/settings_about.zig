@@ -17,16 +17,22 @@ pub const GrammarLicense = struct {
     installed: bool,
 };
 
-/// The most built-in grammars the About page keeps from the host.
-pub const GRAMMARS_MAX = 64;
+/// The most grammars the About page keeps from the host.
+pub const GRAMMARS_MAX = 128;
 /// The bytes of their texts together.
-pub const GRAMMAR_BYTES_MAX = 8192;
+pub const GRAMMAR_BYTES_MAX = 16384;
 
-/// The host's built-in grammars (`server_info.grammars`), copied: the handshake's memory does
+/// The host's grammars (`server_info.grammars`), copied: the handshake's memory does
 /// not outlive the attach. Rows past a limit are dropped.
 pub const Grammars = struct {
     const Span = struct { start: u16, len: u16 };
-    const Row = struct { name: Span, version: Span, licence: Span, repo: Span };
+    const Row = struct {
+        name: Span,
+        version: Span,
+        licence: Span,
+        repo: Span,
+        installed: bool,
+    };
 
     rows: [GRAMMARS_MAX]Row = undefined,
     count: u8 = 0,
@@ -45,6 +51,7 @@ pub const Grammars = struct {
                 .version = grammars.keep(row.version),
                 .licence = grammars.keep(row.licence),
                 .repo = grammars.keep(row.repo),
+                .installed = row.installed,
             };
             grammars.count += 1;
         }
@@ -61,7 +68,6 @@ pub const Grammars = struct {
         return grammars.bytes[span.start..][0..span.len];
     }
 
-    /// The host sends only built-in grammars.
     pub fn get(grammars: *const Grammars, index: u32) GrammarLicense {
         std.debug.assert(index < grammars.count);
         const row = grammars.rows[index];
@@ -70,7 +76,7 @@ pub const Grammars = struct {
             .version = grammars.slice(row.version),
             .licence = grammars.slice(row.licence),
             .repo = grammars.slice(row.repo),
-            .installed = false,
+            .installed = row.installed,
         };
     }
 };

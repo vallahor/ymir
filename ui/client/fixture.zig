@@ -31,6 +31,9 @@ pub const Fixture = struct {
     server_len: usize = 0,
     /// Keep the serialized provider request under the private root for context tests.
     capture_body: bool = false,
+    /// The host's own model (`YMIR_MODEL=fake/m`); false: the host has none, as a user's host
+    /// with providers and no model setting.
+    host_model: bool = true,
     /// The host's state folder in place of `ROOT/s`. A trust store needs a state folder with
     /// no folder above it open to others, so not one under /tmp: a test that saves trust
     /// gives a folder under its own temporary folder. The host still listens under the root.
@@ -107,7 +110,7 @@ pub const Fixture = struct {
         try environ_map.put(HARNESS_ENV, try std.mem.print(&pid_buffer, "{d}", .{self_pid()}));
         if (fixture.capture_body) try environ_map.put("YMIR_CALL_BODY", body);
         try environ_map.put("YMIR_PROVIDER_FAKE_MODELS", "m");
-        try environ_map.put("YMIR_MODEL", "fake/m");
+        if (fixture.host_model) try environ_map.put("YMIR_MODEL", "fake/m");
         try safe_root.require(gpa, io, .{ .root = root_path, .project = project_path, .paths = paths });
 
         var fake_argv: [8][]const u8 = undefined;

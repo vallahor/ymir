@@ -50,8 +50,11 @@ pub const HARPER: themes.Preset = .{
         .splitter = hex("#333333"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#837f7b"),
+        .line_number_active = hex("#b196c6"),
+        .line_active_bg = hex("#184669"),
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#a8a49d"), // embedded
         .keyword = hex("#ff5874"), // keyword

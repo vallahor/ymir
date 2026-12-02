@@ -308,12 +308,14 @@ pub const ServerInfo = struct {
     grammars: []const GrammarLicence = &.{},
 };
 
-/// A built-in grammar of the server: `repo` is host/owner/name.
+/// A grammar built into or installed on the server: `repo` is host/owner/name.
 pub const GrammarLicence = struct {
     name: []const u8,
     version: []const u8,
     licence: []const u8,
     repo: []const u8,
+    installed: bool = false,
+    local: bool = false,
 };
 
 pub const ClientIdent = struct {
@@ -1870,6 +1872,28 @@ pub const HighlightRole = enum(u8) {
     variable_builtin,
     property,
     attribute,
+    operator,
+    keyword_operator,
+    keyword_directive,
+    punct_delimiter,
+    punct_special,
+    string_special,
+    function_macro,
+    namespace,
+    module,
+    label,
+    macro,
+    todo,
+    debug,
+    lifetime,
+    text_literal,
+    text_uri,
+    parameter,
+    parameter_reference,
+    tag,
+    tag_delimiter,
+    tag_attribute,
+    tag_tsx,
 };
 
 pub const CommandData = struct {

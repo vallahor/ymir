@@ -705,3 +705,162 @@ test "dock layouts: palette Save layout opens modal, refuses empty/dup, saves En
     _ = try f.t.settle(f.ctx, &f.app);
     try std.testing.expectEqual(null, f.app.ui_state.docks.saved[0]);
 }
+
+/// The box of the first drawn command of `kind` ("rectangle", "text") that holds `part`, inside
+/// `within` when given.
+fn drawn(
+    recorded: []const u8,
+    kind: []const u8,
+    part: []const u8,
+    within: ?ui.metrics.Rect,
+) !ui.metrics.Rect {
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        if (!std.mem.eql(u8, fields.next() orelse continue, kind)) continue;
+        if (std.mem.find(u8, line, part) == null) continue;
+        const at = fields.next() orelse continue;
+        const size = fields.next() orelse continue;
+        const x, const y = std.mem.cutScalar(u8, at, ',') orelse continue;
+        const w, const h = std.mem.cutScalar(u8, size, 'x') orelse continue;
+        const rect: ui.metrics.Rect = .{
+            .x = try std.fmt.parseFloat(f32, x),
+            .y = try std.fmt.parseFloat(f32, y),
+            .width = try std.fmt.parseFloat(f32, w),
+            .height = try std.fmt.parseFloat(f32, h),
+        };
+        if (within) |area| {
+            if (rect.x < area.x or rect.x + rect.width > area.x + area.width) continue;
+            if (rect.y < area.y or rect.y + rect.height > area.y + area.height) continue;
+        }
+        return rect;
+    }
+    return error.NotDrawn;
+}
+
+/// The chat's stack holds Nets and Terminal; Plan is split to the chat's right.
+fn split_stacks(app: *App) !void {
+    const chat = app.dock.find(.chat).leaf;
+    app.dock_open(.nets, chat);
+    app.dock_open(.terminal, chat);
+    app.dock.show(.chat);
+    app.dock_open(.plan, app.dock.find(.views).leaf);
+    try app.dock.split(.plan, chat, .right);
+}
+
+/// Checks the drawn tab `tag`: its icon at the tab padding, its label one tab gap after it, and
+/// (closable) its × one tab gap after the label with half a padding after it.
+fn expect_tab(
+    recorded: []const u8,
+    ctx: *ui.Context,
+    tag: []const u8,
+    icon: []const u8,
+    close: ?[]const u8,
+) !void {
+    const sizes = @import("diff_view.zig").Sizes.of(&ctx.metrics);
+    const tab = try box(ctx, tag);
+    try std.testing.expectEqual(sizes.tab_height, tab.height);
+    const glyph = try drawn(recorded, "text", icon, tab);
+    try std.testing.expectEqual(tab.x + sizes.tab_pad, glyph.x);
+    const label = try drawn(recorded, "text", "role=small", tab);
+    try std.testing.expectEqual(glyph.x + glyph.width + sizes.tab_gap, label.x);
+    const close_tag = close orelse return;
+    const square = try box(ctx, close_tag);
+    try std.testing.expectEqual(sizes.tab_close, square.width);
+    try std.testing.expectEqual(label.x + label.width + sizes.tab_gap, square.x);
+    try std.testing.expectEqual(tab.x + tab.width, square.x + square.width + sizes.tab_pad / 2);
+    _ = try drawn(recorded, "text", "icon=close", square);
+}
+
+// no reference test: git grep -n -i 'dock' a0301b53d -- src/gui (odin/ymir) shows no dock
+// strip; the tab geometry is tab_strip_tab (src/gui/app_tabs.odin:262-330).
+test "dock strip: each panel draws as the Diff tab does: icon, label and × at the insets" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1637, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try split_stacks(&app);
+    _ = try t.settle(ctx, &app);
+    const recorded = t.recorded();
+    const sizes = @import("diff_view.zig").Sizes.of(&ctx.metrics);
+    // The strip is the session strip: the same height and fill, the tabs on its bottom edge.
+    const strip = try drawn(recorded, "rectangle", "tag=dock_tabs", null);
+    const session = try drawn(recorded, "rectangle", "tag=center_tabs", null);
+    try std.testing.expectEqual(session.height, strip.height);
+    const fill = "color=background radius=none tag=";
+    _ = try drawn(recorded, "rectangle", fill ++ "dock_tabs", null);
+    const active = try drawn(recorded, "rectangle", "tag=dock_tab_chat", null);
+    const main = try drawn(recorded, "rectangle", "tag=main_tab", null);
+    try std.testing.expectEqual(main.height, active.height);
+    try std.testing.expectEqual(strip.y + strip.height, active.y + active.height);
+    try expect_tab(recorded, ctx, "dock_tab_chat", "icon=message_square", null);
+    try expect_tab(recorded, ctx, "dock_tab_nets", "icon=layers", "dock_close_nets");
+    try expect_tab(recorded, ctx, "dock_tab_terminal", "icon=terminal", "dock_close_terminal");
+    // A label with room stays whole.
+    _ = try drawn(recorded, "text", "\"Terminal\"", try box(ctx, "dock_tab_terminal"));
+    // The one panel of a pane draws the same tab, with no "+" before it.
+    try expect_tab(recorded, ctx, "dock_tab_plan", "icon=list_todo", "dock_close_plan");
+    const plan = try box(ctx, "dock_tab_plan");
+    const before: ui.metrics.Rect = .{ .x = plan.x - 40, .y = plan.y, .width = 40, .height = 30 };
+    try std.testing.expectError(error.NotDrawn, drawn(recorded, "text", "icon=plus", before));
+    // The × is the close icon of the tab, as on the Diff tab, never a loose "×" text.
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "\"×\"") == null) continue;
+        try std.testing.expect(std.mem.find(u8, line, "icon=close") != null);
+    }
+    // Same insets as the Diff tab.
+    const diff_tab = try box(ctx, "panel_tab");
+    const diff_icon = try drawn(recorded, "text", "icon=file_diff", diff_tab);
+    const nets = try box(ctx, "dock_tab_nets");
+    const nets_icon = try drawn(recorded, "text", "icon=layers", nets);
+    try std.testing.expectEqual(diff_icon.x - diff_tab.x, nets_icon.x - nets.x);
+    try std.testing.expectEqual(diff_tab.height, nets.height);
+    try std.testing.expectEqual(sizes.tab_height, diff_tab.height);
+}
+
+// no reference test: git grep -n -i 'dock' a0301b53d -- src/gui (odin/ymir) shows no dock
+// strip; a cut tab label ends in "…" (src/gui/app_tabs.odin:313-330 keeps the ×).
+test "dock strip: a narrow pane cuts the labels with … and keeps each × in its tab" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 900, .height = 700 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try split_stacks(&app);
+    const chat = app.dock.find(.chat).leaf;
+    app.dock_open(.settings, chat);
+    app.dock.show(.chat);
+    _ = try t.settle(ctx, &app);
+    const recorded = t.recorded();
+    const pane = app.dock_placed.rects[@backingInt(chat)];
+    const tab = try box(ctx, "dock_tab_settings");
+    _ = try drawn(recorded, "text", "…", tab);
+    const square = try box(ctx, "dock_close_settings");
+    try std.testing.expect(square.x + square.width <= tab.x + tab.width);
+    try std.testing.expect(square.x + square.width <= pane.x + pane.width);
+    try std.testing.expect(tab.x + tab.width <= pane.x + pane.width);
+}
+
+// no reference test: the reference has no dock panels; user decision 12-02 (supervisor mail
+// 8690): the sidebar's dock panel is named "Explorer".
+test "dock strip: the sidebar's tab reads Explorer" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try app.dock.move(.views, app.dock.find(.sidebar).leaf, 1);
+    app.dock.show(.sidebar);
+    _ = try t.settle(ctx, &app);
+    const tab = try box(ctx, "dock_tab_sidebar");
+    _ = try drawn(t.recorded(), "text", "\"Explorer\"", tab);
+    try std.testing.expectEqualStrings("Explorer", dock.Item.sidebar.label());
+}

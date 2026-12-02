@@ -12,12 +12,11 @@ const Runner = @import("runner.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
 const SystemClock = @import("../clock.zig").SystemClock;
 const test_options = @import("test_options");
-const plugin_descriptor = @import("../plugin/descriptor.zig");
-const Registry = @import("../plugin/registry.zig");
 const Host = @import("../plugin/host.zig");
 const PolicyGate = @import("../policy/gate.zig");
 const policy_layers = @import("../policy/layers.zig");
 const workers_db = @import("../workers/db.zig");
+const BackendDriver = @import("backend_driver.zig");
 
 const SKIP = builtin.os.tag == .windows;
 const STEPS_MAX = 4000;
@@ -558,91 +557,6 @@ test "runner claude: trust restart: the trust ends the idle child, and the next 
     try testing.expectEqual(@as(usize, 2), starts(&fixture));
 }
 
-/// Publishes one plugin with the one provider `provider`.
-fn publish_provider(registry: *Registry, provider: plugin_descriptor.Provider) !void {
-    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer scratch.deinit();
-    const descriptors = [_]plugin_descriptor.Descriptor{.{ .provider = provider }};
-    try registry.publish(
-        scratch.allocator(),
-        &.{.{ .plugin = "route", .descriptors = &descriptors }},
-        null,
-    );
-}
-
-/// A turn of "hi" in a claude-code session whose published plugin set is `registry`.
-fn route_turn(fixture: *Fixture, fake: *agent_module.FakeAgent, registry: *const Registry) !void {
-    var backend_agent: claude_module.BackendAgent = .{
-        .native = fake.agent(),
-        .claude = &fixture.claude,
-        .registry = registry,
-    };
-    var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code", null);
-    defer runner.close();
-    backend_agent.backend = runner.backend;
-    try backend_agent.refresh();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
-        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
-    try run_turn(&runner);
-}
-
-test "runner claude: route native: a claude-subscription provider plugin runs the session on ymir's agent" {
-    if (SKIP) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
-    defer fixture.deinit();
-    var fake: agent_module.FakeAgent = .init(testing.allocator);
-    defer fake.deinit();
-    var registry: Registry = .init(testing.allocator, &.{});
-    defer registry.deinit();
-    try publish_provider(&registry, .{
-        .id = "claude-subscription",
-        .wire = .anthropic,
-        .base = "https://api.anthropic.com",
-        .credential_strategy = .@"claude-subscription",
-        .override = true,
-    });
-    try route_turn(&fixture, &fake, &registry);
-    const lines = fixture.out.written();
-    try testing.expect(count(lines, "\"text\":\"fake reply: hi\"") >= 1 and
-        count(lines, "fake claude") == 0 and !fixture.claude.live);
-}
-
-test "runner claude: route child: without a claude-subscription provider plugin the claude child runs" {
-    if (SKIP) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
-    defer fixture.deinit();
-    var fake: agent_module.FakeAgent = .init(testing.allocator);
-    defer fake.deinit();
-    var registry: Registry = .init(testing.allocator, &.{});
-    defer registry.deinit();
-    try publish_provider(&registry, .{ .id = "plain", .wire = .anthropic, .base = "https://x" });
-    try route_turn(&fixture, &fake, &registry);
-    const lines = fixture.out.written();
-    try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1 and
-        count(lines, "fake reply") == 0);
-}
-
-test "runner claude: route provider: the child route's session provider is claude-code" {
-    if (SKIP) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
-    defer fixture.deinit();
-    var fake: agent_module.FakeAgent = .init(testing.allocator);
-    defer fake.deinit();
-    var registry: Registry = .init(testing.allocator, &.{});
-    defer registry.deinit();
-    var backend_agent: claude_module.BackendAgent = .{
-        .backend = .@"claude-code",
-        .native = fake.agent(),
-        .claude = &fixture.claude,
-        .registry = &registry,
-    };
-    try backend_agent.refresh();
-    try testing.expectEqualStrings("claude-code", backend_agent.agent().stats().provider);
-}
-
 const ROUTE_MANIFEST =
     "{\"id\":\"claude-route\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\"" ++
     ":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
@@ -651,13 +565,17 @@ const ROUTE_ENTRY =
     \\return function(operation, input)
     \\  if operation == "register" then
     \\    return ymir.json.encode(ymir.json.array({
-    \\      {kind = "provider", id = "claude-subscription", wire = "anthropic", base = "https://api.anthropic.com", credential_strategy = "claude-subscription", override = true}}))
+    \\      {kind = "provider", id = "claude-subscription", wire = "anthropic",
+    \\       base = "https://api.anthropic.com", credential_strategy = "claude-subscription",
+    \\       override = true}}))
     \\  end
     \\  error("no operation " .. operation)
     \\end
 ;
 
-test "runner claude: route reload: a plugin reload that enables a claude-subscription provider moves the next turn to ymir's agent" {
+// reference: src/agent/claude.odin:13 (a0301b53d): a claude-code model always runs the Claude
+// Code child. Lesson 165: an enabled claude-subscription provider plugin does not change that.
+test "runner claude: route child always: claude-code/sonnet runs the child next to a plugin" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -685,28 +603,65 @@ test "runner claude: route reload: a plugin reload that enables a claude-subscri
     try host.set(arena, "claude-route", .enable, null);
     var fake: agent_module.FakeAgent = .init(testing.allocator);
     defer fake.deinit();
+    var driver = BackendDriver.init(testing.allocator, testing.io, fixture.clock.clock(), .{
+        .product = .@"claude-code",
+        .cwd = fixture.root,
+        .home = fixture.root,
+        .ymir_home = fixture.root,
+        .runner_env = &fixture.env,
+        .path_override = fixture.exe,
+    });
+    defer driver.deinit();
     var backend_agent: claude_module.BackendAgent = .{
         .native = fake.agent(),
         .claude = &fixture.claude,
-        .registry = &host.registry,
+        .claude_driver = driver.agent(),
     };
-    var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code", &host);
+    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "s.json" });
+    defer testing.allocator.free(session_file);
+    // The GUI's Start chat: a session of ymir's agent, then a settings/write of the model.
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, .{
+        .root = fixture.root,
+        .session = "s_1",
+        .launch_folder = fixture.root,
+        .settings_files = .{ .session = session_file },
+        .agent = backend_agent.agent(),
+        .clock = fixture.clock.clock(),
+        .lock_wait_ms = 0,
+        .backend = .ymir,
+        .backend_sink = backend_agent.backend_sink(),
+        .plugins = &host,
+    });
     defer runner.close();
     backend_agent.backend = runner.backend;
-    try backend_agent.refresh();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/plugin/reload\",\"" ++
+        "params\":{\"session\":\"s_1\"}}");
+    try testing.expectEqual(@as(usize, 1), host.registry.entries.len);
+    try write_model(&runner, "claude-code/sonnet");
+    try testing.expect(runner.backend == .@"claude-code");
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
         "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/plugin/reload\",\"" ++
-        "params\":{\"session\":\"s_1\"}}");
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{" ++
-        "\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
-    try run_turn(&runner);
     const lines = fixture.out.written();
-    // Before the reload Claude answers; after it ymir's agent does, and the child is gone.
-    try testing.expect(count(lines, "\"generation\":1,") == 1);
-    try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1 and
-        count(lines, "\"text\":\"fake reply: again\"") >= 1 and !fixture.claude.live);
+    try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1);
+    try testing.expectEqual(@as(usize, 0), count(lines, "fake reply"));
+    try testing.expectEqualStrings("", fake.model.items);
+}
+
+test "runner claude: route provider: the child route's session provider is claude-code" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    var backend_agent: claude_module.BackendAgent = .{
+        .backend = .@"claude-code",
+        .native = fake.agent(),
+        .claude = &fixture.claude,
+    };
+    try backend_agent.refresh();
+    try testing.expectEqualStrings("claude-code", backend_agent.agent().stats().provider);
 }
 
 /// The fake's starts so far: the lines of its `starts.txt`.
@@ -1099,6 +1054,39 @@ test "runner claude: crash warnings: each steer the ended child did not answer g
         "\"status_line\":\"Claude Code ended before it read",
     ));
     try testing.expectEqual(@as(usize, 1), count(lines, "{\"status\":\"interrupted\""));
+}
+
+// reference: src/agent/claude.odin:204 (a0301b53d): the init line only sets the session id and
+// the model; Claude Code prints it after the first user line, so the prompt cannot wait for it.
+test "runner claude: driver sends the first prompt before the init line" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var driver = BackendDriver.init(testing.allocator, testing.io, fixture.clock.clock(), .{
+        .product = .@"claude-code",
+        .cwd = fixture.root,
+        .home = fixture.root,
+        .ymir_home = fixture.root,
+        .runner_env = &fixture.env,
+        .path_override = fixture.exe,
+    });
+    defer driver.deinit();
+    try driver.open();
+    const agent = driver.agent();
+    try agent.prompt(.{ .text = "hi" });
+    try testing.expectEqualStrings(
+        "fake claude: hi",
+        try agent_rest(agent, arena_state.allocator()),
+    );
+    // The second turn gets a second init line: it changes no state.
+    try agent.prompt(.{ .text = "again" });
+    try testing.expectEqualStrings(
+        "fake claude: again",
+        try agent_rest(agent, arena_state.allocator()),
+    );
 }
 
 test "runner claude: answered steers: a steer whose result came keeps no warning" {

@@ -569,6 +569,74 @@ test "settings window: About lists the host's built-in grammars with their licen
     }
 }
 
+// reference: src/gui/app_settings_nav.odin:519-527 (installed grammars then built-in grammars,
+// each "name · version · licence" with its repository under it); query rows:
+// src/syntax_tree/licences.odin:63-68.
+test "settings window: About shows installed grammars and query licences from the host" {
+    const wire = @import("ymir_client").wire;
+    const rows = [_]wire.GrammarLicence{
+        .{
+            .name = "c queries",
+            .version = "125ca867",
+            .licence = "GPL-3.0",
+            .repo = "github.com/zed-industries/zed",
+        },
+        .{
+            .name = "lua queries",
+            .version = "0.1.11",
+            .licence = "Apache-2.0",
+            .repo = "github.com/zed-extensions/lua",
+        },
+        .{
+            .name = "Kotlin",
+            .version = "1852ea17",
+            .licence = "MIT (parser); MIT (queries)",
+            .repo = "github.com/fwcd/tree-sitter-kotlin",
+            .installed = true,
+        },
+    };
+    const expected = [_][]const u8{
+        "Installed grammars",
+        "Kotlin · 1852ea17 · MIT (parser); MIT (queries)",
+        "github.com/fwcd/tree-sitter-kotlin",
+        "Built-in grammars",
+        "c queries · 125ca867 · GPL-3.0",
+        "lua queries · 0.1.11 · Apache-2.0",
+    };
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.settings_window.set_grammars(&rows);
+    s.app.settings_window.open();
+    s.renderer.frame_metrics = WIDE;
+    try s.settle();
+    try s.nav("about");
+    const bounds = try s.rect("settings_rows");
+    var seen: [expected.len]bool = @splat(false);
+    for (0..4 * NAV_WHEELS_MAX) |_| {
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            const span = cmd.kind.text.text;
+            const bytes = s.ctx.text.items[span.start..][0..span.len];
+            for (expected, &seen) |label, *found| {
+                if (!std.mem.eql(u8, label, bytes)) continue;
+                const box = cmd.box;
+                if (box.y < bounds.y or box.y + box.height > bounds.y + bounds.height) continue;
+                found.* = true;
+            }
+        }
+        var all = true;
+        for (seen) |ok| all = all and ok;
+        if (all) break;
+        try s.renderer.push(.{ .wheel = .{
+            .position = bounds.center(),
+            .delta = .{ .x = 0, .y = 1 },
+        } });
+        try s.settle();
+    }
+    for (seen) |ok| try testing.expect(ok);
+}
+
 // reference: src/gui/app_settings_nav.odin:508 (the "ymir" row: path · version · build · compiler),
 // :531 (home_short), src/gui/app_settings.odin:63-66 (padding 10 top and bottom, hairline under
 // the row), :70 (gap 3 between the title line and the description), :73 (title line 28 high).

@@ -49,8 +49,11 @@ pub const MACOS_CLASSIC_DARK: themes.Preset = .{
         .splitter = hex("#303030"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#9d9d9d"),
+        .line_number_active = hex("#077cfd"),
+        .line_active_bg = hex("#1d252f"),
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#caccca"), // embedded
         .keyword = hex("#87b1f6"), // keyword
@@ -107,8 +110,11 @@ pub const MACOS_CLASSIC_LIGHT: themes.Preset = .{
         .splitter = hex("#d2d2d2"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#707070"),
+        .line_number_active = hex("#0060de"),
+        .line_active_bg = hex("#d7dfe9"),
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#333333"), // variable
         .keyword = hex("#0433ff"), // keyword

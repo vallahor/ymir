@@ -55,6 +55,7 @@ const rich_block = @import("rich_block.zig");
 const rich_view = @import("rich_block_view.zig");
 const ask = @import("ask.zig");
 const turn_card = @import("turn_card.zig");
+const turn_fold = @import("turn_fold.zig");
 const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const timeline_rail = @import("timeline_rail.zig");
@@ -210,6 +211,10 @@ pub const LineKind = enum(u8) {
     auto_notice_more,
     /// Expandable raw error details under a condensed notice row (`Details` / `Hide details`).
     notice_details,
+    /// Finished-turn fold header above the turn's final answer (`Show Work · <dur>`).
+    turn_fold,
+    /// Settled turn with only a blank assistant reply (`(empty response)`).
+    empty_response,
 };
 
 /// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
@@ -290,6 +295,7 @@ const RowLines = struct {
     /// The row shows no lines: an assistant item with no prose between tool batches in the
     /// same turn, or a call of a script that the script does not list.
     empty_message: bool = false,
+    empty_response: bool = false,
     /// A user message steered into the running turn: a "Steer" tag over its bubble.
     steer: bool = false,
     /// A user message with attached images and no inline "[Image #n]" marker: chips over it.
@@ -344,6 +350,10 @@ pub const View = struct {
     cursor_pointed: bool = false,
     /// The rows whose output shows; `set_open` changes it.
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// Finished turns whose turn fold the user opened (keyed by 1-based turn).
+    turn_folds_open: turn_fold.OpenSet = .empty,
+    /// Per-row finished-turn fold state (`turn_fold.compute`).
+    folds: std.ArrayList(turn_fold.Fold) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The scripts whose 'Executed calls' or 'Output' section the user closed, the tools
     /// whose whole output shows (Show all), and the tools whose output wraps (Wrap).
@@ -485,6 +495,8 @@ pub const View = struct {
     rail: timeline_rail.Rail = .{},
     /// The row that a click on the rail brings to the top in the next frame.
     rail_go: ?u32 = null,
+    /// User prompt row index requested by clicking Retry on a failed turn.
+    retry_row: ?u32 = null,
     /// Per-session last-seen row counts persisted across `reset()` so background updates show
     /// the "New since" divider upon returning to a session.
     session_seen: std.ArrayList(SessionSeen) = .empty,
@@ -736,6 +748,13 @@ pub const View = struct {
         return index;
     }
 
+    /// Consumes the user prompt row index requested by clicking Retry on a failed turn.
+    pub fn take_retry_row(view: *View) ?u32 {
+        const row = view.retry_row orelse return null;
+        view.retry_row = null;
+        return row;
+    }
+
     /// Whether tool `row` shows its full output ("Show all").
     /// reference: src/gui/app_tools.odin:878-881 (tool_out_full)
     pub fn tool_out_full(view: *const View, row: u32) bool {
@@ -850,6 +869,7 @@ pub const View = struct {
         view.cached.deinit(gpa);
         view.pieces.deinit(gpa);
         view.card_folds.deinit(gpa);
+        view.folds.deinit(gpa);
         view.* = undefined;
     }
 
@@ -865,6 +885,7 @@ pub const View = struct {
         view.cite_len = 0;
         view.open = .empty;
         view.groups_open = .empty;
+        view.turn_folds_open = .empty;
         view.output_wrap_set = .empty;
         view.input_executed = .empty;
         view.tool_outs_reset = true;
@@ -879,6 +900,7 @@ pub const View = struct {
         view.unseen_reveal = false;
         view.loaded_seen_checked = false;
         view.open_worker_index = null;
+        view.retry_row = null;
         view.working_since_ms = null;
         view.retry_until_ms = null;
         view.follow_requested = false;
@@ -908,6 +930,7 @@ pub const View = struct {
         view.pixel_offset = 0;
         view.rich_count = 0;
         view.rows.clearRetainingCapacity();
+        view.folds.clearRetainingCapacity();
         view.line_starts.clearRetainingCapacity();
         view.starts_valid = 0;
         view.cached.clearRetainingCapacity();
@@ -1172,6 +1195,8 @@ pub const View = struct {
             .card_head,
             .card_node,
             .work,
+            .turn_fold,
+            .empty_response,
             .language,
             .quote,
             .table_head,
@@ -1249,14 +1274,23 @@ pub const View = struct {
         const old_count: u32 = @intCast(view.rows.items.len);
         // A new row or the end of the run can end the turn of the last row: its card shows.
         const busy = timeline.busy();
-        if (old_count > 0 and (count > old_count or busy != view.built_busy)) {
+        const busy_changed = busy != view.built_busy;
+        if (old_count > 0 and (count > old_count or busy_changed)) {
             view.check_from = @min(view.check_from, old_count - 1);
         }
         view.built_busy = busy;
         try view.rows.appendNTimes(gpa, .{}, count - old_count);
+        try view.folds.resize(gpa, count);
         try view.line_starts.resize(gpa, @as(usize, count) + 1);
         view.line_starts.items[0] = 0;
         view.starts_valid = @min(view.starts_valid, old_count);
+        // The end of a run folds its turn with no new row (src/agent/fold.odin:47-62).
+        const folds_dirty = count != old_count or busy_changed or
+            view.starts_valid < count or changes == null;
+        if (folds_dirty) {
+            turn_fold.compute(timeline, busy, true, &view.turn_folds_open, view.folds.items);
+            if (busy_changed or count != old_count) view.starts_valid = 0;
+        }
         if (changes) |found| {
             var rows = found;
             while (rows.next()) |row| {
@@ -1306,6 +1340,10 @@ pub const View = struct {
     pub fn line_at(view: *const View, line: u32) Line {
         const row = view.row_of_line(line);
         const offset = line - view.line_starts.items[row];
+        if (row < view.folds.items.len and view.folds.items[row].head) {
+            if (offset == 0) return .{ .row = row, .kind = .turn_fold };
+            return view.row_lines(row)[offset - 1];
+        }
         const header = view.rows.items[row].group.get() == row;
         if (header and offset == 0) return .{ .row = row, .kind = .work };
         return view.row_lines(row)[offset - @intFromBool(header)];
@@ -1342,12 +1380,15 @@ pub const View = struct {
             .card = turn_card.ends_turn(timeline, index),
             .script = view.script_key(timeline, row),
             .output = view.output_flags(index, layout.wrap_lines),
+            .empty_response = index < view.folds.items.len and
+                view.folds.items[index].empty_response,
         };
         if (old.laid and !old.fence_changed and !old.card_changed and
             old.revision == fresh_key.revision and
             old.open == fresh_key.open and old.card == fresh_key.card and
             old.covered == fresh_key.covered and old.script == fresh_key.script and
             old.output == fresh_key.output and
+            old.empty_response == fresh_key.empty_response and
             old.user_open == fresh_key.user_open and old.user_more == fresh_key.user_more and
             old.details_open == fresh_key.details_open and
             old.notice_open == fresh_key.notice_open) return;
@@ -1376,8 +1417,12 @@ pub const View = struct {
         errdefer view.cached.shrinkRetainingCapacity(start);
         view.row_start = start;
         const empty_message = row.kind == .agent_message and row.body.len == 0 and
-            row.extra.len == 0;
-        if (!empty_message) try view.add_row(gpa, timeline, row, layout, fresh_key);
+            row.extra.len == 0 and !fresh_key.empty_response;
+        if (fresh_key.empty_response) {
+            _ = try view.add(gpa, .{ .row = index, .kind = .empty_response, .first = true });
+        } else if (!empty_message) {
+            try view.add_row(gpa, timeline, row, layout, fresh_key);
+        }
         if (fresh_key.card) try view.add_card(gpa, timeline, index, layout.root);
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
@@ -1953,6 +1998,26 @@ pub const View = struct {
         while (i < count) {
             const first = i;
             const entry = &view.rows.items[first];
+            const fold = if (first < view.folds.items.len)
+                view.folds.items[first]
+            else
+                turn_fold.Fold{};
+            if (fold.hidden) {
+                entry.group = .none;
+                entry.failed = 0;
+                entry.failed_only = false;
+                starts[i + 1] = starts[i];
+                i += 1;
+                continue;
+            }
+            if (fold.head) {
+                entry.group = .none;
+                entry.failed = 0;
+                entry.failed_only = false;
+                starts[i + 1] = starts[i] +| entry.count +| 1;
+                i += 1;
+                continue;
+            }
             if (!entry.foldable) {
                 const first_row = timeline.row(first);
                 if (first_row.kind == .tool_call and first_row.state == .failed) {
@@ -1996,6 +2061,8 @@ pub const View = struct {
             entry.failed = 0;
             entry.failed_only = false;
             while (i < count) : (i += 1) {
+                if (i < view.folds.items.len and
+                    (view.folds.items[i].hidden or view.folds.items[i].head)) break;
                 const member = &view.rows.items[i];
                 if (member.empty_message) {
                     member.group = .of(first);
@@ -2022,6 +2089,14 @@ pub const View = struct {
         assert(view.rows.items[head].group.get() == head);
         view.groups_open.toggle(head);
         view.starts_valid = @min(view.starts_valid, head);
+        view.cursor = head;
+    }
+
+    pub fn toggle_turn_fold(view: *View, head: u32) void {
+        assert(head < view.folds.items.len and view.folds.items[head].head);
+        const fold = view.folds.items[head];
+        if (fold.turn < turn_fold.ROWS_MAX) view.turn_folds_open.toggle(fold.turn);
+        view.starts_valid = 0;
         view.cursor = head;
     }
 
@@ -3032,6 +3107,17 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             b.after = s.notice;
             return b;
         },
+        .turn_fold => {
+            b.before = 6 * scale;
+            b.body = s.action_line;
+            b.after = 8 * scale;
+            return b;
+        },
+        .empty_response => {
+            b.body = s.body_line;
+            b.after = s.message;
+            return b;
+        },
         .work, .tool => {
             if (index == 0) {
                 b.before = s.tool_row;
@@ -3080,7 +3166,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     }
     const message = switch (line.kind) {
         .text, .list, .rule, .heading, .code, .language, .quote, .table_head, .table_body => true,
-        .rich_block, .rich_failure => true,
+        .rich_block, .rich_failure, .failure => true,
         else => false,
     };
     if (message) {
@@ -3643,6 +3729,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 },
                 .align_y = switch (line.kind) {
                     .work,
+                    .turn_fold,
                     .tool,
                     .rule,
                     .section,
@@ -4056,12 +4143,17 @@ fn list_press(
         }
         if (index >= view.line_count()) continue;
         const line = view.line_at(index);
-        if ((line.kind == .work) != (pass == .groups)) continue;
+        const is_fold = line.kind == .work or line.kind == .turn_fold;
+        if (is_fold != (pass == .groups)) continue;
         ctx.handle(event, @src());
         if (line.kind == .blank) continue;
-        if (line.kind == .work) {
+        if (is_fold) {
             const was_following = ctx.metrics.unit == .pixel and view.cursor == null;
-            view.toggle_group(line.row);
+            if (line.kind == .turn_fold) {
+                view.toggle_turn_fold(line.row);
+            } else {
+                view.toggle_group(line.row);
+            }
             if (was_following) view.cursor = null;
             ctx.refresh(@src());
             continue;
@@ -5032,6 +5124,7 @@ fn part_of(line: Line, row: RowView) []const u8 {
         // A count, not a part of a text.
         .more, .rich_failure, .card_head, .card_node => "",
         .section, .nested, .earlier, .output_bar, .no_output, .input_toggle => "",
+        .turn_fold, .empty_response => "",
         else => row.body[line.start..][0..line.len],
     };
 }
@@ -5494,6 +5587,20 @@ pub fn write_turn_markdown(
     }
 }
 
+/// Returns the user prompt row index to resend when `row` is the failed assistant message of
+/// the current (last) turn and no turn is running. Returns null on normal or stopped turns.
+fn failed_turn_prompt_row(timeline: *const Timeline, row: RowView) ?u32 {
+    if (row.kind != .agent_message or row.state != .failed) return null;
+    if (timeline.busy() or timeline.turn_status == .interrupted) return null;
+    if (std.mem.eql(u8, row.extra, "Interrupted")) return null;
+    const span = turn_span(timeline, row.index);
+    if (!span.last or span.end != timeline.row_count()) return null;
+    const prompt = timeline.row(span.start);
+    if (prompt.kind != .user_message or prompt.automatic) return null;
+    if (std.mem.trim(u8, prompt.body, " \t\r\n").len == 0) return null;
+    return span.start;
+}
+
 fn message_footer(
     view: *View,
     timeline: ?*const Timeline,
@@ -5508,6 +5615,22 @@ fn message_footer(
         .align_y = .center,
     });
     defer ymui.row_end(ctx);
+    const retry_row: ?u32 = if (row.kind == .agent_message)
+        if (timeline) |tl| failed_turn_prompt_row(tl, row) else null
+    else
+        null;
+    if (retry_row) |prompt_row| {
+        if (try ymui.buttons.button(ctx, @src(), "Retry", .{
+            .key = .{ .number = row.index },
+            .tag = "retry_turn",
+            .variant = .secondary,
+            .size = .compact,
+            .icon = .refresh,
+        })) {
+            view.retry_row = prompt_row;
+            ctx.refresh(@src());
+        }
+    }
     const copy = try ctx.make_id(@src(), .none);
     const layers = try ctx.make_id(@src(), .none);
     const group_hit = try ctx.tab_stop(group, .field, 0);
@@ -5879,6 +6002,39 @@ fn draw_line(
         // `draw_card` draws the card.
         .blank, .card_head, .card_node => {},
         .rule => try ymui.divider(ctx, @src(), .{}),
+        .turn_fold => {
+            const fold = if (line.row < view.folds.items.len)
+                view.folds.items[line.row]
+            else
+                turn_fold.Fold{};
+            var dur_buf: [turn_fold.DURATION_BYTES_MAX]u8 = undefined;
+            var cap_buf: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&cap_buf);
+            if (fold.dur_ms > 0) {
+                const dur = turn_fold.format_duration(&dur_buf, fold.dur_ms);
+                w.print("Show Work · {s}", .{dur}) catch unreachable;
+            } else {
+                w.writeAll("Show Work") catch unreachable;
+            }
+            if (fold.failed > 0) {
+                w.print(" · {d} failed", .{fold.failed}) catch unreachable;
+            }
+            try ymui.divider(ctx, @src(), .{});
+            _ = try ymui.label(ctx, @src(), w.buffered(), .{
+                .role = .small,
+                .color = if (fold.failed > 0) .danger else .muted,
+                .wrap = .none,
+            });
+            const arrow: ymui.command.Icon = if (fold.folded) .chevron_right else .chevron_down;
+            _ = try work_icon(ctx, @src(), arrow, .muted);
+            try ymui.divider(ctx, @src(), .{});
+        },
+        .empty_response => {
+            _ = try ymui.label(ctx, @src(), "(empty response)", .{
+                .color = .muted,
+                .wrap = .none,
+            });
+        },
         .work => {
             const entry = view.rows.items[line.row];
             const expanded = view.groups_open.isSet(line.row);
@@ -6173,14 +6329,25 @@ fn draw_line(
             },
             else => {
                 const kind_options: ymui.element.LabelOptions = .{ .color = .faint, .wrap = .none };
-                // A thought that ended reads "Thought", or "Thought for 12s" when its time is
-                // known (reference: src/gui/app_thinking.odin:29-31).
+                // A running thought reads "Thinking" or "Thinking for 12s" and ticks at 1 Hz; an
+                // ended thought reads "Thought" or "Thought for 12s" (app_thinking.odin:26-31).
                 const done_thinking = row.kind == .reasoning and row.state != .running;
+                const live_thinking = row.kind == .reasoning and row.state == .running;
                 var thought_buffer: [THOUGHT_BYTES_MAX]u8 = undefined;
                 const label = if (done_thinking)
-                    thought_label(&thought_buffer, thought_s)
-                else
-                    note_label(row.kind);
+                    thought_label(&thought_buffer, thought_s, false)
+                else if (live_thinking) blk: {
+                    const live_ms = live_thought_ms(row.at_s, draw_options.now_unix_ms);
+                    if (live_ms) |ms| {
+                        const wait_ms: u64 = @intCast(1000 - @mod(ms, 1000));
+                        ctx.wake_at(ctx.now_ms +| wait_ms, @src());
+                    }
+                    const live_s: ?i64 = if (live_ms) |ms|
+                        if (ms >= 1000) @divFloor(ms, 1000) else null
+                    else
+                        null;
+                    break :blk thought_label(&thought_buffer, live_s, true);
+                } else note_label(row.kind);
                 _ = try ymui.label(ctx, @src(), label, kind_options);
                 var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
                 const shown = if (row.kind == .reasoning)
@@ -6812,7 +6979,7 @@ pub const CLOCK_BYTES_MAX = 26;
 
 /// A running time as "0:12", "12:05" or "1:02:03".
 /// reference: src/gui/app_working.odin:98-102 (`clock`)
-const THOUGHT_BYTES_MAX = 40;
+const THOUGHT_BYTES_MAX = 48;
 const PREVIEW_BYTES_MAX = 512;
 
 /// The first line of a thought as plain text, up to its first sentence's end: no heading,
@@ -6871,21 +7038,30 @@ fn thought_seconds(timeline: *const Timeline, index: u32) ?i64 {
     return end - start;
 }
 
-/// "Thought", or "Thought for" and the time (reference: src/gui/app_thinking.odin:31 and
-/// src/agent/fold.odin:110-117, format_duration: "12s", "2m 5s", "1h 3m").
-fn thought_label(buffer: *[THOUGHT_BYTES_MAX]u8, seconds: ?i64) []const u8 {
-    const s = seconds orelse return "Thought";
+/// Milliseconds elapsed for a running thought using the app wall clock; null if unknown.
+fn live_thought_ms(at_s: ?i64, now_unix_ms: i64) ?i64 {
+    if (now_unix_ms <= 0) return null;
+    const start_s = at_s orelse return null;
+    return @max(now_unix_ms - start_s * 1000, 0);
+}
+
+/// "Thinking"/"Thought", or with " for " and duration (reference: src/gui/app_thinking.odin:29-31
+/// and src/agent/fold.odin:110-117, format_duration: "12s", "2m 5s", "1h 3m").
+fn thought_label(buffer: *[THOUGHT_BYTES_MAX]u8, seconds: ?i64, live: bool) []const u8 {
+    const prefix = if (live) "Thinking" else "Thought";
+    const s = seconds orelse return prefix;
     assert(s > 0);
     const result = if (s < 60)
-        std.mem.print(buffer, "Thought for {d}s", .{s})
+        std.mem.print(buffer, "{s} for {d}s", .{ prefix, s })
     else if (s < 3600)
-        std.mem.print(buffer, "Thought for {d}m {d}s", .{ @divFloor(s, 60), @mod(s, 60) })
+        std.mem.print(buffer, "{s} for {d}m {d}s", .{ prefix, @divFloor(s, 60), @mod(s, 60) })
     else
-        std.mem.print(buffer, "Thought for {d}h {d}m", .{
+        std.mem.print(buffer, "{s} for {d}h {d}m", .{
+            prefix,
             @divFloor(s, 3600),
             @mod(@divFloor(s, 60), 60),
         });
-    // The longest text, "Thought for " and two i64 numbers, fits the buffer.
+    // The longest text, "Thinking for " and two i64 numbers, fits the buffer.
     return result catch unreachable;
 }
 

@@ -522,6 +522,52 @@ fn project_name(app: *const App, project: u8) []const u8 {
     return name;
 }
 
+/// The end of a project's folder that tells it from the other projects of its name
+/// ("projects/ymir" and "work/ymir"); "" when no other project has its name. The reference
+/// shows the folder's base name only (src/gui/app_sidebar.odin:985), so two folders of one
+/// name looked the same.
+pub fn project_place(app: *const App, project: u8) []const u8 {
+    const own = app.side.projects[project].cwd.get();
+    const name = project_name(app, project);
+    var parts: u32 = 0;
+    for (0..app.side.project_count) |other_index| {
+        const other: u8 = @intCast(other_index);
+        if (other == project) continue;
+        if (!std.mem.eql(u8, project_name(app, other), name)) continue;
+        parts = @max(parts, parts_to_differ(own, app.side.projects[other].cwd.get()));
+    }
+    if (parts == 0) return "";
+    return path_tail(own, parts);
+}
+
+/// The count of last path parts that tells `own` from `other`: the parts they share, and one.
+fn parts_to_differ(own: []const u8, other: []const u8) u32 {
+    var parts: u32 = 1;
+    var own_end = own.len;
+    var other_end = other.len;
+    while (own_end > 0 and other_end > 0) : (parts += 1) {
+        const own_start = if (std.mem.findScalarLast(u8, own[0..own_end], '/')) |at| at + 1 else 0;
+        const other_start =
+            if (std.mem.findScalarLast(u8, other[0..other_end], '/')) |at| at + 1 else 0;
+        if (!std.mem.eql(u8, own[own_start..own_end], other[other_start..other_end])) break;
+        own_end = own_start -| 1;
+        other_end = other_start -| 1;
+    }
+    return parts;
+}
+
+/// The last `parts` parts of `path`; the whole path when it has no more.
+fn path_tail(path: []const u8, parts: u32) []const u8 {
+    std.debug.assert(parts > 0);
+    var start = path.len;
+    for (0..parts) |_| {
+        const at = std.mem.findScalarLast(u8, path[0..start -| 1], '/') orelse return path;
+        start = at + 1;
+        if (start <= 1) return path;
+    }
+    return path[start..];
+}
+
 /// The group of the app's open folder: the project with the app's root as its folder; 0 when
 /// none has it.
 pub fn current_project(app: *const App) u8 {
@@ -531,6 +577,27 @@ pub fn current_project(app: *const App) u8 {
         if (std.mem.eql(u8, app.side.projects[p].cwd.get(), root)) return p;
     }
     return 0;
+}
+
+/// New session in project `group` (its header's New session and its menu's): that folder
+/// becomes the app's folder, so the session starts there (src/gui/app_ctxmenu.odin:278).
+pub fn new_session_in(app: *App, group: u8) std.mem.Allocator.Error!void {
+    try use_project_folder(app, group);
+    app.intent = .create;
+    app.focus = .composer;
+}
+
+/// Makes the folder of project `group` the app's folder: a new session and the composer's
+/// files then use it.
+pub fn use_project_folder(app: *App, group: u8) std.mem.Allocator.Error!void {
+    if (group >= app.side.project_count or group == current_project(app)) return;
+    const root = app.side.projects[group].cwd.get();
+    if (root.len == 0) return;
+    const draft_key = try app.gpa.print("new:{s}", .{root});
+    app.gpa.free(app.new_draft_key);
+    app.new_draft_key = draft_key;
+    app.set_project_root(root);
+    app.set_project(std.fs.path.basename(root));
 }
 
 /// The group of folder `root`, added after the others when none has it. Group 0 is the app's
@@ -812,7 +879,8 @@ pub fn session_rename(app: *App, ctx: ?*Context, session_id: []const u8, typed: 
 pub fn row_title(app: *const App, index: u32, buffer: *[TEXT_BYTES_MAX]u8) []const u8 {
     const id = app.session_id(index);
     if (app.ui_state.session_names.get(id)) |override| {
-        if (override.len > 0) return override;
+        // Older builds offered the raw id in the rename field; a name kept from it is no name.
+        if (override.len > 0 and !std.mem.eql(u8, override, id)) return override;
     }
     if (app.workers.find(id)) |worker| {
         return app.worker_label(@backingInt(worker));
@@ -1669,7 +1737,10 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
     if (current and i >= app.worker_count()) return;
     if (!current and i >= app.side.background.count) return;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    const title = if (current) app.worker_label(i) else if (app.find_session(run)) |s|
+    const bg_name = if (!current) app.side.background.meta[i].name.get() else "";
+    const title = if (current) app.worker_label(i) else if (bg_name.len > 0)
+        bg_name
+    else if (app.find_session(run)) |s|
         app.session_title(s)
     else
         "";
@@ -1968,7 +2039,7 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
         .loose => |head| try draw_loose(app, ctx, sizes, head, item.card),
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
-        .child => |child| try draw_child(app, ctx, sizes, child, item.card),
+        .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card),
         .gap => try gap_box(ctx, @src(), line_height(sizes, item)),
@@ -1990,11 +2061,12 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
     }
 }
 
-/// Fit a project name and optional branch, showing a hover tooltip when ellipsized
-/// (side_name, src/gui/app_sidebar.odin:643-658).
+/// Fit a project name, the place that tells it from a project of the same name, and optional
+/// branch, showing a hover tooltip when ellipsized (side_name, src/gui/app_sidebar.odin:643-658).
 fn side_name(
     ctx: *Context,
     name: []const u8,
+    place: []const u8,
     branch: []const u8,
     name_color: ColorToken,
 ) Error!void {
@@ -2010,6 +2082,22 @@ fn side_name(
         .color = name_color,
         .wrap = .none,
     });
+    if (place.len > 0) {
+        // The row's width of the frame before; the first frame shows the whole place.
+        const row_width = if (ctx.box_of(row_id)) |box| box.width else 0;
+        const room = row_width - ctx.text_size(.bold, shown_name).width -
+            ctx.metrics.gap(.label_gap);
+        var place_buffer: [TEXT_BYTES_MAX]u8 = undefined;
+        const shown_place = if (row_width > 0)
+            fit_text(ctx, .small, place, @max(0, room), &place_buffer)
+        else
+            place;
+        _ = try ymui.label(ctx, @src(), shown_place, .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+    }
     if (branch.len > 0) {
         _ = try ymui.label(ctx, @src(), branch, .{
             .role = .small,
@@ -2077,7 +2165,8 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     const folder_color: ColorToken = if (hot) .text else .muted;
     try side_icon(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color, null);
     const name_color: ColorToken = if (card or hot) .strong else .text;
-    try side_name(ctx, project_name(app, head.project), state.branch.get(), name_color);
+    const name = project_name(app, head.project);
+    try side_name(ctx, name, project_place(app, head.project), state.branch.get(), name_color);
     if (hot and ctx.metrics.unit == .pixel and !app.side.cmd_held) {
         const pin_tip = if (head.pinned) "Unpin" else "Pin";
         if (try icon_button_tip(ctx, @src(), .oct_pin, sizes.icon_tile + 6, "project_pin", pin_tip)) {
@@ -2085,8 +2174,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
             ctx.refresh(@src());
         }
         if (try icon_button_tip(ctx, @src(), .square_pen, sizes.icon_tile + 6, "project_new", "New session")) {
-            app.intent = .create;
-            app.focus = .composer;
+            try new_session_in(app, head.project);
         }
     } else if (head.folded) {
         if (head.status != .idle) {
@@ -2783,11 +2871,21 @@ pub fn worker_square_icon(ctx: *Context, side: f32, color: ColorToken) Error!voi
     ymui.box_end(ctx);
 }
 
-fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) Error!void {
+fn draw_child(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    row_width: f32,
+    child: Child,
+    card: bool,
+) Error!void {
     const current = app.is_current(child.owner);
     const i = child.index;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    const title = if (current) app.worker_label(i) else if (app.find_session(run)) |s|
+    const bg_name = if (!current) app.side.background.meta[i].name.get() else "";
+    const title = if (current) app.worker_label(i) else if (bg_name.len > 0)
+        bg_name
+    else if (app.find_session(run)) |s|
         app.session_title(s)
     else
         "";
@@ -2848,28 +2946,42 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         try side_icon(ctx, @src(), sizes.icon_tile, .triangle_alert, .warning, null);
         extra_indent += sizes.icon_tile;
     }
+    var time_buf: [TAG_BYTES_MAX]u8 = undefined;
+    const took: []const u8 = if (app.side.now_s > 0) blk: {
+        const started_ms = if (current)
+            app.workers.meta[i].started_ms
+        else
+            app.side.background.meta[i].started_ms;
+        const ended_ms = if (current)
+            app.workers.meta[i].ended_ms
+        else
+            app.side.background.meta[i].ended_ms;
+        if (state == .running and started_ms > 0) {
+            break :blk elapsed_short(app.side.now_s - @divTrunc(started_ms, 1000), &time_buf);
+        }
+        if (state != .running and ended_ms > 0) {
+            break :blk age_short(app.side.now_s - @divTrunc(ended_ms, 1000), &time_buf);
+        }
+        break :blk "";
+    } else "";
+    const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
+    const row_left = sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0;
+    const left_used = row_left + sizes.worker_arrow + extra_indent + sizes.worker_title_left;
+    const time_w = if (took.len > 0) ctx.text_size(.small, took).width else 0;
+    const title_room = @max(0, row_width - inset - left_used - sizes.row_right - time_w);
+    const raw_title = if (title.len > 0) title else "Unnamed worker";
+    var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     try space(ctx, @src(), sizes.worker_title_left);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "Unnamed worker", .{
+    _ = try ymui.label(ctx, @src(), shown_title, .{
         .role = .small,
         .color = if (selected or hit.hovered) .strong else .muted,
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    // Elapsed time while running, or age since end when finished.
-    if (app.side.now_s > 0) {
-        const started_ms = if (current) app.workers.meta[i].started_ms else app.side.background.meta[i].started_ms;
-        const ended_ms = if (current) app.workers.meta[i].ended_ms else app.side.background.meta[i].ended_ms;
-        var time_buf: [TAG_BYTES_MAX]u8 = undefined;
-        const took: []const u8 = if (state == .running and started_ms > 0)
-            elapsed_short(app.side.now_s - @divTrunc(started_ms, 1000), &time_buf)
-        else if (state != .running and ended_ms > 0)
-            age_short(app.side.now_s - @divTrunc(ended_ms, 1000), &time_buf)
-        else
-            "";
-        if (took.len > 0) {
-            _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
-        }
+    if (took.len > 0) {
+        _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
     }
     ymui.row_end(ctx);
 
@@ -2892,6 +3004,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         .ready = app.side.background.meta[i].diff_ready,
     };
     const progress_text = if (current) app.workers.meta[i].plan_summary.get() else "";
+    const col_width = @max(0, row_width - inset - row_left - sizes.row_right);
     try sidebar_detail.draw(
         ctx,
         snap,
@@ -2900,6 +3013,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         col,
         sizes.worker_arrow + extra_indent + sizes.worker_title_left,
         app.spacing.pixels(&ctx.metrics, .run),
+        col_width,
     );
     ymui.column_end(ctx);
     try space(ctx, @src(), sizes.row_right);
@@ -3182,8 +3296,12 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
             ctx.refresh(@src());
         },
         .new_session_here => {
-            app.intent = .create;
-            app.focus = .composer;
+            if (find_project_by_key(app, target_path)) |group| {
+                try new_session_in(app, group);
+            } else {
+                app.intent = .create;
+                app.focus = .composer;
+            }
             ctx.refresh(@src());
         },
         .copy_project_path => {
@@ -3689,6 +3807,19 @@ test "sidebar: row_title shows New session for untitled sessions instead of raw 
     try testing.expectEqualStrings("New session", row_title(&app, 0, &buf));
 }
 
+// no reference test: row_title (src/gui/app_sidebar.odin:329-337) returns any name; builds before
+// b5213d13 put the raw id in the rename field, so Enter kept the id as the session's name.
+test "sidebar: row_title shows New session when the kept name is the raw session id" {
+    const gpa = testing.allocator;
+    var app = App.init(gpa);
+    defer app.deinit();
+    const id = "s_3da66f0ca17248d1";
+    try app.set_sessions(&.{.{ .id = id, .title = "", .status = .idle }});
+    try state_file.set_status_override(gpa, &app.ui_state.session_names, id, id);
+    var buf: [TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("New session", row_title(&app, 0, &buf));
+}
+
 // no reference test: git grep -n '760' a0301b53d -- 'src/gui/*_test.odin' finds none.
 test "sidebar: narrow pixel row hides detail column to keep title readable" {
     const gpa = testing.allocator;
@@ -3704,4 +3835,55 @@ test "sidebar: narrow pixel row hides detail column to keep title readable" {
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Refactor") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "\"…\"") == null);
+}
+
+// no reference test: `git grep -n -i 'same name\|duplicate\|disambig' a0301b53d -- src/gui`
+// finds no rule for two projects of one name; the reference header shows filepath.base(p.cwd)
+// (src/gui/app_sidebar.odin:985). The user could not tell two "ymir" projects apart.
+test "sidebar: two projects of one name show the end of their folders; a unique name does not" {
+    const gpa = testing.allocator;
+    for ([_]f32{ 1, 2 }) |scale| {
+        var app = App.init(gpa);
+        defer app.deinit();
+        try app.set_sessions(&.{
+            .{ .id = "s_1", .title = "One", .status = .idle },
+            .{ .id = "s_2", .title = "Two", .status = .idle },
+            .{ .id = "s_3", .title = "Three", .status = .idle },
+        });
+        try load_fixture(&app, .{
+            .projects = &.{
+                .{ .name = "ymir", .cwd = "/Users/u/projects/ymir" },
+                .{ .name = "ymir", .cwd = "/Users/u/work/ymir" },
+                .{ .name = "mtg_kassio_clone", .cwd = "/Users/u/projects/mtg_kassio_clone" },
+            },
+            .rows = &.{
+                .{ .id = "s_1", .project = 0 },
+                .{ .id = "s_2", .project = 1 },
+                .{ .id = "s_3", .project = 2 },
+            },
+        });
+        try testing.expectEqualStrings("projects/ymir", project_place(&app, 0));
+        try testing.expectEqualStrings("work/ymir", project_place(&app, 1));
+        try testing.expectEqualStrings("", project_place(&app, 2));
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: ymui.testing.Testing =
+            .init(gpa, .pixels(.{ .width = 1400 * scale, .height = 900 * scale }, scale));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        const drawn = t.recorded();
+        try testing.expect(std.mem.find(u8, drawn, "\"projects/ymir\"") != null);
+        try testing.expect(std.mem.find(u8, drawn, "\"work/ymir\"") != null);
+        try testing.expect(std.mem.find(u8, drawn, "\"mtg_kassio_clone\"") != null);
+        try testing.expect(std.mem.find(u8, drawn, "projects/mtg_kassio_clone") == null);
+    }
+}
+
+// no reference test: the same search; a folder that ends a deeper one of its name shows whole.
+test "sidebar: a folder that is the end of another folder of its name shows its whole path" {
+    try testing.expectEqual(3, parts_to_differ("/a/ymir", "/b/a/ymir"));
+    try testing.expectEqualStrings("/a/ymir", path_tail("/a/ymir", 3));
+    // Three parts of "/b/a/ymir" reach its root: it shows whole too.
+    try testing.expectEqualStrings("/b/a/ymir", path_tail("/b/a/ymir", 3));
+    try testing.expectEqualStrings("a/ymir", path_tail("/b/a/ymir", 2));
 }

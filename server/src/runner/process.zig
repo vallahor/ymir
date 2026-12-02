@@ -27,6 +27,7 @@ const provider_keys = @import("provider_keys.zig");
 const provider_check = @import("provider_check.zig");
 const AccountUsage = @import("AccountUsage.zig");
 const ChatgptLogin = @import("chatgpt_login.zig");
+const env_file_module = @import("env_file.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const ClaudeLogin = @import("claude_login.zig");
 const safe_root = @import("safe_root");
@@ -764,7 +765,11 @@ pub fn run(
         .io = io,
         .names = init.environ_map.keys(),
         .values = init.environ_map.values(),
-        .env_file = try layout.file(arena, os, ENV_FILE),
+        .env_file = try env_file_module.file_path(
+            arena,
+            init.environ_map.get(env_file_module.PATH_ENV),
+            init.environ_map.get("HOME"),
+        ),
         .files = settings_files,
         .home = folders.home,
         .tree_trusted = .init(workspace_trust.trusted),
@@ -1362,15 +1367,13 @@ pub fn run(
     defer claude_agent.deinit();
     claude_agent.gate = gate.agent_gate();
     claude_agent.tree_trusted = workspace_trust.trusted;
-    // A claude-code session runs on ymir's agent when an enabled provider plugin has the
-    // claude-subscription strategy, else in the codemode-only Claude Code backend driver.
+    // A claude-code session runs in the codemode-only Claude Code backend driver (lesson 165).
     // An antigravity session runs in the codemode-only Antigravity backend driver.
     var backend_agent: claude_module.BackendAgent = .{
         .native = models.agent(),
         .claude = &claude_agent,
         .claude_driver = claude_driver.agent(),
         .antigravity_driver = antigravity_driver.agent(),
-        .registry = &plugin_host.registry,
         .discovered_in_native = true,
         .on_native_resume_ctx = &models,
         .on_native_resume_fn = Models.invalidate_native_history_cb,
@@ -1457,11 +1460,7 @@ pub fn run(
             .from = if (worker_run.?.thinking_from == .workers) .workers else .worker_start,
         } else null,
         .plugins = plugins,
-        .backend = backend orelse initial_backend(
-            effective_start_model,
-            worker_run != null,
-            plugin_host.registry.entries,
-        ),
+        .backend = backend orelse initial_backend(effective_start_model, worker_run != null),
         // Main sessions and workers can switch backends on the fly; an oracle stays fixed.
         .backend_sink = if (prompt_role != .oracle) backend_agent.backend_sink() else .none,
         .home = folders.home,
@@ -2228,10 +2227,8 @@ const WorkerModelControl = struct {
                                 .antigravity => if (control.antigravity_driver) |drv| {
                                     try drv.agent().select_model(control.model);
                                 },
-                                .@"claude-code" => if (ba.route == .child) {
-                                    if (control.claude_driver) |drv| {
-                                        try drv.agent().select_model(control.model);
-                                    }
+                                .@"claude-code" => if (control.claude_driver) |drv| {
+                                    try drv.agent().select_model(control.model);
                                 },
                                 .ymir, .fake => {},
                             }
@@ -2383,13 +2380,9 @@ fn first_backend(model: []const u8, worker: bool) ?Backend {
 
 /// Resolves the initial backend for both main sessions and workers via
 /// `BackendDriver.resolve_route`. API-key providers always return null (native agent);
-/// enabled `claude-subscription` plugins keep `claude-code` on the native route.
-fn initial_backend(
-    model: []const u8,
-    worker: bool,
-    entries: []const plugin.Registry.Entry,
-) ?Backend {
-    return switch (BackendDriver.resolve_route(model, entries)) {
+/// `claude-code` always runs in Claude Code (lesson 165).
+fn initial_backend(model: []const u8, worker: bool) ?Backend {
+    return switch (BackendDriver.resolve_route(model)) {
         .native => if (worker and model.len > 0) .ymir else null,
         .backend => |id| BackendDriver.backend_for_product(id),
     };
@@ -2401,8 +2394,8 @@ const NoModel = enum {
     unset,
     /// Not `provider/id`, or a provider that this host does not know.
     no_provider,
-    /// A `claude-code/<id>` model in a session of ymir's own agent with no claude-subscription
-    /// provider plugin: it runs in a Claude Code session.
+    /// A `claude-code/<id>` model in a session of ymir's own agent: it runs in a Claude Code
+    /// session.
     claude_code,
     /// The provider's key variable is not set.
     no_key,
@@ -2557,7 +2550,11 @@ pub fn project_models(
         if (std.process.Environ.Map.validateKeyForPut(key)) try env.put(key, value);
     }
     if (options.state.len == 0) return model_info(arena, try listed_models(arena, &env));
-    const env_file = try std.fs.path.join(arena, &.{ options.state, ENV_FILE });
+    const env_file = try env_file_module.file_path(
+        arena,
+        env.get(env_file_module.PATH_ENV),
+        env.get("HOME"),
+    );
     var keys: provider_keys.Keys = try .init(arena, io, &env, env_file);
     defer keys.deinit();
     var claude_login: ClaudeLogin = .init(arena, io, &env);
@@ -2628,7 +2625,11 @@ pub fn project_providers(
         const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
         if (std.process.Environ.Map.validateKeyForPut(key)) try env.put(key, value);
     }
-    const env_file = try std.fs.path.join(arena, &.{ options.state, ENV_FILE });
+    const env_file = try env_file_module.file_path(
+        arena,
+        env.get(env_file_module.PATH_ENV),
+        env.get("HOME"),
+    );
     var keys: provider_keys.Keys = try .init(arena, io, &env, env_file);
     defer keys.deinit();
     var service_http: plugin.service.HttpTransport = .init(arena, io);
@@ -2735,26 +2736,17 @@ fn is_subscription(id: []const u8) bool {
 /// A Claude Code token from the environment is a fallback to the explicit Ymir token.
 const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
 
-/// The published provider plugin `id`. `claude-code` names the first claude-subscription
-/// provider: the native route of a claude-code session.
+/// The published provider plugin `id`. A `claude-code/<id>` model names no plugin: it always
+/// runs in Claude Code (lesson 165).
 fn plugin_provider_of(
     entries: []const plugin.Registry.Entry,
     id: []const u8,
 ) ?plugin.descriptor.Provider {
-    var subscription: ?plugin.descriptor.Provider = null;
     for (entries) |entry| {
         if (entry.descriptor != .provider) continue;
         const provider = entry.descriptor.provider;
         if (std.mem.eql(u8, provider.id, id)) return provider;
-        const strategy = provider.credential_strategy orelse continue;
-        switch (strategy) {
-            .@"claude-subscription" => if (subscription == null) {
-                subscription = provider;
-            },
-            .@"chatgpt-oauth" => {},
-        }
     }
-    if (std.mem.eql(u8, id, claude_module.PROVIDER)) return subscription;
     return null;
 }
 
@@ -3937,10 +3929,6 @@ const Models = struct {
     ) error{OutOfMemory}![]const agent_module.Model {
         const builtins = try listed_models(arena, models.env);
         var list: std.ArrayList(agent_module.Model) = .empty;
-        const entries: []const plugin.Registry.Entry = if (models.fold_plugins) |host|
-            host.registry.entries
-        else
-            &.{};
         if (models.fold_plugins) |host| {
             for (builtins) |row| {
                 if (plugin_provider_of(host.registry.entries, row.provider) != null) continue;
@@ -3975,7 +3963,6 @@ const Models = struct {
                 cache,
                 models.env,
                 models.backend_overrides,
-                entries,
             );
             var claude_ok: ?bool = null;
             for (backend_rows) |row| {
@@ -4633,8 +4620,6 @@ fn reader_tree(trusted: bool) settings_layers.Tree {
     return if (trusted) .{ .trusted = &.{} } else .untrusted;
 }
 
-/// ymir's env file in the state root: `NAME=value` lines that only the user reads.
-const ENV_FILE = "env";
 /// The most bytes of ymir's env file that are read; a larger file gives no values.
 const ENV_FILE_BYTES_MAX: usize = 64 << 10;
 /// The most granted secret files that give tokens; the grants after it give none.
@@ -7114,7 +7099,7 @@ test "runner process: a provider plugin's model runs on the native agent from th
     try testing.expectEqual(descriptor_module.Wire.chat, models.descriptors[models.slot].wire);
 }
 
-test "runner process: claude-code/<model> takes the claude-subscription provider plugin with the Claude token" {
+test "runner process: claude-subscription/<model> takes its provider plugin with the Claude token" {
     const testing = std.testing;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -7132,7 +7117,7 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     });
     var models = plugin_models(&env, &clock, &registry);
     defer models.deinit();
-    try models.agent().select_model("claude-code/opus");
+    try models.agent().select_model("claude-subscription/opus");
     const descriptor = models.descriptors[models.slot];
     try testing.expectEqualStrings("claude-subscription", descriptor.id);
     try testing.expectEqual(descriptor_module.Auth.subscription, descriptor.auth);
@@ -7143,12 +7128,13 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     try env.put(ClaudeLogin.TOKEN_ENV, "explicit-token");
     var login = ClaudeLogin.init(testing.allocator, testing.io, &env);
     models.claude_login = &login;
-    try models.agent().select_model("claude-code/sonnet");
+    try models.agent().select_model("claude-subscription/sonnet");
     try testing.expectEqualStrings("explicit-token", models.native.config.credential.secret);
     try testing.expect(models.native.config.login == null);
 }
 
-test "runner process: claude-code native route: the session's provider is claude-subscription" {
+// reference: src/agent/claude.odin:13 (a0301b53d): claude-code runs only the Claude Code child.
+test "runner process: claude-code/<model> never takes the claude-subscription provider plugin" {
     const testing = std.testing;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -7165,7 +7151,7 @@ test "runner process: claude-code native route: the session's provider is claude
     var models = plugin_models(&env, &clock, &registry);
     defer models.deinit();
     try models.agent().select_model("claude-code/opus");
-    try testing.expectEqualStrings("claude-subscription", models.agent().stats().provider);
+    try testing.expectEqualStrings("", models.agent().stats().provider);
 }
 
 /// Serves `count` HTTP requests with `ok`.
@@ -15335,15 +15321,15 @@ test "runner process: worker starts with antigravity + effort and live-switches 
     // Verify initial_backend routes workers for both external and native models.
     try testing.expectEqual(
         @as(?Backend, .antigravity),
-        initial_backend("antigravity/gemini-4-neon", true, &.{}),
+        initial_backend("antigravity/gemini-4-neon", true),
     );
     try testing.expectEqual(
         @as(?Backend, .ymir),
-        initial_backend("openai-chatgpt/gpt-5", true, &.{}),
+        initial_backend("openai-chatgpt/gpt-5", true),
     );
     try testing.expectEqual(
         @as(?Backend, .@"claude-code"),
-        initial_backend("claude-code/sonnet", true, &.{}),
+        initial_backend("claude-code/sonnet", true),
     );
 
     // Open project.db and admit a worker run with antigravity/gemini-4-neon + high effort.
@@ -15449,7 +15435,6 @@ test "runner process: worker starts with antigravity + effort and live-switches 
         .claude = &claude_legacy,
         .claude_driver = claude_driver.agent(),
         .antigravity_driver = agy_driver.agent(),
-        .registry = &registry,
         .on_native_resume_ctx = &models,
         .on_native_resume_fn = Models.invalidate_native_history_cb,
     };

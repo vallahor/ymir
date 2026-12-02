@@ -860,9 +860,11 @@ fn text_y(record: []const u8, needle: []const u8) !f32 {
 }
 
 // reference: src/gui/app_tools.odin:208 (the directory tool is "ls"; its row reads "Listed").
+// The turn runs: a finished turn folds its work (src/agent/fold.odin:47-62).
 test "timeline: pixel rhythm between messages, work rows and headings" {
     const json =
-        \\{"session":{"id":"s_beta","status":"idle","last_seq":5},"snapshot_seq":5,"items":[
+        \\{"session":{"id":"s_beta","status":"running","last_seq":5},"snapshot_seq":5,
+        \\"turn":{"id":"t","status":"running"},"items":[
         \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"Check both files"}},
         \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"Checking now."}},
         \\{"id":"r","kind":"tool_call","status":"completed","data":{"tool":"read","args":{"path":"a"}}},

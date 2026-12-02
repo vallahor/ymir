@@ -63,6 +63,12 @@ pub const ColorToken = enum(u8) {
     pane_border,
     /// Unlike none in a Look, clear overrides the lower fill.
     clear,
+    /// Dim line numbers in a code gutter.
+    line_number,
+    /// The cursor or active line number in a code gutter.
+    line_number_active,
+    /// The background fill of the cursor or active line in a code view.
+    line_active_bg,
 };
 
 /// The colors of code. A text with a code role takes the theme's color of the role; its
@@ -94,6 +100,28 @@ pub const CodeRole = enum(u8) {
     variable_builtin,
     property,
     attribute,
+    operator,
+    keyword_operator,
+    keyword_directive,
+    punct_delimiter,
+    punct_special,
+    string_special,
+    function_macro,
+    namespace,
+    module,
+    label,
+    macro,
+    todo,
+    debug,
+    lifetime,
+    text_literal,
+    text_uri,
+    parameter,
+    parameter_reference,
+    tag,
+    tag_delimiter,
+    tag_attribute,
+    tag_tsx,
 };
 
 /// Where the colors of a theme come from. `terminal`: the terminal's own colors. An alpha of
@@ -120,6 +148,8 @@ pub const Theme = struct {
     session_current_ink: ?Rgba = null,
     /// When unset, a selected Diff gutter takes the row selection color.
     diff_selection_gutter: ?Rgba = null,
+    /// When unset, a selected Diff line uses the row selection color.
+    diff_selection_bg: ?Rgba = null,
     /// When unset, a success notice uses the global success color.
     notice_success_border: ?Rgba = null,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,

@@ -150,6 +150,12 @@ pub const Menu = struct {
             if (event.handled) continue;
             switch (event.data) {
                 .key => |key| {
+                    if (key.mods.ctrl or key.mods.alt or key.mods.super) continue;
+                    if (key.mods.shift and key.code != .tab) continue;
+                    switch (key.code) {
+                        .up, .down, .tab, .home, .end, .enter, .escape => {},
+                        else => continue,
+                    }
                     ctx.handle(event, @src());
                     if (key.action != .press and key.code != .up and key.code != .down) continue;
                     switch (key.code) {
@@ -171,7 +177,7 @@ pub const Menu = struct {
                             .project => return menu.pick_project(ctx, menu.cursor, project_entries),
                         },
                         .escape => menu.* = .{},
-                        else => {},
+                        else => unreachable,
                     }
                 },
                 .wheel => |wheel| {

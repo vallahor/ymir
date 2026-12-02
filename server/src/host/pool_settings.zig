@@ -242,7 +242,7 @@ pub fn execute(
         },
         .import_env => {
             var env_map: std.process.Environ.Map = .init(arena);
-            try load_env_sources(arena, io, state_root, worker_env, &env_map);
+            try load_env_sources(arena, io, worker_env, &env_map);
             imported = pool.import_from_env(&env_map) catch |err|
                 return map_pool_err(err, err_out);
             message = try std.fmt.allocPrint(arena, "Imported {d} key(s) from environment", .{
@@ -257,11 +257,21 @@ pub fn execute(
 fn load_env_sources(
     arena: Allocator,
     io: std.Io,
-    state_root: []const u8,
     worker_env: []const []const u8,
     env_map: *std.process.Environ.Map,
 ) error{OutOfMemory}!void {
-    const env_path = try std.fs.path.join(arena, &.{ state_root, "env" });
+    var worker: std.process.Environ.Map = .init(arena);
+    for (worker_env) |entry| {
+        if (entry.len > ENV_ENTRY_MAX) continue;
+        const eq = std.mem.findScalar(u8, entry, '=') orelse continue;
+        if (eq == 0) continue;
+        try worker.put(entry[0..eq], entry[eq + 1 ..]);
+    }
+    const env_path = try env_file.file_path(
+        arena,
+        worker.get(env_file.PATH_ENV),
+        worker.get("HOME"),
+    );
     if (std.Io.Dir.cwd().readFileAlloc(
         io,
         env_path,
@@ -279,11 +289,9 @@ fn load_env_sources(
         error.OutOfMemory => return error.OutOfMemory,
         else => {},
     }
-    for (worker_env) |entry| {
-        if (entry.len > ENV_ENTRY_MAX) continue;
-        const eq = std.mem.findScalar(u8, entry, '=') orelse continue;
-        if (eq == 0) continue;
-        try env_map.put(entry[0..eq], entry[eq + 1 ..]);
+    var worker_entries = worker.iterator();
+    while (worker_entries.next()) |entry| {
+        try env_map.put(entry.key_ptr.*, entry.value_ptr.*);
     }
 }
 

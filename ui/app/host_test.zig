@@ -193,7 +193,11 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     // Restore the default access setting before checking the frame.
     try set_sandbox(&client, arena, session, .on);
     _ = try next_event(&app, &client, arena, .@"settings.updated");
+    // The host stamps each item with the wall clock in seconds, so the turn fold's duration
+    // (src/agent/fold.odin:107) would change from run to run: the golden has none.
+    for (app.timeline.rows.items(.at_s)) |*at_s| at_s.* = null;
     // A narrow frame: the timeline takes the whole width, and its frame has no random id.
+    // The new width lays out every row again, with the folds.
     t.frame_metrics = .cells(80, 16);
     _ = try t.settle(ctx, &app);
     try expect_golden("host_timeline_cells.txt", t.recorded());
@@ -710,6 +714,54 @@ test "app: a real host: untrusted start view keeps draft model and pins it to th
     try testing.expect(app.current() != null);
     try testing.expectEqualStrings("antigravity/gemini-4-neon", app.status.model());
     try testing.expectEqualStrings("full", app.status.value_name(status_file.MODE_SETTING).?);
+}
+
+// reference: src/gui/app_header.odin:122-127 (a model pick for ymir's agent is the last model)
+// and src/gui/app_start_model_test.odin:12-13 (with nothing else set, a new session starts on
+// the last model picked, src/session_launch/launch.odin:13-14).
+test "app: a real host: the start view offers the last model picked when the project has none" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{ .host_model = false };
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client: Client = try .init(gpa, io, .{ .name = "app-test-l", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+
+    // A pick on the start view is the last model.
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try link.start_sessions(&app, &client, arena, project);
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "fake", .id = "picked", .name = "Picked" },
+    } }, &.{});
+    const idx = for (app.palette.entries.items, 0..) |entry, i| {
+        if (entry.kind == .model) break @as(u32, @intCast(i));
+    } else return error.MissingModelEntry;
+    app.intent = .{ .write_setting = .{ .model = idx } };
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings("fake/picked", app.ui_state.settings.last_model);
+
+    // A folder with no model of its own: its start view shows the last model.
+    var path_buffer: [256]u8 = undefined;
+    const other_folder = try std.mem.print(&path_buffer, "{s}/n", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
+    var folder_buffer: [256]u8 = undefined;
+    const other = try ymir_client.discover.real_folder(io, other_folder, &folder_buffer);
+    var fresh: App = .init(gpa);
+    defer fresh.deinit();
+    try link.load_project_draft(&fresh, &client, arena, .{ .root = other });
+    try testing.expectEqualStrings("", fresh.status.model());
+    try state_file.set_font_name(gpa, &fresh.ui_state.settings.last_model, "fake/picked");
+    try link.load_project_draft(&fresh, &client, arena, .{ .root = other });
+    try testing.expectEqualStrings("fake/picked", fresh.status.model());
 }
 
 const ShellCase = struct {

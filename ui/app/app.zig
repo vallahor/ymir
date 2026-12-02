@@ -127,6 +127,8 @@ pub const Intent = union(enum) {
     held_continue,
     /// Send `/continue_at <op>` silently without modifying the composer draft.
     continue_command: Continuation.Operation,
+    /// Resend the user prompt at this row index for a failed turn without modifying the draft.
+    retry_turn: u32,
     queue_action: queue_file.Action,
     /// Interrupt the running shell line, else the running turn.
     interrupt,
@@ -616,9 +618,10 @@ pub const App = struct {
         const identity = &app.workers.identities[index];
         if (identity.display_len > 0) return identity.display[0..identity.display_len];
         const id = app.workers.session_id(index);
-        const name = if (identity.name_len) |len|
-            identity.name[0..len]
-        else if (app.find_session(id)) |session|
+        const name = if (identity.name_len) |len| blk: {
+            if (len > 0) break :blk identity.name[0..len];
+            break :blk if (app.find_session(id)) |session| app.session_title(session) else "";
+        } else if (app.find_session(id)) |session|
             app.session_title(session)
         else
             "";
@@ -2224,6 +2227,7 @@ pub const App = struct {
         theme.diff_add_gutter = chosen.diff_add_gutter;
         theme.diff_remove_gutter = chosen.diff_remove_gutter;
         theme.diff_selection_gutter = chosen.diff_selection_gutter;
+        theme.diff_selection_bg = chosen.diff_selection_bg;
         theme.diff_line_number = chosen.diff_line_number;
         theme.diff_add_ink = chosen.diff_add_ink;
         theme.diff_remove_ink = chosen.diff_remove_ink;
@@ -3522,6 +3526,7 @@ pub const App = struct {
                     .width = center.width,
                     .column_width = app.column_width(),
                     .root = app.project_root(),
+                    .now_unix_ms = app.wall_ms,
                     .empty = if (ready) "" else app.worker_empty_text(&buffer),
                 },
             );
@@ -3893,7 +3898,8 @@ pub const App = struct {
                 .width = .{ .fixed = area.width },
                 .height = .{ .fixed = area.height },
             });
-            try app.draw_dock_strip(ctx, node, strip);
+            // A closed panel goes from the tree; this frame still draws the body, as before.
+            _ = try app.draw_dock_strip(ctx, node, area.width);
         }
         defer if (tabs_shown) ymui.column_end(ctx);
         switch (item) {
@@ -3952,48 +3958,8 @@ pub const App = struct {
         try frame_layout.card_begin(ctx, @src(), .right, rect.width);
         defer frame_layout.card_end(ctx);
         if (single_tab) {
-            const height = diff_view.Sizes.of(&ctx.metrics).strip;
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .tag = "dock_panel_strip",
-                .width = .grow,
-                .height = .{ .fixed = height },
-                .align_y = .center,
-                .gap = .xs,
-                .padding_x = .xs,
-            });
-            const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
-            app.dock_handles.set(item, id);
-            try ymui.element.box_open(ctx, id, .{
-                .tag = switch (item) {
-                    inline else => |each| "dock_tab_" ++ @tagName(each),
-                },
-                .padding_x = .sm,
-                .height = .grow,
-                .align_y = .center,
-                .fill = .surface,
-                .radius = .round,
-            });
-            _ = try ymui.label(ctx, @src(), item.label(), .{
-                .role = .small,
-                .color = .text,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
-            if (ctx.target_of(id)) |target| {
-                _ = ymui.drag.source(ctx, @src(), target, .tab, .both);
-            }
-            const closed = try ymui.button(ctx, @src(), "×", .{
-                .key = .{ .number = @backingInt(item) + 100 },
-                .tag = switch (item) {
-                    inline else => |each| "dock_close_" ++ @tagName(each),
-                },
-            });
-            ymui.row_end(ctx);
-            if (closed) {
-                app.dock_close(item);
-                ctx.refresh(@src());
-                return;
-            }
+            // The one panel of a pane draws the same tab as a stack's strip.
+            if (!try app.draw_dock_strip(ctx, app.dock.find(item).leaf, rect.width)) return;
         }
         switch (item) {
             .files, .file => {
@@ -4067,58 +4033,72 @@ pub const App = struct {
     }
 
     /// The tabs of a stack of more than one panel: a click shows one, a drag moves it.
-    fn draw_dock_strip(app: *App, ctx: *Context, node: dock_file.Index, height: f32) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "dock_tabs",
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .align_y = .center,
-            .gap = .xs,
-            .padding_x = .xs,
-        });
-        defer ymui.row_end(ctx);
+    /// The tab strip of leaf `node`, `width` wide: each panel is a tab like the Diff tab (icon,
+    /// label cut with "…" to its share of the width, × of an optional panel). False when a ×
+    /// closed a panel: the leaf may be gone.
+    fn draw_dock_strip(
+        app: *App,
+        ctx: *Context,
+        node: dock_file.Index,
+        width: f32,
+    ) Error!bool {
+        const sizes = diff_view.Sizes.of(&ctx.metrics);
+        try diff_view.strip_begin(ctx, sizes, "dock_tabs");
+        defer diff_view.strip_end(ctx);
         const stack = app.dock.leaf(node).?;
+        assert(stack.len > 0);
+        const share = width / @as(f32, @floatFromInt(stack.len));
+        // A label keeps at least its "…".
+        const room = @max(ctx.text_size(.small, "…").width, share - diff_view.tab_chrome(sizes));
         var picked: ?u8 = null;
         for (stack.slice(), 0..) |item, slot| {
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
             app.dock_handles.set(item, id);
-            const active = slot == stack.active;
-            try ymui.element.box_open(ctx, id, .{
+            var label_buffer: [64]u8 = undefined;
+            const action = try diff_view.center_tab(&app.diff, ctx, sizes, .{
+                .id = id,
                 .tag = switch (item) {
                     inline else => |each| "dock_tab_" ++ @tagName(each),
                 },
-                .padding_x = .sm,
-                .height = .grow,
-                .align_y = .center,
-                .fill = if (active) .surface else .none,
-                .radius = .round,
+                .label = sidebar.fit_text(ctx, .small, item.label(), room, &label_buffer),
+                .icon = dock_icon(item),
+                .close_tag = if (!item.optional()) "" else switch (item) {
+                    inline else => |each| "dock_close_" ++ @tagName(each),
+                },
+                .active = slot == stack.active,
+                .first = slot == 0,
             });
-            _ = try ymui.label(ctx, @src(), item.label(), .{
-                .role = .small,
-                .color = if (active) .text else .muted,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
-            if (ctx.target_of(id)) |target| {
-                if (ymui.drag.source(ctx, @src(), target, .tab, .both)) picked = @intCast(slot);
-            }
-            if (item.optional()) {
-                if (try ymui.button(ctx, @src(), "×", .{
-                    .key = .{ .number = @backingInt(item) + 200 },
-                    .tag = switch (item) {
-                        inline else => |each| "dock_close_" ++ @tagName(each),
-                    },
-                })) {
+            switch (action) {
+                .none, .pin => {},
+                .select => picked = @intCast(slot),
+                .close => {
                     app.dock_close(item);
                     ctx.refresh(@src());
-                    return;
-                }
+                    return false;
+                },
             }
         }
         if (picked) |slot| {
             stack.active = slot;
             ctx.refresh(@src());
         }
+        return true;
+    }
+
+    /// The icon of a dock panel's tab, the one its view shows elsewhere.
+    fn dock_icon(item: dock_file.Item) ymui.command.Icon {
+        return switch (item) {
+            .sidebar => .panel_left,
+            .chat => .message_square,
+            .views => .file_diff,
+            .files => .folder,
+            .file => .file,
+            .terminal => .terminal,
+            .nets => .layers,
+            .plan => .list_todo,
+            .worker => .bot,
+            .settings => .settings,
+        };
     }
 
     /// A layout command of the palette: Save layout keeps the tree in the first free slot (all
@@ -4536,7 +4516,7 @@ pub const App = struct {
         // The window closed since the last frame: it draws nothing until it goes.
         if (window.root == .none) return;
         try ctx.set_title(switch (window.panel) {
-            .sidebar => "ymir: Sidebar",
+            .sidebar => "ymir: Explorer",
             .chat => "ymir: Chat",
             .views => "ymir: Views",
             .files => "ymir: Files",
@@ -4826,6 +4806,7 @@ pub const App = struct {
                 .root = app.project_root(),
                 .paths = &app.paths,
                 .session = app.current(),
+                .now_unix_ms = app.wall_ms,
                 .has_dialog = center.card_row != null,
                 .workers = worker_refs_buf[0..worker_n],
                 .rail_hidden = app.client_settings.rail_hidden,
@@ -4837,6 +4818,15 @@ pub const App = struct {
             }
             if (app.view.take_open_worker()) |worker_index| app.open_worker(worker_index);
             if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
+            if (app.view.take_retry_row()) |prompt_row| {
+                if (app.current() != null and !app.turn_running() and !app.switching and
+                    !app.awaiting())
+                {
+                    app.ask(.{ .retry_turn = prompt_row });
+                    app.focus = .composer;
+                    ctx.refresh(@src());
+                }
+            }
             if (app.view.take_cite()) |body| {
                 if (try app.composer.append_cite(app.gpa, body, ctx.now_ms)) {
                     app.focus = .composer;

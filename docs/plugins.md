@@ -86,7 +86,10 @@ and its `ymir.json` texts and the strings in them are at most 65 MiB, not 1 MiB.
    symbolic link in a path is refused (`server/src/plugin/package.zig:open_inside`). On Windows, a junction or
    another reparse point is refused too, and so are reserved device names (`CON`, `NUL`, `COM1`...), names that
    end with a dot or a space, 8.3 short names and two paths that differ only in letter case. A native library
-   loads from its full path in the store; the loader searches only its folder and System32.
+   loads from a private copy of the bytes whose fingerprint the user trusted: the server reads the entry once,
+   checks its fingerprint again, and writes it to a new `<state>/plugin-load-<letters>/` folder that only the
+   owner opens. A library that changed after the trust check is refused. The loader searches only the folder of
+   the copy and System32.
 2. **Install, trust and enable.** A package runs only after the user trusts and enables it for the working tree.
    Opening a repository never runs its plugin files (`server/src/plugin/host.zig`).
    - `ymir-server plugin install DIR` copies the manifest, entry and modules. New native packages
@@ -134,7 +137,8 @@ and its `ymir.json` texts and the strings in them are at most 65 MiB, not 1 MiB.
 6. **Calls.** The server calls the operations of the published descriptors.
 7. **Reload.** `x-ymir/plugin/reload` loads and registers every plugin again at an idle point, never inside a turn. A
    failed reload keeps the old set: nothing is half replaced. Side effects of native code are not rolled back.
-8. **Unload.** `destroy` runs for each instance; libraries stay loaded until the server ends.
+8. **Unload.** `destroy` runs for each instance; libraries stay loaded until the server ends. Then the server
+   removes their private copies.
 
 ## Policy
 

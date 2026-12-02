@@ -385,7 +385,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(version_tests).step);
     check.dependOn(&b.addTest(.{ .root_module = version_module }).step);
 
-    add_ui(
+    const gui_exe = add_ui(
         b,
         target,
         optimize,
@@ -405,6 +405,12 @@ pub fn build(b: *std.Build) void {
         pty,
         fff_install,
     );
+    // A ReleaseFast ymir.exe crashes on Windows in std's ParkingMutex
+    // (.ymir/local/runs/yw_57be6cc4a13956f0/std-parking-mutex.md); a tester release can take a
+    // Debug GUI with a ReleaseFast server until a workaround lands.
+    const gui_debug = b.option(bool, "release_gui_debug", "Release: build ymir.exe in Debug " ++
+        "(the zip name ends in -debug)") orelse false;
+    add_release(b, target, optimize, version, exe, gui_exe, gui_debug);
 }
 
 /// The step that installs fff, the file finder library that ymir-server loads from beside its
@@ -440,6 +446,191 @@ fn fff_library(b: *std.Build, target: std.Target) ?*std.Build.Step {
     const fff = b.lazyDependency(package, .{}) orelse return null;
     return &b.addInstallBinFile(fff.path(source), installed).step;
 }
+
+/// `zig build release -Dtarget=x86_64-windows|aarch64-windows -Dgui -Doptimize=ReleaseFast
+/// [-Dversion=V]`: the Windows release folder `zig-out/release/ymir-VERSION-windows-ARCH` (the
+/// layout of docs/install.md "The release folder"), its `SHA256SUMS`, the zip beside it and the
+/// zip's line in `zig-out/release/SHA256SUMS`. tools/release/pack.zig, built for this machine,
+/// writes the sums and the zip. The other systems: tools/release.lua for now.
+fn add_release(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    version: []const u8,
+    server_exe: *std.Build.Step.Compile,
+    gui_exe: ?*std.Build.Step.Compile,
+    gui_debug: bool,
+) void {
+    const release_step = b.step("release", "Make the Windows release folder and zip " ++
+        "(-Dtarget=ARCH-windows -Dgui -Doptimize=ReleaseFast)");
+    const why: ?[]const u8 = if (target.result.os.tag != .windows)
+        "zig build release makes the Windows release only for now: " ++
+            "-Dtarget=x86_64-windows or -Dtarget=aarch64-windows"
+    else if (gui_exe == null)
+        "the Windows release ships ymir.exe, the GUI: add -Dgui"
+    else if (optimize == .debug)
+        "a release is not a Debug build: add -Doptimize=ReleaseFast"
+    else
+        null;
+    if (why) |text| {
+        release_step.dependOn(&b.addFail(text).step);
+        return;
+    }
+    const arch = @tagName(target.result.cpu.arch);
+    // The GUI's root module sets the mode of its std (and so of Io.Threaded); the imported
+    // modules keep theirs.
+    if (gui_debug) gui_exe.?.root_module.optimize = .debug;
+    const suffix: []const u8 = if (gui_debug) "-debug" else "";
+    const name = b.fmt("ymir-{s}-windows-{s}{s}", .{ version, arch, suffix });
+    const folder = b.fmt("release/{s}", .{name});
+    const files = b.allocator.create(std.ArrayList(*std.Build.Step)) catch @panic("OOM");
+    files.* = .empty;
+    const dest: std.Build.InstallDir = .{ .custom = folder };
+    for ([_]*std.Build.Step.Compile{ server_exe, gui_exe.? }) |artifact| {
+        const install = b.addInstallArtifact(artifact, .{
+            .dest_dir = .{ .override = dest },
+            .pdb_dir = .disabled,
+            .implib_dir = .disabled,
+        });
+        files.append(b.allocator, &install.step) catch @panic("OOM");
+    }
+    const fff_package = switch (target.result.cpu.arch) {
+        .aarch64 => "fff_win32_arm64",
+        else => "fff_win32_x64",
+    };
+    // A null: the build fetches the package and configures again.
+    const fff = b.lazyDependency(fff_package, .{}) orelse return;
+    const sdl = b.lazyDependency("sdl", .{ .target = b.graph.host, .optimize = optimize }) orelse
+        return;
+    const stb = b.lazyDependency("stb", .{}) orelse return;
+    const ghostty = b.dependency("ghostty", .{
+        .target = target,
+        .optimize = optimize,
+        .simd = false,
+    });
+    const ghostty_wuffs = ghostty.builder.lazyDependency("wuffs", .{
+        .target = target,
+        .optimize = optimize,
+    }) orelse return;
+    const wuffs = ghostty_wuffs.builder.lazyDependency("wuffs", .{}) orelse return;
+    const top = [_]struct { std.Build.LazyPath, []const u8 }{
+        .{ fff.path("fff_c.dll"), "libfff_c.dll" },
+        .{ b.path("licenses/fff-LICENSE"), "libfff_c-LICENSE" },
+        .{ b.path("LICENSE"), "LICENSE" },
+        .{ b.path("THIRD_PARTY.md"), "THIRD_PARTY.md" },
+        .{ b.path("docs/testers-windows.md"), "TESTERS.md" },
+        .{ sdl.path("LICENSE.txt"), "licenses/SDL-LICENSE.txt" },
+        .{ stb.path("LICENSE"), "licenses/stb_truetype-LICENSE" },
+        // The GUI links ghostty's wuffs package (the image decoders): MIT or Apache-2.0; ymir
+        // takes MIT. Ghostty's licence covers the package's build files.
+        .{ wuffs.path("LICENSE-MIT"), "licenses/wuffs-LICENSE-MIT" },
+        .{ ghostty.path("LICENSE"), "licenses/ghostty-LICENSE" },
+    };
+    for (top) |file| {
+        const source, const sub_path = file;
+        add_release_file(b, files, source, b.fmt("{s}/{s}", .{ folder, sub_path }));
+    }
+    for (WINDOWS_RELEASE_LICENSES) |licence| {
+        const source = if (licence.package) |package|
+            b.dependency(package, .{}).path(licence.file)
+        else
+            b.path(licence.file);
+        const extension = std.fs.path.extension(licence.file);
+        const sub_path = b.fmt("{s}/licenses/{s}-LICENSE{s}", .{ folder, licence.name, extension });
+        add_release_file(b, files, source, sub_path);
+    }
+    for (THEME_LICENSES) |licence| {
+        const source = b.path(b.fmt("licenses/{s}", .{licence}));
+        add_release_file(b, files, source, b.fmt("{s}/licenses/{s}", .{ folder, licence }));
+    }
+    const pack = b.addExecutable(.{
+        .name = "release-pack",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/release/pack.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .imports = &.{.{
+                .name = "zip_pack",
+                .module = b.createModule(.{
+                    .root_source_file = b.path("server/src/zip_pack.zig"),
+                    .target = b.graph.host,
+                    .optimize = .Debug,
+                }),
+            }},
+        }),
+    });
+    const run = b.addRunArtifact(pack);
+    for ([_][]const u8{ folder, b.fmt("release/{s}.zip", .{name}), "release/SHA256SUMS" }) |path| {
+        run.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = path } });
+    }
+    run.has_side_effects = true;
+    for (files.items) |step| run.step.dependOn(step);
+    release_step.dependOn(&run.step);
+}
+
+fn add_release_file(
+    b: *std.Build,
+    files: *std.ArrayList(*std.Build.Step),
+    source: std.Build.LazyPath,
+    sub_path: []const u8,
+) void {
+    const install = b.addInstallFileWithDir(source, .prefix, sub_path);
+    files.append(b.allocator, &install.step) catch @panic("OOM");
+}
+
+/// A licence file of the Windows release: licenses/NAME-LICENSE.EXT. `package` is a dependency of
+/// build.zig.zon, and `file` a path in it; without one, `file` is a path of this repository. The
+/// names are those of THIRD_PARTY.md and tools/release.lua.
+const ReleaseLicence = struct {
+    name: []const u8,
+    package: ?[]const u8 = null,
+    file: []const u8,
+};
+
+/// The licences of the code that ymir-server.exe and ymir.exe link on Windows; the release adds
+/// the lazy packages (SDL, stb_truetype, wuffs, Ghostty) and the theme palettes.
+const WINDOWS_RELEASE_LICENSES = [_]ReleaseLicence{
+    .{ .name = "tree-sitter", .package = "tree_sitter", .file = "LICENSE" },
+    .{ .name = "tree-sitter-icu", .package = "tree_sitter", .file = "src/unicode/LICENSE" },
+    .{ .name = "tree-sitter-lua", .package = "grammar_lua", .file = "LICENSE.md" },
+    .{ .name = "tree-sitter-d2ca8efb", .package = "grammar_odin", .file = "LICENSE" },
+    .{ .name = "zed-queries-d2ca8efb", .file = "server/src/syntax/queries/odin/LICENSE-zed" },
+    .{ .name = "tree-sitter-go", .package = "grammar_go", .file = "LICENSE" },
+    .{ .name = "tree-sitter-rust", .package = "grammar_rust", .file = "LICENSE" },
+    .{ .name = "tree-sitter-cpp", .package = "grammar_cpp", .file = "LICENSE" },
+    .{ .name = "tree-sitter-java", .package = "grammar_java", .file = "LICENSE" },
+    .{ .name = "tree-sitter-c-sharp", .package = "grammar_csharp", .file = "LICENSE" },
+    .{ .name = "tree-sitter-ruby", .package = "grammar_ruby", .file = "LICENSE" },
+    .{ .name = "tree-sitter-php", .package = "grammar_php", .file = "LICENSE" },
+    .{ .name = "tree-sitter-yaml", .package = "grammar_yaml", .file = "LICENSE" },
+    .{ .name = "tree-sitter-c", .file = "server/vendor/tree_sitter/c/LICENSE" },
+    .{ .name = "tree-sitter-python", .package = "grammar_python", .file = "LICENSE" },
+    .{ .name = "tree-sitter-json", .package = "grammar_json", .file = "LICENSE" },
+    .{ .name = "tree-sitter-markdown", .package = "grammar_markdown", .file = "LICENSE" },
+    .{ .name = "tree-sitter-bash", .package = "grammar_bash", .file = "LICENSE" },
+    .{ .name = "tree-sitter-javascript", .file = "server/vendor/tree_sitter/javascript/LICENSE" },
+    .{ .name = "tree-sitter-typescript", .file = "server/vendor/tree_sitter/typescript/LICENSE" },
+    .{ .name = "tree-sitter-toml", .package = "grammar_toml", .file = "LICENSE" },
+    .{ .name = "tree-sitter-html", .package = "grammar_html", .file = "LICENSE" },
+    .{ .name = "tree-sitter-css", .package = "grammar_css", .file = "LICENSE" },
+    .{ .name = "tree-sitter-dockerfile", .package = "grammar_dockerfile", .file = "LICENSE" },
+    .{ .name = "tree-sitter-make", .package = "grammar_make", .file = "LICENSE" },
+    .{ .name = "tree-sitter-gitignore", .package = "grammar_gitignore", .file = "LICENSE" },
+    .{ .name = "tree-sitter-gitattributes", .package = "grammar_gitattributes", .file = "LICENSE" },
+    .{ .name = "tree-sitter-git-config", .package = "grammar_gitconfig", .file = "LICENSE" },
+    .{
+        .name = "git-firefly-queries",
+        .file = "server/src/syntax/queries/gitignore/LICENSE-git-firefly",
+    },
+    .{ .name = "tree-sitter-zig", .file = "licenses/tree-sitter-zig-LICENSE" },
+    .{ .name = "stb_image", .file = "server/vendor/stb/LICENSE" },
+    .{ .name = "clay", .package = "clay", .file = "LICENSE.md" },
+    .{ .name = "SourceSans3", .file = "ui/gui/fonts/SourceSans3-LICENSE.md" },
+    .{ .name = "SourceCodePro", .file = "ui/gui/fonts/SourceCodePro-LICENSE.md" },
+    .{ .name = "lucide", .file = "ui/gui/icons/LICENSE" },
+    .{ .name = "JetBrains-icons", .file = "ui/gui/icons/LICENSE-jetbrains-icons" },
+    .{ .name = "octicons", .file = "ui/gui/icons/LICENSE-octicons" },
+};
 
 fn settings_store(
     b: *std.Build,
@@ -486,7 +677,7 @@ fn add_ui(
     native_subscription: *std.Build.Module,
     pty: *std.Build.Module,
     fff_install: ?*std.Build.Step,
-) void {
+) ?*std.Build.Step.Compile {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
         .target = target,
@@ -598,7 +789,7 @@ fn add_ui(
     const state_tests = b.addTest(.{ .root_module = state_store, .filters = test_filters });
     ui_test.dependOn(&b.addRunArtifact(state_tests).step);
     check.dependOn(&b.addTest(.{ .root_module = state_store }).step);
-    add_gui(
+    const gui_exe = add_gui(
         b,
         target,
         optimize,
@@ -615,7 +806,7 @@ fn add_ui(
     );
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
-    if (target.result.os.tag == .windows) return;
+    if (target.result.os.tag == .windows) return gui_exe;
     // The GUI step owns bin/ymir when enabled. Never register both installers.
     if (!gui_enabled) {
         const print_main = b.createModule(.{
@@ -742,6 +933,7 @@ fn add_ui(
     );
     check.dependOn(&b.addExecutable(.{ .name = "ymir-tui", .root_module = exe.root_module }).step);
     check.dependOn(&b.addTest(.{ .root_module = tui }).step);
+    return null;
 }
 
 /// The modules of the ui layer that the GUI imports.
@@ -774,7 +966,7 @@ fn add_gui(
     state_store: *std.Build.Module,
     pty: *std.Build.Module,
     fff_install: ?*std.Build.Step,
-) void {
+) ?*std.Build.Step.Compile {
     const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target or Windows";
     const gui_step = b.step("gui", gui_text);
     const run_step = b.step("run_gui", "Run ymir, the GUI (with -Dgui; arguments after --)");
@@ -789,7 +981,7 @@ fn add_gui(
         run_step.dependOn(&fail.step);
         headless_step.dependOn(&fail.step);
         cache_step.dependOn(&fail.step);
-        return;
+        return null;
     }
     // The headers do not depend on the target, so they come from a configure for the host: a
     // configure for another target needs more (an SDK path for macOS, the Linux headers package).
@@ -799,9 +991,9 @@ fn add_gui(
     const sans_lazy = b.lazyDependency("font_sans", .{});
     const mono_lazy = b.lazyDependency("font_mono", .{});
     // A null: the build fetches the missing packages, all in one pass, and configures again.
-    const sdl_host = sdl_lazy orelse return;
-    const stb = stb_lazy orelse return;
-    const fonts = fonts_module(b, sans_lazy orelse return, mono_lazy orelse return);
+    const sdl_host = sdl_lazy orelse return null;
+    const stb = stb_lazy orelse return null;
+    const fonts = fonts_module(b, sans_lazy orelse return null, mono_lazy orelse return null);
     const sdl_header = b.addTranslateC(.{
         .root_source_file = b.path("ui/gui/sdl.h"),
         .target = target,
@@ -852,8 +1044,8 @@ fn add_gui(
     const wuffs = ghostty.builder.lazyDependency("wuffs", .{
         .target = target,
         .optimize = optimize,
-    }) orelse return;
-    const wuffs_c = wuffs.module("wuffs").import_table.get("wuffs_c") orelse return;
+    }) orelse return null;
+    const wuffs_c = wuffs.module("wuffs").import_table.get("wuffs_c") orelse return null;
     gui.addImport("wuffs_c", wuffs_c);
     // The tests use the SDL types and constants only: no window, and no SDL library to link.
     // They link the rasterizer: the font tests draw glyphs.
@@ -955,15 +1147,14 @@ fn add_gui(
         cache_step.dependOn(&fail.step);
         if (target.result.os.tag != .windows) {
             gui_step.dependOn(&fail.step);
-            return;
+            return null;
         }
         // The SDL package builds for Windows on any host with Zig's MinGW headers, so `gui`
         // cross builds there. The probes and the tests stay native: they run on the host.
         const sdl_options_windows = .{ .target = target, .optimize = optimize };
-        const sdl_windows = b.lazyDependency("sdl", sdl_options_windows) orelse return;
+        const sdl_windows = b.lazyDependency("sdl", sdl_options_windows) orelse return null;
         const windows_gui = GuiInstall{ .main_options = main_options, .sdl = sdl_windows };
-        _ = install_gui(b, gui_step, windows_gui, sdl_host, stb, server_exe, fff_install);
-        return;
+        return install_gui(b, gui_step, windows_gui, sdl_host, stb, server_exe, fff_install);
     }
     var cache_options = main_options;
     cache_options.root_source_file = b.path("ui/gui/cache_oracle.zig");
@@ -1057,6 +1248,8 @@ fn add_gui(
     headless.step.dependOn(gui_step);
     headless.has_side_effects = true;
     headless_step.dependOn(&headless.step);
+    // Only the Windows release takes the GUI from here (add_release).
+    return null;
 }
 
 /// The ymir module options and the SDL package (built for the target) that it links.
@@ -1078,6 +1271,10 @@ fn install_gui(
     const main = b.createModule(gui_install.main_options);
     main.linkLibrary(gui_install.sdl.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
+    // The app runs on the main thread. Windows paths make its Debug frames larger than the
+    // 16 MiB default stack (`std.fs.max_path_bytes` is about 96 KiB there): a stack overflow
+    // at start.
+    if (exe.rootModuleTarget().os.tag == .windows) exe.stack_size = GUI_WINDOWS_STACK_BYTES;
     gui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     // ymir starts the ymir-server beside it, and that server loads fff beside it.
     gui_step.dependOn(&b.addInstallArtifact(server_exe, .{}).step);
@@ -1143,6 +1340,9 @@ fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.Resolve
 
 /// The licences of the theme palettes (ui/ymui/themes.zig), in licenses/: both front ends
 /// install them. tools/release.lua lists them too.
+/// The main thread stack of the GUI on Windows (reserved; Windows commits it on use).
+const GUI_WINDOWS_STACK_BYTES = 64 << 20;
+
 const THEME_LICENSES = [_][]const u8{
     "catppuccin-palette-LICENSE",
     "rose-pine-neovim-LICENSE",
