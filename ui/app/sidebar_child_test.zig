@@ -652,6 +652,30 @@ test "dismiss workers: cleanup waits for the transcript to close and skips live 
     try T.expectEqual(null, s.app.active_worker_tab());
 }
 
+// reference: src/gui/app_workers.odin:670 (worker_listed: an ended worker with no tab is not
+//   listed); audit 1202 M9: ended workers came back on each restart.
+test "dismiss workers: a restart lists no worker whose cleanup time passed while it was off" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.workers_cleanup_s = 10;
+    const ended_ms: i64 = 1_800_000_000_000;
+    var old = DONE;
+    old.ended_ms = ended_ms;
+    var recent: client.wire.WorkerInfo = .{ .session = "recent", .state = "done" };
+    recent.ended_ms = ended_ms + 15_000;
+    s.app.wall_ms = ended_ms + 20_000;
+    try s.load_workers(&.{ RUNNING, old, recent });
+    try s.frame();
+    try T.expect(s.shown("child_0_0"));
+    // The other ended 5 s ago: it goes 5 s later, not a whole delay after the start.
+    try T.expectEqual(2, s.app.listed_worker_count(0));
+    s.t.clock_ms += 5_000;
+    s.app.wall_ms += 5_000;
+    try s.frame();
+    try T.expectEqual(1, s.app.listed_worker_count(0));
+}
+
 test "worker tabs: the running roster adds tabs without taking focus or replacing a preview" {
     var s = try Screen.init();
     defer s.deinit();

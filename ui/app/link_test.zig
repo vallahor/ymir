@@ -1062,7 +1062,8 @@ test "worker timeline: a finished worker with no session reads its transcript by
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000," ++
         "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
-        "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_d\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_d\",\"title\":\"audit worker\"," ++
+        "\"status\":\"idle\",\"last_seq\":1}," ++
         "\"items\":[{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
         "\"data\":{\"text\":\"Worker transcript\"}}]}}}\n");
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1076,6 +1077,8 @@ test "worker timeline: a finished worker with no session reads its transcript by
     try testing.expectEqual(1, app.worker_timeline.row_count());
     var buffer: [@import("worker_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
     try testing.expectEqualStrings("(empty)", app.worker_empty_text(&buffer));
+    // The run's own title names it, also after a restart (audit 1202 M9: "Unnamed worker").
+    try testing.expectEqualStrings("audit worker", app.worker_label(0));
 }
 
 // reference: src/gui/app_workers.odin:339 (worker_empty_text); the texts are
