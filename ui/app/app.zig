@@ -2410,6 +2410,11 @@ pub const App = struct {
         app.ask(.{ .end_request = index });
     }
 
+    /// Settings > Chat width: the widest timeline and composer column, logical pixels.
+    pub fn column_width(app: *const App) f32 {
+        return state_file.column_width(app.client_settings.chat_width);
+    }
+
     /// A session runs something: a restart in place waits (src/gui/app_rebuild.odin:73,
     /// dev_busy).
     pub fn reload_busy(app: *const App) bool {
@@ -2927,7 +2932,8 @@ pub const App = struct {
         const notice_row = pixels and status_lines > 0 and app.composer.notice_len > 0;
         const status_height = @as(f32, @floatFromInt(status_lines + @intFromBool(notice_row))) *
             frame_metrics.line;
-        const width = composer_file.Composer.card_width(frame_metrics, cards.center);
+        const column = app.column_width();
+        const width = composer_file.Composer.card_width(frame_metrics, cards.center, column);
         const prompt = app.composer.extent(ctx, pane_height, width);
         const prompt_height = @min(prompt.height, available - status_height);
         const flow_lines: u16 = switch (app.popup_style) {
@@ -3380,6 +3386,7 @@ pub const App = struct {
                     .open = true,
                     .spacing = app.spacing,
                     .width = center.width,
+                    .column_width = app.column_width(),
                     .root = app.project_root(),
                     .empty = if (ready) "" else app.worker_empty_text(&buffer),
                 },
@@ -3584,7 +3591,8 @@ pub const App = struct {
             frame_layout.card_end(ctx);
             return;
         }
-        const width = composer_file.Composer.card_width(&ctx.metrics, center.width);
+        const column = app.column_width();
+        const width = composer_file.Composer.card_width(&ctx.metrics, center.width, column);
         const queue_width = if (pixels) width else center.width;
         const local = app.local_queue();
         const rows = if (local) |q| try q.prepare(app.gpa, ctx, queue_width) else 0;
@@ -3705,6 +3713,7 @@ pub const App = struct {
                 .open = app.current() != null,
                 .spacing = app.spacing,
                 .width = center.width,
+                .column_width = app.column_width(),
                 .queued = queued,
                 .stopping = stopping,
                 .root = app.project_root(),
@@ -3981,14 +3990,15 @@ pub const App = struct {
     }
 
     /// The status row's width in the window: the composer card's, inset 12 px on each side.
-    fn status_width(ctx: *const Context, center_width: f32) f32 {
-        const card = composer_file.Composer.card_width(&ctx.metrics, center_width);
+    fn status_width(app: *const App, ctx: *const Context, center_width: f32) f32 {
+        const column = app.column_width();
+        const card = composer_file.Composer.card_width(&ctx.metrics, center_width, column);
         return @max(0, card - 24 * ctx.metrics.line / 20);
     }
 
     /// The notice line above the status row: aligned with the row, its close at the right.
     fn draw_notice(app: *App, ctx: *Context, center: Center) Error!void {
-        const width = status_width(ctx, center.width);
+        const width = app.status_width(ctx, center.width);
         _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         defer ymui.row_end(ctx);
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -4014,7 +4024,7 @@ pub const App = struct {
         const pixels = ctx.metrics.unit == .pixel;
         var width = center.width;
         if (pixels) {
-            width = status_width(ctx, width);
+            width = app.status_width(ctx, width);
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         }
         defer if (pixels) ymui.row_end(ctx);
@@ -5088,6 +5098,16 @@ pub const App = struct {
                     ctx.refresh(@src());
                     continue;
                 }
+            }
+            // Cmd+\ cycles the chat width (src/gui/app_input.odin:273, app_state.odin:379).
+            if (key.action == .press and key.code == .codepoint and key.codepoint == '\\' and
+                key.mods.is_command())
+            {
+                ctx.handle(event, @src());
+                const settings = &app.client_settings;
+                settings.chat_width = state_file.next_width(settings.chat_width);
+                ctx.refresh(@src());
+                continue;
             }
             if (palette_file.Palette.shortcut(key)) {
                 ctx.handle(event, @src());

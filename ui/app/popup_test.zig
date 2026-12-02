@@ -603,6 +603,41 @@ test "app trigger: Settings > Composer triggers move the @, / and $ menus" {
     try testing.expect(!app.menu.active);
 }
 
+// reference: src/gui/app_input.odin:273 (Cmd+\ asks cycle_width), src/gui/app_state.odin:379
+// (next_width) and :326 (column_width: 736, 1152, full); src/state/state_test.odin:267.
+test "app key: Cmd+\\ cycles the chat width and the column follows it" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    const cmd_backslash: ymui.event.Data = .{ .key = .{
+        .code = .codepoint,
+        .codepoint = '\\',
+        .mods = .{ .super = true },
+    } };
+    try testing.expectEqual(.comfortable, app.client_settings.chat_width);
+    try screen.t.push(cmd_backslash);
+    try screen.settle();
+    try testing.expectEqual(.wide, app.client_settings.chat_width);
+    try screen.t.push(cmd_backslash);
+    try screen.settle();
+    try testing.expectEqual(.full, app.client_settings.chat_width);
+    try screen.t.push(cmd_backslash);
+    try screen.settle();
+    try testing.expectEqual(.comfortable, app.client_settings.chat_width);
+    // The composer card takes the column width of the setting.
+    const wide: Metrics = .pixels(.{ .width = 3000, .height = 900 }, 1);
+    const Composer = @import("composer.zig").Composer;
+    try testing.expectEqual(736, app.column_width());
+    const comfortable_card = Composer.card_width(&wide, 3000, app.column_width());
+    try testing.expectEqual(736 * wide.line / 20, comfortable_card);
+    try screen.t.push(cmd_backslash);
+    try screen.settle();
+    try testing.expectEqual(1152, app.column_width());
+    const wide_card = Composer.card_width(&wide, 3000, app.column_width());
+    try testing.expectEqual(1152 * wide.line / 20, wide_card);
+}
+
 // reference: src/gui/app_rebuild.odin:106 (dev_rebuild: the note and the job), :128 (dev_done:
 // the first error, else the restart), :151 (dev_exec: refused while busy), :67 (dev_blocked).
 test "app rebuild: Cmd+Shift+R asks zig build; a failure shows its first error; success reloads" {
