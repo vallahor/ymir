@@ -291,6 +291,25 @@ test "sidebar worker tree: the indent stops at the fourth level" {
     }
 }
 
+// no reference test: git grep -n 'wtip_r' a0301b53d -- src/gui (the reference keeps the card
+//   while the pointer stays; audit 1202 B4 shows it over the opened tab)
+test "sidebar children: a click closes the hover card until the pointer leaves the row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+    try s.click("child_0_0");
+    try T.expect(s.app.active_worker_tab() != null);
+    try T.expect(!s.app.side.hover_card.active);
+    try s.t.move_to(s.ctx, "session_0");
+    try s.frame();
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+}
+
 test "sidebar children: fold and expand without selecting a row" {
     var s = try Screen.init();
     defer s.deinit();

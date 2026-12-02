@@ -1695,6 +1695,23 @@ pub fn session_project(h: *Host, session: []const u8, params: []const Member, kn
     return null;
 }
 
+/// The project whose run folder holds the worker run's session.db, with the same narrowing
+/// as `session_project`. Only a reader takes it: a runner never opens a run as a session.
+pub fn run_project(h: *Host, run_id: []const u8, params: []const Member, known: ?u32) ?u32 {
+    if (!valid_session_id(run_id)) return null;
+    const hint = string_member(h, params, "project") orelse "";
+    for (h.projects.items, 0..) |entry, index| {
+        if (known) |k| {
+            if (k != index) continue;
+        } else if (hint.len > 0 and !std.mem.eql(u8, entry.id, hint)) continue;
+        const path = session_module.run_db_path(h.gpa, entry.root, run_id) catch continue;
+        defer h.gpa.free(path);
+        std.Io.Dir.cwd().access(h.io, path, .{}) catch continue;
+        return @intCast(index);
+    }
+    return null;
+}
+
 /// The ordinary route can reuse a live runner by session ID before consulting project hints.
 /// Do not serve account data from that runner if either hint names a different project.
 fn usage_project_matches(h: *Host, project_index: u32, params: []const Member, known: ?u32) bool {

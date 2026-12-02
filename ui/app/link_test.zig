@@ -1041,6 +1041,43 @@ test "worker timeline: the tab shows its own transcript and its live events" {
     try testing.expect(std.mem.find(u8, t.recorded(), "Live line") != null);
 }
 
+// no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference
+//   reads the run folder itself; audit 1202 B4 showed "Transcript file not found")
+test "worker timeline: a finished worker with no session reads its transcript by subscribe" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-run-folder",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    var writer = peer.writer(testing.io, &.{});
+    // The host answers session/read for a run with not_found (host.zig `session_project`);
+    // its subscribe reads the run folder (work.zig `subscribe`).
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000," ++
+        "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+        "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_d\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"a_1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Worker transcript\"}}]}}}\n");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "yw_d", .state = "done" });
+    app.open_worker(0);
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
+    try testing.expectEqual(1, app.worker_timeline.row_count());
+    var buffer: [@import("worker_tabs.zig").EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("(empty)", app.worker_empty_text(&buffer));
+}
+
 // reference: src/gui/app_workers.odin:339 (worker_empty_text); the texts are
 // src/i18n/i18n.odin:800-802, 905 and 909 (EN).
 test "worker timeline: an empty view names why it has no rows" {

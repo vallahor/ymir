@@ -571,10 +571,10 @@ fn perform_intent(
             const id = app.worker_tab_id(tab);
             try leave_worker(app, client, arena, id);
             const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err| {
-                // A roster entry can outlive an addressable session.
+                // A worker run has no session folder, so session/read finds none. Its
+                // subscribe reads the run folder and sets `.missing` when that is gone too.
                 if (err == error.Remote and client.last_error.kind == .not_found) {
-                    if (app.worker_loaded() == null) app.set_worker_load(id, .missing);
-                    return;
+                    return load_worker(app, client, arena, id);
                 }
                 return err;
             };

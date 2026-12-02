@@ -227,13 +227,19 @@ pub fn subscribe(
         return;
     };
     const runner_slot = runners.runner_of(h, session);
+    // A worker run has no session folder: its transcript is in its run folder.
+    var in_run_folder = false;
     const index = if (runner_slot) |slot|
         h.runners[slot].project
-    else
-        host.session_project(h, session, params, known) orelse {
-            host.reply_error(h, ref, id, .not_found, "no such session");
-            return;
-        };
+    else if (host.session_project(h, session, params, known)) |found|
+        found
+    else if (host.run_project(h, session, params, known)) |found| run: {
+        in_run_folder = true;
+        break :run found;
+    } else {
+        host.reply_error(h, ref, id, .not_found, "no such session");
+        return;
+    };
     const root = h.projects.items[index].root;
     if (root.len + session.len + id.len > frame.MESSAGE_BYTES_MAX) {
         overloaded(h, ref, id, "snapshot request is too large");
@@ -244,7 +250,10 @@ pub fn subscribe(
     const snapshot = host.string_member(h, params, "snapshot") orelse "";
     const mode = std.meta.stringToEnum(protocol.SnapshotMode, snapshot);
     const after = host.int_member(params, "after_seq");
-    const db_path = session_module.db_path(h.gpa, root, session) catch return;
+    const db_path = if (in_run_folder)
+        session_module.run_db_path(h.gpa, root, session) catch return
+    else
+        session_module.db_path(h.gpa, root, session) catch return;
     const session_copy = h.gpa.dupe(u8, session) catch {
         h.gpa.free(db_path);
         return;

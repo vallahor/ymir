@@ -413,6 +413,9 @@ pub const Side = struct {
     revealed: u32 = 0,
     forest_cache: WorkerForestCache = .{},
     hover_card: HoverCard = .{},
+    /// The worker row that the pointer clicked: it shows no hover card over the opened tab
+    /// until the pointer leaves it.
+    card_closed: ymui.Id = .none,
     drag: DragState = .{},
     rename: RenameState = .{},
     target_menu: sidebar_actions.TargetMenu = .{},
@@ -2727,6 +2730,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
     const menu_hit = side_target_row(app, ctx, hit, null, child.owner, .worker, run, worker_kind, true);
     if (!menu_hit and hit.clicked) {
         app.selected = child.owner;
+        app.side.card_closed = id;
         if (current) {
             app.open_worker(i);
         } else {
@@ -2827,7 +2831,9 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
     ymui.box_end(ctx);
 
     // Record hover target for deferred rendering in `sidebar_post` (above other columns).
-    if (hit.hovered and !hit.pressed and !app.side.drag.dragging) {
+    if (!hit.hovered and app.side.card_closed == id) app.side.card_closed = .none;
+    const card_shown = app.side.card_closed != id;
+    if (card_shown and hit.hovered and !hit.pressed and !app.side.drag.dragging) {
         if (ctx.box_of(id)) |row| {
             app.side.hover_card = .{
                 .active = true,
