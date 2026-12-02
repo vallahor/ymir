@@ -604,6 +604,8 @@ fn expect_unchanged(io: Io, bin: Io.Dir) !void {
     }
 }
 
+// no reference test: git grep -n "@(test)" a0301b53d -- src/update (newer, parse and fetch only;
+// no test installs a release)
 test "update install: a good archive replaces the installed programs and keeps the old ones" {
     const io = testing.io;
     for (std.enums.values(Swap)) |swap| {
@@ -654,6 +656,8 @@ test "update install: a good archive replaces the installed programs and keeps t
     }
 }
 
+// no reference test: git grep -n "@(test)" a0301b53d -- src/update (newer, parse and fetch only;
+// no test installs a release)
 test "update install: a wrong checksum or a cut download replaces nothing" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -711,6 +715,8 @@ test "update install: a wrong checksum or a cut download replaces nothing" {
     }
 }
 
+// no reference test: git grep -n "@(test)" a0301b53d -- src/update (newer, parse and fetch only;
+// no test installs a release)
 test "update install: no archive for this system, a file off the release page or no server" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -754,6 +760,8 @@ test "update install: no archive for this system, a file off the release page or
     try expect_unchanged(io, bin);
 }
 
+// no reference test: git grep -n "@(test)" a0301b53d -- src/update (newer, parse and fetch only;
+// no test installs a release)
 test "update install: an up-to-date build fetches nothing past the release object" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -778,6 +786,8 @@ test "update install: an up-to-date build fetches nothing past the release objec
     try expect_unchanged(io, bin);
 }
 
+// no reference test: git grep -n "@(test)" a0301b53d -- src/update (newer, parse and fetch only;
+// no test installs a release)
 test "update install: a failed swap puts the files replaced before back" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

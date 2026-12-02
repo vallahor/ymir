@@ -486,6 +486,8 @@ test "update: a newer, equal or older latest tag against a versioned build" {
     try testing.expectEqualStrings(nightly_tag, nightly_build.newer);
 }
 
+// no reference test: git grep -n "@(test)" a0301b53d -- src/update (newer, parse and fetch only;
+// the reference uses a different scheme: user decision lesson 150)
 test "update: a build id that is no version gives the latest tag only" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -494,6 +496,8 @@ test "update: a build id that is no version gives the latest tag only" {
     try testing.expectEqualStrings(tag, outcome.unversioned);
 }
 
+// no reference test: git grep -n "@(test)" a0301b53d -- src/update (newer, parse and fetch only;
+// the reference uses a different scheme: user decision lesson 150)
 test "update: no repository or an invalid one fails before any fetch" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -514,6 +518,8 @@ test "update: no repository or an invalid one fails before any fetch" {
     try testing.expectEqualStrings(NO_REPO, none.failure);
 }
 
+// no reference test: git grep -n "@(test)" a0301b53d -- src/update (newer, parse and fetch only;
+// the reference uses a different scheme: user decision lesson 150)
 test "update: a fetch failure, bad JSON, no tag or a tag that is no version fails" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
