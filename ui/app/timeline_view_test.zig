@@ -803,6 +803,77 @@ test "extra rows: a compaction says Context compacted with its tip; a custom row
     );
 }
 
+// reference: src/agent/auto_notice_test.odin:7-16 (a batch of two messages: two parts)
+// and src/gui/app_notices.odin:19-27 (layout_auto_notice: one header and body per part)
+test "timeline: a batch of automatic messages draws one header and body per message" {
+    var f = try MarkdownFrame.init("x");
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"m\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"x-ymir/notice\":true,\"text\":" ++
+        "\"#1 from yw_one:\\none\\n\\n#2 from yw_two, the answer to your #3:\\ntwo\"}}]}");
+    const recorded = try f.record();
+    const first = try text_at(recorded, "\"yw_one · Message → me\"");
+    const one = try text_at(recorded, "\"one\"");
+    const second = try text_at(recorded, "\"yw_two · Reply to #3 → me\"");
+    const two = try text_at(recorded, "\"two\"");
+    try testing.expect(first < one);
+    try testing.expect(one < second);
+    try testing.expect(second < two);
+}
+
+fn notice_frame(comptime text_json: []const u8) !MarkdownFrame {
+    var f = try MarkdownFrame.init("x");
+    errdefer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"m\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"x-ymir/notice\":true,\"text\":\"" ++ text_json ++ "\"}}]}");
+    return f;
+}
+
+// reference: src/gui/app_notices.odin:55-86 (header and body in Small, faint_ui and faint_text;
+// the body cut to 3 lines; "Show more" / "Show less" in accent toggles the rest)
+test "timeline notice: a long body shows 3 lines and Show more opens the rest" {
+    var f = try notice_frame("#1 from yw_one:\\nl1\\nl2\\nl3\\nl4\\nl5");
+    defer f.deinit();
+    const folded = try f.record();
+    try testing.expect(std.mem.find(u8, folded, "role=small color=faint " ++
+        "\"yw_one · Message → me\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "role=small color=faint_text \"l3\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "\"l4\"") == null);
+    try testing.expect(std.mem.find(u8, folded, "role=small color=accent \"Show more\"") != null);
+    try click(&f, try label_center(&try f.frame(), "Show more"));
+    const open = try f.record();
+    try testing.expect(std.mem.find(u8, open, "role=small color=faint_text \"l5\"") != null);
+    try testing.expect(std.mem.find(u8, open, "role=small color=accent \"Show less\"") != null);
+    try click(&f, try label_center(&try f.frame(), "Show less"));
+    const again = try f.record();
+    try testing.expect(std.mem.find(u8, again, "\"l4\"") == null);
+}
+
+// reference: src/gui/app_notices.odin:33-43 (the icon per kind: Message_Square, Lock,
+// Alarm_Clock, Circle_Check, Circle_X)
+test "timeline notice: each message kind has its icon" {
+    const cases = [_]struct { text: []const u8, icon: []const u8 }{
+        .{ .text = "#1 from yw_one:\\nhi", .icon = "icon=message_square" },
+        .{ .text = "Your turn: a is yours now. Release it (claim release).", .icon = "icon=lock" },
+        .{ .text = "[ymir wake] the time came", .icon = "icon=alarm_clock" },
+        .{
+            .text = "[ymir_worker completed] **w** (runId `yw_1`)\\nok",
+            .icon = "icon=circle_check",
+        },
+        .{ .text = "[ymir_worker FAILED] **w** (runId `yw_2`)\\nx", .icon = "icon=circle_x" },
+    };
+    inline for (cases) |case| {
+        var f = try notice_frame(case.text);
+        defer f.deinit();
+        const recorded = try f.record();
+        try testing.expect(std.mem.find(u8, recorded, case.icon) != null);
+    }
+}
+
 // no reference test: git grep -n 'tool_last_line' a0301b53d -- 'src/gui/*test*' (none);
 // reference: src/gui/app_layout.odin:699-704 (a folded running tool: its last output line)
 test "tool card: a folded running tool shows its last output line" {
@@ -1274,6 +1345,101 @@ test "script card: a sideways wheel over a wide output moves it without the curs
     _ = try text_at(after, "END\"");
     try testing.expect(std.mem.find(u8, after, "BEGIN") == null);
     try testing.expectEqual(@as(?u32, null), f.view.cursor);
+}
+
+/// The output of a script card with one 168-column line from BEGIN to END, open and hovered.
+fn wide_output_frame(wide: *[168]u8) !MarkdownFrame {
+    wide.* = @splat('-');
+    @memcpy(wide[0..5], "BEGIN");
+    @memcpy(wide[165..], "END");
+    var f = try script_card_frame(0, wide);
+    errdefer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.record();
+    return f;
+}
+
+// reference: src/gui/app_hscroll.odin:47-52 (hscroll_wheel adds the wheel's x in px) and
+// src/gui/app_input.odin:10 and 186 (one notch is WHEEL_PX = 40 logical px times the scale)
+test "script card: one sideways notch over a wide output moves it 40 px" {
+    var wide: [168]u8 = undefined;
+    var f = try wide_output_frame(&wide);
+    defer f.deinit();
+    const box = try tag_box(&f, "tool_output");
+    try f.renderer.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 1, .y = 0 } } });
+    _ = try f.record();
+    _ = try f.record();
+    const scale = f.ctx.metrics.line / 20;
+    const cell = f.renderer.measure_text(.mono, " ").width;
+    // The drawn line starts at the first column whose left edge is at or past the offset.
+    const start: usize = @intFromFloat(@ceil(40 * scale / cell));
+    try testing.expect(start > 0);
+    _ = try label_box(&try f.frame(), wide[start..]);
+}
+
+// reference: src/gui/app_markdown_test.odin:216-222 (a real thumb press and drag reaches the
+// rightmost slice) and src/gui/app_hscroll.odin:24-37 (the drag moves off in 0 ..= room)
+test "script card: a drag of the sideways bar's thumb reaches the end of a wide output" {
+    var wide: [168]u8 = undefined;
+    var f = try wide_output_frame(&wide);
+    defer f.deinit();
+    const box = try tag_box(&f, "tool_output");
+    const thumb = (try tag_box(&f, "output_hbar")).center();
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = thumb } });
+    _ = try f.record();
+    try testing.expect(f.ctx.capture != .none);
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = box.x + box.width + 100, .y = thumb.y },
+        .button = .left,
+    } });
+    _ = try f.record();
+    _ = try f.record();
+    const scale = f.ctx.metrics.line / 20;
+    const view_w = box.width - 2 * ymui.metrics.RichText.FENCE_PAD_X * scale;
+    const cell = f.renderer.measure_text(.mono, " ").width;
+    const room = 168 * cell - view_w;
+    const start: usize = @intFromFloat(@ceil(room / cell));
+    _ = try label_box(&try f.frame(), wide[start..]);
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = thumb } });
+    _ = try f.record();
+    try testing.expect(f.ctx.capture == .none);
+}
+
+// reference: src/gui/app_tools.odin:715 (an unwrapped output wider than its box keeps
+// HBAR_H under its last line for its sideways bar)
+test "script card: a wide output keeps room for its sideways bar under its last line" {
+    var narrow = try script_card_frame(0, "short");
+    defer narrow.deinit();
+    try open_group(&narrow);
+    narrow.view.set_open(0, true);
+    _ = try narrow.record();
+    const short = try tag_box(&narrow, "tool_output");
+    var wide: [168]u8 = undefined;
+    var f = try wide_output_frame(&wide);
+    defer f.deinit();
+    const scale = f.ctx.metrics.line / 20;
+    try testing.expectEqual(short.height + 12 * scale, (try tag_box(&f, "tool_output")).height);
+}
+
+// reference: src/gui/app_markdown.odin:567 (an unwrapped code block wider than its frame keeps
+// HBAR_H under its last line) and 1048-1054 (its bar while hovered)
+test "markdown code block: a wide block keeps room for its sideways bar and shows it" {
+    var narrow = try MarkdownFrame.init("```\nshort\n```");
+    defer narrow.deinit();
+    _ = try narrow.record();
+    const short = try tag_box(&narrow, "markdown_fence");
+    const dashes: [160]u8 = @splat('-');
+    var f = try MarkdownFrame.init("```\nBEGIN" ++ dashes ++ "END\n```");
+    defer f.deinit();
+    _ = try f.record();
+    const scale = f.ctx.metrics.line / 20;
+    try testing.expectEqual(short.height + 12 * scale, (try tag_box(&f, "markdown_fence")).height);
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try testing.expect(f.ctx.find_tag("code_hbar") != null);
 }
 
 // reference: src/gui/app_layout.odin:740-741 (every open tool draws tool_output_block),
@@ -1832,6 +1998,7 @@ test "tool row: out_wraps, tool_out_full, ANSI output rendering, and executed sc
     try testing.expect(view.tool_out_full(0));
     try testing.expect(view.out_wraps(0, true));
     try testing.expect(!view.out_wraps(0, false));
+
     view.output_wrap_set.set(0);
     view.output_wrap.setValue(0, false);
     try testing.expect(!view.out_wraps(0, true));
@@ -1923,4 +2090,113 @@ test "timeline view: unwrapped code block clips overflow until wrap toggle is cl
     try click(&f, try Testing.center_of(f.ctx, "wrap_fence"));
     const wrapped = try f.record();
     try testing.expect(std.mem.find(u8, wrapped, "LASTWORD") != null);
+}
+
+/// A 1000 px wide frame of `turns` turns: a user message "Question <n>" and a reply
+/// "Answer <n>". The column is 704 px wide, so 148 px of room stay at its left.
+fn rail_frame(turns: u32, reply_lines: u32) !MarkdownFrame {
+    var f: MarkdownFrame = .{
+        .ctx = try Context.create(gpa, .{}),
+        .renderer = .init(gpa, .pixels(.{ .width = 1000, .height = 480 }, 1)),
+    };
+    errdefer f.deinit();
+    const arena = f.arena.allocator();
+    var items: std.ArrayList(u8) = .empty;
+    var reply: std.ArrayList(u8) = .empty;
+    for (0..reply_lines) |line| try reply.print(arena, "\\n\\nmore {d}", .{line});
+    for (1..turns + 1) |n| {
+        if (n > 1) try items.append(arena, ',');
+        try items.print(arena, "{{\"id\":\"u{d}\",\"kind\":\"user_message\"," ++
+            "\"status\":\"completed\",\"data\":{{\"text\":\"Question {d}\"}}}}," ++
+            "{{\"id\":\"a{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":\"Answer {d}{s}\"}}}}", .{ n, n, n, n, reply.items });
+    }
+    const json = try arena.print("{{\"snapshot_seq\":1," ++
+        "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+        "\"items\":[{s}]}}", .{items.items});
+    try f.load(json);
+    return f;
+}
+
+/// The recorded rectangles with `tag`, in order.
+fn tagged_lines(output: []const u8, tag: []const u8, out: [][]const u8) usize {
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "rectangle ")) continue;
+        if (!std.mem.endsWith(u8, line, tag)) continue;
+        if (count < out.len) out[count] = line;
+        count += 1;
+    }
+    return count;
+}
+
+// reference: src/gui/app_rail.odin:64-78 (one strip per non-empty user message, at least
+// rail.MIN_ITEMS, box RAIL_LEFT from the timeline's left and centred, (n - 1) * RAIL_SPACING
+// high) and 152-171 (2 px strips, idle width RAIL_STRIP_W * rail.scale_of(-1)), rail.odin:46-49
+test "timeline rail: one strip per user message, centred at the timeline's left" {
+    var f = try rail_frame(3, 0);
+    defer f.deinit();
+    _ = try f.record();
+    const output = try f.record();
+    var lines: [8][]const u8 = undefined;
+    try testing.expectEqual(3, tagged_lines(output, "tag=rail_strip", &lines));
+    // h = 2 * 8 = 16, box.y = round((480 - 16) / 2) = 232, strip j at round(232 + j * 8 - 1).
+    try testing.expect(std.mem.startsWith(u8, lines[0], "rectangle 12,231 7.992x2 "));
+    try testing.expect(std.mem.startsWith(u8, lines[1], "rectangle 12,239 7.992x2 "));
+    try testing.expect(std.mem.startsWith(u8, lines[2], "rectangle 12,247 7.992x2 "));
+
+    var one = try rail_frame(1, 0);
+    defer one.deinit();
+    _ = try one.record();
+    try testing.expectEqual(0, tagged_lines(try one.record(), "tag=rail_strip", &lines));
+}
+
+// reference: src/gui/app_rail.odin:82-89 (the pointer picks the message), 146-157 (the
+// active strip full width), 220-271 (the card: prompt, then the reply, RAIL_CARD_X right of
+// the box, RAIL_CARD_W wide, top-aligned on the first strip)
+test "timeline rail: the strip under the pointer widens and shows its prompt and reply" {
+    var f = try rail_frame(3, 0);
+    defer f.deinit();
+    _ = try f.record();
+    _ = try f.record();
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 232 } } });
+    _ = try f.record();
+    const output = try f.record();
+    var lines: [8][]const u8 = undefined;
+    try testing.expectEqual(3, tagged_lines(output, "tag=rail_strip", &lines));
+    try testing.expect(std.mem.startsWith(u8, lines[0], "rectangle 12,231 24x2 "));
+    try testing.expect(std.mem.startsWith(u8, lines[1], "rectangle 12,239 16.008x2 "));
+    // The card: 2 * 12 padding + a 20 px prompt line + 4 + one 20 px reply line = 68.
+    try testing.expectEqual(1, tagged_lines(output, "tag=rail_card", &lines));
+    try testing.expect(std.mem.startsWith(u8, lines[0], "rectangle 44,232 320x68 "));
+    const card = output[std.mem.find(u8, output, "tag=rail_card").?..];
+    try testing.expect(std.mem.find(u8, card, "\"Question 1\"") != null);
+    try testing.expect(std.mem.find(u8, card, "\"Answer 1\"") != null);
+}
+
+// reference: src/gui/app_rail.odin:91-95 (a click on the strips scrolls to the message) and
+// 181-185 (`rail_go`), app_layout.odin:986 (the message goes under the view's top)
+test "timeline rail: a click on the first strip brings the first prompt to the top" {
+    var f = try rail_frame(12, 6);
+    defer f.deinit();
+    _ = try f.record();
+    const before = try f.record();
+    try testing.expect(std.mem.find(u8, before, "\"Question 1\"") == null);
+    // 12 strips: h = 11 * 8 = 88, box.y = round((480 - 88) / 2) = 196.
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 196 } } });
+    _ = try f.record();
+    try testing.expect(f.view.rail.active == 1);
+    try click(&f, .{ .x = 20, .y = 196 });
+    try testing.expect(f.view.rail_go != null or f.view.away);
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 600, .y = 470 } } });
+    _ = try f.record();
+    const after = try f.record();
+    const at = std.mem.find(u8, after, "\"Question 1\"") orelse return error.TextNotShown;
+    const line_start = std.mem.findLast(u8, after[0..at], "\n").? + 1;
+    var parts = std.mem.splitAny(u8, after[line_start..at], " ,");
+    _ = parts.next();
+    _ = parts.next();
+    const y = try std.fmt.parseFloat(f32, parts.next().?);
+    try testing.expect(y < 60);
 }

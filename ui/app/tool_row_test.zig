@@ -135,8 +135,9 @@ test "tool row: live and completed clock and silence warning" {
         "No output for 2:00",
         tool_row.tool_silent("bash", .running, 10_000, 130_000, false, &sbuf),
     );
+    // The text beside the clock is i18n.odin:819 (tool_silent_all), not "No output".
     try expectEqualStrings(
-        "No output",
+        "No output yet",
         tool_row.tool_silent("bash", .running, 10_000, 130_000, true, &sbuf),
     );
     try expectEqualStrings(
@@ -147,6 +148,69 @@ test "tool row: live and completed clock and silence warning" {
         "",
         tool_row.tool_silent("acp_delegate_wait", .running, 10_000, 300_000, false, &sbuf),
     );
+}
+
+// reference: src/gui/app_tool_groups_test.odin:164-181 (test_working_line: the silence part)
+test "tool row: a quiet running tool says how long, or no output yet beside its clock" {
+    var sbuf: [64]u8 = undefined;
+    const heard: i64 = 1_000_000;
+    const silent_ms = tool_row.SILENT_MS;
+    try expectEqualStrings(
+        "",
+        tool_row.tool_silent("bash", .running, heard, heard + silent_ms - 1, false, &sbuf),
+    );
+    try expectEqualStrings(
+        "No output for 3:12",
+        tool_row.tool_silent("bash", .running, heard, heard + 192_000, false, &sbuf),
+    );
+    // Silent since it started: beside the run's clock only that, not the same time twice.
+    try std.testing.expect(tool_row.quiet_since_start(1_000_000, heard));
+    try expectEqualStrings(
+        "No output yet",
+        tool_row.tool_silent("bash", .running, heard, heard + 192_000, true, &sbuf),
+    );
+    try std.testing.expect(!tool_row.quiet_since_start(900_000, heard));
+    try expectEqualStrings(
+        "No output for 3:12",
+        tool_row.tool_silent("bash", .running, heard, heard + 192_000, false, &sbuf),
+    );
+    try expectEqualStrings(
+        "",
+        tool_row.tool_silent("acp_delegate_wait", .running, heard, heard + 192_000, false, &sbuf),
+    );
+    try expectEqualStrings(
+        "",
+        tool_row.tool_silent("bash", .completed, heard, heard + 192_000, false, &sbuf),
+    );
+}
+
+// reference: src/gui/app_tool_groups_test.odin:61-90 (test_tool_group_summary: the counts)
+test "tool row: a group summary counts each read and edited file once" {
+    var s: tool_row.GroupSummary = .{};
+    const items = [_]struct { []const u8, []const u8, bool }{
+        .{ "bash", "make", false },   .{ "bash", "cat a.go", false },
+        .{ "read", "a.go", false },   .{ "read", "b.go", false },
+        .{ "bash", "rg foo", false }, .{ "ffgrep", "", false },
+        .{ "ls", "", false },         .{ "edit", "a.go", false },
+        .{ "write", "c.go", false },  .{ "edit", "a.go", true },
+        .{ "codemode", "", false },
+    };
+    for (items) |item| s.add(item[0], item[1], item[2]);
+    // "Explored 2 files, 2 searches, 1 directory, ran 1 command, 1 other tool, edited 2 files"
+    try expectEqual(2, s.read.count);
+    try expectEqual(2, s.searches);
+    try expectEqual(1, s.dirs);
+    try expectEqual(1, s.cmds);
+    try expectEqual(1, s.others);
+    try expectEqual(2, s.files());
+    try expectEqual(3, s.edits);
+    try expectEqual(1, s.failed);
+    var twice: tool_row.GroupSummary = .{};
+    twice.add("edit", "x", false);
+    twice.add("edit", "x", false);
+    // "Edited 1 file"
+    try expectEqual(1, twice.files());
+    try expectEqual(0, twice.failed);
 }
 
 // reference: src/gui/app_tools.odin:50-136 (tool_outs_find, tool_out, tool_plain)

@@ -1672,6 +1672,60 @@ pub const App = struct {
         return mode;
     }
 
+    /// Whether the strip of an exited agent shows: the open session's agent is gone and no host
+    /// strip takes its place.
+    /// reference: src/gui/app_center.odin:174-178 (a stale host draws its own strip)
+    fn exited_strip_shown(app: *const App, ctx: *const Context) bool {
+        return ctx.metrics.unit == .pixel and app.agent_exited and app.current() != null and
+            app.host_status.height(ctx) == 0;
+    }
+
+    /// The height of the exited strip with its space below, as `HostStatus.height`.
+    fn exited_strip_height(app: *const App, ctx: *const Context) f32 {
+        if (!app.exited_strip_shown(ctx)) return 0;
+        const metrics = &ctx.metrics;
+        return metrics.control_height(.medium) + 2 * metrics.gap(.xs) + metrics.gap(.sm);
+    }
+
+    /// The strip right above the composer while the open session's agent is gone: a danger dot,
+    /// "The agent exited" and Restart, which does what a click on the session in the sidebar
+    /// does.
+    /// reference: src/gui/app_center.odin:170-203 (draw_ymir_exited; texts i18n.odin:1708,
+    /// 1734, 1740)
+    fn draw_exited_strip(app: *App, ctx: *Context) Error!void {
+        if (!app.exited_strip_shown(ctx)) return;
+        const id = app.current() orelse return;
+        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding_bottom = .sm });
+        defer ymui.column_end(ctx);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "ymir_exited",
+            .width = .grow,
+            .fill = .input,
+            .border = .thin,
+            .overlay_border = true,
+            .radius = .inner,
+            .padding = .xs,
+            .gap = .sm,
+            .align_y = .center,
+        });
+        defer ymui.row_end(ctx);
+        _ = try ymui.column_begin(ctx, @src(), .{ .padding_left = .sm });
+        try frame_layout.dot(ctx, @src(), 7 * ctx.metrics.line / 20, .danger);
+        ymui.column_end(ctx);
+        const text_slot = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+        _ = try ymui.label(ctx, @src(), "The agent exited", .{ .wrap = .none, .color = .danger });
+        ymui.column_end(ctx);
+        try ymui.tooltip(ctx, text_slot, "The agent exited", .above);
+        const clicked = try ymui.button(ctx, @src(), "Restart", .{ .tag = "ymir_restart" });
+        if (ctx.find_tag("ymir_restart")) |restart_id| {
+            try ymui.tooltip(ctx, restart_id, "Start the agent again for this session", .above);
+        }
+        if (clicked) {
+            if (app.find_session(id)) |index| app.ask(.{ .open = index });
+            ctx.refresh(@src());
+        }
+    }
+
     /// Formats the agent exit notice from wire exit info and optional error detail.
     pub fn ymir_exit_text(
         buffer: []u8,
@@ -2933,7 +2987,8 @@ pub const App = struct {
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, cards_height - tab_height);
         // The host strip sits above the composer: the timeline gives up its height.
-        const available = @max(0, pane_height - bottom - app.host_status.height(ctx));
+        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx);
+        const available = @max(0, pane_height - bottom - strips);
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
         // In the window the notice is one line above the status row.
@@ -3718,6 +3773,7 @@ pub const App = struct {
                 .session = app.current(),
                 .has_dialog = center.card_row != null,
                 .workers = worker_refs_buf[0..worker_n],
+                .rail_hidden = app.client_settings.rail_hidden,
             });
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);
@@ -3870,6 +3926,7 @@ pub const App = struct {
             if (ctx.find_tag("host_restart")) |restart_id| {
                 try ymui.tooltip(ctx, restart_id, "ymir --host-stop", .above);
             }
+            try app.draw_exited_strip(ctx);
         }
         if (pixels and app.current() != null and app.continuation.active()) {
             const can_run = app.continuation.ready(app.agent_exited, app.switching);
