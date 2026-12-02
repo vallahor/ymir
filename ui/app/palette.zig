@@ -237,6 +237,8 @@ pub const Palette = struct {
     model_filter_len: u8 = 0,
     model_offset: f32 = 0,
     model_reveal: bool = true,
+    /// The pixel model filter puts its caret at the end of the kept text in its next frame.
+    model_caret_end: bool = false,
     /// ⌘A selected the whole filter: the next typed text or Backspace replaces it.
     filter_all: bool = false,
     cursor: u32 = 0,
@@ -342,6 +344,7 @@ pub const Palette = struct {
         const len = palette.model_filter_len;
         @memcpy(palette.filter_bytes[0..len], palette.model_filter_bytes[0..len]);
         palette.filter_len = len;
+        palette.model_caret_end = true;
     }
 
     /// Ctrl+K, ⌘K on macOS: the command palette.
@@ -1016,6 +1019,29 @@ pub const Palette = struct {
         return chosen;
     }
 
+    /// The pixel model menu's keys, before the frame: the rows take Up, Down, Home, End, Enter
+    /// and Escape; the filter field takes the text keys and the pointer.
+    /// reference: src/gui/app_header.odin:272-280 (menu_keys before the model_filter text area)
+    pub fn model_keys(palette: *Palette, ctx: *Context, status: *const Status) ?Action {
+        assert(palette.level == .models);
+        var chosen: ?Action = null;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled) continue;
+            const key = switch (event.data) {
+                .key => |key| key,
+                else => continue,
+            };
+            switch (key.code) {
+                .up, .down, .home, .end, .enter, .escape => {},
+                else => continue,
+            }
+            ctx.handle(event, @src());
+            if (chosen != null or !palette.shown or palette.level != .models) continue;
+            chosen = palette.press(ctx, key, status);
+        }
+        return chosen;
+    }
+
     fn access_motion(palette: *Palette, ctx: *Context, point: ymui.event.Point) void {
         var selection: ?status_file.Mode = null;
         for (std.enums.values(status_file.Mode)) |mode| {
@@ -1429,7 +1455,7 @@ pub const Palette = struct {
         return palette.take(action, status);
     }
 
-    fn draw_model_search(palette: *const Palette, ctx: *Context, scale: f32) Error!void {
+    fn draw_model_search(palette: *Palette, ctx: *Context, scale: f32) Error!void {
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "model_search",
             .width = .grow,
@@ -1448,19 +1474,32 @@ pub const Palette = struct {
             .icon = .oct_search,
             .color = .faint,
         });
-        if (palette.filter_len == 0) {
-            _ = try ymui.label(ctx, @src(), MODEL_PLACEHOLDER, .{ .color = .faint_text, .wrap = .none });
-        } else {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .fill = if (palette.filter_all) .text_selection else .none,
-            });
-            _ = try ymui.label(ctx, @src(), palette.filter(), .{ .tag = "palette_filter", .wrap = .none });
-            ymui.box_end(ctx);
-            if (!palette.filter_all) {
-                _ = try ymui.label(ctx, @src(), "▏", .{ .color = .focus, .wrap = .none });
-            }
-        }
+        // reference: src/gui/app_header.odin:279-282: the field holds the focus while the
+        // menu is open, and a click places the caret.
+        var text_buffer: ymui.text_input.TextBuffer = .{
+            .bytes = &palette.filter_bytes,
+            .len = palette.filter_len,
+            .caret_to = if (palette.model_caret_end) palette.filter_len else null,
+        };
+        palette.model_caret_end = false;
+        const input = try ymui.text_input.text_input(ctx, @src(), &text_buffer, .{
+            .tag = "palette_filter",
+            .accessible_label = MODEL_PLACEHOLDER,
+            .placeholder = MODEL_PLACEHOLDER,
+            .placeholder_focused = true,
+            .focus = true,
+            .embedded = true,
+        });
         ymui.row_end(ctx);
+        palette.filter_len = @intCast(text_buffer.len);
+        if (input.changed) {
+            palette.cursor = 0;
+            palette.note_len = 0;
+            palette.model_offset = 0;
+            palette.model_reveal = true;
+            // The rows of this frame came from the text before the edit.
+            ctx.refresh(@src());
+        }
         try picker_space(ctx, 8 * scale);
     }
 
