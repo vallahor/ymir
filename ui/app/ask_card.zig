@@ -1251,12 +1251,19 @@ pub const AskCard = struct {
             .fill = if (open) .raised else .none,
             .radius = .inner,
         });
-        _ = try ymui.label(ctx, @src(), TEXT_RELATED, .{
+        // reference: src/gui/app_ask_refs.odin:239-240. A label with an icon draws only the
+        // icon, so the word is a label of its own.
+        const ink: ymui.command.ColorToken = if (open) .strong else .muted;
+        // The icon's text is what a terminal draws in its place.
+        _ = try ymui.label(ctx, @src(), "⌕", .{
             .role = .small,
-            .color = if (open) .strong else .muted,
+            .color = .muted,
             .wrap = .none,
             .icon = .search,
+            .icon_size = .small,
         });
+        const word: ymui.element.LabelOptions = .{ .role = .small, .color = ink, .wrap = .none };
+        _ = try ymui.label(ctx, @src(), TEXT_RELATED, word);
         ymui.row_end(ctx);
         try ymui.tooltip(ctx, button, TEXT_RELATED_TIP, .above);
         if (ctx.target_of(button)) |target| {
