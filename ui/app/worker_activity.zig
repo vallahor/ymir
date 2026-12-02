@@ -358,11 +358,13 @@ pub fn worker_center_label(
 }
 
 /// Shape describes accepted role. Status remains the color/detail source.
-pub fn worker_role_icon(role: WorkerRole) Icon {
+/// The icon before a worker's title in its row and tab; null: none. A plain worker shows
+/// no icon (user decision 2026-12-02); the reference draws a square (app_worker_metadata.odin:13).
+pub fn worker_role_icon(role: WorkerRole) ?Icon {
     return switch (role) {
         .supervisor => .diamond,
-        .worker => .square,
-        .unknown, .oracle => .box,
+        .worker, .unknown => null,
+        .oracle => .box,
     };
 }
 

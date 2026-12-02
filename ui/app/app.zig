@@ -840,7 +840,6 @@ pub const App = struct {
         app.restore_worker_order();
         const dismissed = &app.views.items[0].dismissed;
         dismissed.load(&app.workers, !partial);
-        for (0..app.worker_count()) |i| app.workers.adopt(dismissed, @intCast(i));
         return partial;
     }
 
@@ -850,7 +849,6 @@ pub const App = struct {
         const worker = app.workers.find(row.session).?;
         const dismissed = &app.views.items[0].dismissed;
         dismissed.update(&app.workers, worker);
-        app.workers.adopt(dismissed, @backingInt(worker));
     }
 
     fn sweep_workers(app: *App, ctx: *Context) Allocator.Error!void {
@@ -1013,8 +1011,8 @@ pub const App = struct {
         if (app.workers.active != index) {
             app.save_active_worker_cache();
         }
-        app.workers.active = index;
-        if (index) |tab| {
+        app.workers.active = app.workers.leave(index);
+        if (app.workers.active) |tab| {
             const widx = app.workers.index_at(tab);
             const id = app.workers.session_id(widx);
             if (app.panel_keep.load(id)) |choice| {
@@ -1035,7 +1033,7 @@ pub const App = struct {
                 if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
             }
         }
-        app.intent = if (index != null) .worker_read else .none;
+        app.intent = if (app.workers.active != null) .worker_read else .none;
     }
 
     pub fn close_worker_tab(app: *App, index: u32) void {
@@ -3504,7 +3502,10 @@ pub const App = struct {
     /// A worker's view: its bar and its own timeline, read only. A worker not read yet, or one
     /// with no rows, names why (src/gui/app_layout.odin:960-963).
     fn draw_worker(app: *App, ctx: *Context, tab: u32, center: Center) Error!void {
+        // Back closes an unpinned tab: the rest of this frame must not read its index.
+        const active = app.workers.active;
         if (!app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
+        if (app.workers.active != active) return;
         if (center.timeline_lines > 0) {
             var buffer: [worker_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
             const shown = app.worker_shown(tab);
@@ -3531,6 +3532,7 @@ pub const App = struct {
             );
         }
         if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
+        if (app.workers.active != active) return;
         try app.draw_worker_plan_popup(ctx, tab);
     }
 
@@ -3988,7 +3990,7 @@ pub const App = struct {
             .plan => try app.draw_plan_body(ctx, rect.width),
             .worker => {
                 if (app.active_worker_tab() orelse
-                    (if (app.workers.count > 0) @as(?u32, 0) else null)) |tab|
+                    (if (app.workers.open_count > 0) @as(?u32, 0) else null)) |tab|
                 {
                     var pane = center;
                     pane.width = rect.width;
