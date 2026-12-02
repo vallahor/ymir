@@ -259,6 +259,45 @@ test "queue controls: long multiline prompt shows whole, folds to 6 lines and sc
     try t.expect(s.visible("Long one"));
 }
 
+// reference: src/gui/app_queue.odin:510-534 (a folded bubble keeps the bubble's x, width and
+// dashed border; only its height is capped)
+test "queue controls: a folded long prompt keeps the bordered bubble" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue(
+        "Long one\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nLONG_TAIL",
+    );
+    const whole = try bubble_box(&s, "queue_bubble");
+    const pos = try Testing.center_of(s.ctx, "queue_list");
+    try s.view.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -40 } } });
+    try s.frame();
+    try s.click("queue_expand");
+    try t.expect(!s.visible("LONG_TAIL"));
+    const folded = try bubble_box(&s, "queue_bubble");
+    const inner = try bubble_box(&s, "queue_bubble_scroll");
+    try t.expectEqual(whole.x, folded.x);
+    try t.expectEqual(whole.width, folded.width);
+    try t.expect(folded.height < whole.height);
+    try t.expect(inner.x > folded.x);
+    try t.expect(inner.y > folded.y);
+    try t.expect(inner.x + inner.width < folded.x + folded.width);
+    try t.expect(inner.y + inner.height < folded.y + folded.height);
+    var lines = std.mem.splitScalar(u8, s.view.recorded(), '\n');
+    var bordered = false;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "border ")) continue;
+        if (std.mem.find(u8, line, "tag=queue_bubble") == null) continue;
+        bordered = std.mem.find(u8, line, "width=1,1,1,1") != null;
+    }
+    try t.expect(bordered);
+}
+
+fn bubble_box(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+    const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+    return s.ctx.box_of(id) orelse error.BoxNotFound;
+}
+
 test "queue controls: edit a prompt and cancel to the draft and caret" {
     var s: Screen = undefined;
     try s.init();

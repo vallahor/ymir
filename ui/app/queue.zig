@@ -680,13 +680,20 @@ pub const Queue = struct {
         return if (content_h > cap) cap else content_h;
     }
 
+    /// A line out of view draws nothing but keeps its text width, so the bubble's width
+    /// stays the width of its whole text (reference: src/gui/app_queue.odin:476-478 bubble_x).
+    fn line_width(ctx: *ymui.Context, line: []const u8, in_view: bool) ymui.element.Sizing {
+        if (in_view) return .fit;
+        return .{ .fixed = ctx.text_size(.ui, line).width };
+    }
+
     fn pixel_row_height(q: *const Queue, i: usize, line_h: f32, scale: f32) f32 {
         const n = q.ranges[i].len;
         const long = n > QUEUE_BUBBLE_LINES;
         const fold_h: f32 = if (long) line_h else 0;
         const folded = long and q.folded[i];
         const vis: u32 = if (folded) QUEUE_BUBBLE_LINES else @max(n, 1);
-        const bubble_pad: f32 = if (folded) 0 else 20 * scale;
+        const bubble_pad: f32 = 20 * scale;
         const body_h = @as(f32, @floatFromInt(vis)) * line_h + bubble_pad;
         const actions_h = 24 * scale + 12 * scale;
         return fold_h + body_h + actions_h;
@@ -821,16 +828,38 @@ pub const Queue = struct {
                     &q.bubble_scroll_rem[i],
                     inner_max,
                 )) ctx.refresh(@src());
+                // reference: src/gui/app_queue.odin:510-534: the folded text scrolls inside the
+                // same right-aligned bordered bubble; only its height is capped.
+                const bubble_h = inner_view + 16 * scale;
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = @backingInt(key) + 3 * ROWS_MAX },
+                    .width = .grow,
+                    .height = .{ .fixed = bubble_h },
+                    .align_x = .end,
+                });
+                _ = try ymui.column_begin(ctx, @src(), .{
+                    .key = .{ .number = @backingInt(key) + 4 * ROWS_MAX },
+                    .tag = "queue_bubble",
+                    .width = .fit,
+                    .height = .{ .fixed = bubble_h },
+                    .fill = .surface,
+                    .border = .thin,
+                    .border_color = if (key != .none and key == editing) .accent else .border,
+                    .radius = .card,
+                    .padding_x = .md,
+                    .padding_y = .sm,
+                    .clip_x = true,
+                });
                 try ymui.element.box_open(ctx, bubble_id, .{
                     .tag = "queue_bubble_scroll",
-                    .width = .grow,
+                    .width = .fit,
                     .height = .{ .fixed = inner_view },
                     .clip_x = true,
                     .clip_y = true,
                 });
                 const bclip_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
                 var bclip = ymui.element.box_declaration(ctx, .{
-                    .width = .grow,
+                    .width = .fit,
                     .height = .{ .fixed = inner_view },
                     .clip_x = true,
                     .clip_y = true,
@@ -839,37 +868,40 @@ pub const Queue = struct {
                 try ctx.open(bclip_id, bclip, .{});
                 _ = try ymui.element.box_begin(ctx, @src(), .{
                     .direction = .column,
-                    .width = .grow,
+                    .width = .fit,
                     .height = .{ .fixed = inner_content },
                 });
+                const inner_top = y_pos + 8 * scale;
                 const outer_vis = !scrolls or
-                    (y_pos + inner_view > q.box_scroll + 0.5 and
-                        y_pos < q.box_scroll + view_h - 0.5);
+                    (inner_top + inner_view > q.box_scroll + 0.5 and
+                        inner_top < q.box_scroll + view_h - 0.5);
                 for (0..range.len) |j| {
                     const line_top = @as(f32, @floatFromInt(j)) * line_h;
                     const inner_vis = outer_vis and
                         line_top + line_h > q.bubble_scroll[i] + 0.5 and
                         line_top < q.bubble_scroll[i] + inner_view - 0.5;
+                    const piece = q.pieces.items[range.at + j];
+                    const line_text = q.text(@intCast(i))[piece.start..piece.end];
                     _ = try ymui.row_begin(ctx, @src(), .{
                         .key = .{ .number = range.at + j },
                         .height = .{ .fixed = line_h },
-                        .width = .grow,
-                        .fill = .surface,
+                        .width = line_width(ctx, line_text, inner_vis),
                     });
-                    if (inner_vis) {
-                        const piece = q.pieces.items[range.at + j];
-                        try preview.draw_queue(
-                            ctx,
-                            images,
-                            q.text(@intCast(i))[piece.start..piece.end],
-                        );
-                    }
+                    if (inner_vis) try preview.draw_queue(ctx, images, line_text);
                     ymui.row_end(ctx);
                 }
                 ctx.close();
                 ctx.close();
                 ctx.close();
-                y_pos += inner_view;
+                ymui.column_end(ctx);
+                ymui.row_end(ctx);
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = @backingInt(key) + 5 * ROWS_MAX },
+                    .height = .{ .fixed = 4 * scale },
+                    .width = .grow,
+                });
+                ymui.row_end(ctx);
+                y_pos += bubble_h + 4 * scale;
             } else {
                 const count = @max(range.len, 1);
                 const bubble_h = @as(f32, @floatFromInt(count)) * line_h + 16 * scale;
@@ -882,6 +914,7 @@ pub const Queue = struct {
                 });
                 _ = try ymui.column_begin(ctx, @src(), .{
                     .key = .{ .number = @backingInt(key) + 4 * ROWS_MAX },
+                    .tag = "queue_bubble",
                     .width = .fit,
                     .height = .{ .fixed = bubble_h },
                     .fill = .surface,
@@ -897,19 +930,14 @@ pub const Queue = struct {
                     const line_vis = !scrolls or
                         (line_y + line_h > q.box_scroll + 0.5 and
                             line_y < q.box_scroll + view_h - 0.5);
+                    const piece = q.pieces.items[range.at + j];
+                    const line_text = q.text(@intCast(i))[piece.start..piece.end];
                     _ = try ymui.row_begin(ctx, @src(), .{
                         .key = .{ .number = range.at + j },
                         .height = .{ .fixed = line_h },
-                        .width = .fit,
+                        .width = line_width(ctx, line_text, line_vis),
                     });
-                    if (line_vis) {
-                        const piece = q.pieces.items[range.at + j];
-                        try preview.draw_queue(
-                            ctx,
-                            images,
-                            q.text(@intCast(i))[piece.start..piece.end],
-                        );
-                    }
+                    if (line_vis) try preview.draw_queue(ctx, images, line_text);
                     ymui.row_end(ctx);
                 }
                 if (range.len == 0) {

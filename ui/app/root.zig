@@ -94,6 +94,7 @@ test {
     _ = @import("session_title_test.zig");
     _ = @import("diff_view.zig");
     _ = @import("toasts.zig");
+    _ = @import("spend_watch.zig");
     _ = @import("end_session_test.zig");
     _ = @import("state_test.zig");
     _ = @import("drafts_test.zig");

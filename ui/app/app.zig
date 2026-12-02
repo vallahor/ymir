@@ -42,6 +42,8 @@ const toasts_file = @import("toasts.zig");
 const dialogs_file = @import("dialogs.zig");
 const EndSession = @import("EndSession.zig");
 const QuitDialog = @import("QuitDialog.zig");
+const ProviderUsage = @import("ProviderUsage.zig");
+const spend_watch = @import("spend_watch.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 const Continuation = @import("Continuation.zig");
 const worker_tabs = @import("worker_tabs.zig");
@@ -450,6 +452,7 @@ pub const App = struct {
     plan: plan_view_file.PlanView = .{},
     plan_popup: plan_popup_file.PopupState = .{},
     toasts: toasts_file.Toasts = .{},
+    spend: spend_watch.SpendWatch = .{},
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
     end_taken: ?EndSession.Taken = null,
@@ -2787,6 +2790,13 @@ pub const App = struct {
         } else if (app.skills.shown) {
             app.skills_dismiss(ctx, false);
         }
+        if (app.status.usage.take_burn_alert()) |hours| {
+            var burn_buffer: [96]u8 = undefined;
+            const burn = std.mem.print(&burn_buffer, ProviderUsage.BURN_TEXT, .{hours}) catch
+                unreachable;
+            app.toasts.push(.info, burn, ctx.now_ms +| ProviderUsage.SPEND_TOAST_MS);
+        }
+        app.spend.scan(&app.workers, &app.toasts, ctx.now_ms);
         app.status.usage_popover.keys(&app.status.usage, ctx);
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (card_row == null and !grammars_shown and !image_menu and !app.palette.shown and
@@ -4447,9 +4457,19 @@ pub const App = struct {
             ctx.metrics.unit == .pixel;
     }
 
+    /// The pixel model menu: `draw_popup` draws it with a focused filter field.
+    fn window_models(app: *const App, ctx: *const Context) bool {
+        return app.palette.level == .models and app.popup_style == .modal and
+            ctx.metrics.unit == .pixel;
+    }
+
     fn palette_keys(app: *App, ctx: *Context) Error!void {
         if (app.window_command(ctx)) {
             app.palette.command_keys(app, ctx);
+        } else if (app.window_models(ctx)) {
+            if (app.palette.model_keys(ctx, &app.status)) |action| {
+                try app.palette_action(ctx, action);
+            }
         } else if (app.palette.take_keys(ctx, &app.status)) |action| {
             try app.palette_action(ctx, action);
         }
