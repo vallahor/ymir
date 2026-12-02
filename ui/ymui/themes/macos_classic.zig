@@ -48,6 +48,10 @@ pub const MACOS_CLASSIC_DARK: themes.Preset = .{
         .off = hex("#393939"), // switch.background
         .splitter = hex("#303030"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{
@@ -106,6 +110,10 @@ pub const MACOS_CLASSIC_LIGHT: themes.Preset = .{
         .off = hex("#c8c8c8"), // scrollbar.thumb.background
         .splitter = hex("#d2d2d2"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

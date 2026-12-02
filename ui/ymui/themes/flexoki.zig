@@ -48,6 +48,10 @@ pub const FLEXOKI_DARK: themes.Preset = .{
         .off = hex("#282726"), // scrollbar.thumb.background
         .splitter = hex("#282726"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{
@@ -106,6 +110,10 @@ pub const FLEXOKI_LIGHT: themes.Preset = .{
         .off = hex("#e6e4d9"), // scrollbar.thumb.background
         .splitter = hex("#e6e4d9"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

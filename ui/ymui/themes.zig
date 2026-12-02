@@ -197,6 +197,12 @@ pub const DIFF_LINE_PERCENT: u8 = 10;
 pub fn theme(id: ThemeId) Theme {
     const chosen = preset(id);
     var colors = chosen.colors;
+    if (chosen.source == .rgb) {
+        if (colors.get(.title_bar).a == 0) colors.set(.title_bar, colors.get(chosen.title_fill));
+        if (colors.get(.tab_bar).a == 0) colors.set(.tab_bar, colors.get(.background));
+        if (colors.get(.tab_active).a == 0) colors.set(.tab_active, colors.get(chosen.panel_fill));
+        if (colors.get(.border_variant).a == 0) colors.set(.border_variant, colors.get(.border));
+    }
     if (chosen.source == .rgb and chosen.diff_fills == .mixed) {
         const panel = colors.get(chosen.panel_fill);
         colors.set(.diff_add, mix(panel, colors.get(.success), DIFF_LINE_PERCENT));
@@ -227,8 +233,8 @@ pub fn theme_at_contrast(id: ThemeId, percent: i32) Theme {
     const pct = std.math.clamp(percent, 50, 200);
     const surface = result.rgba(.surface);
     for ([_]ColorToken{
-        .text,  .strong, .muted,    .faint_text,  .faint, .border, .border_focus,
-        .focus, .off,    .splitter, .pane_border,
+        .text,         .strong, .muted, .faint_text, .faint,       .border,
+        .border_focus, .focus,  .off,   .splitter,   .pane_border, .border_variant,
     }) |role| {
         const color = result.colors.getPtr(role);
         if (color.a == 0) continue;
@@ -311,6 +317,11 @@ const BaseColors = struct {
     code: ?Rgba = null,
     border_focus: ?Rgba = null,
     faint_text: ?Rgba = null,
+    pane_border: ?Rgba = null,
+    title_bar: ?Rgba = null,
+    tab_bar: ?Rgba = null,
+    tab_active: ?Rgba = null,
+    border_variant: ?Rgba = null,
 };
 
 /// Fill the chrome roles from each family's palette once, not for each drawn element.
@@ -320,7 +331,13 @@ fn semantic_colors(base: BaseColors) Colors {
     var colors: Colors = undefined;
     inline for (std.enums.values(ColorToken)) |token| {
         const color: Rgba = switch (token) {
-            .pane_border, .clear => .{},
+            .clear => .{},
+            .pane_border => base.pane_border orelse .{},
+            .title_bar => base.title_bar orelse (base.code orelse
+                if (terminal) base.surface else mix(base.surface, base.text, 4)),
+            .tab_bar => base.tab_bar orelse base.background,
+            .tab_active => base.tab_active orelse base.surface,
+            .border_variant => base.border_variant orelse base.border,
             .input => base.input orelse base.surface,
             .faint_text => base.faint_text orelse if (terminal) base.text else base.muted,
             .border_focus => base.border_focus orelse if (terminal)
@@ -405,6 +422,8 @@ const TERMINAL: Preset = .{
 const TARGINO: Preset = .{
     .name = "Targino",
     .tone = .dark,
+    .panel_fill = .background,
+    .title_fill = .title_bar,
     .session_current_ink = hex("#d16d8a"),
     .diff_add_gutter = hex("#213f1c"),
     .diff_remove_gutter = hex("#502533"),
@@ -414,31 +433,37 @@ const TARGINO: Preset = .{
     .diff_remove_ink = hex("#9d2640"), // zed version_control.deleted
     .diff_fills = .preset,
     .notice_success_border = hex("#887589"),
+    // Prototype Option B (Recommended): Targino Zed-Ladder (deep #121112 canvas + Zed dL* steps)
     .colors = semantic_colors(.{
         .none = Rgba{},
-        .background = hex("#121112"), // zed background and panel.background
-        .input = hex("#121112"), // zed editor.background
-        .code = hex("#121112"),
-        .bubble = hex("#121112"),
-        .surface = hex("#191319"), // zed elevated_surface.background
-        .raised = hex("#3f303f"), // zed tab.active_background
-        .border = hex("#382536"), // zed border
-        .border_focus = hex("#715569"), // zed panel.focused_border
-        .text = hex("#a98d92"), // zed text
-        .muted = hex("#7e706c"), // zed text.muted
-        .accent = hex("#995464"), // zed text.accent
-        .focus = hex("#a98d92"), // zed text: a focus ring (border.focused is too faint)
+        .background = hex("#121112"), // content canvas (editor.background, L*=5.2)
+        .input = hex("#121112"), // composer input canvas
+        .code = hex("#121112"), // code block canvas
+        .bubble = hex("#1d171f"), // user message bubble (step 1)
+        .surface = hex("#1d171f"), // grounded panel (L*=8.8, dL*=+3.6)
+        .raised = hex("#28202a"), // floating modals/popovers/menus (L*=13.5, dL*=+4.8)
+        .title_bar = hex("#28202a"), // outer window chrome (L*=13.5)
+        .tab_bar = hex("#1d171f"), // tab strip (L*=8.8)
+        .tab_active = hex("#121112"), // active tab seamless with content canvas
+        .border = hex("#463245"), // structural border (CR 1.62:1 over canvas)
+        .border_variant = hex("#2e222e"), // subtle internal divider
+        .pane_border = hex("#463245"), // pane_group.border
+        .border_focus = hex("#7c5c74"), // focused panel/control border
+        .text = hex("#b89ea3"), // primary text (CR 7.59:1 on canvas)
+        .muted = hex("#8e7e80"), // secondary text (CR 4.54:1 on panel — WCAG AA)
+        .accent = hex("#c46b80"), // rose-wine accent (CR 5.17:1 on canvas — WCAG AA)
+        .focus = hex("#b89ea3"), // focus ring
         .danger = hex("#d98592"),
         .success = hex("#82af5f"),
-        .warning = hex("#af7c55"),
-        .selection = hex("#291c28"), // zed element.selected
-        .text_selection = hex("#2d1524"), // zed element.selection_background
+        .warning = hex("#b8845a"),
+        .selection = hex("#392b3b"), // element.selected (CR 1.31:1 over panel)
+        .text_selection = hex("#422035"), // element.selection_background
         .diff_add = hex("#14221d"), // zed editor.diff_hunk.added.background #1a563f40
         .diff_remove = hex("#2e151b"), // zed editor.diff_hunk.deleted.background #9d264033
-        .hover = hex("#20151f"), // zed element.hover
-        .strong = hex("#c2adb0"), // zed terminal.bright_foreground
-        .faint = hex("#5d595d"), // zed icon.disabled, text.disabled
-        .scrim = with_alpha(hex("#121112"), 0xa0),
+        .hover = hex("#2c232e"), // element.hover
+        .strong = hex("#d5c1c5"), // emphasized text (CR 11.00:1)
+        .faint = hex("#685d66"), // disabled text/icons
+        .scrim = with_alpha(hex("#121112"), 0xa8),
     }),
     .code = .init(.{
         .none = .{},

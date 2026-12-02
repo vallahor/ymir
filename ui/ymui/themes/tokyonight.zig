@@ -48,6 +48,10 @@ pub const TOKYO_MOON: themes.Preset = .{
         .off = hex("#444b6a"), // scrollbar.thumb.background
         .splitter = hex("#323752"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

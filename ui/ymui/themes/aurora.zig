@@ -49,6 +49,10 @@ pub const AURORA_LIGHT: themes.Preset = .{
         .off = hex("#d7dfe9"), // switch.background midpoint
         .splitter = hex("#e2e8f0"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

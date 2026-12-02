@@ -48,6 +48,10 @@ pub const ALDUIN: themes.Preset = .{
         .off = hex("#504945"), // scrollbar.thumb.background
         .splitter = hex("#3a3a3a"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

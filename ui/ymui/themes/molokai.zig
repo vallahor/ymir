@@ -48,6 +48,10 @@ pub const MOLOKAI_DARK: themes.Preset = .{
         .off = hex("#4b4b4b"), // scrollbar.thumb.background
         .splitter = hex("#393939"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{
@@ -106,6 +110,10 @@ pub const MOLOKAI_LIGHT: themes.Preset = .{
         .off = hex("#adadb0"), // scrollbar.thumb.background
         .splitter = hex("#e4deda"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

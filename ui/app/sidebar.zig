@@ -1454,6 +1454,7 @@ pub fn step(app: *App, direction: Direction) void {
 
 /// Choose project card background token from theme (side_card_color, src/gui/app_sidebar.odin:1213).
 pub fn side_card_color(ctx: *const Context) ColorToken {
+    if (ctx.options.theme.rgba(.pane_border).a != 0) return .surface;
     return if (ctx.options.theme.panel_fill != .surface) ctx.options.theme.panel_fill else .hover;
 }
 

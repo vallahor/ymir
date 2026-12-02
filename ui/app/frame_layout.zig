@@ -567,6 +567,19 @@ pub fn body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
     try pane_body_begin(ctx, src, true);
 }
 
+/// Sidebar panel body: grounded panel surface (`.surface`) with optional `pane_border`.
+pub fn sidebar_body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
+    _ = try ymui.column_begin(ctx, src, .{
+        .width = .grow,
+        .height = .grow,
+        .fill = .surface,
+        .radius = .card,
+        .border = if (ctx.options.theme.rgba(.pane_border).a != 0) .thin else .none,
+        .border_color = .pane_border,
+        .overlay_border = true,
+    });
+}
+
 pub fn pane_body_begin(ctx: *Context, src: std.lang.SourceLocation, top_edge: bool) Error!void {
     _ = try ymui.column_begin(ctx, src, .{
         .width = .grow,

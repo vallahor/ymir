@@ -922,7 +922,7 @@ fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
         .tag = tag,
         .width = .grow,
         .height = .{ .fixed = sizes.strip },
-        .fill = if (ctx.metrics.unit == .pixel) .background else .none,
+        .fill = if (ctx.metrics.unit == .pixel) .tab_bar else .none,
         .align_y = .end,
     });
     _ = try ymui.row_begin(ctx, @src(), .{
@@ -951,7 +951,7 @@ fn tab_begin(
         .insets = insets,
         .square_bottom = ctx.metrics.unit == .pixel,
         .join = if (ctx.metrics.unit == .pixel) .flush_left else .none,
-        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .raised,
+        .fill = if (ctx.metrics.unit == .pixel) .tab_active else .raised,
         .radius = .round,
         .align_y = .center,
     });
@@ -984,7 +984,7 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
         .height = .{ .fixed = sizes.tab_height },
         .direction = .column,
         .fill = if (tab.active)
-            if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .surface
+            if (ctx.metrics.unit == .pixel) .tab_active else .surface
         else
             .none,
         .radius = .round,
