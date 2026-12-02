@@ -635,14 +635,15 @@ test "dismiss workers: cleanup waits for the transcript to close and skips live 
     try s.click("child_0_0");
     s.app.toggle_worker_tab_pin(0);
     try s.click("child_0_1");
+    // A pinned tab stays when the user leaves it, so the sweep is what closes it.
+    s.app.toggle_worker_tab_pin(1);
     s.t.clock_ms += 2000;
     try s.frame();
     try T.expect(s.shown("child_0_1"));
     try T.expect(s.shown("worker_bar_title"));
     try s.click("main_tab");
     try T.expect(s.shown("child_0_1"));
-    // Leaving the unpinned tab closes it (user decision 2026-12-02).
-    try T.expect(!s.shown("worker_tab_1"));
+    try T.expect(s.shown("worker_tab_1"));
     s.t.clock_ms += 1000;
     try s.frame();
     try T.expect(!s.shown("child_0_1"));
@@ -775,8 +776,11 @@ test "ellipsis: long worker row, worker tab, and session crumb truncate with ell
         .state = "running",
         .name = long_worker,
     }});
-    // The user opens the worker's tab: a running worker opens none by itself.
+    // The user opens and pins the worker's tab, then goes back to Main: a running worker
+    // opens no tab by itself, and Main closes an unpinned one.
     s.app.open_worker(0);
+    s.app.toggle_worker_tab_pin(0);
+    s.app.activate_worker_tab(null);
     try s.frame();
     const recorded = s.t.recorded();
     // None of the three clipped labels draws the full raw string without an ellipsis.
