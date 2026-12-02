@@ -893,6 +893,8 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
     try testing.expectApproxEqAbs(@as(f32, 274), heading, 0.5);
 }
 
+// no reference test: git grep -n "running\b" a0301b53d -- src/i18n/i18n.odin (the fold row has
+// no live count; the caption names the running calls in plain words: " · 1 running")
 test "timeline: only a visible running tool verb shimmers" {
     const json =
         \\{"snapshot_seq":2,"session":{"id":"s_beta","status":"idle","last_seq":2},"items":[
