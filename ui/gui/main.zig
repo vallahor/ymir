@@ -700,6 +700,10 @@ fn app_screen(
     app.palette.skill_rows = false;
     app.system_reduce_motion = gui.settings.system_reduce_motion();
     try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
+    // The About page shows this path; with no path it shows "ymir".
+    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_len = std.process.executablePath(io, &exe_buffer) catch 0;
+    app.settings_window.set_executable(exe_buffer[0..exe_len], init.environ_map.get("HOME") orelse "");
     try persistence.restore(&app, project_folder);
     try persistence.restore_workers(io, &app);
     app.alert_state.env_override = ymir_app.dialogs.AlertState.parse_env(

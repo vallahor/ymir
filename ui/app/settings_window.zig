@@ -53,6 +53,7 @@ const REVEAL_FRAMES = 3;
 /// How long a jumped-to row stays lit after a search or palette jump (reference SET_FLASH_MS).
 pub const SET_FLASH_MS: u64 = 1600;
 const FLASH_BYTES_MAX = 128;
+const about_file = @import("settings_about.zig");
 const EMPTY_PAGE = "No settings on this page yet: the server has no keys for it.";
 const PROJECT_MODEL_TITLE = "Model for this project";
 const PROJECT_MODEL_NOTE = "This project's new sessions start on it, over the default model.";
@@ -121,6 +122,9 @@ pub const Window = struct {
     /// When the anchor jump happened, for the highlight flash (`controls.FLASH_MS` / `SET_FLASH_MS`).
     flash_at_ms: u64 = 0,
     flash_bytes: [FLASH_BYTES_MAX]u8 = undefined,
+    /// The GUI's executable path for the About page, under the home folder as ~ (`set_executable`).
+    about_exe_bytes: [about_file.EXE_BYTES_MAX]u8 = undefined,
+    about_exe_len: u16 = 0,
     flash_len: u8 = 0,
     revision: ?u32 = null,
     /// The open list of the page's select fields.
@@ -226,12 +230,34 @@ pub const Window = struct {
         const saved_prices = window.prices;
         const saved_reopen = window.reopen_default;
         const saved_tools_env = window.tools_env;
+        const saved_exe_bytes = window.about_exe_bytes;
+        const saved_exe_len = window.about_exe_len;
         window.* = .{
             .search_undo = window.search_undo,
             .prices = saved_prices,
             .reopen_default = saved_reopen,
             .tools_env = saved_tools_env,
+            .about_exe_bytes = saved_exe_bytes,
+            .about_exe_len = saved_exe_len,
         };
+    }
+
+    /// Keeps the GUI's executable path for the About page, with `home` shown as ~. A path
+    /// longer than `EXE_BYTES_MAX` is not kept: the page then shows "ymir".
+    /// reference: src/gui/app_settings_nav.odin:508 (home_short(os.args[0])).
+    pub fn set_executable(window: *Window, exe_path: []const u8, home: []const u8) void {
+        var short_buf: [about_file.EXE_BYTES_MAX]u8 = undefined;
+        const shown = about_file.home_short(&short_buf, exe_path, home);
+        if (shown.len > about_file.EXE_BYTES_MAX) {
+            window.about_exe_len = 0;
+            return;
+        }
+        @memcpy(window.about_exe_bytes[0..shown.len], shown);
+        window.about_exe_len = @intCast(shown.len);
+    }
+
+    fn about_exe(window: *const Window) []const u8 {
+        return window.about_exe_bytes[0..window.about_exe_len];
     }
 
     pub fn open(window: *Window) void {
@@ -1034,11 +1060,9 @@ pub const Window = struct {
         main_session: bool,
     ) Error!?Action {
         const page = window.schema_page orelse {
-            const about = @import("settings_about.zig");
-            const reserve = sizes.row + about.version_row_height(sizes.row) +
-                (if (tip) sizes.row * 2 else 0);
-            const rows = sizes.rows(ctx, reserve, sizes.row);
-            try about.draw(ctx, sizes.row, rows, window.reveal > 0);
+            const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
+            const extent = @max(0, ctx.metrics.size.height - sizes.header - sizes.search - reserve);
+            try about_file.draw(ctx, sizes.row, extent, window.reveal > 0, window.about_exe());
             window.reveal = 0;
             return null;
         };
