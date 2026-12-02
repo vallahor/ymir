@@ -756,6 +756,44 @@ test "center: tabs, bubble and working line" {
     try testing.expect(std.mem.find(u8, t.recorded(), "Working for") == null);
 }
 
+// reference: src/gui/app_working.odin:27-29 and src/agent/api_events.odin:328-330 (the
+// status's retry counts down on the working line; "Retrying in %s (attempt %d of %d)",
+// i18n.odin:846)
+test "center: an announced retry counts down on the working line" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena.allocator(),
+        snapshot_json,
+        .{},
+    );
+    try app.timeline.load(arena.allocator(), snapshot);
+    app.timeline.turn_status = .running;
+    const status =
+        \\{"session":"s","type":"status.updated","data":{"busy":true,
+        \\"retry":{"attempt":1,"max":10,"delay_ms":2000,"x-ymir/error":"502"}}}
+    ;
+    const event = try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(), status, .{
+        .ignore_unknown_fields = true,
+    });
+    _ = try app.timeline.apply(arena.allocator(), event);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 30));
+    defer t.deinit();
+    t.frame_ms = 0;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(
+        u8,
+        t.recorded(),
+        "Working for 0:00 · Retrying in 0:02 (attempt 1 of 10)",
+    ) != null);
+}
+
 fn text_y(record: []const u8, needle: []const u8) !f32 {
     var lines = std.mem.tokenizeScalar(u8, record, '\n');
     while (lines.next()) |line| {

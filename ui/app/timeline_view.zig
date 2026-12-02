@@ -394,6 +394,10 @@ pub const View = struct {
     rich_count: u32 = 0,
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
+    /// When the announced provider retry fires (`ctx.now_ms`); null: no retry waits.
+    retry_until_ms: ?u64 = null,
+    /// The `Timeline.retry_rev` that `retry_until_ms` counts down.
+    retry_seen: u32 = 0,
     follow_requested: bool = false,
     run_bytes: [RUN_BYTES_MAX]u8 = undefined,
     run_len: u32 = 0,
@@ -857,6 +861,7 @@ pub const View = struct {
         view.loaded_seen_checked = false;
         view.open_worker_index = null;
         view.working_since_ms = null;
+        view.retry_until_ms = null;
         view.follow_requested = false;
         view.away = false;
         view.rows_seen = 0;
@@ -3509,18 +3514,39 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (running and window.end > end) {
         const since = view.working_since_ms.?;
         const elapsed = ctx.now_ms -| since;
-        var buffer: [64]u8 = undefined;
+        if (view.retry_seen != timeline.retry_rev) {
+            view.retry_seen = timeline.retry_rev;
+            view.retry_until_ms = if (timeline.retry) |r| ctx.now_ms +| r.delay_ms else null;
+        }
+        if (timeline.retry == null) view.retry_until_ms = null;
+        var buffer: [128]u8 = undefined;
         var clock_bytes: [CLOCK_BYTES_MAX]u8 = undefined;
+        var left_bytes: [CLOCK_BYTES_MAX]u8 = undefined;
+        const retry_left: u64 = if (view.retry_until_ms) |until| until -| ctx.now_ms else 0;
         const caption = if (timeline.running_compactions > 0)
             "Compacting context"
         else if (options.stopping)
             std.mem.print(&buffer, "Working for {s} · Stopping…", .{
                 clock(&clock_bytes, elapsed / 1000),
             }) catch unreachable
-        else
-            std.mem.print(&buffer, "Working for {s}", .{
-                clock(&clock_bytes, elapsed / 1000),
-            }) catch unreachable;
+        else if (retry_left > 0) caption: {
+            // reference: src/gui/app_working.odin:27-30 (the wait counts down; the line
+            // wakes on its next second)
+            const r = timeline.retry.?;
+            ctx.wake_at(ctx.now_ms +| (retry_left % 1000 + 1), @src());
+            break :caption std.mem.print(
+                &buffer,
+                "Working for {s} · Retrying in {s} (attempt {d} of {d})",
+                .{
+                    clock(&clock_bytes, elapsed / 1000),
+                    clock(&left_bytes, (retry_left + 999) / 1000),
+                    r.attempt,
+                    r.max,
+                },
+            ) catch unreachable;
+        } else std.mem.print(&buffer, "Working for {s}", .{
+            clock(&clock_bytes, elapsed / 1000),
+        }) catch unreachable;
         if (cells) {
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
         } else {
