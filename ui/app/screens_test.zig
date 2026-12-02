@@ -2217,6 +2217,24 @@ test "app Diff toolbar: Refresh spins while the diff load waits" {
     }
 }
 
+// reference: src/gui/app_panel.odin:236-246 (the empty text follows the tab: only the
+// recorded source says src/i18n/i18n.odin:1537 "No recorded patches.")
+test "app Diff: a Git source that loads does not say No recorded patches" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    app.set_project_root("/work/p");
+    try testing.expectEqual(@import("diff_view.zig").Pick.changes, app.diff.pick);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    app.diff_pending = true;
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "icon=loader_circle", true);
+    try expect_recorded(&t, "\"No recorded patches.\"", false);
+}
+
 // reference: src/gui/app_panel_keep_test.odin:72 (a held answer that differs marks the view
 // stale); the toolbar follows src/gui/app_panel.odin:385-389, src/i18n/i18n.odin:1542.
 test "app Diff toolbar: a stale Git view says Changed until Refresh" {
