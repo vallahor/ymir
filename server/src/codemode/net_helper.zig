@@ -55,6 +55,8 @@ pub const Runtime = struct {
     gate: seam.Gate = .none,
     approval: ?seam.ApprovalWait = null,
     checker: ?*const Check = null,
+    /// The session's check lock (`CheckCatalog.check_mutex`); a check needs it.
+    check_mutex: ?*std.Io.Mutex = null,
     admission: ?*Admission = null,
     coordinator: ?*Coordinator = null,
 };
@@ -855,6 +857,7 @@ fn drive_one_op(
         .check => blk: {
             const io = runtime.io orelse break :blk null;
             const checker = runtime.checker orelse break :blk null;
+            const check_mutex = runtime.check_mutex orelse break :blk null;
             const admission = runtime.admission orelse break :blk null;
             const args = switch (try engine.parse_op_args(gpa, scratch, .check, op.args)) {
                 .args => |parsed| parsed.check,
@@ -868,6 +871,7 @@ fn drive_one_op(
                 io,
                 policy,
                 checker,
+                check_mutex,
                 admission,
                 args.paths,
                 op_id,
