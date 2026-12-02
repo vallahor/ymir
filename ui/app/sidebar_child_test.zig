@@ -759,7 +759,8 @@ test "dismiss workers: a worker tooltip appears on hover but not through the men
     try T.expect(!s.shown("worker_card"));
 }
 
-// reference: src/gui/app_sidebar.odin:579, src/gui/app_tabs.odin:401-405, src/gui/app_header.odin:673
+// reference: src/gui/app_sidebar.odin:579, src/gui/app_tabs.odin:401-405,
+// src/gui/app_header.odin:673
 test "ellipsis: long worker row, worker tab, and session crumb truncate with ellipsis" {
     var s = try Screen.init();
     defer s.deinit();
