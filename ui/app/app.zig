@@ -4205,6 +4205,7 @@ pub const App = struct {
             }
             if (pixels and app.current() != null and app.timeline.rows.len == 0 and
                 app.active_worker_tab() == null and !app.ymir_starting() and
+                app.status.model().len == 0 and
                 app.palette.providers.providers_none())
             {
                 if (try timeline_layout.draw_first_run(ctx)) {
