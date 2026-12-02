@@ -3929,6 +3929,15 @@ pub const App = struct {
                     .area = frame_layout.drop_area(area, drop),
                 };
             }
+            if (hover.drop == null) {
+                if (frame_layout.edge_drop(area, point)) |drop| {
+                    hover.drop = .{
+                        .drop = drop,
+                        .slot = stack.len,
+                        .area = frame_layout.drop_area(area, drop),
+                    };
+                }
+            }
             return hover;
         }
         return null;

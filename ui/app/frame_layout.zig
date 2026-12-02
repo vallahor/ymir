@@ -426,6 +426,27 @@ pub fn drop_hints(frame_metrics: *const Metrics, rect: Rect) std.EnumArray(Drop,
     return hints;
 }
 
+/// Edge drop zone for a pointer inside `rect` outside the center hint cross.
+/// The outer quarter on each side picks the nearest edge; the neutral interior returns null.
+pub fn edge_drop(rect: Rect, point: ymui.event.Point) ?Drop {
+    if (!rect.contains(point) or rect.width <= 0 or rect.height <= 0) return null;
+    const edges = [_]struct { drop: Drop, frac: f32 }{
+        .{ .drop = .left, .frac = (point.x - rect.x) / rect.width },
+        .{ .drop = .right, .frac = (rect.x + rect.width - point.x) / rect.width },
+        .{ .drop = .top, .frac = (point.y - rect.y) / rect.height },
+        .{ .drop = .bottom, .frac = (rect.y + rect.height - point.y) / rect.height },
+    };
+    var best: ?Drop = null;
+    var best_frac: f32 = 0.25;
+    for (edges) |edge| {
+        if (edge.frac <= best_frac) {
+            best_frac = edge.frac;
+            best = edge.drop;
+        }
+    }
+    return best;
+}
+
 /// The part of `rect` that a dropped tab takes: all of it for the center, else the half on
 /// the side of the drop.
 pub fn drop_area(rect: Rect, drop: Drop) Rect {
