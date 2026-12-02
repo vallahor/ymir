@@ -85,6 +85,9 @@ pub const BoxOptions = struct {
     padding_bottom: ?metrics.Space = null,
     /// A decorative pixel border leaves the content rect unchanged. Cell borders need room.
     overlay_border: bool = false,
+    /// Resting border added to horizontal pixel padding so framed controls keep the same clear
+    /// side inset inside their stroke as frameless siblings.
+    pad_border_x: metrics.BorderKind = .none,
     /// Draw a shadow from this surface, not from its enclosing layout box.
     popup_shadow: bool = false,
     insets: Insets = .{},
@@ -177,6 +180,10 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
     else
         options.border;
     const border_width = frame_metrics.border(options.border);
+    const extra_x: u16 = if (frame_metrics.unit == .pixel)
+        frame_metrics.border(options.pad_border_x)
+    else
+        0;
     const sides = options.border_sides;
     var radius = frame_metrics.radius(options.radius);
     // On a small button the two pill corners meet at the center of its short side.
@@ -199,12 +206,12 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
                     frame_metrics,
                     options.insets.left orelse options.padding_left orelse horizontal,
                     if (sides.left) border else .none,
-                ),
+                ) + if (sides.left) extra_x else 0,
                 .right = box_padding(
                     frame_metrics,
                     options.insets.right orelse options.padding_right orelse horizontal,
                     if (sides.right) border else .none,
-                ),
+                ) + if (sides.right) extra_x else 0,
                 .top = box_padding(
                     frame_metrics,
                     options.insets.top orelse options.padding_top orelse vertical,
