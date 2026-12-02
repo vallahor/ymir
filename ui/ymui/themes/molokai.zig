@@ -50,7 +50,7 @@ pub const MOLOKAI_DARK: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#caccca"), // embedded
         .keyword = hex("#e19773"), // keyword
@@ -108,7 +108,7 @@ pub const MOLOKAI_LIGHT: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#1c8ca8"), // embedded
         .keyword = hex("#e14775"), // keyword

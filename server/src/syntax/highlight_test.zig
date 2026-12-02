@@ -586,3 +586,77 @@ test "highlight: enrich_item_json adds x-ymir/highlight to stored edit items mis
     // Already-highlighted items return unchanged.
     try testing.expectEqualStrings(enriched, try highlight.enrich_item_json(&highlighter, arena, enriched));
 }
+
+// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:200
+test "syntax highlight: role_of_capture resolves longest dotted prefix and default" {
+    // Exact captures from targino.nvim.
+    try testing.expectEqual(Role.operator, highlight.role_of_capture("operator"));
+    try testing.expectEqual(Role.operator, highlight.role_of_capture("@operator"));
+    try testing.expectEqual(Role.keyword_operator, highlight.role_of_capture("keyword.operator"));
+    try testing.expectEqual(Role.keyword_directive, highlight.role_of_capture("keyword.directive"));
+    try testing.expectEqual(Role.punct_delimiter, highlight.role_of_capture("punctuation.delimiter"));
+    try testing.expectEqual(Role.punct_bracket, highlight.role_of_capture("punctuation.bracket"));
+    try testing.expectEqual(Role.punct_special, highlight.role_of_capture("punctuation.special"));
+    try testing.expectEqual(Role.string_special, highlight.role_of_capture("string.special"));
+    try testing.expectEqual(Role.function_macro, highlight.role_of_capture("function.macro"));
+    try testing.expectEqual(Role.namespace, highlight.role_of_capture("namespace"));
+    try testing.expectEqual(Role.module, highlight.role_of_capture("module"));
+    try testing.expectEqual(Role.label, highlight.role_of_capture("label"));
+    try testing.expectEqual(Role.macro, highlight.role_of_capture("macro"));
+    try testing.expectEqual(Role.todo, highlight.role_of_capture("todo"));
+    try testing.expectEqual(Role.debug, highlight.role_of_capture("debug"));
+    try testing.expectEqual(Role.lifetime, highlight.role_of_capture("storageclass.lifetime"));
+    try testing.expectEqual(Role.text_literal, highlight.role_of_capture("text.literal"));
+    try testing.expectEqual(Role.text_uri, highlight.role_of_capture("text.uri"));
+    try testing.expectEqual(Role.parameter, highlight.role_of_capture("variable.parameter"));
+    try testing.expectEqual(
+        Role.parameter_reference,
+        highlight.role_of_capture("variable.parameter.reference"),
+    );
+    try testing.expectEqual(Role.tag, highlight.role_of_capture("tag"));
+    try testing.expectEqual(Role.tag_delimiter, highlight.role_of_capture("tag.delimiter"));
+    try testing.expectEqual(Role.tag_attribute, highlight.role_of_capture("tag.attribute"));
+    try testing.expectEqual(Role.tag_tsx, highlight.role_of_capture("tag.tsx"));
+    // Longest dotted prefix fallback.
+    try testing.expectEqual(Role.keyword_operator, highlight.role_of_capture("keyword.operator.lua"));
+    try testing.expectEqual(Role.keyword, highlight.role_of_capture("keyword.unknown.sub"));
+    try testing.expectEqual(Role.punct_delimiter, highlight.role_of_capture("punctuation.delimiter.semi"));
+    try testing.expectEqual(Role.punctuation, highlight.role_of_capture("punctuation.unknown"));
+    try testing.expectEqual(Role.string_special, highlight.role_of_capture("string.special.url"));
+    // Default when no prefix matches.
+    try testing.expectEqual(Role.plain, highlight.role_of_capture("unknown.capture.name"));
+}
+
+// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:212
+test "syntax highlight: lua operators, keyword.operator and delimiter resolve to exact roles" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+
+    const lua_src =
+        "local x = 1;\n" ++
+        "if not a and a ~= b and a == c then return x end\n";
+    const found = try spans_of(arena, &highlighter, "init.lua", lua_src);
+    try testing.expectEqual(Role.operator, role_at(found, lua_src, "="));
+    try testing.expectEqual(Role.operator, role_at(found, lua_src, "=="));
+    try testing.expectEqual(Role.operator, role_at(found, lua_src, "~="));
+    try testing.expectEqual(Role.punct_delimiter, role_at(found, lua_src, ";"));
+    try testing.expectEqual(Role.keyword_operator, role_at(found, lua_src, "not"));
+}
+
+// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:249
+test "syntax highlight: zig operator, keyword.operator and delimiter resolve to exact roles" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+
+    const zig_src = "const x = a orelse b;\n";
+    const found = try spans_of(arena, &highlighter, "roles.zig", zig_src);
+    try testing.expectEqual(Role.operator, role_at(found, zig_src, "="));
+    try testing.expectEqual(Role.punct_delimiter, role_at(found, zig_src, ";"));
+    try testing.expectEqual(Role.keyword_operator, role_at(found, zig_src, "orelse"));
+}

@@ -50,7 +50,7 @@ pub const FLEXOKI_DARK: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#878580"), // embedded
         .keyword = hex("#879a39"), // keyword
@@ -108,7 +108,7 @@ pub const FLEXOKI_LIGHT: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#5c6773"), // embedded
         .keyword = hex("#66800b"), // keyword

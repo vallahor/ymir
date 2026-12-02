@@ -50,7 +50,7 @@ pub const MELLIFLUOUS_DARK: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#abb2bf"), // embedded
         .keyword = hex("#e06c75"), // keyword
@@ -108,7 +108,7 @@ pub const MELLIFLUOUS_LIGHT: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#383a42"), // embedded
         .keyword = hex("#e06c75"), // keyword
