@@ -600,8 +600,9 @@ fn expect_prompt_card(screen: *Screen, focused: bool) !void {
         if (data.id != card) continue;
         switch (cmd.kind) {
             .rectangle => |rect| {
-                try testing.expectEqual(ctx.options.theme.title_fill, data.color);
-                try testing.expectEqual(ctx.options.theme.rgba(ctx.options.theme.title_fill), rect.color);
+                // The pixel prompt card takes the input colour (composer.zig prompt_card).
+                try testing.expectEqual(ymui.command.ColorToken.input, data.color);
+                try testing.expectEqual(ctx.options.theme.rgba(.input), rect.color);
                 fill_seen = true;
             },
             .border => |border| {
