@@ -88,13 +88,17 @@ fn text_command(frame: command.Frame, label: []const u8) !command.Command {
     return error.MissingLabel;
 }
 
+/// The last rectangle of `color` under the label: the innermost one, since a box paints after
+/// its parent. A theme can give the page and a card the same color (Targino: surface and
+/// background are both #121112), so the first match can be the page, not the card.
 fn fill_behind(frame: command.Frame, label: command.Command, color: command.Rgba) !command.Command {
+    var found: ?command.Command = null;
     for (frame.commands) |item| {
         if (item.kind != .rectangle) continue;
         if (!std.meta.eql(color, item.kind.rectangle.color)) continue;
-        if (item.box.contains(label.box.center())) return item;
+        if (item.box.contains(label.box.center())) found = item;
     }
-    return error.MissingFill;
+    return found orelse error.MissingFill;
 }
 
 fn luminance(color: command.Rgba) f64 {
