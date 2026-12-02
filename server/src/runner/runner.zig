@@ -7445,12 +7445,16 @@ fn settings_write(
             else
                 try arena.print("{s}: not a valid value: {s}", .{ pair.key, value }));
         }
+        if (check == .scope) {
+            // src/runner/settings.odin:248.
+            return runner.reply_kind(message.id, .setting_scope, try arena.print(
+                "{s}: not a {t} setting",
+                .{ pair.key, params.scope },
+            ));
+        }
         var text: std.Io.Writer.Allocating = .init(arena);
         try layers.write_refusal(&text.writer, layer, pair.key, check);
-        return runner.reply_kind(message.id, if (check == .scope)
-            .setting_scope
-        else
-            .invalid_params, text.written());
+        return runner.reply_kind(message.id, .invalid_params, text.written());
     }
     switch (try runner.store_settings(arena, params.scope, pairs.items, caller.author)) {
         .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),

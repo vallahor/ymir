@@ -3996,6 +3996,14 @@ test "runner: settings/write refuses a bad mode or thinking value with the refer
     defer testing.allocator.free(thinking);
     try testing.expectEqual(1, count(thinking, "{\"code\":-32602,\"message\":\"thinking: " ++
         "not a valid value: \\\"turbo\\\"\",\"data\":{\"kind\":\"invalid_params\"}}"));
+    // A project-only key in the session scope: a setting_scope error.
+    // reference: src/runner/runner_agent_test.odin:802
+    const env = try send(fixture, &runner, request ++ "{\"env\":{}}}}");
+    defer testing.allocator.free(env);
+    try testing.expectEqual(1, count(env, "\"setting_scope\""));
+    // The text of src/runner/settings.odin:248.
+    try testing.expectEqual(1, count(env, "{\"code\":-32007,\"message\":\"env: not a session " ++
+        "setting\",\"data\":{\"kind\":\"setting_scope\"}}"));
 }
 
 test "runner: model and start settings obey their wire contracts without changing refused files" {
