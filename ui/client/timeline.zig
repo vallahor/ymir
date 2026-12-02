@@ -2081,7 +2081,8 @@ test "timeline: turn.started and turn.completed update session_status immediatel
     ));
     try testing.expectEqual(wire.SessionStatus.running, timeline.session_status);
     try testing.expectEqual(.applied, try apply_text(&timeline, arena,
-        \\{"session":"s","seq":4,"type":"turn.completed","data":{"turn":"t_2","status":"interrupted"}}
+        \\{"session":"s","seq":4,"type":"turn.completed",
+        \\"data":{"turn":"t_2","status":"interrupted"}}
     ));
     try testing.expectEqual(wire.SessionStatus.interrupted, timeline.session_status);
 }

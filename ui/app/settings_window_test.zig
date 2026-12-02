@@ -801,6 +801,7 @@ test "settings window: gear writes at project scope and reopen reads the host va
     try testing.expect(s.app.composer.notice().len > 0);
 }
 
+// no reference test: git grep -n 'settings_row' a0301b53d -- 'src/*_test.odin' finds none.
 test "settings window: page edits keep boolean number text model theme and choice write contracts" {
     var s: Screen = undefined;
     try s.init();
