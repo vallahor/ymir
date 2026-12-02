@@ -57,6 +57,7 @@ const ask = @import("ask.zig");
 const turn_card = @import("turn_card.zig");
 const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
+const timeline_rail = @import("timeline_rail.zig");
 const mention_chips = @import("mention_chips.zig");
 const ctx_menu = @import("ctx_menu.zig");
 const builtin = @import("builtin");
@@ -109,9 +110,27 @@ const OUTPUT_COPY_START: u32 = std.math.maxInt(u32);
 const OUTPUT_SCROLL_START: u32 = std.math.maxInt(u32);
 /// The output boxes of one frame that the wheel can scroll.
 const OUTPUT_BOXES_MAX = 32;
+
+/// The body lines of a closed automatic notice part. reference: src/gui/app_notices.odin:73
+const NOTICE_BODY_LINES = 3;
+
+comptime {
+    // `RowLines.notice_open` keeps one bit per part.
+    std.debug.assert(timeline_layout.NOTICE_PARTS_MAX <= 32);
+}
+
+/// The x of a notice's header text and body after its icon: a Small line and the tool row
+/// gap in pixels (logical 16 + 2), two cells in a terminal.
+/// reference: src/gui/app_notices.odin:51 (x := left + lh + gap(a, .Tool_Row))
+fn notice_indent(pixel_scale: f32) f32 {
+    if (pixel_scale == 0) return 2;
+    return (16 + 2) * pixel_scale;
+}
 /// Logical px of the sideways bar's track and of its thumb (src/gui/app_hscroll.odin:9-10).
 const HBAR_H: f32 = 12;
 const HBAR_THUMB: f32 = 6;
+/// Logical px that one notch of the sideways wheel moves a block (src/gui/app_input.odin:10).
+const WHEEL_PX: f32 = 40;
 
 /// How far the user scrolled a tall output up from its end, in lines; `hidden`: the lines
 /// above the shown ones at the end.
@@ -181,8 +200,12 @@ pub const LineKind = enum(u8) {
     input_toggle,
     /// Stepped fold buttons under a long user bubble (`Show less` / `Show more` / full).
     user_fold,
-    /// Compact automatic notice / mail row (`x-ymir/notice`).
+    /// Compact automatic notice / mail row (`x-ymir/notice`): the icon and header of a part.
     auto_notice,
+    /// A wrapped line of a notice part's body: its piece of the parsed body.
+    auto_notice_body,
+    /// "Show more" / "Show less" under a notice part's body longer than `NOTICE_BODY_LINES`.
+    auto_notice_more,
     /// Expandable raw error details under a condensed notice row (`Details` / `Hide details`).
     notice_details,
 };
@@ -215,6 +238,9 @@ pub const Line = struct {
     cell_width: f32 = 0,
     /// Source offset of the opening fence or the table header.
     block_start: u32 = 0,
+    /// The last line of an unwrapped code block or output wider than its view: the block
+    /// keeps room for its sideways bar under it (`mark_sideways_room`).
+    hbar: bool = false,
     rich: union(enum) {
         none,
         block: struct { info: rich_block.Info, index: u8 },
@@ -268,6 +294,8 @@ const RowLines = struct {
     image_chips: bool = false,
     /// Stepped user fold state cached for this row.
     user_open: bool = false,
+    /// The parts of an automatic notice that show their whole body, a bit per part.
+    notice_open: u32 = 0,
     user_more: u8 = 0,
     user_cut: bool = false,
     user_full_lines: u32 = 0,
@@ -372,6 +400,10 @@ pub const View = struct {
     rich_count: u32 = 0,
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
+    /// When the announced provider retry fires (`ctx.now_ms`); null: no retry waits.
+    retry_until_ms: ?u64 = null,
+    /// The `Timeline.retry_rev` that `retry_until_ms` counts down.
+    retry_seen: u32 = 0,
     follow_requested: bool = false,
     run_bytes: [RUN_BYTES_MAX]u8 = undefined,
     run_len: u32 = 0,
@@ -403,6 +435,8 @@ pub const View = struct {
     shift: u32 = 0,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
     shift_remainder: f32 = 0,
+    /// The x of the pointer in a held sideways bar thumb, from the thumb's left edge.
+    hbar_grab: f32 = 0,
     /// The folds of the turn cards that the user changed, by `turn_card.key`.
     card_folds: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     open_diff_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
@@ -418,6 +452,8 @@ pub const View = struct {
     goto_target: ?u32 = null,
     /// Stepped fold state for long user messages (`timeline_layout.UserFoldState`).
     user_folds: timeline_layout.UserFoldState = .{},
+    /// The open parts of each automatic notice row (`RowLines.notice_open`).
+    notice_open: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     user_fold_clicked: bool = false,
     /// Per-row `Details` / `Hide details` toggle state for condensed error notices.
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -439,6 +475,10 @@ pub const View = struct {
     unseen_since_s: i64 = 0,
     unseen_reveal: bool = false,
     loaded_seen_checked: bool = false,
+    /// The minimap rail at the left of the column (`timeline_rail.zig`).
+    rail: timeline_rail.Rail = .{},
+    /// The row that a click on the rail brings to the top in the next frame.
+    rail_go: ?u32 = null,
     /// Per-session last-seen row counts persisted across `reset()` so background updates show
     /// the "New since" divider upon returning to a session.
     session_seen: std.ArrayList(SessionSeen) = .empty,
@@ -792,7 +832,9 @@ pub const View = struct {
         view.rich_cache.clear(gpa);
         view.tool_outs.deinit(gpa);
         view.user_folds.deinit(gpa);
+        view.notice_open.deinit(gpa);
         view.session_seen.deinit(gpa);
+        view.rail.users.deinit(gpa);
         view.fence_wrap.deinit(gpa);
         view.code_scrolls.deinit(gpa);
         view.output_scrolls.deinit(gpa);
@@ -821,6 +863,7 @@ pub const View = struct {
         view.input_executed = .empty;
         view.tool_outs_reset = true;
         view.user_folds.clear();
+        view.notice_open.clearRetainingCapacity();
         view.notice_details_open = .empty;
         view.ctx_menu.destroy();
         view.expanded_images = .empty;
@@ -831,6 +874,7 @@ pub const View = struct {
         view.loaded_seen_checked = false;
         view.open_worker_index = null;
         view.working_since_ms = null;
+        view.retry_until_ms = null;
         view.follow_requested = false;
         view.away = false;
         view.rows_seen = 0;
@@ -846,6 +890,8 @@ pub const View = struct {
         view.goto_pending = null;
         view.pulse = null;
         view.goto_target = null;
+        view.rail.reset();
+        view.rail_go = null;
         view.forget();
     }
 
@@ -1097,6 +1143,8 @@ pub const View = struct {
             .input_toggle,
             .user_fold,
             .auto_notice,
+            .auto_notice_body,
+            .auto_notice_more,
             .notice_details,
             .blank,
             .user,
@@ -1277,6 +1325,7 @@ pub const View = struct {
             else
                 0,
             .details_open = row.kind == .notice and view.notice_details_open.isSet(index),
+            .notice_open = if (row.automatic) view.notice_open.get(index) orelse 0 else 0,
             .card = turn_card.ends_turn(timeline, index),
             .script = view.script_key(timeline, row),
             .output = view.output_flags(index, layout.wrap_lines),
@@ -1287,7 +1336,8 @@ pub const View = struct {
             old.covered == fresh_key.covered and old.script == fresh_key.script and
             old.output == fresh_key.output and
             old.user_open == fresh_key.user_open and old.user_more == fresh_key.user_more and
-            old.details_open == fresh_key.details_open) return;
+            old.details_open == fresh_key.details_open and
+            old.notice_open == fresh_key.notice_open) return;
         // A script lists its calls and its last call ends with its output: the other rows
         // of the script check their lines.
         if (script_of(timeline, row)) |script| view.check_from = @min(view.check_from, script);
@@ -1319,6 +1369,7 @@ pub const View = struct {
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
+        if (layout.pixel_scale > 0) view.mark_sideways_room(timeline, start, layout);
         var entry = fresh_key;
         entry.rich_hash = view.rows.items[index].rich_hash;
         entry.user_cut = view.rows.items[index].user_cut;
@@ -1416,12 +1467,21 @@ pub const View = struct {
             .user_message => {
                 if (row.automatic) {
                     if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
-                    _ = try view.add(gpa, .{
-                        .row = row.index,
-                        .kind = .auto_notice,
-                        .len = @intCast(@min(row.body.len, std.math.maxInt(u32))),
-                        .first = true,
-                    });
+                    // reference: src/gui/app_notices.odin:19-27 (one header and body per part)
+                    const Part = timeline_layout.NoticePart;
+                    var parts: [timeline_layout.NOTICE_PARTS_MAX]Part = undefined;
+                    for (timeline_layout.auto_notice_parts(row.body, &parts), 0..) |part, k| {
+                        const head: Line = .{
+                            .row = row.index,
+                            .kind = .auto_notice,
+                            .start = part.start,
+                            .len = part.len,
+                            .first = k == 0,
+                        };
+                        if (!try view.add(gpa, head)) return;
+                        const open = entry.notice_open & (@as(u32, 1) << @intCast(k)) != 0;
+                        try view.add_notice_body(gpa, row, layout, head, open);
+                    }
                     return;
                 }
                 if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
@@ -1598,6 +1658,49 @@ pub const View = struct {
             return;
         }
         try view.add_output(gpa, row, layout);
+    }
+
+    /// Marks the last line of each unwrapped code block and output from line `first` that is
+    /// wider than its view, as the draw measures them (`draw_fence`, `output_sideways`).
+    /// reference: src/gui/app_markdown.odin:567 and src/gui/app_tools.odin:715
+    fn mark_sideways_room(
+        view: *View,
+        timeline: *const Timeline,
+        first: u32,
+        layout: Layout,
+    ) void {
+        const view_w = layout.width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
+        const measure = layout.measure;
+        const cell_w = measure.function(measure.renderer, .mono, " ").width;
+        const lines = view.cached.items[first..];
+        var i: usize = 0;
+        while (i < lines.len) {
+            const head = lines[i];
+            if (head.kind != .code and head.kind != .output) {
+                i += 1;
+                continue;
+            }
+            const row = timeline.row(head.row);
+            const wraps = if (head.kind == .code)
+                view.fence_wraps(.{ .row = head.row, .start = head.block_start }, layout.wrap_lines)
+            else
+                view.out_wraps(head.row, layout.wrap_lines);
+            var widest: f32 = 0;
+            var j = i;
+            while (j < lines.len) : (j += 1) {
+                const line = lines[j];
+                if (line.kind != head.kind or line.row != head.row) break;
+                if (line.block_start != head.block_start or line.input != head.input) break;
+                const part = clip(view_part_of(view, line, row));
+                const width = if (line.kind == .code)
+                    @as(f32, @floatFromInt(markdown.tab_fwd(part, part.len))) * cell_w
+                else
+                    mono_width(measure, part);
+                widest = @max(widest, width);
+            }
+            if (!wraps and widest > view_w) lines[j - 1].hbar = true;
+            i = j;
+        }
     }
 
     /// The 'Output' section of script `row`: its title, and while it is open its output
@@ -2128,6 +2231,58 @@ pub const View = struct {
             .text_hash = view.rows.items[row.index].rich_hash.?,
             .block = block.index,
         }, block.info, row.body[line.start..][0..line.len]);
+    }
+
+    /// The wrapped lines of a notice part's body: at most `NOTICE_BODY_LINES` while the part
+    /// is closed, then a "Show more" / "Show less" line when the body has more.
+    /// reference: src/gui/app_notices.odin:66-86
+    fn add_notice_body(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        layout: Layout,
+        head: Line,
+        open: bool,
+    ) Allocator.Error!void {
+        var header_buf: [256]u8 = undefined;
+        const part = row.body[head.start..][0..head.len];
+        const body = timeline_layout.parse_automatic_notice(part, &.{}, &header_buf).body;
+        if (body.len == 0) return;
+        const text_x = notice_indent(layout.pixel_scale);
+        const width = @max(layout.width - text_x, text_x);
+        const first = view.cached.items.len;
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        var at: u32 = 0;
+        while (lines.next()) |text| {
+            const start = at;
+            at += @intCast(text.len + 1);
+            var base = head;
+            base.kind = .auto_notice_body;
+            base.first = false;
+            if (text.len == 0) {
+                base.piece_start = start;
+                base.piece_end = start;
+                if (!try view.add(gpa, base)) return;
+                continue;
+            }
+            const len: u32 = @intCast(text.len);
+            const runs = [_]text_wrap.Run{.{ .start = start, .len = len, .role = .small }};
+            view.pieces.clearRetainingCapacity();
+            try text_wrap.wrap(gpa, layout.measure, body, &runs, width, &view.pieces);
+            for (view.pieces.items, 0..) |piece, index| {
+                base.piece_start = piece.start;
+                base.piece_end = piece.end;
+                base.continued = index > 0;
+                if (!try view.add(gpa, base)) return;
+            }
+        }
+        const count = view.cached.items.len - first;
+        if (count <= NOTICE_BODY_LINES) return;
+        if (!open) view.cached.shrinkRetainingCapacity(first + NOTICE_BODY_LINES);
+        var more = head;
+        more.kind = .auto_notice_more;
+        more.first = false;
+        _ = try view.add(gpa, more);
     }
 
     fn add_pieces(
@@ -2664,6 +2819,8 @@ pub const DrawOptions = struct {
     wrap_lines: bool = false,
     /// Optional worker lookup for delegate refs and tool header worker links.
     workers: []const WorkerRef = &.{},
+    /// The user turned the minimap rail off (Settings, Outline).
+    rail_hidden: bool = false,
 };
 
 const Band = struct {
@@ -2749,12 +2906,13 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             b.after = s.footer;
             return b;
         },
-        .auto_notice => {
+        // reference: src/gui/app_notices.odin:58-86 (a Small line each; the notice gap after)
+        .auto_notice, .auto_notice_body, .auto_notice_more => {
             if (line.first and timeline_layout.should_draw_unseen(line.row, view.unseen_at)) {
                 b.before += ctx.metrics.line;
             }
-            b.body = s.action_line + s.body_line;
-            b.after = s.notice;
+            b.body = s.action_line;
+            if (last) b.after = s.notice;
             return b;
         },
         .notice_details => {
@@ -2793,7 +2951,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
                     4 * scale;
                 b.body += rich.FENCE_PAD_Y * scale;
             }
-            if (last_out) b.after += rich.FENCE_PAD_Y * scale;
+            if (last_out) b.after += rich.FENCE_PAD_Y * scale + hbar_room(line, scale);
         },
         .output_bar => {
             b.before = 4 * scale;
@@ -2830,7 +2988,10 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             }
         }
         if ((line.kind == .code or line.kind == .language) and
-            (last or next.?.kind != .code)) b.after += rich.FENCE_PAD_Y * scale;
+            (last or next.?.kind != .code))
+        {
+            b.after += rich.FENCE_PAD_Y * scale + hbar_room(line, scale);
+        }
         // An input fence ends a tool row, not a message: no message footer under it.
         if (last and !line.input) {
             b.after += s.reply;
@@ -2916,7 +3077,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.metrics.line;
     const full_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
     var row_budget = full_budget;
-    _ = try ymui.column_begin(ctx, @src(), .{
+    const outer = try ymui.column_begin(ctx, @src(), .{
         .width = .grow,
         .align_x = .center,
         .height = .{ .fixed = outer_height },
@@ -3029,7 +3190,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     const finding = view.find.shown;
     const goto_force = view.goto_pending != null;
-    const unseen_jump: ?u32 = if (view.unseen_reveal) blk: {
+    // reference: src/gui/app_layout.odin:984-990 (a rail click puts its message at the top)
+    const rail_jump: ?u32 = if (view.rail_go) |rail_row| blk: {
+        view.rail_go = null;
+        if (rail_row + 1 < view.line_starts.items.len) {
+            view.away = true;
+            view.cursor = null;
+            break :blk @min(view.line_starts.items[rail_row], count - 1);
+        }
+        break :blk null;
+    } else null;
+    const unseen_line: ?u32 = if (view.unseen_reveal) blk: {
         view.unseen_reveal = false;
         if (view.unseen_at) |unseen_idx| {
             const u_row = unseen_idx - 1;
@@ -3040,6 +3211,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         break :blk null;
     } else null;
+    const unseen_jump = unseen_line orelse rail_jump;
     const resize_top: ?u32 = if (pre_resize) |anc| blk: {
         if (anc.row >= view.rows.items.len or anc.row + 1 >= view.line_starts.items.len) {
             break :blk null;
@@ -3417,18 +3589,39 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (running and window.end > end) {
         const since = view.working_since_ms.?;
         const elapsed = ctx.now_ms -| since;
-        var buffer: [64]u8 = undefined;
+        if (view.retry_seen != timeline.retry_rev) {
+            view.retry_seen = timeline.retry_rev;
+            view.retry_until_ms = if (timeline.retry) |r| ctx.now_ms +| r.delay_ms else null;
+        }
+        if (timeline.retry == null) view.retry_until_ms = null;
+        var buffer: [128]u8 = undefined;
         var clock_bytes: [CLOCK_BYTES_MAX]u8 = undefined;
+        var left_bytes: [CLOCK_BYTES_MAX]u8 = undefined;
+        const retry_left: u64 = if (view.retry_until_ms) |until| until -| ctx.now_ms else 0;
         const caption = if (timeline.running_compactions > 0)
             "Compacting context"
         else if (options.stopping)
             std.mem.print(&buffer, "Working for {s} · Stopping…", .{
                 clock(&clock_bytes, elapsed / 1000),
             }) catch unreachable
-        else
-            std.mem.print(&buffer, "Working for {s}", .{
-                clock(&clock_bytes, elapsed / 1000),
-            }) catch unreachable;
+        else if (retry_left > 0) caption: {
+            // reference: src/gui/app_working.odin:27-30 (the wait counts down; the line
+            // wakes on its next second)
+            const r = timeline.retry.?;
+            ctx.wake_at(ctx.now_ms +| (retry_left % 1000 + 1), @src());
+            break :caption std.mem.print(
+                &buffer,
+                "Working for {s} · Retrying in {s} (attempt {d} of {d})",
+                .{
+                    clock(&clock_bytes, elapsed / 1000),
+                    clock(&left_bytes, (retry_left + 999) / 1000),
+                    r.attempt,
+                    r.max,
+                },
+            ) catch unreachable;
+        } else std.mem.print(&buffer, "Working for {s}", .{
+            clock(&clock_bytes, elapsed / 1000),
+        }) catch unreachable;
         if (cells) {
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
         } else {
@@ -3451,6 +3644,26 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     if (sideways != 0) view.wheel_sideways(sideways);
     ymui.scroll.scroll_list_end(ctx);
+    if (!cells) {
+        const area = if (ctx.target_of(outer)) |target| target.box else null;
+        const list = if (ctx.target_of(window.id)) |target| target.box else null;
+        if (area != null and list != null and message_count > 0) {
+            const top_line = @min(window.first, message_count - 1);
+            const last_line = if (end > window.first) end - 1 else message_count - 1;
+            const picked = try timeline_rail.draw(&view.rail, gpa, ctx, .{
+                .timeline = timeline,
+                .area = area.?,
+                .left = list.?.x,
+                .first_row = view.line_at(top_line).row,
+                .last_row = view.line_at(last_line).row,
+                .hidden = options.rail_hidden,
+            });
+            if (picked) |row| {
+                view.rail_go = row;
+                ctx.refresh(@src());
+            }
+        } else view.rail.reset();
+    } else view.rail.reset();
     view.last_first = window.first;
     view.last_list = window.id;
     if (!cells and !view.ctx_menu.open and view.selection.is_citable(timeline)) {
@@ -3645,39 +3858,58 @@ fn format_timeline_unseen(
 ) []const u8 {
     const total = timeline.row_count();
     var turns: u32 = 0;
-    var files: u32 = 0;
-    var failed: u32 = 0;
+    // reference: src/gui/app_unseen.odin:96 (the files and failures of tool_group_summary)
+    var summary: tool_row.GroupSummary = .{};
     var i: usize = from_row;
     while (i < total) : (i += 1) {
         const r = timeline.row(@intCast(i));
+        const failed = r.state == .failed;
         switch (r.kind) {
             .user_message => if (!r.automatic) {
                 turns += 1;
             },
-            .tool_call => {
-                if (r.state == .failed) failed += 1;
-                if (r.detail == .tool) {
-                    const v = r.detail.tool.verb;
-                    if (v == .write or v == .edit) {
-                        files += 1;
-                    }
-                }
-            },
-            .command => if (r.state == .failed) {
-                failed += 1;
-            },
-            .file_change => {
-                files += 1;
-                if (r.state == .failed) failed += 1;
-            },
+            .tool_call => summary.add(r.title, r.subject, failed),
+            .command => summary.add("bash", r.title, failed),
+            .file_change => summary.add("edit", r.title, failed),
             else => {},
         }
     }
+    const files = summary.files();
+    const failed = summary.failed;
     const ts = if (since_s > 0) since_s else if (from_row < total)
         (timeline.row(@intCast(from_row)).at_s orelse 0)
     else
         0;
     return timeline_layout.format_unseen_label(buf, ts, @max(turns, 1), files, failed);
+}
+
+// reference: src/gui/app_unseen.odin:96-101 (the divider counts tool_group_summary's files:
+// each edited file once, a failed edit not)
+test "timeline unseen: the divider counts each edited file once" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const json = "{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1},\"items\":[" ++
+        "{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"go\"}}," ++
+        "{\"id\":\"e1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"a.go\"}}}," ++
+        "{\"id\":\"e2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"a.go\"}}}," ++
+        "{\"id\":\"e3\",\"kind\":\"tool_call\",\"status\":\"failed\"," ++
+        "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"b.go\"}}}]}";
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{
+        .ignore_unknown_fields = true,
+    });
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try timeline.load(arena.allocator(), snapshot);
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "New since last view — 1 turn · 1 file changed · 1 failed",
+        format_timeline_unseen(&buf, &timeline, 0, 0),
+    );
 }
 
 /// A left press on a line of the list (in the last layout) puts the cursor on its row; the
@@ -3881,7 +4113,9 @@ fn draw_fence(
         .width = .{ .fixed = width },
         .clip_x = true,
     });
-    const hovered = if (ctx.target_of(card)) |target| ctx.hovered(target) else false;
+    const card_target = ctx.target_of(card);
+    const hovered = if (card_target) |target| ctx.hovered(target) else false;
+    const bar_id = try ctx.make_id(@src(), .none);
     var scroll: markdown.CodeScroll = .{ .view_width = view_w };
     if (!wrapped) {
         var widest: f32 = 0;
@@ -3900,10 +4134,10 @@ fn draw_fence(
         gop.value_ptr.content_width = widest;
         gop.value_ptr.clamp_offset(gop.value_ptr.offset);
         if (hovered and sideways.* != 0) {
-            const step_px = sideways.* * cell_w * @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS));
-            if (gop.value_ptr.wheel(step_px)) ctx.refresh(@src());
+            if (gop.value_ptr.wheel(sideways.* * WHEEL_PX * scale)) ctx.refresh(@src());
             sideways.* = 0;
         }
+        if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, gop.value_ptr);
         scroll = gop.value_ptr.*;
     }
     var i = first;
@@ -4050,12 +4284,25 @@ fn draw_fence(
         ymui.row_end(ctx);
     }
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
+    if (card_target) |target| {
+        if (!wrapped) try draw_sideways_bar(ctx, bar_id, "code_hbar", target.box, hovered, scroll);
+    }
     ymui.column_end(ctx);
     return i - 1;
 }
 
+/// The gap under the last line of a code block or output, inside its card: the pad, and
+/// the room for its sideways bar.
 fn fence_bottom(view: *const View, ctx: *const Context, index: u32) f32 {
-    return @min(band(view, ctx, index).after, rich.FENCE_PAD_Y * rich_scale(ctx));
+    const scale = rich_scale(ctx);
+    const room = hbar_room(view.line_at(index), scale);
+    return @min(band(view, ctx, index).after, rich.FENCE_PAD_Y * scale + room);
+}
+
+/// The room under `line` for its block's sideways bar.
+/// reference: src/gui/app_markdown.odin:567 and src/gui/app_tools.odin:715
+fn hbar_room(line: Line, scale: f32) f32 {
+    return if (line.hbar) HBAR_H * scale else 0;
 }
 
 /// Draw a tool's output lines inside one rounded card with inner padding matching the code block
@@ -4091,10 +4338,12 @@ fn draw_output_box(
     });
     if (first_out) try vertical_gap(ctx, @src(), first, pad_y);
     const revision = timeline.row_revision(row.index);
-    const card_box: ?ymui.metrics.Rect = if (ctx.target_of(card)) |target|
+    const card_target = ctx.target_of(card);
+    const card_box: ?ymui.metrics.Rect = if (card_target) |target|
         (if (ctx.hovered(target)) target.box else null)
     else
         null;
+    const bar_id = try ctx.make_id(@src(), .none);
     const vertical: ?OutputScroll = if (view.tool_out_full(row.index))
         null
     else if (view.output_scrolls.get(row.index)) |scroll|
@@ -4110,11 +4359,10 @@ fn draw_output_box(
     }, draw_options.wrap_lines);
     if (sideways_scroll) |scroll| {
         if (card_box != null and sideways.* != 0) {
-            const cell_w = ctx.text_advance(.mono, " ");
-            const step_px = sideways.* * cell_w * @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS));
-            if (scroll.wheel(step_px)) ctx.refresh(@src());
+            if (scroll.wheel(sideways.* * WHEEL_PX * scale)) ctx.refresh(@src());
             sideways.* = 0;
         }
+        if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, scroll);
     }
     const offset: f32 = if (sideways_scroll) |scroll| scroll.offset else 0;
     var i = first;
@@ -4154,8 +4402,11 @@ fn draw_output_box(
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_box) |box| {
         if (vertical) |scroll| try output_vertical_bar(ctx, box, scroll, scale);
+    }
+    if (card_target) |target| {
         if (sideways_scroll) |scroll| {
-            if (scroll.needs_scrollbar()) try output_sideways_bar(ctx, box, scroll.*, scale);
+            const shown = card_box != null;
+            try draw_sideways_bar(ctx, bar_id, "output_hbar", target.box, shown, scroll.*);
         }
     }
     ymui.column_end(ctx);
@@ -4211,36 +4462,128 @@ fn output_vertical_bar(
         .y = 4 * scale + (track - thumb) * ratio,
         .width = 4 * scale,
         .height = thumb,
-    });
+    }, .focus);
 }
 
-/// The thin bar at the bottom of a hovered output `box` wider than its view.
-/// reference: src/gui/app_hscroll.odin:16-43 (`hscroll_bar`), app_tools.odin:824-828
-fn output_sideways_bar(
+/// The track and the thumb of the sideways bar at the bottom of a block `box`, in the box.
+/// reference: src/gui/app_hscroll.odin:20-24
+const SidewaysTrack = struct {
+    x: f32,
+    width: f32,
+    thumb: f32,
+
+    fn of(ctx: *const Context, box: ymui.metrics.Rect, scroll: markdown.CodeScroll) SidewaysTrack {
+        const scale = rich_scale(ctx);
+        const width = box.width - 16 * scale;
+        return .{
+            .x = 4 * scale,
+            .width = width,
+            .thumb = @max(width * scroll.view_width / scroll.content_width, 32 * scale),
+        };
+    }
+
+    /// The x of the thumb's left edge for `scroll`'s offset.
+    fn thumb_x(track: SidewaysTrack, scroll: markdown.CodeScroll) f32 {
+        const ratio = std.math.clamp(scroll.offset / scroll.max_offset(), 0, 1);
+        return track.x + (track.width - track.thumb) * ratio;
+    }
+};
+
+/// A press on the thumb `id` of a block's sideways bar takes it; a drag then moves `scroll`
+/// in 0 ..= its room until the release. `box`: the block's card in the last layout.
+/// reference: src/gui/app_hscroll.odin:25-37 (`hscroll_bar`)
+fn drag_sideways_bar(
+    view: *View,
     ctx: *Context,
+    id: ymui.Id,
     box: ymui.metrics.Rect,
-    scroll: markdown.CodeScroll,
-    scale: f32,
-) Error!void {
-    assert(scroll.needs_scrollbar());
-    const track_x = 4 * scale;
-    const track_w = box.width - 16 * scale;
-    const thumb = @max(track_w * scroll.view_width / scroll.content_width, 32 * scale);
-    const ratio = std.math.clamp(scroll.offset / scroll.max_offset(), 0, 1);
-    try output_bar_thumb(ctx, "output_hbar", .{
-        .x = track_x + (track_w - thumb) * ratio,
-        .y = box.height - HBAR_H * scale + (HBAR_H - HBAR_THUMB) / 2 * scale,
-        .width = thumb,
-        .height = HBAR_THUMB * scale,
-    });
+    scroll: *markdown.CodeScroll,
+) void {
+    // A press on the bar starts no selection.
+    view.selection.add_skip(id);
+    if (!scroll.needs_scrollbar()) return;
+    const target = ctx.target_of(id) orelse return;
+    const track = SidewaysTrack.of(ctx, box, scroll.*);
+    const events = ctx.frame_events();
+    assert(events.len <= ctx.options.events_max);
+    for (events) |*event| {
+        if (ctx.match(event, target, @src()) != .yes) continue;
+        const x = switch (event.data) {
+            .mouse => |mouse| mouse: {
+                if (mouse.button != .left) continue;
+                switch (mouse.action) {
+                    .press => {
+                        ctx.capture_set(id);
+                        view.hbar_grab = mouse.position.x - target.box.x;
+                    },
+                    .release => {
+                        if (ctx.capture != id) continue;
+                        ctx.capture_release(id);
+                    },
+                }
+                break :mouse mouse.position.x;
+            },
+            .motion => |motion| if (ctx.capture == id) motion.position.x else continue,
+            else => continue,
+        };
+        ctx.handle(event, @src());
+        const thumb_x = x - view.hbar_grab - box.x;
+        const travel = @max(track.width - track.thumb, 1);
+        scroll.clamp_offset((thumb_x - track.x) / travel * scroll.max_offset());
+        ctx.refresh(@src());
+    }
 }
 
-/// A thumb in `THEME.border_focus` at `place` inside the output box, over its lines.
-fn output_bar_thumb(ctx: *Context, tag: []const u8, place: ymui.metrics.Rect) Error!void {
+/// The sideways bar of a block `box` wider than its view, shown while the block is hovered
+/// (`shown`) or its thumb held: the thumb `id` takes the presses on the bar's height, and
+/// is lit while held or hovered.
+/// reference: src/gui/app_hscroll.odin:16-43 (`hscroll_bar`), app_markdown.odin:1048-1054,
+/// app_tools.odin:824-828
+fn draw_sideways_bar(
+    ctx: *Context,
+    id: ymui.Id,
+    tag: []const u8,
+    box: ymui.metrics.Rect,
+    shown: bool,
+    scroll: markdown.CodeScroll,
+) Error!void {
+    if (!scroll.needs_scrollbar()) return;
+    const held = ctx.capture == id;
+    if (!held and !shown) return;
+    const scale = rich_scale(ctx);
+    const track = SidewaysTrack.of(ctx, box, scroll);
+    const x = track.thumb_x(scroll);
+    const lit = held or if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
+    var grab = ymui.element.box_declaration(ctx, .{
+        .width = .{ .fixed = track.thumb },
+        .height = .{ .fixed = HBAR_H * scale },
+    });
+    grab.floating = .{
+        .attach_to = .parent,
+        .clip_to = .attached_parent,
+        .offset = .{ .x = x, .y = box.height - HBAR_H * scale },
+    };
+    try ctx.open(id, grab, .{ .tag = try ctx.add_tag(id, tag) });
+    ctx.close();
+    try output_bar_thumb(ctx, "hbar_thumb", .{
+        .x = x,
+        .y = box.height - HBAR_H * scale + (HBAR_H - HBAR_THUMB) / 2 * scale,
+        .width = track.thumb,
+        .height = HBAR_THUMB * scale,
+    }, if (lit) .text else .focus);
+}
+
+/// A thumb in `color` at `place` inside the output box, over its lines.
+fn output_bar_thumb(
+    ctx: *Context,
+    tag: []const u8,
+    place: ymui.metrics.Rect,
+    color: ColorToken,
+) Error!void {
     var declaration = ymui.element.box_declaration(ctx, .{
         .width = .{ .fixed = place.width },
         .height = .{ .fixed = place.height },
-        .fill = .focus,
+        .fill = color,
         .radius = .pill,
     });
     declaration.floating = .{
@@ -4250,7 +4593,7 @@ fn output_bar_thumb(ctx: *Context, tag: []const u8, place: ymui.metrics.Rect) Er
         .pointer_capture_mode = .passthrough,
     };
     const id = try ctx.make_id(@src(), .{ .number = tag.len });
-    try ctx.open(id, declaration, .{ .color = .focus, .tag = try ctx.add_tag(id, tag) });
+    try ctx.open(id, declaration, .{ .color = color, .tag = try ctx.add_tag(id, tag) });
     ctx.close();
 }
 
@@ -5427,26 +5770,78 @@ fn draw_line(
                 wrefs[wi] = .{ .id = w.run_id, .label = lbl };
             }
             var hbuf: [256]u8 = undefined;
-            const parsed = timeline_layout.parse_automatic_notice(row.body, wrefs[0..wn], &hbuf);
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = row.index },
+            const parsed = timeline_layout.parse_automatic_notice(part, wrefs[0..wn], &hbuf);
+            // reference: src/gui/app_notices.odin:33-43 and 55-57 (the icon per kind; the
+            // header in Small, faint)
+            const icon: ymui.command.Icon = switch (parsed.kind) {
+                .message => .message_square,
+                .claim => .lock,
+                .wake => .alarm_clock,
+                .worker_end => .circle_check,
+                .worker_failed => .circle_x,
+            };
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .key = .{ .number = (@as(u64, row.index) << 32) | line.start },
                 .tag = "auto_notice",
                 .width = .grow,
-                .gap = .none,
+                .align_y = .center,
             });
-            _ = try ymui.label(ctx, @src(), parsed.header, .{
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .{ .fixed = notice_indent(rich_scale(ctx)) },
+            });
+            _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+                .icon = icon,
+                .icon_size = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+            _ = try ymui.label(ctx, @src(), clip(parsed.header), .{
+                .role = .small,
+                .color = .faint,
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+        },
+        .auto_notice_body => {
+            var hbuf: [256]u8 = undefined;
+            const body = timeline_layout.parse_automatic_notice(part, &.{}, &hbuf).body;
+            try horizontal_gap(ctx, @src(), notice_indent(rich_scale(ctx)));
+            _ = try ymui.label(ctx, @src(), clip(body[line.piece_start..line.piece_end]), .{
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        },
+        // reference: src/gui/app_notices.odin:76-84 ("Show more" / "Show less" in accent)
+        .auto_notice_more => {
+            var parts: [timeline_layout.NOTICE_PARTS_MAX]timeline_layout.NoticePart = undefined;
+            var bit: u32 = 0;
+            for (timeline_layout.auto_notice_parts(row.body, &parts), 0..) |p, k| {
+                if (p.start == line.start) bit = @as(u32, 1) << @intCast(k);
+            }
+            const opened = view.notice_open.get(row.index) orelse 0;
+            const is_open = opened & bit != 0;
+            try horizontal_gap(ctx, @src(), notice_indent(rich_scale(ctx)));
+            const id = try ctx.make_id(@src(), .{ .number = line.start });
+            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+            try ymui.element.box_open(ctx, id, .{
+                .tag = "auto_notice_more",
+                .semantic = .button,
+                .height = .grow,
+                .align_y = .center,
+            });
+            _ = try ymui.label(ctx, @src(), if (is_open) "Show less" else "Show more", .{
                 .role = .small,
                 .color = .accent,
                 .wrap = .none,
             });
-            if (parsed.body.len > 0) {
-                _ = try ymui.label(ctx, @src(), clip(first_line(parsed.body)), .{
-                    .role = .ui,
-                    .color = .muted,
-                    .wrap = .none,
-                });
+            ymui.element.box_end(ctx);
+            if (hit.fired()) {
+                try view.notice_open.put(gpa, row.index, opened ^ bit);
+                view.check_from = @min(view.check_from, row.index);
+                ctx.refresh(@src());
             }
-            ymui.column_end(ctx);
         },
         .notice_details => {
             var is_open = view.notice_details_open.isSet(row.index);
@@ -6814,6 +7209,17 @@ fn output_link(
 }
 
 /// The advance of a code label's text: a tab is `TAB_COLUMNS` spaces (`code_label`).
+/// `mono_x` with the layout's measure.
+fn mono_width(measure: MeasureText, text: []const u8) f32 {
+    var x: f32 = 0;
+    var parts = std.mem.splitScalar(u8, text, '\t');
+    while (parts.next()) |run| {
+        if (run.len > 0) x += measure.function(measure.renderer, .mono, run).width;
+    }
+    const tabs: f32 = @floatFromInt(std.mem.count(u8, text, "\t") * rich.TAB_COLUMNS);
+    return x + tabs * measure.function(measure.renderer, .mono, " ").width;
+}
+
 fn mono_x(ctx: *Context, text: []const u8) f32 {
     var x: f32 = 0;
     var parts = std.mem.splitScalar(u8, text, '\t');

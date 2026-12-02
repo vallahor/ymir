@@ -302,6 +302,9 @@ pub const RowView = struct {
     patch_code: []const CodeSpan,
 };
 
+/// A provider retry that the runner announced: retry `attempt` of `max` after `delay_ms`.
+pub const Retry = struct { attempt: u32, max: u32, delay_ms: u64 };
+
 pub const Change = enum {
     /// An event of another view, an event at or under `last_seq`, or a delta the timeline
     /// cannot place.
@@ -330,6 +333,10 @@ pub const Timeline = struct {
     /// Null: no turn yet.
     turn_status: ?wire.TurnStatus = null,
     running_compactions: u32 = 0,
+    /// The provider retry the runner announced last (`status.updated` `retry`); null: none.
+    retry: ?Retry = null,
+    /// Takes the next value with each announced retry: a reader starts its countdown then.
+    retry_rev: u32 = 0,
     /// The seq of the last durable event applied, or of the loaded snapshot.
     last_seq: i64 = 0,
     /// Each change of a row and each clear takes the next revision (it wraps at maxInt).
@@ -363,6 +370,7 @@ pub const Timeline = struct {
         timeline.turn = .{};
         timeline.turn_status = null;
         timeline.running_compactions = 0;
+        timeline.retry = null;
         timeline.last_seq = 0;
         // Every row of a reader's cache is gone.
         timeline.revision +%= 1;
@@ -536,11 +544,30 @@ pub const Timeline = struct {
                 const turn = try decode(wire.Turn, scratch, event.data);
                 try timeline.set(&timeline.turn, turn.id);
                 timeline.turn_status = turn.status;
+                timeline.retry = null;
                 break :change .applied;
             },
             .@"turn.completed" => change: {
                 const data = try decode(wire.TurnCompletedData, scratch, event.data);
                 timeline.turn_status = data.status;
+                timeline.retry = null;
+                break :change .applied;
+            },
+            // reference: src/agent/api_events.odin:328-330 (a status with a retry: its
+            // attempt, its limit and the wait before it)
+            .@"status.updated" => change: {
+                const data = decode(wire.StatusUpdatedData, scratch, event.data) catch |err|
+                    switch (err) {
+                        error.BadData => break :change .ignored,
+                        else => |rest| return rest,
+                    };
+                const retry = data.retry orelse break :change .ignored;
+                timeline.retry = .{
+                    .attempt = retry.attempt,
+                    .max = retry.max,
+                    .delay_ms = retry.delay_ms,
+                };
+                timeline.retry_rev +%= 1;
                 break :change .applied;
             },
             .@"item.started", .@"item.completed" => change: {
@@ -571,7 +598,6 @@ pub const Timeline = struct {
             .@"inbox.updated",
             .@"worker.updated",
             .@"presence.updated",
-            .@"status.updated",
             .@"stats.updated",
             .@"x-ymir/pty.output",
             .@"x-ymir/oracle",
