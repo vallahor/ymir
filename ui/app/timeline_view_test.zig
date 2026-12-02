@@ -2736,3 +2736,129 @@ test "timeline view: blank-only settled turn renders (empty response)" {
     const out = try f.record();
     try testing.expect(std.mem.find(u8, out, "(empty response)") != null);
 }
+
+/// A user message long enough to fold, a failed shell call with a long command of three lines
+/// and a reply with a long inline code span, drawn 640 wide, then in a pane 300 wide.
+fn narrow_pane(f: *MarkdownFrame) !ymui.Frame {
+    const arena = f.arena.allocator();
+    var user: std.ArrayList(u8) = .empty;
+    for (1..41) |n| {
+        try user.print(arena, "Line {d} of the long message with enough words to wrap\n", .{n});
+    }
+    const json = try arena.print("{{\"snapshot_seq\":1," ++
+        "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}},\"items\":[" ++
+        "{{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{{\"text\":{f}}}}}," ++
+        "{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"failed\"," ++
+        "\"data\":{{\"tool\":\"bash\"," ++
+        "\"args\":{{\"command\":\"cd /very/long/path/to/project && " ++
+        "make all-targets-with-a-long-name\\nb\\nc\"}},\"output\":\"boom\"}}}}," ++
+        "{{\"id\":\"a\",\"kind\":\"agent_message\",\"status\":\"completed\",\"data\":{{\"text\":" ++
+        "\"The build failed because " ++
+        "`some_really_long_inline_code_identifier_name_that_is_wide` is missing.\"}}}}]}}", .{
+        std.json.fmt(user.items, .{}),
+    });
+    try f.load(json);
+    f.lines = 60;
+    f.renderer.frame_metrics.size.height = 1400;
+    _ = try f.record();
+    f.renderer.frame_metrics.size.width = 300;
+    return f.frame();
+}
+
+/// A text that draws past a clip box: its text and the clip.
+const Spill = struct { text: []const u8, box: ymui.metrics.Rect, clip: ymui.metrics.Rect };
+
+/// The first text of `result` that draws past the clip box `depth_of_clip` levels deep (1: the
+/// outermost; 0: the innermost one around the text).
+fn first_spill(result: ymui.Frame, depth_of_clip: usize) ?Spill {
+    var clips: [32]ymui.metrics.Rect = undefined;
+    var depth: usize = 0;
+    for (result.commands) |cmd| {
+        switch (cmd.kind) {
+            .scissor_start => {
+                clips[depth] = cmd.box;
+                depth += 1;
+            },
+            .scissor_end => depth -= 1,
+            .text => |text| {
+                if (depth == 0) continue;
+                const level = if (depth_of_clip == 0) depth - 1 else @min(depth_of_clip, depth) - 1;
+                const clip = clips[level];
+                const box = cmd.box;
+                if (box.x < clip.x or box.x + box.width > clip.x + clip.width + 0.5) {
+                    return .{ .text = result.bytes(text.text), .box = box, .clip = clip };
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+// no reference test: the Odin wrap test (src/ui/ui_test.odin:640) checks wrap_runs alone; this
+// checks the chat after a width change (src/ui/rich.odin:66: a chip wider than the line breaks).
+test "timeline view: a narrowed pane rewraps every line to the new column" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const result = try narrow_pane(&f);
+    if (first_spill(result, 1)) |spill| {
+        std.debug.print("{s} at {d}+{d} past the column {d}+{d}\n", .{
+            spill.text, spill.box.x, spill.box.width, spill.clip.x, spill.clip.width,
+        });
+        return error.TextPastColumn;
+    }
+}
+
+// reference: src/gui/app_layout.odin:614 (the fold buttons under the bubble's right edge)
+test "timeline view: the fold links of a narrowed bubble stay inside the bubble" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    _ = try narrow_pane(&f);
+    const ctx = f.ctx;
+    const bubble = ctx.box_of(ctx.find_tag("user_bubble") orelse return error.NoBubble).?;
+    const more = ctx.box_of(ctx.find_tag("user_show_more") orelse return error.NoMore).?;
+    const full = ctx.box_of(ctx.find_tag("user_show_full") orelse return error.NoFull).?;
+    try testing.expect(more.x >= bubble.x);
+    try testing.expect(full.x + full.width <= bubble.x + bubble.width + 0.5);
+}
+
+// reference: src/gui/app_tools.odin:600 (ui.label_ellipsis of the title before the right marks)
+test "timeline view: a narrowed tool row cuts its subject before the right marks" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const result = try narrow_pane(&f);
+    var subject: ?ymui.metrics.Rect = null;
+    var subject_text: []const u8 = "";
+    var marks_x: f32 = std.math.inf(f32);
+    for (result.commands) |cmd| switch (cmd.kind) {
+        .text => |text| {
+            const bytes = result.bytes(text.text);
+            const command = "cd /very/long/path/to/project && make all-targets-with-a-long-name";
+            const cut = std.mem.endsWith(u8, bytes, "…") and
+                std.mem.startsWith(u8, command, bytes[0 .. bytes.len - "…".len]);
+            if (std.mem.eql(u8, bytes, command) or cut) {
+                subject = cmd.box;
+                subject_text = bytes;
+            }
+            if (std.mem.eql(u8, bytes, "+2 lines")) marks_x = @min(marks_x, cmd.box.x);
+        },
+        else => {},
+    };
+    const box = subject orelse return error.NoSubject;
+    try testing.expect(std.mem.endsWith(u8, subject_text, "…"));
+    try testing.expect(box.x + box.width <= marks_x);
+}
+
+// no reference test: Odin draws each element in its own rectangle (src/gui/app_tools.odin:471,
+// src/ui/rich.odin:66); this checks every text against the clip around it.
+test "timeline view: nothing in a narrowed pane draws past its clip" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const result = try narrow_pane(&f);
+    if (first_spill(result, 0)) |spill| {
+        std.debug.print("{s} at {d}+{d} past the clip {d}+{d}\n", .{
+            spill.text, spill.box.x, spill.box.width, spill.clip.x, spill.clip.width,
+        });
+        return error.TextPastClip;
+    }
+}
