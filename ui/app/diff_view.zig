@@ -194,7 +194,7 @@ pub const Action = union(enum) {
 
 pub const Launcher = enum { closed, center, right, worker, session };
 pub const Surface = enum(u8) { diff, git, files, plan, nets, pulls };
-pub const LauncherChoice = enum(u8) { diff, git, files, plan, nets, pulls, terminal };
+pub const LauncherChoice = enum(u8) { diff, files, plan, nets, terminal };
 const TerminalTabs = @import("TerminalTabs.zig");
 
 /// Optional inline staging action requested from a file row in `DiffView`.
@@ -1377,16 +1377,6 @@ fn view_launcher(
         .icon = .file_diff,
         .selected = view.launcher_choice == .diff,
     });
-    const git_picked = try ymui.component.menu_item(ctx, @src(), "Git", "G", .{
-        .tag = "view_git",
-        .icon = .git_branch,
-        .selected = view.launcher_choice == .git,
-    });
-    if (git_picked) {
-        view.surface = .git;
-        view.launcher = .closed;
-        ctx.refresh(@src());
-    }
     const files_picked = try ymui.list_item(ctx, @src(), "Files", .{
         .tag = "view_files",
         .icon = .folder,
@@ -1417,23 +1407,6 @@ fn view_launcher(
         view.launcher = .closed;
         ctx.refresh(@src());
     }
-    const pulls_picked = ctx.metrics.unit == .pixel and try ymui.component.menu_item(
-        ctx,
-        @src(),
-        "Pull requests",
-        "L",
-        .{
-            .tag = "view_pulls",
-            .icon = .git_pull_request,
-            .selected = view.launcher_choice == .pulls,
-        },
-    );
-    if (pulls_picked) {
-        view.surface = .pulls;
-        view.pull_tab = null;
-        view.launcher = .closed;
-        ctx.refresh(@src());
-    }
     if (terminals) |tabs| {
         if (ctx.metrics.unit == .pixel and tabs.available) {
             if (try ymui.component.menu_item(ctx, @src(), "Terminal", "T", .{
@@ -1446,7 +1419,7 @@ fn view_launcher(
                 ctx.refresh(@src());
             }
         }
-        if (picked or git_picked or files_picked or plan_picked or nets_picked or pulls_picked) {
+        if (picked or files_picked or plan_picked or nets_picked) {
             tabs.selected = null;
         }
     }
@@ -1477,7 +1450,7 @@ fn view_launcher(
         view.launcher = .closed;
         ctx.refresh(@src());
     }
-    return picked or files_picked or nets_picked or pulls_picked;
+    return picked or files_picked or nets_picked;
 }
 
 /// Source-specific empty state message (`app_panel.odin:236-246`).

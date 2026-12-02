@@ -5039,11 +5039,6 @@ pub const App = struct {
                         switch (choice) {
                             .terminal => app.show_terminal(ctx, .new),
                             .diff => app.diff.surface = .diff,
-                            .git => {
-                                app.diff.surface = .git;
-                                app.composer.image_preview.shown = false;
-                                app.images.panel_on = false;
-                            },
                             .files => app.show_files(),
                             .plan => {
                                 app.diff.surface = .plan;
@@ -5051,12 +5046,6 @@ pub const App = struct {
                                 app.ask(.read_plan);
                             },
                             .nets => app.show_nets(),
-                            .pulls => {
-                                app.diff.surface = .pulls;
-                                app.diff.pull_tab = null;
-                                app.composer.image_preview.shown = false;
-                                app.images.panel_on = false;
-                            },
                         }
                         if (!app.panels.shown(.right)) app.toggle_side(.right);
                     }
@@ -5083,20 +5072,17 @@ pub const App = struct {
 
     fn launcher_key(app: *App, ctx: *Context, key: ymui.event.Key) ?diff_view.LauncherChoice {
         const terminal = ctx.metrics.unit == .pixel and app.terminals.available;
-        const last: diff_view.LauncherChoice = if (terminal)
-            .terminal
-        else if (ctx.metrics.unit == .pixel) .pulls else .nets;
+        // The user decision (docs/gui-parity.md:23) leaves Git and pull requests out.
+        const last: diff_view.LauncherChoice = if (terminal) .terminal else .nets;
         const count = @as(u8, @backingInt(last)) + 1;
         const choice = app.diff.launcher_choice;
         switch (key.code) {
             .enter => return choice orelse .diff,
             .codepoint => return switch (key.codepoint) {
                 'd', 'D' => .diff,
-                'g', 'G' => .git,
                 'f', 'F' => .files,
                 'p', 'P' => .plan,
                 'n', 'N' => .nets,
-                'l', 'L' => if (ctx.metrics.unit == .pixel) .pulls else null,
                 't', 'T' => if (terminal) .terminal else null,
                 else => null,
             },
