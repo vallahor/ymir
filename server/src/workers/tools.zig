@@ -1073,6 +1073,8 @@ const StartArgs = struct {
     scout_skip: ?[]const u8 = null,
     lessons: []const u8 = "",
     metadata: ?std.json.Value = null,
+    /// The agent name; "supervisor" with no metadata declares the supervisor role.
+    agent: []const u8 = "",
 };
 
 const METADATA_VERSION = 1;
@@ -1237,10 +1239,17 @@ fn start_with_options(
         .text = EFFORT_ERROR,
         .failed = true,
     };
-    const declared = try start_metadata(arena, args.metadata) orelse return .{
+    var declared = try start_metadata(arena, args.metadata) orelse return .{
         .text = "worker: bad worker metadata or JSON",
         .failed = true,
     };
+    // A named supervisor agent keeps its role with no metadata object
+    // (src/worker_host/start_metadata.odin:68).
+    if (args.metadata == null) {
+        if (std.meta.stringToEnum(run_module.Role, args.agent) == .supervisor) {
+            declared.role = .supervisor;
+        }
+    }
     if (coordinator.caller.role == .consultant) return coordinator.refuse(
         arena,
         "worker start: a consultant starts and commands no workers",

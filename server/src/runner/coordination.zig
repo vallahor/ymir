@@ -1609,6 +1609,7 @@ fn worker_start(
     for ([_][]const u8{
         "task",     "name",  "step",  "of",         "model",    "effort",
         "worktree", "group", "scout", "scout_skip", "metadata", "policy",
+        "agent",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
@@ -7982,6 +7983,17 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!default.failed);
+    // reference: src/worker_host/start_metadata.odin:68 (a named supervisor agent keeps its
+    //   role with no metadata object): the runner forwards agent to the host.
+    const supervisor = try codemode.run(
+        gpa,
+        arena.allocator(),
+        tools_catalog,
+        "local id = worker_start{task='lead', name='lead', agent='supervisor', " ++
+            "scout_skip='no files'}; return id",
+        .{ .stop = &stop, .coordination = coordination.helpers() },
+    );
+    try testing.expect(!supervisor.failed);
     host.stop.store(true, .release);
     thread.join();
     joined = true;
@@ -7989,7 +8001,8 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expect(std.mem.find(u8, started.text, "Scout skipped:") != null);
 
     // The row that came too late still starts its run. The helper forwards effort to the host.
-    try testing.expectEqual(@as(usize, 3), host.scheduler.actor.entries.items.len);
+    try testing.expectEqual(@as(usize, 4), host.scheduler.actor.entries.items.len);
+    try testing.expectEqual(run_module.Role.supervisor, host.scheduler.actor.get(3).role);
     const run = host.scheduler.actor.get(1);
     try testing.expectEqualStrings("builder", run.name);
     try testing.expectEqual(1, capture.starts);

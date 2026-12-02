@@ -42,10 +42,13 @@ pub fn unknown(
             lessons,
             policy,
             group,
+            agent,
         };
         if (std.meta.stringToEnum(Known, key)) |field| switch (field) {
             .plan => if (form == .coordination) continue,
             .group => if (form != .coordination) continue,
+            // worker_start names its agent (src/cm_lib/control.odin:300).
+            .agent => if (form == .worker_start) continue,
             .task,
             .step,
             .of,
