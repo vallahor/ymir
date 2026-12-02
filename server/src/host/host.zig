@@ -26,6 +26,7 @@ pub const Member = members_module.Member;
 const scan = @import("../wire/scan.zig");
 pub const methods = @import("../wire/methods.zig");
 const errors = @import("../wire/errors.zig");
+const codec = @import("../wire/codec.zig");
 const protocol = @import("../wire/protocol.zig");
 const grammars_table = @import("../syntax/licences.zig");
 pub const session_module = @import("../session/session.zig");
@@ -2419,6 +2420,50 @@ pub fn presence_changed(h: *Host, session: []const u8) void {
         if (find_sub(h, slot, session) == null) continue;
         _ = queue_event(h, slot, session, line, null);
     }
+}
+
+/// Broadcasts `x-ymir/net.updated` (non-durable, no seq) to every client subscribed to a
+/// session of `project_index`, so open Nets panels refresh live on background driver progress.
+pub fn net_updated(
+    h: *Host,
+    project_index: u32,
+    data: *const protocol.XNetUpdatedData,
+) void {
+    for (h.clients, 0..) |*entry, index| {
+        if (!entry.live) continue;
+        const slot: u32 = @intCast(index);
+        for (entry.subs.items) |sub| {
+            if (!session_belongs_to_project(h, sub.session, project_index)) continue;
+            const w = h.begin();
+            (struct {
+                fn build(
+                    host: *Host,
+                    out: *std.Io.Writer,
+                    session: []const u8,
+                    update: *const protocol.XNetUpdatedData,
+                ) codec.EncodeError!void {
+                    try out.writeAll(EVENT_PREFIX ++ "{\"session\":");
+                    try quote(out, session);
+                    try out.writeAll(",\"type\":\"x-ymir/net.updated\",\"at\":");
+                    try write_at(host, out);
+                    try out.writeAll(",\"data\":");
+                    try codec.encode(out, update.*);
+                    try out.writeAll("}}");
+                }
+            }).build(h, w, sub.session, data) catch continue;
+            const line = h.gpa.dupe(u8, h.written()) catch continue;
+            defer h.gpa.free(line);
+            _ = queue_event(h, slot, sub.session, line, null);
+        }
+    }
+}
+
+fn session_belongs_to_project(h: *const Host, session: []const u8, project_index: u32) bool {
+    for (h.runners) |entry| {
+        if (entry.state == .free) continue;
+        if (std.mem.eql(u8, entry.session, session)) return entry.project == project_index;
+    }
+    return false;
 }
 
 fn participants(h: *Host, ref: Ref, session: []const u8, id: []const u8) void {

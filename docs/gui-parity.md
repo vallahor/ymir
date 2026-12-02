@@ -241,6 +241,7 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 | F124 | Profiler | `gui/app_profiler:457` [1238] | A modal: the session's numbers, a strip of turns, a timeline with zoom and pan, plans on top. | G25 | partial: a Profiler tab in `ui/app/status_more.zig` (Tab `profiler`). Not checked: the modal content | L |
 | F125 | Memory, wake | `gui/app_memory` [43], `gui/wake_sdl` [18] | Return freed memory; worker threads wake the loop. | none | partial: the host watch wake in `ui/gui/window.zig` (`wake_type`). Not found: the return of freed memory | S |
 | F126 | CLI modes | `gui/app_cleanup_cli` [68], `gui/app_spend` [33] | `--cleanup`, `--spend`, `-p`. | none | not GUI: `ymir-server` and `ui/tui/oneshot.zig` | – |
+| F127 | Nets panel | new (no reference; lesson 137) | Right-pane `+` launcher (`N`): list runs with state filters (`All`, `Active`, `Paused`, `Failed`, `Done`), Graph view (places, live tokens, transitions, open ops), History replay (`Prev`/`Next`/`Live`), controls (`Pause`, `Step`, `Resume`, `Stop`), Markdown editor with live validation, Revert, and digest-fenced Apply edit; live refresh on background progress. | `x-ymir/net/list`, `x-ymir/net/get`, `x-ymir/net/edit`, `x-ymir/net/control`, `x-ymir/net.updated` ✓ | present: `ui/app/net_panel.zig`, `ui/client/nets.zig`, `ui/app/net_panel_test.zig`; verified live against real host + `NetDriver` (`host/net.drive` + `x-ymir/net.updated` broadcast) | M |
 
 ## 2. Visual targets
 

@@ -1238,3 +1238,137 @@ test "net helper: refuses unknown handler arguments at fire and in drive" {
         bad_run.tokens.items[0].text,
     );
 }
+
+const NET_WORKER =
+    \\# net worker-bg
+    \\
+    \\## Purpose
+    \\
+    \\Start a worker for background drive safety tests.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| job | 1 | task |
+    \\| done | - | result |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| run_w | job | done | worker | spawn worker |
+    \\
+    \\## Code
+    \\
+    \\```lua run_w.run
+    \\return {task = tok.job.task}
+    \\```
+    \\
+    \\```lua run_w.done
+    \\return {done = {{outcome = res.outcome, status = res.status}}}
+    \\```
+    \\
+;
+
+// no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
+test "net helper: background drive_run leaves worker ops open without touching Coordinator" {
+    const Coordinator = @import("../workers/tools.zig");
+    const requests = @import("../workers/requests.zig");
+
+    const StubControl = struct {
+        calls: u32 = 0,
+        fn request(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            _: requests.Request,
+        ) Coordinator.RequestError!requests.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .{ .ok = true };
+        }
+    };
+
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+    var clk: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var gate: GateRecorder = .{ .answer = .allow };
+    var stub_control: StubControl = .{};
+    var coord: Coordinator = .{
+        .db = tdb.db,
+        .planner_db = tdb.db,
+        .io = testing.io,
+        .control = .{ .context = &stub_control, .request_fn = StubControl.request },
+        .clock = clk.clock(),
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/tmp" },
+        .seed = 1,
+    };
+
+    const started = try engine.start(
+        gpa,
+        arena,
+        tdb.db,
+        "nr_bg_worker",
+        NET_WORKER,
+        &.{.{ .place = "job", .token = "{task = \"fix\"}" }},
+        "sup:s_1",
+        clk.wall,
+    );
+    var run = switch (started) {
+        .run => |r| r,
+        .refused, .failed => return error.TestUnexpectedResult,
+    };
+    defer run.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+    _ = try engine.round(&run, gpa, tdb.db, clk.wall, &began);
+    try testing.expectEqual(@as(usize, 1), run.ops.items.len);
+
+    const net_rt: net_helper.Runtime = .{
+        .db = tdb.db,
+        .gpa = gpa,
+        .owner = "sup:s_1",
+        .clock = clk.clock(),
+        .io = testing.io,
+        .gate = gate.gate(),
+        .coordinator = &coord,
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const outcome = try net_helper.drive_run(
+        gpa,
+        arena,
+        tdb.db,
+        net_rt,
+        null,
+        &stop,
+        "nr_bg_worker",
+        .background,
+    );
+    try testing.expect(!outcome.advanced);
+    try testing.expect(outcome.left_open_worker);
+    try testing.expectEqual(@as(u32, 0), gate.calls);
+    try testing.expectEqual(@as(u32, 0), stub_control.calls);
+    try testing.expectEqual(@as(u64, 0), coord.counter);
+
+    var after_bg = try engine.recover(gpa, tdb.db, "nr_bg_worker");
+    defer after_bg.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), after_bg.ops.items.len);
+
+    // The loop thread later drives the open worker op between turns via `.loop_only`.
+    const loop_outcome = try net_helper.drive_run(
+        gpa,
+        arena,
+        tdb.db,
+        net_rt,
+        null,
+        &stop,
+        "nr_bg_worker",
+        .loop_only,
+    );
+    try testing.expect(!loop_outcome.left_open_worker);
+    try testing.expectEqual(@as(u32, 1), gate.calls);
+}

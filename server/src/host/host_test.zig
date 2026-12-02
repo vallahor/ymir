@@ -5223,3 +5223,542 @@ test "host worker transcript: a subscribe to a run id reads its run folder" {
     const session_db = try session_module.db_path(arena, root, "yw_r1");
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, session_db, .{}));
 }
+
+const NET_DRIVE_TEST_MD =
+    \\# net drive-test
+    \\
+    \\## Purpose
+    \\
+    \\Run a single bash command for host net drive tests.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| job | 1 | command |
+    \\| done | - | result |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| run_cmd | job | done | bash | execute |
+    \\
+    \\## Code
+    \\
+    \\```lua run_cmd.run
+    \\return {cmd = tok.job.cmd, timeout = 60}
+    \\```
+    \\
+    \\```lua run_cmd.done
+    \\return {done = {{exit = res.exit, outcome = res.outcome}}}
+    \\```
+    \\
+;
+
+fn seed_net_bash_run(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    run_id: []const u8,
+    owner: []const u8,
+    cmd: []const u8,
+) !void {
+    const store = @import("../store/store.zig");
+    const nets = @import("../nets/root.zig");
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    if (std.fs.path.dirname(db_path)) |d| try std.Io.Dir.cwd().createDirPath(testing.io, d);
+    const db_z = try arena.dupeSentinel(u8, db_path, 0);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_z, .read_write, &refusal);
+    defer db.close();
+    try nets.store.ensure(db);
+    const token = try arena.print("{{cmd = \"{s}\"}}", .{cmd});
+    const started = try nets.engine.start(
+        gpa,
+        arena,
+        db,
+        run_id,
+        NET_DRIVE_TEST_MD,
+        &.{.{ .place = "job", .token = token }},
+        owner,
+        10_000,
+    );
+    var run = switch (started) {
+        .run => |r| r,
+        .refused, .failed => return error.TestUnexpectedResult,
+    };
+    defer run.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+    _ = try nets.engine.round(&run, gpa, db, 10_000, &began);
+}
+
+// no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
+test "host net drive: bash sleep 30 does not block prompts and Stop ends the op" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const cwd = std.Io.Dir.cwd();
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("net drive test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const home = try arena.print("{s}/h", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    const temp = try arena.print("{s}/t", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, home, state, temp,
+    } });
+    for ([_][]const u8{ home, state, temp }) |dir_path| try cwd.createDirPath(io, dir_path);
+    const db_path = try session_module.db_path(arena, root, SESSION);
+    var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
+    writer.close();
+    try seed_net_bash_run(
+        gpa,
+        arena,
+        root,
+        "nr_sleep_1",
+        "sup:s_1",
+        "sleep 30 & echo $! > net_started; wait",
+    );
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    const fake = @import("../providers/fake.zig");
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "PROMPT-OK" } },
+    };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    var starter: @import("runners.zig").ProcessStarter = .{
+        .exe = try cwd.realPathFileAlloc(io, exe, arena),
+        .log_dir = root,
+        .state = state,
+        .env = &.{
+            try arena.print("HOME={s}", .{home}),
+            try arena.print("TMPDIR={s}", .{temp}),
+            try arena.print("YMIR_STATE_DIR={s}", .{state}),
+            try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
+            try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{provider.url(&url)}),
+            try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
+            "YMIR_PROVIDER_FAKE_MODELS=m",
+            "YMIR_MODEL=fake/m",
+            "YMIR_SECURITY=full",
+            "YMIR_KEEPWARM=0",
+            "PATH=/usr/bin:/bin",
+        },
+    };
+
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = starter.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+        testing.expectEqual(0, code) catch |err| std.log.err("net drive test host: {t}", .{err});
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [512]u8 = undefined;
+    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/subscribe",
+        "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
+    ));
+    // Start the runner via a runner-served RPC so runner/ready dispatches host/net.drive.
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        20,
+        "session/read",
+        "{\"session\":\"s_1\"}",
+    ));
+    // Wait until the background bash op has written its PID and exec'd `sleep 30`.
+    const marker = try arena.print("{s}/net_started", .{root});
+    const sleep_pid = try wait_pid_file(io, cwd, marker);
+
+    // Prompt must be served at once even while `sleep 30` is running.
+    const prompt_start = clock.clock().monotonic_ns();
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        3,
+        "turn/start",
+        "{\"session\":\"s_1\",\"input\":{\"text\":\"ping\"}}",
+    ));
+    _ = try client.expect("\"type\":\"turn.completed\"");
+    const prompt_ms = (clock.clock().monotonic_ns() - prompt_start) / std.time.ns_per_ms;
+    try testing.expect(prompt_ms < 5_000);
+
+    // Net Stop must be served at once and kill the running `sleep 30` child.
+    const stop_start = clock.clock().monotonic_ns();
+    const stop_reply = try result_of(try send_request(
+        &client,
+        &buffer,
+        4,
+        "x-ymir/net/control",
+        "{\"session\":\"s_1\",\"run\":\"nr_sleep_1\",\"action\":\"stop\"}",
+    ));
+    try testing.expect(std.mem.find(u8, stop_reply, "\"state\":\"stopped\"") != null);
+    const stop_ms = (clock.clock().monotonic_ns() - stop_start) / std.time.ns_per_ms;
+    try testing.expect(stop_ms < 5_000);
+    try expect_pid_gone(sleep_pid);
+}
+
+fn wait_pid_file(io: std.Io, cwd: std.Io.Dir, path: []const u8) !c.pid_t {
+    var buf: [64]u8 = undefined;
+    for (0..500) |_| {
+        if (cwd.readFile(io, path, &buf)) |raw| {
+            if (std.mem.findScalar(u8, raw, '\n') != null) {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len > 0) {
+                    const pid = try std.fmt.parseInt(c.pid_t, trimmed, 10);
+                    if (pid > 0) return pid;
+                }
+            }
+        } else |_| {}
+        sleep_ms(10);
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn expect_pid_gone(pid: c.pid_t) !void {
+    for (0..300) |_| {
+        if (c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return;
+        sleep_ms(10);
+    }
+    return error.TestUnexpectedResult;
+}
+
+// no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
+test "host net drive: session/close stops running bash job and kills child" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const cwd = std.Io.Dir.cwd();
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("net drive close test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const home = try arena.print("{s}/h", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    const temp = try arena.print("{s}/t", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, home, state, temp,
+    } });
+    for ([_][]const u8{ home, state, temp }) |dir_path| try cwd.createDirPath(io, dir_path);
+    const db_path = try session_module.db_path(arena, root, SESSION);
+    var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
+    writer.close();
+    try seed_net_bash_run(
+        gpa,
+        arena,
+        root,
+        "nr_close_1",
+        "sup:s_1",
+        "sleep 30 & echo $! > net_started; wait",
+    );
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var starter: @import("runners.zig").ProcessStarter = .{
+        .exe = try cwd.realPathFileAlloc(io, exe, arena),
+        .log_dir = root,
+        .state = state,
+        .env = &.{
+            try arena.print("HOME={s}", .{home}),
+            try arena.print("TMPDIR={s}", .{temp}),
+            try arena.print("YMIR_STATE_DIR={s}", .{state}),
+            try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
+            try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
+            "YMIR_MODEL=fake/m",
+            "YMIR_SECURITY=full",
+            "YMIR_KEEPWARM=0",
+            "PATH=/usr/bin:/bin",
+        },
+    };
+
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = starter.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+        testing.expectEqual(0, code) catch |err| std.log.err("net drive close host: {t}", .{err});
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [512]u8 = undefined;
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        1,
+        "initialize",
+        "{\"protocol_version\":1}",
+    ));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/read",
+        "{\"session\":\"s_1\"}",
+    ));
+
+    const marker = try arena.print("{s}/net_started", .{root});
+    const sleep_pid = try wait_pid_file(io, cwd, marker);
+
+    const close_start = clock.clock().monotonic_ns();
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        3,
+        "session/close",
+        "{\"session\":\"s_1\"}",
+    ));
+    const close_ms = (clock.clock().monotonic_ns() - close_start) / std.time.ns_per_ms;
+    try testing.expect(close_ms < 5_000);
+    try expect_pid_gone(sleep_pid);
+}
+
+// no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
+test "host net drive: busy owner runs op after turn.completed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const listen_dir = try arena.print("{s}/l", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+    const db_path = try session_module.db_path(arena, root, SESSION);
+    var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
+    writer.close();
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+        testing.expectEqual(0, code) catch |err| std.log.err("busy net drive host: {t}", .{err});
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [512]u8 = undefined;
+    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/subscribe",
+        "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
+    ));
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    for (0..500) |_| {
+        if (stub.runner_fd.load(.acquire) >= 0) break;
+        sleep_ms(10);
+    }
+    const runner_fd = stub.runner_fd.load(.acquire);
+    try testing.expect(runner_fd >= 0);
+    defer host.fd_module.close(runner_fd);
+    var runner_in: LineIn = .{ .fd = runner_fd };
+    const fwd = try runner_in.expect("\"method\":\"session/read\"");
+    const id_s = (std.mem.find(u8, fwd, "\"id\":") orelse return error.NoId) + 5;
+    var id_e = id_s;
+    while (id_e < fwd.len and fwd[id_e] >= '0' and fwd[id_e] <= '9') id_e += 1;
+    try runner_in.send(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{fwd[id_s..id_e]}));
+    _ = try client.expect("\"id\":20,");
+
+    // Runner enters an open turn.
+    try runner_in.send(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"seq\":1,\"type\":\"turn.started\",\"at\":1,\"turn\":\"t_1\",\"data\":{}}}\n",
+    );
+    _ = try client.expect("\"type\":\"turn.started\"");
+
+    // Seed a net run with an open bash op and poke the host while the turn is open.
+    try seed_net_bash_run(gpa, arena, root, "nr_busy_1", "sup:s_1", "echo ok");
+    try runner_in.send(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"seq\":2,\"type\":\"x-ymir/net.updated\",\"at\":2,\"data\":{\"run\":\"nr_busy_1\",\"name\":\"drive-test\",\"kind\":\"fired\",\"state\":\"running\",\"digest\":\"d\",\"net_seq\":2,\"firings\":1}}}\n",
+    );
+    _ = try client.expect("\"type\":\"x-ymir/net.updated\"");
+
+    // While turn_open is true, the host must not dispatch host/net.drive.
+    var pfd = [1]c.pollfd{.{ .fd = runner_fd, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 200));
+
+    // Once turn.completed arrives, the host must dispatch host/net.drive.
+    try runner_in.send(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"seq\":3,\"type\":\"turn.completed\",\"at\":3,\"turn\":\"t_1\",\"data\":{\"status\":\"completed\"}}}\n",
+    );
+    const drive = try runner_in.expect("\"method\":\"host/net.drive\"");
+    try testing.expect(std.mem.find(u8, drive, "\"run\":\"nr_busy_1\"") != null);
+}
+
+// no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
+test "host net drive: runner dies and restarts then op is re-dispatched" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const listen_dir = try arena.print("{s}/l", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+    const db_path = try session_module.db_path(arena, root, SESSION);
+    var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
+    writer.close();
+    try seed_net_bash_run(gpa, arena, root, "nr_restart_1", "sup:s_1", "echo ok");
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+        testing.expectEqual(0, code) catch |err| std.log.err("restart net drive host: {t}", .{err});
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [512]u8 = undefined;
+    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/subscribe",
+        "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
+    ));
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    for (0..500) |_| {
+        if (stub.runner_fd.load(.acquire) >= 0) break;
+        sleep_ms(10);
+    }
+    const fd1 = stub.runner_fd.load(.acquire);
+    try testing.expect(fd1 >= 0);
+    var runner1: LineIn = .{ .fd = fd1 };
+    const first_drive = try runner1.expect("\"method\":\"host/net.drive\"");
+    try testing.expect(std.mem.find(u8, first_drive, "\"run\":\"nr_restart_1\"") != null);
+
+    // Runner 1 dies without advancing the net.
+    host.fd_module.close(fd1);
+    _ = try client.expect("the session runner exited");
+
+    // Next runner RPC restarts the runner; host must re-dispatch host/net.drive on runner/ready.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    for (0..500) |_| {
+        if (stub.starts.load(.acquire) >= 2) break;
+        sleep_ms(10);
+    }
+    try testing.expect(stub.starts.load(.acquire) >= 2);
+    const fd2 = stub.runner_fd.load(.acquire);
+    try testing.expect(fd2 >= 0);
+    defer host.fd_module.close(fd2);
+    var runner2: LineIn = .{ .fd = fd2 };
+    const second_drive = try runner2.expect("\"method\":\"host/net.drive\"");
+    try testing.expect(std.mem.find(u8, second_drive, "\"run\":\"nr_restart_1\"") != null);
+}

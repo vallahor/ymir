@@ -19,6 +19,7 @@ const workers_db = @import("../workers/db.zig");
 const run_module = @import("../workers/run.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
+const protocol = @import("../wire/protocol.zig");
 const nets = @import("../nets/root.zig");
 const engine = nets.engine;
 const handlers = nets.handlers;
@@ -41,6 +42,45 @@ pub const RingSink = struct {
 
     pub fn ring(self: RingSink, project_index: u32, who: []const u8) void {
         self.ring_fn(self.context, project_index, who);
+    }
+};
+
+/// Broadcasts `x-ymir/net.updated` to subscribed clients when a net run advances.
+pub const UpdatedSink = struct {
+    context: *anyopaque,
+    updated_fn: *const fn (
+        context: *anyopaque,
+        project_index: u32,
+        data: *const protocol.XNetUpdatedData,
+    ) void,
+
+    pub fn notify(
+        self: UpdatedSink,
+        project_index: u32,
+        data: *const protocol.XNetUpdatedData,
+    ) void {
+        self.updated_fn(self.context, project_index, data);
+    }
+};
+
+/// Asks the owning session runner to drive runner-scoped ops (`.bash`, `.check`) through its
+/// policy, sandbox, and tool catalog. Returns true when a dispatch was queued.
+pub const DriveRunnerSink = struct {
+    context: *anyopaque,
+    drive_fn: *const fn (
+        context: *anyopaque,
+        project_index: u32,
+        owner: []const u8,
+        run_id: []const u8,
+    ) bool,
+
+    pub fn drive(
+        self: DriveRunnerSink,
+        project_index: u32,
+        owner: []const u8,
+        run_id: []const u8,
+    ) bool {
+        return self.drive_fn(self.context, project_index, owner, run_id);
     }
 };
 
@@ -72,11 +112,20 @@ pub const Driver = struct {
     clock: Clock,
     timer_token: Token,
     ring: ?RingSink = null,
+    updated: ?UpdatedSink = null,
+    drive_runner: ?DriveRunnerSink = null,
     timer_id: ?Loop.TimerId = null,
     armed_deadline_ms: ?i64 = null,
     /// Single-flight guard per net run ID: prevents re-entrant double-driving of the same run.
     in_flight: std.StringHashMapUnmanaged(void) = .empty,
+    /// Last run `seq` dispatched to `drive_runner`, preventing duplicate host/net.drive notes.
+    dispatched_seq: std.StringHashMapUnmanaged(Dispatched) = .empty,
     stopped: bool = false,
+
+    const Dispatched = struct {
+        seq: i64,
+        owner: []u8,
+    };
 
     pub fn init(
         gpa: Allocator,
@@ -108,6 +157,12 @@ pub const Driver = struct {
         var keys = self.in_flight.keyIterator();
         while (keys.next()) |key| self.gpa.free(key.*);
         self.in_flight.deinit(self.gpa);
+        var dit = self.dispatched_seq.iterator();
+        while (dit.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.owner);
+        }
+        self.dispatched_seq.deinit(self.gpa);
     }
 
     /// Drives every active (`running` or `paused`) net run in `db`.
@@ -231,6 +286,7 @@ pub const Driver = struct {
         const net_name: []const u8 = if (summary) |s| s.name else run.net.name;
 
         const initial_state = run.state;
+        const initial_seq = run.seq;
         var settled_total: u32 = 0;
         var attempted: std.ArrayList(u32) = .empty;
         defer attempted.deinit(self.gpa);
@@ -308,6 +364,21 @@ pub const Driver = struct {
         const was_active = initial_state == .running or initial_state == .paused;
         const now_finished = run.state == .ended or run.state == .failed;
         const finished = was_active and now_finished;
+        if (run.seq > initial_seq) {
+            if (self.updated) |sink| {
+                const ev: protocol.XNetUpdatedData = .{
+                    .run = run_id,
+                    .name = net_name,
+                    .kind = update_kind(run.state, settled_total > 0),
+                    .state = wire_state(run.state),
+                    .digest = &run.digest,
+                    .net_seq = run.seq,
+                    .firings = run.firings,
+                    .@"error" = run.failure,
+                };
+                sink.notify(project_index, &ev);
+            }
+        }
         if (finished and owner.len > 0) {
             self.notify_finished(
                 db,
@@ -319,6 +390,12 @@ pub const Driver = struct {
                 run.failure,
                 self.clock.wall_ms(),
             );
+        }
+
+        if (run.state == .running and owner.len > 0 and has_open_runner_op(&run)) {
+            self.maybe_dispatch_runner(project_index, owner, run_id, run.seq);
+        } else {
+            self.clear_dispatched(run_id);
         }
 
         const next_deadline_ms: ?i64 = if (run.state == .running or run.state == .paused)
@@ -516,12 +593,76 @@ pub const Driver = struct {
         };
         if (self.ring) |sink| sink.ring(project_index, owner);
     }
+
+    fn maybe_dispatch_runner(
+        self: *Driver,
+        project_index: u32,
+        owner: []const u8,
+        run_id: []const u8,
+        seq: i64,
+    ) void {
+        const sink = self.drive_runner orelse return;
+        if (self.dispatched_seq.get(run_id)) |last| {
+            if (last.seq == seq) return;
+        }
+        if (!sink.drive(project_index, owner, run_id)) return;
+        if (self.dispatched_seq.getPtr(run_id)) |ptr| {
+            ptr.seq = seq;
+            if (!std.mem.eql(u8, ptr.owner, owner)) {
+                const owned = self.gpa.dupe(u8, owner) catch return;
+                self.gpa.free(ptr.owner);
+                ptr.owner = owned;
+            }
+            return;
+        }
+        const key = self.gpa.dupe(u8, run_id) catch return;
+        const owned_owner = self.gpa.dupe(u8, owner) catch {
+            self.gpa.free(key);
+            return;
+        };
+        self.dispatched_seq.put(self.gpa, key, .{ .seq = seq, .owner = owned_owner }) catch {
+            self.gpa.free(key);
+            self.gpa.free(owned_owner);
+        };
+    }
+
+    fn clear_dispatched(self: *Driver, run_id: []const u8) void {
+        if (self.dispatched_seq.fetchRemove(run_id)) |kv| {
+            self.gpa.free(kv.key);
+            self.gpa.free(kv.value.owner);
+        }
+    }
+
+    /// Clears recorded `dispatched_seq` entries belonging to `session` so a runner that just
+    /// finished a turn or restarted receives open runner-scoped ops again.
+    pub fn clear_owner_dispatched(self: *Driver, session: []const u8) void {
+        if (session.len == 0) return;
+        const max_steps = self.dispatched_seq.count();
+        var step: usize = 0;
+        while (step < max_steps) : (step += 1) {
+            var matched: ?[]const u8 = null;
+            var it = self.dispatched_seq.iterator();
+            while (it.next()) |entry| {
+                const raw_owner = entry.value_ptr.owner;
+                const owner_session = if (std.mem.startsWith(u8, raw_owner, "sup:"))
+                    raw_owner[4..]
+                else
+                    raw_owner;
+                if (std.mem.eql(u8, owner_session, session)) {
+                    matched = entry.key_ptr.*;
+                    break;
+                }
+            }
+            const key = matched orelse break;
+            self.clear_dispatched(key);
+        }
+    }
 };
 
 // ---- Host integration
 
 pub fn init_host(h: *Host) Driver {
-    return Driver.init(
+    var driver = Driver.init(
         h.gpa,
         h.io,
         h.loop,
@@ -529,6 +670,9 @@ pub fn init_host(h: *Host) Driver {
         host.token(.net_timer, 0, 0, 0),
         .{ .context = h, .ring_fn = host_ring },
     );
+    driver.updated = .{ .context = h, .updated_fn = host_net_updated };
+    driver.drive_runner = .{ .context = h, .drive_fn = host_drive_runner };
+    return driver;
 }
 
 pub fn on_project_open(h: *Host, project_index: u32) void {
@@ -542,6 +686,15 @@ pub fn on_worker_terminal(h: *Host, project_index: u32) void {
 }
 
 pub fn on_poke(h: *Host) void {
+    drive_host(h, false);
+}
+
+/// Clears any pending dispatch record for `session` and drives open nets now that the runner is
+/// ready or its turn has completed.
+pub fn on_runner_idle(h: *Host, session: []const u8) void {
+    const driver = if (h.net_driver) |*d| d else return;
+    if (h.stopping or driver.stopped) return;
+    driver.clear_owner_dispatched(session);
     drive_host(h, false);
 }
 
@@ -617,6 +770,65 @@ fn host_ring(context: *anyopaque, project_index: u32, who: []const u8) void {
     for (ports) |port| {
         if (port != bell.port()) bell.ring(h.io, port);
     }
+}
+
+fn host_net_updated(
+    context: *anyopaque,
+    project_index: u32,
+    data: *const protocol.XNetUpdatedData,
+) void {
+    const h: *Host = @ptrCast(@alignCast(context));
+    host.net_updated(h, project_index, data);
+}
+
+fn host_drive_runner(
+    context: *anyopaque,
+    project_index: u32,
+    owner: []const u8,
+    run_id: []const u8,
+) bool {
+    const h: *Host = @ptrCast(@alignCast(context));
+    const session = if (std.mem.startsWith(u8, owner, "sup:")) owner[4..] else owner;
+    if (session.len == 0) return false;
+    for (h.runners, 0..) |entry, slot| {
+        if (entry.state != .live or !entry.ready or entry.turn_open) continue;
+        if (entry.project != project_index) continue;
+        if (std.mem.eql(u8, entry.session, session)) {
+            return host.runners.send_net_drive(h, @intCast(slot), run_id);
+        }
+    }
+    return false;
+}
+
+fn has_open_runner_op(run: *const engine.Run) bool {
+    for (run.ops.items) |op| {
+        if (op.res.len > 0) continue;
+        switch (run.handler_of(op)) {
+            .bash, .check => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn wire_state(state: net_store.RunState) protocol.XNetRunState {
+    return switch (state) {
+        .running => .running,
+        .paused => .paused,
+        .failed => .failed,
+        .stopped => .stopped,
+        .ended => .ended,
+    };
+}
+
+fn update_kind(state: net_store.RunState, settled: bool) protocol.XNetEventKind {
+    return switch (state) {
+        .ended => .ended,
+        .failed => .failed,
+        .stopped => .stopped,
+        .paused => .paused,
+        .running => if (settled) .settled else .fired,
+    };
 }
 
 fn contains_u32(slice: []const u32, wanted: u32) bool {
