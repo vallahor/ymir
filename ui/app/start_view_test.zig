@@ -280,3 +280,85 @@ test "app git wiring: launcher opens Git panel, forwards keys, dispatches action
     try testing.expectEqual(git_panel.Tab.commits, app.git.tab);
     try testing.expectEqual(diff_view.Pick.uncommitted, app.diff.pick);
 }
+
+// no reference test: git grep -n 'Start worktree' a0301b53d -- src/gui src/i18n finds none;
+// user feedback replaces the bottom-squeezed card with a full-tab start screen.
+test "start view: fills tab without timeline or composer and never clips with 5 sessions" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    const app = &screen.app;
+    try testing.expectEqual(null, app.current());
+    try testing.expect(!screen.has("Send a prompt to start"));
+    try testing.expect(ctx.find_tag("timeline") == null);
+    try testing.expect(ctx.find_tag("composer_area") == null);
+    try testing.expect(ctx.find_tag("composer") == null);
+    try testing.expect(ctx.find_tag("prompt_card") == null);
+    try testing.expect(ctx.find_tag("status_more") == null);
+
+    const view = ctx.box_of(ctx.find_tag("start_view").?).?;
+    try testing.expect(view.height > 400);
+
+    try app.set_sessions(&.{
+        .{ .id = "s_0", .title = "Session zero", .status = .idle },
+        .{ .id = "s_1", .title = "Session one", .status = .idle },
+        .{ .id = "s_2", .title = "Session two", .status = .idle },
+        .{ .id = "s_3", .title = "Session three", .status = .idle },
+        .{ .id = "s_4", .title = "Session four", .status = .idle },
+    });
+    try screen.settle();
+    // Open the inline worktree prompt too and verify zero vertical or horizontal clipping.
+    try screen.t.click_tag(ctx, "start_worktree");
+    try screen.settle();
+    const full_view = ctx.box_of(ctx.find_tag("start_view").?).?;
+    try testing.expect(full_view.height > 400);
+    const window = ctx.metrics.size;
+    const tags = [_][]const u8{
+        "continue_last",
+        "start_session_0",
+        "start_session_1",
+        "start_session_2",
+        "start_session_3",
+        "start_session_4",
+        "model",
+        "access",
+        "start_chat",
+        "start_worktree",
+        "worktree_form",
+        "worktree_branch",
+        "worktree_create",
+        "worktree_cancel",
+    };
+    for (tags) |tag| {
+        const box = ctx.box_of(ctx.find_tag(tag).?).?;
+        try testing.expect(box.x >= full_view.x);
+        try testing.expect(box.x + box.width <= full_view.x + full_view.width);
+        try testing.expect(box.y >= full_view.y);
+        try testing.expect(box.y + box.height <= full_view.y + full_view.height);
+        try testing.expect(box.x >= 0 and box.x + box.width <= window.width);
+        try testing.expect(box.y >= 0 and box.y + box.height <= window.height);
+    }
+
+    // Clicking access opens the access picker cleanly within window bounds and selects a mode.
+    try screen.t.click_tag(ctx, "access");
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    try testing.expectEqual(.access, app.palette.level);
+    const access_card = ctx.box_of(ctx.find_tag("palette").?).?;
+    try testing.expect(access_card.x >= 0 and access_card.x + access_card.width <= window.width);
+    try testing.expect(access_card.y >= 0 and access_card.y + access_card.height <= window.height);
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(!app.palette.shown);
+    const status_file = @import("status.zig");
+    try testing.expectEqual(
+        Intent{ .write_setting = .{ .setting = .{
+            .setting = status_file.MODE_SETTING,
+            .value = @backingInt(status_file.Mode.read_only),
+        } } },
+        app.take_intent(),
+    );
+}
