@@ -463,14 +463,20 @@ pub const InkAnchor = union(enum) {
         id: Id,
         line_height: f32,
         kind: ?metrics.LabelType = null,
+        center: InkCenter = .bands,
     },
 };
+
+/// The text ink an icon's ink center matches: the middle between the capital and lowercase
+/// bands, or the middle of a capital letter.
+pub const InkCenter = enum(u1) { bands, capital };
 
 pub const InkSlot = struct {
     /// Offset from the emitted line box so a retained view can move both together.
     offset_y: f32,
     height: f32,
     kind: ?metrics.LabelType = null,
+    center: InkCenter = .bands,
 };
 
 /// How a rounded box opens onto a surface below it.

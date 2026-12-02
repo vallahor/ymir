@@ -610,8 +610,12 @@ pub fn Painter(comptime Backend: type) type {
                         };
                         const pixel_y = label_baseline(slot, p.scale.density, sized);
                         const base: f32 = @floatFromInt(pixel_y);
-                        // Match the reference's middle between the capital and lowercase bands.
-                        alignment.middle = base - (sized.cap + sized.x_height) / 4;
+                        alignment.middle = switch (ink.center) {
+                            // The reference's middle between the capital and lowercase bands.
+                            .bands => base - (sized.cap + sized.x_height) / 4,
+                            // The middle of "H": src/gui/app_sidebar.odin:599-612.
+                            .capital => base - sized.cap / 2,
+                        };
                     }
                     const cp = @import("icon.zig").codepoint(item.icon);
                     const turn = turn_of(item.rotation);

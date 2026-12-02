@@ -830,6 +830,72 @@ test "gui paint: kit title icons share the first line ink middle at both densiti
     }
 }
 
+fn worker_arrow_row(ctx: *ymui.Context) !void {
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .fit, .align_y = .center });
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = 14 },
+        .height = .{ .fixed = 14 },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    const arrow = try ymui.label(ctx, @src(), ymui.command.Icon.corner_down_right.glyph(), .{
+        .icon = .corner_down_right,
+        .icon_size = .small,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+    const title = try ymui.label(ctx, @src(), "Hello worker", .{ .role = .small, .wrap = .none });
+    ctx.align_icon_to_capital(arrow, title);
+    ymui.row_end(ctx);
+}
+
+// reference: src/gui/app_sidebar.odin:599-612 (the arrow moves by the ink center of "H" in the
+// Small font compared with its own ink center, rounded to a whole pixel)
+test "gui paint: the worker arrow ink centers on the capital ink of its title" {
+    const logical: ymui.metrics.Size = .{ .width = 1280, .height = 800 };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var measure: FormsMeasure = .{
+            .fonts = &fixture.fonts,
+            .scale = .{ .logical = logical, .density = density },
+        };
+        const events: ymui.EventList = .empty;
+        try ymui.context.begin(ctx, .{
+            .metrics = ymui.Metrics.pixels(logical, 1).with_density(density),
+            .events = &events,
+            .measure = .of(&measure),
+        });
+        try worker_arrow_row(ctx);
+        const frame = try ymui.context.end(ctx);
+        var title: ?Command = null;
+        var arrow: ?Command = null;
+        for (frame.commands) |command| {
+            if (command.kind != .text) continue;
+            const data = frame.user_data(&command) orelse continue;
+            if (data.icon == .corner_down_right) arrow = command;
+            if (std.mem.eql(u8, "Hello worker", frame.bytes(command.kind.text.text))) {
+                title = command;
+            }
+        }
+        var title_quads: Recorder = .init();
+        defer title_quads.deinit();
+        var arrow_quads: Recorder = .init();
+        defer arrow_quads.deinit();
+        const scale = measure.scale;
+        const title_command = title orelse return error.MissingTitle;
+        const arrow_command = arrow orelse return error.MissingIcon;
+        try form_targets(&fixture, frame, title_command, scale, &title_quads);
+        try form_targets(&fixture, frame, arrow_command, scale, &arrow_quads);
+        try std.testing.expectEqual(1, arrow_quads.targets.items.len);
+        // The first quad is the "H": its ink spans the capital band.
+        const capital = quad_middle(title_quads.targets.items[0]);
+        try std.testing.expectApproxEqAbs(capital, quad_middle(arrow_quads.targets.items[0]), 1);
+    }
+}
+
 test "gui paint: Diff label uses its declared icon size inside a larger box" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();

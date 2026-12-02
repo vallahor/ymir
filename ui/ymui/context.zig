@@ -560,6 +560,15 @@ pub const Context = struct {
 
     /// Match the icon ink to the first line of the label without changing their layout boxes.
     pub fn align_icon_to_label(ctx: *Context, icon: Id, label: Id) void {
+        ctx.align_icon_ink(icon, label, .bands);
+    }
+
+    /// Match the icon ink center to the ink center of a capital on the label's first line.
+    pub fn align_icon_to_capital(ctx: *Context, icon: Id, label: Id) void {
+        ctx.align_icon_ink(icon, label, .capital);
+    }
+
+    fn align_icon_ink(ctx: *Context, icon: Id, label: Id, center: command.InkCenter) void {
         if (ctx.metrics.unit == .cell) return;
         assert(ctx.in_frame);
         const icon_index = ctx.ids.get(icon).?.text_data;
@@ -571,7 +580,12 @@ pub const Context = struct {
         assert(data.icon != .none);
         const kind: metrics_file.LabelType = .{ .role = text.role, .style = text.type_style };
         const line = ctx.label_size(kind, " ").height;
-        data.ink_anchor = .{ .adjacent_text = .{ .id = label, .line_height = line, .kind = kind } };
+        data.ink_anchor = .{ .adjacent_text = .{
+            .id = label,
+            .line_height = line,
+            .kind = kind,
+            .center = center,
+        } };
     }
 
     /// Copies bytes into the frame's text, which renderers read through spans.
@@ -1472,6 +1486,7 @@ fn ink_slot(ctx: *const Context, data: UserData, box: Rect) ?command.InkSlot {
                 .offset_y = text.y - box.y,
                 .height = anchor.line_height,
                 .kind = anchor.kind,
+                .center = anchor.center,
             };
         },
     }

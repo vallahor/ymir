@@ -1,0 +1,31 @@
+# A failed session row centers its icon, its title over its reason, and its age in the row
+# (reference: src/gui/app_sidebar.odin:740-765). A worker row's arrow ink centers on the
+# capital ink of its title (reference: src/gui/app_sidebar.odin:599-612). Fixture: worker_menu.
+size 1200 800
+wait "Send a prompt to start"
+click "alpha one"
+wait 300
+type "split the work"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"codemode","arguments":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"codemode","args":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}
+agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"codemode","result":{"content":[{"type":"text","text":"Started yw_menu_1."}]},"isError":false}
+wait "=Unnamed worker"
+agent {"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 rate limit: too many requests","timestamp":1761700002000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait "Failed: 429 rate"
+expect "=Unnamed worker"
+move 900 700
+wait 300
+shot build/headless-shots/sidebar_reason_arrow-1x.png 0 80 264 220 scale 1
+density 2
+wait 300
+shot build/headless-shots/sidebar_reason_arrow-2x.png 0 80 264 220 scale 0.5
+quit

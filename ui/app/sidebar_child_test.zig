@@ -855,3 +855,53 @@ test "ellipsis: long worker row, worker tab, and session crumb truncate with ell
     try T.expect(std.mem.find(u8, recorded, "Very long session title") != null);
     try T.expect(std.mem.find(u8, recorded, "…\"") != null);
 }
+
+// reference: src/gui/app_sidebar.odin:740-765 (the icon, a fit column with the title over the
+// reason, and the rest of the row share the row's vertical center)
+test "sidebar session row: a failed row centers its icon and its title over its reason" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "s1", .title = "Alpha session", .status = .idle }});
+    s.app.sessions.items[0].failed = true;
+    s.app.sessions.items[0].set_fail_msg("429");
+    try s.frame();
+    const row = s.ctx.box_of(s.ctx.find_tag("session_0").?).?;
+    const title = try s.text_box("session_0", "Alpha session");
+    const reason = try s.text_box("session_0", "Failed: 429");
+    // The reason sits right under the title: no dead room between them.
+    try T.expectEqual(title.y + title.height, reason.y);
+    // The title and the reason together take the row's vertical center.
+    const middle = row.y + row.height / 2;
+    try T.expectApproxEqAbs(middle, (title.y + reason.y + reason.height) / 2, 1);
+    // The status icon takes the same center.
+    var icon_box: ?ymui.metrics.Rect = null;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none) continue;
+        if (s.ctx.data.items[@backingInt(c.data)].icon == .none) continue;
+        if (c.box.x >= title.x or !row.contains(c.box.center())) continue;
+        icon_box = c.box;
+    }
+    const icon = icon_box orelse return error.IconNotFound;
+    try T.expectApproxEqAbs(middle, icon.y + icon.height / 2, 1);
+}
+
+// reference: src/gui/app_sidebar.odin:599-612 (the arrow moves by the ink center of "H" in the
+// title font, not only the center of its 14 px box)
+test "sidebar worker tree: the worker arrow takes its ink center from the worker title" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    const title = try s.text_box("child_0_0", "Unnamed worker");
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    var anchor: ?ymui.command.InkAnchor = null;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none) continue;
+        const data = s.ctx.data.items[@backingInt(c.data)];
+        if (data.icon != .corner_down_right or !row.contains(c.box.center())) continue;
+        anchor = data.ink_anchor;
+    }
+    const ink = anchor orelse return error.IconNotFound;
+    try T.expect(ink == .adjacent_text);
+    try T.expectEqual(title, s.ctx.box_of(ink.adjacent_text.id).?);
+    try T.expectEqual(.capital, ink.adjacent_text.center);
+}
