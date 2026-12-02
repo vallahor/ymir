@@ -4451,7 +4451,8 @@ pub const App = struct {
             .width = .{ .fixed = width },
         });
         defer ymui.column_end(ctx);
-        try app.composer.draw_notice(ctx, width);
+        const link = app.rebuild.log_link(&app.composer);
+        if (try app.composer.draw_notice(ctx, width, link)) app.rebuild.open_log();
     }
 
     fn draw_status(app: *App, ctx: *Context, center: Center) Error!void {
