@@ -427,6 +427,101 @@ test "link: Settings > Plugins with no session lists, trusts and enables for the
         null);
 }
 
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "link: Settings > Plugins sends the chosen scope with trust, enable and disable only" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "link-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    var writer = peer.writer(io, &.{});
+    var buffer: [4096]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    const head = "{\"jsonrpc\":\"2.0\",\"id\":";
+    const item = "{\"value\":{\"generation\":0,\"plugins\":[{\"id\":\"claude-subscription\"," ++
+        "\"version\":\"0.1.0\",\"runtime\":\"native\",\"roles\":\"server\",";
+    const tail = "\"active\":false,\"error\":\"\"}]}}}\n";
+    const untrusted = "\"trusted\":false,\"enabled\":false,";
+    const trusted = "\"trusted\":true,\"enabled\":false,";
+    const enabled = "\"trusted\":true,\"enabled\":true,";
+    try writer.interface.writeAll(head ++ "1,\"result\":" ++ item ++ untrusted ++ tail);
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(120, 40));
+    defer t.deinit();
+    app.settings_window.open_page(.plugins);
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    const listed = (try reader.interface.takeDelimiter('\n')).?;
+    try testing.expect(std.mem.find(u8, listed, "\"x-ymir/plugin/inspect\"") != null);
+    try testing.expect(std.mem.find(u8, listed, "\"scope\"") == null);
+    _ = try t.settle(ctx, &app);
+    const page = &app.settings_window.plugins;
+    try testing.expectEqual(.project, page.scope);
+    const scope_box = ctx.box_of(ctx.find_tag("plugins_scope") orelse
+        return error.TagNotFound) orelse return error.TagNotFound;
+
+    // "All projects", the first segment: the trust is global.
+    try t.click(.{ .x = scope_box.x + 1, .y = scope_box.y + scope_box.height / 2 });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(.global, page.scope);
+    try writer.interface.writeAll(head ++ "2,\"result\":" ++ item ++ trusted ++ tail);
+    try t.click_tag(ctx, "plugin_trust");
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    const trust = (try reader.interface.takeDelimiter('\n')).?;
+    try testing.expect(std.mem.find(u8, trust, "\"action\":\"trust\"") != null);
+    try testing.expect(std.mem.find(u8, trust, "\"scope\":\"global\"") != null);
+    _ = try t.settle(ctx, &app);
+
+    // The enable keeps the choice.
+    try writer.interface.writeAll(head ++ "3,\"result\":" ++ item ++ enabled ++ tail);
+    try t.click_tag(ctx, "plugin_enable");
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    const enable = (try reader.interface.takeDelimiter('\n')).?;
+    try testing.expect(std.mem.find(u8, enable, "\"action\":\"enable\"") != null);
+    try testing.expect(std.mem.find(u8, enable, "\"scope\":\"global\"") != null);
+    _ = try t.settle(ctx, &app);
+
+    // An install is never global, also with "All projects" chosen.
+    try writer.interface.writeAll(head ++ "4,\"result\":" ++ item ++ enabled ++ tail);
+    page.chosen("/opt/plugins/claude-subscription");
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    const install = (try reader.interface.takeDelimiter('\n')).?;
+    try testing.expect(std.mem.find(u8, install, "\"action\":\"install\"") != null);
+    try testing.expect(std.mem.find(u8, install, "\"scope\":\"global\"") == null);
+    _ = try t.settle(ctx, &app);
+
+    // "This project", the last segment: the disable is the project's.
+    try t.click(.{
+        .x = scope_box.x + scope_box.width - 2,
+        .y = scope_box.y + scope_box.height / 2,
+    });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(.project, page.scope);
+    try writer.interface.writeAll(head ++ "5,\"result\":" ++ item ++ trusted ++ tail);
+    try t.click_tag(ctx, "plugin_enable");
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    const disable = (try reader.interface.takeDelimiter('\n')).?;
+    try testing.expect(std.mem.find(u8, disable, "\"action\":\"disable\"") != null);
+    try testing.expect(std.mem.find(u8, disable, "\"scope\":\"global\"") == null);
+}
+
 test "link: a host that does not list project/sessions or settings/read gets neither; a new session is listed" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

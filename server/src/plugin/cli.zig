@@ -1,6 +1,7 @@
-//! `ymir-server plugin ACTION [ARG...] [--root DIR] [--state DIR]`: the user's plugin controls
-//! for one working tree (host.zig). `--root` is the working tree (default: the current folder);
-//! `--state` the state root (default: YMIR_STATE_DIR, else the user's).
+//! `ymir-server plugin ACTION [ARG...] [--root DIR] [--state DIR] [--global]`: the user's plugin
+//! controls for one working tree (host.zig). `--root` is the working tree (default: the current
+//! folder); `--state` the state root (default: YMIR_STATE_DIR, else the user's). `--global` makes
+//! a trust, enable or disable for every working tree (consent.zig).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -10,7 +11,7 @@ const consent = @import("consent.zig");
 
 const USAGE =
     \\usage: ymir-server plugin install DIR [--root DIR] [--state DIR]
-    \\       ymir-server plugin trust|enable|disable ID [--root DIR] [--state DIR]
+    \\       ymir-server plugin trust|enable|disable ID [--root DIR] [--state DIR] [--global]
     \\       ymir-server plugin config ID JSON [--root DIR] [--state DIR]
     \\       ymir-server plugin inspect [--root DIR] [--state DIR]
     \\
@@ -18,6 +19,8 @@ const USAGE =
 
 const Action = enum { install, trust, enable, disable, config, inspect };
 const Flag = enum { @"--root", @"--state" };
+/// The flags with no value.
+const Switch = enum { @"--global" };
 /// The most positional arguments: `config ID JSON`.
 const POSITIONAL_MAX = 3;
 
@@ -26,6 +29,7 @@ const Options = struct {
     action: Action,
     root: []const u8,
     state: ?[]const u8,
+    scope: consent.Scope,
 };
 
 pub const ParseError = Writer.Error;
@@ -35,8 +39,15 @@ pub fn parse(args: []const []const u8, err: *Writer) ParseError!?Options {
     var count: usize = 0;
     var root_flag: []const u8 = ".";
     var state_flag: ?[]const u8 = null;
+    var scope: consent.Scope = .project;
     var at: usize = 0;
     while (at < args.len) : (at += 1) {
+        if (std.meta.stringToEnum(Switch, args[at])) |flag| {
+            switch (flag) {
+                .@"--global" => scope = .global,
+            }
+            continue;
+        }
         if (std.meta.stringToEnum(Flag, args[at])) |flag| {
             if (at + 1 == args.len) return usage(err, "a flag needs a value");
             at += 1;
@@ -61,7 +72,19 @@ pub fn parse(args: []const []const u8, err: *Writer) ParseError!?Options {
         .config => 3,
     };
     if (count != wanted) return usage(err, "wrong number of arguments");
-    return .{ .positional = positional, .action = action, .root = root_flag, .state = state_flag };
+    switch (action) {
+        .trust, .enable, .disable => {},
+        .install, .config, .inspect => if (scope == .global) {
+            return usage(err, "--global goes with trust, enable or disable");
+        },
+    }
+    return .{
+        .positional = positional,
+        .action = action,
+        .root = root_flag,
+        .state = state_flag,
+        .scope = scope,
+    };
 }
 
 /// Exit 0 when done, 1 when refused, 2 on a usage error.
@@ -99,9 +122,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
     var refused: Host.Diagnostics = .{};
     const result = switch (action) {
         .install => host.install(arena, positional[1], &refused),
-        .trust => host.set(arena, positional[1], .trust, &refused),
-        .enable => host.set(arena, positional[1], .enable, &refused),
-        .disable => host.set(arena, positional[1], .disable, &refused),
+        .trust => host.set_in(arena, positional[1], .trust, options.scope, &refused),
+        .enable => host.set_in(arena, positional[1], .enable, options.scope, &refused),
+        .disable => host.set_in(arena, positional[1], .disable, options.scope, &refused),
         .config => host.configure(arena, positional[1], positional[2], &refused),
         .inspect => {
             try out.print("{s}\n", .{try host.inspect(arena)});
@@ -125,6 +148,31 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
 fn usage(err: *Writer, why: []const u8) ParseError!?Options {
     try err.print("plugin: {s}\n" ++ USAGE, .{why});
     return null;
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin flags: --global sets the global scope of trust, enable and disable only" {
+    var buffer: [512]u8 = undefined;
+    var err: Writer = .fixed(&buffer);
+    const global = (try parse(&.{ "enable", "demo", "--global" }, &err)).?;
+    try std.testing.expectEqual(consent.Scope.global, global.scope);
+    try std.testing.expectEqual(Action.enable, global.action);
+    const project = (try parse(&.{ "disable", "demo" }, &err)).?;
+    try std.testing.expectEqual(consent.Scope.project, project.scope);
+    try std.testing.expectEqual(null, try parse(&.{ "--global", "install", "/x" }, &err));
+    try std.testing.expect(
+        std.mem.find(u8, err.buffered(), "--global goes with trust, enable or disable") != null,
+    );
+    var config_buffer: [512]u8 = undefined;
+    var config_err: Writer = .fixed(&config_buffer);
+    const config = try parse(&.{ "config", "demo", "{}", "--global" }, &config_err);
+    try std.testing.expectEqual(null, config);
+    try std.testing.expect(std.mem.find(u8, config_err.buffered(), "--global goes with") != null);
+    var inspect_buffer: [512]u8 = undefined;
+    var inspect_err: Writer = .fixed(&inspect_buffer);
+    try std.testing.expectEqual(null, try parse(&.{ "inspect", "--global" }, &inspect_err));
+    try std.testing.expect(std.mem.find(u8, inspect_err.buffered(), "--global goes with") != null);
 }
 
 test "plugin flags: parse names its error set" {

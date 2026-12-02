@@ -195,6 +195,7 @@ test {
     _ = wire.scan;
     _ = @import("host/host_test.zig");
     _ = host.host;
+    _ = host.host.plugin_settings;
     _ = host.session_index;
     _ = host.serve;
     _ = host.work;

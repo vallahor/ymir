@@ -1557,12 +1557,16 @@ pub const XProviderSigninResult = struct {
 /// The user's plugin controls of `ymir-server plugin` (plugin/cli.zig): `install` copies a
 /// package folder; `trust`, `enable` and `disable` change the consent of an installed plugin.
 pub const XPluginAction = enum { install, trust, enable, disable };
+/// Where a trust, enable or disable holds: the project's working tree, or every working tree.
+pub const XPluginScope = enum { project, global };
 
 pub const XPluginSetParams = struct {
     session: []const u8,
     action: XPluginAction,
     /// The package folder (an absolute path) for `install`, else the plugin id.
     plugin: []const u8,
+    /// `install` has no scope.
+    scope: XPluginScope = .project,
 };
 
 pub const XProviderKeyParams = struct {

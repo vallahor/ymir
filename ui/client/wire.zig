@@ -1265,6 +1265,9 @@ pub const PluginsParams = struct {
 /// The user's plugin controls of `ymir-server plugin`.
 pub const PluginAction = enum { install, trust, enable, disable };
 
+/// Where a trust, enable or disable holds: the project's working tree, or every working tree.
+pub const PluginScope = enum { project, global };
+
 pub const PluginSetParams = struct {
     session: []const u8,
     action: PluginAction,
@@ -1272,6 +1275,7 @@ pub const PluginSetParams = struct {
     plugin: []const u8,
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
+    scope: PluginScope = .project,
 };
 
 pub const PluginRuntime = enum { lua, native };

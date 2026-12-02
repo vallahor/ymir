@@ -102,6 +102,8 @@ pub const Found = struct {
     location: Location = .flat,
     /// The fingerprint of the content; null when it was not read.
     fingerprint: ?Fingerprint = null,
+    /// The consent row in force (consent.effective); null: none.
+    scope: ?consent.Scope = null,
     /// Why the package cannot load ("" for none).
     @"error": []const u8 = "",
 
@@ -397,9 +399,23 @@ pub fn set(
     change: Change,
     diagnostics: ?*Diagnostics,
 ) (ChangeError || Allocator.Error)!void {
+    return host.set_in(scratch, id, change, .project, diagnostics);
+}
+
+/// `set` in `scope`: `.global` changes the row of every root (consent.zig), `.project` the row
+/// of this root, which wins over the global row. Enable needs the trust of the current content
+/// in the same row.
+pub fn set_in(
+    host: *Host,
+    scratch: Allocator,
+    id: []const u8,
+    change: Change,
+    scope: consent.Scope,
+    diagnostics: ?*Diagnostics,
+) (ChangeError || Allocator.Error)!void {
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
-    return host.policy_change(scratch, id, .{ .flag = change }, diagnostics);
+    return host.policy_change(scratch, id, .{ .flag = change }, scope, diagnostics);
 }
 
 /// Sets the configuration object of `id` for this root; the next reload passes it.
@@ -413,7 +429,7 @@ pub fn configure(
     if (!try consent.valid_config(scratch, config)) return error.ConfigInvalid;
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
-    return host.policy_change(scratch, id, .{ .config = config }, diagnostics);
+    return host.policy_change(scratch, id, .{ .config = config }, .project, diagnostics);
 }
 
 const Edit = union(enum) { flag: Change, config: []const u8 };
@@ -423,9 +439,14 @@ fn policy_change(
     scratch: Allocator,
     id: []const u8,
     edit: Edit,
+    scope: consent.Scope,
     diagnostics: ?*Diagnostics,
 ) (ChangeError || Allocator.Error)!void {
     if (!manifest_module.valid_id(id)) return error.IdInvalid;
+    const key = switch (scope) {
+        .project => host.root,
+        .global => consent.GLOBAL_ROOT,
+    };
     var refusal: store.Refusal = .{};
     var db = consent.open_store(host.store_path, &refusal) catch |err|
         return refuse(ChangeError, diagnostics, .{ .cause = @errorName(err) }, error.StoreOpen);
@@ -433,7 +454,13 @@ fn policy_change(
     db.begin_immediate() catch return error.StoreBusy;
     var committed = false;
     defer if (!committed) db.rollback();
-    var policy = consent.read(scratch, db, host.root, id) catch return error.StoreRead;
+    var policy = switch (scope) {
+        // A first row of this root starts from the global row: a project disable keeps the
+        // trust and the configuration, so a later project enable needs no new trust.
+        .project => (consent.effective(scratch, db, host.root, id) catch
+            return error.StoreRead).policy,
+        .global => consent.read(scratch, db, key, id) catch return error.StoreRead,
+    };
     switch (edit) {
         .config => |config| policy.config = config,
         .flag => |change| switch (change) {
@@ -457,10 +484,12 @@ fn policy_change(
             },
         },
     }
-    consent.write(scratch, db, host.root, id, policy) catch return error.ConsentWrite;
+    consent.write(scratch, db, key, id, policy) catch return error.ConsentWrite;
+    // A global disable does not reach a root whose own row still enables the plugin.
+    const after = consent.effective(scratch, db, host.root, id) catch return error.StoreRead;
     db.commit() catch return error.ConsentCommit;
     committed = true;
-    if (edit == .flag and edit.flag == .disable) {
+    if (edit == .flag and edit.flag == .disable and !after.policy.enabled) {
         if (host.active_index(id)) |index| host.revoked.set(index);
     }
 }
@@ -506,7 +535,7 @@ fn scan(host: *Host, arena: Allocator, purpose: Purpose) Allocator.Error![]Found
     } else |_| {}
     defer if (db) |*open| open.close();
     for (ids.items, found) |id, *slot| {
-        var policy: ?consent.Policy = null;
+        var policy: ?consent.Effective = null;
         switch (purpose) {
             .inspect => {},
             .reload => {
@@ -514,11 +543,11 @@ fn scan(host: *Host, arena: Allocator, purpose: Purpose) Allocator.Error![]Found
                 slot.* = .{ .id = id };
                 if (store_error.len > 0) continue;
                 const open = db orelse continue;
-                policy = consent.read(arena, open, host.root, id) catch |err| switch (err) {
+                policy = consent.effective(arena, open, host.root, id) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => continue,
                 };
-                if (!policy.?.enabled) continue;
+                if (!policy.?.policy.enabled) continue;
             },
         }
         slot.* = try host.find_at(arena, plugins, native, id);
@@ -529,7 +558,7 @@ fn scan(host: *Host, arena: Allocator, purpose: Purpose) Allocator.Error![]Found
             continue;
         }
         const open = db orelse continue;
-        const read = policy orelse consent.read(arena, open, host.root, id) catch {
+        const read = policy orelse consent.effective(arena, open, host.root, id) catch {
             slot.@"error" = "the plugin consent store cannot be read";
             continue;
         };
@@ -538,9 +567,10 @@ fn scan(host: *Host, arena: Allocator, purpose: Purpose) Allocator.Error![]Found
             continue;
         };
         slot.fingerprint = print;
-        slot.trusted = std.mem.eql(u8, read.trusted, &print);
-        slot.enabled = read.enabled;
-        slot.config = read.config;
+        slot.trusted = std.mem.eql(u8, read.policy.trusted, &print);
+        slot.enabled = read.policy.enabled;
+        slot.config = read.policy.config;
+        slot.scope = read.scope;
     }
     return found;
 }
@@ -833,7 +863,8 @@ fn make_pin(
 }
 
 /// The installed plugins and the published set as JSON:
-/// `{"generation":N,"plugins":[{id,version,runtime,roles,trusted,enabled,active,error}]}`.
+/// `{"generation":N,"plugins":[{id,version,runtime,roles,trusted,enabled,active,error,
+/// scope}]}`; `scope` names the consent row in force (`project`, `global` or null).
 /// Runs no plugin code.
 pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
     host.mutex.lockUncancelable(host.io);
@@ -848,6 +879,7 @@ pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
         enabled: bool,
         active: bool,
         @"error": []const u8,
+        scope: ?consent.Scope,
     };
     const items = try arena.alloc(Item, found.len);
     for (found, items) |item, *out| out.* = .{
@@ -859,6 +891,7 @@ pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
         .enabled = item.enabled,
         .active = item.active,
         .@"error" = item.@"error",
+        .scope = item.scope,
     };
     return std.json.Stringify.valueAlloc(arena, .{
         .generation = host.registry.generation,
@@ -1845,6 +1878,237 @@ test "plugin host: consent is kept for each working-tree root" {
     defer other.deinit();
     try other.reload(fixture.arena(), null);
     try testing.expectEqual(@as(usize, 0), other.tool_entries().len);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: a global trust and enable load the plugin in every root" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    try host.reload(arena, null);
+    try testing.expectEqual(2, host.tool_entries().len);
+    var other = try fixture.host("/q");
+    defer other.deinit();
+    try other.reload(arena, null);
+    try testing.expectEqual(2, other.tool_entries().len);
+    const report = try other.inspect(arena);
+    try testing.expect(std.mem.find(u8, report, "\"trusted\":true,\"enabled\":true," ++
+        "\"active\":true,\"error\":\"\",\"scope\":\"global\"") != null);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: a project disable beats a global enable and keeps the trust" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    var other = try fixture.host("/q");
+    defer other.deinit();
+    try other.reload(arena, null);
+    try other.set(arena, "demo", .disable, null);
+    // The active plugin of that root stops at once; the other root keeps it.
+    const stopped = try other.call_tool(arena, "plugin__demo__greet", "{}", .{});
+    try testing.expectEqualStrings("plugin tool is not active", stopped.text);
+    try other.reload(arena, null);
+    try testing.expectEqual(0, other.tool_entries().len);
+    try testing.expect(std.mem.find(u8, try other.inspect(arena), "\"trusted\":true," ++
+        "\"enabled\":false,\"active\":false,\"error\":\"\",\"scope\":\"project\"") != null);
+    try host.reload(arena, null);
+    try testing.expectEqual(2, host.tool_entries().len);
+    // The project row kept the global trust: a project enable needs no new trust.
+    try other.set(arena, "demo", .enable, null);
+    try other.reload(arena, null);
+    try testing.expectEqual(2, other.tool_entries().len);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: a global disable leaves a root whose own row enables the plugin" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    try host.set_in(arena, "demo", .disable, .global, null);
+    const kept = try host.call_tool(arena, "plugin__demo__greet", "{}", .{});
+    try testing.expect(!kept.is_error);
+    var other = try fixture.host("/q");
+    defer other.deinit();
+    try other.reload(arena, null);
+    try testing.expectEqual(0, other.tool_entries().len);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: a global disable stops the active plugin of a root with no own row" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    try host.reload(arena, null);
+    try testing.expectEqual(2, host.tool_entries().len);
+    try host.set_in(arena, "demo", .disable, .global, null);
+    const stopped = try host.call_tool(arena, "plugin__demo__greet", "{}", .{});
+    try testing.expectEqualStrings("plugin tool is not active", stopped.text);
+    try host.reload(arena, null);
+    try testing.expectEqual(0, host.tool_entries().len);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: the first own row copies the global configuration" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    {
+        // No command sets a global configuration; the store can hold one.
+        var refusal: store.Refusal = .{};
+        var db = try consent.open_store(host.store_path, &refusal);
+        defer db.close();
+        var global = try consent.read(arena, db, consent.GLOBAL_ROOT, "demo");
+        global.config = "{\"k\":1}";
+        try consent.write(arena, db, consent.GLOBAL_ROOT, "demo", global);
+    }
+    try host.set(arena, "demo", .disable, null);
+    try host.set(arena, "demo", .enable, null);
+    try host.reload(arena, null);
+    const outcome = try host.call_tool(arena, "plugin__demo__greet", "{}", .{});
+    try testing.expectEqualStrings("{\"text\":\"tool.greet  {\\\"k\\\":1}\"}", outcome.text);
+    try testing.expect(std.mem.find(u8, try host.inspect(arena), "\"scope\":\"project\"") != null);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: a row made by plugin config ignores later global changes" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    try host.configure(arena, "demo", "{\"k\":2}", null);
+    try host.set_in(arena, "demo", .disable, .global, null);
+    try host.reload(arena, null);
+    try testing.expectEqual(2, host.tool_entries().len);
+    const outcome = try host.call_tool(arena, "plugin__demo__greet", "{}", .{});
+    try testing.expectEqualStrings("{\"text\":\"tool.greet  {\\\"k\\\":2}\"}", outcome.text);
+    var other = try fixture.host("/q");
+    defer other.deinit();
+    try other.reload(arena, null);
+    try testing.expectEqual(0, other.tool_entries().len);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: a changed package is trusted in neither scope" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" },
+    );
+    try host.reload(arena, null);
+    try testing.expectEqual(0, host.tool_entries().len);
+    var other = try fixture.host("/q");
+    defer other.deinit();
+    try other.reload(arena, null);
+    try testing.expectEqual(0, other.tool_entries().len);
+    var refused: Diagnostics = .{};
+    try expect_refused(
+        arena,
+        host.set_in(arena, "demo", .enable, .global, &refused),
+        &refused,
+        "needs the trust",
+    );
+    try expect_refused(
+        arena,
+        other.set(arena, "demo", .enable, &refused),
+        &refused,
+        "needs the trust",
+    );
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: an untrusted global row runs nothing" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try host.install(arena, try fixture.path("source"), null);
+    // A project trust is not a global trust: the global enable is refused.
+    try host.set(arena, "demo", .trust, null);
+    var refused: Diagnostics = .{};
+    try expect_refused(
+        arena,
+        host.set_in(arena, "demo", .enable, .global, &refused),
+        &refused,
+        "needs the trust",
+    );
+    // A global row that enables with no trust of this content loads nowhere.
+    {
+        var refusal: store.Refusal = .{};
+        var db = try consent.open_store(host.store_path, &refusal);
+        defer db.close();
+        try consent.write(arena, db, consent.GLOBAL_ROOT, "demo", .{
+            .trusted = "00",
+            .enabled = true,
+        });
+    }
+    var other = try fixture.host("/q");
+    defer other.deinit();
+    try other.reload(arena, null);
+    try testing.expectEqual(0, other.tool_entries().len);
+    try testing.expect(std.mem.find(u8, try other.inspect(arena), "\"trusted\":false," ++
+        "\"enabled\":true,\"active\":false,\"error\":\"\",\"scope\":\"global\"") != null);
 }
 
 test "plugin host: a failed reload keeps the old set and its plugins" {

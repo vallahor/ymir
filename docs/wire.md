@@ -138,7 +138,7 @@ later `initialize` replies.
 | `x-ymir/plugin/inspect` | view | runner | `session` | `{value}` |
 | `x-ymir/plugin/reload` | drive | runner | `session` | `{value}` |
 | `x-ymir/plugin/command` | drive | runner | `session`, `plugin`, `command`, `args` | `{value}` |
-| `x-ymir/plugin/set` | admin | host | `session`, `project` or `root`, `action`, `plugin` | `{value}` |
+| `x-ymir/plugin/set` | admin | host | `session`, `project` or `root`, `action`, `plugin`, `scope` | `{value}` |
 | `x-ymir/payload` | view | runner | `session`, `value` | `{value}` |
 | `x-ymir/backlog/list` | view | runner | `session`, `state`, `id`, `limit` | `{items}` |
 | `x-ymir/backlog/answer` | drive | runner | `session`, `id`, `state`, `answer`, `answer_ref` | `{item}` |
@@ -363,6 +363,11 @@ Notes on the served methods:
   folder `plugin` (an absolute path); `trust`, `enable` and `disable` take the plugin id. A refusal
   is `invalid_params` with the CLI's line (`plugin enable: ...`). The reply is the new list. Test:
   `server/src/host/host_test.zig` "host: pre-session project settings and catalog before create".
+  `scope` (`project`, the default, or `global`) is the CLI's `--global`: a global trust, enable or
+  disable holds for every working tree, and a project's own row wins over it (docs/plugins.md). Each
+  listed plugin has `scope`: `project`, `global`, or null for no consent row. Test:
+  `server/src/host/plugin_settings.zig` "plugin settings: x-ymir/plugin/set takes a scope; with none
+  it is the project".
 - `x-ymir/providers/list` lists the built-in providers: `id`, `name`, `key_env`, `key` (`none`, `shell` or
   `file`: where the key comes from) and `sign_in` (true: it signs in in the browser, with
   `x-ymir/providers/signin`). `env_file` is ymir's env file. Test: `server/src/runner/provider_keys.zig`

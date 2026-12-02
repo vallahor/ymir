@@ -48,6 +48,11 @@ const SANDBOX_OFF_WARN =
 const INSTALL_TITLE = "Install a plugin";
 const INSTALL_NOTE = "Install copies a plugin folder into ymir's plugin folder. " ++
     "It is not trusted and disabled until you trust and enable it.";
+// No reference text: the reference page has no scope (docs/plugins.md, `--global`).
+const SCOPE_TITLE = "Trust and enable for";
+const SCOPE_NOTE = "All projects holds for every working tree; " ++
+    "a project's own choice wins over it.";
+const SCOPE_LABELS = [_][]const u8{ "All projects", "This project" };
 
 comptime {
     std.debug.assert(VERSION_BYTES_MAX + ERROR_BYTES_MAX + 64 <= DESCRIPTION_BYTES_MAX);
@@ -134,6 +139,8 @@ pub const Plugins = struct {
     /// Plugin id currently awaiting confirmation to disable its sandbox.
     confirm_bytes: [ID_BYTES_MAX]u8 = undefined,
     confirm_len: u8 = 0,
+    /// The scope of the next trust, enable or disable: "This project" or "All projects".
+    scope: wire.PluginScope = .project,
 
     pub fn confirming_id(plugins: *const Plugins) []const u8 {
         return plugins.confirm_bytes[0..plugins.confirm_len];
@@ -241,6 +248,7 @@ pub fn draw(ctx: *ymui.Context, plugins: *Plugins) Error!void {
     if (plugins.loaded and plugins.count == 0) {
         _ = try ymui.label(ctx, @src(), NONE, .{ .tag = "plugins_none", .color = .muted });
     }
+    try scope_row(ctx, plugins);
     var call: ?Call = null;
     for (plugins.items[0..plugins.count], 0..) |*item, index| {
         const at: u8 = @intCast(index);
@@ -258,6 +266,27 @@ pub fn draw(ctx: *ymui.Context, plugins: *Plugins) Error!void {
     }
     if (plugins.asked) return;
     plugins.ask(call orelse return);
+    ctx.refresh(@src());
+}
+
+/// "All projects" or "This project": the scope of the next trust, enable or disable.
+fn scope_row(ctx: *ymui.Context, plugins: *Plugins) Error!void {
+    _ = try controls.settings_row_begin(ctx, @src(), .{
+        .title = SCOPE_TITLE,
+        .description = SCOPE_NOTE,
+    });
+    defer controls.settings_row_end(ctx);
+    var chosen: u32 = switch (plugins.scope) {
+        .global => 0,
+        .project => 1,
+    };
+    const changed = try ymui.segmented(ctx, @src(), &SCOPE_LABELS, &chosen, .{
+        .tag = "plugins_scope",
+        .accessible_label = SCOPE_TITLE,
+        .disabled = plugins.asked,
+    });
+    if (!changed) return;
+    plugins.scope = if (chosen == 0) .global else .project;
     ctx.refresh(@src());
 }
 
