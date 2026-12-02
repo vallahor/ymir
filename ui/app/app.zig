@@ -3503,9 +3503,10 @@ pub const App = struct {
     /// A worker's view: its bar and its own timeline, read only. A worker not read yet, or one
     /// with no rows, names why (src/gui/app_layout.odin:960-963).
     fn draw_worker(app: *App, ctx: *Context, tab: u32, center: Center) Error!void {
-        if (!app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
         // Back closes an unpinned tab: the rest of this frame must not read its index.
-        if (app.workers.active != tab) return;
+        const active = app.workers.active;
+        if (!app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
+        if (app.workers.active != active) return;
         if (center.timeline_lines > 0) {
             var buffer: [worker_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
             const shown = app.worker_shown(tab);
@@ -3532,7 +3533,7 @@ pub const App = struct {
             );
         }
         if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
-        if (app.workers.active != tab) return;
+        if (app.workers.active != active) return;
         try app.draw_worker_plan_popup(ctx, tab);
     }
 
@@ -3990,7 +3991,7 @@ pub const App = struct {
             .plan => try app.draw_plan_body(ctx, rect.width),
             .worker => {
                 if (app.active_worker_tab() orelse
-                    (if (app.workers.count > 0) @as(?u32, 0) else null)) |tab|
+                    (if (app.workers.open_count > 0) @as(?u32, 0) else null)) |tab|
                 {
                     var pane = center;
                     pane.width = rect.width;
