@@ -519,6 +519,8 @@ pub const UserData = struct {
     fill_override: ?Rgba = null,
     ink_override: ?Rgba = null,
     border_override: ?Rgba = null,
+    /// A dashed border: the on and off lengths along its outline, in the frame's unit.
+    border_dash: ?Dash = null,
     shine: ?Sweep = null,
     image: ?ImageLayout = null,
     contents: Span = .empty,
@@ -597,7 +599,7 @@ pub const Command = struct {
             join_radius: f32 = 0,
             flush_left: f32 = 0,
         },
-        border: struct { color: Rgba, width: Sides, radius: f32 = 0 },
+        border: struct { color: Rgba, width: Sides, radius: f32 = 0, dash: ?Dash = null },
         text: struct { text: Span, color: Rgba, ink_slot: ?InkSlot = null },
         image: Image,
         scissor_start: struct { horizontal: bool, vertical: bool },

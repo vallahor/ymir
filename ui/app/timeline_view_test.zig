@@ -1243,6 +1243,17 @@ test "user bubble: a sent context block hides; its markers show as chips with th
     try testing.expect(std.mem.find(u8, try broken.record(), "Attached context") != null);
 }
 
+// reference: src/gui/app_layout.odin:583-587 (an inline "[Image #n]" is a chip in the bubble
+// text, not a chip over it)
+test "user bubble: an inline image marker draws an image chip in the text" {
+    var inline_marker = try user_images_frame("see [Image #1]", 1);
+    defer inline_marker.deinit();
+    const shown = try inline_marker.record();
+    try testing.expect(inline_marker.ctx.find_tag("message_image_chip") != null);
+    try testing.expect(std.mem.find(u8, shown, "\"Image 1\"") != null);
+    try testing.expect(std.mem.find(u8, shown, "[Image #1]") == null);
+}
+
 // reference: src/gui/app_layout.odin:583-587 (the chips over the bubble, only when the text has
 // no inline "[Image #n]" chip) and :1138-1152 (right to left, an image icon, "image" / "image %d")
 test "user bubble: image chips show over the bubble only without an inline image marker" {
