@@ -164,6 +164,15 @@ test "plugin flags: --global sets the global scope of trust, enable and disable 
     try std.testing.expect(
         std.mem.find(u8, err.buffered(), "--global goes with trust, enable or disable") != null,
     );
+    var config_buffer: [512]u8 = undefined;
+    var config_err: Writer = .fixed(&config_buffer);
+    const config = try parse(&.{ "config", "demo", "{}", "--global" }, &config_err);
+    try std.testing.expectEqual(null, config);
+    try std.testing.expect(std.mem.find(u8, config_err.buffered(), "--global goes with") != null);
+    var inspect_buffer: [512]u8 = undefined;
+    var inspect_err: Writer = .fixed(&inspect_buffer);
+    try std.testing.expectEqual(null, try parse(&.{ "inspect", "--global" }, &inspect_err));
+    try std.testing.expect(std.mem.find(u8, inspect_err.buffered(), "--global goes with") != null);
 }
 
 test "plugin flags: parse names its error set" {

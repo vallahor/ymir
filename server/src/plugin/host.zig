@@ -1960,6 +1960,83 @@ test "plugin host: a global disable leaves a root whose own row enables the plug
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
 // a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: a global disable stops the active plugin of a root with no own row" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    try host.reload(arena, null);
+    try testing.expectEqual(2, host.tool_entries().len);
+    try host.set_in(arena, "demo", .disable, .global, null);
+    const stopped = try host.call_tool(arena, "plugin__demo__greet", "{}", .{});
+    try testing.expectEqualStrings("plugin tool is not active", stopped.text);
+    try host.reload(arena, null);
+    try testing.expectEqual(0, host.tool_entries().len);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: the first own row copies the global configuration" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    {
+        // No command sets a global configuration; the store can hold one.
+        var refusal: store.Refusal = .{};
+        var db = try consent.open_store(host.store_path, &refusal);
+        defer db.close();
+        var global = try consent.read(arena, db, consent.GLOBAL_ROOT, "demo");
+        global.config = "{\"k\":1}";
+        try consent.write(arena, db, consent.GLOBAL_ROOT, "demo", global);
+    }
+    try host.set(arena, "demo", .disable, null);
+    try host.set(arena, "demo", .enable, null);
+    try host.reload(arena, null);
+    const outcome = try host.call_tool(arena, "plugin__demo__greet", "{}", .{});
+    try testing.expectEqualStrings("{\"text\":\"tool.greet  {\\\"k\\\":1}\"}", outcome.text);
+    try testing.expect(std.mem.find(u8, try host.inspect(arena), "\"scope\":\"project\"") != null);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin host: a row made by plugin config ignores later global changes" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set_in(arena, "demo", .trust, .global, null);
+    try host.set_in(arena, "demo", .enable, .global, null);
+    try host.configure(arena, "demo", "{\"k\":2}", null);
+    try host.set_in(arena, "demo", .disable, .global, null);
+    try host.reload(arena, null);
+    try testing.expectEqual(2, host.tool_entries().len);
+    const outcome = try host.call_tool(arena, "plugin__demo__greet", "{}", .{});
+    try testing.expectEqualStrings("{\"text\":\"tool.greet  {\\\"k\\\":2}\"}", outcome.text);
+    var other = try fixture.host("/q");
+    defer other.deinit();
+    try other.reload(arena, null);
+    try testing.expectEqual(0, other.tool_entries().len);
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
 test "plugin host: a changed package is trusted in neither scope" {
     try skip_on_windows();
     var fixture: Fixture = undefined;

@@ -96,8 +96,9 @@ and its `ymir.json` texts and the strings in them are at most 65 MiB, not 1 MiB.
      it, and enable needs the trust of the current content.
    - `ymir-server plugin disable ID` stops the plugin's calls at once; `ymir-server plugin config ID JSON` sets the
      configuration object each call gets; `ymir-server plugin inspect` lists the packages and their consent.
-   - The consent lives in the user's `<state>/plugins.db`, one row per working-tree root and plugin id. A linked
-     worktree needs its own consent; files in a repository cannot grant it.
+   - The consent lives in the user's `<state>/plugins.db`, one row per working-tree root and plugin id, and one
+     global row per plugin id. A linked worktree with no row of its own uses the global row; without a global row
+     it needs its own consent. Files in a repository cannot grant it.
    - `--global` on `trust`, `enable` and `disable` changes the global row: it holds for every working tree
      (`server/src/plugin/consent.zig:effective`). The rules:
      - A row of the working tree wins over the global row; with no row of its own, a working tree uses the global
