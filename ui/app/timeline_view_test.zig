@@ -2670,6 +2670,38 @@ test "timeline view: finished turn fold shows Show Work, keeps retained replies,
     try testing.expect(std.mem.find(u8, expanded, "Checking files.") != null);
 }
 
+// reference: src/agent/fold.odin:47-62 (folds_into: a running turn is never folded; the
+// fold comes when the run ends, with no new item)
+test "timeline view: a live turn folds when turn.completed ends it" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},
+        \\"turn":{"id":"t1","status":"running"},"items":[
+        \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\"data":{"text":"Ship it"}},
+        \\{"id":"a0","turn":"t1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Checking files."}},
+        \\{"id":"w1","turn":"t1","kind":"tool_call","status":"completed",
+        \\"data":{"tool":"edit","args":{"path":"src/a.zig"}}},
+        \\{"id":"a1","turn":"t1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"All done."}}]}
+    , .{ .ignore_unknown_fields = true });
+    try f.timeline.load(arena, snap);
+    const live = try f.record();
+    // The live turn shows its tool group row, not the turn fold row.
+    try testing.expect(std.mem.find(u8, live, "\"Show Work\"") == null);
+    try testing.expect(std.mem.find(u8, live, "Checking files.") != null);
+    try apply(&f.timeline, arena,
+        \\{"seq":2,"session":"s","type":"turn.completed","data":{"turn":"t1","status":"completed"}}
+    );
+    const ended = try f.record();
+    try testing.expect(std.mem.find(u8, ended, "\"Show Work\"") != null);
+    try testing.expect(std.mem.find(u8, ended, "Checking files.") == null);
+    try testing.expect(std.mem.find(u8, ended, "All done.") != null);
+}
+
 // reference: turn fold rule apps/web/src/components/chat/MessagesTimeline.logic.test.ts:3146
 // no reference test: user-approved difference from a0301b53d (turn fold rule)
 test "timeline view: blank-only settled turn renders (empty response)" {

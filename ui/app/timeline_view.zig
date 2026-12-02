@@ -1274,7 +1274,8 @@ pub const View = struct {
         const old_count: u32 = @intCast(view.rows.items.len);
         // A new row or the end of the run can end the turn of the last row: its card shows.
         const busy = timeline.busy();
-        if (old_count > 0 and (count > old_count or busy != view.built_busy)) {
+        const busy_changed = busy != view.built_busy;
+        if (old_count > 0 and (count > old_count or busy_changed)) {
             view.check_from = @min(view.check_from, old_count - 1);
         }
         view.built_busy = busy;
@@ -1283,11 +1284,12 @@ pub const View = struct {
         try view.line_starts.resize(gpa, @as(usize, count) + 1);
         view.line_starts.items[0] = 0;
         view.starts_valid = @min(view.starts_valid, old_count);
-        const folds_dirty = count != old_count or busy != view.built_busy or
+        // The end of a run folds its turn with no new row (src/agent/fold.odin:47-62).
+        const folds_dirty = count != old_count or busy_changed or
             view.starts_valid < count or changes == null;
         if (folds_dirty) {
             turn_fold.compute(timeline, busy, true, &view.turn_folds_open, view.folds.items);
-            if (busy != view.built_busy or count != old_count) view.starts_valid = 0;
+            if (busy_changed or count != old_count) view.starts_valid = 0;
         }
         if (changes) |found| {
             var rows = found;
