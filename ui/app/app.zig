@@ -5790,6 +5790,8 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     if ((pane == .timeline or pane == .diff_view) and letter_c and key.mods.is_command()) {
         return .copy;
     }
+    // Cmd+Down goes to the end as End does; in the composer it stays the text input's key.
+    if (pane == .timeline and key.code == .down and key.mods.is_command()) return .follow;
     if (!key.mods.is_none()) return null;
     if (key.code == .tab) return .switch_pane;
     if (pane == .composer or pane == .diff_view) return null;
