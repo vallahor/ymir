@@ -405,9 +405,7 @@ pub fn build(b: *std.Build) void {
         pty,
         fff_install,
     );
-    // A ReleaseFast ymir.exe crashes on Windows in std's ParkingMutex
-    // (.ymir/local/runs/yw_57be6cc4a13956f0/std-parking-mutex.md); a tester release can take a
-    // Debug GUI with a ReleaseFast server until a workaround lands.
+    // A tester release can take a Debug GUI (std's safety checks) with a ReleaseFast server.
     const gui_debug = b.option(bool, "release_gui_debug", "Release: build ymir.exe in Debug " ++
         "(the zip name ends in -debug)") orelse false;
     add_release(b, target, optimize, version, exe, gui_exe, gui_debug);
@@ -525,6 +523,8 @@ fn add_release(
         // takes MIT. Ghostty's licence covers the package's build files.
         .{ wuffs.path("LICENSE-MIT"), "licenses/wuffs-LICENSE-MIT" },
         .{ ghostty.path("LICENSE"), "licenses/ghostty-LICENSE" },
+        // ymir.exe links a patched Io/Threaded.zig of Zig's std (shared/io_threaded.zig).
+        .{ b.path("licenses/zig-LICENSE"), "licenses/zig-LICENSE" },
     };
     for (top) |file| {
         const source, const sub_path = file;
@@ -1062,6 +1062,12 @@ fn add_gui(
     // (ui/app/Rebuild.zig; YMIR_SRC overrides it).
     const gui_build_options = b.addOptions();
     gui_build_options.addOptionPathUntracked("source_root", b.path("."));
+    const io_threaded = io_threaded_module(b, target, optimize);
+    // Its test runs only on Windows: elsewhere it skips.
+    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = io_threaded,
+        .filters = test_filters,
+    })).step);
     const main_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("ui/gui/main.zig"),
         .target = target,
@@ -1078,6 +1084,7 @@ fn add_gui(
             .{ .name = "oneshot", .module = oneshot },
             .{ .name = "sdl", .module = sdl },
             .{ .name = "gui_build_options", .module = gui_build_options.createModule() },
+            .{ .name = "io_threaded", .module = io_threaded },
         },
     };
     var terminal_options = main_options;
@@ -1305,6 +1312,38 @@ fn install_gui(
 
 /// The GUI's fonts, from their packages (build.zig.zon), as a module of embedded files:
 /// `@embedFile` reads only inside a module's own folder, so the files go next to its root.
+/// shared/io_threaded.zig, with std's Io/Threaded.zig patched for Windows thread parking by
+/// tools/threaded_patch.zig (from the std of the zig that runs the build) as `threaded_windows`.
+fn io_threaded_module(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const patch = b.addExecutable(.{
+        .name = "threaded-patch",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/threaded_patch.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run = b.addRunArtifact(patch);
+    run.addArg(b.graph.zig_exe);
+    const threaded = b.createModule(.{
+        .root_source_file = run.addOutputFileArg("Threaded.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    return b.createModule(.{
+        .root_source_file = b.path("shared/io_threaded.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "threaded_windows", .module = threaded }},
+    });
+}
+
 fn fonts_module(
     b: *std.Build,
     sans: *std.Build.Dependency,
