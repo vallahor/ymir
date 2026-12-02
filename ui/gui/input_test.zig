@@ -270,3 +270,43 @@ test "gui input: the window events tell the window what to do and append nothing
     _ = try feed(&list, blank(c.SDL_EVENT_WINDOW_FOCUS_LOST), .{});
     try std.testing.expectEqual(.focus_lost, list.events.items[0].data);
 }
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "gui input: each event goes to the window of its window id" {
+    const MAIN: c.SDL_WindowID = 3;
+    const floats = [_]c.SDL_WindowID{ 0, 9, 0, 12 };
+    var press = key(c.SDLK_A, c.SDL_KMOD_NONE);
+    press.key.windowID = 12;
+    try std.testing.expectEqual(input.Route{ .float = 3 }, input.route(&press, MAIN, &floats));
+    press.key.windowID = MAIN;
+    try std.testing.expectEqual(input.Route.main, input.route(&press, MAIN, &floats));
+    var typed = blank(c.SDL_EVENT_TEXT_INPUT);
+    typed.text.windowID = 9;
+    try std.testing.expectEqual(input.Route{ .float = 1 }, input.route(&typed, MAIN, &floats));
+    var click = blank(c.SDL_EVENT_MOUSE_BUTTON_DOWN);
+    click.button.windowID = 9;
+    try std.testing.expectEqual(input.Route{ .float = 1 }, input.route(&click, MAIN, &floats));
+    var motion = blank(c.SDL_EVENT_MOUSE_MOTION);
+    motion.motion.windowID = MAIN;
+    try std.testing.expectEqual(input.Route.main, input.route(&motion, MAIN, &floats));
+    var wheel = blank(c.SDL_EVENT_MOUSE_WHEEL);
+    wheel.wheel.windowID = 12;
+    try std.testing.expectEqual(input.Route{ .float = 3 }, input.route(&wheel, MAIN, &floats));
+    var focus = blank(c.SDL_EVENT_WINDOW_FOCUS_GAINED);
+    focus.window.windowID = 9;
+    try std.testing.expectEqual(input.Route{ .float = 1 }, input.route(&focus, MAIN, &floats));
+    var close = blank(c.SDL_EVENT_WINDOW_CLOSE_REQUESTED);
+    close.window.windowID = 12;
+    try std.testing.expectEqual(input.Route{ .float = 3 }, input.route(&close, MAIN, &floats));
+    var dropped = blank(c.SDL_EVENT_DROP_FILE);
+    dropped.drop.windowID = 9;
+    try std.testing.expectEqual(input.Route{ .float = 1 }, input.route(&dropped, MAIN, &floats));
+    // An event of no window (quit, a wake) is the main window's.
+    const quit = blank(c.SDL_EVENT_QUIT);
+    try std.testing.expectEqual(input.Route.main, input.route(&quit, MAIN, &floats));
+    // A window that closed already: its late events go nowhere.
+    var late = blank(c.SDL_EVENT_MOUSE_MOTION);
+    late.motion.windowID = 40;
+    try std.testing.expectEqual(input.Route.none, input.route(&late, MAIN, &floats));
+}
