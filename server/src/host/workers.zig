@@ -931,13 +931,15 @@ pub fn serve_set_model(
 ) void {
     const model_text = host.string_member(h, params, "model");
     const thinking_text = host.string_member(h, params, "thinking");
-    if (model_text == null and thinking_text == null) {
-        // no reference text: the reference picker sends nothing when nothing changed.
-        return host.reply_error(h, ref, id, .invalid_params, "model, thinking: one or both");
-    }
+    // reference: src/worker_host/set_model.odin:50, :115 (missing model with no thinking falls
+    // through the model_parse("") check and refuses with `bad model "": use provider/id`).
+    const effective_model: ?[]const u8 = if (model_text == null and thinking_text == null)
+        ""
+    else
+        model_text;
     var text_buffer: [requests.MODEL_BYTES_MAX + 64]u8 = undefined;
     var change: Scheduler.ModelChange = .{ .model = "", .thinking = null };
-    if (model_text) |text| {
+    if (effective_model) |text| {
         const base = std.mem.trim(u8, text, " \t\r\n");
         if (!requests.valid_model(base)) {
             const why = std.mem.print(

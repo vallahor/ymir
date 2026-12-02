@@ -1346,6 +1346,78 @@ test "link: a worker's model pick calls workers/set_model and toasts the change"
     );
 }
 
+// reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu: "Change model…" on a Ymir worker row)
+// and src/gui/app_worker_model.odin:53 (worker_model_open: palette picks for that worker).
+test "link: clicking Change model on a worker menu sends workers/set_model" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-model-click-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"workers/set_model");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+
+    try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try app.set_current("root");
+    _ = app.load_workers(&.{.{
+        .session = "yw_run",
+        .state = "running",
+        .name = "Tune the model",
+    }});
+    try app.palette.fill(gpa, .{}, .{ .models = &.{.{
+        .provider = "openai",
+        .id = "gpt-5",
+        .name = "OpenAI GPT",
+    }} }, &.{});
+    _ = try t.settle(ctx, &app);
+
+    // Right-click the Ymir worker row, then click "Change model…" in its context menu.
+    const row_center = try Testing.center_of(ctx, "child_0_0");
+    try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = row_center } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("target_model") != null);
+    try t.click_tag(ctx, "target_model");
+    _ = try t.settle(ctx, &app);
+
+    // Clicking "Change model…" opens the models palette targeting yw_run and asks for a load.
+    try testing.expectEqual(.palette_load, std.meta.activeTag(app.intent));
+    try testing.expectEqual(.models, app.palette.level);
+    app.intent = .none;
+
+    // Pick the first model in the open palette and run the link to send workers/set_model.
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(.set_worker_model, std.meta.activeTag(app.intent));
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const req = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, req, "\"method\":\"workers/set_model\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"model\":\"openai/gpt-5\"") != null);
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expectEqualStrings("yw_run → openai/gpt-5", app.toasts.list[0].text());
+}
+
 // no reference test: Zig GUI link cleanup_request dispatches x-ymir/workers/cleanup
 test "link: cleanup_request dispatches x-ymir/workers/cleanup plan and discard results" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

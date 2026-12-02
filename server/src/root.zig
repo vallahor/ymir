@@ -286,6 +286,7 @@ test {
     _ = @import("codemode/description.zig");
     _ = @import("scout/line_finder.zig");
     _ = @import("syntax/grammars.zig");
+    _ = @import("syntax/licences.zig");
     _ = @import("syntax/tree_finder.zig");
     _ = @import("syntax/installer.zig");
     _ = @import("syntax/census.zig");
