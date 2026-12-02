@@ -1567,6 +1567,54 @@ const HostWatch = struct {
 /// The frame loop of a screen: draw, wait, and draw again only when an event came or a timer
 /// is due. It runs until the window closes, or for `frames_max` frames (a smoke run). A
 /// `report` gets the time, the draws and the atlas use of each frame (`--metrics`).
+/// Live resize: while the user drags a window edge, AppKit runs its own loop inside SDL's event
+/// pump, so `Renderer.wait` returns only when the mouse goes up and the window shows the old
+/// frame stretched. SDL calls event watches from inside that loop and marks those exposes with
+/// data1 = 1 (SDL_events.h, SDL_EVENT_WINDOW_EXPOSED); the watch draws a frame at the new size
+/// there (src/gui/app_live_resize.odin:6). It is registered only for the time of one `wait`.
+pub fn LiveResize(comptime Screen: type) type {
+    return struct {
+        const Live = @This();
+
+        renderer: *Renderer,
+        ctx: *ymui.Context,
+        screen: *Screen,
+        /// True while the watch draws: no frame starts inside that frame.
+        drawing: bool = false,
+
+        pub fn filter(_: *const Live) c.SDL_EventFilter {
+            return &watch;
+        }
+
+        /// `Renderer.wait` with the watch registered.
+        pub fn wait(live: *Live, timeout_ms: ?u32, handles: []const u32) WaitError!Wake {
+            const added = c.SDL_AddEventWatch(live.filter(), live);
+            if (!added) log.warn("live resize watch: {s}", .{std.mem.span(c.SDL_GetError())});
+            defer if (added) c.SDL_RemoveEventWatch(live.filter(), live);
+            return live.renderer.wait(timeout_ms, handles);
+        }
+
+        fn watch(userdata: ?*anyopaque, event: [*c]c.SDL_Event) callconv(.c) bool {
+            const live: *Live = @ptrCast(@alignCast(userdata orelse return true));
+            if (event.*.type != c.SDL_EVENT_WINDOW_EXPOSED) return true;
+            if (event.*.window.data1 != 1 or live.drawing) return true;
+            const r = live.renderer;
+            if (event.*.window.windowID != c.SDL_GetWindowID(r.window)) return true;
+            live.drawing = true;
+            defer live.drawing = false;
+            r.take_scale();
+            r.append_size() catch |err| {
+                log.warn("live resize: {t}", .{err});
+                return true;
+            };
+            _ = r.draw(live.ctx, live.screen, null, .input) catch |err| {
+                log.warn("live resize frame: {t}", .{err});
+            };
+            return true;
+        }
+    };
+}
+
 pub fn run(
     r: *Renderer,
     ctx: *ymui.Context,
