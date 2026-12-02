@@ -871,7 +871,8 @@ test "files view: pixel mode draws Refresh and Copy path icon buttons" {
     try testing.expect(std.mem.find(u8, t.recorded(), "Binary file, 3 KB") != null);
 }
 
-// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:42
+// no reference test: user decision (lesson 164) docs/lessons/decisions/
+// targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:42)
 test "files view: gutter line numbers and active line use Targino LineNr and CursorLineNr" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -927,7 +928,8 @@ test "files view: gutter line numbers and active line use Targino LineNr and Cur
     try testing.expect(found_bg);
 }
 
-// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:249
+// no reference test: user decision (lesson 164) docs/lessons/decisions/
+// targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:249)
 test "files view: drawn colours of lua and zig operators, keyword.operator and delimiters" {
     const testing = std.testing;
     const gpa = testing.allocator;

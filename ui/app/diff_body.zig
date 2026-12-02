@@ -688,7 +688,8 @@ fn stripe(
     ymui.box_end(ctx);
 }
 
-// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:77
+// no reference test: user decision (lesson 164) docs/lessons/decisions/
+// targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:77)
 test "diff body: Targino selection uses Visual bg #2d1524; other themes keep theirs" {
     const testing = std.testing;
     const gpa = testing.allocator;
