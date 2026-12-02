@@ -1407,6 +1407,7 @@ const Runner = struct {
             .cleanup_request,
             .rename_session,
             .refresh_projects,
+            .btw,
             => return .{},
         }
     }
@@ -1600,6 +1601,7 @@ const Runner = struct {
             .remove_skill,
             .inject_skill,
             .more_sessions,
+            .btw,
             => {},
             .load_diff => if (runner.project_patch) |bytes| {
                 const limit = ymir_app.diff_view.FILES_MAX;
