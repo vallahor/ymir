@@ -19,6 +19,7 @@ const workers_db = @import("../workers/db.zig");
 const run_module = @import("../workers/run.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
+const protocol = @import("../wire/protocol.zig");
 const nets = @import("../nets/root.zig");
 const engine = nets.engine;
 const handlers = nets.handlers;
@@ -41,6 +42,24 @@ pub const RingSink = struct {
 
     pub fn ring(self: RingSink, project_index: u32, who: []const u8) void {
         self.ring_fn(self.context, project_index, who);
+    }
+};
+
+/// Broadcasts `x-ymir/net.updated` to subscribed clients when a net run advances.
+pub const UpdatedSink = struct {
+    context: *anyopaque,
+    updated_fn: *const fn (
+        context: *anyopaque,
+        project_index: u32,
+        data: *const protocol.XNetUpdatedData,
+    ) void,
+
+    pub fn notify(
+        self: UpdatedSink,
+        project_index: u32,
+        data: *const protocol.XNetUpdatedData,
+    ) void {
+        self.updated_fn(self.context, project_index, data);
     }
 };
 
@@ -72,6 +91,7 @@ pub const Driver = struct {
     clock: Clock,
     timer_token: Token,
     ring: ?RingSink = null,
+    updated: ?UpdatedSink = null,
     timer_id: ?Loop.TimerId = null,
     armed_deadline_ms: ?i64 = null,
     /// Single-flight guard per net run ID: prevents re-entrant double-driving of the same run.
@@ -231,6 +251,7 @@ pub const Driver = struct {
         const net_name: []const u8 = if (summary) |s| s.name else run.net.name;
 
         const initial_state = run.state;
+        const initial_seq = run.seq;
         var settled_total: u32 = 0;
         var attempted: std.ArrayList(u32) = .empty;
         defer attempted.deinit(self.gpa);
@@ -308,6 +329,21 @@ pub const Driver = struct {
         const was_active = initial_state == .running or initial_state == .paused;
         const now_finished = run.state == .ended or run.state == .failed;
         const finished = was_active and now_finished;
+        if (run.seq > initial_seq) {
+            if (self.updated) |sink| {
+                const ev: protocol.XNetUpdatedData = .{
+                    .run = run_id,
+                    .name = net_name,
+                    .kind = update_kind(run.state, settled_total > 0),
+                    .state = wire_state(run.state),
+                    .digest = &run.digest,
+                    .net_seq = run.seq,
+                    .firings = run.firings,
+                    .@"error" = run.failure,
+                };
+                sink.notify(project_index, &ev);
+            }
+        }
         if (finished and owner.len > 0) {
             self.notify_finished(
                 db,
@@ -521,7 +557,7 @@ pub const Driver = struct {
 // ---- Host integration
 
 pub fn init_host(h: *Host) Driver {
-    return Driver.init(
+    var driver = Driver.init(
         h.gpa,
         h.io,
         h.loop,
@@ -529,6 +565,8 @@ pub fn init_host(h: *Host) Driver {
         host.token(.net_timer, 0, 0, 0),
         .{ .context = h, .ring_fn = host_ring },
     );
+    driver.updated = .{ .context = h, .updated_fn = host_net_updated };
+    return driver;
 }
 
 pub fn on_project_open(h: *Host, project_index: u32) void {
@@ -617,6 +655,35 @@ fn host_ring(context: *anyopaque, project_index: u32, who: []const u8) void {
     for (ports) |port| {
         if (port != bell.port()) bell.ring(h.io, port);
     }
+}
+
+fn host_net_updated(
+    context: *anyopaque,
+    project_index: u32,
+    data: *const protocol.XNetUpdatedData,
+) void {
+    const h: *Host = @ptrCast(@alignCast(context));
+    host.net_updated(h, project_index, data);
+}
+
+fn wire_state(state: net_store.RunState) protocol.XNetRunState {
+    return switch (state) {
+        .running => .running,
+        .paused => .paused,
+        .failed => .failed,
+        .stopped => .stopped,
+        .ended => .ended,
+    };
+}
+
+fn update_kind(state: net_store.RunState, settled: bool) protocol.XNetEventKind {
+    return switch (state) {
+        .ended => .ended,
+        .failed => .failed,
+        .stopped => .stopped,
+        .paused => .paused,
+        .running => if (settled) .settled else .fired,
+    };
 }
 
 fn contains_u32(slice: []const u32, wanted: u32) bool {
