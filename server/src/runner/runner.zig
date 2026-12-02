@@ -1625,7 +1625,7 @@ pub const MailTurnError = @typeInfo(@typeInfo(
 pub fn begin_mail_turn(runner: *Runner, text: []const u8) MailTurnError!void {
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
-    try runner.begin_turn(user_id, .{ .text = text }, .steer, LOCAL_AUTHOR);
+    try runner.begin_prompt(user_id, .{ .text = text }, .steer, LOCAL_AUTHOR, .mail);
 }
 
 /// The running turn has output to pull: call `step`. An open approval waits for its answer.
@@ -2212,7 +2212,9 @@ fn begin_turn(
     try runner.begin_prompt(user_id, input, mode, author, .user);
 }
 
-const PromptSource = enum { user, continuation };
+/// `continuation` and `mail`: the agent's own text in the user role, stored as a notice
+/// (src/agent_core/agent_core.odin:849 notice_message), so the app draws it as one.
+const PromptSource = enum { user, continuation, mail };
 
 fn begin_prompt(
     runner: *Runner,
@@ -2254,9 +2256,12 @@ fn begin_prompt(
     runner.turn_from = runner.agent.stats();
     try runner.publish_busy();
     _ = try runner.publish_queue(arena_state.allocator());
-    if (source == .continuation) {
-        try runner.publish_notice_input(user_id, input.text);
-        return runner.agent.prompt(input);
+    switch (source) {
+        .user => {},
+        .continuation, .mail => {
+            try runner.publish_notice_input(user_id, input.text);
+            return runner.agent.prompt(input);
+        },
     }
     const user: agent_module.UserItem = .{
         .id = user_id,
