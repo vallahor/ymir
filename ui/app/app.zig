@@ -5564,6 +5564,13 @@ pub const App = struct {
                     ctx.refresh(@src());
                     continue;
                 }
+                // Reload in place (K_R with Cmd only).
+                if (!key.mods.shift and key.mods.is_command()) {
+                    ctx.handle(event, @src());
+                    app.rebuild.reload(&app.composer, app.reload_busy(), ctx.now_ms);
+                    ctx.refresh(@src());
+                    continue;
+                }
             }
             // Cmd+\ cycles the chat width (src/gui/app_input.odin:273, app_state.odin:379).
             if (key.action == .press and key.code == .codepoint and key.codepoint == '\\' and

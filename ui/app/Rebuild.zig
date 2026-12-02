@@ -93,6 +93,26 @@ pub fn start(rebuild: *Rebuild, composer: *Composer, now_ms: u64) void {
     rebuild.note(composer, .info, TEXT_BUILDING, now_ms, 0);
 }
 
+/// ⌘R: the restart in place without a build (src/gui/app_rebuild.odin:85, dev_reload).
+/// `busy`: a session runs something, and the restart would kill it (:151, dev_exec).
+pub fn reload(rebuild: *Rebuild, composer: *Composer, busy: bool, now_ms: u64) void {
+    var buffer: [NOTE_BYTES_MAX]u8 = undefined;
+    const why = rebuild.blocked(&buffer);
+    if (why.len > 0) {
+        rebuild.note(composer, .info, why, now_ms, NOTE_MS);
+        return;
+    }
+    switch (rebuild.step) {
+        // A good build reloads when it ends.
+        .build_asked, .building => rebuild.note(composer, .info, TEXT_BUILDING, now_ms, 0),
+        .idle, .reload_asked => if (busy) {
+            rebuild.note(composer, .info, TEXT_BUSY, now_ms, NOTE_MS);
+        } else {
+            rebuild.step = .reload_asked;
+        },
+    }
+}
+
 /// The loop takes the build to start.
 pub fn take_build(rebuild: *Rebuild) bool {
     if (rebuild.step != .build_asked) return false;
