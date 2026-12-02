@@ -314,8 +314,9 @@ pub const Toasts = struct {
                 const reason = if (row.extra.len == 0) "Agent message failed" else row.extra;
                 toasts.push_error(reason, now_ms);
             },
-            .notice => if (row.body.len > 0) {
-                switch (row.detail.notice) {
+            // The failed answer after a retry_exhausted notice toasts the same error.
+            .notice => if (row.body.len > 0 and row.detail.notice.code != .retry_exhausted) {
+                switch (row.detail.notice.level) {
                     .info, .warning => toasts.push(.info, row.body, now_ms +| ERROR_MS),
                     .@"error" => toasts.push_error(row.body, now_ms),
                 }
@@ -742,6 +743,30 @@ test "toasts: a success action copies the full path" {
     const frame = try ymui.renderer.run_frame(ctx, &testing, &screen);
     try std.testing.expectEqualStrings(path, frame.bytes(frame.extras.clipboard.?));
     try std.testing.expect(screen.toasts.items()[0].copied);
+}
+
+// no reference test: git grep -n retry_exhausted a0301b53d -- src/gui (none). The failed answer
+// after the notice carries the same error (providers/transport.zig fail: retry_end, then error).
+test "toasts: a retry_exhausted notice gives no toast; the failed answer after it gives one" {
+    const client = @import("ymir_client");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var timeline: client.timeline.Timeline = .init(std.testing.allocator);
+    defer timeline.deinit();
+    const json = "{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"idle\"," ++
+        "\"last_seq\":1},\"items\":[{\"id\":\"n\",\"kind\":\"notice\"," ++
+        "\"status\":\"completed\",\"data\":{\"level\":\"error\",\"code\":\"retry_exhausted\"," ++
+        "\"text\":\"retries exhausted (transient): down\"}},{\"id\":\"a\"," ++
+        "\"kind\":\"agent_message\",\"status\":\"failed\",\"data\":{\"text\":\"\"," ++
+        "\"x-ymir/error\":\"down [transient: gave up after 4 retries]\"}}]}";
+    const Snapshot = client.wire.Snapshot;
+    const snapshot = try std.json.parseFromSliceLeaky(Snapshot, arena.allocator(), json, .{});
+    try timeline.load(arena.allocator(), snapshot);
+    var toasts: Toasts = .{};
+    toasts.observe_item(&timeline.row(0), 0);
+    try std.testing.expectEqual(0, toasts.count);
+    toasts.observe_item(&timeline.row(1), 0);
+    try std.testing.expectEqual(1, toasts.count);
 }
 
 test "toasts: a fifth drops the oldest, and the newest is last" {

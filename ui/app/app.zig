@@ -4125,7 +4125,7 @@ pub const App = struct {
                             .tool, .command, .file_change => false,
                             .select, .confirm, .input, .editor => app.popup_style == .modal,
                         },
-                        .notice => details[row_idx].notice == .@"error" and
+                        .notice => details[row_idx].notice.level == .@"error" and
                             app.toasts.is_dismissed_error(body_slice),
                         else => false,
                     };
