@@ -1498,7 +1498,7 @@ pub fn empty_state_text(view: *const DiffView, buffer: *[192]u8) []const u8 {
 pub fn worker_toolbar_width(view: *const DiffView, ctx: *const Context, sizes: Sizes) f32 {
     const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / PIXEL_LINE else 1;
     var label_buffer: [SOURCE_LABEL_BYTES_MAX]u8 = undefined;
-    const source = source_label(&label_buffer, view.pick, view.turn);
+    const source = source_label(&label_buffer, view);
     var w: f32 = ctx.text_advance(.ui, source) + ctx.text_advance(.small, "▾") + 16 * scale;
     var n: u32 = 2; // source and grow spacer
     if (view.count > 0) {
@@ -1552,7 +1552,7 @@ fn draw_toolbar(
         worker_toolbar_width(view, ctx, sizes) > pane_width;
     const totals = view.totals();
     var label_buffer: [SOURCE_LABEL_BYTES_MAX]u8 = undefined;
-    const source = source_label(&label_buffer, view.pick, view.turn);
+    const source = source_label(&label_buffer, view);
     const key = view_key.hash(.{ .toolbar = .{
         .source = source,
         .width = width,
@@ -1587,6 +1587,7 @@ fn draw_toolbar(
         });
         try draw_toolbar_items(view, ctx, sizes, pane_width, source, totals);
         ymui.row_end(ctx);
+        // The second row has no border (app_panel.odin:330-342).
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "diff_toolbar_row2",
             .width = .grow,
@@ -1594,8 +1595,6 @@ fn draw_toolbar(
             .padding_x = .toolbar_pad,
             .gap = .sm,
             .align_y = .center,
-            .border = .thin,
-            .border_sides = .{ .left = false, .right = false, .top = false },
             .clip_x = true,
         });
         try draw_toolbar_views(view, ctx, sizes);
@@ -1783,12 +1782,21 @@ fn draw_worker_source_context(
             "These are not changes attributed to this worker."
     else
         label;
+    // The details share the row evenly and clip inside their share (app_panel.odin:489-492:
+    // grow boxes with no minimum, 6 px side padding, 8 px gaps).
+    const wt = if (git_source) view.worker.worktree() else "";
+    const base_ref = if (git_source) view.worker.base() else "";
+    const details: f32 = 1 + @as(f32, @floatFromInt(@intFromBool(wt.len > 0))) +
+        @as(f32, @floatFromInt(@intFromBool(base_ref.len > 0)));
+    const free = pane_width - 2 * ctx.metrics.gap(.toolbar_pad) -
+        (details - 1) * ctx.metrics.gap(.md);
+    const share = @max(free / details, 0);
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "worker_source_context",
         .width = .grow,
         .height = .{ .fixed = sizes.toolbar },
         .padding_x = .toolbar_pad,
-        .gap = .sm,
+        .gap = .md,
         .align_y = .center,
         .border = .thin,
         .border_sides = .{ .left = false, .right = false, .top = false },
@@ -1801,39 +1809,15 @@ fn draw_worker_source_context(
         label,
         false,
         help,
-        pane_width * 0.4,
+        share,
     );
-    if (git_source) {
-        const wt = view.worker.worktree();
-        if (wt.len > 0) {
-            try draw_worker_source_detail(
-                ctx,
-                @src(),
-                "worker_path",
-                wt,
-                true,
-                wt,
-                pane_width * 0.35,
-            );
-        }
-        const base_ref = view.worker.base();
-        if (base_ref.len > 0) {
-            var cmp_buf: [BRANCH_BYTES_MAX + 24]u8 = undefined;
-            const cmp = std.mem.print(
-                &cmp_buf,
-                "merge-base({s}, HEAD)",
-                .{base_ref},
-            ) catch base_ref;
-            try draw_worker_source_detail(
-                ctx,
-                @src(),
-                "worker_comparison",
-                cmp,
-                false,
-                cmp,
-                pane_width * 0.3,
-            );
-        }
+    if (wt.len > 0) {
+        try draw_worker_source_detail(ctx, @src(), "worker_path", wt, true, wt, share);
+    }
+    if (base_ref.len > 0) {
+        var cmp_buf: [BRANCH_BYTES_MAX + 24]u8 = undefined;
+        const cmp = std.mem.print(&cmp_buf, "merge-base({s}, HEAD)", .{base_ref}) catch base_ref;
+        try draw_worker_source_detail(ctx, @src(), "worker_comparison", cmp, false, cmp, share);
     }
     ymui.row_end(ctx);
 }
@@ -1876,16 +1860,15 @@ fn draw_worker_source_detail(
     text: []const u8,
     tail: bool,
     tip: []const u8,
-    fallback_w: f32,
+    width: f32,
 ) Error!void {
     const id = try ymui.box_begin(ctx, src, .{
         .tag = tag,
-        .width = .grow,
+        .width = .{ .fixed = width },
         .clip_x = true,
     });
-    const avail_w = if (ctx.box_of(id)) |box| box.width else fallback_w;
     var clip_buf: [300]u8 = undefined;
-    const shown = if (tail) clip_tail_utf8(ctx, text, avail_w, &clip_buf) else text;
+    const shown = if (tail) clip_tail_utf8(ctx, text, width, &clip_buf) else text;
     _ = try ymui.label(ctx, src, shown, .{
         .role = .small,
         .color = .muted,
@@ -2593,13 +2576,17 @@ pub fn compact_count(buffer: []u8, n: u64) []const u8 {
 
 /// The label of the source on the picker. Reference: source_label, src/gui/app_diff.odin:356;
 /// the texts are the i18n EN keys named on each row (src/i18n/i18n.odin:1511-1523).
-fn source_label(buffer: []u8, pick: Pick, turn: u32) []const u8 {
+fn source_label(buffer: []u8, view: *const DiffView) []const u8 {
     assert(buffer.len >= SOURCE_LABEL_BYTES_MAX);
-    return switch (pick) {
+    // A worker's Branch source names its worktree (app_diff.odin:357-361).
+    if (view.pick == .changes and view.worker.active) {
+        return if (view.worker.shared) "Shared worktree changes" else "Worktree changes";
+    }
+    return switch (view.pick) {
         .uncommitted => "Uncommitted", // tab_uncommitted
         .changes => "Changes", // diff_changes
         .last => "Last run", // diff_last
-        .turn => std.mem.print(buffer, "Turn {d}", .{turn}) catch unreachable, // diff_turn
+        .turn => std.mem.print(buffer, "Turn {d}", .{view.turn}) catch unreachable, // diff_turn
         .all => "All recorded edits", // diff_all
     };
 }
@@ -3064,4 +3051,5 @@ test {
     _ = jj_panel;
     _ = @import("git_panel_test.zig");
     _ = @import("jj_panel_test.zig");
+    _ = @import("diff_toolbar_test.zig");
 }

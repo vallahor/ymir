@@ -435,6 +435,8 @@ fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8) Err
     try app.worker_timeline.load(arena, snapshot);
     app.worker_view.reset();
     app.set_worker_load(id, .ready);
+    // The recorded diff of a worker tab lists the edits of the timeline just read.
+    if (app.diff.pick.recorded()) app.diff_pending = true;
 }
 
 /// An event of the worker on screen goes into its own timeline. A gap reads it again.
@@ -445,7 +447,14 @@ fn apply_worker(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
         return .applied;
     }
     if (event.seq) |seq| if (seq <= app.worker_timeline.last_seq) return .ignored;
-    return app.worker_timeline.apply(scratch, event);
+    const change = try app.worker_timeline.apply(scratch, event);
+    if (change == .applied and event.type == .@"item.completed" and app.diff.source == .recorded) {
+        const item = event.item orelse return change;
+        const index = app.worker_timeline.find(item) orelse return change;
+        const row = app.worker_timeline.row(index);
+        if (row.patch.len != 0 or row.detail == .file_change) app.diff_pending = true;
+    }
+    return change;
 }
 
 /// After a gap, a missing pending ID is not proof of either delivery or withdrawal.
@@ -732,10 +741,11 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
             result.shared,
             result.removed,
         );
+        app.take_diff(files.files);
     } else {
         app.diff.worker.clear();
+        try app.take_git_diff(files.files);
     }
-    app.take_diff(files.files);
     app.diff.probe_source = false;
 }
 
@@ -747,7 +757,7 @@ fn load_recorded(app: *App, arena: Allocator) Error!void {
     const turn: ?[]const u8 = switch (app.diff.pick) {
         .changes, .uncommitted, .all => "",
         .last, .turn => turn: {
-            for (changes.changed_turns(&app.timeline, &turn_buffer)) |candidate| {
+            for (changes.changed_turns(app.diff_timeline(), &turn_buffer)) |candidate| {
                 if (app.diff.pick == .last or candidate.number == app.diff.turn) {
                     break :turn candidate.id;
                 }
@@ -757,7 +767,7 @@ fn load_recorded(app: *App, arena: Allocator) Error!void {
     };
     const recorded = if (turn) |id| try changes.recorded_turn_files(
         arena,
-        &app.timeline,
+        app.diff_timeline(),
         app.project_root(),
         @import("diff_view.zig").FILES_MAX,
         id,

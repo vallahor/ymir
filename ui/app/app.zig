@@ -34,6 +34,7 @@ const dock_file = @import("dock.zig");
 const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
+const DiffPark = @import("diff_park.zig");
 const git_panel = @import("git_panel.zig");
 const net_panel = @import("net_panel.zig");
 const timeline_layout = @import("timeline_layout.zig");
@@ -473,6 +474,8 @@ pub const App = struct {
     /// Pending VCS RPC action emitted by `git` for the host/client layer to execute.
     pending_git_action: ?git_panel.Action = null,
     diff_pending: bool = false,
+    /// The last Git answer of each project, held against the first answer back there.
+    diff_park: DiffPark = .empty,
     /// The file of a turn card row to open when the turn's recorded edits arrive.
     turn_reveal_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
     turn_reveal_len: u16 = 0,
@@ -540,6 +543,7 @@ pub const App = struct {
         app.session_panel_keeps.deinit(app.gpa);
         app.gpa.free(app.new_draft_key);
         app.diff.clear();
+        app.diff_park.deinit();
         app.git.deinit();
         app.sessions.deinit(app.gpa);
         app.store.deinit(app.gpa);
@@ -893,6 +897,14 @@ pub const App = struct {
     fn worker_shown(app: *const App, tab: u32) bool {
         const loaded = app.worker_loaded() orelse return false;
         return std.mem.eql(u8, loaded, app.worker_tab_id(tab));
+    }
+
+    /// The timeline whose recorded edits the diff lists: the worker tab's own, else the open
+    /// session's (src/gui/app_panel.odin:182-217).
+    pub fn diff_timeline(app: *const App) *const Timeline {
+        const tab = app.active_worker_tab() orelse return &app.timeline;
+        if (app.worker_shown(tab)) return &app.worker_timeline;
+        return &app.timeline;
     }
 
     /// Why the worker on screen shows no rows.
@@ -2159,6 +2171,17 @@ pub const App = struct {
     /// Asks the server for `intent` unless the frame asked for another one first.
     fn ask(app: *App, intent: Intent) void {
         if (app.intent == .none) app.intent = intent;
+    }
+
+    /// Shows Git's answer for the project on screen. The first answer after another project
+    /// showed is held: when it differs from the kept view, that view stays, marked stale
+    /// (src/gui/app_panel_keep.odin:226-233, git_held).
+    pub fn take_git_diff(app: *App, files: []const diff_view.FileInput) Allocator.Error!void {
+        const stream: DiffPark.Stream =
+            if (app.diff.pick == .uncommitted) .uncommitted else .changes;
+        const shown = try app.diff_park.answer(app.gpa, app.project_root(), stream, files);
+        app.take_diff(shown.files);
+        app.diff.stale = shown.stale;
     }
 
     pub fn take_diff(app: *App, files: []const diff_view.FileInput) void {
@@ -3594,7 +3617,7 @@ pub const App = struct {
                 const changes = ymir_client.diff;
                 var turn_buffer: [changes.TURNS_MAX]changes.TurnRef = undefined;
                 const turns: []const changes.TurnRef = if (app.diff.source_menu)
-                    changes.changed_turns(&app.timeline, &turn_buffer)
+                    changes.changed_turns(app.diff_timeline(), &turn_buffer)
                 else
                     &.{};
                 break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
