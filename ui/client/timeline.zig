@@ -544,12 +544,14 @@ pub const Timeline = struct {
                 const turn = try decode(wire.Turn, scratch, event.data);
                 try timeline.set(&timeline.turn, turn.id);
                 timeline.turn_status = turn.status;
+                timeline.session_status = .running;
                 timeline.retry = null;
                 break :change .applied;
             },
             .@"turn.completed" => change: {
                 const data = try decode(wire.TurnCompletedData, scratch, event.data);
                 timeline.turn_status = data.status;
+                timeline.session_status = if (data.status == .interrupted) .interrupted else .idle;
                 timeline.retry = null;
                 break :change .applied;
             },
@@ -2055,4 +2057,31 @@ test "timeline: stores request timeout, user mention bytes, image count and lua_
         \\{"session":"s","type":"item.updated","data":{"item":"t_1",
         \\"x-ymir/lua_display":{"lines":["step 1"]}}}
     ));
+}
+
+// no reference test: git grep -n 'session_status' a0301b53d -- 'src/*_test.odin' finds none.
+test "timeline: turn.started and turn.completed update session_status immediately" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    try testing.expectEqual(wire.SessionStatus.idle, timeline.session_status);
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","seq":1,"type":"turn.started","data":{"id":"t_1","status":"running"}}
+    ));
+    try testing.expectEqual(wire.SessionStatus.running, timeline.session_status);
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","seq":2,"type":"turn.completed","data":{"turn":"t_1","status":"completed"}}
+    ));
+    try testing.expectEqual(wire.SessionStatus.idle, timeline.session_status);
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","seq":3,"type":"turn.started","data":{"id":"t_2","status":"running"}}
+    ));
+    try testing.expectEqual(wire.SessionStatus.running, timeline.session_status);
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","seq":4,"type":"turn.completed","data":{"turn":"t_2","status":"interrupted"}}
+    ));
+    try testing.expectEqual(wire.SessionStatus.interrupted, timeline.session_status);
 }

@@ -28,7 +28,7 @@ text 189,92 49x14 role=small color=accent "running"
 rectangle 14,114 232x30 color=selection radius=round tag=session_1
 text 33,122 14x14 role=ui color=focus "△" icon=pyramid
 scissor_start 58,121 142x16
-text 58,121 48x16 role=medium color=strong "s_beta"
+text 58,121 88x16 role=medium color=strong "New session"
 scissor_end 0,0 0x0
 text 210,122 28x14 role=small color=faint "idle"
 text 33,152 14x14 role=ui color=warning "△" icon=pyramid

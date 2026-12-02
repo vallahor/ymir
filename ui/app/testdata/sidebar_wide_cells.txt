@@ -30,7 +30,7 @@ text 20,3 7x1 role=small color=accent "running"
 rectangle 0,4 27x1 color=selection radius=round tag=session_1
 text 2,4 1x1 role=ui color=focus "●"
 scissor_start 4,4 18x1
-text 4,4 6x1 role=medium color=strong "s_beta"
+text 4,4 11x1 role=medium color=strong "New session"
 scissor_end 0,0 0x0
 text 23,4 4x1 role=small color=faint "idle"
 text 2,5 1x1 role=ui color=warning "△" icon=pyramid
