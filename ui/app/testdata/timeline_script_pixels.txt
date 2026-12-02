@@ -24,20 +24,18 @@ text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 127,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
 text 33,124 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 58,123 25x16
-text 58,123 24x16 role=medium color=text "Fi…"
+scissor_start 58,123 84x16
+text 58,123 80x16 role=medium color=text "Fix the p…"
 scissor_end 0,0 0x0
-text 93,124 49x14 role=small color=accent "running"
 rectangle 14,146 136x30 color=selection radius=round tag=session_1
 text 33,154 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 58,153 46x16
-text 58,153 40x16 role=medium color=strong "s_be…"
+scissor_start 58,153 84x16
+text 58,153 80x16 role=medium color=strong "New sessi…"
 scissor_end 0,0 0x0
-text 114,154 28x14 role=small color=faint "idle"
 text 33,184 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,191 0x0
+scissor_start 58,183 84x16
+text 58,183 80x16 role=medium color=text "Write the…"
 scissor_end 0,0 0x0
-text 68,184 77x14 role=small color=warning "interrupted"
 scissor_end 0,0 0x0
 text 19,689 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0

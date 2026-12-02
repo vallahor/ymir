@@ -832,6 +832,21 @@ test "center: an announced retry counts down on the working line" {
     ) != null);
 }
 
+/// The y of the first text line with `needle` at x `x_min` or more.
+fn text_y_from(record: []const u8, needle: []const u8, x_min: f32) !f32 {
+    var lines = std.mem.tokenizeScalar(u8, record, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "text ")) continue;
+        if (std.mem.find(u8, line, needle) == null) continue;
+        const x_text, const xy = std.mem.cutScalar(u8, line["text ".len..], ',') orelse
+            return error.MissingCoordinate;
+        if (try std.fmt.parseFloat(f32, x_text) < x_min) continue;
+        const y, _ = std.mem.cutScalar(u8, xy, ' ') orelse return error.MissingCoordinate;
+        return std.fmt.parseFloat(f32, y);
+    }
+    return error.MissingLabel;
+}
+
 fn text_y(record: []const u8, needle: []const u8) !f32 {
     var lines = std.mem.tokenizeScalar(u8, record, '\n');
     while (lines.next()) |line| {
@@ -869,7 +884,10 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
     const bubble = try box_of(ctx, "user_bubble");
     const intro = try text_y(t.recorded(), "\"Checking now.\"");
     const header = try text_y(t.recorded(), "\"Show Work");
-    try testing.expectEqual(8, try text_y(t.recorded(), "\"Check both files\"") - bubble.y);
+    // The open untitled row in the sidebar also reads the first prompt (U5 row_title,
+    // src/gui/app_sidebar.odin:329-337): take the bubble's own text, right of the sidebar.
+    const prompt = try text_y_from(t.recorded(), "\"Check both files\"", bubble.x);
+    try testing.expectEqual(8, prompt - bubble.y);
     try testing.expectEqual(32.5, intro - (bubble.y + bubble.height)); // action line + footer
     // Work icons and labels share a centered row. The recorder uses a 16-point UI face.
     const leading = (ctx.metrics.chat.body_line - t.measure_text(.ui, "Read").height) / 2;
