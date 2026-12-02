@@ -1,6 +1,6 @@
 frame pixel 800x720
-rectangle 0,0 800x720 color=background radius=none tag=app
-rectangle 2,2 796x30 color=code radius=none tag=title
+rectangle 0,0 800x720 color=tab_bar radius=none tag=app
+rectangle 2,2 796x30 color=title_bar radius=none tag=title
 scissor_start 340.5,5 98x24
 text 344.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -11,13 +11,13 @@ text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 160x686
 rectangle 2,34 160x684 color=surface radius=card
-rectangle 14,46 42x32 color=code radius=round tag=side_search
+rectangle 14,46 42x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 67,55 14x14 role=ui color=muted "◉" icon=eye
 text 101,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 135,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 144x590
-rectangle 10,84 144x126 color=hover radius=card
+rectangle 10,84 144x126 color=background radius=card
 text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
 scissor_start 50,92 66x16
 text 50,92 64x16 role=bold color=strong "Sessions"
@@ -40,11 +40,11 @@ scissor_end 0,0 0x0
 text 19,689 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 164,32 634x686
-rectangle 164,32 634x32 color=background radius=none tag=center_tabs
-rectangle 164,34 48x30 color=surface radius=round tag=main_tab
+rectangle 164,32 634x32 color=tab_bar radius=none tag=center_tabs
+rectangle 164,34 48x30 color=tab_active radius=round tag=main_tab
 text 174,41.5 28x14 role=small color=text "Main"
 text 220,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 164,64 634x654 color=surface radius=card
+rectangle 164,64 634x654 color=background radius=card
 scissor_start 188,80 586x510
 text 188,80 48x24 role=h1 color=strong "Plan"
 text 188,127 50x20 role=h2 color=strong "Steps"
@@ -64,14 +64,14 @@ rectangle 204,289 106x17.5 color=text radius=chip
 text 209,289.75 96x16 role=mono color=text "**not bold**"
 text 310,287 144x16 role=ui color=text " and an open `tick"
 scissor_start 188,318.5 586x59.5
-rectangle 188,318.5 586x59.5 color=code radius=card tag=markdown_fence
+rectangle 188,318.5 586x59.5 color=title_bar radius=card tag=markdown_fence
 text 202,346.5 120x16 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 composer_hill 465,592 32x18
 text 474,596 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 172,610 618x96
-rectangle 172,610 618x96 color=code radius=pill tag=prompt_card
+rectangle 172,610 618x96 color=input radius=pill tag=prompt_card
 scissor_start 178,614 606x56
 scissor_end 0,0 0x0
 scissor_start 172,670 618x36

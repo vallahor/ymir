@@ -1,5 +1,5 @@
 frame cell 80x16
-rectangle 0,0 80x16 color=background radius=none tag=app
+rectangle 0,0 80x16 color=tab_bar radius=none tag=app
 scissor_start 33,0 13x1
 text 34,0 11x1 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -8,8 +8,8 @@ rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
 text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 80x15
-rectangle 0,1 80x1 color=background radius=none tag=center_tabs
-rectangle 0,1 6x1 color=surface radius=round tag=main_tab
+rectangle 0,1 80x1 color=tab_bar radius=none tag=center_tabs
+rectangle 0,1 6x1 color=tab_active radius=round tag=main_tab
 text 1,1 4x1 role=small color=text "Main"
 text 7,1 1x1 role=ui color=muted "+" icon=plus
 scissor_start 1,2 78x9

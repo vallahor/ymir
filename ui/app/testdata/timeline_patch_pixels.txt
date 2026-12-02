@@ -1,6 +1,6 @@
 frame pixel 800x880
-rectangle 0,0 800x880 color=background radius=none tag=app
-rectangle 2,2 796x30 color=code radius=none tag=title
+rectangle 0,0 800x880 color=tab_bar radius=none tag=app
+rectangle 2,2 796x30 color=title_bar radius=none tag=title
 scissor_start 340.5,5 98x24
 text 344.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -11,13 +11,13 @@ text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 160x846
 rectangle 2,34 160x844 color=surface radius=card
-rectangle 14,46 42x32 color=code radius=round tag=side_search
+rectangle 14,46 42x32 color=title_bar radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 67,55 14x14 role=ui color=muted "◉" icon=eye
 text 101,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 135,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 144x750
-rectangle 10,84 144x126 color=hover radius=card
+rectangle 10,84 144x126 color=background radius=card
 text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
 scissor_start 50,92 66x16
 text 50,92 64x16 role=bold color=strong "Sessions"
@@ -40,13 +40,13 @@ scissor_end 0,0 0x0
 text 19,849 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 164,32 634x846
-rectangle 164,32 634x32 color=background radius=none tag=center_tabs
-rectangle 164,34 48x30 color=surface radius=round tag=main_tab
+rectangle 164,32 634x32 color=tab_bar radius=none tag=center_tabs
+rectangle 164,34 48x30 color=tab_active radius=round tag=main_tab
 text 174,41.5 28x14 role=small color=text "Main"
 text 220,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 164,64 634x814 color=surface radius=card
+rectangle 164,64 634x814 color=background radius=card
 scissor_start 188,80 586x670
-rectangle 660,80 114x37.5 color=code radius=bubble tag=user_bubble
+rectangle 660,80 114x37.5 color=title_bar radius=bubble tag=user_bubble
 text 672,88 88x16 role=ui color=strong "Change them"
 border 660,80 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
 text 192,154.75 16x16 role=ui color=muted "ϟ" icon=zap
@@ -124,7 +124,7 @@ scissor_end 0,0 0x0
 composer_hill 465,752 32x18
 text 474,756 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 172,770 618x96
-rectangle 172,770 618x96 color=code radius=pill tag=prompt_card
+rectangle 172,770 618x96 color=input radius=pill tag=prompt_card
 scissor_start 178,774 606x56
 scissor_end 0,0 0x0
 scissor_start 172,830 618x36

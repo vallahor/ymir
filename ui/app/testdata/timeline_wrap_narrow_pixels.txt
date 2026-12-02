@@ -1,6 +1,6 @@
 frame pixel 400x800
-rectangle 0,0 400x800 color=background radius=none tag=app
-rectangle 2,2 396x30 color=code radius=none tag=title
+rectangle 0,0 400x800 color=tab_bar radius=none tag=app
+rectangle 2,2 396x30 color=title_bar radius=none tag=title
 scissor_start 140.5,5 98x24
 text 144.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -9,13 +9,13 @@ rectangle 349,5 46x24 color=surface radius=group tag=panel_pair
 text 353,9 16x16 role=ui color=muted "◧" icon=panel_left
 text 375,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 396x766
-rectangle 2,32 396x32 color=background radius=none tag=center_tabs
-rectangle 2,34 48x30 color=surface radius=round tag=main_tab
+rectangle 2,32 396x32 color=tab_bar radius=none tag=center_tabs
+rectangle 2,34 48x30 color=tab_active radius=round tag=main_tab
 text 12,41.5 28x14 role=small color=text "Main"
 text 58,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 2,64 396x734 color=surface radius=card
+rectangle 2,64 396x734 color=background radius=card
 scissor_start 26,80 348x590
-rectangle 100,80 274x80.5 color=code radius=bubble tag=user_bubble
+rectangle 100,80 274x80.5 color=title_bar radius=bubble tag=user_bubble
 text 112,88 248x16 role=ui color=strong "Please explain why the timeline"
 text 112,109.5 240x16 role=ui color=strong "cuts long lines at the edge of"
 text 112,131 64x16 role=ui color=strong "the pane"
@@ -33,7 +33,7 @@ text 50,289 288x16 role=ui color=text "keeps its later lines under its text"
 text 26,320.5 344x16 role=ui color=text "supercalifragilisticexpialidocious_and_more"
 text 26,342 216x16 role=ui color=text "_letters_than_a_narrow_pane"
 scissor_start 26,373.5 348x71.5
-rectangle 26,373.5 348x71.5 color=code radius=card tag=markdown_fence
+rectangle 26,373.5 348x71.5 color=title_bar radius=card tag=markdown_fence
 text 40,401.5 320x16 role=mono color=text "const a_very_long_code_line = call(with,"
 scissor_end 0,0 0x0
 text 26,445 336x16 role=ui color=danger "The model stopped: the provider closed the"
@@ -42,7 +42,7 @@ scissor_end 0,0 0x0
 composer_hill 184,672 32x18
 text 193,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 10,690 380x96
-rectangle 10,690 380x96 color=code radius=pill tag=prompt_card
+rectangle 10,690 380x96 color=input radius=pill tag=prompt_card
 scissor_start 16,694 368x56
 scissor_end 0,0 0x0
 scissor_start 10,750 380x36
