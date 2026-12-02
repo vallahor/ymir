@@ -420,11 +420,15 @@ test "palette paint: search opens under the tabs and close and session rows rece
     }
 }
 
+// no reference test: git grep -n -e status_more -e skills_menu a0301b53d -- 'src/gui/*_test.odin'
+// (none).
 test "palette paint: Skills action and submenu center their ink at both densities" {
     for ([_]u8{ 1, 2 }) |density| {
         const scale: f32 = @floatFromInt(density);
         var app: App = .init(gpa);
         defer app.deinit();
+        // A session: before one, the start view fills the tab and the status row is not drawn.
+        try app.set_current("s_1");
         app.palette.skill_rows = false;
         app.skills.removable = true;
         try app.palette.fill(gpa, .{ .skills = &.{
