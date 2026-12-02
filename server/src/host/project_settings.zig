@@ -133,7 +133,7 @@ fn read(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []c
     host.reply_raw(h, ref, id, .result, out.written());
 }
 
-const ProjectKey = enum { mode, sandbox, model, thinking };
+const ProjectKey = enum { mode, sandbox, model, thinking, theme };
 const WriteKey = enum { mode, model, thinking };
 
 fn setting_value(arena: std.mem.Allocator, merged: *const layers.Value) !protocol.SettingValue {
@@ -276,4 +276,5 @@ test "project settings: env_model reads YMIR_MODEL from worker_env" {
         "fake/m",
         env_model(&.{ "OTHER=1", "YMIR_MODEL=fake/m" }).?,
     );
+    try testing.expect(std.meta.stringToEnum(ProjectKey, "theme") != null);
 }

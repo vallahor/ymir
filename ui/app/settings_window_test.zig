@@ -855,7 +855,7 @@ test "settings window: page edits keep boolean number text model theme and choic
     try s.press(.enter);
     const theme = try s.take_write();
     try testing.expectEqualStrings("theme", theme.key);
-    try testing.expectEqual(.project, theme.scope);
+    try testing.expectEqual(.global, theme.scope);
     try s.click("security");
     try s.click("mode");
     try s.press(.down);
@@ -2018,4 +2018,17 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
     try testing.expectEqualStrings("ols", srv_toggle.?.id());
     try testing.expectEqual(CodeChecks.FlagKey.enabled, srv_toggle.?.key);
     try testing.expect(!srv_toggle.?.value);
+}
+
+// no reference test: git grep -n 'set_start_at' a0301b53d -- 'src/*_test.odin' finds none.
+test "settings window: general controls appear above session note when no main session is open" {
+    var s: Screen = undefined;
+    try s.workspace();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    try s.click("side_settings");
+    try testing.expect(s.has("settings_window"));
+    const start_box = s.ctx.box_of(s.ctx.find_tag("set_start_at").?).?;
+    const note_box = s.ctx.box_of(s.ctx.find_tag("settings_session_note").?).?;
+    try testing.expect(start_box.y < note_box.y);
 }

@@ -1279,10 +1279,14 @@ pub const Palette = struct {
             },
             .setting => |setting| {
                 const entry = &SETTINGS[setting.setting];
+                const scope: wire.WriteScope = if (setting.setting == THEME_SETTING)
+                    .global
+                else
+                    schema.scope_of(entry.key);
                 return .{
                     .key = entry.key,
                     .value = status_file.value_json(entry, setting.value),
-                    .scope = schema.scope_of(entry.key),
+                    .scope = scope,
                 };
             },
             .thinking => |level| return .{
@@ -3559,4 +3563,18 @@ test "palette: command level lists client plugin reload, inspect, and callback r
     try testing.expectEqual(@as(usize, 1), reload_rows.len);
     try testing.expectEqualStrings("Plugins: Reload", reload_rows[0].label);
     try testing.expectEqual(PluginCommandHook.reload, reload_rows[0].plugin_hook);
+}
+
+// no reference test: git grep -n 'theme_ui' a0301b53d -- 'src/*_test.odin' finds none.
+test "palette: write_of writes theme setting at global scope" {
+    var palette: Palette = .{};
+    defer palette.deinit(testing.allocator);
+    palette.schema.fill(&.{
+        .{ .key = "theme", .type = .string, .scopes = &.{ .global, .session } },
+    });
+    const write = palette.write_of(.{
+        .setting = .{ .setting = THEME_SETTING, .value = 1 },
+    }) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("theme", write.key);
+    try testing.expectEqual(wire.WriteScope.global, write.scope);
 }
