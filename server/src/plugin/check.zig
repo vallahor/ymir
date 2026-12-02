@@ -100,6 +100,7 @@ pub fn check(
         root,
         options.config,
         null,
+        null,
         &load_refused,
     ) catch |load_error| switch (load_error) {
         error.OutOfMemory => return error.OutOfMemory,

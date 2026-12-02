@@ -55,10 +55,8 @@ const NATIVE_FOLDER = "native";
 const PLUGINS_MAX = Registry.PLUGINS_MAX;
 const DIR_ENTRIES_MAX = PLUGINS_MAX * 8;
 const Location = enum { flat, native };
-/// The most bytes of one file of a package (a native library is the largest).
-pub const FILE_BYTES_MAX: u32 = 256 << 20;
-/// A fingerprint: the SHA-256 of the package content, in lower-case hex.
-pub const Fingerprint = [64]u8;
+pub const FILE_BYTES_MAX = Package.FILE_BYTES_MAX;
+pub const Fingerprint = Package.Fingerprint;
 /// The most native instances a host makes: a library may have run code when it loaded, so
 /// it is never unloaded, and a reload of the same content uses its instance again.
 const NATIVE_PINS_MAX: u32 = 16;
@@ -158,7 +156,6 @@ pub const ReloadError = error{
     RegisterRefused,
     NativeFailedBefore,
     NativePinsMax,
-    NativeContentChanged,
     NativeSnapshotCreate,
     NativeSnapshotMode,
     NativeSnapshotWrite,
@@ -212,10 +209,6 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
             "validation or create; fix content and retrust", .{d.subject}),
         error.NativePinsMax => arena.print(
             "plugin {s}: native generation limit reached; restart required",
-            .{d.subject},
-        ),
-        error.NativeContentChanged => arena.print(
-            "plugin {s}: the package content changed after its trust check",
             .{d.subject},
         ),
         error.NativeSnapshotCreate => arena.print(
@@ -730,29 +723,7 @@ fn fingerprint_of(host: *Host, scratch: Allocator, found: Found) Allocator.Error
         .manifest => |read| read,
         .refused => return null,
     };
-    return content_fingerprint(io, dir, read.text, read.manifest, null);
-}
-
-/// The fingerprint of the manifest `text`, the entry and the modules of `manifest` in `dir`;
-/// null when a file does not read. `entry_bytes`, when given, are the entry's bytes.
-fn content_fingerprint(
-    io: Io,
-    dir: Io.Dir,
-    text: []const u8,
-    manifest: manifest_module.Manifest,
-    entry_bytes: ?[]const u8,
-) ?Fingerprint {
-    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-    feed_part(&hash, Package.MANIFEST_NAME, text.len);
-    hash.update(text);
-    if (entry_bytes) |bytes| {
-        feed_part(&hash, manifest.entry, bytes.len);
-        hash.update(bytes);
-    } else if (!hash_file(&hash, io, dir, manifest.entry)) return null;
-    for (manifest.modules) |module| {
-        if (!hash_file(&hash, io, dir, module)) return null;
-    }
-    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+    return Package.content_fingerprint(io, dir, read.text, read.manifest, null);
 }
 
 /// The bytes of the file `path` of the package in `dir`, or null when it does not read.
@@ -805,14 +776,12 @@ pub fn reload(
         defer dir.close(host.io);
         const package_diagnostics = if (diagnostics) |out| &out.package else null;
         const result: (ReloadError || Allocator.Error)!void = switch (item.runtime.?) {
-            .lua => next[loaded].load(
-                host.gpa,
+            .lua => host.load_lua(
+                &next[loaded],
                 scratch,
-                host.io,
                 dir,
                 path,
-                item.config,
-                host.harness,
+                item,
                 package_diagnostics,
             ),
             .native => host.load_native(
@@ -851,6 +820,32 @@ pub fn reload(
     host.revoked = .empty;
 }
 
+/// Loads the Lua package `item` in `dir` into `package`, only with the runtime and the
+/// content whose fingerprint the scan checked for its trust.
+fn load_lua(
+    host: *Host,
+    package: *Package,
+    scratch: Allocator,
+    dir: Io.Dir,
+    root: []const u8,
+    item: Found,
+    diagnostics: ?*Package.Diagnostics,
+) (ReloadError || Allocator.Error)!void {
+    // A selected package was hashed for its trust.
+    const trust: Package.Trust = .{ .runtime = .lua, .fingerprint = item.fingerprint.? };
+    return package.load(
+        host.gpa,
+        scratch,
+        host.io,
+        dir,
+        root,
+        item.config,
+        host.harness,
+        trust,
+        diagnostics,
+    );
+}
+
 /// Loads the native package `item` in `dir` into `package`. The instance of one id and
 /// fingerprint is made once and serves every later reload; a library that loaded and then
 /// failed does not load again. On a refusal `diagnostics` gets the detail.
@@ -880,10 +875,10 @@ fn load_native(
         // Only the bytes with the trusted fingerprint load: content that changed after the
         // check of the scan is refused before any of its code runs.
         const entry = try read_entry(scratch, host.io, dir, manifest.entry) orelse
-            return error.NativeContentChanged;
-        const now = content_fingerprint(host.io, dir, read.text, manifest, entry) orelse
-            return error.NativeContentChanged;
-        if (!std.mem.eql(u8, &now, &fingerprint)) return error.NativeContentChanged;
+            return error.ContentChanged;
+        const now = Package.content_fingerprint(host.io, dir, read.text, manifest, entry) orelse
+            return error.ContentChanged;
+        if (!std.mem.eql(u8, &now, &fingerprint)) return error.ContentChanged;
         break :index try host.make_pin(scratch, root, manifest.entry, entry, item, diagnostics);
     };
     const native = switch (host.pins[index].state) {
@@ -1535,34 +1530,6 @@ fn copy_file(
         return refuse(CopyError, diagnostics, .{ .subject = path }, error.FileWrite);
 }
 
-/// A part's name and length go before its bytes, so two packages hash the same only when
-/// every part is the same.
-fn feed_part(hash: *std.crypto.hash.sha2.Sha256, name: []const u8, length: u64) void {
-    var header: [8]u8 = undefined;
-    std.mem.writeInt(u64, &header, name.len, .little);
-    hash.update(&header);
-    hash.update(name);
-    std.mem.writeInt(u64, &header, length, .little);
-    hash.update(&header);
-}
-
-fn hash_file(hash: *std.crypto.hash.sha2.Sha256, io: Io, dir: Io.Dir, path: []const u8) bool {
-    const file = Package.open_file(io, dir, path) catch return false;
-    defer file.close(io);
-    const stat = file.stat(io) catch return false;
-    if (stat.size > FILE_BYTES_MAX) return false;
-    feed_part(hash, path, stat.size);
-    var buffer: [16 * 1024]u8 = undefined;
-    var reader = file.readerStreaming(io, &.{});
-    var total: u64 = 0;
-    while (total <= FILE_BYTES_MAX) {
-        const count = reader.interface.readSliceShort(&buffer) catch return false;
-        if (count == 0) break;
-        hash.update(buffer[0..count]);
-        total += count;
-    }
-    return total == stat.size;
-}
 const testing = std.testing;
 
 const MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
@@ -2390,10 +2357,71 @@ test "plugin host: a native library changed after its trust check does not load"
     defer dir.close(testing.io);
     var package: Package = undefined;
     try testing.expectError(
-        error.NativeContentChanged,
+        error.ContentChanged,
         host.load_native(&package, arena, dir, root, found[0], null),
     );
     try testing.expectEqual(0, host.pin_count);
+}
+
+// no reference test: git grep -n source a0301b53d -- src/plugin_host/host.odin (host.odin:275,
+// 280, 326 read the package once; no reference test changes it between the check and the load)
+test "plugin host: a trusted Lua plugin whose manifest turns native after the check does not load" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
+    const found = try host.scan(arena, .reload);
+    try testing.expectEqual(1, found.len);
+    try testing.expect(found[0].selected());
+    // The manifest now names a native library in the same folder.
+    const manifest = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
+        "\"runtime\":\"native\",\"entry\":\"plugin.so\",\"roles\":\"server\"}";
+    const library = @import("test_options").hello_c;
+    try write_native_package(&fixture, "state/plugins/demo", manifest, library);
+    const root = try host.package_path(arena, found[0].id, found[0].location);
+    var dir = try host.open_package(found[0]);
+    defer dir.close(testing.io);
+    var package: Package = undefined;
+    try testing.expectError(
+        error.ContentChanged,
+        host.load_lua(&package, arena, dir, root, found[0], null),
+    );
+}
+
+// no reference test: git grep -n source a0301b53d -- src/plugin_host/host.odin (host.odin:275,
+// 280, 326 read the package once; no reference test changes it between the check and the load)
+test "plugin host: a trusted Lua plugin whose entry changed after the check does not load" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    try host.install(arena, try fixture.path("source"), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
+    const found = try host.scan(arena, .reload);
+    try testing.expectEqual(1, found.len);
+    try testing.expect(found[0].selected());
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "state/plugins/demo/plugin.lua",
+        .data = ENTRY ++ "\n-- changed after the trust check\n",
+    });
+    const root = try host.package_path(arena, found[0].id, found[0].location);
+    var dir = try host.open_package(found[0]);
+    defer dir.close(testing.io);
+    var package: Package = undefined;
+    try testing.expectError(
+        error.ContentChanged,
+        host.load_lua(&package, arena, dir, root, found[0], null),
+    );
 }
 
 // no reference test: git grep -n snapshot a0301b53d -- src/plugin_host (host.odin:517-525

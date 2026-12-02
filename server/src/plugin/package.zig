@@ -24,6 +24,16 @@ manifest: manifest_module.Manifest,
 runtime: Runtime,
 
 pub const MANIFEST_NAME = "plugin.json";
+/// The most bytes of one file of a package (a native library is the largest).
+pub const FILE_BYTES_MAX: u32 = 256 << 20;
+/// A fingerprint: the SHA-256 of the package content, in lower-case hex.
+pub const Fingerprint = [64]u8;
+
+/// The content the user trusted: a trusted load reads only this runtime and these bytes.
+pub const Trust = struct {
+    runtime: manifest_module.Runtime,
+    fingerprint: Fingerprint,
+};
 /// The most bytes of a Lua entry or module.
 pub const SOURCE_BYTES_MAX: u32 = 1 << 20;
 /// The parts of one manifest path.
@@ -46,14 +56,21 @@ pub fn load(
     root: []const u8,
     config: []const u8,
     harness: ?LuaPlugin.Harness,
+    trust: ?Trust,
     diagnostics: ?*Diagnostics,
 ) (LoadError || Allocator.Error)!void {
     package.arena = .init(gpa);
     errdefer package.arena.deinit();
-    const manifest = switch (try read_manifest(package.arena.allocator(), scratch, io, dir, root)) {
-        .manifest => |read| read.manifest,
+    const read = switch (try read_manifest(package.arena.allocator(), scratch, io, dir, root)) {
+        .manifest => |read| read,
         .refused => |why| return refuse(diagnostics, .{ .manifest = why }, error.ManifestRefused),
     };
+    const manifest = read.manifest;
+    // A trusted load follows only the runtime of the trust check: a manifest that turned
+    // native after the check would load a library that no check read.
+    if (trust) |trusted| {
+        if (manifest.runtime != trusted.runtime) return error.ContentChanged;
+    }
     package.manifest = manifest;
     // The manifest's strings go with the arena on a refusal; the detail keeps a copy.
     const entry = try scratch.dupe(u8, manifest.entry);
@@ -71,6 +88,14 @@ pub fn load(
                     .root = root,
                     .entry = entry,
                 }, error.EntryUnreadable);
+            // The bytes that load are the bytes the trust check hashed.
+            if (trust) |trusted| {
+                const fingerprint = content_fingerprint(io, dir, read.text, manifest, source) orelse
+                    return error.ContentChanged;
+                if (!std.mem.eql(u8, &fingerprint, &trusted.fingerprint)) {
+                    return error.ContentChanged;
+                }
+            }
             package.runtime = .{ .lua = undefined };
             var refused: LuaPlugin.Diagnostics = .{};
             package.runtime.lua.load(
@@ -122,7 +147,7 @@ pub fn as_plugin(package: *Package) Plugin {
 }
 
 /// Why a package does not load.
-pub const LoadError = error{ ManifestRefused, EntryUnreadable } ||
+pub const LoadError = error{ ManifestRefused, EntryUnreadable, ContentChanged } ||
     LuaPlugin.LoadError || NativePlugin.LoadError;
 
 /// The detail of a refused package.
@@ -148,6 +173,7 @@ pub fn describe(
             "{s}: entry {s} is not readable or over 1 MiB",
             .{ d.root, d.entry },
         ),
+        error.ContentChanged => "the package content changed after its trust check",
         error.EntryTooLarge,
         error.EntryParse,
         error.RemovedGlobal,
@@ -165,6 +191,62 @@ pub fn describe(
 fn refuse(diagnostics: ?*Diagnostics, detail: Diagnostics, err: LoadError) LoadError {
     if (diagnostics) |out| out.* = detail;
     return err;
+}
+
+/// A part's name and length go before its bytes, so two packages hash the same only when
+/// every part is the same.
+fn feed_part(hash: *std.crypto.hash.sha2.Sha256, name: []const u8, length: u64) void {
+    var header: [8]u8 = undefined;
+    std.mem.writeInt(u64, &header, name.len, .little);
+    hash.update(&header);
+    hash.update(name);
+    std.mem.writeInt(u64, &header, length, .little);
+    hash.update(&header);
+}
+
+fn hash_file(
+    hash: *std.crypto.hash.sha2.Sha256,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) bool {
+    const file = open_file(io, dir, path) catch return false;
+    defer file.close(io);
+    const stat = file.stat(io) catch return false;
+    if (stat.size > FILE_BYTES_MAX) return false;
+    feed_part(hash, path, stat.size);
+    var buffer: [16 * 1024]u8 = undefined;
+    var reader = file.readerStreaming(io, &.{});
+    var total: u64 = 0;
+    while (total <= FILE_BYTES_MAX) {
+        const count = reader.interface.readSliceShort(&buffer) catch return false;
+        if (count == 0) break;
+        hash.update(buffer[0..count]);
+        total += count;
+    }
+    return total == stat.size;
+}
+
+/// The fingerprint of the manifest `text`, the entry and the modules of `manifest` in `dir`;
+/// null when a file does not read. `entry_bytes`, when given, are the entry's bytes.
+pub fn content_fingerprint(
+    io: std.Io,
+    dir: std.Io.Dir,
+    text: []const u8,
+    manifest: manifest_module.Manifest,
+    entry_bytes: ?[]const u8,
+) ?Fingerprint {
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    feed_part(&hash, MANIFEST_NAME, text.len);
+    hash.update(text);
+    if (entry_bytes) |bytes| {
+        feed_part(&hash, manifest.entry, bytes.len);
+        hash.update(bytes);
+    } else if (!hash_file(&hash, io, dir, manifest.entry)) return null;
+    for (manifest.modules) |module| {
+        if (!hash_file(&hash, io, dir, module)) return null;
+    }
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
 /// A manifest whose paths passed, with its text; or why the package is refused.
@@ -490,6 +572,7 @@ fn load_test(scratch: Allocator, dir: std.Io.Dir) !?[]const u8 {
         ".",
         "{}",
         null,
+        null,
         &refused,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -524,6 +607,7 @@ test "plugin package: a Lua package registers its descriptors" {
         tmp.dir,
         ".",
         "{}",
+        null,
         null,
         null,
     );
@@ -612,6 +696,7 @@ test "plugin package: a harness call during registration fails the registration"
         tmp.dir,
         ".",
         "{}",
+        null,
         null,
         null,
     );

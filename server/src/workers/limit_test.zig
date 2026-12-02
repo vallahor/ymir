@@ -128,6 +128,7 @@ const Rig = struct {
             root,
             "{}",
             null,
+            null,
             &refused,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
