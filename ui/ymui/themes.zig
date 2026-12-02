@@ -416,7 +416,8 @@ pub fn code_colors(base: BaseCode) Code {
             .text_literal => base.text_literal orelse base.string,
             .text_uri => base.text_uri orelse base.string,
             .parameter => base.parameter orelse base.plain,
-            .parameter_reference => base.parameter_reference orelse (base.parameter orelse base.plain),
+            .parameter_reference => base.parameter_reference orelse
+                (base.parameter orelse base.plain),
             .tag => base.tag orelse base.keyword,
             .tag_delimiter => base.tag_delimiter orelse base.punct_bracket,
             .tag_attribute => base.tag_attribute orelse base.attribute,
@@ -522,7 +523,8 @@ const TARGINO: Preset = .{
         .success = hex("#82af5f"),
         .warning = hex("#af7c55"),
         .selection = hex("#291c28"), // zed element.selected
-        .text_selection = hex("#2d1524"), // zed element.selection_background; nvim Visual bg (init.lua:77)
+        // zed element.selection_background; nvim Visual bg (init.lua:77)
+        .text_selection = hex("#2d1524"),
         .diff_add = hex("#14221d"), // zed editor.diff_hunk.added.background #1a563f40
         .diff_remove = hex("#2e151b"), // zed editor.diff_hunk.deleted.background #9d264033
         .hover = hex("#20151f"), // zed element.hover
@@ -537,10 +539,10 @@ const TARGINO: Preset = .{
         .none = .{},
         .plain = hex("#a98d92"), // nvim Normal, @variable (init.lua:14,214)
         .keyword = hex("#a1495c"), // nvim @keyword, @keyword.function (init.lua:208-209)
-        .keyword_control = hex("#794966"), // nvim @keyword.return, .conditional, .repeat (210,250-253)
-        .keyword_import = hex("#96674e"), // nvim @keyword.import, @include, @define (200-201,203,259)
+        .keyword_control = hex("#794966"), // nvim @keyword.return/.conditional/.repeat (210,250)
+        .keyword_import = hex("#96674e"), // nvim @keyword.import/@include/@define (200-203,259)
         .type = hex("#806292"), // nvim @type, @type.builtin, @constructor (225,227-229,234)
-        .function = hex("#c58d5d"), // nvim @function, .call, .builtin, @method (230,232-233,264-265)
+        .function = hex("#c58d5d"), // nvim @function/.call/.builtin/@method (230,232,264-265)
         .constant = hex("#a8899c"), // nvim @constant, @constant.macro (init.lua:243,245)
         .constant_builtin = hex("#9b668f"), // nvim @constant.builtin (init.lua:244)
         .string = hex("#b16d8a"), // nvim @string, @character, @string.regex (init.lua:202,204-205)
