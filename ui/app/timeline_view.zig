@@ -5267,13 +5267,13 @@ fn bubble_fold_width(ctx: *const Context, entry: RowLines) f32 {
     return links + bubble_padding(ctx);
 }
 
-/// `text` cut with "…" to the room inside `row` in the last layout, less its side padding
-/// `pad` on each side; the whole text when `row` was not laid out.
+/// `text` cut with "…" to the room inside `row` in the last layout, less `reserve` (its side
+/// padding and what follows the text in it); the whole text when `row` was not laid out.
 /// reference: src/gui/app_tools.odin:600 (ui.label_ellipsis of the title)
 fn fit_room(
     ctx: *const Context,
     row: ymui.Id,
-    pad: f32,
+    reserve: f32,
     role: ymui.metrics.TextRole,
     text: []const u8,
     buffer: []u8,
@@ -5281,7 +5281,7 @@ fn fit_room(
     const box = ctx.box_of(row) orelse return text;
     // An element that is not laid out yet has an empty box.
     if (box.height <= 0) return text;
-    return sidebar.fit_text(ctx, role, text, @max(0, box.width - 2 * pad), buffer);
+    return sidebar.fit_text(ctx, role, text, @max(0, box.width - reserve), buffer);
 }
 
 fn bubble_padding(ctx: *const Context) f32 {
@@ -6101,9 +6101,26 @@ fn draw_line(
                     .clip_x = true,
                     .align_y = .center,
                 });
+                // The running and failed counts at the end stay whole; the words before them
+                // cut (app_tool_groups.odin:170-185 keeps the failure tail).
+                var tail_buffer: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
+                var tail_writer: std.Io.Writer = .fixed(&tail_buffer);
+                if (entry.running > 0) {
+                    tail_writer.print(" · {d} running", .{entry.running}) catch unreachable;
+                }
+                if (entry.failed > 0) {
+                    tail_writer.print(" · {d} failed", .{entry.failed}) catch unreachable;
+                }
+                const tail = tail_writer.buffered();
+                assert(std.mem.endsWith(u8, caption, tail));
+                const head = caption[0 .. caption.len - tail.len];
+                const tail_width = ctx.text_size(.ui, tail).width;
                 var fit_buffer: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
-                const shown = fit_room(ctx, caption_row, 0, .ui, caption, &fit_buffer);
+                const shown = fit_room(ctx, caption_row, tail_width, .ui, head, &fit_buffer);
                 _ = try ymui.label(ctx, @src(), shown, .{ .color = .muted, .wrap = .none });
+                if (tail.len > 0) {
+                    _ = try ymui.label(ctx, @src(), tail, .{ .color = .muted, .wrap = .none });
+                }
                 ymui.row_end(ctx);
             }
             if (expanded) {
@@ -6656,13 +6673,13 @@ fn draw_line(
                     const subject_role: ymui.metrics.TextRole = if (file or verb == .ls or
                         verb == .ask_user or ymir_sum.subject.len > 0) .ui else .mono;
                     // A subject before the right marks cuts with "…" to its room.
-                    var fit_buffer: [LINE_BYTES_MAX]u8 = undefined;
+                    var fit_text: [LINE_BYTES_MAX]u8 = undefined;
                     const pad: f32 = if (ctx.metrics.unit == .pixel)
                         @floatFromInt(ctx.metrics.space(.sm))
                     else
                         0;
                     const shown = if (grow)
-                        fit_room(ctx, subject_row, pad, subject_role, clip(subject), &fit_buffer)
+                        fit_room(ctx, subject_row, 2 * pad, subject_role, clip(subject), &fit_text)
                     else
                         clip(subject);
                     _ = try ymui.label(ctx, @src(), shown, .{
