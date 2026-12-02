@@ -579,6 +579,27 @@ pub fn current_project(app: *const App) u8 {
     return 0;
 }
 
+/// New session in project `group` (its header's New session and its menu's): that folder
+/// becomes the app's folder, so the session starts there (src/gui/app_ctxmenu.odin:278).
+pub fn new_session_in(app: *App, group: u8) std.mem.Allocator.Error!void {
+    try use_project_folder(app, group);
+    app.intent = .create;
+    app.focus = .composer;
+}
+
+/// Makes the folder of project `group` the app's folder: a new session and the composer's
+/// files then use it.
+pub fn use_project_folder(app: *App, group: u8) std.mem.Allocator.Error!void {
+    if (group >= app.side.project_count or group == current_project(app)) return;
+    const root = app.side.projects[group].cwd.get();
+    if (root.len == 0) return;
+    const draft_key = try app.gpa.print("new:{s}", .{root});
+    app.gpa.free(app.new_draft_key);
+    app.new_draft_key = draft_key;
+    app.set_project_root(root);
+    app.set_project(std.fs.path.basename(root));
+}
+
 /// The group of folder `root`, added after the others when none has it. Group 0 is the app's
 /// first folder: it takes that folder's root and name before another group joins, and it is
 /// the new folder's group while it has neither a root nor a session
@@ -2149,8 +2170,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
             ctx.refresh(@src());
         }
         if (try icon_button_tip(ctx, @src(), .square_pen, sizes.icon_tile + 6, "project_new", "New session")) {
-            app.intent = .create;
-            app.focus = .composer;
+            try new_session_in(app, head.project);
         }
     } else if (head.folded) {
         if (head.status != .idle) {
@@ -3246,8 +3266,12 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
             ctx.refresh(@src());
         },
         .new_session_here => {
-            app.intent = .create;
-            app.focus = .composer;
+            if (find_project_by_key(app, target_path)) |group| {
+                try new_session_in(app, group);
+            } else {
+                app.intent = .create;
+                app.focus = .composer;
+            }
             ctx.refresh(@src());
         },
         .copy_project_path => {

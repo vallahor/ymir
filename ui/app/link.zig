@@ -557,19 +557,6 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     for (values.settings) |setting| app.take_setting(setting);
 }
 
-/// A session of another group makes that group's folder the app's folder: a new session and
-/// the composer's files then use it.
-fn follow_group(app: *App, group: u8) Allocator.Error!void {
-    if (group >= app.side.project_count or group == sidebar.current_project(app)) return;
-    const root = app.side.projects[group].cwd.get();
-    if (root.len == 0) return;
-    const draft_key = try app.gpa.print("new:{s}", .{root});
-    app.gpa.free(app.new_draft_key);
-    app.new_draft_key = draft_key;
-    app.set_project_root(root);
-    app.set_project(std.fs.path.basename(root));
-}
-
 fn more_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const before = app.side.next_cursor() orelse return;
     const room = app_file.SESSIONS_MAX - app.session_count();
@@ -619,7 +606,8 @@ fn perform_intent(
             const id = try arena.dupe(u8, app.session_id(index));
             const group = app.sessions.items[index].project;
             try open(app, client, arena, id);
-            try follow_group(app, group);
+            // A session of another group makes that group's folder the app's folder.
+            try sidebar.use_project_folder(app, group);
             if (pending) |run| {
                 if (app.workers.find(run.get())) |worker| app.open_worker(@backingInt(worker));
             }
