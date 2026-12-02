@@ -700,14 +700,14 @@ pub fn hidden_status(app: *const App, index: u32, current: ?u32, best: RowStatus
     return if (urgency(each) > urgency(best)) each else best;
 }
 
-/// Elapsed run time in minutes and hours: "<1m", "3m", "1h 5m"
-/// (elapsed_short, src/gui/app_sidebar.odin:202-209).
 /// Wall seconds for row times: a fixture's pinned time, else the frame's wall clock; 0: unknown.
 fn now_seconds(app: *const App) i64 {
     if (app.side.now_s > 0) return app.side.now_s;
     return @divFloor(app.wall_ms, 1000);
 }
 
+/// Elapsed run time in minutes and hours: "<1m", "3m", "1h 5m"
+/// (elapsed_short, src/gui/app_sidebar.odin:202-209).
 pub fn elapsed_short(seconds: i64, buffer: *[TAG_BYTES_MAX]u8) []const u8 {
     if (seconds < 60) return "<1m";
     if (seconds < 3600) {
