@@ -109,7 +109,7 @@ pub const Float = struct {
     home: Home = .default,
 };
 
-/// The chat stays in the main window: the other panels float, one window each at most.
+/// At least one panel stays in the main window: the others float, one window each at most.
 pub const FLOATS_MAX: u32 = ITEMS_MAX - 1;
 
 pub const Place = struct { leaf: Index, slot: u32 };
@@ -239,18 +239,24 @@ pub const Tree = struct {
         return null;
     }
 
+    fn is_last_in_main(tree: *const Tree, from: Place) bool {
+        return tree.float_of(from.leaf) == null and
+            tree.nodes[@backingInt(from.leaf)].leaf.len == 1 and
+            tree.parents[@backingInt(from.leaf)] == .none;
+    }
+
     /// Moves `item` into a new floating window at `rect` and returns the window's slot. A
     /// panel from the main tree keeps its place there as the window's home.
     pub fn float(tree: *Tree, item: Item, rect: WindowRect) Error!u32 {
-        if (item == .chat) return error.Pinned;
         const from = tree.find(item);
         const owner = tree.float_of(from.leaf);
         const alone = tree.nodes[@backingInt(from.leaf)].leaf.len == 1 and
             tree.parents[@backingInt(from.leaf)] == .none;
         if (owner != null and alone) return error.Unchanged;
+        if (owner == null and alone) return error.Last;
         const home: Home = if (owner == null) tree.home_of(from) else .default;
         tree.take(from);
-        // Each window holds a panel and the chat floats never, so a slot is free.
+        // At least one panel stays in the main window, so a slot is always free.
         const slot = tree.float_rooted(.none).?;
         const fresh = tree.alloc();
         tree.nodes[@backingInt(fresh)] = .{ .leaf = .of(item) };
@@ -366,8 +372,8 @@ pub const Tree = struct {
     /// The stack it leaves closes when it empties.
     pub fn move(tree: *Tree, item: Item, target: Index, slot: u32) Error!void {
         const stack = tree.leaf(target) orelse return error.NotLeaf;
-        if (item == .chat and tree.float_of(target) != null) return error.Pinned;
         const from = tree.find(item);
+        if (tree.is_last_in_main(from) and tree.float_of(target) != null) return error.Last;
         if (from.leaf == target) {
             var dest = @min(slot, stack.len);
             if (dest > from.slot) dest -= 1;
@@ -383,8 +389,8 @@ pub const Tree = struct {
     /// Puts `item` in a new leaf on `side` of the leaf `target`; they share a new split.
     pub fn split(tree: *Tree, item: Item, target: Index, side: Side) Error!void {
         const stack = tree.leaf(target) orelse return error.NotLeaf;
-        if (item == .chat and tree.float_of(target) != null) return error.Pinned;
         const from = tree.find(item);
+        if (tree.is_last_in_main(from) and tree.float_of(target) != null) return error.Last;
         if (from.leaf == target and stack.len == 1) return error.Unchanged;
         // The source closes first, so the new nodes always fit.
         tree.take(from);
@@ -522,6 +528,6 @@ pub const Tree = struct {
         for (tree.nodes, seen) |node, reached| {
             if (!reached and node != .free) return false;
         }
-        return tree.float_of(tree.find(.chat).leaf) == null;
+        return true;
     }
 };

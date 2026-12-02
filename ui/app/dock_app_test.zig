@@ -272,12 +272,36 @@ test "dock float: a drop outside the main window opens a window for the panel th
     try std.testing.expect(f.ctx.find_tag("sidebar_card") == null);
     const last = f.app.ui_state.docks.last orelse return error.NoTree;
     try std.testing.expect(last.float_of(last.find(.sidebar).leaf) != null);
-    // The chat stays in the main window: its drop outside does nothing.
+    // The chat floats too when dropped outside the main window.
     try f.app.dock.move(.views, f.app.dock.find(.chat).leaf, 1);
     _ = try f.t.settle(f.ctx, &f.app);
     const tab = (try box(f.ctx, "dock_tab_chat")).center();
     try drag(&f.t, f.ctx, &f.app, tab, .{ .x = -80, .y = 300 });
-    try std.testing.expectEqual(null, f.app.dock.float_of(f.app.dock.find(.chat).leaf));
+    try std.testing.expect(f.app.dock.float_of(f.app.dock.find(.chat).leaf) != null);
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock float: chat floats in its own window, draws, and docks back" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const from = (try box(f.ctx, "main_tab")).center();
+    const to = hint(f.ctx, &f.app, .views, .window);
+    try drag(&f.t, f.ctx, &f.app, from, to);
+    const slot = f.app.dock.float_of(f.app.dock.find(.chat).leaf) orelse return error.NotFloating;
+    try std.testing.expect(f.ctx.find_tag("center_card") == null);
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 500 }, 1));
+    defer t.deinit();
+    var screen = f.app.float_screen(slot);
+    _ = try t.settle(ctx, &screen);
+    try std.testing.expect(ctx.find_tag("center_card") != null);
+    f.app.dock_float_close(slot);
+    try std.testing.expectEqual(dock.Index.none, f.app.dock.floats[slot].root);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("center_card") != null);
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in

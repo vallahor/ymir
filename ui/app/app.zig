@@ -3985,9 +3985,11 @@ pub const App = struct {
         return null;
     }
 
-    /// The chat stays in the main window: its drag shows no New window hint.
+    /// Every panel can float into its own window, including the chat.
     fn dock_hint_shown(item: dock_file.Item, drop: frame_layout.Drop) bool {
-        return !(drop == .window and item == .chat);
+        _ = item;
+        _ = drop;
+        return true;
     }
 
     /// The window a frame draws: the main window or the floating window of a slot.
@@ -4246,8 +4248,53 @@ pub const App = struct {
         app.dock_float_placed[slot] = placed;
         try frame_layout.cards_begin(ctx, @src());
         defer frame_layout.cards_end(ctx);
-        try app.draw_dock(ctx, &placed, .{ .center = null, .sizes = sizes });
+        const center = app.float_center(ctx, &placed, sizes);
+        try app.draw_dock(ctx, &placed, .{ .center = center, .sizes = sizes });
         try app.dock_drop(ctx, .{ .float = slot });
+    }
+
+    /// Computes the chat pane geometry when the chat panel renders inside a floating window.
+    fn float_center(
+        app: *App,
+        ctx: *Context,
+        placed: *const frame_layout.Placed,
+        sizes: frame_layout.Sizes,
+    ) Center {
+        const frame_metrics = &ctx.metrics;
+        const strip = diff_view.Sizes.of(frame_metrics).strip;
+        const chat = placed.item_rect(&app.dock, .chat, strip);
+        const pixels = frame_metrics.unit == .pixel;
+        const cell_tab = !pixels and chat.height > 1;
+        const tab_height: f32 = if (pixels) strip else @floatFromInt(@intFromBool(cell_tab));
+        const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
+        const pane_height = @max(0, chat.height - tab_height);
+        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx);
+        const available = @max(0, pane_height - bottom - strips);
+        const lines_total = frame_metrics.lines_in(available);
+        const status_lines: u16 = @min(1, lines_total);
+        const notice_row = pixels and status_lines > 0 and app.composer.notice_len > 0;
+        const status_height = @as(f32, @floatFromInt(status_lines + @intFromBool(notice_row))) *
+            frame_metrics.line;
+        const column = app.column_width();
+        const width = composer_file.Composer.card_width(frame_metrics, chat.width, column);
+        const prompt = app.composer.extent(ctx, pane_height, width);
+        const prompt_height = @min(prompt.height, available - status_height);
+        const timeline_height = @max(0, available - prompt_height - status_height);
+        _ = sizes;
+        return .{
+            .width = chat.width,
+            .cell_tab = cell_tab,
+            .timeline_lines = frame_metrics.lines_in(timeline_height),
+            .timeline_height = timeline_height,
+            .prompt_height = prompt_height,
+            .visible_lines = prompt.visible_lines,
+            .status_lines = status_lines,
+            .notice = notice_row,
+            .flow_lines = 0,
+            .popup = .none,
+            .above = false,
+            .card_row = null,
+        };
     }
 
     /// The `build` of a floating window's frame for `ymui.renderer.run_frame`.
