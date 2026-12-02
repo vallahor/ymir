@@ -702,6 +702,12 @@ pub fn hidden_status(app: *const App, index: u32, current: ?u32, best: RowStatus
 
 /// Elapsed run time in minutes and hours: "<1m", "3m", "1h 5m"
 /// (elapsed_short, src/gui/app_sidebar.odin:202-209).
+/// Wall seconds for row times: a fixture's pinned time, else the frame's wall clock; 0: unknown.
+fn now_seconds(app: *const App) i64 {
+    if (app.side.now_s > 0) return app.side.now_s;
+    return @divFloor(app.wall_ms, 1000);
+}
+
 pub fn elapsed_short(seconds: i64, buffer: *[TAG_BYTES_MAX]u8) []const u8 {
     if (seconds < 60) return "<1m";
     if (seconds < 3600) {
@@ -1750,7 +1756,7 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
         .title = if (title.len > 0) title else "Unnamed worker",
         .id = run,
         .state = state,
-        .now_s = app.side.now_s,
+        .now_s = now_seconds(app),
     };
     if (current) {
         const identity = &app.workers.identities[i];
@@ -2948,7 +2954,8 @@ fn draw_child(
         extra_indent += sizes.icon_tile;
     }
     var time_buf: [TAG_BYTES_MAX]u8 = undefined;
-    const took: []const u8 = if (app.side.now_s > 0) blk: {
+    const now_s = now_seconds(app);
+    const took: []const u8 = if (now_s > 0) blk: {
         const started_ms = if (current)
             app.workers.meta[i].started_ms
         else
@@ -2958,10 +2965,10 @@ fn draw_child(
         else
             app.side.background.meta[i].ended_ms;
         if (state == .running and started_ms > 0) {
-            break :blk elapsed_short(app.side.now_s - @divTrunc(started_ms, 1000), &time_buf);
+            break :blk elapsed_short(now_s - @divTrunc(started_ms, 1000), &time_buf);
         }
         if (state != .running and ended_ms > 0) {
-            break :blk age_short(app.side.now_s - @divTrunc(ended_ms, 1000), &time_buf);
+            break :blk age_short(now_s - @divTrunc(ended_ms, 1000), &time_buf);
         }
         break :blk "";
     } else "";
