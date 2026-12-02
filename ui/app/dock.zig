@@ -8,18 +8,69 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-/// The panels of the frame. The sidebar is a panel like the others.
-pub const Item = enum(u8) { sidebar, chat, views };
+/// The panels of the frame. The sidebar and every tab kind are dockable panels.
+pub const Item = enum(u8) {
+    sidebar,
+    chat,
+    views,
+    files,
+    file,
+    terminal,
+    nets,
+    plan,
+    worker,
+    settings,
+
+    pub fn optional(item: Item) bool {
+        return switch (item) {
+            .sidebar, .chat, .views => false,
+            .files, .file, .terminal, .nets, .plan, .worker, .settings => true,
+        };
+    }
+
+    pub fn label(item: Item) []const u8 {
+        return switch (item) {
+            .sidebar => "Sidebar",
+            .chat => "Chat",
+            .views => "Views",
+            .files => "Files",
+            .file => "File",
+            .terminal => "Terminal",
+            .nets => "Nets",
+            .plan => "Plan",
+            .worker => "Worker",
+            .settings => "Settings",
+        };
+    }
+};
 pub const ITEMS_MAX: u32 = std.enums.values(Item).len;
 /// A full binary tree with one panel per leaf: no operation needs more nodes.
 pub const NODES_MAX: u32 = 2 * ITEMS_MAX - 1;
 
-/// The saved layouts a user keeps, by name: "Layout 1" to "Layout 9".
+/// The saved layouts a user keeps, with default names "Layout 1" to "Layout 9" or custom names.
 pub const LAYOUTS_MAX: u32 = 9;
+pub const LAYOUT_NAME_BYTES_MAX: usize = 32;
 pub const LAYOUT_NAMES: [LAYOUTS_MAX][]const u8 = names: {
     var names: [LAYOUTS_MAX][]const u8 = undefined;
     for (&names, 1..) |*name, number| name.* = std.fmt.comptimePrint("Layout {d}", .{number});
     break :names names;
+};
+
+pub const LayoutName = struct {
+    bytes: [LAYOUT_NAME_BYTES_MAX]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn slice(name: *const LayoutName) []const u8 {
+        return name.bytes[0..name.len];
+    }
+
+    pub fn from(text: []const u8) LayoutName {
+        var out: LayoutName = .{};
+        const n: u8 = @intCast(@min(text.len, LAYOUT_NAME_BYTES_MAX));
+        @memcpy(out.bytes[0..n], text[0..n]);
+        out.len = n;
+        return out;
+    }
 };
 
 pub const Index = enum(u32) {
@@ -109,7 +160,7 @@ pub const Float = struct {
     home: Home = .default,
 };
 
-/// The chat stays in the main window: the other panels float, one window each at most.
+/// At least one panel stays in the main window: the others float, one window each at most.
 pub const FLOATS_MAX: u32 = ITEMS_MAX - 1;
 
 pub const Place = struct { leaf: Index, slot: u32 };
@@ -162,14 +213,42 @@ pub const Tree = struct {
         return count;
     }
 
-    /// The stack that holds `item`; a valid tree holds each item once.
-    pub fn find(tree: *const Tree, item: Item) Place {
+    /// The stack that holds `item`, or null when an optional panel is closed.
+    pub fn find_opt(tree: *const Tree, item: Item) ?Place {
         for (tree.nodes, 0..) |node, number| {
             if (node != .leaf) continue;
             const slot = std.mem.findScalar(Item, node.leaf.slice(), item) orelse continue;
             return .{ .leaf = .at(@intCast(number)), .slot = @intCast(slot) };
         }
-        unreachable; // Every operation keeps each item in one stack; `valid` admits a load.
+        return null;
+    }
+
+    /// True when `item` is currently docked or floating in `tree`.
+    pub fn contains(tree: *const Tree, item: Item) bool {
+        return tree.find_opt(item) != null;
+    }
+
+    /// The stack that holds `item`; asserts that `item` is in `tree`.
+    pub fn find(tree: *const Tree, item: Item) Place {
+        return tree.find_opt(item) orelse unreachable;
+    }
+
+    /// Opens `item` into leaf `target` (or activates it when already present).
+    pub fn open(tree: *Tree, item: Item, target: Index) Error!void {
+        if (tree.find_opt(item) != null) {
+            tree.show(item);
+            return;
+        }
+        const stack = tree.leaf(target) orelse return error.NotLeaf;
+        stack.insert(stack.len, item);
+    }
+
+    /// Closes optional panel `item`, removing it from its stack and collapsing empty leaves.
+    pub fn close_item(tree: *Tree, item: Item) Error!void {
+        if (!item.optional()) return error.Pinned;
+        const from = tree.find_opt(item) orelse return error.Unchanged;
+        if (tree.is_last_in_main(from)) return error.Last;
+        tree.take(from);
     }
 
     pub fn leaf(tree: *Tree, index: Index) ?*Leaf {
@@ -239,18 +318,24 @@ pub const Tree = struct {
         return null;
     }
 
+    fn is_last_in_main(tree: *const Tree, from: Place) bool {
+        return tree.float_of(from.leaf) == null and
+            tree.nodes[@backingInt(from.leaf)].leaf.len == 1 and
+            tree.parents[@backingInt(from.leaf)] == .none;
+    }
+
     /// Moves `item` into a new floating window at `rect` and returns the window's slot. A
     /// panel from the main tree keeps its place there as the window's home.
     pub fn float(tree: *Tree, item: Item, rect: WindowRect) Error!u32 {
-        if (item == .chat) return error.Pinned;
         const from = tree.find(item);
         const owner = tree.float_of(from.leaf);
         const alone = tree.nodes[@backingInt(from.leaf)].leaf.len == 1 and
             tree.parents[@backingInt(from.leaf)] == .none;
         if (owner != null and alone) return error.Unchanged;
+        if (owner == null and alone) return error.Last;
         const home: Home = if (owner == null) tree.home_of(from) else .default;
         tree.take(from);
-        // Each window holds a panel and the chat floats never, so a slot is free.
+        // At least one panel stays in the main window, so a slot is always free.
         const slot = tree.float_rooted(.none).?;
         const fresh = tree.alloc();
         tree.nodes[@backingInt(fresh)] = .{ .leaf = .of(item) };
@@ -336,16 +421,14 @@ pub const Tree = struct {
     fn dock_home(tree: *Tree, item: Item, home: Home) void {
         switch (home) {
             .default => {},
-            .join => |at| {
-                const place = tree.find(at.anchor);
+            .join => |at| if (tree.find_opt(at.anchor)) |place| {
                 if (tree.float_of(place.leaf) == null) {
                     const stack = tree.leaf(place.leaf).?;
                     stack.insert(@min(at.slot, stack.len), item);
                     return;
                 }
             },
-            .split => |at| {
-                const place = tree.find(at.anchor);
+            .split => |at| if (tree.find_opt(at.anchor)) |place| {
                 if (tree.float_of(place.leaf) == null) {
                     var node = place.leaf;
                     for (0..at.levels) |_| {
@@ -366,8 +449,8 @@ pub const Tree = struct {
     /// The stack it leaves closes when it empties.
     pub fn move(tree: *Tree, item: Item, target: Index, slot: u32) Error!void {
         const stack = tree.leaf(target) orelse return error.NotLeaf;
-        if (item == .chat and tree.float_of(target) != null) return error.Pinned;
         const from = tree.find(item);
+        if (tree.is_last_in_main(from) and tree.float_of(target) != null) return error.Last;
         if (from.leaf == target) {
             var dest = @min(slot, stack.len);
             if (dest > from.slot) dest -= 1;
@@ -383,8 +466,8 @@ pub const Tree = struct {
     /// Puts `item` in a new leaf on `side` of the leaf `target`; they share a new split.
     pub fn split(tree: *Tree, item: Item, target: Index, side: Side) Error!void {
         const stack = tree.leaf(target) orelse return error.NotLeaf;
-        if (item == .chat and tree.float_of(target) != null) return error.Pinned;
         const from = tree.find(item);
+        if (tree.is_last_in_main(from) and tree.float_of(target) != null) return error.Last;
         if (from.leaf == target and stack.len == 1) return error.Unchanged;
         // The source closes first, so the new nodes always fit.
         tree.take(from);
@@ -516,12 +599,17 @@ pub const Tree = struct {
                 },
             }
         }
-        for (counts) |count| {
-            if (count != 1) return false;
+        for (std.enums.values(Item)) |item| {
+            const count = counts[@backingInt(item)];
+            if (item.optional()) {
+                if (count > 1) return false;
+            } else {
+                if (count != 1) return false;
+            }
         }
         for (tree.nodes, seen) |node, reached| {
             if (!reached and node != .free) return false;
         }
-        return tree.float_of(tree.find(.chat).leaf) == null;
+        return true;
     }
 };
