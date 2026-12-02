@@ -173,6 +173,19 @@ test "ask card: one question with its options and the Recommended badge, a digit
     try testing.expectEqualStrings(picked, try screen.value());
 }
 
+// reference: src/gui/app_ask_refs.odin:239-240 (the Related button: the Search icon, then its
+// label "Related", i18n.odin:1855)
+test "ask card: the Related button shows its label beside the Search icon" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(ONE);
+    try testing.expect(screen.ctx.find_tag("ask_related") != null);
+    // A label with an icon draws only the icon: the word is its own text, after the icon.
+    try testing.expect(screen.shows("\"Related\"\n"));
+    try testing.expect(screen.shows("icon=search"));
+}
+
 // no reference test: git grep -n -l 'ask_other_field' a0301b53d -- 'src/gui/*test*'
 // The Other row: src/gui/app_ask.odin:656 (ask_other_field); Escape: app_ask.odin:110.
 test "ask card: the Other field replaces the pick and Enter sends it; Escape cancels" {
