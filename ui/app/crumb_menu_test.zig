@@ -55,6 +55,8 @@ const Screen = struct {
     }
 };
 
+// no reference test: the tab_active fill of the active worker and Main tabs is a user decision
+// (lesson 170, docs/lessons/decisions/), not reference behavior.
 test "worker breadcrumb: pick the second worker and return to Main without moving the cards" {
     var s: Screen = undefined;
     try s.init(&.{first});
