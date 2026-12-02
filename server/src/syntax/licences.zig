@@ -132,10 +132,104 @@ fn version_of(revision: []const u8) []const u8 {
     return if (revision.len == COMMIT_BYTES) revision[0..8] else revision;
 }
 
-/// Each built-in grammar, then the query files with their own licence (THIRD_PARTY.md: the
-/// Zed queries of the odin grammar). reference: src/syntax_tree/licences.odin:67.
-pub const GRAMMARS: [std.enums.values(Builtin).len + 1]protocol.GrammarLicence = list: {
-    var out: [std.enums.values(Builtin).len + 1]protocol.GrammarLicence = undefined;
+const ZED_CORE_REV = "125ca867";
+const ZED_CORE_REPO = "github.com/zed-industries/zed";
+
+fn zed_core_query(comptime name: []const u8) protocol.GrammarLicence {
+    return .{
+        .name = name ++ " queries",
+        .version = ZED_CORE_REV,
+        .licence = "GPL-3.0",
+        .repo = ZED_CORE_REPO,
+    };
+}
+
+/// Every query file shipped under server/src/syntax/queries/ with its own source, version and
+/// licence (separate from linked parser code). reference: src/syntax_tree/licences.odin:63-75.
+pub const QUERIES = [_]protocol.GrammarLicence{
+    zed_core_query("c"),
+    zed_core_query("cpp"),
+    zed_core_query("css"),
+    zed_core_query("go"),
+    .{
+        .name = "html queries",
+        .version = "0.3.2",
+        .licence = "GPL-3.0",
+        .repo = "github.com/zed-extensions/html",
+    },
+    zed_core_query("javascript"),
+    zed_core_query("json"),
+    zed_core_query("markdown"),
+    zed_core_query("python"),
+    zed_core_query("rust"),
+    zed_core_query("typescript"),
+    zed_core_query("yaml"),
+    .{
+        .name = "csharp queries",
+        .version = "1.2.2",
+        .licence = "Apache-2.0",
+        .repo = "github.com/zed-extensions/csharp",
+    },
+    .{
+        .name = "java queries",
+        .version = "6.8.30",
+        .licence = "Apache-2.0",
+        .repo = "github.com/zed-extensions/java",
+    },
+    .{
+        .name = "kotlin queries",
+        .version = "0.3.4",
+        .licence = "MIT",
+        .repo = "github.com/zed-extensions/kotlin",
+    },
+    .{
+        .name = "lua queries",
+        .version = "0.1.11",
+        .licence = "Apache-2.0",
+        .repo = "github.com/zed-extensions/lua",
+    },
+    .{
+        .name = "odin queries",
+        .version = "0.3.16",
+        .licence = "MIT",
+        .repo = "github.com/zed-extensions/odin",
+    },
+    .{
+        .name = "php queries",
+        .version = "0.5.4",
+        .licence = "Apache-2.0",
+        .repo = "github.com/zed-extensions/php",
+    },
+    .{
+        .name = "ruby queries",
+        .version = "0.16.22",
+        .licence = "Apache-2.0",
+        .repo = "github.com/zed-extensions/ruby",
+    },
+    .{
+        .name = "swift queries",
+        .version = "0.4.11",
+        .licence = "Apache-2.0",
+        .repo = "github.com/zed-extensions/swift",
+    },
+    .{
+        .name = "zig queries",
+        .version = "0.4.2",
+        .licence = "Apache-2.0",
+        .repo = "github.com/zed-extensions/zig",
+    },
+    .{
+        .name = "gitignore queries",
+        .version = "c63c6c02",
+        .licence = "Apache-2.0",
+        .repo = "github.com/d1y/git_firefly",
+    },
+};
+
+/// Each built-in grammar, then each shipped query with its own licence.
+/// reference: src/syntax_tree/licences.odin:55-75.
+pub const GRAMMARS: [std.enums.values(Builtin).len + QUERIES.len]protocol.GrammarLicence = list: {
+    var out: [std.enums.values(Builtin).len + QUERIES.len]protocol.GrammarLicence = undefined;
     for (std.enums.values(Builtin), 0..) |builtin, index| {
         const source = SOURCES.get(builtin);
         out[index] = .{
@@ -145,12 +239,8 @@ pub const GRAMMARS: [std.enums.values(Builtin).len + 1]protocol.GrammarLicence =
             .repo = "github.com/" ++ source.repo,
         };
     }
-    out[out.len - 1] = .{
-        .name = "odin queries",
-        .version = "0.3.16",
-        .licence = "MIT",
-        .repo = "github.com/zed-extensions/odin",
-    };
+    const base = std.enums.values(Builtin).len;
+    for (QUERIES, 0..) |q, qi| out[base + qi] = q;
     break :list out;
 };
 
@@ -375,4 +465,66 @@ pub fn read_installed(
 
     std.mem.sort(protocol.GrammarLicence, out.items, {}, less_by_name);
     return out.items;
+}
+
+// reference: src/syntax_tree/licences.odin:63-75 (query rows have their own version, licence and
+// repository, separate from the linked parser code).
+test "licences: GRAMMARS lists every built-in grammar and every shipped query" {
+    const expected = [_]protocol.GrammarLicence{
+        .{
+            .name = "c queries",
+            .version = "125ca867",
+            .licence = "GPL-3.0",
+            .repo = "github.com/zed-industries/zed",
+        },
+        .{
+            .name = "lua queries",
+            .version = "0.1.11",
+            .licence = "Apache-2.0",
+            .repo = "github.com/zed-extensions/lua",
+        },
+        .{
+            .name = "odin queries",
+            .version = "0.3.16",
+            .licence = "MIT",
+            .repo = "github.com/zed-extensions/odin",
+        },
+        .{
+            .name = "zig queries",
+            .version = "0.4.2",
+            .licence = "Apache-2.0",
+            .repo = "github.com/zed-extensions/zig",
+        },
+        .{
+            .name = "gitignore queries",
+            .version = "c63c6c02",
+            .licence = "Apache-2.0",
+            .repo = "github.com/d1y/git_firefly",
+        },
+        .{
+            .name = "kotlin queries",
+            .version = "0.3.4",
+            .licence = "MIT",
+            .repo = "github.com/zed-extensions/kotlin",
+        },
+        .{
+            .name = "swift queries",
+            .version = "0.4.11",
+            .licence = "Apache-2.0",
+            .repo = "github.com/zed-extensions/swift",
+        },
+    };
+    try std.testing.expectEqual(std.enums.values(Builtin).len + 22, GRAMMARS.len);
+    for (expected) |want| {
+        var found = false;
+        for (GRAMMARS) |got| {
+            if (!std.mem.eql(u8, got.name, want.name)) continue;
+            try std.testing.expectEqualStrings(want.version, got.version);
+            try std.testing.expectEqualStrings(want.licence, got.licence);
+            try std.testing.expectEqualStrings(want.repo, got.repo);
+            found = true;
+            break;
+        }
+        try std.testing.expect(found);
+    }
 }

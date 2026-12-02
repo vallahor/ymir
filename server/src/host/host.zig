@@ -1676,7 +1676,10 @@ test "host: the initialize reply lists the built-in grammars with their licences
         .{ .ignore_unknown_fields = true },
     );
     const grammars = reply.result.server_info.grammars;
-    try std.testing.expectEqual(std.enums.values(grammars_table.Builtin).len + 1, grammars.len);
+    try std.testing.expectEqual(
+        std.enums.values(grammars_table.Builtin).len + grammars_table.QUERIES.len,
+        grammars.len,
+    );
 }
 
 // reference: src/syntax_tree/store_test.odin:96-98 (local grammar) and :119-121 (installed
