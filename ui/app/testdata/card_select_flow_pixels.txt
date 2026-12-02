@@ -25,14 +25,12 @@ text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 223,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 14,116 232x46 color=selection radius=round tag=session_0
-text 33,124 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,123 142x16
-text 58,123 112x16 role=medium color=strong "Fix the parser"
+text 33,132 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,124 142x30
+text 58,124 112x16 role=medium color=strong "Fix the parser"
+text 58,140 140x14 role=small color=muted "Awaiting: Pick a br…"
 scissor_end 0,0 0x0
-text 210,124 28x14 role=small color=warning "idle"
-scissor_start 32,146 206x16
-text 58,146 161x14 role=small color=muted "Awaiting: Pick a branch"
-scissor_end 0,0 0x0
+text 210,132 28x14 role=small color=warning "idle"
 scissor_end 0,0 0x0
 text 19,469 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0

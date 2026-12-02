@@ -2392,13 +2392,11 @@ fn draw_session(
     const status = row_status(app, index);
     var reason_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const reason = row_reason(app, index, status, &reason_buf);
-    const pixel_reason = ctx.metrics.unit == .pixel and !renaming and reason.len > 0;
-    if (pixel_reason) {
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow });
-    }
+    // The icon, the title over its reason, and the rest share the row's vertical center
+    // (src/gui/app_sidebar.odin:740-765).
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
-        .height = if (pixel_reason) .{ .fixed = sizes.row } else .fit,
+        .height = .fit,
         .gap = .row_gap,
         .align_y = .center,
     });
@@ -2457,7 +2455,7 @@ fn draw_session(
 
     if (renaming) {
         try side_rename_field(app, ctx, session_id);
-    } else if (reason.len > 0 and !pixel_reason) {
+    } else if (reason.len > 0) {
         _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         const strong = cursor or selected or status == .unread or hit.hovered;
         _ = try ymui.label(ctx, @src(), shown, .{
@@ -2549,27 +2547,6 @@ fn draw_session(
         ymui.box_end(ctx);
     }
     ymui.row_end(ctx);
-    if (pixel_reason) {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .{ .fixed = sizes.reason },
-            .gap = .none,
-            .align_y = .start,
-            .clip_x = true,
-        });
-        try space(ctx, @src(), sizes.icon_tile + gap);
-        var reason_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
-        const first_nl = std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len;
-        const reason_room = @max(0, frame.width - inset - left - sizes.icon_tile - gap - sizes.row_right);
-        const shown_reason = fit_text(ctx, .small, reason[0..first_nl], reason_room, &reason_fit_buf);
-        _ = try ymui.label(ctx, @src(), shown_reason, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-        ymui.row_end(ctx);
-        ymui.column_end(ctx);
-    }
     try space(ctx, @src(), sizes.row_right);
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);
@@ -2845,20 +2822,22 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
 
 /// Worker nesting arrow aligned to first-line text ink center
 /// (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
-fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!void {
+/// The arrow's id: its caller centers its ink on the capital ink of the row's title.
+fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!ymui.Id {
     _ = try ymui.box_begin(ctx, @src(), .{
         .width = .{ .fixed = sizes.worker_arrow },
         .height = .{ .fixed = sizes.worker_arrow },
         .align_x = .center,
         .align_y = .center,
     });
-    _ = try ymui.label(ctx, @src(), Icon.corner_down_right.glyph(), .{
+    const arrow = try ymui.label(ctx, @src(), Icon.corner_down_right.glyph(), .{
         .icon = .corner_down_right,
         .icon_size = .small,
         .color = .faint,
         .wrap = .none,
     });
     ymui.box_end(ctx);
+    return arrow;
 }
 
 /// Optically centered square worker badge (worker_square_icon, src/gui/app_sidebar.odin:616-625).
@@ -2940,7 +2919,7 @@ fn draw_child(
     try space(ctx, @src(), sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0);
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
-    try worker_arrow_icon(ctx, sizes);
+    const arrow = try worker_arrow_icon(ctx, sizes);
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
     // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
     var extra_indent: f32 = 0;
@@ -2982,11 +2961,13 @@ fn draw_child(
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     try space(ctx, @src(), sizes.worker_title_left);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), shown_title, .{
+    const title_id = try ymui.label(ctx, @src(), shown_title, .{
         .role = .small,
         .color = if (selected or hit.hovered) .strong else .muted,
         .wrap = .none,
     });
+    // The arrow's ink takes the middle of the title's capitals (src/gui/app_sidebar.odin:599-612).
+    ctx.align_icon_to_capital(arrow, title_id);
     ymui.box_end(ctx);
     if (took.len > 0) {
         _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
@@ -3064,14 +3045,15 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
     const color = status_color(st);
     if (!btw.oracle) {
         try space(ctx, @src(), sizes.worker_left + if (card) sizes.card_indent else 0);
-        try worker_arrow_icon(ctx, sizes);
+        const arrow = try worker_arrow_icon(ctx, sizes);
         try side_icon(ctx, @src(), sizes.icon_tile, .diamond, color, null);
         try space(ctx, @src(), sizes.worker_title_left);
-        _ = try ymui.label(ctx, @src(), "/btw", .{
+        const btw_title = try ymui.label(ctx, @src(), "/btw", .{
             .role = .small,
             .color = if (hit.hovered) .strong else .muted,
             .wrap = .none,
         });
+        ctx.align_icon_to_capital(arrow, btw_title);
     } else {
         try space(ctx, @src(), sizes.worker_left + sizes.worker_arrow + if (card) sizes.card_indent else 0);
         try side_icon(ctx, @src(), sizes.worker_arrow, .circle, color, null);

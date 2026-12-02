@@ -582,7 +582,7 @@ local USES = {
   md_mermaid = { "md_mermaid" },
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
     "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave" },
-  worker_menu = { "menu_covers", "dismiss_workers" },
+  worker_menu = { "menu_covers", "dismiss_workers", "sidebar_reason_arrow" },
   sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "a11y_keys_palette",
     "sidebar_hide", "wave2_menus",
     "wave3_end_shortcuts", "tooltip" },
