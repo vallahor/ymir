@@ -3484,6 +3484,7 @@ pub const App = struct {
                     .width = center.width,
                     .column_width = app.column_width(),
                     .root = app.project_root(),
+                    .now_unix_ms = app.wall_ms,
                     .empty = if (ready) "" else app.worker_empty_text(&buffer),
                 },
             );
@@ -4519,6 +4520,7 @@ pub const App = struct {
                 .root = app.project_root(),
                 .paths = &app.paths,
                 .session = app.current(),
+                .now_unix_ms = app.wall_ms,
                 .has_dialog = center.card_row != null,
                 .workers = worker_refs_buf[0..worker_n],
                 .rail_hidden = app.client_settings.rail_hidden,
