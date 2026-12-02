@@ -2,10 +2,10 @@
 --
 --   ymir-server script tools/release.lua [--dry] [--debug] [--gui] [--zig ZIG] [--version V] [--out DIR]
 --                                        [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]
---                                        [--target ARCH-linux|ARCH-windows] [--channel stable|nightly]
+--                                        [--target ARCH-linux] [--channel stable|nightly]
 --
 -- Run it from the repository root. It builds ymir-server and ymir-tui for the host target, or
--- the Linux or Windows target that --target names, with ReleaseFast
+-- the Linux target that --target names, with ReleaseFast
 -- (`zig build --prefix OUT/stage`), then makes OUT/ymir-VERSION-OS-ARCH with:
 --   ymir-server, ymir-tui          the binaries (no ymir-tui on Windows yet)
 --   ymir                           the print client on POSIX;
@@ -36,30 +36,25 @@
 --              The build checks the version with shared/Version.zig (-Dversion).
 --   --channel  stable or nightly (default nightly), for the default version.
 --   --out      the output folder (default zig-out/release). The script replaces OUT/ymir-VERSION-OS-ARCH.
---   --fff      the fff library to ship (default: the YMIR_FFF_LIB variable, else the library that
---              the build installs from fff's package for the target). --no-fff ships none.
+--   --fff      the fff library to ship (default: the YMIR_FFF_LIB variable). --no-fff ships none.
 --   --repo     repository for `ymir-server update --check` (default vallahor/ymir).
 --   --jobs N   passes -jN to zig build.
 --   --target   aarch64-linux or x86_64-linux: the Linux release, also from another system.
 --              A Linux release, also one for the host, links glibc 2.29 (LINUX_TARGETS), not the
 --              glibc of the host.
---              aarch64-windows or x86_64-windows: the Windows release (WINDOWS_TARGETS), also
---              from another system. It has no ymir-tui; with --gui it has ymir.exe.
 -- Exit 0 when the plan holds (--dry) or the folder is made, 1 when an input or a step fails, 2 on a usage error.
 
 local FFF_VERSION = "0.11.0"
 local BUILD_SECONDS = 3600
 local USAGE = "usage: ymir-server script tools/release.lua [--dry] [--debug] [--gui] [--zig ZIG] [--version V] [--out DIR]\n"
   .. "                                             [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]\n"
-  .. "                                             [--target ARCH-linux|ARCH-windows]"
+  .. "                                             [--target ARCH-linux]"
   .. " [--channel stable|nightly]\n"
 
 -- The zig target of each Linux release. The glibc version is the lowest one that the symbols of
 -- the binaries need (pow in libm, GLIBC_2.29; docs/install.md). Without it, Zig links the glibc of
 -- the build machine, and a release built on a newer system does not start on an older one.
 local LINUX_TARGETS = { aarch64 = "aarch64-linux-gnu.2.29", x86_64 = "x86_64-linux-gnu.2.29" }
--- The zig target of each Windows release: the MinGW ABI, which needs no Windows SDK on the build machine.
-local WINDOWS_TARGETS = { aarch64 = "aarch64-windows-gnu", x86_64 = "x86_64-windows-gnu" }
 
 -- The licences of the packages linked into the binaries, one entry per licence file. `package` is a
 -- dependency of build.zig.zon (a path "ghostty/uucode" is a dependency of that package's build.zig.zon).
@@ -222,8 +217,8 @@ end
 if opts.fff and opts["no-fff"] then usage("--fff and --no-fff exclude each other") end
 if opts.jobs and not opts.jobs:match("^%d+$") then usage("--jobs takes a number") end
 if opts.repo and not opts.repo:match("^[%w%-%._]+/[%w%-%._]+$") then usage("--repo takes OWNER/REPO") end
-if opts.target and not (opts.target:match("^[%w_]+%-linux$") or opts.target:match("^[%w_]+%-windows$")) then
-  usage("--target takes ARCH-linux or ARCH-windows")
+if opts.target and not opts.target:match("^[%w_]+%-linux$") then
+  usage("--target takes ARCH-linux")
 end
 local VERSION_SHAPE = "^[1-9]%d*%.w[1-9]%d?%.d[1-7]%.%l[1-9]%-%l+[%w%.%+]*$"
 if opts.version and not opts.version:match(VERSION_SHAPE) then
@@ -395,15 +390,13 @@ end
 local version = version_of()
 local target, why
 if opts.target then
-  local arch, os_name = opts.target:match("^([%w_]+)%-(%a+)$")
-  target = { arch = arch, os = os_name }
+  target = { arch = opts.target:match("^([%w_]+)%-linux$"), os = "linux" }
 else
   target, why = host_target()
   if not target then stop(why) end
 end
-local zig_target = opts.target and ({ linux = LINUX_TARGETS, windows = WINDOWS_TARGETS })[target.os][target.arch]
+local zig_target = target.os == "linux" and LINUX_TARGETS[target.arch]
 if target.os == "linux" and not zig_target then stop("no Linux release for " .. target.arch) end
-if opts.target and target.os == "windows" and not zig_target then stop("no Windows release for " .. target.arch) end
 local windows = target.os == "windows"
 local exe = windows and ".exe" or ""
 local fff_name = ({ macos = "libfff_c.dylib", windows = "libfff_c.dll" })[target.os] or "libfff_c.so"
@@ -437,12 +430,7 @@ if not windows or opts.gui then
   add("ymir" .. exe, path.join(stage, "bin", "ymir" .. exe), "built")
 end
 if not opts["no-fff"] then
-  local fff_file = opts.fff or env.get("YMIR_FFF_LIB")
-  if fff_file then
-    add(fff_name, fff_file, "needs")
-  else
-    add(fff_name, path.join(stage, "bin", fff_name), "built")
-  end
+  add(fff_name, opts.fff or env.get("YMIR_FFF_LIB"), "needs")
   for _, licence in ipairs(LICENSES) do
     if licence.beside then add("libfff_c-LICENSE", licence.repo, "repo") end
   end

@@ -285,7 +285,7 @@ fn mode_of(permissions: Io.File.Permissions, name: []const u8) Mode {
 }
 
 /// The files under `folder` as `/`-separated relative paths, in no order.
-fn list_files(arena: Allocator, io: Io, folder: Io.Dir) ![][]const u8 {
+pub fn list_files(arena: Allocator, io: Io, folder: Io.Dir) ![][]const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     // The folders still to read, as relative paths; "" is `folder` itself.
     var pending: std.ArrayList([]const u8) = .empty;
