@@ -1006,6 +1006,112 @@ test "timeline notice: each message kind has its icon" {
     }
 }
 
+fn notice_frame_at(comptime text_json: []const u8, width: f32) !MarkdownFrame {
+    var f = try MarkdownFrame.init("x");
+    errdefer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"m\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"at\":\"2025-10-29T14:03:22Z\"," ++
+        "\"data\":{\"x-ymir/notice\":true,\"text\":\"" ++ text_json ++ "\"}}]}");
+    f.renderer.frame_metrics.size.width = width;
+    return f;
+}
+
+/// The drawn text commands of the notice, in drawn order: the header, the body lines and
+/// "Show more" when shown.
+fn notice_texts(result: *const ymui.Frame, out: []ymui.metrics.Rect) ![]ymui.metrics.Rect {
+    var count: usize = 0;
+    for (result.commands) |*cmd| {
+        if (cmd.kind != .text) continue;
+        if (result.user_data(cmd)) |data| if (data.icon != .none) continue;
+        if (count == out.len) return error.TooManyTexts;
+        out[count] = cmd.box;
+        count += 1;
+    }
+    return out[0..count];
+}
+
+const WORKER_REPORT = "[ymir_worker completed] **w** (runId `yw_1`, agent worker)\\n" ++
+    "**What I found**\\n" ++
+    "- word word word word word word word word word word word word word word word word " ++
+    "word word word word word word word word word word word word word word word word\\n" ++
+    "- second\\n" ++
+    "hidden";
+
+// reference: src/gui/app_notices.odin:36 and 58-74 (lh := ctx.line_h[.Small]; the header, each
+// body line and "Show more" take one lh)
+test "timeline notice: each notice line is one Small line high" {
+    var f = try notice_frame_at("[ymir_worker completed] **w** (runId `yw_1`)\\nl1\\nl2\\nl3\\nl4", 640);
+    defer f.deinit();
+    _ = try f.record();
+    const result = try f.frame();
+    const small = f.renderer.measure_text(.small, " ").height;
+    var buffer: [16]ymui.metrics.Rect = undefined;
+    const boxes = try notice_texts(&result, &buffer);
+    try testing.expectEqual(5, boxes.len);
+    for (boxes[1..], boxes[0 .. boxes.len - 1]) |box, above| {
+        try testing.expectApproxEqAbs(small, box.y - above.y, 0.01);
+    }
+}
+
+// reference: src/gui/app_notices.odin:62 and 67 (the header and the body take
+// tw - (x - left); the body wraps at that width)
+test "timeline notice: the body wraps at the drawn column and no line passes it" {
+    var f = try notice_frame_at(WORKER_REPORT, 420);
+    defer f.deinit();
+    _ = try f.record();
+    const result = try f.frame();
+    const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
+    const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
+    const right = list.x + list.width;
+    const first = try label_box(&result, "**What I found**");
+    var buffer: [16]ymui.metrics.Rect = undefined;
+    const boxes = try notice_texts(&result, &buffer);
+    for (boxes) |box| try testing.expect(box.x + box.width <= right + 0.5);
+    // The first wrapped line of the bullet fills the column: one more " word" does not fit.
+    const bullet = boxes[2];
+    try testing.expectApproxEqAbs(first.x, bullet.x, 0.01);
+    try testing.expect(bullet.x + bullet.width + f.renderer.measure_text(.small, " word").width > right);
+}
+
+// reference: src/gui/app_notices.odin:67-75 (the wrapped lines: 3 shown, then "Show more")
+test "timeline notice: a wrapped worker report shows 3 lines then Show more" {
+    var f = try notice_frame_at(WORKER_REPORT, 420);
+    defer f.deinit();
+    _ = try f.record();
+    const result = try f.frame();
+    var buffer: [16]ymui.metrics.Rect = undefined;
+    const boxes = try notice_texts(&result, &buffer);
+    try testing.expectEqual(5, boxes.len);
+    const more = try label_box(&result, "Show more");
+    try testing.expectEqual(more.y, boxes[4].y);
+    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "\"- second\"") == null);
+}
+
+// reference: src/gui/app_notices.odin:51-53 and 61 (header "who · kind · HH:MM", drawn with
+// label_ellipsis in tw - (x - left))
+test "timeline notice: the header ends with its time and ellipsizes in the column" {
+    {
+        var f = try notice_frame_at("[ymir_worker completed] **w** (runId `yw_1`)\\nok", 640);
+        defer f.deinit();
+        _ = try f.record();
+        const result = try f.frame();
+        _ = try label_box(&result, "w · Worker ended · 14:03");
+    }
+    var f = try notice_frame_at("[ymir_worker completed] **a-very-long-worker-name-" ++
+        "that-does-not-fit-in-the-narrow-column-of-the-chat** (runId `yw_1`)\\nok", 420);
+    defer f.deinit();
+    _ = try f.record();
+    const result = try f.frame();
+    const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
+    const list = f.ctx.box_of(list_id) orelse return error.TagNotFound;
+    var buffer: [16]ymui.metrics.Rect = undefined;
+    const boxes = try notice_texts(&result, &buffer);
+    try testing.expect(boxes[0].x + boxes[0].width <= list.x + list.width + 0.5);
+    try testing.expect(std.mem.find(u8, f.renderer.recorded(), "…\"") != null);
+}
+
 // no reference test: git grep -n 'tool_last_line' a0301b53d -- 'src/gui/*test*' (none);
 // reference: src/gui/app_layout.odin:699-704 (a folded running tool: its last output line)
 test "tool card: a folded running tool shows its last output line" {
