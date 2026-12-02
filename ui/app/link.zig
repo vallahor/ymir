@@ -186,6 +186,25 @@ pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const 
     return std.mem.eql(u8, root, app.project_root());
 }
 
+/// A folder picked while the host is away joins the saved projects and the sidebar, as the
+/// reference lists a picked folder with no host call (src/gui/app_palette.odin:176-181,
+/// unhide_project). Its sessions load at the next attach (`load_project_groups`).
+pub fn list_folder(app: *App, io: std.Io, path: []const u8) void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = ymir_client.discover.real_folder(io, path, &buffer) catch |err| {
+        app.composer.set_notice(.failure, "Open folder: {t}", .{err});
+        return;
+    };
+    list_folder_root(app, root) catch |err|
+        app.composer.set_notice(.failure, "Open folder: {t}", .{err});
+}
+
+fn list_folder_root(app: *App, root: []const u8) (Allocator.Error || error{TooManyProjects})!void {
+    try state_file.seed_projects(app.gpa, &app.ui_state, app.project_root());
+    try state_file.add_project(app.gpa, &app.ui_state, root);
+    _ = try sidebar.add_project_group(app, root);
+}
+
 fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []const u8) Error!void {
     const project: Project = .{ .root = root };
     const first = try project_sessions(client, arena, project, SESSIONS_PAGE, null);
@@ -267,6 +286,12 @@ pub fn load_project_draft(
     project: Project,
 ) LinkError!void {
     try read_project_draft(app, client, arena, project);
+    // With no model of the project or of the host, a new session starts on the last model
+    // picked (src/gui/app_security.odin:26, start_model; src/session_launch/launch.odin:13-14).
+    const last = app.ui_state.settings.last_model;
+    if (app.status.model().len == 0 and last.len > 0) {
+        app.take_setting(.{ .key = "model", .value = .{ .string = last } });
+    }
     if (app.status.model().len == 0) return;
     load_project_catalog(app, client, arena, project) catch |err|
         return report(app, client, "model/list", err);
@@ -532,19 +557,6 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     for (values.settings) |setting| app.take_setting(setting);
 }
 
-/// A session of another group makes that group's folder the app's folder: a new session and
-/// the composer's files then use it.
-fn follow_group(app: *App, group: u8) Allocator.Error!void {
-    if (group >= app.side.project_count or group == sidebar.current_project(app)) return;
-    const root = app.side.projects[group].cwd.get();
-    if (root.len == 0) return;
-    const draft_key = try app.gpa.print("new:{s}", .{root});
-    app.gpa.free(app.new_draft_key);
-    app.new_draft_key = draft_key;
-    app.set_project_root(root);
-    app.set_project(std.fs.path.basename(root));
-}
-
 fn more_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const before = app.side.next_cursor() orelse return;
     const room = app_file.SESSIONS_MAX - app.session_count();
@@ -594,7 +606,8 @@ fn perform_intent(
             const id = try arena.dupe(u8, app.session_id(index));
             const group = app.sessions.items[index].project;
             try open(app, client, arena, id);
-            try follow_group(app, group);
+            // A session of another group makes that group's folder the app's folder.
+            try sidebar.use_project_folder(app, group);
             if (pending) |run| {
                 if (app.workers.find(run.get())) |worker| app.open_worker(@backingInt(worker));
             }
@@ -1766,6 +1779,17 @@ fn write_context(
     app.take_setting(.{ .key = "context", .value = value, .scope = .global });
 }
 
+/// A model picked for ymir's agent is the last model: a new session starts on it when nothing
+/// else names one (src/gui/app_header.odin:122-127). A model of another backend (Claude Code,
+/// Antigravity) is not kept: the reference hands its pick to that agent (model_pick). Called
+/// after the app took the value.
+fn remember_model(app: *App, key: []const u8, value: wire.Value) Allocator.Error!void {
+    if (std.meta.stringToEnum(enum { model }, key) == null) return;
+    if (value != .string or value.string.len == 0) return;
+    if (draft_backend(&app.status) != null) return;
+    try state_file.set_font_name(app.gpa, &app.ui_state.settings.last_model, value.string);
+}
+
 /// Save a launch choice without creating a session, then read the effective settings.
 fn write_project_draft(
     app: *App,
@@ -1800,6 +1824,7 @@ fn write_project_draft(
             if (client.last_error.kind == .conflict) {
                 if (chosen == .model or chosen == .typed or chosen == .thinking) {
                     app.take_setting(.{ .key = write.key, .value = write.value });
+                    try remember_model(app, write.key, write.value);
                     if (chosen == .model and write.value == .string) {
                         const entry = app.palette.entries.items[chosen.model];
                         app.status.set_model_name(app.palette.text(entry.detail));
@@ -1821,6 +1846,7 @@ fn write_project_draft(
     };
     if (is_mode) app.draft_mode = null;
     try read_project_draft(app, client, arena, project);
+    try remember_model(app, write.key, write.value);
     if (chosen == .model and write.value == .string) {
         if (std.mem.eql(u8, app.status.model(), write.value.string)) {
             const entry = app.palette.entries.items[chosen.model];
@@ -1930,6 +1956,7 @@ fn write_setting(
     };
     // The value counts at once: a chosen theme stays, with no frame of the one before it.
     app.take_setting(.{ .key = key, .value = value, .scope = write.scope.layer() });
+    try remember_model(app, key, value);
     const key_kind = std.meta.stringToEnum(enum { model }, key);
     if (key_kind == .model) {
         try read_session(app, client, arena, session);

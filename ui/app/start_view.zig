@@ -22,6 +22,11 @@ const ACCESS_LABEL_BYTES_MAX = 64;
 const EMPTY_RECENT = 5;
 /// A recent session's row, in logical px (reference PALETTE_ROW, src/gui/app_palette.odin:24).
 const PALETTE_ROW = 28;
+/// The recent list's widest, in logical px (reference draw_empty_recent,
+/// src/gui/app_layout.odin:1037: `w := min(tw, 420 * S)`).
+const RECENT_WIDTH_MAX = 420;
+/// The bytes of a title cut to the row, with its "…".
+const TITLE_SHOWN_BYTES_MAX = 512;
 const TAG_BYTES_MAX = 32;
 const AGE_BYTES_MAX = sidebar.TAG_BYTES_MAX;
 
@@ -90,7 +95,8 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     });
     defer ymui.column_end(ctx);
 
-    const inner_width = @min(@max(width - 48, 280), 460);
+    const scale = ctx.metrics.line / 20;
+    const inner_width = @min(@max(width - 48 * scale, 280 * scale), 460 * scale);
     _ = try ymui.column_begin(ctx, @src(), .{
         .tag = "start_view_inner",
         .width = .{ .fixed = inner_width },
@@ -104,7 +110,7 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     {
         if (try timeline_layout.draw_first_run(ctx)) action = .setup_provider;
     }
-    if (try draw_recent(ctx, app)) |index| action = .{ .open = index };
+    if (try draw_recent(ctx, app, inner_width)) |index| action = .{ .open = index };
 
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
@@ -227,8 +233,9 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
 /// "Continue last" and the project's recent sessions (title, age); a click opens one. Null:
 /// nothing was clicked. Nothing shows when the project has no session.
 /// reference: src/gui/app_layout.odin:1014 (draw_empty_recent)
-fn draw_recent(ctx: *Context, app: *const App) Error!?u32 {
+fn draw_recent(ctx: *Context, app: *const App, width: f32) Error!?u32 {
     std.debug.assert(app.current() == null);
+    std.debug.assert(width > 0);
     const count = app.session_count();
     if (count == 0) return null;
     var opened: ?u32 = null;
@@ -242,9 +249,18 @@ fn draw_recent(ctx: *Context, app: *const App) Error!?u32 {
         opened = last;
     }
     ymui.row_end(ctx);
-    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .gap = .xs });
+    const scale = ctx.metrics.line / 20;
+    const list_width = @min(width, RECENT_WIDTH_MAX * scale);
+    const inset = ctx.metrics.gap(.sm);
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .tag = "start_recent",
+        .width = .{ .fixed = list_width },
+        .gap = .xs,
+    });
     defer ymui.column_end(ctx);
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .padding_left = .sm });
     _ = try ymui.label(ctx, @src(), "Recent sessions", .{ .role = .small, .color = .faint });
+    ymui.row_end(ctx);
     for (0..@min(count, EMPTY_RECENT)) |i| {
         const index: u32 = @intCast(i);
         const id = try ctx.make_id(@src(), .{ .number = index });
@@ -255,25 +271,34 @@ fn draw_recent(ctx: *Context, app: *const App) Error!?u32 {
         try ymui.element.box_open(ctx, id, .{
             .tag = tag,
             .semantic = .button,
-            .width = .{ .percent = 1 },
-            .height = .{ .fixed = PALETTE_ROW },
+            .width = .grow,
+            .height = .{ .fixed = PALETTE_ROW * scale },
             .gap = .sm,
             .insets = .{ .left = .sm, .right = .sm },
             .fill = if (hit.hovered) .hover else .none,
             .radius = .card,
             .align_y = .center,
         });
+        const active_s = app.sessions.items[index].active_s;
+        var age_buffer: [AGE_BYTES_MAX]u8 = undefined;
+        const age: []const u8 = if (app.side.now_s > 0 and active_s > 0)
+            sidebar.age_short(app.side.now_s - active_s, &age_buffer)
+        else
+            "";
+        // The title takes the row but its insets and the age with its gap, cut with "…".
+        var room = list_width - 2 * inset;
+        if (age.len > 0) room -= ctx.text_size(.small, age).width + ctx.metrics.gap(.sm);
         _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         const title = app.session_title(index);
-        _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "New session", .{
+        var title_buffer: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
+        const named = if (title.len > 0) title else "New session";
+        const shown = sidebar.fit_text(ctx, .ui, named, @max(0, room), &title_buffer);
+        _ = try ymui.label(ctx, @src(), shown, .{
             .color = .text,
             .wrap = .none,
         });
         ymui.box_end(ctx);
-        const active_s = app.sessions.items[index].active_s;
-        if (app.side.now_s > 0 and active_s > 0) {
-            var age_buffer: [AGE_BYTES_MAX]u8 = undefined;
-            const age = sidebar.age_short(app.side.now_s - active_s, &age_buffer);
+        if (age.len > 0) {
             _ = try ymui.label(ctx, @src(), age, .{
                 .role = .small,
                 .color = .faint,
