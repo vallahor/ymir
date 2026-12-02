@@ -62,6 +62,11 @@ pub const Fingerprint = [64]u8;
 /// The most native instances a host makes: a library may have run code when it loaded, so
 /// it is never unloaded, and a reload of the same content uses its instance again.
 const NATIVE_PINS_MAX: u32 = 16;
+/// The folder of the private copy of one loaded library, in the state folder: the prefix,
+/// then random letters.
+const SNAPSHOT_PREFIX = "plugin-load-";
+const SNAPSHOT_TAG_BYTES = 16;
+const SnapshotName = [SNAPSHOT_PREFIX.len + SNAPSHOT_TAG_BYTES]u8;
 
 /// The native instance of one package id and fingerprint, or the memory that its library
 /// loaded and then failed.
@@ -69,6 +74,8 @@ const Pin = struct {
     id: [manifest_module.ID_BYTES_MAX]u8,
     id_len: u8,
     fingerprint: Fingerprint,
+    /// The folder of the private copy the library loaded from; removed with the host.
+    snapshot: SnapshotName,
     state: union(enum) { ready: NativePlugin, failed },
 
     fn id_text(pin: *const Pin) []const u8 {
@@ -151,6 +158,10 @@ pub const ReloadError = error{
     RegisterRefused,
     NativeFailedBefore,
     NativePinsMax,
+    NativeContentChanged,
+    NativeSnapshotCreate,
+    NativeSnapshotMode,
+    NativeSnapshotWrite,
 } || Package.LoadError || Registry.PublishError;
 pub const Error = InstallError || ChangeError || ReloadError;
 
@@ -203,6 +214,22 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
             "plugin {s}: native generation limit reached; restart required",
             .{d.subject},
         ),
+        error.NativeContentChanged => arena.print(
+            "plugin {s}: the package content changed after its trust check",
+            .{d.subject},
+        ),
+        error.NativeSnapshotCreate => arena.print(
+            "plugin {s}: cannot create private native snapshot",
+            .{d.subject},
+        ),
+        error.NativeSnapshotMode => arena.print(
+            "plugin {s}: cannot restrict native snapshot permissions",
+            .{d.subject},
+        ),
+        error.NativeSnapshotWrite => arena.print(
+            "plugin {s}: cannot write native snapshot",
+            .{d.subject},
+        ),
         error.PluginsMax,
         error.DescriptorsMax,
         error.PluginTwice,
@@ -248,10 +275,14 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Allocator.Error!Host {
 
 pub fn deinit(host: *Host) void {
     unload(host.gpa, host.active);
-    for (host.pins[0..host.pin_count]) |*pin| switch (pin.state) {
-        .ready => |*native| native.deinit(),
-        .failed => {},
-    };
+    for (host.pins[0..host.pin_count]) |*pin| {
+        switch (pin.state) {
+            .ready => |*native| native.deinit(),
+            .failed => {},
+        }
+        // The library is closed: its private copy goes.
+        host.remove_snapshot(&pin.snapshot);
+    }
     host.registry.deinit();
     host.gpa.free(host.root);
     host.gpa.free(host.store_path);
@@ -699,14 +730,46 @@ fn fingerprint_of(host: *Host, scratch: Allocator, found: Found) Allocator.Error
         .manifest => |read| read,
         .refused => return null,
     };
+    return content_fingerprint(io, dir, read.text, read.manifest, null);
+}
+
+/// The fingerprint of the manifest `text`, the entry and the modules of `manifest` in `dir`;
+/// null when a file does not read. `entry_bytes`, when given, are the entry's bytes.
+fn content_fingerprint(
+    io: Io,
+    dir: Io.Dir,
+    text: []const u8,
+    manifest: manifest_module.Manifest,
+    entry_bytes: ?[]const u8,
+) ?Fingerprint {
     var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-    feed_part(&hash, Package.MANIFEST_NAME, read.text.len);
-    hash.update(read.text);
-    if (!hash_file(&hash, io, dir, read.manifest.entry)) return null;
-    for (read.manifest.modules) |module| {
+    feed_part(&hash, Package.MANIFEST_NAME, text.len);
+    hash.update(text);
+    if (entry_bytes) |bytes| {
+        feed_part(&hash, manifest.entry, bytes.len);
+        hash.update(bytes);
+    } else if (!hash_file(&hash, io, dir, manifest.entry)) return null;
+    for (manifest.modules) |module| {
         if (!hash_file(&hash, io, dir, module)) return null;
     }
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+/// The bytes of the file `path` of the package in `dir`, or null when it does not read.
+fn read_entry(
+    scratch: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+) Allocator.Error!?[]const u8 {
+    const file = Package.open_file(io, dir, path) catch return null;
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(scratch, .limited(FILE_BYTES_MAX)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed, error.StreamTooLong => return null,
+        };
 }
 
 /// Loads, registers and publishes every trusted and enabled server plugin as one set. On a
@@ -805,15 +868,24 @@ fn load_native(
     package.arena = .init(host.gpa);
     errdefer package.arena.deinit();
     const arena = package.arena.allocator();
-    const manifest = switch (try Package.read_manifest(arena, scratch, host.io, dir, root)) {
-        .manifest => |read| read.manifest,
+    const read = switch (try Package.read_manifest(arena, scratch, host.io, dir, root)) {
+        .manifest => |read| read,
         .refused => |why| {
             if (diagnostics) |out| out.* = .{ .manifest = why };
             return error.ManifestRefused;
         },
     };
-    const index = host.pin_index(item.id, fingerprint) orelse
-        try host.make_pin(scratch, root, manifest.entry, item, fingerprint, diagnostics);
+    const manifest = read.manifest;
+    const index = host.pin_index(item.id, fingerprint) orelse index: {
+        // Only the bytes with the trusted fingerprint load: content that changed after the
+        // check of the scan is refused before any of its code runs.
+        const entry = try read_entry(scratch, host.io, dir, manifest.entry) orelse
+            return error.NativeContentChanged;
+        const now = content_fingerprint(host.io, dir, read.text, manifest, entry) orelse
+            return error.NativeContentChanged;
+        if (!std.mem.eql(u8, &now, &fingerprint)) return error.NativeContentChanged;
+        break :index try host.make_pin(scratch, root, manifest.entry, entry, item, diagnostics);
+    };
     const native = switch (host.pins[index].state) {
         .ready => |*ready| ready,
         .failed => return error.NativeFailedBefore,
@@ -830,14 +902,16 @@ fn pin_index(host: *const Host, id: []const u8, fingerprint: Fingerprint) ?u32 {
     return null;
 }
 
-/// Loads the library of `item` and keeps its instance, or its failure once it loaded.
+/// Loads the library of `item` from a private copy of `bytes`, the hashed content of its
+/// `entry`, and keeps its instance, or its failure once it loaded. The copy stays while the
+/// library is loaded, so the trusted fingerprint names the bytes that run.
 fn make_pin(
     host: *Host,
     scratch: Allocator,
     root: []const u8,
     entry: []const u8,
+    bytes: []const u8,
     item: Found,
-    fingerprint: Fingerprint,
     diagnostics: ?*Package.Diagnostics,
 ) (ReloadError || Allocator.Error)!u32 {
     if (host.pin_count == NATIVE_PINS_MAX) return error.NativePinsMax;
@@ -846,27 +920,93 @@ fn make_pin(
     const slot = &host.pins[host.pin_count];
     slot.id_len = @intCast(item.id.len);
     @memcpy(slot.id[0..item.id.len], item.id);
-    slot.fingerprint = fingerprint;
-    const path = try std.fs.path.join(scratch, &.{ root, entry });
+    slot.fingerprint = item.fingerprint.?;
+    const state_path = std.fs.path.dirname(host.plugins_dir) orelse
+        return error.NativeSnapshotCreate;
+    const base = std.fs.path.basename(entry);
+    const installed = try std.fs.path.join(scratch, &.{ root, entry });
+    slot.snapshot = try host.write_snapshot(base, bytes);
+    const path = std.fs.path.join(scratch, &.{ state_path, &slot.snapshot, base }) catch |err| {
+        host.remove_snapshot(&slot.snapshot);
+        return err;
+    };
     var refused: NativePlugin.Diagnostics = .{};
     var native: NativePlugin = undefined;
-    native.load(host.gpa, scratch, path, item.config, &refused) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.LibraryOpen => {
-            // The library did not load, so none of its code ran: a later reload tries again.
-            if (diagnostics) |out| out.* = .{ .native = refused };
-            return error.LibraryOpen;
-        },
-        else => |failure| {
-            slot.state = .failed;
-            host.pin_count += 1;
-            if (diagnostics) |out| out.* = .{ .native = refused };
-            return failure;
-        },
+    native.load(host.gpa, scratch, path, item.config, &refused) catch |err| {
+        // A refusal names the installed file, not its private copy.
+        if (refused.path.len > 0) refused.path = installed;
+        switch (err) {
+            error.OutOfMemory => {
+                // No pin keeps the copy.
+                host.remove_snapshot(&slot.snapshot);
+                return error.OutOfMemory;
+            },
+            error.LibraryOpen => {
+                // The library did not load, so none of its code ran: a later reload tries
+                // again, and no pin keeps the copy.
+                host.remove_snapshot(&slot.snapshot);
+                if (diagnostics) |out| out.* = .{ .native = refused };
+                return error.LibraryOpen;
+            },
+            else => |failure| {
+                slot.state = .failed;
+                host.pin_count += 1;
+                if (diagnostics) |out| out.* = .{ .native = refused };
+                return failure;
+            },
+        }
     };
     slot.state = .{ .ready = native };
     host.pin_count += 1;
     return host.pin_count - 1;
+}
+
+/// Writes `bytes` as the file `name` in a new folder of the state folder that only its owner
+/// opens, and gives the folder's name.
+fn write_snapshot(host: *Host, name: []const u8, bytes: []const u8) ReloadError!SnapshotName {
+    const io = host.io;
+    const windows = builtin.os.tag == .windows;
+    const state_path = std.fs.path.dirname(host.plugins_dir) orelse
+        return error.NativeSnapshotCreate;
+    var state = Io.Dir.cwd().openDir(io, state_path, .{}) catch
+        return error.NativeSnapshotCreate;
+    defer state.close(io);
+    var snapshot: SnapshotName = undefined;
+    @memcpy(snapshot[0..SNAPSHOT_PREFIX.len], SNAPSHOT_PREFIX);
+    const tag = snapshot[SNAPSHOT_PREFIX.len..];
+    io.random(tag);
+    for (tag) |*c| c.* = 'a' + c.* % 26;
+    const folder_mode: Io.File.Permissions = if (windows) .default_dir else .fromMode(0o700);
+    state.createDir(io, &snapshot, folder_mode) catch return error.NativeSnapshotCreate;
+    errdefer host.remove_snapshot(&snapshot);
+    var folder = Package.open_folder(io, state, &snapshot, .{}) catch
+        return error.NativeSnapshotCreate;
+    defer folder.close(io);
+    // The mode of a new folder passes through the umask: set it again, as a whole.
+    if (!windows) folder.setPermissions(io, .fromMode(0o700)) catch
+        return error.NativeSnapshotMode;
+    const file_mode: Io.File.Permissions = if (windows) .default_file else .fromMode(0o700);
+    folder.writeFile(io, .{
+        .sub_path = name,
+        .data = bytes,
+        .flags = .{ .exclusive = true, .permissions = file_mode },
+    }) catch return error.NativeSnapshotWrite;
+    return snapshot;
+}
+
+/// Removes the private copy folder `snapshot` from the state folder.
+fn remove_snapshot(host: *Host, snapshot: *const SnapshotName) void {
+    const io = host.io;
+    const state_path = std.fs.path.dirname(host.plugins_dir) orelse return;
+    var state = Io.Dir.cwd().openDir(io, state_path, .{}) catch |err| {
+        std.log.debug("plugins: the state folder does not open: {t}", .{err});
+        return;
+    };
+    defer state.close(io);
+    state.deleteTree(io, snapshot) catch |err| std.log.debug(
+        "plugins: the native snapshot {s} stays: {t}",
+        .{ snapshot, err },
+    );
 }
 
 /// The installed plugins and the published set as JSON:
@@ -2224,6 +2364,75 @@ test "plugin host: a native library that failed after its load does not load aga
             "fix content and retrust",
     );
     try testing.expectEqual(1, host.pin_count);
+}
+
+// no reference test: git grep -n snapshot a0301b53d -- src/plugin_host (host.odin:517-525
+// loads a private copy of the hashed bytes; native_test.odin:85 only reopens that copy)
+test "plugin host: a native library changed after its trust check does not load" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    try write_native_fixture(&fixture, "state/plugins/hello-c");
+    try host.set(arena, "hello-c", .trust, null);
+    try host.set(arena, "hello-c", .enable, null);
+    const found = try host.scan(arena, .reload);
+    try testing.expectEqual(1, found.len);
+    try testing.expect(found[0].selected());
+    // Another library takes the place of the trusted one after the check of the scan.
+    const other = @import("test_options").fake_fff;
+    try write_native_package(&fixture, "state/plugins/hello-c", NATIVE_MANIFEST, other);
+    const root = try host.package_path(arena, found[0].id, found[0].location);
+    var dir = try host.open_package(found[0]);
+    defer dir.close(testing.io);
+    var package: Package = undefined;
+    try testing.expectError(
+        error.NativeContentChanged,
+        host.load_native(&package, arena, dir, root, found[0], null),
+    );
+    try testing.expectEqual(0, host.pin_count);
+}
+
+// no reference test: git grep -n snapshot a0301b53d -- src/plugin_host (host.odin:517-525
+// writes the copy in a 0700 folder; host.odin:145 removes it on destroy)
+test "plugin host: a native library loads from a private copy of the hashed bytes" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    var host_live = true;
+    defer if (host_live) host.deinit();
+    const io = testing.io;
+    const arena = fixture.arena();
+    try write_native_fixture(&fixture, "state/plugins/hello-c");
+    try host.set(arena, "hello-c", .trust, null);
+    try host.set(arena, "hello-c", .enable, null);
+    try host.reload(arena, null);
+    try testing.expectEqual(1, host.pin_count);
+    const folder = try arena.print("state/{s}", .{&host.pins[0].snapshot});
+    const folder_stat = try fixture.tmp.dir.statFile(io, folder, .{ .follow_symlinks = false });
+    try testing.expectEqual(Io.File.Kind.directory, folder_stat.kind);
+    try testing.expectEqual(0o700, folder_stat.permissions.toMode() & 0o777);
+    const library = @import("test_options").hello_c;
+    const expected = try Io.Dir.cwd().readFileAlloc(io, library, arena, .limited(FILE_BYTES_MAX));
+    const copied = try fixture.tmp.dir.readFileAlloc(
+        io,
+        try arena.print("{s}/plugin.so", .{folder}),
+        arena,
+        .limited(FILE_BYTES_MAX),
+    );
+    try testing.expectEqualSlices(u8, expected, copied);
+    // The installed file goes; the loaded copy still answers.
+    try fixture.tmp.dir.deleteFile(io, "state/plugins/hello-c/plugin.so");
+    const outcome = try host.call_tool(arena, "plugin__hello-c__greet", "{\"name\":\"Ada\"}", .{});
+    try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", outcome.text);
+    host_live = false;
+    host.deinit();
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, folder, .{}));
 }
 
 test "plugin host: native instances limit: a seventeenth content needs a restart" {
