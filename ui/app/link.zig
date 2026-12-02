@@ -27,6 +27,7 @@ const wire = ymir_client.wire;
 const queue_link = @import("queue_link.zig");
 const toasts_file = @import("toasts.zig");
 const EndSession = @import("EndSession.zig");
+const Btw = @import("Btw.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 const Allocator = std.mem.Allocator;
 const Client = ymir_client.Client;
@@ -595,6 +596,7 @@ fn perform_intent(
         .start_worktree => try start_worktree(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
         .compact => if (app.current()) |id| try compact(client, arena, id),
+        .btw => _ = try btw_open(app, client, arena),
         .compress => if (app.current()) |id| try silent_command(client, arena, id, "/compact"),
         .held_continue => if (app.current()) |id|
             try silent_command(client, arena, id, "/ymir-continue"),
@@ -1057,6 +1059,23 @@ fn submit(
     const typed = app.composer.text();
     if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return;
     if (app.composer.editing != .none) return queue_link.save(app, client, arena);
+    // "/btw question": the question goes to the side session (src/gui/app_btw.odin:44).
+    if (Btw.command(typed)) |question| {
+        if (app.current() == null) {
+            app.composer.set_notice(.failure, "{s}", .{Btw.TEXT_FIRST});
+            return;
+        }
+        const asked = try arena.dupe(u8, question);
+        const kept = try arena.dupe(u8, typed);
+        // Emptied before the side session shows: the switch keeps this draft.
+        app.composer.sent();
+        if (!try btw_open(app, client, arena)) {
+            app.composer.set_text(kept);
+            return;
+        }
+        if (asked.len == 0) return;
+        app.composer.set_text(asked);
+    }
     const plan_view = @import("plan_view.zig");
     if (try plan_view.local_action(
         &app.plan,
@@ -1111,6 +1130,30 @@ fn submit(
         return queue_link.enqueue(app, session);
     }
     try queue_link.submit(app, client, arena, mode);
+}
+
+/// Shows the side session of the open session, a new copy (`session/fork` side "btw") when it
+/// has none. False when it cannot; the notice says why (src/gui/app_btw.odin:44, btw_open).
+/// The host keeps no route to the last side session, so ⌘⇧T shows the one of this run.
+fn btw_open(app: *App, client: *Client, arena: Allocator) Error!bool {
+    const current = app.current() orelse {
+        app.composer.set_notice(.failure, "{s}", .{Btw.TEXT_FIRST});
+        return false;
+    };
+    const parent = try arena.dupe(u8, app.btw.parent_of(current));
+    if (app.btw.side_of(parent)) |known| {
+        const side = try arena.dupe(u8, known);
+        if (!std.mem.eql(u8, side, current)) try open(app, client, arena, side);
+        return true;
+    }
+    const params: wire.ForkParams = .{ .session = parent, .side = "btw" };
+    const forked = client.call(arena, .@"session/fork", params) catch |err| {
+        try report(app, client, "session/fork", err);
+        return false;
+    };
+    try app.btw.set(parent, forked.session.id);
+    try open(app, client, arena, forked.session.id);
+    return true;
 }
 
 /// `command/exec` of a `!cmd` or `!!cmd` line; the item is kept for Escape.

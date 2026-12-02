@@ -175,6 +175,8 @@ pub const Intent = union(enum) {
     rename_session,
     /// Reload project session lists and worker rosters.
     refresh_projects,
+    /// ⌘N, ⌘⇧T: show the side session of the open session, forked when it has none.
+    btw: @import("Btw.zig").Open,
 };
 
 /// What a key does in the app.
@@ -382,6 +384,8 @@ pub const App = struct {
     code_checks: @import("CodeChecks.zig") = .{},
     /// Rebuild & reload: the build in the source folder and the restart it asks.
     rebuild: @import("Rebuild.zig") = .{},
+    /// The /btw side session of the last session that asked one.
+    btw: @import("Btw.zig") = .{},
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
@@ -5601,6 +5605,26 @@ pub const App = struct {
                 if (!blocked and key.mods.shift and mods.is_command()) {
                     ctx.handle(event, @src());
                     app.ask(.create);
+                    app.focus = .composer;
+                    continue;
+                }
+                // ⌘N: the /btw side chat (src/gui/app_input.odin:288).
+                if (!blocked and !key.mods.shift and key.mods.is_command()) {
+                    ctx.handle(event, @src());
+                    if (app.current() != null) app.ask(.{ .btw = .side });
+                    app.focus = .composer;
+                    continue;
+                }
+            }
+            // ⌘⇧T: the last /btw side chat again (src/gui/app_input.odin:291).
+            if (!blocked and key.action == .press and key.code == .codepoint and
+                (key.codepoint == 't' or key.codepoint == 'T') and key.mods.shift)
+            {
+                var mods = key.mods;
+                mods.shift = false;
+                if (mods.is_command()) {
+                    ctx.handle(event, @src());
+                    if (app.current() != null) app.ask(.{ .btw = .reopen });
                     app.focus = .composer;
                     continue;
                 }
