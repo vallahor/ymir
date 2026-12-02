@@ -329,10 +329,11 @@ test "popup registry: a queue edit turns the session shortcuts off until it ends
     try t.expect(s.app.composer.editing != .none);
     const left = s.app.panels.shown(.left);
     const right = s.app.panels.shown(.right);
-    for ([_]u21{ 'b', 'd' }) |letter| {
+    for ([_]u21{ 'b', 'd', 'f' }) |letter| {
         try s.view.push(.{ .key = .{ .code = .codepoint, .codepoint = letter, .mods = command } });
         try s.dispatch();
     }
+    try t.expect(!s.app.view.find.shown);
     try s.view.push(.{ .key = .{ .code = .escape, .mods = .{ .shift = true } } });
     try s.dispatch();
     try t.expectEqual(left, s.app.panels.shown(.left));
@@ -344,6 +345,9 @@ test "popup registry: a queue edit turns the session shortcuts off until it ends
     try s.view.push(.{ .key = .{ .code = .codepoint, .codepoint = 'd', .mods = command } });
     try s.dispatch();
     try t.expectEqual(!right, s.app.panels.shown(.right));
+    try s.view.push(.{ .key = .{ .code = .codepoint, .codepoint = 'f', .mods = command } });
+    try s.dispatch();
+    try t.expect(s.app.view.find.shown);
     try s.requests(&.{});
 }
 
