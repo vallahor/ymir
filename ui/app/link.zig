@@ -717,10 +717,11 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
             result.shared,
             result.removed,
         );
+        app.take_diff(files.files);
     } else {
         app.diff.worker.clear();
+        try app.take_git_diff(files.files);
     }
-    app.take_diff(files.files);
     app.diff.probe_source = false;
 }
 
