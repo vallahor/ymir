@@ -67,7 +67,7 @@ test "themes: Targino has the values of its source table" {
         .{ .raised, "#191319" }, // elevated_surface.background
         .{ .title_bar, "#191319" }, // title_bar.background
         .{ .tab_bar, "#191319" }, // tab_bar.background
-        .{ .tab_active, "#3f303f" }, // tab.active_background
+        .{ .tab_active, "#121112" }, // panel.background: the content (user decision 12-02)
         .{ .border, "#382536" }, // border
         .{ .text, "#a98d92" }, // text
         .{ .focus, "#a98d92" }, // text (the focus ring)
@@ -88,6 +88,9 @@ test "themes: Targino has the values of its source table" {
         errdefer std.debug.print("{t}\n", .{row[0]});
         try testing.expectEqual(try parse_hex(row[1]), targino.colors.get(row[0]));
     }
+    // The active tab and the content pane under it are one surface (user decision 12-02).
+    const theme = themes.theme(.targino);
+    try testing.expectEqual(theme.rgba(theme.panel_fill), theme.rgba(.tab_active));
     // The tree-sitter groups of targino.nvim: a row for each role.
     const code_rows = [_]struct { CodeRole, []const u8 }{
         .{ .plain, "#a98d92" }, // Normal, @variable

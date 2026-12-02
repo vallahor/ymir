@@ -158,47 +158,60 @@ fn check_tab(ctx: *Context, image: Image, tab: Rect, state: State, first: bool) 
     const edge = if (line != null and tab.contains(line.?.center()))
         Color{ accent.r, accent.g, accent.b, accent.a }
     else
-        ground;
+        active;
     try std.testing.expectApproxEqAbs(@as(f32, 30), tab.height, 0.01);
-    if (first) try std.testing.expectApproxEqAbs(strip.x, x, 0.01);
-    // reference: src/gui/app_tabs.odin:291 (the active flat tab takes tab_active) and
-    // :28-30, :542-544 (the pill: 2 pt under the tab top, 25 pt high, radius 5). The active
-    // tab is the hover pill in the tab_active color (user decision 12-02: rounded, no feet).
-    const fill = sample(image, mid, y + 3);
     switch (state) {
+        // reference: src/gui/app_tabs.odin:285 (the tab runs TAB_STRIP_H - TAB_TOP = 30 pt
+        // down to the strip bottom), :288 (panel_color fill, radius TAB_R 6 on the top
+        // corners, square bottom) and :466-538 (tab_feet_draw: the feet join the card).
         .active => {
-            try std.testing.expectEqual(active, fill);
-            // Lighter than the strip.
-            const lit = @as(u32, active[0]) + active[1] + active[2];
-            try expect(lit > @as(u32, ground[0]) + ground[1] + ground[2]);
+            // Targino: the tab takes the content pane fill (user decision 12-02).
+            const pane = ctx.options.theme.rgba(ctx.options.theme.panel_fill);
+            try std.testing.expectEqual(Color{ pane.r, pane.g, pane.b, pane.a }, active);
+            try expect_radius(image, x, y, 6, ground, active);
+            try expect_pixel(image, mid, y + inset, active);
+            for ([_]f32{ x + inset, right - inset }) |side| {
+                try expect_pixel(image, side, y + inset, ground);
+                try expect_pixel(image, side, y + 6, active);
+                try expect_pixel(image, side, bottom - inset, edge);
+            }
+            // A concave 5 pt foot: panel below the arc, strip above it. A square
+            // extension paints both probes; a plain round rectangle paints neither.
+            try expect_pixel(image, right + inset, bottom - inset, active);
+            try expect_pixel(image, right + 3, bottom - 2, ground);
+            if (first) {
+                try std.testing.expectApproxEqAbs(strip.x, x, 0.01);
+                try expect_pixel(image, x + inset, bottom + 1, active);
+            } else {
+                try expect_pixel(image, x - inset, bottom - inset, active);
+                try expect_pixel(image, x - 3, bottom - 2, ground);
+            }
+            return active;
         },
-        .hover => {
-            const hover = ctx.options.theme.rgba(.hover);
-            try std.testing.expectEqual(Color{ hover.r, hover.g, hover.b, hover.a }, fill);
-            try expect(!std.mem.eql(u8, &fill, &ground));
-            try expect(!std.mem.eql(u8, &fill, &active));
+        .hover, .idle => {
+            const fill = sample(image, mid, y + 3);
+            if (state == .hover) {
+                const hover = ctx.options.theme.rgba(.hover);
+                try std.testing.expectEqual(Color{ hover.r, hover.g, hover.b, hover.a }, fill);
+                try expect(!std.mem.eql(u8, &fill, &ground));
+                try expect(!std.mem.eql(u8, &fill, &active));
+            } else try std.testing.expectEqual(ground, fill);
+            const top = y + 2;
+            if (state == .hover) try expect_radius(image, x, top, 5, ground, fill);
+            const end = top + 25;
+            try expect_pixel(image, mid, top - inset, ground);
+            try expect_pixel(image, mid, top + inset, fill);
+            try expect_pixel(image, mid, end - inset, fill);
+            try expect_pixel(image, mid, end + inset, ground);
+            for ([_]f32{ x + inset, right - inset }) |side| {
+                try expect_pixel(image, side, top + inset, ground);
+                try expect_pixel(image, side, top + 5, fill);
+                try expect_pixel(image, side, end - 5, fill);
+                try expect_pixel(image, side, end - inset, ground);
+            }
+            return fill;
         },
-        .idle => try std.testing.expectEqual(ground, fill),
     }
-    const top = y + 2;
-    if (state != .idle) try expect_radius(image, x, top, 5, ground, fill);
-    const end = top + 25;
-    try expect_pixel(image, mid, top - inset, ground);
-    try expect_pixel(image, mid, top + inset, fill);
-    try expect_pixel(image, mid, end - inset, fill);
-    try expect_pixel(image, mid, end + inset, ground);
-    for ([_]f32{ x + inset, right - inset }) |side| {
-        try expect_pixel(image, side, top + inset, ground);
-        try expect_pixel(image, side, top + 5, fill);
-        try expect_pixel(image, side, end - 5, fill);
-        try expect_pixel(image, side, end - inset, ground);
-        // No box joins the tab to the card: the strip shows under the pill.
-        try expect_pixel(image, side, bottom - inset, edge);
-    }
-    // No concave foot beside the tab.
-    try expect_pixel(image, right + inset, bottom - inset, ground);
-    if (!first) try expect_pixel(image, x - inset, bottom - inset, ground);
-    return fill;
 }
 
 fn check_frame(driver: *Driver, ctx: *Context, app: *App, main: State, worker: State) !void {
@@ -550,15 +563,12 @@ test "tab paint: a theme with tab_outline draws a notebook outline of one physic
         const mid_y = tab.y + @divTrunc(tab.height, 2);
         const idle_x = idle.x + @divTrunc(idle.width, 2);
         if (id == .targino) {
-            // Off: the strip, the tabs and the strip bottom are one surface; the active
-            // tab is a rounded pill that ends above the strip bottom.
+            // Off: the strip, the tabs and the strip bottom are one surface.
             try std.testing.expectEqual(0, outline[3]);
             const ground = pixel_at(image, idle_x, bottom - 2);
             try std.testing.expectEqual(ground, pixel_at(image, idle_x, bottom));
             const fill = rgba_color(theme.rgba(.tab_active));
-            try std.testing.expectEqual(ground, pixel_at(image, mid_x, bottom));
-            // 4 pt down: inside the pill, above the label's ink.
-            try std.testing.expectEqual(fill, pixel_at(image, mid_x, tab.y + 4 * density));
+            try std.testing.expectEqual(fill, pixel_at(image, mid_x, bottom));
             try std.testing.expectEqual(fill, pixel_at(image, tab.x + 1, mid_y));
             continue;
         }

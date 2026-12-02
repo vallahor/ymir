@@ -4047,6 +4047,7 @@ pub const App = struct {
                     inline else => |each| "dock_close_" ++ @tagName(each),
                 },
                 .active = slot == stack.active,
+                .first = slot == 0,
             });
             switch (action) {
                 .none, .pin => {},

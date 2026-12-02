@@ -10,7 +10,7 @@ text 653,9 16x16 role=ui color=muted "◧" icon=panel_left
 text 675,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 696x166
 rectangle 2,32 696x32 color=tab_bar radius=none tag=center_tabs
-rectangle 2,36 48x25 color=tab_active radius=inner
+rectangle 2,34 48x30 color=tab_active radius=round tag=main_tab
 text 12,41.5 28x14 role=small color=text "Main"
 text 58,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 2,64 696x134 color=background radius=card

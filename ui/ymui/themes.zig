@@ -439,7 +439,8 @@ const TARGINO: Preset = .{
     // User decision 12-02 (Option A). The window background outside the panes (the title bar,
     // the tab strip, the gutters) is the title bar color of the reference Targino
     // (src/themes/presets.odin:123 at a0301b53d, zed title_bar.background #191319). The
-    // active tab is the reference selected-tab fill. No pane outline and no tab outline.
+    // active tab takes the content background (user 12-02: the tab and the pane under it are
+    // one surface). No pane outline and no tab outline.
     .colors = semantic_colors(.{
         .none = Rgba{},
         .background = hex("#121112"), // zed background and panel.background
@@ -450,7 +451,7 @@ const TARGINO: Preset = .{
         .raised = hex("#191319"), // zed elevated_surface.background
         .title_bar = hex("#191319"), // zed title_bar.background
         .tab_bar = hex("#191319"), // zed tab_bar.background
-        .tab_active = hex("#3f303f"), // zed tab.active_background (presets.odin:126)
+        .tab_active = hex("#121112"), // the content background (user 12-02)
         .border = hex("#382536"), // zed border
         .border_variant = hex("#382536"), // repeats border
         .border_focus = hex("#715569"), // zed panel.focused_border
