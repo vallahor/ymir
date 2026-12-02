@@ -2549,6 +2549,36 @@ fn side_target_row(
     return false;
 }
 
+/// Escape, a press outside the card or a lost focus closes the target menu
+/// (src/gui/app_ctxmenu.odin:131). The right press that opened it does not.
+fn target_menu_dismissed(menu: *sidebar_actions.TargetMenu, ctx: *Context) bool {
+    for (ctx.frame_events()) |*event| {
+        if (event.handled) continue;
+        switch (event.data) {
+            .key => |key| {
+                if (key.action != .press or key.code != .escape) continue;
+                ctx.handle(event, @src());
+            },
+            .mouse => |mouse| {
+                if (mouse.action != .press) continue;
+                const same_open_click = mouse.button == .right and
+                    mouse.position.x == menu.at.x and mouse.position.y == menu.at.y;
+                if (same_open_click) continue;
+                if (ctx.box_of(menu.card)) |box| {
+                    if (box.contains(mouse.position)) continue;
+                }
+                ctx.drop_presses(@src());
+            },
+            .focus_lost => {},
+            else => continue,
+        }
+        menu.clear();
+        ctx.refresh(@src());
+        return true;
+    }
+    return false;
+}
+
 /// Render the open target action context menu (Copy ID / Cite / Message) when open.
 fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     const menu = &app.side.target_menu;
@@ -2611,7 +2641,15 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     else
         true;
 
-    const layer = try ymui.layer_begin(ctx, @src(), .{ .trap = true, .card = .{
+    if (target_menu_dismissed(menu, ctx)) return;
+    // The card opens at the pointer and stays inside the window (src/gui/app_ctxmenu.odin:123).
+    const last = if (ctx.box_of(menu.card)) |box| box else Rect{};
+    const pad: f32 = 4;
+    const origin: ymui.metrics.Point = .{
+        .x = std.math.clamp(menu.at.x, pad, @max(ctx.metrics.size.width - last.width - pad, pad)),
+        .y = std.math.clamp(menu.at.y, pad, @max(ctx.metrics.size.height - last.height - pad, pad)),
+    };
+    const layer = try ymui.layer_begin(ctx, @src(), .{ .origin = origin, .trap = true, .card = .{
         .tag = "target_menu",
         .direction = .column,
         .width = .fit,
@@ -2621,6 +2659,7 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         .radius = .round,
     } });
     defer ymui.layer_end(ctx);
+    menu.card = layer;
 
     const actions = [_]struct {
         act: sidebar_actions.TargetAction,

@@ -196,6 +196,31 @@ test "sidebar worker tree: a default worker row is arrow, name, then status and 
     try T.expect(counts.y > title.y);
 }
 
+// reference: src/gui/app_ctxmenu.odin:131 (Escape closes the menu); the menu opens at the
+//   pointer (audit 1202 M7 drew it at x=12, y=805).
+test "sidebar worker menu: it opens at the pointer; Escape and an outside click close it" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    const position = try Testing.center_of(s.ctx, "child_0_0");
+    try s.open_menu("child_0_0");
+    const card = s.ctx.box_of(s.ctx.find_tag("target_menu").?).?;
+    try T.expectApproxEqAbs(position.x, card.x, 1);
+    try T.expectApproxEqAbs(position.y, card.y, 1);
+    try s.t.press_key(.escape, .{});
+    try s.frame();
+    try T.expect(!s.shown("target_menu"));
+    try s.open_menu("child_0_0");
+    try T.expect(s.shown("target_menu"));
+    try s.t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = card.x + card.width + 200, .y = card.y },
+    } });
+    try s.frame();
+    try T.expect(!s.shown("target_menu"));
+}
+
 // reference: src/gui/app_ctxmenu.odin:155 (Resume row for a paused worker), :292 (case 104).
 // no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d
 //   -- 'src/gui/*_test.odin'
