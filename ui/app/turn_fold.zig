@@ -305,7 +305,10 @@ fn fold_segment(
         var last_blank: ?u32 = null;
         var j: u32 = first + 1;
         while (j < end) : (j += 1) {
-            if (is_settled_blank_reply(timeline.row(j))) last_blank = j;
+            const row = timeline.row(j);
+            if (is_settled_blank_reply(row)) last_blank = j;
+            // More tools after a blank message: that blank was not the run's reply.
+            if (row.kind == .tool_call) last_blank = null;
         }
         if (last_blank) |blank_idx| {
             j = first + 1;
@@ -594,6 +597,35 @@ test "turn_fold: drops settled blank reply when turn has real reply, keeps empty
     var f2: [3]Fold = undefined;
     compute(&tl, false, true, &open, &f2);
     try testing.expect(!f2[2].hidden and f2[2].empty_response);
+}
+
+// reference: turn fold rule apps/web/src/components/chat/MessagesTimeline.logic.test.ts:3146
+// no reference test: user-approved difference from a0301b53d (turn fold rule); main ruling
+// #8759: a blank message that more tools follow is not the run's reply
+test "turn_fold: a blank message that more tools follow is not an empty response" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tl: Timeline = .init(testing.allocator);
+    defer tl.deinit();
+    try load_snapshot(
+        &tl,
+        arena,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Audit PRs"}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"read"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":""}},
+        \\{"id":"w2","kind":"tool_call","status":"completed","data":{"tool":"bash"}}
+        ,
+    );
+    var open: OpenSet = .empty;
+    var f: [4]Fold = undefined;
+    compute(&tl, false, true, &open, &f);
+    for (f) |fold| {
+        try testing.expect(!fold.empty_response);
+        try testing.expect(!fold.hidden);
+        try testing.expect(!fold.head);
+    }
 }
 
 // reference: turn fold rule apps/web/src/components/chat/MessagesTimeline.logic.test.ts:3164
