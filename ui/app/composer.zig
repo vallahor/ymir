@@ -701,7 +701,8 @@ pub const Composer = struct {
         kind: ymui.metrics.LabelType,
     ) ymui.context.Error!bool {
         const composer: *Composer = @ptrCast(@alignCast(context));
-        const image = composer.images.image_id(chip) orelse return false;
+        const image = composer.images.image_id(chip) orelse
+            return composer.text_chip_draw(ctx, chip, id, kind);
         composer.image_preview.add(id, image);
         if (ctx.metrics.unit != .pixel) return false;
         const remove = if (ctx.target_of(id)) |target| hit: {
@@ -715,6 +716,26 @@ pub const Composer = struct {
             .pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height),
             .advance = ctx.text_size(kind.role, chip).width,
             .ink = .accent,
+        });
+        return true;
+    }
+
+    /// A known chip of text or of a diff: its icon fills the room that `TOK_PAD` leaves at the
+    /// left (reference: src/gui/app_tokens.odin:348-353).
+    fn text_chip_draw(
+        composer: *Composer,
+        ctx: *Context,
+        chip: []const u8,
+        id: ymui.Id,
+        kind: ymui.metrics.LabelType,
+    ) ymui.context.Error!bool {
+        if (ctx.metrics.unit != .pixel) return false;
+        const path = composer.tokens.path_of(chip) orelse return false;
+        try Images.draw_chip(ctx, id, mention_file.chip_label(chip), .{
+            .pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height),
+            .advance = ctx.text_size(kind.role, chip).width,
+            .ink = .accent,
+            .file_icon = if (path.len > 0) .from_path(path) else .default,
         });
         return true;
     }

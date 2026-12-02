@@ -1355,6 +1355,15 @@ pub const Tokens = struct {
     }
 
     /// The token whose prompt text is `text`.
+    /// The path of a known chip's diff, or "" for a chip of text; null: no known chip.
+    pub fn path_of(tokens: *const Tokens, text: []const u8) ?[]const u8 {
+        const token = tokens.find(text) orelse return null;
+        return switch (tokens.entries.items[token].source) {
+            .text => "",
+            .diff => |diff| tokens.slice(diff.path),
+        };
+    }
+
     fn find(tokens: *const Tokens, text: []const u8) ?u32 {
         for (tokens.entries.items, 0..) |entry, index| {
             if (std.mem.eql(u8, tokens.slice(entry.text), text)) return @intCast(index);
@@ -1430,7 +1439,7 @@ pub const Tokens = struct {
 };
 
 /// The label of a chip's text, without its pad and its end.
-fn chip_label(text: []const u8) []const u8 {
+pub fn chip_label(text: []const u8) []const u8 {
     assert(std.mem.startsWith(u8, text, TOK_PAD));
     assert(std.mem.endsWith(u8, text, TOK_END));
     return text[TOK_PAD.len .. text.len - TOK_END.len];
