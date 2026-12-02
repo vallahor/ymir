@@ -30,7 +30,7 @@ pub const Item = enum(u8) {
 
     pub fn label(item: Item) []const u8 {
         return switch (item) {
-            .sidebar => "Sidebar",
+            .sidebar => "Explorer",
             .chat => "Chat",
             .views => "Views",
             .files => "Files",
