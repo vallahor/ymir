@@ -216,6 +216,7 @@ test {
     _ = wire.envelope;
     _ = @import("wire/golden_test.zig");
     _ = @import("git/diff_meta.zig");
+    _ = @import("git/untracked.zig");
     _ = clock;
     _ = telemetry;
     _ = loop;

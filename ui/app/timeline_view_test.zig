@@ -1018,6 +1018,35 @@ fn user_images_frame(text: []const u8, images: u32) !MarkdownFrame {
     return f;
 }
 
+// reference: src/gui/app_context_block_test.odin:15-43 (the fixture block; the bubble shows
+// the prose and the chips, never the block; a broken block stays visible)
+test "user bubble: a sent context block hides; its markers show as chips with their labels" {
+    const env = "<diff-ref file=\"src/my x.odin\" lines=\"2-3\">\n+a\n b\n</diff-ref>";
+    const sent = "see [Context #1] and [Context #2] [Image #1]" ++
+        @import("mention.zig").CONTEXT_HEADER ++
+        "context[2]{ref,label,bytes,at}:\n" ++
+        "  1,\"Quote · a, b\",8,4\n" ++
+        std.fmt.comptimePrint("  2,x.odin L2–3,{d},21\n", .{env.len}) ++
+        "ref 1 quote:\n> a, b\n\n\n" ++
+        "ref 2 diff \"src/my x.odin\" 2-3:\n" ++ env ++ "\n";
+    var whole = try user_images_frame(sent, 1);
+    defer whole.deinit();
+    const shown = try whole.record();
+    try testing.expect(std.mem.find(u8, shown, "\"see ") != null);
+    try testing.expect(std.mem.find(u8, shown, "\"Quote · a, b\"") != null);
+    try testing.expect(std.mem.find(u8, shown, "\"x.odin L2–3\"") != null);
+    // The record holds the chip tag "message_context_chip": look for the block's own words.
+    try testing.expect(std.mem.find(u8, shown, "Attached context") == null);
+    try testing.expect(std.mem.find(u8, shown, "context[") == null);
+    try testing.expect(std.mem.find(u8, shown, "cite_chip") == null);
+    try testing.expect(std.mem.find(u8, shown, "[Context #") == null);
+    try testing.expect(std.mem.find(u8, shown, "diff-ref") == null);
+
+    var broken = try user_images_frame(sent[0 .. sent.len - 1], 1);
+    defer broken.deinit();
+    try testing.expect(std.mem.find(u8, try broken.record(), "Attached context") != null);
+}
+
 // reference: src/gui/app_layout.odin:583-587 (the chips over the bubble, only when the text has
 // no inline "[Image #n]" chip) and :1138-1152 (right to left, an image icon, "image" / "image %d")
 test "user bubble: image chips show over the bubble only without an inline image marker" {

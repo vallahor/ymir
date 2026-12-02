@@ -287,6 +287,7 @@ pub const ChipLook = struct {
     ink: ymui.command.ColorToken,
     tag: []const u8 = "chip",
     remove: ?ymui.Id = null,
+    /// The icon in the chip's left room: an image, or the type of a diff's file.
     file_icon: ymui.command.FileIcon = .image,
 };
 

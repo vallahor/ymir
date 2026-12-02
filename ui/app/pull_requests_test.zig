@@ -85,6 +85,15 @@ const Screen = struct {
         try s.draw();
     }
 
+    /// The + launcher no longer offers the view (docs/gui-parity.md:23); the tests of the
+    /// kept surface code set the surface as the removed menu item did.
+    fn open_pulls(s: *Screen) !void {
+        s.app.diff.surface = .pulls;
+        s.app.diff.pull_tab = null;
+        s.ctx.refresh(@src());
+        try s.draw();
+    }
+
     fn press(s: *Screen, key: ymui.event.KeyCode, mods: ymui.event.Modifiers) !void {
         try s.renderer.press_key(key, mods);
         try s.draw();
@@ -109,37 +118,37 @@ const Screen = struct {
     }
 };
 
-test "Pull requests: launcher click, shortcut, Escape and keyboard selection" {
+// no reference test: the reference launcher has Git and Pull requests; user decision
+// docs/gui-parity.md:23 removes them (row docs/gui-parity.md:62, F10).
+test "Pull requests: the + launcher lists neither Git nor Pull requests; G and L pick nothing" {
     var s: Screen = undefined;
     try s.init(false);
     defer s.deinit();
     try s.click("center_plus");
-    try testing.expect(s.ctx.find_tag("view_pulls") != null);
-    try s.press(.escape, .{});
+    try testing.expect(s.ctx.find_tag("view_files") != null);
+    try testing.expect(s.ctx.find_tag("view_git") == null);
     try testing.expect(s.ctx.find_tag("view_pulls") == null);
-    try s.click("center_plus");
-    try s.renderer.type_char('L');
-    try s.draw();
-    try testing.expectEqual(.pulls, s.app.diff.surface);
-    try testing.expect(s.ctx.find_tag("view_pulls") == null);
-    try testing.expect(s.shows("Open a project to see its pull requests"));
-    try testing.expect(!try s.answer());
-    try s.click("center_plus");
-    try s.click("view_pulls");
-    try testing.expect(s.shows("Open a project to see its pull requests"));
-    try s.click("center_plus");
+    try testing.expect(!s.shows("\"Pull requests\""));
+    try testing.expect(!s.shows("\"Git\""));
+    for ([_]u21{ 'G', 'L' }) |key| {
+        try s.renderer.type_char(key);
+        try s.draw();
+        try testing.expectEqual(.diff, s.app.diff.surface);
+        try testing.expect(s.ctx.find_tag("view_files") != null);
+    }
     try s.press(.end, .{});
     try s.press(.enter, .{});
-    try testing.expectEqual(.pulls, s.app.diff.surface);
-    try testing.expect(s.ctx.find_tag("view_pulls") == null);
+    try testing.expect(s.app.diff.surface != .pulls);
+    try testing.expect(s.app.diff.surface != .git);
 }
 
+// no reference test: git grep -n -i -e 'pull request\|pulls' a0301b53d -- 'src/gui/*_test.odin'
+// (none); the view stays for a later return, reached here through `Screen.open_pulls`.
 test "Pull requests: fake replies, loading, filters, empty, error, retry and refresh" {
     var s: Screen = undefined;
     try s.init(true);
     defer s.deinit();
-    try s.click("center_plus");
-    try s.click("view_pulls");
+    try s.open_pulls();
     try testing.expect(s.shows("Loading…"));
     try testing.expect(try s.answer());
     try testing.expect(s.shows("A GitHub token is needed"));
@@ -163,12 +172,13 @@ test "Pull requests: fake replies, loading, filters, empty, error, retry and ref
     try testing.expect(try s.answer());
 }
 
+// no reference test: git grep -n -i -e 'pull request\|pulls' a0301b53d -- 'src/gui/*_test.odin'
+// (none); the view stays for a later return, reached here through `Screen.open_pulls`.
 test "Pull requests: Tab reveals a clipped row; Enter and Space open the numbered detail" {
     var s: Screen = undefined;
     try s.init(true);
     defer s.deinit();
-    try s.click("center_plus");
-    try s.click("view_pulls");
+    try s.open_pulls();
     try testing.expect(try s.answer());
     try s.authenticate();
     try testing.expect(!s.shows("Bump deps"));
@@ -185,6 +195,8 @@ test "Pull requests: Tab reveals a clipped row; Enter and Space open the numbere
     try testing.expectEqual(@as(gh.Number, @fromBackingInt(@intCast(8))), s.app.pulls.selected.?);
 }
 
+// no reference test: git grep -n -i -e 'pull request\|pulls' a0301b53d -- 'src/gui/*_test.odin'
+// (none); the view stays for a later return, reached here through `Screen.open_pulls`.
 test "Pull requests: shrinking keeps the list end; reverse Tabs reveal the first row" {
     var s: Screen = undefined;
     try s.init(true);
@@ -192,8 +204,7 @@ test "Pull requests: shrinking keeps the list end; reverse Tabs reveal the first
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
     try s.renderer.push(.{ .resize = .{ .width = 1400, .height = 900 } });
     try s.draw();
-    try s.click("center_plus");
-    try s.click("view_pulls");
+    try s.open_pulls();
     try testing.expect(try s.answer());
     try s.authenticate();
     try testing.expect(s.shows("Add login"));
