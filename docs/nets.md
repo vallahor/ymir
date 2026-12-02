@@ -524,6 +524,16 @@ runner loop thread (driven between turns or by the next script drive) so they ne
 running turn. In a background drive, a policy `ask` decision currently settles the operation as
 `refused`.
 
+One driver works on a run at a time in a runner process. Each driver keeps its own copy of the
+run, and each commit needs the next `seq` (the `net_event` key). With two drivers, the later
+commit fails: no event is written twice, but that driver's settle is lost, and the next drive runs
+its effect again. So the background job, the loop drive and a script's `net{drive = RUN}` claim
+the run first (`net_helper.claim_run`). The background job skips a run that a script drives, and
+the script drive of a run that the job holds fails with
+`net: run "<id>" has another drive now; drive it again later`. The loop drive waits for the job.
+The host `NetDriver` runs in another process: its timer and worker settles and a runner's drive of
+the same run can still meet the `seq` key.
+
 ### Recovery
 
 When the host starts, the engine folds the log of each run that is `running` or `paused`. Then it

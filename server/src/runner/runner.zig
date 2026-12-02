@@ -4124,8 +4124,12 @@ const NetDriveJob = struct {
             job.run_id,
             .background,
         ) catch |err| {
-            if (!job.stop.load(.acquire)) {
-                std.log.warn("runner: host/net.drive {s} failed: {t}", .{ job.run_id, err });
+            switch (err) {
+                // An in-script drive holds the run and drives its bash and check ops itself.
+                error.RunBusy => {},
+                else => if (!job.stop.load(.acquire)) {
+                    std.log.warn("runner: host/net.drive {s} failed: {t}", .{ job.run_id, err });
+                },
             }
             return;
         };
@@ -4206,6 +4210,18 @@ fn enqueue_net_loop_drive(runner: *Runner, run_id: []const u8) !void {
     try runner.net_loop_queue.append(runner.gpa, copy);
 }
 
+/// The first queued loop drive whose run the background job does not hold: one driver per
+/// run (`net_helper.claim_run`). Null: none.
+fn next_loop_run(runner: *const Runner) ?usize {
+    for (runner.net_loop_queue.items, 0..) |queued, index| {
+        if (runner.net_drive_job) |job| {
+            if (std.mem.eql(u8, job.run_id, queued)) continue;
+        }
+        return index;
+    }
+    return null;
+}
+
 fn publish_net_updated(runner: *Runner, driven: net_helper.DriveRunOutcome) !void {
     const ev: protocol.XNetUpdatedData = .{
         .run = driven.run_id,
@@ -4256,9 +4272,14 @@ pub fn net_drive_poll(runner: *Runner) !void {
             }
         }
     }
-    if (!runner.busy() and runner.net_loop_queue.items.len > 0) {
-        const next_run = runner.net_loop_queue.orderedRemove(0);
-        defer runner.gpa.free(next_run);
+    const loop_index = if (runner.busy()) null else runner.next_loop_run();
+    if (loop_index) |index| {
+        const next_run = runner.net_loop_queue.orderedRemove(index);
+        var requeue = false;
+        defer if (requeue)
+            runner.net_loop_queue.appendAssumeCapacity(next_run)
+        else
+            runner.gpa.free(next_run);
         if (runner.net_runtime) |rt| {
             var loop_arena: std.heap.ArenaAllocator = .init(runner.gpa);
             defer loop_arena.deinit();
@@ -4274,8 +4295,10 @@ pub fn net_drive_poll(runner: *Runner) !void {
                 .loop_only,
             )) |driven| {
                 if (driven.advanced) try runner.publish_net_updated(driven);
-            } else |err| {
-                std.log.warn("runner: loop net.drive {s} failed: {t}", .{ next_run, err });
+            } else |err| switch (err) {
+                // Another driver holds the run: drive its worker ops at a later poll.
+                error.RunBusy => requeue = true,
+                else => std.log.warn("runner: loop net.drive {s} failed: {t}", .{ next_run, err }),
             }
         }
     }
