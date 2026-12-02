@@ -49,6 +49,11 @@ const COUNT_BYTES_MAX = 24;
 /// The line height of the pixel metrics at the ui scale 1.
 const PIXEL_LINE: f32 = 20;
 
+/// A source with at most this many body lines starts with its sections open; a larger source
+/// starts with them closed, so that one big file does not push the other files out of view
+/// (reference: src/gui/app_diff.odin:26).
+pub const DEFAULT_OPEN_LINES = 400;
+
 pub const LoadError = patch.LoadError || error{ TooManyFiles, PathsTooLong, BranchTooLong };
 
 const ymir_client = @import("ymir_client");
@@ -3017,6 +3022,30 @@ test "diff view: compact counts" {
     try std.testing.expectEqualStrings("3.4m", compact_count(&buffer, 3_400_000));
     try std.testing.expectEqualStrings("5b", compact_count(&buffer, 5_000_000_000));
     try std.testing.expectEqualStrings("1200b", compact_count(&buffer, 1_200_000_000_000));
+}
+
+// reference: src/gui/app_diff_refresh_test.odin:141 (DEFAULT_OPEN_LINES + 2 lines: closed)
+// and :138 (a small source: open).
+test "diff view: a source over DEFAULT_OPEN_LINES lines starts closed, one at the limit open" {
+    const gpa = std.testing.allocator;
+    var view: DiffView = .{ .gpa = gpa };
+    defer view.clear();
+    var large: std.Io.Writer.Allocating = .init(gpa);
+    defer large.deinit();
+    for (0..DEFAULT_OPEN_LINES + 2) |_| try large.writer.writeAll("+large source\n");
+    try view.load_ordered(&.{
+        .{ .path = "large.odin", .parts = &.{.{ .text = large.written() }} },
+    }, "main", "main");
+    try std.testing.expectEqual(DEFAULT_OPEN_LINES + 2, view.rows.section(0).count);
+    try std.testing.expect(!view.files[0].open);
+    var small: std.Io.Writer.Allocating = .init(gpa);
+    defer small.deinit();
+    for (0..DEFAULT_OPEN_LINES) |_| try small.writer.writeAll("+small source\n");
+    try view.load_ordered(&.{
+        .{ .path = "small.odin", .parts = &.{.{ .text = small.written() }} },
+    }, "main", "main");
+    try std.testing.expectEqual(DEFAULT_OPEN_LINES, view.rows.section(0).count);
+    try std.testing.expect(view.files[0].open);
 }
 
 test "diff view: load keeps the files, and refuses too many" {

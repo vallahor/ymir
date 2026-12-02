@@ -509,6 +509,38 @@ test "diff patch: overlapping recorded parts keep their line numbers" {
     try testing.expectEqual(@as(?u32, null), store.line_row(0, 0));
 }
 
+// no reference test: src/diff/diff_test.odin tests the rows of one file only; the rows of each
+// file are their own slice in src/gui/app_diff.odin:283 (rows[i] = diff.file_rows(f)).
+test "diff patch: more than 2048 rows over several files load, and each file keeps its rows" {
+    const gpa = testing.allocator;
+    const names = [_][]const u8{ "a.txt", "b.txt", "c.txt" };
+    var patches: [names.len]std.Io.Writer.Allocating = undefined;
+    for (&patches) |*p| p.* = .init(gpa);
+    defer for (&patches) |*p| p.deinit();
+    var files: [names.len]FileInput = undefined;
+    for (&patches, &files, names) |*p, *file, name| {
+        try p.writer.writeAll("@@ -0,0 +1,1000 @@\n");
+        for (0..1000) |line| try p.writer.print("+{s} {d}\n", .{ name, line + 1 });
+        file.* = .{ .path = name, .patch = p.written() };
+    }
+    var s: Store = .{};
+    defer s.deinit(gpa);
+    try s.load(gpa, &files);
+    try testing.expectEqual(3000, s.row_count);
+    for (names, 0..) |name, i| {
+        const part = s.section(@intCast(i));
+        try testing.expectEqual(@as(u32, @intCast(i * 1000)), part.first);
+        try testing.expectEqual(1000, part.count);
+        try testing.expectEqual(4, part.digits);
+        const last = part.first + part.count - 1;
+        try testing.expectEqual(1000, s.row(last).number);
+        var buffer: [32]u8 = undefined;
+        const want = try std.mem.print(&buffer, "{s} 1000", .{name});
+        try testing.expectEqualStrings(want, s.text(last));
+        try testing.expectEqual(@as(?u32, part.first), s.line_row(@intCast(i), 1));
+    }
+}
+
 test "diff patch: refused loads retain the previous rows" {
     var s: Store = .{};
     defer s.deinit(testing.allocator);
