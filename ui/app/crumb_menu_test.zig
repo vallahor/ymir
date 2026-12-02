@@ -224,7 +224,7 @@ fn inside(rect: ymui.metrics.Rect, point: ymui.metrics.Point) bool {
 
 // no reference test: git -C <reference> grep -n -i 'titlebar\|drag_add\|TITLE_H' a0301b53d --
 // 'src/**/*_test.odin' tests (no match). Behavior: src/gui/app_header.odin:902 and :939-941.
-test "title strip: a title inset moves the breadcrumb past the window buttons; the empty strip drags" {
+test "title strip: the title inset moves the breadcrumb past the buttons; the empty strip drags" {
     var s: Screen = undefined;
     try s.init(&.{});
     defer s.deinit();
