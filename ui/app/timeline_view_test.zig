@@ -993,7 +993,8 @@ test "work caption: one finished command reads as a sentence, with no internal c
     );
     defer f.deinit();
     const recorded = try f.record();
-    try testing.expect(std.mem.find(u8, recorded, "\"Show Work · 1 tool · ran 1 command\"") != null);
+    const caption = "\"Show Work · 1 tool · ran 1 command\"";
+    try testing.expect(std.mem.find(u8, recorded, caption) != null);
     try testing.expect(std.mem.find(u8, recorded, "retained calls") == null);
     try testing.expect(std.mem.find(u8, recorded, "running shown") == null);
     try testing.expect(std.mem.find(u8, recorded, "1 tools") == null);
