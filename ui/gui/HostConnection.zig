@@ -32,6 +32,10 @@ const Attached = struct {
     project: link.Project,
     page: ?*link.SessionPage = null,
     compatible: bool,
+    /// False when the host refused the folder as a project: a bare launch in a folder such
+    /// as the home folder. The reference lists it with no sessions
+    /// (src/gui/app_project_list.odin:28, the launch dir stays when its root is "").
+    folder_is_project: bool = true,
 };
 
 client: Client,
@@ -106,7 +110,11 @@ pub fn open_folder(
     arena: Allocator,
     path: []const u8,
 ) bool {
-    if (connection.future != null or !online(app)) return false;
+    if (connection.future != null or !online(app)) {
+        // The client is away: the folder joins the sidebar; its sessions load at the attach.
+        link.list_folder(app, connection.client.io, path);
+        return false;
+    }
     if (!link.open_folder(app, &connection.client, arena, path)) return false;
     // Both the folder and the project must survive the next reconnect.
     connection.folder = app.project_root();
@@ -142,6 +150,8 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
             connection.begin(app, .start, now);
         },
         .none => if (online(app)) {
+            // A project's New session moved the app to that project's folder first.
+            connection.follow_folder(app);
             link.perform(app, &connection.client, arena, connection.project) catch
                 connection.lost(app, now);
             connection.follow_folder(app);
@@ -250,7 +260,7 @@ fn finish(connection: *HostConnection, app: *App, result: Failure!Attached, now:
         return;
     }
     connection.project = attached.project;
-    connection.activate(app, attached.page) catch |err| {
+    connection.activate(app, attached.page, attached.folder_is_project) catch |err| {
         connection.failed(app, now, @errorName(err));
         return;
     };
@@ -260,7 +270,12 @@ fn finish(connection: *HostConnection, app: *App, result: Failure!Attached, now:
     app.host_status.state = if (same_build) .online else .stale;
 }
 
-fn activate(connection: *HostConnection, app: *App, page: ?*link.SessionPage) link.Error!void {
+fn activate(
+    connection: *HostConnection,
+    app: *App,
+    page: ?*link.SessionPage,
+    folder_is_project: bool,
+) link.Error!void {
     const client = &connection.client;
     const arena = connection.arena.allocator();
     try link.load_project_groups(app, client, arena);
@@ -271,7 +286,7 @@ fn activate(connection: *HostConnection, app: *App, page: ?*link.SessionPage) li
         try link.restore_link(app, client, arena, connection.project);
     } else if (connection.startup.requested(app)) |id| {
         try link.open(app, client, arena, try arena.dupe(u8, id));
-    } else {
+    } else if (folder_is_project) {
         try link.load_project_draft(app, client, arena, connection.project);
         if (connection.create_at_start and connection.startup != .continue_last) {
             app.intent = .create;
@@ -316,8 +331,13 @@ fn execute(connection: *HostConnection, attempt: Attempt) Failure!Attached {
     // A bare launch from a non-project or refused folder (e.g. `/` or `$HOME`) still connects
     // to the host so `activate` loads the user's saved project groups into the sidebar.
     const page = link.fetch_sessions(client, arena, project, &method) catch |err| switch (err) {
-        error.Remote => null,
-        else => |other| return other,
+        error.Remote => return .{
+            .server = hello.server_info,
+            .project = project,
+            .compatible = true,
+            .folder_is_project = false,
+        },
+        else => |rest| return rest,
     };
     return .{ .server = hello.server_info, .project = project, .page = page, .compatible = true };
 }
@@ -425,6 +445,112 @@ test "host connection: a lost link attaches again to the running host" {
     try connection.settle_online(&app, arena, &now);
     try std.testing.expectEqual(host_pid, connection.server_pid);
     try std.testing.expectEqual(0, connection.diagnostics.len);
+}
+
+// reference: src/gui/main.odin:526 (a picked folder becomes dir_action) and
+// src/gui/app_palette.odin:176-181 (dir_action lists the folder through unhide_project; no host
+// call decides it). The GUI drops the pick while the link is down; the link test calls
+// link.open_folder and misses that guard.
+test "host connection: a folder picked while the link is down joins the sidebar" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sidebar = ymir_app.sidebar;
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var path_buffer: [256]u8 = undefined;
+    const other_folder = try std.mem.print(&path_buffer, "{s}/q", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
+    var folder_buffer: [256]u8 = undefined;
+    const other = try discover.real_folder(io, other_folder, &folder_buffer);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    // As the GUI starts (main.zig app_screen): the launch folder is the app's.
+    var launch_buffer: [256]u8 = undefined;
+    const launch = try discover.real_folder(io, fixture.project(), &launch_buffer);
+    app.set_project(std.fs.path.basename(launch));
+    app.set_project_root(launch);
+    var connection: HostConnection = try .init(gpa, io, fixture.state_dir(), launch, .normal);
+    defer connection.deinit();
+    var now: u64 = 1000;
+    try connection.settle_online(&app, arena, &now);
+
+    connection.lost(&app, now);
+    try std.testing.expect(!online(&app));
+    _ = connection.open_folder(&app, arena, other);
+    try std.testing.expectEqual(2, app.side.project_count);
+    try std.testing.expectEqualStrings(launch, app.side.projects[0].cwd.get());
+    try std.testing.expectEqualStrings(other, app.side.projects[1].cwd.get());
+    try std.testing.expectEqualStrings("q", app.side.projects[1].name.get());
+
+    // The link comes back: the folder stays and no group is added twice.
+    try connection.settle_online(&app, arena, &now);
+    try std.testing.expectEqual(2, app.side.project_count);
+    try std.testing.expectEqual(0, sidebar.current_project(&app));
+}
+
+// reference: src/cli/cli.odin:24 (a bare launch's folder is "."), src/gui/main.odin:359 and
+// src/gui/app_project_list.odin:17-31 (the launch folder, then each saved project), and
+// src/gui/app_ctxmenu.odin:278 (a project's New session starts in that project's folder).
+test "host connection: a bare launch lists the saved projects and starts a chat in the second" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sidebar = ymir_app.sidebar;
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var path_buffer: [256]u8 = undefined;
+    const other_folder = try std.mem.print(&path_buffer, "{s}/q", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
+    var other_buffer: [256]u8 = undefined;
+    const other = try discover.real_folder(io, other_folder, &other_buffer);
+    var first_buffer: [256]u8 = undefined;
+    const first = try discover.real_folder(io, fixture.project(), &first_buffer);
+    // A bare launch starts in the current folder, here a home folder that is no project.
+    var home_buffer: [256]u8 = undefined;
+    const home_folder = try std.mem.print(&home_buffer, "{s}/h", .{fixture.root()});
+    var launch_buffer: [256]u8 = undefined;
+    const launch = try discover.real_folder(io, home_folder, &launch_buffer);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project(std.fs.path.basename(launch));
+    app.set_project_root(launch);
+    // The saved state knows two projects; the start lists the launch folder too.
+    try ymir_app.state.add_project(gpa, &app.ui_state, first);
+    try ymir_app.state.add_project(gpa, &app.ui_state, other);
+    try ymir_app.state.seed_projects(gpa, &app.ui_state, launch);
+    var connection: HostConnection = try .init(gpa, io, fixture.state_dir(), launch, .normal);
+    defer connection.deinit();
+    var now: u64 = 1000;
+    try connection.settle_online(&app, arena, &now);
+    try std.testing.expectEqualStrings("", app.composer.notice());
+    try std.testing.expectEqual(3, app.side.project_count);
+    var second: ?u8 = null;
+    var first_listed = false;
+    for (0..app.side.project_count) |index| {
+        const cwd = app.side.projects[index].cwd.get();
+        if (std.mem.eql(u8, cwd, other)) second = @intCast(index);
+        if (std.mem.eql(u8, cwd, first)) first_listed = true;
+    }
+    try std.testing.expect(first_listed);
+    const group = second orelse return error.SecondProjectNotListed;
+
+    // New session on the second project's header: the chat starts in that project.
+    try sidebar.new_session_in(&app, group);
+    connection.perform(&app, arena, now);
+    try std.testing.expectEqualStrings("", app.composer.notice());
+    try std.testing.expectEqualStrings(other, app.project_root());
+    const session = app.current() orelse return error.NoSession;
+    const index = app.find_session(session) orelse return error.NoSession;
+    try std.testing.expectEqual(group, app.sessions.items[index].project);
 }
 
 // reference: src/host_conn/host_conn_unix.odin:49-61 (each link dials the host's socket and
@@ -554,7 +680,7 @@ test "host connection: the first attach waits for a project settings reply of 40
 
     var app: App = .init(gpa);
     defer app.deinit();
-    try connection.activate(&app, null);
+    try connection.activate(&app, null, true);
     try late.await(io);
     try std.testing.expectEqualStrings("", app.composer.notice());
 }

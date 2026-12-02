@@ -134,6 +134,41 @@ test "start view: Continue last and the project's recent sessions; a click opens
     try testing.expectEqual(Intent{ .open = 1 }, screen.app.take_intent());
 }
 
+// reference: src/gui/app_layout.odin:1030-1050 (draw_empty_recent: the list is
+// w = min(tw, 420 * S) wide at x = left + (tw - w) / 2, "Continue last" centred over it, and a
+// title that does not fit ends with "…" through ui.label_ellipsis).
+test "start view: the recent list is centred and a long title ends with an ellipsis" {
+    const long = "A very long session title that keeps going and going past the end of " ++
+        "the list's width, so that its end must not show";
+    for ([_]f32{ 1, 2 }) |scale| {
+        var screen: Screen = .{};
+        try screen.init();
+        defer screen.deinit();
+        try screen.app.set_sessions(&.{
+            .{ .id = "s_a", .title = long, .status = .idle },
+            .{ .id = "s_b", .title = "Short", .status = .idle },
+        });
+        screen.t.deinit();
+        screen.t = .init(gpa, .pixels(.{ .width = 1400 * scale, .height = 900 * scale }, scale));
+        try screen.settle();
+        const ctx = screen.ctx;
+        const view = ctx.box_of(ctx.find_tag("start_view") orelse return error.NoTag) orelse
+            return error.NoBox;
+        const middle = view.center().x;
+        for ([_][]const u8{ "start_session_0", "start_session_1", "continue_last" }) |tag| {
+            const box = ctx.box_of(ctx.find_tag(tag) orelse return error.NoTag) orelse
+                return error.NoBox;
+            try testing.expectApproxEqAbs(middle, box.center().x, 1);
+        }
+        const row = ctx.box_of(ctx.find_tag("start_session_0") orelse return error.NoTag) orelse
+            return error.NoBox;
+        try testing.expectApproxEqAbs(420 * scale, row.width, 1);
+        try testing.expect(!screen.has(long));
+        try testing.expect(screen.has("A very long session title"));
+        try testing.expect(screen.has("…"));
+    }
+}
+
 // reference: src/gui/app_security.odin:131 (mode_set: with no agent the mode is kept for the
 // next start). The start view's access chip opens the access menu of the project's draft.
 test "start view: the access chip opens the security choice before the start" {

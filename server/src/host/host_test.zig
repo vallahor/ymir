@@ -5785,3 +5785,137 @@ test "host net drive: runner dies and restarts then op is re-dispatched" {
     const second_drive = try runner2.expect("\"method\":\"host/net.drive\"");
     try testing.expect(std.mem.find(u8, second_drive, "\"run\":\"nr_restart_1\"") != null);
 }
+
+/// Reads the socket until `needle` shows, across lines of any length; error.Closed when the
+/// host ends the link first. Returns the bytes that follow the needle, up to 64.
+fn scan_for(fd: c.fd_t, needle: []const u8, after: *[64]u8) ![]const u8 {
+    var window: [64 << 10]u8 = undefined;
+    var kept: usize = 0;
+    for (0..100_000) |_| {
+        if (std.mem.find(u8, window[0..kept], needle)) |at| {
+            var end = at + needle.len;
+            while (kept - end < after.len) {
+                var poll_fd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+                if (c.poll(&poll_fd, 1, WAIT_MS) <= 0) break;
+                const n = c.read(fd, window[kept..].ptr, window.len - kept);
+                if (n <= 0) break;
+                kept += @intCast(n);
+            }
+            end = @min(kept, at + needle.len + after.len);
+            const tail = window[at + needle.len .. end];
+            @memcpy(after[0..tail.len], tail);
+            return after[0..tail.len];
+        }
+        // Keep the last bytes: a needle can start at the end of one read.
+        if (kept > needle.len) {
+            const rest = window[kept - needle.len .. kept];
+            @memmove(window[0..rest.len], rest);
+            kept = rest.len;
+        }
+        var poll_fd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&poll_fd, 1, WAIT_MS) <= 0) return error.Timeout;
+        const n = c.read(fd, window[kept..].ptr, window.len - kept);
+        if (n <= 0) return error.Closed;
+        kept += @intCast(n);
+    }
+    return error.NotFound;
+}
+
+// no reference test: the reference GUI reads its runs from the project's db
+// (git grep -n 'workers/list' a0301b53d -- src finds no wire method). The user's start view
+// lost its link on a session with many workers: the reply was over MESSAGE_BYTES_MAX.
+test "host workers: a list over the message limit keeps the link and answers with what fits" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const store = @import("../store/store.zig");
+    const frame = @import("../wire/frame.zig");
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yl_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("host test: {s} stays: {t}", .{ base, err });
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    {
+        const db = try session_module.db_path(gpa, root, SESSION);
+        defer gpa.free(db);
+        var writer = try session_module.Writer.open(gpa, io, db, SESSION, 1);
+        writer.close();
+    }
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    {
+        const db_path = try paths.project_file(gpa, .native, root, .project_db);
+        defer gpa.free(db_path);
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path).?);
+        const db_path_z = try gpa.dupeSentinel(u8, db_path, 0);
+        defer gpa.free(db_path_z);
+        var refusal: store.Refusal = undefined;
+        var db = try store.open(.project, db_path_z, .read_write, &refusal);
+        defer db.close();
+        // 1024 ended runs of session s_1 with a task of 5000 bytes each: about 5 MB of rows.
+        try db.exec(
+            \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1024)
+            \\INSERT INTO run(id, parent, name, state, created, data, session, supervisor)
+            \\ SELECT 'yw_' || i, 'sup:s_1', 'w' || i, 'done', i,
+            \\ '{"id":"yw_' || i || '","parent":"sup:s_1","task":"' || printf('%.5000c', 'x') ||
+            \\ '"}', 's_1', 's_1' FROM n
+        );
+    }
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    // The list, then a second request on the same link.
+    try client.send(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workers/list\"," ++
+            "\"params\":{\"session\":\"s_1\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workers/list\"," ++
+            "\"params\":{\"session\":\"s_none\"}}\n",
+    );
+    var after: [64]u8 = undefined;
+    const list = try scan_for(client.fd, "\"id\":3,", &after);
+    try testing.expect(std.mem.startsWith(u8, list, "\"result\":{\"workers\":[{"));
+    const next = try scan_for(client.fd, "\"id\":4,", &after);
+    try testing.expect(std.mem.startsWith(u8, next, "\"result\":"));
+    comptime std.debug.assert(5000 * 1024 > frame.MESSAGE_BYTES_MAX);
+}
