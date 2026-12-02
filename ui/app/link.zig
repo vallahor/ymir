@@ -198,8 +198,7 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
         // The left session goes on at the host; a watched queue keeps its subscription.
         const before = try arena.dupe(u8, current);
         try app.leave_session();
-        const watched = if (app.queues.slot_for(before)) |slot| slot.watching else false;
-        if (!watched) try client.unsubscribe(arena, before);
+        try keep_left(app, client, arena, before);
     } else if (app.new_draft_key.len != 0) {
         try app.composer.leave(app.gpa, app.new_draft_key);
     }
@@ -381,8 +380,7 @@ fn open_session(
     app.offer_grammars();
     const before = before_bytes[0..before_len];
     if (before.len > 0 and !std.mem.eql(u8, before, id)) {
-        const watched = if (app.queues.slot_for(before)) |slot| slot.watching else false;
-        if (!watched) try client.unsubscribe(arena, before);
+        try keep_left(app, client, arena, before);
     }
     try leave_worker(app, client, arena, null);
     // The roster is optional. A refused list does not prevent the root session from opening.
@@ -393,6 +391,26 @@ fn open_session(
         workers = list.workers;
     }
     if (app.load_workers(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
+}
+
+/// The left session goes on in the background (src/gui/app_sessions.odin:251 show_open): its
+/// subscription stays while it is one of the `RELEASE_KEEP` most recent views or a queue
+/// watches it. The view that a switch moved out of that set lets its subscription go.
+fn keep_left(app: *App, client: *Client, arena: Allocator, before: []const u8) Error!void {
+    const keep = @import("session_views.zig").RELEASE_KEEP;
+    if (!kept_subscribed(app, before, keep)) try client.unsubscribe(arena, before);
+    if (app.views.items.len <= keep) return;
+    const old = app.views.items[keep].session.text();
+    if (kept_subscribed(app, old, keep)) return;
+    if (client.delivered_seq(old) == null) return;
+    if (app.worker_loaded()) |shown| if (std.mem.eql(u8, shown, old)) return;
+    try client.unsubscribe(arena, try arena.dupe(u8, old));
+}
+
+fn kept_subscribed(app: *App, id: []const u8, keep: u32) bool {
+    if (app.queues.slot_for(id)) |slot| if (slot.watching) return true;
+    const at = app.view_index(id) orelse return false;
+    return at < keep;
 }
 
 /// Leaves the worker whose timeline shows, unless it is `next`: its timeline empties and its
@@ -2683,8 +2701,9 @@ fn take_draft(app: *App, item: []const u8) void {
 /// Only sessions with pending work stay subscribed. These events must not touch the active
 /// timeline, draft or selection. A snapshot gap suspends automatic delivery until reopen.
 fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
-    const slot = app.queues.slot_for(event.session) orelse return .ignored;
-    if (!slot.watching) return .ignored;
+    const slot = app.queues.slot_for(event.session) orelse
+        return apply_background(app, scratch, event);
+    if (!slot.watching) return apply_background(app, scratch, event);
     if (slot.queue.needs_snapshot) {
         slot.last_seq = @max(slot.last_seq, event.seq orelse 0);
         return .ignored;
@@ -2751,6 +2770,28 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
             q.needs_snapshot = true;
             q.due = false;
             app.composer.set_notice(.info, "Reopen {s} to check its queue", .{event.session});
+        },
+        else => return .ignored,
+    }
+    return .applied;
+}
+
+/// A session in the background with no queue to deliver: its sidebar row follows its turns and
+/// its title (src/gui/app_sessions_test.odin:50: its own turn.started turns its row Running).
+fn apply_background(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
+    switch (event.type) {
+        .@"turn.started" => app.set_status(event.session, .running),
+        .@"turn.completed" => app.set_status(event.session, .idle),
+        .@"session.updated" => {
+            const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
+                return .ignored;
+            app.set_session_title(event.session, data.title orelse return .ignored);
+        },
+        .@"status.updated" => {
+            const status = decode(wire.StatusUpdatedData, scratch, event.data) orelse
+                return .ignored;
+            if (status.busy or status.@"x-ymir/exit" == null) return .ignored;
+            app.set_status(event.session, .interrupted);
         },
         else => return .ignored,
     }

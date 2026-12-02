@@ -64,4 +64,5 @@ comptime {
 
 test {
     _ = @import("session_jump_test.zig");
+    _ = @import("open_sessions_test.zig");
 }
