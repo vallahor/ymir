@@ -23,7 +23,7 @@ pub const Side = enum(u8) { left, right };
 pub const Region = enum(u8) { title, sidebar, center, right };
 
 /// The line height of the pixel metrics at the ui scale 1: the metrics give the scale by it.
-const PIXEL_LINE: f32 = 20;
+pub const PIXEL_LINE: f32 = 20;
 
 /// The sizes of the frame in the unit of its metrics.
 pub const Sizes = struct {
@@ -420,6 +420,85 @@ fn place_splits(tree: *const dock.Tree, placed: *Placed, start: dock.Index, gap:
             depth += 1;
         }
     }
+}
+
+/// Draggable dividers for every split under `placed.sides.center`. Returns true when a split
+/// ratio changed so the caller can re-place and save the tree.
+pub fn dock_splitters(
+    tree: *dock.Tree,
+    placed: *const Placed,
+    ctx: *Context,
+    sizes: Sizes,
+    grab_ratio: *f32,
+    enabled: bool,
+) Error!bool {
+    if (ctx.metrics.unit != .pixel or !enabled) return false;
+    const center = placed.sides.center;
+    if (center == .none or !placed.shown[@backingInt(center)]) return false;
+    const scale = ctx.metrics.line / PIXEL_LINE;
+    const grip = 6 * scale;
+    var stack: [dock.NODES_MAX]dock.Index = undefined;
+    stack[0] = center;
+    var depth: u32 = 1;
+    var changed = false;
+    while (depth > 0) {
+        depth -= 1;
+        const node = stack[depth];
+        const number = @backingInt(node);
+        const joint = switch (tree.nodes[number]) {
+            .split => |*split| split,
+            else => continue,
+        };
+        assert(depth + 2 <= dock.NODES_MAX);
+        stack[depth] = joint.second;
+        stack[depth + 1] = joint.first;
+        depth += 2;
+        const area = placed.rects[number];
+        const first = placed.rects[@backingInt(joint.first)];
+        const room = switch (joint.axis) {
+            .horizontal => area.width - sizes.gap,
+            .vertical => area.height - sizes.gap,
+        };
+        if (room <= 1) continue;
+        const id = try ctx.make_id(@src(), .{ .number = number });
+        const box: Rect = switch (joint.axis) {
+            .horizontal => .{
+                .x = first.x + first.width + sizes.gap / 2 - grip / 2,
+                .y = area.y,
+                .width = grip,
+                .height = area.height,
+            },
+            .vertical => .{
+                .x = area.x,
+                .y = first.y + first.height + sizes.gap / 2 - grip / 2,
+                .width = area.width,
+                .height = grip,
+            },
+        };
+        const target: ymui.context.Target = .{ .id = id, .box = box };
+        const captured = ctx.capture == id;
+        const drag_axis: ymui.drag.Axis = if (joint.axis == .horizontal) .horizontal else .vertical;
+        _ = ymui.drag.source(ctx, @src(), target, .splitter, drag_axis);
+        if (ctx.hovered(target) or ctx.capture == id) {
+            ctx.extras.pointer = if (joint.axis == .horizontal)
+                .resize_horizontal
+            else
+                .resize_vertical;
+        }
+        if (ctx.drag.owner != id) continue;
+        if (!captured) grab_ratio.* = joint.ratio;
+        if (ctx.drag.phase == .armed) continue;
+        const delta = switch (joint.axis) {
+            .horizontal => (ctx.drag.position.x - ctx.drag.origin.x) / room,
+            .vertical => (ctx.drag.position.y - ctx.drag.origin.y) / room,
+        };
+        const next = std.math.clamp(grab_ratio.* + delta, 0.1, 0.9);
+        if (next != joint.ratio) {
+            joint.ratio = next;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 /// Where a dragged tab lands on a leaf: the center joins its stack, an edge splits it, the
