@@ -304,6 +304,16 @@ pub const ServerInfo = struct {
     /// The id of the wire schema the server speaks.
     wire: []const u8 = "",
     pid: i64 = 0,
+    /// The grammars built into the server, for the About page.
+    grammars: []const GrammarLicence = &.{},
+};
+
+/// A built-in grammar of the server: `repo` is host/owner/name.
+pub const GrammarLicence = struct {
+    name: []const u8,
+    version: []const u8,
+    licence: []const u8,
+    repo: []const u8,
 };
 
 pub const ClientIdent = struct {

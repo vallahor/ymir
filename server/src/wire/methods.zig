@@ -238,8 +238,8 @@ comptime {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 100: 99 plus x-ymir/providers/pool.
-    try testing.expectEqual(@as(usize, 100), table.len);
+    // 101: 99 plus x-ymir/providers/pool and workers/set_model.
+    try testing.expectEqual(@as(usize, 101), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -252,8 +252,9 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
+    try testing.expectEqual(Served.host, get(find("workers/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 73), advertised.len);
+    try testing.expectEqual(@as(usize, 74), advertised.len);
     for ([_][]const u8{
         "x-ymir/session/trash",
         "x-ymir/session/untrash",

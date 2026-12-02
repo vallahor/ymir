@@ -884,6 +884,14 @@ pub const InitializeParams = struct {
     pub const omit_empty = .{"capabilities"};
 };
 
+/// A grammar built into the server, for a client's About page: `repo` is host/owner/name.
+pub const GrammarLicence = struct {
+    name: []const u8,
+    version: []const u8,
+    licence: []const u8,
+    repo: []const u8,
+};
+
 pub const ServerInfo = struct {
     name: []const u8,
     version: []const u8,
@@ -892,7 +900,9 @@ pub const ServerInfo = struct {
     wire: []const u8 = "",
     pid: i64 = 0,
     started: i64 = 0,
-    pub const omit_empty = .{ "build", "wire", "pid", "started" };
+    /// The built-in grammars: static for the build, so the handshake carries them.
+    grammars: []const GrammarLicence = &.{},
+    pub const omit_empty = .{ "build", "wire", "pid", "started", "grammars" };
 };
 
 pub const ClientIdent = struct {

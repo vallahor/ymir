@@ -27,6 +27,7 @@ const scan = @import("../wire/scan.zig");
 pub const methods = @import("../wire/methods.zig");
 const errors = @import("../wire/errors.zig");
 const protocol = @import("../wire/protocol.zig");
+const grammars_table = @import("../syntax/licences.zig");
 pub const session_module = @import("../session/session.zig");
 pub const highlight_module = @import("../syntax/highlight.zig");
 const project = @import("../platform/project.zig");
@@ -1549,10 +1550,22 @@ fn write_initialize(
     try quote(w, h.config.version);
     try w.writeAll(",\"backend\":\"ymir\",\"build\":");
     try quote(w, h.config.build);
-    try w.print(
-        ",\"wire\":\"{s}\",\"pid\":{d},\"started\":{d}}},\"client\":{{\"id\":\"c_{d}\",\"author\":",
-        .{ &h.wire, process_id(), h.started_ms, entry.id },
-    );
+    try w.print(",\"wire\":\"{s}\",\"pid\":{d},\"started\":{d},\"grammars\":[", .{
+        &h.wire, process_id(), h.started_ms,
+    });
+    for (grammars_table.GRAMMARS, 0..) |row, index| {
+        if (index > 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try quote(w, row.name);
+        try w.writeAll(",\"version\":");
+        try quote(w, row.version);
+        try w.writeAll(",\"licence\":");
+        try quote(w, row.licence);
+        try w.writeAll(",\"repo\":");
+        try quote(w, row.repo);
+        try w.writeByte('}');
+    }
+    try w.print("]}},\"client\":{{\"id\":\"c_{d}\",\"author\":", .{entry.id});
     try write_author(h, w);
     try w.print(",\"level\":\"{s}\"}},\"capabilities\":{{\"methods\":[", .{@tagName(entry.level)});
     for (methods.advertised_for(h.config.provider_usage), 0..) |name, index| {
@@ -1597,6 +1610,47 @@ test "runner: provider usage capability is opt-in in the initialize reply" {
         const found = std.mem.find(u8, h.written(), "\"x-ymir/usage\"") != null;
         try std.testing.expectEqual(enabled, found);
     }
+}
+
+// reference: src/vendor/grammars/grammars.txt:4 (odin, its repository, revision and licence) and
+// src/syntax_tree/licences.odin:60-61 (the version is the first 8 characters of a revision, the
+// repository gets "github.com/"), :65-67 (the odin queries row).
+test "host: the initialize reply lists the built-in grammars with their licences" {
+    const gpa = std.testing.allocator;
+    var h: Host = .{
+        .gpa = gpa,
+        .io = std.testing.io,
+        .loop = undefined,
+        .pool = undefined,
+        .config = .{ .listen_dir = "", .starter = undefined, .clock = undefined, .build = "test" },
+        .id = @splat('a'),
+        .wire = @splat('b'),
+        .out = .init(gpa),
+        .arena = .init(gpa),
+    };
+    defer h.out.deinit();
+    defer h.arena.deinit();
+    const entry: Client = .{};
+    const writer = h.begin();
+    try write_initialize(&h, writer, &entry, "1", PROTOCOL_VERSION);
+    const line = h.written();
+    const odin = "{\"name\":\"odin\",\"version\":\"d2ca8efb\",\"licence\":\"MIT\"," ++
+        "\"repo\":\"github.com/tree-sitter-grammars/tree-sitter-odin\"}";
+    try std.testing.expect(std.mem.find(u8, line, odin) != null);
+    const queries = "{\"name\":\"odin queries\",\"version\":\"0.3.16\",\"licence\":\"MIT\"," ++
+        "\"repo\":\"github.com/zed-extensions/odin\"}";
+    try std.testing.expect(std.mem.find(u8, line, queries) != null);
+    // The reply stays one JSON value with the list inside server_info.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try std.json.parseFromSliceLeaky(
+        struct { result: protocol.InitializeResult },
+        arena.allocator(),
+        line,
+        .{ .ignore_unknown_fields = true },
+    );
+    const grammars = reply.result.server_info.grammars;
+    try std.testing.expectEqual(std.enums.values(grammars_table.Builtin).len + 1, grammars.len);
 }
 
 fn process_id() i64 {

@@ -438,6 +438,68 @@ test "settings window: About shows the bundled GUI component licenses" {
     }
 }
 
+// reference: src/gui/app_settings_nav.odin:521-527 (a heading per group, the row
+// "name · version · licence" with the repository under it, "None installed" for an empty group),
+// src/i18n/i18n.odin:2442-2444 (the texts), src/vendor/grammars/grammars.txt:4 (the odin row)
+// and src/syntax_tree/licences.odin:60-61 (its version and repository).
+test "settings window: About lists the host's built-in grammars with their licences" {
+    const wire = @import("ymir_client").wire;
+    const rows = [_]wire.GrammarLicence{.{
+        .name = "odin",
+        .version = "d2ca8efb",
+        .licence = "MIT",
+        .repo = "github.com/tree-sitter-grammars/tree-sitter-odin",
+    }};
+    const expected = [_][]const u8{
+        "Installed grammars",
+        "None installed",
+        "Built-in grammars",
+        "odin · d2ca8efb · MIT",
+        "github.com/tree-sitter-grammars/tree-sitter-odin",
+    };
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.settings_window.set_grammars(&rows);
+    // The host's list comes at the attach; each later open of Settings keeps it.
+    s.app.settings_window.open();
+    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+        s.renderer.frame_metrics = metrics;
+        try s.settle();
+        try s.nav("about");
+        const bounds = try s.rect("about_credits");
+        var seen: [expected.len]?ymui.metrics.Rect = @splat(null);
+        for (0..NAV_WHEELS_MAX) |_| {
+            for (s.ctx.commands.items) |cmd| {
+                if (cmd.kind != .text) continue;
+                const span = cmd.kind.text.text;
+                const bytes = s.ctx.text.items[span.start..][0..span.len];
+                for (expected, &seen) |text, *visible| {
+                    if (!std.mem.eql(u8, text, bytes)) continue;
+                    const box = cmd.box;
+                    if (box.y < bounds.y or box.y + box.height > bounds.y + bounds.height) continue;
+                    visible.* = box;
+                }
+            }
+            var all = true;
+            for (seen) |box| all = all and box != null;
+            if (all) break;
+            try s.renderer.push(.{ .wheel = .{
+                .position = bounds.center(),
+                .delta = .{ .x = 0, .y = 1 },
+            } });
+            try s.settle();
+        }
+        for (seen) |box| if (box == null) return error.GrammarRowNotDrawn;
+        // The repository is under its row's title, at the same left edge.
+        const title = seen[3].?;
+        const repo = seen[4].?;
+        try testing.expect(repo.y >= title.y + title.height);
+        try testing.expectEqual(title.x, repo.x);
+        try s.nav("general");
+    }
+}
+
 // reference: src/gui/app_settings_nav.odin:508 (the "ymir" row: path · version · build · compiler),
 // :531 (home_short), src/gui/app_settings.odin:63-66 (padding 10 top and bottom, hairline under
 // the row), :70 (gap 3 between the title line and the description), :73 (title line 28 high).
