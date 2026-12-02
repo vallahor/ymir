@@ -62,6 +62,7 @@ const timeline_rail = @import("timeline_rail.zig");
 const mention_chips = @import("mention_chips.zig");
 const context_block = @import("context_block.zig");
 const ctx_menu = @import("ctx_menu.zig");
+const sidebar = @import("sidebar.zig");
 const builtin = @import("builtin");
 
 const wire = ymir_client.wire;
@@ -2905,6 +2906,15 @@ fn inline_runs(
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
         const scale = layout.pixel_scale;
         if (scale > 0) {
+            defer if (buffer[count].box_width) |chip| {
+                // A chip wider than the line breaks as text, one chip with its padding on
+                // each line (src/ui/rich.odin:66-83); a cut path draws as code.
+                if (chip > layout.width) {
+                    buffer[count].box_width = null;
+                    buffer[count].role = .mono;
+                    buffer[count].pad = 2 * rich.CODE_PAD * scale;
+                }
+            };
             const text = bytes[span.start..][0..span.len];
             const measure = layout.measure;
             buffer[count].box_width = switch (span.kind) {
@@ -3317,6 +3327,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         break :blk .{ .row = a_row, .rel = view.last_first - row_start, .total = row_total };
     } else null;
     if (!cells) view.update_pixel_chat(ctx, options.spacing);
+    // A label cut to its room reads the room from the last layout: after a width change the
+    // frame is built again on the new layout.
+    const width_changed = view.wrap_width > 0 and @abs(width - view.wrap_width) > 0.5;
+    if (width_changed) ctx.redo_frame(@src());
     try view.build(gpa, timeline, .{
         .measure = ctx.measure.?,
         .width = width,
@@ -3607,11 +3621,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     ctx,
                     row,
                     lines,
-                    @min(
-                        width * BUBBLE_FRACTION,
-                        ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
-                            bubble_padding(ctx),
-                    ),
+                    @min(width, @max(
+                        bubble_fold_width(ctx, entry),
+                        @min(
+                            width * BUBBLE_FRACTION,
+                            ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
+                                bubble_padding(ctx),
+                        ),
+                    )),
                     bubble_edge(ctx, line.first),
                     bottom,
                     .{
@@ -5241,6 +5258,32 @@ fn cut(ctx: *Context, role: ymui.metrics.TextRole, text: []const u8, offset: f32
 /// Maximum fraction of the timeline occupied by a user message.
 const BUBBLE_FRACTION = 0.8;
 
+/// The width of the fold links under a folded user message and the bubble's side padding: a
+/// narrow bubble widens to keep its links under it.
+fn bubble_fold_width(ctx: *const Context, entry: RowLines) f32 {
+    const can_less = entry.user_open or entry.user_more > 0;
+    const links = timeline_layout.user_fold_width(ctx, can_less, entry.user_cut);
+    if (links == 0) return 0;
+    return links + bubble_padding(ctx);
+}
+
+/// `text` cut with "…" to the room inside `row` in the last layout, less its side padding
+/// `pad` on each side; the whole text when `row` was not laid out.
+/// reference: src/gui/app_tools.odin:600 (ui.label_ellipsis of the title)
+fn fit_room(
+    ctx: *const Context,
+    row: ymui.Id,
+    pad: f32,
+    role: ymui.metrics.TextRole,
+    text: []const u8,
+    buffer: []u8,
+) []const u8 {
+    const box = ctx.box_of(row) orelse return text;
+    // An element that is not laid out yet has an empty box.
+    if (box.height <= 0) return text;
+    return sidebar.fit_text(ctx, role, text, @max(0, box.width - 2 * pad), buffer);
+}
+
 fn bubble_padding(ctx: *const Context) f32 {
     const pad: f32 = @floatFromInt(ctx.metrics.space(.lg));
     return 2 * pad + 2 / @max(1, ctx.metrics.density);
@@ -6041,9 +6084,29 @@ fn draw_line(
             _ = try work_icon(ctx, @src(), .chevron_left, .muted);
             var buffer: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
             const caption = work_caption(&buffer, expanded, entry);
-            _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+            // The lead icon and the disclosure lane: a caption that fits beside them draws as
+            // is; a longer one takes the rest of the line and cuts to it
+            // (app_tool_groups.odin:178).
+            const lanes: f32 = if (ctx.metrics.unit == .cell)
+                4 * ctx.metrics.line
+            else
+                4 * ctx.metrics.chat.work_disclosure_lane;
+            const fits = ctx.text_size(.ui, caption).width + lanes <= view.wrap_width;
+            if (fits) {
+                _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+                if (expanded) try ymui.spacer(ctx, @src(), .none);
+            } else {
+                const caption_row = try ymui.row_begin(ctx, @src(), .{
+                    .width = .grow,
+                    .clip_x = true,
+                    .align_y = .center,
+                });
+                var fit_buffer: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
+                const shown = fit_room(ctx, caption_row, 0, .ui, caption, &fit_buffer);
+                _ = try ymui.label(ctx, @src(), shown, .{ .color = .muted, .wrap = .none });
+                ymui.row_end(ctx);
+            }
             if (expanded) {
-                try ymui.spacer(ctx, @src(), .none);
                 // Clay starts an oversized label at the lane edge. Reserve the distance
                 // from the centered glyph's left edge to the end of the disclosure lane.
                 const arrow: ymui.command.Icon = .chevron_down;
@@ -6580,7 +6643,7 @@ fn draw_line(
                 } else if (subject.len > 0) {
                     // A file chip keeps its size: a spacer takes the room after it.
                     const grow = marks_right and !file;
-                    _ = try ymui.row_begin(ctx, @src(), .{
+                    const subject_row = try ymui.row_begin(ctx, @src(), .{
                         .width = if (grow) .grow else .fit,
                         .clip_x = grow,
                         .align_y = .center,
@@ -6590,9 +6653,20 @@ fn draw_line(
                         .radius = .round,
                     });
                     if (file) try file_badge(ctx, @src(), subject);
-                    _ = try ymui.label(ctx, @src(), clip(subject), .{
-                        .role = if (file or verb == .ls or verb == .ask_user or
-                            ymir_sum.subject.len > 0) .ui else .mono,
+                    const subject_role: ymui.metrics.TextRole = if (file or verb == .ls or
+                        verb == .ask_user or ymir_sum.subject.len > 0) .ui else .mono;
+                    // A subject before the right marks cuts with "…" to its room.
+                    var fit_buffer: [LINE_BYTES_MAX]u8 = undefined;
+                    const pad: f32 = if (ctx.metrics.unit == .pixel)
+                        @floatFromInt(ctx.metrics.space(.sm))
+                    else
+                        0;
+                    const shown = if (grow)
+                        fit_room(ctx, subject_row, pad, subject_role, clip(subject), &fit_buffer)
+                    else
+                        clip(subject);
+                    _ = try ymui.label(ctx, @src(), shown, .{
+                        .role = subject_role,
                         .wrap = .none,
                     });
                     ymui.row_end(ctx);
