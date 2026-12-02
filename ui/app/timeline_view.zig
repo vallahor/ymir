@@ -59,6 +59,7 @@ const turn_fold = @import("turn_fold.zig");
 const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const timeline_rail = @import("timeline_rail.zig");
+const sidebar = @import("sidebar.zig");
 const mention_chips = @import("mention_chips.zig");
 const context_block = @import("context_block.zig");
 const ctx_menu = @import("ctx_menu.zig");
@@ -436,6 +437,9 @@ pub const View = struct {
     pixel_offset: f64 = 0,
     /// Frame metrics with the inventory gaps applied. Wrapping uses the original metrics.
     pixel_chat: ymui.metrics.ChatSpacing = .{},
+    /// The Small line height in pixels: the pitch of each notice line, 0 before a frame
+    /// measured it (reference: src/gui/app_notices.odin:36).
+    notice_line: f32 = 0,
     /// The image chips over a user bubble with the gap below them, in pixels.
     image_chips_height: f32 = 0,
     /// Per-block wrap overrides (`markdown.code_wraps(override, wrap_lines)`).
@@ -1948,6 +1952,11 @@ pub const View = struct {
             view.invalidate_offset(0);
             view.pixel_chat = chat;
         }
+        const notice_line = ctx.label_size(.{ .role = .small }, " ").height;
+        if (view.notice_line != notice_line) {
+            view.invalidate_offset(0);
+            view.notice_line = notice_line;
+        }
     }
 
     fn content_offset(view: *View, ctx: *const Context, first: u32) f32 {
@@ -3015,6 +3024,8 @@ pub const DrawOptions = struct {
     workers: []const WorkerRef = &.{},
     /// The user turned the minimap rail off (Settings, Outline).
     rail_hidden: bool = false,
+    /// A fixed time zone offset for the notice times; null: the local offset.
+    tz_offset_s: ?i64 = null,
 };
 
 const Band = struct {
@@ -3105,7 +3116,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             if (line.first and timeline_layout.should_draw_unseen(line.row, view.unseen_at)) {
                 b.before += ctx.metrics.line;
             }
-            b.body = s.action_line;
+            b.body = if (view.notice_line > 0) view.notice_line else s.action_line;
             if (last) b.after = s.notice;
             return b;
         },
@@ -3742,6 +3753,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     .table_head, .table_body, .code => .none,
                     // Code spans side by side; `code_lead` keeps the gap after the indent.
                     .output, .diff_add, .diff_remove, .diff_context => .none,
+                    // reference: src/gui/app_notices.odin:61 and 69 (the header and the body
+                    // start at one x: the indent only)
+                    .auto_notice_body, .auto_notice_more => .none,
                     else => .sm,
                 },
                 .align_y = switch (line.kind) {
@@ -6317,7 +6331,15 @@ fn draw_line(
                 .wrap = .none,
             });
             ymui.row_end(ctx);
-            _ = try ymui.label(ctx, @src(), clip(parsed.header), .{
+            // reference: src/gui/app_notices.odin:51-53 and 61 (the time at the end; the header
+            // ellipsized in the body's width)
+            var stamped: [256 + NOTICE_TIME_BYTES]u8 = undefined;
+            const header =
+                notice_header(&stamped, parsed.header, row.at_s, draw_options.tz_offset_s);
+            const header_width = @max(0, view.wrap_width - notice_indent(rich_scale(ctx)));
+            var fit_buffer: [256 + NOTICE_TIME_BYTES]u8 = undefined;
+            const shown = sidebar.fit_text(ctx, .small, header, header_width, &fit_buffer);
+            _ = try ymui.label(ctx, @src(), clip(shown), .{
                 .role = .small,
                 .color = .faint,
                 .wrap = .none,
@@ -8143,6 +8165,25 @@ fn custom_head(text: []const u8, buffer: *[HEAD_BYTES_MAX]u8) []const u8 {
         return buffer[0..len];
     }
     return "";
+}
+
+/// The bytes of " · HH:MM" after a notice header.
+const NOTICE_TIME_BYTES = " · 00:00".len;
+
+/// The notice header with its local time at the end; `tz_offset_s` replaces the local offset
+/// (reference: src/gui/app_notices.odin:51-53).
+fn notice_header(
+    buffer: *[256 + NOTICE_TIME_BYTES]u8,
+    header: []const u8,
+    at_s: ?i64,
+    tz_offset_s: ?i64,
+) []const u8 {
+    const seconds = at_s orelse return header;
+    const offset = tz_offset_s orelse ymir_client.time.local_offset_s(seconds);
+    const minutes: u16 = @intCast(@mod(@divFloor(seconds + offset, 60), 24 * 60));
+    return std.mem.print(buffer, "{s} · {d:0>2}:{d:0>2}", .{
+        header, minutes / 60, minutes % 60,
+    }) catch header;
 }
 
 fn clip(text: []const u8) []const u8 {
