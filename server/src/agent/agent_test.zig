@@ -3484,6 +3484,7 @@ test "agent core: priced pings and calls with no reported cost add nothing to th
     try testing.expectEqual(0, run.session_cost);
 }
 
+// reference: src/agent_core/keepwarm_test.odin:151
 test "agent core: a long tool round pings the kept request; run and session stats count it" {
     var bodies: std.ArrayList([]u8) = .empty;
     defer {
@@ -3513,6 +3514,7 @@ test "agent core: a long tool round pings the kept request; run and session stat
     try testing.expectEqualStrings(bodies.items[0], as_sent);
 }
 
+// reference: src/agent_core/keepwarm_test.odin:244
 test "agent core: no ping while an approval waits in the round" {
     var bodies: std.ArrayList([]u8) = .empty;
     defer {
@@ -3525,6 +3527,7 @@ test "agent core: no ping while an approval waits in the round" {
     try testing.expectEqual(@as(usize, 2), bodies.items.len);
 }
 
+// reference: src/agent_core/keepwarm_test.odin:375
 test "agent core: no ping in a round that calls wait" {
     var bodies: std.ArrayList([]u8) = .empty;
     defer {

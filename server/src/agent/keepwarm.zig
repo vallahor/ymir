@@ -156,6 +156,7 @@ fn add(sum: *types.Usage, usage: types.Usage) void {
 
 const testing = std.testing;
 
+// reference: src/agent_core/keepwarm_test.odin:198 (the interval and the saving floor), :214
 test "agent keepwarm: the interval, the worth and the stop rules" {
     try testing.expectEqual(@as(i64, 270_000), every_ms(CACHE_LIFE_MS));
     try testing.expectEqual(@as(i64, 10_000), every_ms(20_000));
