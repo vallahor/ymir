@@ -57,6 +57,7 @@ pub const EVERFOREST_LIGHT: themes.Preset = .{
         .line_number = hex("#828689"),
         .line_number_active = hex("#e69875"),
         .line_active_bg = hex("#e6e9d4"),
+        .danger_text = .{}, // themes.theme mixes it from muted and danger.
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

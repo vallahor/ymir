@@ -1083,6 +1083,23 @@ test "tool output: the model's guide after the output does not show" {
     try testing.expect(std.mem.find(u8, recorded, "Next: read.") == null);
 }
 
+// no reference test: user decision 12-02 (docs/lessons/decisions/
+// a-failed-tool-s-output-body-is-danger-text-not-danger.md); the reference draws the body in
+// danger (src/gui/app_tools.odin:750).
+test "tool output: a failed call's body is danger_text, its X and exit mark stay danger" {
+    const fields = "\"args\":{\"command\":\"make\"},\"output\":" ++
+        "\"built\\nCommand exited with code 2\"";
+    var f = try MarkdownFrame.init_tool("bash", fields, "failed");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "role=mono color=danger_text \"built\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger \"built\"") == null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger \"exit 2\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger \"×\" icon=close") != null);
+}
+
 fn open_group(f: *MarkdownFrame) !void {
     // The caption of a one-call group starts so; its other parts name the call's kind.
     const group = "Show Work · 1 tool";

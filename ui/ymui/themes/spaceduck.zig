@@ -57,6 +57,7 @@ pub const SPACEDUCK: themes.Preset = .{
         .line_number = hex("#6f8394"),
         .line_number_active = hex("#089cc5"),
         .line_active_bg = hex("#014162"),
+        .danger_text = .{}, // themes.theme mixes it from muted and danger.
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

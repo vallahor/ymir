@@ -439,14 +439,6 @@ pub const Body = struct {
             .height = height,
             .fill = row_fill,
         });
-        const gutter_color = if (marked and pixels) theme.diff_selection_gutter else null;
-        if (gutter_color) |color| {
-            try tinted_box(ctx, @src(), color, .{
-                .width = .{ .fixed = gutter },
-                .height = height,
-                .fill = row_fill,
-            });
-        }
         const bar: Color = if (marked) .accent else switch (row.kind) {
             .added, .removed => ink,
             else => .none,
@@ -479,7 +471,6 @@ pub const Body = struct {
         }
         ymui.row_end(ctx);
         try stripe(ctx, @src(), g.number_pad, g.pitch, .none, null);
-        if (gutter_color != null) ymui.row_end(ctx);
         // The border covers the row fill. Adjacent strips meet at the snapped row edge.
         try stripe(ctx, @src(), g.separator, g.pitch, .border, null);
         try stripe(ctx, @src(), g.text_pad, g.pitch, .none, null);

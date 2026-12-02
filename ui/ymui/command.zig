@@ -80,6 +80,9 @@ pub const ColorToken = enum(u8) {
     line_number_active,
     /// The background fill of the cursor or active line in a code view.
     line_active_bg,
+    /// The body text of a failed tool's output: muted text with some danger, softer than danger
+    /// (user decision 12-02). `themes.danger_text` makes it.
+    danger_text,
 };
 
 /// The colors of code. A text with a code role takes the theme's color of the role; its
@@ -157,9 +160,7 @@ pub const Theme = struct {
     diff_remove_ink: ?Rgba = null,
     /// When unset, a current session uses the focus color.
     session_current_ink: ?Rgba = null,
-    /// When unset, a selected Diff gutter takes the row selection color.
-    diff_selection_gutter: ?Rgba = null,
-    /// When unset, a selected Diff line uses the row selection color.
+    /// A selected Diff line, its numbers too. When unset, the row selection color.
     diff_selection_bg: ?Rgba = null,
     /// When unset, a success notice uses the global success color.
     notice_success_border: ?Rgba = null,
