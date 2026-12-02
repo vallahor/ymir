@@ -331,10 +331,9 @@ const Snapshot = struct {
     ) Allocator.Error!*const std.StringHashMapUnmanaged(void) {
         if (snapshot.live_roots == null) {
             var live: std.StringHashMapUnmanaged(void) = .empty;
-            try live.ensureTotalCapacity(arena, @intCast(runs.items.len));
             for (runs.items) |run| {
                 if (run.state.terminal()) continue;
-                live.putAssumeCapacity(runs.root(run.id) orelse continue, {});
+                try live.put(arena, runs.root(run.id) orelse continue, {});
             }
             snapshot.live_roots = live;
         }
@@ -590,9 +589,10 @@ fn select(
             "merged, has_worktree, has_branch, older_than, orphans, leftovers)",
         .failed = true,
     } };
-    const runs = try Runs.index(arena, try worker_db.run_load(context.db, arena, false));
-    // `run_load` is capped. A partial check cannot classify orphans or approve a preview.
-    if (runs.items.len == worker_db.ROWS_MAX) return .{ .refused = .{
+    const runs = try Runs.index(arena, try worker_db.run_load_all(context.db, arena));
+    // `run_load_all` stops one past `RUNS_ALL_MAX`. A partial check cannot classify orphans or
+    // approve a preview.
+    if (runs.items.len > worker_db.RUNS_ALL_MAX) return .{ .refused = .{
         .text = "worker: the worker list is too large to inspect",
         .failed = true,
     } };
@@ -691,7 +691,14 @@ pub const Job = struct {
         var diagnostics: store.Refusal = .{};
         var db = try store.open(.project, try arena.dupeSentinel(u8, path, 0), .read_only, &diagnostics);
         defer db.close();
-        const runs = try Runs.index(arena, try worker_db.run_load(db, arena, false));
+        const runs = try Runs.index(arena, try worker_db.run_load_all(db, arena));
+        if (runs.items.len > worker_db.RUNS_ALL_MAX) {
+            job.selection = .{ .refused = .{
+                .text = "worker: the worker list is too large to inspect",
+                .failed = true,
+            } };
+            return;
+        }
         const caller = caller_of(runs, job.sender, job.request.cwd) orelse {
             job.selection = .{ .refused = .{ .text = "worker delete: no such caller", .failed = true } };
             return;
@@ -721,8 +728,8 @@ pub const Job = struct {
         const arena = job.memory.allocator();
         const now = scheduler.clock.wall_ms();
         const args = job.request.args;
-        const runs = try Runs.index(arena, try worker_db.run_load(scheduler.db, arena, false));
-        if (runs.items.len == worker_db.ROWS_MAX) return .{ .text = DB_FAILED, .failed = true };
+        const runs = try Runs.index(arena, try worker_db.run_load_all(scheduler.db, arena));
+        if (runs.items.len > worker_db.RUNS_ALL_MAX) return .{ .text = DB_FAILED, .failed = true };
         const caller = caller_of(runs, job.sender, job.request.cwd) orelse
             return .{ .text = "worker delete: no such caller", .failed = true };
         if (args.leftovers and caller.role != .main) return .{

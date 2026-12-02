@@ -17,6 +17,8 @@ pub const Error = sqlite.Error || error{ OutOfMemory, BadRow };
 
 /// The most rows one read returns: every read loop stops here.
 pub const ROWS_MAX: u32 = 1024;
+/// The most runs a full-table housekeeping read returns before refusing a partial set.
+pub const RUNS_ALL_MAX: u32 = 1 << 20;
 /// The most hops a forwarded mail makes before it is refused.
 pub const HOPS_MAX: u32 = 8;
 
@@ -83,6 +85,17 @@ pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     defer statement.finalize();
     try statement.bind_int(1, @intFromBool(live_only));
     try statement.bind_int(2, ROWS_MAX);
+    return runs_read(&statement, gpa);
+}
+
+/// All runs of the project in creation order, up to `RUNS_ALL_MAX` plus one sentinel row so
+/// callers that need the complete set can detect truncation. Owned by `gpa`, as `run_load`.
+pub fn run_load_all(db: Db, gpa: std.mem.Allocator) Error![]Run {
+    var statement = try db.prepare(
+        "SELECT data FROM run ORDER BY created, id LIMIT ?1",
+    );
+    defer statement.finalize();
+    try statement.bind_int(1, RUNS_ALL_MAX + 1);
     return runs_read(&statement, gpa);
 }
 
