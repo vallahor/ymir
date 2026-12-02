@@ -32,12 +32,12 @@ text 50,267.5 312x16 role=ui color=text "A list item that is long enough to wrap
 text 50,289 288x16 role=ui color=text "keeps its later lines under its text"
 text 26,320.5 344x16 role=ui color=text "supercalifragilisticexpialidocious_and_more"
 text 26,342 216x16 role=ui color=text "_letters_than_a_narrow_pane"
-scissor_start 26,373.5 348x59.5
-rectangle 26,373.5 348x59.5 color=code radius=card tag=markdown_fence
+scissor_start 26,373.5 348x71.5
+rectangle 26,373.5 348x71.5 color=code radius=card tag=markdown_fence
 text 40,401.5 320x16 role=mono color=text "const a_very_long_code_line = call(with,"
 scissor_end 0,0 0x0
-text 26,433 336x16 role=ui color=danger "The model stopped: the provider closed the"
-text 26,454.5 272x16 role=ui color=danger "stream before the end of the reply"
+text 26,445 336x16 role=ui color=danger "The model stopped: the provider closed the"
+text 26,466.5 272x16 role=ui color=danger "stream before the end of the reply"
 scissor_end 0,0 0x0
 composer_hill 184,672 32x18
 text 193,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots

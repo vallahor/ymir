@@ -1347,6 +1347,101 @@ test "script card: a sideways wheel over a wide output moves it without the curs
     try testing.expectEqual(@as(?u32, null), f.view.cursor);
 }
 
+/// The output of a script card with one 168-column line from BEGIN to END, open and hovered.
+fn wide_output_frame(wide: *[168]u8) !MarkdownFrame {
+    wide.* = @splat('-');
+    @memcpy(wide[0..5], "BEGIN");
+    @memcpy(wide[165..], "END");
+    var f = try script_card_frame(0, wide);
+    errdefer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.record();
+    return f;
+}
+
+// reference: src/gui/app_hscroll.odin:47-52 (hscroll_wheel adds the wheel's x in px) and
+// src/gui/app_input.odin:10 and 186 (one notch is WHEEL_PX = 40 logical px times the scale)
+test "script card: one sideways notch over a wide output moves it 40 px" {
+    var wide: [168]u8 = undefined;
+    var f = try wide_output_frame(&wide);
+    defer f.deinit();
+    const box = try tag_box(&f, "tool_output");
+    try f.renderer.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 1, .y = 0 } } });
+    _ = try f.record();
+    _ = try f.record();
+    const scale = f.ctx.metrics.line / 20;
+    const cell = f.renderer.measure_text(.mono, " ").width;
+    // The drawn line starts at the first column whose left edge is at or past the offset.
+    const start: usize = @intFromFloat(@ceil(40 * scale / cell));
+    try testing.expect(start > 0);
+    _ = try label_box(&try f.frame(), wide[start..]);
+}
+
+// reference: src/gui/app_markdown_test.odin:216-222 (a real thumb press and drag reaches the
+// rightmost slice) and src/gui/app_hscroll.odin:24-37 (the drag moves off in 0 ..= room)
+test "script card: a drag of the sideways bar's thumb reaches the end of a wide output" {
+    var wide: [168]u8 = undefined;
+    var f = try wide_output_frame(&wide);
+    defer f.deinit();
+    const box = try tag_box(&f, "tool_output");
+    const thumb = (try tag_box(&f, "output_hbar")).center();
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = thumb } });
+    _ = try f.record();
+    try testing.expect(f.ctx.capture != .none);
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = box.x + box.width + 100, .y = thumb.y },
+        .button = .left,
+    } });
+    _ = try f.record();
+    _ = try f.record();
+    const scale = f.ctx.metrics.line / 20;
+    const view_w = box.width - 2 * ymui.metrics.RichText.FENCE_PAD_X * scale;
+    const cell = f.renderer.measure_text(.mono, " ").width;
+    const room = 168 * cell - view_w;
+    const start: usize = @intFromFloat(@ceil(room / cell));
+    _ = try label_box(&try f.frame(), wide[start..]);
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = thumb } });
+    _ = try f.record();
+    try testing.expect(f.ctx.capture == .none);
+}
+
+// reference: src/gui/app_tools.odin:715 (an unwrapped output wider than its box keeps
+// HBAR_H under its last line for its sideways bar)
+test "script card: a wide output keeps room for its sideways bar under its last line" {
+    var narrow = try script_card_frame(0, "short");
+    defer narrow.deinit();
+    try open_group(&narrow);
+    narrow.view.set_open(0, true);
+    _ = try narrow.record();
+    const short = try tag_box(&narrow, "tool_output");
+    var wide: [168]u8 = undefined;
+    var f = try wide_output_frame(&wide);
+    defer f.deinit();
+    const scale = f.ctx.metrics.line / 20;
+    try testing.expectEqual(short.height + 12 * scale, (try tag_box(&f, "tool_output")).height);
+}
+
+// reference: src/gui/app_markdown.odin:567 (an unwrapped code block wider than its frame keeps
+// HBAR_H under its last line) and 1048-1054 (its bar while hovered)
+test "markdown code block: a wide block keeps room for its sideways bar and shows it" {
+    var narrow = try MarkdownFrame.init("```\nshort\n```");
+    defer narrow.deinit();
+    _ = try narrow.record();
+    const short = try tag_box(&narrow, "markdown_fence");
+    const dashes: [160]u8 = @splat('-');
+    var f = try MarkdownFrame.init("```\nBEGIN" ++ dashes ++ "END\n```");
+    defer f.deinit();
+    _ = try f.record();
+    const scale = f.ctx.metrics.line / 20;
+    try testing.expectEqual(short.height + 12 * scale, (try tag_box(&f, "markdown_fence")).height);
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try testing.expect(f.ctx.find_tag("code_hbar") != null);
+}
+
 // reference: src/gui/app_layout.odin:740-741 (every open tool draws tool_output_block),
 // app_tools.odin:705-731 (the last lines until Show all; empty: "(no output)", i18n.odin:817),
 // 886-915 (right-aligned Copy, Show all, then Wrap / No wrap; i18n.odin:862, 2331, 2248, 2249)
