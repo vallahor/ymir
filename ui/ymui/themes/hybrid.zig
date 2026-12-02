@@ -49,8 +49,11 @@ pub const HYBRID_DARK: themes.Preset = .{
         .splitter = hex("#34373c"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#878787"),
+        .line_number_active = hex("#15678a"),
+        .line_active_bg = hex("#1c2428"),
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#caccca"), // embedded
         .keyword = hex("#e19773"), // keyword
@@ -107,8 +110,11 @@ pub const HYBRID_LIGHT: themes.Preset = .{
         .splitter = hex("#cacaca"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#5f5f5f"),
+        .line_number_active = hex("#005f87"),
+        .line_active_bg = hex("#cbcbc2"),
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#1c1c1c"), // embedded
         .keyword = hex("#5f1c51"), // keyword

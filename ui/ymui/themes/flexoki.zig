@@ -49,8 +49,11 @@ pub const FLEXOKI_DARK: themes.Preset = .{
         .splitter = hex("#282726"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#878580"),
+        .line_number_active = hex("#24837b"),
+        .line_active_bg = hex("#2b261a"),
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#878580"), // embedded
         .keyword = hex("#879a39"), // keyword
@@ -107,8 +110,11 @@ pub const FLEXOKI_LIGHT: themes.Preset = .{
         .splitter = hex("#e6e4d9"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#6f6e69"),
+        .line_number_active = hex("#3aa99f"),
+        .line_active_bg = hex("#eee6cb"),
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#5c6773"), // embedded
         .keyword = hex("#66800b"), // keyword

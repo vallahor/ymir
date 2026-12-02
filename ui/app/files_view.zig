@@ -27,6 +27,7 @@ drag: ?Drag = null,
 open_len: u16 = 0,
 open_bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined,
 reveal_line: ?u32 = null,
+active_line: ?u32 = null,
 pulse_pending: bool = false,
 preview: Preview = .loading,
 markdown: MarkdownPreview = .{},
@@ -114,6 +115,7 @@ pub fn open(files: *Files, target: SourceTarget) bool {
     files.preview = .loading;
     files.markdown = .{ .mode = if (target.line == null) .rendered else .source };
     files.reveal_line = target.line;
+    files.active_line = if (target.line) |line| line - 1 else null;
     files.pulse_pending = target.line != null;
     files.menu = null;
     return true;
@@ -773,7 +775,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, name: []const u8, font: i32) Er
 }
 
 fn draw_line(
-    files: *const Files,
+    files: *Files,
     ctx: *ymui.Context,
     line: usize,
     pitch: f32,
@@ -782,11 +784,15 @@ fn draw_line(
     const start = files.lines.items[line];
     const end = files.lines.items[line + 1];
     const text = std.mem.trimEnd(u8, files.source.items[start..end], "\r\n");
-    const id = try ctx.make_id(@src(), .{ .number = @intCast(line) });
+    const row: u32 = @intCast(line);
+    const id = try ctx.make_id(@src(), .{ .number = row });
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    if (hit.fired()) files.active_line = row;
+    const active = files.active_line != null and files.active_line.? == row;
     const theme = &ctx.options.theme;
     try ymui.element.styled_open(ctx, id, .{
         .states = .{},
-        .look = .{ .fill = .none },
+        .look = .{ .fill = if (active) .line_active_bg else .none },
         .fill_override = if (percent == 0) null else ymui.themes.mix(
             theme.rgba(.code),
             theme.rgba(.accent),
@@ -809,7 +815,11 @@ fn draw_line(
     });
     var number: [7]u8 = undefined; // At most SOURCE_BYTES_MAX lines.
     const label = std.mem.print(&number, "{d}", .{line + 1}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), label, .{ .role = .mono, .color = .muted, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), label, .{
+        .role = .mono,
+        .color = if (active) .line_number_active else .line_number,
+        .wrap = .none,
+    });
     ymui.row_end(ctx);
     // reference: src/gui/app_files.odin:716: the row in its tree-sitter colors (hl_line).
     const shown = @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX);
@@ -859,4 +869,140 @@ test "files view: pixel mode draws Refresh and Copy path icon buttons" {
     _ = try t.settle(ctx, &screen);
     try testing.expect(ctx.find_tag("copy_path") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Binary file, 3 KB") != null);
+}
+
+// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:42
+test "files view: gutter line numbers and active line use Targino LineNr and CursorLineNr" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    defer t.deinit();
+
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{"init.lua"});
+    try testing.expect(files.open(.{ .path = "init.lua" }));
+    files.active_line = 1;
+    const src = "local x = 1;\nlocal y = 2;\n";
+    try files.receive_source(gpa, src, src.len, &.{});
+
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.files.draw(c, 500, .{ .font = 0, .focused = true, .composer = .none });
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+
+    const dim_nr = comptime ymui.themes.hex("#493441");
+    const active_nr = comptime ymui.themes.hex("#a1495c");
+    const active_bg = comptime ymui.themes.hex("#291c28");
+    var found_dim = false;
+    var found_active = false;
+    var found_bg = false;
+    for (frame.commands) |cmd| {
+        switch (cmd.kind) {
+            .text => |t_cmd| {
+                const bytes = frame.text[t_cmd.text.start..][0..t_cmd.text.len];
+                if (std.mem.eql(u8, bytes, "1")) {
+                    found_dim = true;
+                    try testing.expectEqual(dim_nr, t_cmd.color);
+                } else if (std.mem.eql(u8, bytes, "2")) {
+                    found_active = true;
+                    try testing.expectEqual(active_nr, t_cmd.color);
+                }
+            },
+            .rectangle => |rect| {
+                if (std.meta.eql(active_bg, rect.color)) found_bg = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(found_dim);
+    try testing.expect(found_active);
+    try testing.expect(found_bg);
+}
+
+// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:249
+test "files view: drawn colours of lua and zig operators, keyword.operator and delimiters" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    defer t.deinit();
+
+    const Role = ymir_client.wire.HighlightRole;
+    const op_color = comptime ymui.themes.hex("#794966");
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.files.draw(c, 500, .{ .font = 0, .focused = true, .composer = .none });
+        }
+    };
+
+    // Lua snippet: =, ==, not, ~=, ;
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{ "init.lua", "roles.zig" });
+    try testing.expect(files.open(.{ .path = "init.lua" }));
+    const lua = "a = not b ~= c == d;";
+    const lua_spans = [_]HighlightSpan{
+        .{ 2, 1, @backingInt(Role.operator) },
+        .{ 4, 3, @backingInt(Role.keyword_operator) },
+        .{ 10, 2, @backingInt(Role.operator) },
+        .{ 15, 2, @backingInt(Role.operator) },
+        .{ 19, 1, @backingInt(Role.punct_delimiter) },
+    };
+    try files.receive_source(gpa, lua, lua.len, &lua_spans);
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+    const lua_frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    for ([_][]const u8{ "=", "not", "~=", "==", ";" }) |tok| {
+        var matched = false;
+        for (lua_frame.commands) |cmd| {
+            if (cmd.kind != .text) continue;
+            const bytes = std.mem.trim(
+                u8,
+                lua_frame.text[cmd.kind.text.text.start..][0..cmd.kind.text.text.len],
+                " ",
+            );
+            if (std.mem.eql(u8, bytes, tok)) {
+                matched = true;
+                try testing.expectEqual(op_color, cmd.kind.text.color);
+            }
+        }
+        try testing.expect(matched);
+    }
+
+    // Zig snippet: = and ;
+    try testing.expect(files.open(.{ .path = "roles.zig" }));
+    const zig = "const x = 1;";
+    const zig_spans = [_]HighlightSpan{
+        .{ 8, 1, @backingInt(Role.operator) },
+        .{ 11, 1, @backingInt(Role.punct_delimiter) },
+    };
+    try files.receive_source(gpa, zig, zig.len, &zig_spans);
+    _ = try t.settle(ctx, &screen);
+    const zig_frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    for ([_][]const u8{ "=", ";" }) |tok| {
+        var matched = false;
+        for (zig_frame.commands) |cmd| {
+            if (cmd.kind != .text) continue;
+            const bytes = std.mem.trim(
+                u8,
+                zig_frame.text[cmd.kind.text.text.start..][0..cmd.kind.text.text.len],
+                " ",
+            );
+            if (std.mem.eql(u8, bytes, tok)) {
+                matched = true;
+                try testing.expectEqual(op_color, cmd.kind.text.color);
+            }
+        }
+        try testing.expect(matched);
+    }
 }
