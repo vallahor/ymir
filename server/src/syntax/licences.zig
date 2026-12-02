@@ -246,7 +246,10 @@ pub fn read_installed(
         while (seen < ENTRIES_MAX and out.items.len < INSTALLED_MAX) : (seen += 1) {
             const entry = (it.next(io) catch break) orelse break;
             if (entry.kind != .directory) continue;
-            const local_dir = try std.fs.path.join(arena, &.{ grammar_root, entry.name, LOCAL_DIR });
+            const local_dir = try std.fs.path.join(
+                arena,
+                &.{ grammar_root, entry.name, LOCAL_DIR },
+            );
             cwd.access(io, local_dir, .{}) catch continue;
             const id = try arena.dupe(u8, entry.name);
             try local_ids.append(arena, id);
@@ -346,7 +349,11 @@ pub fn read_installed(
                                 src.licence,
                                 src.queries_licence,
                             );
-                            const repo = try std.fmt.allocPrint(arena, "github.com/{s}", .{src.repo});
+                            const repo = try std.fmt.allocPrint(
+                                arena,
+                                "github.com/{s}",
+                                .{src.repo},
+                            );
                             try out.append(arena, .{
                                 .name = src.name,
                                 .version = version_of(entry.version),
