@@ -82,8 +82,10 @@ pub const Layout = struct {
     rail_hidden: bool = false,
 };
 
-/// The version of the "dock" object: one of another version loads the default tree.
-pub const DOCK_VERSION: i64 = 1;
+/// The version of the "dock" object: one of another version loads the default tree. Version
+/// 2 adds the floating windows ("floats"); a version 1 tree loads as it is, with none.
+pub const DOCK_VERSION: i64 = 2;
+const DOCK_VERSION_FIRST: i64 = 1;
 
 /// The dock trees: the last one, restored at start, and the saved layouts by slot of
 /// `dock.LAYOUT_NAMES`. A tree that is absent or not whole is null: the default is used.
@@ -896,19 +898,20 @@ fn read_layout(object: ObjectMap, layout: *Layout) void {
 fn read_docks(object: ObjectMap) Docks {
     var docks: Docks = .{};
     const version = whole(object.get("version") orelse return docks) orelse return docks;
-    if (version != DOCK_VERSION) return docks;
-    docks.last = read_tree(object.get("tree"));
+    if (version < DOCK_VERSION_FIRST or version > DOCK_VERSION) return docks;
+    docks.last = read_tree(object.get("tree"), version);
     const saved = object_of(object.get("saved")) orelse return docks;
     for (saved.keys(), saved.values()) |key, value| {
         for (dock.LAYOUT_NAMES, &docks.saved) |name, *slot| {
-            if (std.mem.eql(u8, name, key)) slot.* = read_tree(value);
+            if (std.mem.eql(u8, name, key)) slot.* = read_tree(value, version);
         }
     }
     return docks;
 }
 
-/// {"root": n, "nodes": [node or null for a free node]}; the parents follow from the splits.
-fn read_tree(value: ?Value) ?dock.Tree {
+/// {"root": n, "nodes": [node or null for a free node], "floats": [window]} (floats from
+/// version 2); the parents follow from the splits.
+fn read_tree(value: ?Value, version: i64) ?dock.Tree {
     const object = object_of(value) orelse return null;
     const root = whole(object.get("root") orelse return null) orelse return null;
     const nodes = object_list(object.get("nodes"));
@@ -916,6 +919,13 @@ fn read_tree(value: ?Value) ?dock.Tree {
     if (root < 0 or root >= nodes.len) return null;
     var tree: dock.Tree = .{ .root = .at(@intCast(root)) };
     for (nodes, 0..) |node, number| tree.nodes[number] = read_node(node) orelse return null;
+    if (version >= 2) {
+        const floats = object_list(object.get("floats"));
+        if (floats.len > dock.FLOATS_MAX) return null;
+        for (floats, 0..) |float, slot| {
+            tree.floats[slot] = read_float(float, nodes.len) orelse return null;
+        }
+    }
     for (tree.nodes, 0..) |node, number| {
         if (node != .split) continue;
         for ([_]dock.Index{ node.split.first, node.split.second }) |child| {
@@ -923,6 +933,56 @@ fn read_tree(value: ?Value) ?dock.Tree {
         }
     }
     return if (tree.valid()) tree else null;
+}
+
+/// {"root": n, "x", "y", "width", "height": logical pixels, "panel": name, "home": {"default":
+/// {}} or {"join": {"anchor", "slot"}} or {"split": {"anchor", "levels", "side", "ratio"}}}.
+fn read_float(value: Value, nodes_len: usize) ?dock.Float {
+    const object = object_of(value) orelse return null;
+    const root = whole(object.get("root") orelse return null) orelse return null;
+    if (root < 0 or root >= nodes_len) return null;
+    var float: dock.Float = .{ .root = .at(@intCast(root)) };
+    const fields = [_][]const u8{ "x", "y", "width", "height" };
+    const places = [_]*i32{ &float.rect.x, &float.rect.y, &float.rect.width, &float.rect.height };
+    for (fields, places) |name, place| {
+        const number = whole(object.get(name) orelse return null) orelse return null;
+        place.* = std.math.cast(i32, number) orelse return null;
+    }
+    float.panel = enum_of(dock.Item, object.get("panel") orelse return null) orelse return null;
+    const home = object_of(object.get("home")) orelse return null;
+    if (home.get("default") != null) return float;
+    if (object_of(home.get("join"))) |join| {
+        const anchor = enum_of(dock.Item, join.get("anchor") orelse return null) orelse
+            return null;
+        const slot = whole(join.get("slot") orelse return null) orelse return null;
+        if (slot < 0 or slot >= dock.ITEMS_MAX) return null;
+        float.home = .{ .join = .{ .anchor = anchor, .slot = @intCast(slot) } };
+        return float;
+    }
+    const split = object_of(home.get("split")) orelse return null;
+    const anchor = enum_of(dock.Item, split.get("anchor") orelse return null) orelse return null;
+    const levels = whole(split.get("levels") orelse return null) orelse return null;
+    if (levels < 0 or levels >= dock.NODES_MAX) return null;
+    const side = enum_of(dock.Side, split.get("side") orelse return null) orelse return null;
+    const ratio = ratio_of(split.get("ratio") orelse return null) orelse return null;
+    float.home = .{ .split = .{
+        .anchor = anchor,
+        .levels = @intCast(levels),
+        .side = side,
+        .ratio = ratio,
+    } };
+    return float;
+}
+
+/// A number inside (0, 1).
+fn ratio_of(value: Value) ?f32 {
+    const ratio: f64 = switch (value) {
+        .float => |number| number,
+        .integer => |number| @floatFromInt(number),
+        else => return null,
+    };
+    if (!(ratio > 0 and ratio < 1)) return null;
+    return @floatCast(ratio);
 }
 
 /// {"leaf": {"items": [names], "active": slot}} or {"split": {"axis", "ratio", "first",
@@ -944,12 +1004,7 @@ fn read_node(value: Value) ?dock.Node {
     }
     const split = object_of(object.get("split")) orelse return null;
     const axis = enum_of(dock.Axis, split.get("axis") orelse return null) orelse return null;
-    const ratio: f64 = switch (split.get("ratio") orelse return null) {
-        .float => |number| number,
-        .integer => |number| @floatFromInt(number),
-        else => return null,
-    };
-    if (!(ratio > 0 and ratio < 1)) return null;
+    const ratio = ratio_of(split.get("ratio") orelse return null) orelse return null;
     var children: [2]dock.Index = undefined;
     for (&children, [_][]const u8{ "first", "second" }) |*child, name| {
         const number = whole(split.get(name) orelse return null) orelse return null;
@@ -958,7 +1013,7 @@ fn read_node(value: Value) ?dock.Node {
     }
     return .{ .split = .{
         .axis = axis,
-        .ratio = @floatCast(ratio),
+        .ratio = ratio,
         .first = children[0],
         .second = children[1],
     } };
@@ -1148,6 +1203,61 @@ fn write_tree(w: *std.json.Stringify, tree: *const dock.Tree) std.Io.Writer.Erro
         },
     };
     try w.endArray();
+    var floating = false;
+    for (tree.floats) |float| floating = floating or float.root != .none;
+    if (floating) {
+        try w.objectField("floats");
+        try w.beginArray();
+        for (tree.floats) |float| {
+            if (float.root != .none) try write_float(w, &float);
+        }
+        try w.endArray();
+    }
+    try w.endObject();
+}
+
+fn write_float(w: *std.json.Stringify, float: *const dock.Float) std.Io.Writer.Error!void {
+    try w.beginObject();
+    try w.objectField("root");
+    try w.write(@backingInt(float.root));
+    inline for (.{ "x", "y", "width", "height" }) |name| {
+        try w.objectField(name);
+        try w.write(@field(float.rect, name));
+    }
+    try w.objectField("panel");
+    try w.write(float.panel);
+    try w.objectField("home");
+    try w.beginObject();
+    switch (float.home) {
+        .default => {
+            try w.objectField("default");
+            try w.beginObject();
+            try w.endObject();
+        },
+        .join => |at| {
+            try w.objectField("join");
+            try w.beginObject();
+            try w.objectField("anchor");
+            try w.write(at.anchor);
+            try w.objectField("slot");
+            try w.write(at.slot);
+            try w.endObject();
+        },
+        .split => |at| {
+            try w.objectField("split");
+            try w.beginObject();
+            try w.objectField("anchor");
+            try w.write(at.anchor);
+            try w.objectField("levels");
+            try w.write(at.levels);
+            try w.objectField("side");
+            try w.write(at.side);
+            try w.objectField("ratio");
+            try w.write(at.ratio);
+            try w.endObject();
+        },
+    }
+    try w.endObject();
     try w.endObject();
 }
 

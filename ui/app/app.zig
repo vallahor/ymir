@@ -334,6 +334,18 @@ pub const App = struct {
     dock_edge: ymui.Id = .none,
     /// The saved last tree was taken at the first frame.
     dock_restored: bool = false,
+    /// The main window's top left corner on the desktop: a drop outside the window opens a
+    /// floating window there. The GUI sets it before each frame; tests leave it at zero.
+    window_origin: ymui.event.Point = .{ .x = 0, .y = 0 },
+    /// The main frame's size, for a drag from a floating window over the main window.
+    dock_main_size: ymui.metrics.Size = .{ .width = 0, .height = 0 },
+    /// Where each floating window placed its nodes in its last frame.
+    dock_float_placed: [dock_file.FLOATS_MAX]frame_layout.Placed = @splat(.{}),
+    /// A tab dragged from a floating window over the main window: the main frame shows the
+    /// drop hints and takes the drop.
+    dock_foreign: ?DockForeign = null,
+    /// A floating window's frame changed what the main window shows: it draws again.
+    dock_redraw: bool = false,
     /// The project folder's name for the breadcrumb.
     project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
     project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
@@ -3010,7 +3022,7 @@ pub const App = struct {
             .above = above,
             .card_row = card_row,
         } });
-        try app.dock_drop(ctx);
+        try app.dock_drop(ctx, .main);
         frame_layout.cards_end(ctx);
         // Typing changed the composer's lines after its height was chosen: this frame has the
         // old height. reference: src/gui/app_center.odin:343-348
@@ -3565,7 +3577,8 @@ pub const App = struct {
     }
 
     const DockDraw = struct {
-        center: Center,
+        /// Null in a floating window: the chat stays in the main window.
+        center: ?Center,
         sizes: frame_layout.Sizes,
     };
 
@@ -3650,7 +3663,7 @@ pub const App = struct {
         switch (item) {
             .sidebar => try app.draw_sidebar_card(ctx, rect, args.sizes),
             .chat => {
-                var center = args.center;
+                var center = args.center.?;
                 center.width = rect.width;
                 try app.draw_center(ctx, center);
             },
@@ -3782,10 +3795,10 @@ pub const App = struct {
     fn dock_hover(
         app: *App,
         ctx: *Context,
+        placed: *const frame_layout.Placed,
         item: dock_file.Item,
         point: ymui.event.Point,
     ) ?DockHover {
-        const placed = &app.dock_placed;
         const strip = diff_view.Sizes.of(&ctx.metrics).strip;
         for (0..dock_file.NODES_MAX) |number| {
             const index: dock_file.Index = .at(@intCast(number));
@@ -3808,6 +3821,7 @@ pub const App = struct {
             }
             const hints = frame_layout.drop_hints(&ctx.metrics, area);
             for (std.enums.values(frame_layout.Drop)) |drop| {
+                if (!dock_hint_shown(item, drop)) continue;
                 if (!hints.get(drop).contains(point)) continue;
                 hover.drop = .{
                     .drop = drop,
@@ -3820,14 +3834,73 @@ pub const App = struct {
         return null;
     }
 
+    /// The chat stays in the main window: its drag shows no New window hint.
+    fn dock_hint_shown(item: dock_file.Item, drop: frame_layout.Drop) bool {
+        return !(drop == .window and item == .chat);
+    }
+
+    /// The window a frame draws: the main window or the floating window of a slot.
+    pub const DockWindow = union(enum) { main, float: u32 };
+
+    const DockForeign = struct {
+        /// The floating window the drag started in.
+        from: u32,
+        item: dock_file.Item,
+        /// The pointer in the main frame.
+        point: ymui.event.Point,
+        released: bool,
+    };
+
+    /// A new floating window's corner is this far up and left of the pointer, and it is at
+    /// least FLOAT_SIZE_MIN big (logical pixels).
+    const FLOAT_GRAB: ymui.event.Point = .{ .x = 24, .y = 12 };
+    const FLOAT_SIZE_MIN: ymui.metrics.Size = .{ .width = 320, .height = 240 };
+
+    fn dock_placed_of(app: *App, window: DockWindow) *const frame_layout.Placed {
+        return switch (window) {
+            .main => &app.dock_placed,
+            .float => |slot| &app.dock_float_placed[slot],
+        };
+    }
+
     /// A tab dragged over a leaf shows the drop hints there; its release docks the panel.
-    fn dock_drop(app: *App, ctx: *Context) Error!void {
+    /// A release outside the window opens a floating window; a drag from a floating window
+    /// over the main window leaves the hints and the drop to the main frame.
+    fn dock_drop(app: *App, ctx: *Context, window: DockWindow) Error!void {
         const drag = ctx.drag;
-        if (drag.name != .tab) return;
-        if (drag.phase != .moving and drag.phase != .released) return;
-        const item = app.dock_item(drag.owner) orelse return;
-        const hover = app.dock_hover(ctx, item, drag.position) orelse return;
-        if (drag.phase == .released) {
+        const dragging = drag.name == .tab and
+            (drag.phase == .moving or drag.phase == .released);
+        const owned = if (dragging) app.dock_item(drag.owner) else null;
+        if (window == .main) app.dock_main_size = ctx.metrics.size;
+        const item = owned orelse {
+            if (window == .main) try app.dock_drop_foreign(ctx);
+            if (window == .float) app.dock_foreign_end(window.float);
+            return;
+        };
+        const released = drag.phase == .released;
+        const size = ctx.metrics.size;
+        const point = drag.position;
+        const inside = point.x >= 0 and point.y >= 0 and point.x < size.width and
+            point.y < size.height;
+        if (!inside) return app.dock_outside(ctx, window, item, point, released);
+        if (window == .float) app.dock_foreign_end(window.float);
+        const placed = app.dock_placed_of(window);
+        const hover = app.dock_hover(ctx, placed, item, point) orelse return;
+        try app.dock_hover_apply(ctx, window, item, point, hover, released);
+    }
+
+    /// The drop of `hover` on release, else its hints.
+    fn dock_hover_apply(
+        app: *App,
+        ctx: *Context,
+        window: DockWindow,
+        item: dock_file.Item,
+        point: ymui.event.Point,
+        hover: DockHover,
+        released: bool,
+    ) Error!void {
+        const placed = app.dock_placed_of(window);
+        if (released) {
             const drop = hover.drop orelse return;
             ctx.drag = .{};
             ctx.refresh(@src());
@@ -3837,27 +3910,31 @@ pub const App = struct {
                 .right => app.dock.split(item, hover.leaf, .right),
                 .top => app.dock.split(item, hover.leaf, .top),
                 .bottom => app.dock.split(item, hover.leaf, .bottom),
+                .window => return app.dock_float_at(window, item, point),
             };
             result catch |err| switch (err) {
                 error.Unchanged => return,
-                error.NotLeaf, error.NotEmpty, error.Last => {
+                error.NotLeaf, error.NotEmpty, error.Last, error.Pinned => {
                     std.log.warn("The dock drop failed: {t}", .{err});
                     return;
                 },
             };
             app.ui_state.docks.last = app.dock;
+            app.dock_redraw = true;
             return;
         }
-        if (hover.drop) |drop| try ymui.drag.preview(ctx, @src(), drop.area, .{
+        // Not `preview`: a drag from a floating window has no drag in this context.
+        if (hover.drop) |drop| try ymui.drag.overlay(ctx, @src(), drop.area, .{
             .tag = "dock_target",
             .fill = .selection,
             .radius = .round,
         });
-        const area = app.dock_placed.rects[@backingInt(hover.leaf)];
+        const area = placed.rects[@backingInt(hover.leaf)];
         const hints = frame_layout.drop_hints(&ctx.metrics, area);
         for (std.enums.values(frame_layout.Drop)) |each| {
+            if (!dock_hint_shown(item, each)) continue;
             const lit = if (hover.drop) |drop| drop.drop == each else false;
-            try ymui.drag.preview(ctx, @src(), hints.get(each), .{
+            try ymui.drag.overlay(ctx, @src(), hints.get(each), .{
                 .key = .{ .number = @backingInt(each) },
                 .tag = switch (each) {
                     inline else => |name| "dock_hint_" ++ @tagName(name),
@@ -3867,6 +3944,166 @@ pub const App = struct {
                 .radius = .round,
             });
         }
+    }
+
+    /// The top left corner of `window` on the desktop.
+    fn dock_origin(app: *const App, window: DockWindow) ymui.event.Point {
+        return switch (window) {
+            .main => app.window_origin,
+            .float => |slot| .{
+                .x = @floatFromInt(app.dock.floats[slot].rect.x),
+                .y = @floatFromInt(app.dock.floats[slot].rect.y),
+            },
+        };
+    }
+
+    /// A tab dragged outside its window: over the main window from a floating window, the
+    /// main frame takes it; elsewhere its release opens a floating window under the pointer.
+    fn dock_outside(
+        app: *App,
+        ctx: *Context,
+        window: DockWindow,
+        item: dock_file.Item,
+        point: ymui.event.Point,
+        released: bool,
+    ) Error!void {
+        if (window == .float) {
+            const origin = app.dock_origin(window);
+            const main: ymui.event.Point = .{
+                .x = origin.x + point.x - app.window_origin.x,
+                .y = origin.y + point.y - app.window_origin.y,
+            };
+            const size = app.dock_main_size;
+            if (main.x >= 0 and main.y >= 0 and main.x < size.width and main.y < size.height) {
+                app.dock_foreign = .{
+                    .from = window.float,
+                    .item = item,
+                    .point = main,
+                    .released = released,
+                };
+                app.dock_redraw = true;
+                if (released) {
+                    ctx.drag = .{};
+                    ctx.refresh(@src());
+                }
+                return;
+            }
+            app.dock_foreign_end(window.float);
+        }
+        if (!released) return;
+        ctx.drag = .{};
+        ctx.refresh(@src());
+        app.dock_float_at(window, item, point);
+    }
+
+    /// `item` goes to a floating window under `point` of `window`: a window that holds only
+    /// it moves there, else a new window opens with the size of the panel's leaf.
+    fn dock_float_at(
+        app: *App,
+        window: DockWindow,
+        item: dock_file.Item,
+        point: ymui.event.Point,
+    ) void {
+        const origin = app.dock_origin(window);
+        const x: i32 = @intFromFloat(@round(origin.x + point.x - FLOAT_GRAB.x));
+        const y: i32 = @intFromFloat(@round(origin.y + point.y - FLOAT_GRAB.y));
+        const found = app.dock.find(item);
+        if (app.dock.float_of(found.leaf)) |slot| {
+            const alone = app.dock.leaf(found.leaf).?.len == 1 and
+                app.dock.parents[@backingInt(found.leaf)] == .none;
+            if (alone) {
+                app.dock.floats[slot].rect.x = x;
+                app.dock.floats[slot].rect.y = y;
+                app.ui_state.docks.last = app.dock;
+                return;
+            }
+        }
+        const area = app.dock_placed_of(window).rects[@backingInt(found.leaf)];
+        const rect: dock_file.WindowRect = .{
+            .x = x,
+            .y = y,
+            .width = @intFromFloat(@round(@max(area.width, FLOAT_SIZE_MIN.width))),
+            .height = @intFromFloat(@round(@max(area.height, FLOAT_SIZE_MIN.height))),
+        };
+        _ = app.dock.float(item, rect) catch |err| switch (err) {
+            error.Pinned, error.Unchanged => return,
+            error.NotLeaf, error.NotEmpty, error.Last => {
+                std.log.warn("The panel did not float: {t}", .{err});
+                return;
+            },
+        };
+        app.ui_state.docks.last = app.dock;
+        app.dock_redraw = true;
+    }
+
+    /// The drag of the floating window `slot` left the main window: its hints go. A release
+    /// that the main frame has not taken yet stays.
+    fn dock_foreign_end(app: *App, slot: u32) void {
+        const foreign = app.dock_foreign orelse return;
+        if (foreign.from != slot or foreign.released) return;
+        app.dock_foreign = null;
+        app.dock_redraw = true;
+    }
+
+    /// A tab of a floating window over the main window: the hints, or the drop.
+    fn dock_drop_foreign(app: *App, ctx: *Context) Error!void {
+        const foreign = app.dock_foreign orelse return;
+        if (foreign.released) app.dock_foreign = null;
+        const placed = &app.dock_placed;
+        const hover = app.dock_hover(ctx, placed, foreign.item, foreign.point) orelse return;
+        try app.dock_hover_apply(ctx, .main, foreign.item, foreign.point, hover, foreign.released);
+    }
+
+    /// The floating window `slot` closed: its panels dock back in the main window.
+    pub fn dock_float_close(app: *App, slot: u32) void {
+        if (app.dock.floats[slot].root == .none) return;
+        app.dock.unfloat(slot);
+        app.ui_state.docks.last = app.dock;
+        app.dock_redraw = true;
+    }
+
+    /// True once after a frame changed what another window shows.
+    pub fn take_dock_redraw(app: *App) bool {
+        const redraw = app.dock_redraw;
+        app.dock_redraw = false;
+        return redraw;
+    }
+
+    /// The frame of the floating window `slot`: its subtree fills the window.
+    pub fn run_float(app: *App, ctx: *Context, slot: u32) Error!void {
+        const window = app.dock.floats[slot];
+        if (ctx.metrics.unit == .pixel) ctx.shadows = app.shadows;
+        try frame_layout.frame_begin(ctx, @src());
+        defer frame_layout.frame_end(ctx);
+        // The window closed since the last frame: it draws nothing until it goes.
+        if (window.root == .none) return;
+        try ctx.set_title(switch (window.panel) {
+            .sidebar => "ymir: Sidebar",
+            .chat => "ymir: Chat",
+            .views => "ymir: Views",
+        });
+        const sizes = app.panels.sizes_for(&ctx.metrics);
+        const placed = frame_layout.place_float(&app.dock, window.root, sizes, ctx.metrics.size);
+        app.dock_float_placed[slot] = placed;
+        try frame_layout.cards_begin(ctx, @src());
+        defer frame_layout.cards_end(ctx);
+        try app.draw_dock(ctx, &placed, .{ .center = null, .sizes = sizes });
+        try app.dock_drop(ctx, .{ .float = slot });
+    }
+
+    /// The `build` of a floating window's frame for `ymui.renderer.run_frame`.
+    pub const FloatScreen = struct {
+        app: *App,
+        slot: u32,
+
+        pub fn run(screen: *FloatScreen, ctx: *Context) Error!void {
+            return screen.app.run_float(ctx, screen.slot);
+        }
+    };
+
+    pub fn float_screen(app: *App, slot: u32) FloatScreen {
+        assert(slot < dock_file.FLOATS_MAX);
+        return .{ .app = app, .slot = slot };
     }
 
     /// The center card: the timeline, a popup, the composer and the status row.
