@@ -27,8 +27,9 @@ pub const STALE_REPLIES_MAX: u32 = 1024;
 /// The server's limit of subscriptions per client.
 pub const SUBSCRIPTIONS_MAX: u32 = 64;
 pub const SESSION_ID_BYTES_MAX: u32 = 64;
-/// A Unix socket path is at most about 100 bytes on every system.
-pub const SOCKET_PATH_BYTES_MAX: u32 = 108;
+/// The size of `sun_path` on this system: 104 bytes on macOS and the BSDs, 108 on Linux.
+pub const SOCKET_PATH_BYTES_MAX: u32 =
+    @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
 pub const ERROR_MESSAGE_BYTES_MAX: u32 = 256;
 /// The `server_info.build` of the host built with this client.
 pub const BUILD_ID: []const u8 = @import("build_options").build_id;
@@ -758,4 +759,19 @@ test "client: decode a reply, an event, an unknown event type and a server reque
     try std.testing.expectError(error.BadMessage, decode_message(arena,
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"turn.completed","at":"t","data":{},"seq":"x"}}
     ));
+}
+
+// no reference test: the Odin client has no length check of its own (sun_path holds the path);
+// this guards a std panic in addressUnixToPosix on a path longer than sun_path.
+test "client: a socket path longer than sun_path is an error, not a panic" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const path_max = @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
+    var client: Client = try .init(std.testing.allocator, std.testing.io, .{});
+    defer client.deinit();
+    var buffer: [path_max + 1]u8 = undefined;
+    @memset(&buffer, 'a');
+    buffer[0] = '/';
+    try std.testing.expectError(error.SocketPathTooLong, client.connect(&buffer));
+    // A path that fills sun_path exactly gets to connect: no socket is there.
+    try std.testing.expectError(error.FileNotFound, client.connect(buffer[0..path_max]));
 }

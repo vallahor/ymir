@@ -286,11 +286,16 @@ pub fn main_run_granted(
         return fail(err_out, "no server next to this program: {t}\n", .{err});
     var client: Client = try .init(init.gpa, io, .{ .name = "ymir-tui" });
     defer client.deinit();
-    _ = discover.connect_or_start(&client, io, socket_path, .{
+    var started = discover.connect_or_start(&client, io, socket_path, .{
         .environ_map = init.environ_map,
         .server_path = server_path,
         .args = &.{ "--project", dir },
     }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
+    // A host that this run started ends with the run; a host that was already there stays.
+    defer if (started) |*host| {
+        client.close_link();
+        _ = host.stop(io) catch {};
+    };
     var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena_state.deinit();
     _ = client.handshake(arena_state.allocator()) catch |err|
