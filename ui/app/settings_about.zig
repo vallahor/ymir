@@ -5,6 +5,9 @@ const builtin = @import("builtin");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
 
+/// The longest executable path that the About page keeps.
+pub const EXE_BYTES_MAX = 512;
+
 pub const GrammarLicense = struct {
     name: []const u8,
     version: []const u8,
@@ -15,7 +18,7 @@ pub const GrammarLicense = struct {
 
 pub const AboutInfo = struct {
     exe_path: []const u8 = "",
-    version: []const u8 = "0.1.0",
+    version: []const u8 = @import("ymir_client").client.VERSION,
     state_dir: []const u8 = "",
     home_dir: []const u8 = "",
     grammars: []const GrammarLicense = &.{},
@@ -58,6 +61,23 @@ pub fn home_short(buf: []u8, path: []const u8, home: []const u8) []const u8 {
     return path;
 }
 
+/// The description of the "ymir" row: path · version · build · compiler.
+/// reference: src/gui/app_settings_nav.odin:508.
+fn build_description(buf: []u8, info: AboutInfo) []const u8 {
+    const build_mode = switch (builtin.mode) {
+        .debug => "debug",
+        .safe, .fast, .small => "release",
+    };
+    var exe_buf: [256]u8 = undefined;
+    const exe_shown = if (info.exe_path.len > 0)
+        home_short(&exe_buf, info.exe_path, info.home_dir)
+    else
+        "ymir";
+    return std.mem.print(buf, "{s} · {s} · {s} · Zig {s}", .{
+        exe_shown, info.version, build_mode, builtin.zig_version_string,
+    }) catch info.version;
+}
+
 /// Draws the full About page: build details, state folder with Show in Finder, component
 /// licenses, and installed / built-in grammar licenses. Returns true when Show in Finder clicked.
 /// reference: src/gui/app_settings_nav.odin:504 (settings_about).
@@ -65,20 +85,10 @@ pub fn draw_full(ctx: *ymui.Context, info: AboutInfo) ymui.context.Error!bool {
     var reveal_clicked = false;
     try controls.section_header(ctx, @src(), "About", .{ .tag = "settings_page" });
 
-    const build_mode = switch (builtin.mode) {
-        .Debug => "debug",
-        .ReleaseSafe, .ReleaseFast, .ReleaseSmall => "release",
-    };
-    var exe_buf: [256]u8 = undefined;
     var build_buf: [384]u8 = undefined;
-    const exe_shown = if (info.exe_path.len > 0)
-        home_short(&exe_buf, info.exe_path, info.home_dir)
-    else
-        "ymir";
-    const build_desc = std.mem.print(&build_buf, "{s} · {s} · {s} · Zig {s}", .{
-        exe_shown, info.version, build_mode, builtin.zig_version_string,
-    }) catch info.version;
+    const build_desc = build_description(&build_buf, info);
     _ = try controls.settings_row_begin(ctx, @src(), .{
+        .tag = "about_version",
         .title = "ymir",
         .description = build_desc,
     });
