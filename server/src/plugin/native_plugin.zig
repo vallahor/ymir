@@ -192,7 +192,8 @@ pub const Library = if (builtin.os.tag == .windows) struct {
         const full = try library_path_windows(scratch, path);
         const wide = try std.unicode.wtf8ToWtf16LeAllocZ(scratch, full);
         const flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-        return .{ .handle = LoadLibraryExW(wide.ptr, null, flags) orelse return error.FileNotFound };
+        const handle = LoadLibraryExW(wide.ptr, null, flags) orelse return error.FileNotFound;
+        return .{ .handle = handle };
     }
 
     pub fn lookup(library: *@This(), comptime T: type, name: [:0]const u8) ?T {

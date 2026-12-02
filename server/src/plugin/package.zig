@@ -228,9 +228,10 @@ fn read_manifest_with(
                 .{ root, module, try describe_path(scratch, err, part) },
             ) };
         };
+        const earlier = manifest.modules[0..index];
         switch (rules) {
             .posix => {},
-            .windows => if (same_file_windows(manifest.entry, manifest.modules[0..index], module)) |other|
+            .windows => if (same_file_windows(manifest.entry, earlier, module)) |other|
                 return .{ .refused = try scratch.print(
                     "{s}: module {s}: {s} names the same file on Windows",
                     .{ root, module, other },
