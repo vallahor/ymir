@@ -356,3 +356,31 @@ test "dock float: closing the window docks the panel back where it was" {
     try std.testing.expectEqual(f.app.dock.find(.views).leaf, joint.second);
     try std.testing.expectEqual(0.6, joint.ratio);
 }
+
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock drag: dragging the Git tab to the bottom edge splits and Reset layout restores" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.app.diff.surface = .git;
+    _ = try f.t.settle(f.ctx, &f.app);
+    const from = (try box(f.ctx, "panel_tab")).center();
+    const chat = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    const bottom_edge: ui.event.Point = .{
+        .x = chat.center().x,
+        .y = chat.y + chat.height - 24,
+    };
+    try f.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try f.t.push(.{ .motion = .{ .button = .left, .position = bottom_edge } });
+    _ = try ui.renderer.run_frame(f.ctx, &f.t, &f.app);
+    try std.testing.expect(f.ctx.find_tag("dock_hint_bottom") != null);
+    try std.testing.expect(f.ctx.find_tag("dock_target") != null);
+    try f.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = bottom_edge } });
+    _ = try f.t.settle(f.ctx, &f.app);
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    f.app.dock_command(.reset_layout);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(.horizontal, (try parent_split(&f.app, .views)).axis);
+}
