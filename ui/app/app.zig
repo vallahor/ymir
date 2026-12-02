@@ -3748,6 +3748,7 @@ pub const App = struct {
                 .session = app.current(),
                 .has_dialog = center.card_row != null,
                 .workers = worker_refs_buf[0..worker_n],
+                .rail_hidden = app.client_settings.rail_hidden,
             });
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);
