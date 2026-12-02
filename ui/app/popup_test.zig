@@ -729,6 +729,48 @@ test "app rebuild: a click on a failed build's note asks to open build.log" {
     try testing.expect(!app.rebuild.take_open_log());
 }
 
+// reference: src/gui/app_rebuild.odin:85 (dev_reload: the note when blocked or building, else
+// dev_exec), :151 (dev_exec: refused while busy), src/gui/app_input.odin:284 (K_R: Cmd reloads).
+test "app reload: Cmd+R restarts in place unless it cannot, a build runs or a session is busy" {
+    const Rebuild = @import("Rebuild.zig");
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    const cmd_r: ymui.event.Data = .{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'r',
+        .mods = .{ .super = true },
+    } };
+    app.rebuild.set_source("/src/ymir", true);
+    try screen.t.push(cmd_r);
+    try screen.settle();
+    try testing.expect(app.rebuild.take_reload());
+    try testing.expect(!app.rebuild.take_build());
+    // While a build runs, the build reloads when it ends.
+    app.rebuild.start(&app.composer, screen.ctx.now_ms);
+    try testing.expect(app.rebuild.take_build());
+    app.composer.clear_notice();
+    try screen.t.push(cmd_r);
+    try screen.settle();
+    try testing.expect(!app.rebuild.take_reload());
+    try testing.expectEqualStrings(Rebuild.TEXT_BUILDING, app.composer.notice());
+    app.rebuild.done(&app.composer, false, "", false, screen.ctx.now_ms);
+    // A session runs something: the restart would kill it.
+    app.rebuild.reload(&app.composer, true, screen.ctx.now_ms);
+    try testing.expect(!app.rebuild.take_reload());
+    try testing.expectEqualStrings(Rebuild.TEXT_BUSY, app.composer.notice());
+    app.rebuild.set_source("/tmp/elsewhere", false);
+    try screen.t.push(cmd_r);
+    try screen.settle();
+    try testing.expect(!app.rebuild.take_reload());
+    try testing.expectEqualStrings(
+        "Rebuild & reload needs ymir's sources (no build.zig in /tmp/elsewhere; " ++
+            "YMIR_SRC sets the folder)",
+        app.composer.notice(),
+    );
+}
+
 test "app slash menu: Escape closes it and keeps the text; the prompt takes the next keys" {
     var screen: Screen = .{};
     try screen.init(cells);
