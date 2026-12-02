@@ -58,6 +58,7 @@ pub const AURORA_LIGHT: themes.Preset = .{
         .line_number = hex("#64748b"),
         .line_number_active = hex("#172033"),
         .line_active_bg = hex("#e7f0fa"),
+        .danger_text = .{}, // themes.theme mixes it from muted and danger.
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

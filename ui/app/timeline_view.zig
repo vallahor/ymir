@@ -4832,8 +4832,9 @@ fn draw_output_content(
         prep.output.spans
     else
         &.{};
+    // A failed call's body is softer than danger (user 12-02); the X and exit keep danger.
     const base_color: ColorToken = if (row.state == .failed and ansi_spans.len == 0)
-        .danger
+        .danger_text
     else
         .muted;
     if (spans.len == 0 and ansi_spans.len == 0) {
@@ -6696,8 +6697,9 @@ fn draw_line(
                 prep.output.spans
             else
                 &.{};
+            // A failed call's body is softer than danger (user 12-02); the X and exit keep danger.
             const base_color: ColorToken = if (row.state == .failed and ansi_spans.len == 0)
-                .danger
+                .danger_text
             else
                 .muted;
             if (spans.len == 0 and ansi_spans.len == 0) {
