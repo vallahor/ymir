@@ -63,7 +63,6 @@ const sidebar = @import("sidebar.zig");
 const mention_chips = @import("mention_chips.zig");
 const context_block = @import("context_block.zig");
 const ctx_menu = @import("ctx_menu.zig");
-const sidebar = @import("sidebar.zig");
 const builtin = @import("builtin");
 
 const wire = ymir_client.wire;
