@@ -146,6 +146,8 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             if (in_delta) try w.writeAll("\n");
             return;
         };
+        // Thinking streams beside the text; these transcripts record the answer only.
+        if (output == .thinking) continue;
         if (in_delta and output != .delta and output != .pending) {
             try w.writeAll("\n");
             in_delta = false;
@@ -164,6 +166,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 in_delta = true;
             },
             .message_end => |text| try w.print("end {s}\n", .{text}),
+            .thinking => unreachable,
             .tool_start => |start| {
                 try w.print("{s} {s} {s}", .{ if (start.pending)
                     "asked"

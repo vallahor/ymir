@@ -443,6 +443,31 @@ test "runner: a stop keeps the streamed answer completed; only the turn is inter
     try testing.expectEqual(1, count(lines, "\"status\":\"interrupted\",\"usage\""));
 }
 
+// reference: src/runner/runner.odin:539 (thinking_delta grows a reasoning item), 649-650
+// (it starts running), 663-668 (it completes with its text before the answer)
+test "runner: the model's thinking streams as a reasoning item that completes first" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    fixture.fake.thought = "plan it";
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(1, count(lines, "\"kind\":\"reasoning\",\"status\":\"running\""));
+    const delta = "\"field\":\"text\",\"offset\":0,\"text\":\"plan it\"";
+    try testing.expectEqual(1, count(lines, delta));
+    const done = "\"kind\":\"reasoning\",\"status\":\"completed\"";
+    try testing.expectEqual(1, count(lines, done));
+    try testing.expectEqual(1, count(lines, "\"data\":{\"text\":\"plan it\"}"));
+    const thought_at = std.mem.find(u8, lines, done) orelse return error.TestUnexpectedResult;
+    const answer_at = std.mem.find(u8, lines, "\"kind\":\"agent_message\"") orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(thought_at < answer_at);
+}
+
 test "runner: turn/interrupt with no turn running answers the seq" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
