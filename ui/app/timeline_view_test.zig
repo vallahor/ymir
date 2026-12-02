@@ -2732,7 +2732,8 @@ fn narrow_pane(f: *MarkdownFrame) !ymui.Frame {
         "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}},\"items\":[" ++
         "{{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
         "\"data\":{{\"text\":{f}}}}}," ++
-        "{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"failed\",\"data\":{{\"tool\":\"bash\"," ++
+        "{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"failed\"," ++
+        "\"data\":{{\"tool\":\"bash\"," ++
         "\"args\":{{\"command\":\"cd /very/long/path/to/project && " ++
         "make all-targets-with-a-long-name\\nb\\nc\"}},\"output\":\"boom\"}}}}," ++
         "{{\"id\":\"a\",\"kind\":\"agent_message\",\"status\":\"completed\",\"data\":{{\"text\":" ++
