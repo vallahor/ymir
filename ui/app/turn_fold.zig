@@ -519,7 +519,7 @@ test "turn_fold: wake notice splits turn into two fold segments" {
             \\"data":{"tool":"bash","args":{"command":"echo again"}}},
             \\{"id":"a4","kind":"agent_message","status":"completed",
             \\"data":{"text":"second answer"}}
-            ,
+        ,
     );
     var open: OpenSet = .empty;
     var f: [8]Fold = undefined;
@@ -546,7 +546,7 @@ test "turn_fold: status marker with no following assistant is not a boundary" {
         arena,
         TURN_A ++
             \\,{"id":"n1","kind":"notice","status":"completed","data":{"text":"Interrupted"}}
-            ,
+        ,
     );
     var open: OpenSet = .empty;
     var f: [6]Fold = undefined;
@@ -610,12 +610,14 @@ test "turn_fold: keeps answer before sign-off separated only by housekeeping too
         arena,
         \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Ship the PR"}},
         \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"edit"}},
-        ++ "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\",\"data\":{\"text\":\"" ++
-        "Closed #25391, #24213, and #16016 as fixed, plus #16252 since it no longer occurs, " ++
-        "each with a reason comment; #25623 was already closed, and #25632 is now updated " ++
-        "with main merged in at 0a511f7.\"}}," ++
-        \\{"id":"w2","kind":"tool_call","status":"completed","data":{"tool":"ymir_wait"}},
-        \\{"id":"a2","kind":"agent_message","status":"completed","data":{"text":"Watching #25632."}}
+        ++ "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"" ++
+            "Closed #25391, #24213, and #16016 as fixed, plus #16252 since it no longer occurs, " ++
+            "each with a reason comment; #25623 was already closed, and #25632 is now updated " ++
+            "with main merged in at 0a511f7.\"}}," ++
+            \\{"id":"w2","kind":"tool_call","status":"completed","data":{"tool":"ymir_wait"}},
+            \\{"id":"a2","kind":"agent_message","status":"completed",
+            \\"data":{"text":"Watching #25632."}}
         ,
     );
     var open: OpenSet = .empty;
@@ -657,7 +659,8 @@ test "turn_fold: counts worker, msg, and plan tools as real work blocking sign-o
             \\{{"id":"u1","kind":"user_message","status":"completed","data":{{"text":"Review"}}}},
             \\{{"id":"a1","kind":"agent_message","status":"completed","data":{{"text":"{s}"}}}},
             \\{s},
-            \\{{"id":"a2","kind":"agent_message","status":"completed","data":{{"text":"Approved."}}}}
+            \\{{"id":"a2","kind":"agent_message","status":"completed",
+            \\"data":{{"text":"Approved."}}}}
         ,
             .{ plan, work },
         );
@@ -704,4 +707,3 @@ test "turn_fold: keeps reply before answered ask_user and before mid-turn steer"
     try testing.expect(f[6].hidden);
     try testing.expect(f[7].head and !f[7].hidden);
 }
-

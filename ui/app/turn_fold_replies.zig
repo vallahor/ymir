@@ -87,21 +87,21 @@ const HOUSEKEEPING_TOOLS = [_][]const u8{
 };
 
 const BASE_VERBS = [_][]const u8{
-    "check",  "read",     "look",        "inspect",  "run",      "search",
-    "edit",   "update",   "fix",         "test",     "verify",   "start",
-    "open",   "create",   "write",       "build",    "investigate", "fetch",
-    "pull",   "push",     "commit",      "wait",     "watch",    "review",
-    "compare", "trace",   "find",        "grep",     "scan",     "query",
-    "continue", "proceed", "try",        "clean",    "kill",     "stop",
+    "check",    "read",    "look",   "inspect", "run",         "search",
+    "edit",     "update",  "fix",    "test",    "verify",      "start",
+    "open",     "create",  "write",  "build",   "investigate", "fetch",
+    "pull",     "push",    "commit", "wait",    "watch",       "review",
+    "compare",  "trace",   "find",   "grep",    "scan",        "query",
+    "continue", "proceed", "try",    "clean",   "kill",        "stop",
 };
 
 const PROGRESSIVE_VERBS = [_][]const u8{
-    "checking",   "reading",    "looking",       "inspecting", "running",    "searching",
-    "editing",    "updating",   "fixing",        "testing",    "verifying",  "starting",
-    "opening",    "creating",   "writing",       "building",   "investigating", "fetching",
-    "pulling",    "pushing",    "committing",    "waiting",    "watching",   "reviewing",
-    "comparing",  "tracing",    "finding",       "grepping",   "scanning",   "querying",
-    "continuing", "proceeding", "trying",        "cleaning",   "killing",    "stopping",
+    "checking",   "reading",    "looking",    "inspecting", "running",       "searching",
+    "editing",    "updating",   "fixing",     "testing",    "verifying",     "starting",
+    "opening",    "creating",   "writing",    "building",   "investigating", "fetching",
+    "pulling",    "pushing",    "committing", "waiting",    "watching",      "reviewing",
+    "comparing",  "tracing",    "finding",    "grepping",   "scanning",      "querying",
+    "continuing", "proceeding", "trying",     "cleaning",   "killing",       "stopping",
 };
 
 /// Selects assistant row ids in a settled turn that stay visible outside a collapsed turn fold.
@@ -569,7 +569,11 @@ test "turn_fold_replies: leaves answer folded for negative sign-off cases" {
     try expect_retained(&.{ answer, watch, watch, watch, watch, watch, final }, &.{});
     // Provider tagged it as commentary.
     try expect_retained(
-        &.{ .{ .assistant = .{ .id = 10, .text = ANSWER_TEXT, .phase = .commentary } }, watch, final },
+        &.{
+            .{ .assistant = .{ .id = 10, .text = ANSWER_TEXT, .phase = .commentary } },
+            watch,
+            final,
+        },
         &.{},
     );
     // It is a progress note.

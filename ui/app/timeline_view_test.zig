@@ -2464,7 +2464,7 @@ test "timeline view: finished turn fold shows Show Work, keeps retained replies,
     var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
     defer f.deinit();
     const arena = f.arena.allocator();
-    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+    const raw_json =
         "{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
         "\"items\":[" ++
         "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
@@ -2483,7 +2483,13 @@ test "timeline view: finished turn fold shows Show Work, keeps retained replies,
         "\"at\":\"1970-01-01T00:30:00Z\",\"data\":{\"tool\":\"ymir_wait\"}}," ++
         "{\"id\":\"a2\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
         "\"at\":\"1970-01-01T00:32:30Z\",\"data\":{\"text\":\"Watching #25632.\"}}" ++
-        "]}", .{ .ignore_unknown_fields = true });
+        "]}";
+    const snap = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena,
+        raw_json,
+        .{ .ignore_unknown_fields = true },
+    );
     try f.timeline.load(arena, snap);
     const collapsed = try f.record();
     try testing.expect(std.mem.find(u8, collapsed, "Show Work · 15m 50s") != null);
