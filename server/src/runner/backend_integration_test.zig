@@ -15,7 +15,6 @@ const products = backend.products;
 const McpServer = backend.mcp_server;
 const Session = backend.session;
 const usage_cli = backend.usage;
-const plugin = @import("../plugin/root.zig");
 const settings_table = @import("../settings/table.zig");
 const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
@@ -132,40 +131,20 @@ test "backend_integration: route selection, discovery gating, and API-key isolat
 
     // API-key providers ALWAYS resolve to native, never a backend.
     const native = BackendDriver.RouteDecision.native;
-    try testing.expectEqual(native, BackendDriver.resolve_route("anthropic/claude-opus-4-6", &.{}));
-    try testing.expectEqual(native, BackendDriver.resolve_route("openai/gpt-5", &.{}));
-    try testing.expectEqual(native, BackendDriver.resolve_route("google/gemini-2.5-pro", &.{}));
-    try testing.expectEqual(native, BackendDriver.resolve_route("custom/local-llm", &.{}));
-    try testing.expectEqual(native, BackendDriver.resolve_route("bare-model", &.{}));
+    try testing.expectEqual(native, BackendDriver.resolve_route("anthropic/claude-opus-4-6"));
+    try testing.expectEqual(native, BackendDriver.resolve_route("openai/gpt-5"));
+    try testing.expectEqual(native, BackendDriver.resolve_route("google/gemini-2.5-pro"));
+    try testing.expectEqual(native, BackendDriver.resolve_route("custom/local-llm"));
+    try testing.expectEqual(native, BackendDriver.resolve_route("bare-model"));
 
     // Backend providers route to their product when no native subscription plugin overrides them.
     try testing.expectEqual(
         BackendDriver.RouteDecision{ .backend = .@"claude-code" },
-        BackendDriver.resolve_route("claude-code/sonnet", &.{}),
+        BackendDriver.resolve_route("claude-code/sonnet"),
     );
     try testing.expectEqual(
         BackendDriver.RouteDecision{ .backend = .antigravity },
-        BackendDriver.resolve_route("antigravity/gemini-4-neon", &.{}),
-    );
-
-    // Enabled `claude-subscription` provider plugin keeps `claude-code` on the native route,
-    // while `antigravity` remains on the backend route.
-    const sub_entries = [_]plugin.Registry.Entry{.{
-        .plugin = "claude-sub",
-        .descriptor = .{ .provider = .{
-            .id = "claude-subscription",
-            .wire = .anthropic,
-            .base = "",
-            .credential_strategy = .@"claude-subscription",
-        } },
-    }};
-    try testing.expectEqual(
-        BackendDriver.RouteDecision.native,
-        BackendDriver.resolve_route("claude-code/opus", &sub_entries),
-    );
-    try testing.expectEqual(
-        BackendDriver.RouteDecision{ .backend = .antigravity },
-        BackendDriver.resolve_route("antigravity/gemini-4-neon", &sub_entries),
+        BackendDriver.resolve_route("antigravity/gemini-4-neon"),
     );
 
     // Discovery gating: no executables found -> 0 backend models offered.
@@ -182,7 +161,6 @@ test "backend_integration: route selection, discovery gating, and API-key isolat
         &empty_cache,
         &empty_env,
         .{},
-        &.{},
     );
     try testing.expectEqual(@as(usize, 0), none_found.len);
 
@@ -206,7 +184,6 @@ test "backend_integration: route selection, discovery gating, and API-key isolat
         &old_cache,
         &empty_env,
         .{ .claude_code = .{ .path = claude_old } },
-        &.{},
     );
     try testing.expectEqual(@as(usize, 0), old_rows.len);
 
@@ -222,30 +199,11 @@ test "backend_integration: route selection, discovery gating, and API-key isolat
             .claude_code = .{ .path = claude_ok },
             .antigravity = .{ .path = agy_ok },
         },
-        &.{},
     );
     try testing.expectEqual(
         claude_module.MODELS.len + BackendDriver.ANTIGRAVITY_MODELS.len,
         both_rows.len,
     );
-
-    // With `claude-subscription` enabled, `claude-code` is omitted while `antigravity` stays.
-    const sub_rows = try BackendDriver.discovered_models(
-        arena,
-        io,
-        clock,
-        &ok_cache,
-        &empty_env,
-        .{
-            .claude_code = .{ .path = claude_ok },
-            .antigravity = .{ .path = agy_ok },
-        },
-        &sub_entries,
-    );
-    try testing.expectEqual(BackendDriver.ANTIGRAVITY_MODELS.len, sub_rows.len);
-    for (sub_rows) |row| {
-        try testing.expectEqualStrings("antigravity", row.provider);
-    }
 }
 
 // no reference test: grep for "backends" settings in a0301b53d found no override setting tests
