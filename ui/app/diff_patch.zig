@@ -54,64 +54,97 @@ fn decimal(s: []const u8) LoadError!u32 {
     return std.fmt.parseInt(u32, s, 10) catch error.InvalidPatch;
 }
 
+/// The most files of one load.
+pub const FILES_MAX = 256;
+/// The most patch bytes of one load, all files together.
+pub const PATCH_BYTES_MAX = 32 << 20;
+/// The most rows of one file. Each file has its own rows, so a big file does not take the room
+/// of the others (reference: src/gui/app_diff.odin:283, rows[i] = diff.file_rows(f)).
+pub const FILE_ROWS_MAX = 1 << 18;
+/// The most display bytes (with tabs expanded) and color spans of one file.
+pub const FILE_BYTES_MAX = 128 << 20;
+pub const FILE_SPANS_MAX = 1 << 20;
+
+/// Rows keep one index space over all files: row `i` is in the section whose range holds it.
 pub const Store = struct {
-    data: []Data = &.{},
+    files: []FileRows = &.{},
+    sections: []Section = &.{},
     section_count: u32 = 0,
     row_count: u32 = 0,
 
     pub fn deinit(s: *Store, gpa: std.mem.Allocator) void {
-        gpa.free(s.data);
+        for (s.files) |*file| file.deinit(gpa);
+        gpa.free(s.files);
+        gpa.free(s.sections);
         s.* = .{};
     }
     /// Each input has one file's patch. Span offsets count bytes in that patch,
     /// including its metadata, marks and line endings. Errors retain the old snapshot.
     pub fn load(s: *Store, gpa: std.mem.Allocator, files: []const FileInput) LoadError!void {
-        if (files.len > 256) return error.TooManyFiles;
-        const backing = try gpa.alloc(Data, 1);
-        errdefer gpa.free(backing);
-        const scratch = &backing[0];
-        scratch.* = .{};
-        var budget: usize = 256 << 10;
-        for (files, 0..) |file, i| {
-            const file_section = &scratch.sections[i];
-            file_section.* = .{ .first = scratch.row_count };
+        if (files.len > FILES_MAX) return error.TooManyFiles;
+        var bytes: usize = 0;
+        for (files) |file| {
+            bytes += file.patch.len;
+            for (file.parts) |part| bytes += part.text.len;
+        }
+        if (bytes > PATCH_BYTES_MAX) return error.PatchTooLarge;
+        for (files) |file| {
+            if (file.parts.len > FILE_ROWS_MAX) return error.TooManyRows;
+        }
+        const sections = try gpa.alloc(Section, files.len);
+        errdefer gpa.free(sections);
+        const built = try gpa.alloc(FileRows, files.len);
+        var built_count: usize = 0;
+        errdefer {
+            for (built[0..built_count]) |*file| file.deinit(gpa);
+            gpa.free(built);
+        }
+        var row_count: u32 = 0;
+        for (files, sections, built) |file, *file_section, *rows| {
+            rows.* = .{};
+            built_count += 1;
+            file_section.* = .{ .first = row_count };
             if (file.parts.len == 0) {
-                if (file.patch.len > budget) return error.PatchTooLarge;
-                budget -= file.patch.len;
-                try scratch.parse(file_section, file.patch, file.spans);
+                try rows.parse(gpa, file_section, file.patch, file.spans);
             } else {
-                if (file.parts.len > scratch.rows.len) return error.TooManyRows;
                 var last: u32 = 0;
                 for (file.parts) |part| {
-                    if (part.text.len > budget) return error.PatchTooLarge;
-                    budget -= part.text.len;
-                    try scratch.recorded(file_section, part.text, part.spans, &last);
+                    try rows.recorded(gpa, file_section, part.text, part.spans, &last);
                 }
             }
+            row_count += file_section.count;
         }
         s.deinit(gpa);
         s.* = .{
-            .data = backing,
+            .files = built,
+            .sections = sections,
             .section_count = @intCast(files.len),
-            .row_count = scratch.row_count,
+            .row_count = row_count,
         };
     }
     pub fn section(s: *const Store, i: u32) Section {
         std.debug.assert(i < s.section_count);
-        return s.data[0].sections[i];
+        return s.sections[i];
     }
     pub fn row(s: *const Store, i: u32) Row {
-        std.debug.assert(i < s.row_count);
-        return s.data[0].rows[i];
+        const at = s.locate(i);
+        return s.files[at.file].lines.items(.row)[at.local];
+    }
+    /// The rows of all files that are not gaps: the body lines of the source.
+    pub fn body_lines(s: *const Store) u32 {
+        var n: u32 = 0;
+        for (s.files) |*file| {
+            for (file.lines.items(.row)) |r| n += @intFromBool(r.kind != .gap);
+        }
+        return n;
     }
     /// Exact new-side line, then the first greater line, then the section's last row.
     pub fn line_row(s: *const Store, file: u32, line: u32) ?u32 {
         const part = s.section(file);
         if (line == 0 or part.count == 0) return null;
         var next: ?u32 = null;
-        for (part.first..part.first + part.count) |i| {
-            const index: u32 = @intCast(i);
-            const row_info = s.row(index);
+        for (s.files[file].lines.items(.row), 0..) |row_info, local| {
+            const index: u32 = part.first + @as(u32, @intCast(local));
             switch (row_info.kind) {
                 .added, .context => {
                     if (row_info.number == line) return index;
@@ -124,33 +157,63 @@ pub const Store = struct {
     }
 
     pub fn text(s: *const Store, i: u32) []const u8 {
-        std.debug.assert(i < s.row_count);
-        return s.data[0].display[i].bytes(s.data[0].bytes[0..]);
+        const at = s.locate(i);
+        const file = &s.files[at.file];
+        return file.lines.items(.display)[at.local].bytes(file.bytes.items);
     }
     pub fn original(s: *const Store, i: u32) []const u8 {
-        std.debug.assert(i < s.row_count);
-        return s.data[0].raw[i].bytes(s.data[0].bytes[0..]);
+        const at = s.locate(i);
+        const file = &s.files[at.file];
+        return file.lines.items(.raw)[at.local].bytes(file.bytes.items);
     }
     pub fn spans(s: *const Store, i: u32) []const Span {
+        const at = s.locate(i);
+        const file = &s.files[at.file];
+        return file.lines.items(.colors)[at.local].spans(file.highlights.items);
+    }
+
+    /// The file and its own row of the global row `i`: the last section that starts at or
+    /// before `i`. An empty section starts where the next one starts, so it is never the last.
+    fn locate(s: *const Store, i: u32) struct { file: u32, local: u32 } {
         std.debug.assert(i < s.row_count);
-        return s.data[0].colors[i].spans(s.data[0].highlights[0..]);
+        var low: u32 = 0;
+        var high: u32 = s.section_count;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (s.sections[middle].first <= i) low = middle else high = middle;
+        }
+        const local = i - s.sections[low].first;
+        std.debug.assert(local < s.sections[low].count);
+        return .{ .file = low, .local = local };
     }
 };
 
-const Data = struct {
-    sections: [256]Section = undefined,
-    rows: [2048]Row = undefined,
-    raw: [2048]Range = undefined,
-    display: [2048]Range = undefined,
-    colors: [2048]Range = undefined,
-    bytes: [128 << 10]u8 = undefined,
-    highlights: [4096]Span = undefined,
-    row_count: u32 = 0,
-    bytes_used: u32 = 0,
-    spans_used: u32 = 0,
+const Line = struct {
+    row: Row,
+    raw: Range,
+    display: Range,
+    colors: Range,
+};
 
-    fn validate_spans(s: *const Data, patch: []const u8, input: []const Span) LoadError!void {
-        if (input.len > s.highlights.len) return error.TooManySpans;
+/// The rows of one file, with their text and color spans.
+const FileRows = struct {
+    lines: std.MultiArrayList(Line) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
+    highlights: std.ArrayList(Span) = .empty,
+
+    fn deinit(s: *FileRows, gpa: std.mem.Allocator) void {
+        s.lines.deinit(gpa);
+        s.bytes.deinit(gpa);
+        s.highlights.deinit(gpa);
+        s.* = undefined;
+    }
+
+    fn count(s: *const FileRows) u32 {
+        return @intCast(s.lines.len);
+    }
+
+    fn validate_spans(patch: []const u8, input: []const Span) LoadError!void {
+        if (input.len > FILE_SPANS_MAX) return error.TooManySpans;
         var end: u32 = 0;
         for (input) |span| {
             const past = @as(u64, span.start) + span.len;
@@ -161,8 +224,14 @@ const Data = struct {
         }
     }
 
-    fn parse(s: *Data, section: *Section, patch: []const u8, input: []const Span) LoadError!void {
-        try s.validate_spans(patch, input);
+    fn parse(
+        s: *FileRows,
+        gpa: std.mem.Allocator,
+        section: *Section,
+        patch: []const u8,
+        input: []const Span,
+    ) LoadError!void {
+        try validate_spans(patch, input);
         var colors = input;
         var old: Side = .{};
         var new: Side = .{};
@@ -184,7 +253,7 @@ const Data = struct {
                 if (a.next < old.next or b.next < new.next) return error.InvalidPatch;
                 // The gap counts the old side's unmodified lines (src/diff/diff.odin:94).
                 if (a.next > old.next or b.next > new.next) {
-                    try s.recorded_gap(a.next - old.next, &colors);
+                    try s.recorded_gap(gpa, a.next - old.next, &colors);
                 }
                 old = a;
                 new = b;
@@ -201,7 +270,7 @@ const Data = struct {
                     section.kind = .deleted;
                 }
             } else if (std.mem.eql(u8, line, "\\ No newline at end of file")) {
-                try s.append(.note, 0, line, start - 1, &colors);
+                try s.append(gpa, .note, 0, line, start - 1, &colors);
             } else {
                 if (line.len == 0) return error.InvalidPatch;
                 const kind: RowKind = switch (line[0]) {
@@ -212,23 +281,24 @@ const Data = struct {
                 };
                 const before = if (kind != .added) try old.take() else 0;
                 const number = if (kind != .removed) try new.take() else before;
-                try s.append(kind, number, line[1..], start, &colors);
+                try s.append(gpa, kind, number, line[1..], start, &colors);
                 section.digits = @max(section.digits, std.math.log10_int(number) + 1);
             }
         }
         if (old.left != 0 or new.left != 0) return error.InvalidPatch;
-        section.count = s.row_count - section.first;
+        section.count = s.count();
     }
 
     /// Recorded parts can overlap, and a synthesized write has no hunk header.
     fn recorded(
-        s: *Data,
+        s: *FileRows,
+        gpa: std.mem.Allocator,
         section: *Section,
         patch: []const u8,
         input: []const Span,
         last: *u32,
     ) LoadError!void {
-        try s.validate_spans(patch, input);
+        try validate_spans(patch, input);
         const hunk = std.mem.startsWith(u8, patch, "@@") or
             std.mem.find(u8, patch, "\n@@") != null;
         var body = !hunk;
@@ -236,7 +306,7 @@ const Data = struct {
         var new: u64 = 1;
         var offset: u32 = 0;
         var colors = input;
-        const first = s.row_count;
+        const first = s.count();
         const previous = last.*;
         while (offset < patch.len) {
             const end = std.mem.findScalarPos(u8, patch, offset, '\n') orelse patch.len;
@@ -249,7 +319,7 @@ const Data = struct {
                 if (recorded_ranges(line)) |sides| {
                     if (sides[0].next > old) {
                         const gap = sides[0].next - old;
-                        try s.recorded_gap(gap, &colors);
+                        try s.recorded_gap(gpa, gap, &colors);
                     }
                     old = sides[0].next;
                     new = sides[1].next;
@@ -257,7 +327,7 @@ const Data = struct {
                 }
             }
             if (!body) continue;
-            if (s.row_count == first and first > section.first) try s.recorded_gap(0, &colors);
+            if (s.count() == first and first > 0) try s.recorded_gap(gpa, 0, &colors);
             const mark = if (line.len == 0) ' ' else line[0];
             const kind: RowKind = switch (mark) {
                 '+' => .added,
@@ -279,16 +349,17 @@ const Data = struct {
                 new += 1;
             }
             const skip: u32 = @intFromBool(kind != .note and line.len > 0);
-            try s.append(kind, n, line[skip..], start + skip, &colors);
+            try s.append(gpa, kind, n, line[skip..], start + skip, &colors);
         }
-        if (first > section.first and first < s.row_count and s.rows[first].gap > 0) {
-            for (s.rows[first + 1 .. s.row_count]) |row| {
+        const rows = s.lines.items(.row);
+        if (first > 0 and first < rows.len and rows[first].gap > 0) {
+            for (rows[first + 1 ..]) |row| {
                 if (row.number == 0) continue;
-                s.rows[first].gap = @min(s.rows[first].gap, row.number -| previous -| 1);
+                rows[first].gap = @min(rows[first].gap, row.number -| previous -| 1);
                 break;
             }
         }
-        section.count = s.row_count - section.first;
+        section.count = s.count();
     }
 
     fn recorded_ranges(line: []const u8) ?[2]Side {
@@ -300,29 +371,33 @@ const Data = struct {
         return .{ left, right };
     }
 
-    fn recorded_gap(s: *Data, count: u64, colors: *[]const Span) LoadError!void {
-        try s.append(.gap, 0, "", 0, colors);
-        s.rows[s.row_count - 1].gap = @intCast(@min(count, std.math.maxInt(u32)));
+    fn recorded_gap(
+        s: *FileRows,
+        gpa: std.mem.Allocator,
+        gap: u64,
+        colors: *[]const Span,
+    ) LoadError!void {
+        try s.append(gpa, .gap, 0, "", 0, colors);
+        s.lines.items(.row)[s.lines.len - 1].gap = @intCast(@min(gap, std.math.maxInt(u32)));
     }
 
     fn append(
-        s: *Data,
+        s: *FileRows,
+        gpa: std.mem.Allocator,
         kind: RowKind,
         number: u32,
         line: []const u8,
         offset: u32,
         colors: *[]const Span,
     ) LoadError!void {
-        const i = s.row_count;
-        if (i == s.rows.len) return error.TooManyRows;
-        if (line.len > s.bytes.len - s.bytes_used) return error.PatchTooLarge;
-        s.rows[i] = .{ .kind = kind, .number = number };
-        s.raw[i] = .{ .start = s.bytes_used, .len = @intCast(line.len) };
-        @memcpy(s.bytes[s.bytes_used..][0..line.len], line);
-        s.bytes_used += @intCast(line.len);
+        if (s.lines.len == FILE_ROWS_MAX) return error.TooManyRows;
+        if (line.len > FILE_BYTES_MAX - s.bytes.items.len) return error.PatchTooLarge;
+        try s.lines.ensureUnusedCapacity(gpa, 1);
+        const raw: Range = .{ .start = @intCast(s.bytes.items.len), .len = @intCast(line.len) };
+        try s.bytes.appendSlice(gpa, line);
         const expanded = std.mem.findScalar(u8, line, '\t') != null;
-        const first = s.bytes_used;
-        const first_span = s.spans_used;
+        const first: u32 = @intCast(s.bytes.items.len);
+        const first_span: u32 = @intCast(s.highlights.items.len);
         var active = false;
         for (line, 0..) |c, j| {
             const pos = offset + j;
@@ -333,27 +408,31 @@ const Data = struct {
             }
             const width: u32 = if (c == '\t') 4 else 1;
             if (expanded) {
-                if (width > s.bytes.len - s.bytes_used) return error.PatchTooLarge;
-                @memset(s.bytes[s.bytes_used..][0..width], if (c == '\t') ' ' else c);
-                s.bytes_used += width;
+                if (width > FILE_BYTES_MAX - s.bytes.items.len) return error.PatchTooLarge;
+                try s.bytes.appendNTimes(gpa, if (c == '\t') ' ' else c, width);
             }
             if (kind != .note and colors.len != 0 and colors.*[0].start <= pos) {
                 if (!active) {
-                    if (s.spans_used == s.highlights.len) return error.TooManySpans;
-                    s.highlights[s.spans_used] = .{
-                        .start = if (expanded) s.bytes_used - first - width else @intCast(j),
+                    if (s.highlights.items.len == FILE_SPANS_MAX) return error.TooManySpans;
+                    const used: u32 = @intCast(s.bytes.items.len);
+                    try s.highlights.append(gpa, .{
+                        .start = if (expanded) used - first - width else @intCast(j),
                         .len = 0,
                         .role = colors.*[0].role,
-                    };
-                    s.spans_used += 1;
+                    });
                     active = true;
                 }
-                s.highlights[s.spans_used - 1].len += width;
+                s.highlights.items[s.highlights.items.len - 1].len += width;
             }
         }
-        s.display[i] = if (expanded) .{ .start = first, .len = s.bytes_used - first } else s.raw[i];
-        s.colors[i] = .{ .start = first_span, .len = s.spans_used - first_span };
-        s.row_count += 1;
+        const used: u32 = @intCast(s.bytes.items.len);
+        const spans_used: u32 = @intCast(s.highlights.items.len);
+        s.lines.appendAssumeCapacity(.{
+            .row = .{ .kind = kind, .number = number },
+            .raw = raw,
+            .display = if (expanded) .{ .start = first, .len = used - first } else raw,
+            .colors = .{ .start = first_span, .len = spans_used - first_span },
+        });
     }
 };
 const testing = std.testing;
@@ -546,11 +625,12 @@ test "diff patch: refused loads retain the previous rows" {
     defer s.deinit(testing.allocator);
     const old: FileInput = .{ .path = "x", .patch = "@@ -0,0 +1 @@\n+keep" };
     try s.load(testing.allocator, &[_]FileInput{old});
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try w.writeAll("@@ -0,0 +1,2049 @@\n");
-    for (0..2049) |_| try w.writeAll("+\n");
-    const too_many = w.buffered();
+    // One file over FILE_ROWS_MAX rows. The limit was 2048 rows for all files together.
+    var w: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer w.deinit();
+    try w.writer.print("@@ -0,0 +1,{d} @@\n", .{FILE_ROWS_MAX + 1});
+    for (0..FILE_ROWS_MAX + 1) |_| try w.writer.writeAll("+\n");
+    const too_many = w.written();
     const large = [_]FileInput{.{ .path = "y", .patch = too_many }};
     try testing.expectError(error.TooManyRows, s.load(testing.allocator, &large));
     const incomplete = [_]FileInput{ old, .{ .path = "y", .patch = "@@ -8 +2 @@\n" } };

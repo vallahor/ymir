@@ -551,6 +551,7 @@ pub const DiffView = struct {
         view.paths_len = 0;
         view.tests_count = 0;
         view.error_len = 0;
+        const open = view.rows.body_lines() <= DEFAULT_OPEN_LINES;
         for (files, 0..) |file, index| {
             const start = view.paths_len;
             @memcpy(view.paths[start..][0..file.path.len], file.path);
@@ -578,7 +579,7 @@ pub const DiffView = struct {
                 .del = file.del,
                 .status = status,
                 .is_test = file.is_test,
-                .open = true,
+                .open = open,
             };
         }
         view.count = @intCast(files.len);
