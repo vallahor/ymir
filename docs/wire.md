@@ -76,7 +76,7 @@ The reply:
 | Member | Value |
 |---|---|
 | `protocol_version` | 1 |
-| `server_info` | `name` "ymir-server", `version` (the product version, `YEAR.wWEEK.dDAY.LN-CHANNEL`, or `dev` for a local build; docs/install.md), `backend` "ymir", `build` (the build id), `wire` (the wire id), `pid`, `started` (unix ms) |
+| `server_info` | `name` "ymir-server", `version` (the product version, `YEAR.wWEEK.dDAY.LN-CHANNEL`, or `dev` for a local build; docs/install.md), `backend` "ymir", `build` (the build id), `wire` (the wire id), `pid`, `started` (unix ms), `grammars` (the built-in grammars for an About page: `name`, `version`, `licence`, `repo` as host/owner/name; static for the build, so the handshake carries them) |
 | `client` | `id` (`c_N`, never reused), `author` (`{id, name, via: "local"}`, from USER), `level` |
 | `capabilities` | `methods` (the methods someone serves), `events` (empty today), `limits.message_bytes` (4194304), `limits.queue` (64) |
 | `host` | `id` (`h_` and 16 hex digits, new per start), `projects` (`{id, name, root}` per known project) |
@@ -175,6 +175,7 @@ later `initialize` replies.
 | `workers/pause` | admin | host | `session` | `{}` |
 | `workers/cancel` | admin | host | `session` | `{}` |
 | `workers/discard` | admin | host | `session` | `{}` |
+| `workers/set_model` | admin | host | `session`, `model`, `thinking` | `{}` |
 | `plan/read` | view | host | `project`, `plan` | `{plans}` |
 | `inbox/list` | view | unsupported | `session` | `{items}` |
 | `inbox/release` | drive | unsupported | `session`, `ids` | `{seq}` |
@@ -277,6 +278,10 @@ Notes on the served methods:
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
+- `workers/set_model` changes a worker's model (`provider/id`), its thinking value (`adaptive`, `off`, `low`,
+  `medium`, `high` or `xhigh`) or both, for the user. A live worker reads the pick before its next model request;
+  an ended one keeps it for its next resume. A bad model, a bad thinking value or neither is `invalid_params`; an
+  unknown worker is `not_found` (`no worker "ID"`).
 - `x-ymir/session/trash` closes the session's runner (honouring `force`) and moves the session's files into the
   project's trash folder (`{trashed, trash_path, ended, held, held_outside, lock}`); `x-ymir/session/untrash` moves
   them back (`{restored}`).

@@ -148,7 +148,7 @@ fn sleep_ms(ms: c_int) void {
 
 // no reference test: session/export is a Zig wire method (00-phases.md:782)
 test "wire: the session/export schema id" {
-    try testing.expectEqualStrings("e5fcb166026c4685", &host.wire_id());
+    try testing.expectEqualStrings("b0c7cd1e5d9fa15c", &host.wire_id());
 }
 
 test "host: handshake, forwarding, an ask, raw fan-out and runner exit through the socket" {
@@ -3682,6 +3682,57 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     )));
     _ = try list_until(&client, &buffer, &id, "running");
 
+    // Change model: the user picks a running worker's model and thinking value; a bad model, a
+    // bad thinking value and an unknown worker are refused with the reference texts.
+    // reference: src/worker_host/set_model_test.odin:90 (test_set_model_refused: "bad model",
+    // "no worker", "the user may"); texts: src/worker_host/set_model.odin:51, :82, :116.
+    var pick_buffer: [160]u8 = undefined;
+    const pick = try std.mem.print(
+        &pick_buffer,
+        "{{\"session\":\"{s}\",\"model\":\"fake/picked\",\"thinking\":\"high\"}}",
+        .{run_id},
+    );
+    try testing.expectEqualStrings(
+        "{}",
+        try result_of(try send_request(&client, &buffer, 110, "workers/set_model", pick)),
+    );
+    const picked = try send_request(&client, &buffer, 111, "workers/list", "{\"session\":\"s_1\"}");
+    try testing.expect(std.mem.find(u8, picked, "\"model\":\"fake/picked\"") != null);
+    const bad_model = try std.mem.print(
+        &pick_buffer,
+        "{{\"session\":\"{s}\",\"model\":\"nomodel\"}}",
+        .{run_id},
+    );
+    const refused_model = try send_request(&client, &buffer, 112, "workers/set_model", bad_model);
+    try testing.expect(std.mem.find(
+        u8,
+        refused_model,
+        "\"message\":\"bad model \\\"nomodel\\\": use provider/id\"",
+    ) != null);
+    const bad_thinking = try std.mem.print(
+        &pick_buffer,
+        "{{\"session\":\"{s}\",\"thinking\":\"huge\"}}",
+        .{run_id},
+    );
+    const refused_thinking =
+        try send_request(&client, &buffer, 113, "workers/set_model", bad_thinking);
+    try testing.expect(std.mem.find(
+        u8,
+        refused_thinking,
+        "\"message\":\"bad thinking \\\"huge\\\": use adaptive, off, low, medium, high or " ++
+            "xhigh\"",
+    ) != null);
+    const nobody = try send_request(
+        &client,
+        &buffer,
+        114,
+        "workers/set_model",
+        "{\"session\":\"yw_none\",\"model\":\"a/b\"}",
+    );
+    const no_worker = "\"message\":\"no worker \\\"yw_none\\\"\"";
+    try testing.expect(std.mem.find(u8, nobody, no_worker) != null);
+    try testing.expect(std.mem.find(u8, nobody, "\"kind\":\"not_found\"") != null);
+
     // Cancel: it ends, and the event says so.
     try testing.expectEqualStrings("{}", try result_of(try request_and_update(
         &client,
@@ -3693,6 +3744,19 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         "cancelled",
     )));
     _ = try list_until(&client, &buffer, &id, "cancelled");
+    // An ended worker keeps a new model for its next resume.
+    // reference: src/worker_host/set_model_test.odin:110 (test_set_model_ended_resumes)
+    const ended_pick = try std.mem.print(
+        &pick_buffer,
+        "{{\"session\":\"{s}\",\"model\":\"fake/after\"}}",
+        .{run_id},
+    );
+    try testing.expectEqualStrings(
+        "{}",
+        try result_of(try send_request(&client, &buffer, 115, "workers/set_model", ended_pick)),
+    );
+    const after = try send_request(&client, &buffer, 116, "workers/list", "{\"session\":\"s_1\"}");
+    try testing.expect(std.mem.find(u8, after, "\"model\":\"fake/after\"") != null);
     // An ended worker does not resume; a second cancel changes nothing; an unknown one is not
     // found.
     const refused = try send_request(&client, &buffer, 103, "workers/resume", params);

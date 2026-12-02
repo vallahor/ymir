@@ -647,6 +647,24 @@
       "required": ["session", "path", "base64"],
       "type": "object"
     },
+    "Grammar_Licence": {
+      "properties": {
+        "licence": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": ["name", "version", "licence", "repo"],
+      "type": "object"
+    },
     "Host_Info": {
       "properties": {
         "id": {
@@ -1958,6 +1976,12 @@
         "build": {
           "type": "string"
         },
+        "grammars": {
+          "items": {
+            "$ref": "#/$defs/Grammar_Licence"
+          },
+          "type": "array"
+        },
         "name": {
           "type": "string"
         },
@@ -3251,6 +3275,35 @@
       },
       "type": "object"
     },
+    "Workers_Set_Model_Params": {
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
     "Workers_Start_Params": {
       "properties": {
         "model": {
@@ -4143,6 +4196,16 @@
       "level": "admin",
       "params": {
         "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "workers/set_model": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Workers_Set_Model_Params"
       },
       "result": {
         "$ref": "#/$defs/Empty"

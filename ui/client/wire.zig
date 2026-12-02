@@ -152,6 +152,7 @@ pub const Method = enum {
     @"workers/resume",
     @"workers/cancel",
     @"workers/discard",
+    @"workers/set_model",
     @"plan/read",
     @"x-ymir/continuation",
     @"x-ymir/payload",
@@ -303,6 +304,16 @@ pub const ServerInfo = struct {
     /// The id of the wire schema the server speaks.
     wire: []const u8 = "",
     pid: i64 = 0,
+    /// The grammars built into the server, for the About page.
+    grammars: []const GrammarLicence = &.{},
+};
+
+/// A built-in grammar of the server: `repo` is host/owner/name.
+pub const GrammarLicence = struct {
+    name: []const u8,
+    version: []const u8,
+    licence: []const u8,
+    repo: []const u8,
 };
 
 pub const ClientIdent = struct {
@@ -1174,6 +1185,14 @@ pub const WorkersStartParams = struct {
     model: ?[]const u8 = null,
 };
 
+/// `workers/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
+pub const WorkersSetModelParams = struct {
+    session: []const u8,
+    /// `provider/id`.
+    model: ?[]const u8 = null,
+    thinking: ?[]const u8 = null,
+};
+
 /// Open params of experimental methods (`x-ymir/continuation`, `x-ymir/payload`).
 pub const XParams = struct {
     session: []const u8,
@@ -1471,6 +1490,7 @@ pub fn Params(comptime method: Method) type {
         .@"files/history" => FilesHistoryParams,
         .@"files/undo" => FilesUndoParams,
         .@"workers/start" => WorkersStartParams,
+        .@"workers/set_model" => WorkersSetModelParams,
         .@"x-ymir/continuation", .@"x-ymir/payload" => XParams,
         .@"model/list" => ModelListParams,
         .@"turn/start" => TurnStartParams,
@@ -1530,6 +1550,7 @@ pub fn Result(comptime method: Method) type {
         .@"workers/resume",
         .@"workers/cancel",
         .@"workers/discard",
+        .@"workers/set_model",
         => Empty,
         .@"workers/list" => WorkersListResult,
         .@"plan/read" => PlanReadResult,
