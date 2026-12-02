@@ -9,7 +9,8 @@ const wire = @import("wire.zig");
 const Io = std.Io;
 const Client = client_module.Client;
 
-pub const READY_PREFIX = "ready unix:";
+/// A host on Windows listens on a named pipe (`host_pipe.zig`).
+pub const READY_PREFIX = if (builtin.os.tag == .windows) "ready pipe:" else "ready unix:";
 pub const START_TIMEOUT_MS: u32 = 10_000;
 /// The longest line `wait_line` reads.
 pub const LINE_BYTES_MAX: u32 = 4096;

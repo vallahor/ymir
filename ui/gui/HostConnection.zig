@@ -86,6 +86,8 @@ pub fn deinit(connection: *HostConnection) void {
 pub fn wait_ms(connection: *const HostConnection, app: *const App, now: u64) ?u32 {
     if (connection.future != null) return POLL_MS;
     if (app.host_status.state == .retrying) return @intCast(connection.retry_at_ms -| now);
+    // Windows: the host pipe gives the window no handle to wait on, so it polls.
+    if (builtin.os.tag == .windows and online(app)) return POLL_MS;
     return null;
 }
 
@@ -335,11 +337,15 @@ fn spawn(connection: *HostConnection, socket: []const u8) Failure!void {
         else => |other| return other,
     };
     errdefer host.child.kill(io);
+    // Windows: the ready line names the host's pipe, not the socket path.
+    if (builtin.os.tag == .windows) return client.connect(host.socket_path());
     if (!std.mem.eql(u8, host.socket_path(), socket)) return error.UnexpectedSocket;
     try client.connect(socket);
 }
 
 fn stop(connection: *HostConnection, socket: []const u8) Failure!void {
+    // `peer_pid` has no Windows form (pid_t is a HANDLE there), so the identity check fails.
+    if (builtin.os.tag == .windows) return error.StopFailed;
     const client = &connection.client;
     const io = client.io;
     const fd = client.socket_handle() orelse return error.StopFailed;

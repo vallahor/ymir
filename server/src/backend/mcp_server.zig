@@ -131,9 +131,9 @@ io: std.Io = undefined,
 config: Config = undefined,
 sock_dir_path: []u8 = &.{},
 sock_path: []u8 = &.{},
-listener_fd: Fd = -1,
+listener_fd: Fd = fd_module.FD_NONE,
 spill_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-wake_pipe: [2]Fd = .{ -1, -1 },
+wake_pipe: [2]Fd = .{ fd_module.FD_NONE, fd_module.FD_NONE },
 stop_flag: std.atomic.Value(bool) = .init(false),
 abort_flag: std.atomic.Value(bool) = .init(false),
 accept_thread: ?std.Thread = null,
@@ -227,10 +227,12 @@ pub fn set_abort(self: *McpServer, aborted: bool) void {
 pub fn close(self: *McpServer) void {
     if (self.closed) return;
     self.closed = true;
+    // `start` refuses on Windows before it opens anything.
+    if (IS_WINDOWS) return;
 
     self.stop_flag.store(true, .release);
     self.abort_flag.store(true, .release);
-    if (self.wake_pipe[1] >= 0) {
+    if (self.wake_pipe[1] != fd_module.FD_NONE) {
         const byte = [_]u8{1};
         _ = c.write(self.wake_pipe[1], &byte, 1);
     }
@@ -246,29 +248,29 @@ pub fn close(self: *McpServer) void {
     self.clients_mu.unlock(self.io);
 
     for (items) |client| {
-        if (client.fd >= 0) _ = c.shutdown(client.fd, c.SHUT.RDWR);
+        if (client.fd != fd_module.FD_NONE) _ = c.shutdown(client.fd, c.SHUT.RDWR);
     }
     for (items) |client| {
         if (client.thread) |t| t.join();
-        if (client.fd >= 0) {
+        if (client.fd != fd_module.FD_NONE) {
             fd_module.close(client.fd);
-            client.fd = -1;
+            client.fd = fd_module.FD_NONE;
         }
         self.gpa.destroy(client);
     }
     self.clients.clearRetainingCapacity();
 
-    if (self.listener_fd >= 0) {
+    if (self.listener_fd != fd_module.FD_NONE) {
         fd_module.close(self.listener_fd);
-        self.listener_fd = -1;
+        self.listener_fd = fd_module.FD_NONE;
     }
-    if (self.wake_pipe[0] >= 0) {
+    if (self.wake_pipe[0] != fd_module.FD_NONE) {
         fd_module.close(self.wake_pipe[0]);
-        self.wake_pipe[0] = -1;
+        self.wake_pipe[0] = fd_module.FD_NONE;
     }
-    if (self.wake_pipe[1] >= 0) {
+    if (self.wake_pipe[1] != fd_module.FD_NONE) {
         fd_module.close(self.wake_pipe[1]);
-        self.wake_pipe[1] = -1;
+        self.wake_pipe[1] = fd_module.FD_NONE;
     }
 
     if (self.sock_dir_path.len > 0) {

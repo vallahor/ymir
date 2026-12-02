@@ -5,6 +5,11 @@ const builtin = @import("builtin");
 const c = std.c;
 
 pub const Fd = c.fd_t;
+/// The value of a slot without a file: -1, or the invalid handle on Windows (fd_t is a HANDLE).
+pub const FD_NONE: Fd = if (builtin.os.tag == .windows)
+    std.os.windows.INVALID_HANDLE_VALUE
+else
+    -1;
 
 pub fn set_cloexec(fd: Fd) error{SystemResources}!void {
     if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return error.SystemResources;
@@ -79,4 +84,14 @@ pub fn close(fd: Fd) void {
 pub fn close_pair(fds: [2]Fd) void {
     _ = c.close(fds[0]);
     _ = c.close(fds[1]);
+}
+
+test "loop fd: a slot without a file is -1 off Windows and the invalid handle on Windows" {
+    // no reference test: `git grep -n FD_NONE a0301b53d` finds none; the value is the one
+    // the slots held before (`-1`) and the one Windows calls invalid.
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqual(std.os.windows.INVALID_HANDLE_VALUE, FD_NONE);
+    } else {
+        try std.testing.expectEqual(@as(Fd, -1), FD_NONE);
+    }
 }
