@@ -846,6 +846,21 @@ test "timeline notice: an error notice shows its text in the danger color, with 
     try testing.expect(std.mem.find(u8, recorded, "\"notice\"") == null);
 }
 
+// no reference test: git grep -n retry_exhausted a0301b53d -- src/gui (none; the reference shows
+// the notice and the failed answer, both with the same error). The provider's fail() sends the
+// series end and then the error that says the same with the retry count (transport.zig:871-892).
+test "timeline notice: a failed answer after retries shows the error once" {
+    var f = try item_frame("{\"id\":\"n\",\"kind\":\"notice\",\"status\":\"completed\"," ++
+        "\"data\":{\"level\":\"error\",\"code\":\"retry_exhausted\"," ++
+        "\"text\":\"retries exhausted (transient): curl: down\"}}," ++
+        "{\"id\":\"a\",\"kind\":\"agent_message\",\"status\":\"failed\",\"data\":{\"text\":\"\"," ++
+        "\"x-ymir/error\":\"curl: down [transient: gave up after 4 retries]\"}}");
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expectEqual(1, std.mem.count(u8, recorded, "curl: down"));
+    try testing.expect(std.mem.find(u8, recorded, "gave up after 4 retries") != null);
+}
+
 // reference: src/agent/api_events.odin:149-158 (request.opened is a dialog, never a timeline
 // row; request.resolved closes the dialog)
 test "timeline request: an approval request draws no row under its card" {

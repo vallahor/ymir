@@ -1859,6 +1859,20 @@ pub const CommandData = struct {
     @"x-ymir/bypass": bool = false,
 };
 
+/// What said a notice (`NoticeData.code`): the codes a client words or places itself.
+pub const NoticeCode = enum(u8) {
+    /// No code, or one this client does not word.
+    other,
+    notify,
+    retry_ok,
+    /// The retries of a model call stopped; the failed answer after it carries the same error.
+    retry_exhausted,
+
+    pub fn parse(text: ?[]const u8) NoticeCode {
+        return std.meta.stringToEnum(NoticeCode, text orelse return .other) orelse .other;
+    }
+};
+
 pub const NoticeData = struct {
     level: NoticeLevel = .info,
     text: []const u8 = "",

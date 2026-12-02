@@ -1540,6 +1540,8 @@ pub const View = struct {
                 _ = try view.add_tool(gpa, timeline, row, layout, entry, .tool);
             },
             .notice => {
+                // The failed answer below says the same error with the retry count.
+                if (row.detail.notice.code == .retry_exhausted) return;
                 _ = try view.add(gpa, .{
                     .row = row.index,
                     .kind = .note,
@@ -5895,7 +5897,7 @@ fn draw_line(
                 } else {
                     // A notice is its text alone (reference: src/agent/adapter.odin:186-190);
                     // its level gives the color.
-                    const color: ymui.command.ColorToken = switch (row.detail.notice) {
+                    const color: ymui.command.ColorToken = switch (row.detail.notice.level) {
                         .info => .muted,
                         .warning => .warning,
                         .@"error" => .danger,

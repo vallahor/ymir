@@ -194,13 +194,18 @@ pub const RequestRow = struct {
     timeout_ms: i64 = 0,
 };
 
+pub const Notice = struct {
+    level: wire.NoticeLevel,
+    code: wire.NoticeCode,
+};
+
 pub const Detail = union(enum) {
     /// Messages, reasoning, mail, a compaction, a reference, a worker, a custom row.
     text,
     tool: Tool,
     command: Command,
     file_change: wire.FileChangeKind,
-    notice: wire.NoticeLevel,
+    notice: Notice,
     request: RequestRow,
     compaction: Compaction,
 };
@@ -764,7 +769,10 @@ pub const Timeline = struct {
                 const fields = try decode(wire.NoticeData, scratch, item.data);
                 try timeline.set(&data.title, fields.code orelse "");
                 try timeline.set(&data.body, fields.text);
-                data.detail = .{ .notice = fields.level };
+                data.detail = .{ .notice = .{
+                    .level = fields.level,
+                    .code = .parse(fields.code),
+                } };
             },
             .mail => {
                 const fields = try decode(wire.MailData, scratch, item.data);
@@ -1589,6 +1597,8 @@ test "timeline: a request row names its tool row and keeps the approval or dialo
     ));
 }
 
+// no reference test: git grep -n "notice_code" a0301b53d -- src/agent (the reference words a
+// notice from its code, api_events.odin:369-389; this checks the decode of level and code)
 test "timeline: a full snapshot loads items, a request item and the open requests" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1628,7 +1638,8 @@ test "timeline: a full snapshot loads items, a request item and the open request
     try testing.expectEqualStrings("r_0", timeline.row(3).id);
     try testing.expectEqual(Answer.value, timeline.row(3).detail.request.answer);
     try testing.expectEqualStrings("true", timeline.text(timeline.row(3).detail.request.answer_text));
-    try testing.expectEqual(wire.NoticeLevel.warning, timeline.row(4).detail.notice);
+    try testing.expectEqual(wire.NoticeLevel.warning, timeline.row(4).detail.notice.level);
+    try testing.expectEqual(wire.NoticeCode.notify, timeline.row(4).detail.notice.code);
     try testing.expectEqualStrings("notify", timeline.row(4).title);
     try testing.expectEqual(wire.FileChangeKind.add, timeline.row(5).detail.file_change);
     try testing.expectEqualStrings("+x", timeline.row(5).body);
