@@ -84,8 +84,6 @@ pub fn deinit(connection: *HostConnection) void {
 pub fn wait_ms(connection: *const HostConnection, app: *const App, now: u64) ?u32 {
     if (connection.future != null) return POLL_MS;
     if (app.host_status.state == .retrying) return @intCast(connection.retry_at_ms -| now);
-    // Windows: the host pipe gives the window no handle to wait on, so it polls.
-    if (builtin.os.tag == .windows and online(app)) return POLL_MS;
     return null;
 }
 
@@ -335,8 +333,7 @@ fn spawn(connection: *HostConnection, socket: []const u8) Failure!void {
 }
 
 fn stop(connection: *HostConnection, socket: []const u8) Failure!void {
-    // `peer_pid` has no Windows form (pid_t is a HANDLE there), so the identity check fails.
-    if (builtin.os.tag == .windows) return error.StopFailed;
+    if (builtin.os.tag == .windows) return connection.stop_pipe_host(socket);
     const client = &connection.client;
     const io = client.io;
     const fd = client.socket_handle() orelse return error.StopFailed;
@@ -358,6 +355,24 @@ fn stop(connection: *HostConnection, socket: []const u8) Failure!void {
         try io.sleep(.fromMilliseconds(POLL_MS), .awake);
     }
     return error.StopFailed;
+}
+
+/// Windows: the kernel names the pipe's server process, as `peer_pid` names a socket's peer.
+fn stop_pipe_host(connection: *HostConnection, socket: []const u8) Failure!void {
+    const host_pipe = ymir_client.host_pipe;
+    const client = &connection.client;
+    const pipe = client.pipe orelse return error.StopFailed;
+    const pid = host_pipe.server_pid(pipe) orelse return error.StopFailed;
+    if (pid <= 1 or pid != connection.server_pid) return error.StopFailed;
+    var process = host_pipe.Process.open(pid) orelse return error.StopFailed;
+    defer process.close();
+    // The open handle keeps `pid` from naming a new process; a fresh link must still name it
+    // as the pipe's server, else the host ended and another process may have taken the pid.
+    try client.connect(socket);
+    const fresh = client.pipe orelse return error.StopFailed;
+    if (host_pipe.server_pid(fresh) != pid) return error.StopFailed;
+    client.close_link();
+    if (!process.stop(STOP_TRIES_MAX * POLL_MS)) return error.StopFailed;
 }
 
 /// The test host's side: reads one request, waits `delay_ms`, then answers it with no settings.
