@@ -28,6 +28,7 @@ const ToastShape = @import("toast_shadow.zig").Shape;
 const ShadowPainter = @import("shadow_painter.zig");
 const settings = @import("settings.zig");
 const pacing = @import("pacing.zig");
+const host_pipe = @import("ymir_client").host_pipe;
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -912,16 +913,7 @@ pub const Renderer = struct {
         if (r.expose_pending) {
             if (r.frame_delay(.{}, true)) |delay| timeout = @min(timeout orelse delay, delay);
         }
-        // Without the watch, the loop looks at the handle after each watch interval.
-        var timeout_is_wake = false;
-        if (handles.len == 1) {
-            if (comptime HostWatch.supported) {
-                try r.watch_handle(handles[0]);
-            } else {
-                timeout = @min(timeout orelse WATCH_POLL_MS, WATCH_POLL_MS);
-                timeout_is_wake = true;
-            }
-        }
+        if (handles.len == 1) try r.watch_handle(handles[0]);
         var woke = false;
         var exposed = false;
         var sdl_event: c.SDL_Event = undefined;
@@ -937,7 +929,7 @@ pub const Renderer = struct {
                 r.wait_events += 1;
                 if (try r.take(&sdl_event, &exposed)) woke = true;
             }
-        } else if (timeout_is_wake) woke = true;
+        }
         if (r.event_list.events.items.len > 0 or r.quit_requested) return .input;
         // Preserve an expose across the background floor. A regular frame satisfies it too.
         r.expose_pending = r.expose_pending or (exposed and r.surface == null);
@@ -1146,7 +1138,7 @@ pub const Renderer = struct {
             r.watch = watch;
             break :started watch;
         };
-        watch.handle.store(@intCast(handle), .release);
+        watch.handle.store(@bitCast(handle), .release);
         watch.armed.store(true, .release);
     }
 
@@ -1466,13 +1458,13 @@ fn frect(rect: PixelRect) c.SDL_FRect {
     };
 }
 
-/// Wakes the frame loop when the host socket has bytes or closed: a thread polls the socket
-/// and pushes an SDL event (SDL_PushEvent is safe from any thread). The loop arms it before
-/// each wait and one wake disarms it, so a socket that stays readable does not flood the queue.
-/// It lives on the heap: the thread holds its address until `stop` joins it.
+/// Wakes the frame loop when the host link has bytes or closed: a thread waits on the socket
+/// (`poll`), or on Windows on the pipe (`host_pipe.wait_readable`), and pushes an SDL event
+/// (SDL_PushEvent is safe from any thread). The loop arms it before each wait and one wake
+/// disarms it, so a link that stays readable does not flood the queue. It lives on the heap:
+/// the thread holds its address until `stop` joins it.
 const HostWatch = struct {
-    pub const supported = builtin.os.tag != .windows;
-
+    /// The socket, or the low 32 bits of the pipe handle (`Client.wait_handle`).
     handle: std.atomic.Value(i32) = .init(-1),
     armed: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
@@ -1489,21 +1481,11 @@ const HostWatch = struct {
     /// The thread's loop: it ends when `stop` asks; each pass waits at most WATCH_POLL_MS.
     fn run(watch: *HostWatch) void {
         while (!watch.stopping.load(.acquire)) {
-            const armed = watch.armed.load(.acquire);
-            var fds = [1]std.posix.pollfd{.{
-                .fd = watch.handle.load(.acquire),
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            // Not armed: the loop has not read the last wake yet, so only sleep.
-            const ready = std.posix.poll(
-                if (armed) &fds else fds[0..0],
-                WATCH_POLL_MS,
-            ) catch |err| {
-                log.err("host watch: poll: {t}", .{err});
+            const ready = watch.wait_once() catch |err| {
+                log.err("host watch: wait: {t}", .{err});
                 return;
             };
-            if (ready == 0) continue;
+            if (!ready) continue;
             if (!watch.armed.swap(false, .acq_rel)) continue;
             var wake: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
             wake.type = watch.wake_type;
@@ -1511,7 +1493,35 @@ const HostWatch = struct {
                 log.warn("host watch: SDL_PushEvent: {s}", .{std.mem.span(c.SDL_GetError())});
         }
     }
+
+    /// One wait of at most WATCH_POLL_MS; true when the link has bytes or closed. Not armed:
+    /// the loop has not read the last wake yet, so it only sleeps.
+    fn wait_once(watch: *HostWatch) std.posix.PollError!bool {
+        const armed = watch.armed.load(.acquire);
+        if (builtin.os.tag == .windows) {
+            if (!armed) {
+                Sleep(WATCH_POLL_MS);
+                return false;
+            }
+            const bits: u32 = @bitCast(watch.handle.load(.acquire));
+            const pipe: std.os.windows.HANDLE = @ptrFromInt(bits);
+            // A closed link wakes the loop too: its read gives the close.
+            return host_pipe.wait_readable(pipe, WATCH_POLL_MS) catch |err| switch (err) {
+                error.Closed => true,
+                error.SystemResources => |other| other,
+            };
+        }
+        var fds = [1]std.posix.pollfd{.{
+            .fd = watch.handle.load(.acquire),
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = try std.posix.poll(if (armed) &fds else fds[0..0], WATCH_POLL_MS);
+        return ready > 0;
+    }
 };
+
+extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 
 /// The frame loop of a screen: draw, wait, and draw again only when an event came or a timer
 /// is due. It runs until the window closes, or for `frames_max` frames (a smoke run). A

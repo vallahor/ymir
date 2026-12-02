@@ -377,5 +377,7 @@ test {
     _ = @import("runner/claude_test.zig");
     _ = @import("runner/claude_settings_test.zig");
     _ = @import("runner/backend_driver.zig");
-    _ = @import("runner/backend_integration_test.zig");
+    // These tests start shell scripts and talk over Unix sockets; the backend child refuses
+    // on Windows.
+    if (@import("builtin").os.tag != .windows) _ = @import("runner/backend_integration_test.zig");
 }

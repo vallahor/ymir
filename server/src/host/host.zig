@@ -1597,8 +1597,9 @@ test "runner: provider usage capability is opt-in in the initialize reply" {
     }
 }
 
+/// The client checks this pid against the link's server before it stops a stale host.
 fn process_id() i64 {
-    if (builtin.os.tag == .windows) return 0;
+    if (builtin.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
     return c.getpid();
 }
 

@@ -10,6 +10,7 @@ pub const provider_usage = @import("provider_usage.zig");
 pub const wire = @import("wire.zig");
 pub const client = @import("client.zig");
 pub const discover = @import("discover.zig");
+pub const host_pipe = @import("host_pipe.zig");
 pub const timeline = @import("timeline.zig");
 pub const nets = @import("nets.zig");
 pub const fixture = @import("fixture.zig");
