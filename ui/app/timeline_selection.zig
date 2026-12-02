@@ -424,8 +424,11 @@ pub fn input(
                     if (ctx.match(event, lane, @src()) != .yes) continue;
                     const at = s.hit(ctx, timeline, lane.box, mouse.position, false) orelse
                         continue;
+                    // The press leaves the keyboard cursor alone: a cursor on a long row makes
+                    // the list reveal the row's top, which scrolls the pressed line away and
+                    // ends the drag (src/gui/app_select.odin:438, sel_post: a press sets only
+                    // the selection).
                     const row_i = @backingInt(at.position.row);
-                    cursor.* = row_i;
                     if (mouse.clicks == 2 or mouse.clicks == 3) {
                         const body = timeline.row(row_i).body;
                         const lo, const hi = if (mouse.clicks == 2)
