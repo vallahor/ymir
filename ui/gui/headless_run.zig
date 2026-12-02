@@ -2875,11 +2875,12 @@ pub fn run(
     const exe_len = std.process.executablePath(io, &exe_buffer) catch 0;
     const exe_home = options.environ_map.get("HOME") orelse "";
     app.settings_window.set_executable(exe_buffer[0..exe_len], exe_home);
+    const ephemeral = !(options.real and options.environ_map.get("YMIR_STATE_DIR") != null);
     var persistence = try @import("state_store").Persistence.open(
         gpa,
         io,
         options.environ_map,
-        true,
+        ephemeral,
     );
     defer persistence.close(io);
     var storage_root_dir: ?std.Io.Dir = null;

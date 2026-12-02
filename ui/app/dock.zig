@@ -233,6 +233,13 @@ pub const Tree = struct {
         return tree.find_opt(item) orelse unreachable;
     }
 
+    /// The first leaf of the main window's tree.
+    pub fn first_leaf(tree: *const Tree) Index {
+        var node = tree.root;
+        while (tree.split_of(node)) |s| node = s.first;
+        return node;
+    }
+
     /// Opens `item` into leaf `target` (or activates it when already present).
     pub fn open(tree: *Tree, item: Item, target: Index) Error!void {
         if (tree.find_opt(item) != null) {
