@@ -49,6 +49,9 @@ pub const ASCIINEMA: themes.Preset = .{
         .splitter = hex("#303030"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#6d6d6d"),
+        .line_number_active = hex("#26b0d7"),
+        .line_active_bg = hex("#1b272b"),
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

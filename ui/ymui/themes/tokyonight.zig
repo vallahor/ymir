@@ -49,6 +49,9 @@ pub const TOKYO_MOON: themes.Preset = .{
         .splitter = hex("#323752"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#757a93"),
+        .line_number_active = hex("#82aaff"),
+        .line_active_bg = hex("#384161"),
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

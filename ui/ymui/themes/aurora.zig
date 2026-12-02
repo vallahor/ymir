@@ -50,6 +50,9 @@ pub const AURORA_LIGHT: themes.Preset = .{
         .splitter = hex("#e2e8f0"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#64748b"),
+        .line_number_active = hex("#172033"),
+        .line_active_bg = hex("#e7f0fa"),
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

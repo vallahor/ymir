@@ -49,6 +49,9 @@ pub const MOLOKAI_DARK: themes.Preset = .{
         .splitter = hex("#393939"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#75746f"),
+        .line_number_active = hex("#dc1860"),
+        .line_active_bg = hex("#2a1e24"),
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
@@ -107,6 +110,9 @@ pub const MOLOKAI_LIGHT: themes.Preset = .{
         .splitter = hex("#e4deda"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#767676"),
+        .line_number_active = hex("#e14774"),
+        .line_active_bg = hex("#fceef0"),
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

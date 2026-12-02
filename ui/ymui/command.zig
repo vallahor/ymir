@@ -63,6 +63,12 @@ pub const ColorToken = enum(u8) {
     pane_border,
     /// Unlike none in a Look, clear overrides the lower fill.
     clear,
+    /// Dim line numbers in a code gutter.
+    line_number,
+    /// The cursor or active line number in a code gutter.
+    line_number_active,
+    /// The background fill of the cursor or active line in a code view.
+    line_active_bg,
 };
 
 /// The colors of code. A text with a code role takes the theme's color of the role; its

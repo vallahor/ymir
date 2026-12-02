@@ -49,6 +49,9 @@ pub const TWILIGHT: themes.Preset = .{
         .splitter = hex("#343434"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#828282"),
+        .line_number_active = hex("#cda869"),
+        .line_active_bg = hex("#33302a"),
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

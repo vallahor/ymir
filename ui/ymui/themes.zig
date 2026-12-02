@@ -311,6 +311,9 @@ const BaseColors = struct {
     code: ?Rgba = null,
     border_focus: ?Rgba = null,
     faint_text: ?Rgba = null,
+    line_number: ?Rgba = null,
+    line_number_active: ?Rgba = null,
+    line_active_bg: ?Rgba = null,
 };
 
 /// Fill the chrome roles from each family's palette once, not for each drawn element.
@@ -332,6 +335,9 @@ fn semantic_colors(base: BaseColors) Colors {
             .tab_hover => if (terminal) base.hover else mix(base.surface, base.text, 3),
             .off => if (terminal) base.faint else mix(base.surface, base.text, 56),
             .splitter => if (terminal) base.border else mix(base.surface, base.text, 28),
+            .line_number => base.line_number orelse base.muted,
+            .line_number_active => base.line_number_active orelse base.accent,
+            .line_active_bg => base.line_active_bg orelse base.selection,
             else => @field(base, @tagName(token)),
         };
         colors.set(token, color);
@@ -520,6 +526,9 @@ const TARGINO: Preset = .{
         .strong = hex("#c2adb0"), // zed terminal.bright_foreground
         .faint = hex("#5d595d"), // zed icon.disabled, text.disabled
         .scrim = with_alpha(hex("#121112"), 0xa0),
+        .line_number = hex("#493441"), // nvim LineNr, LineNrAbove, LineNrBelow (init.lua:42-44)
+        .line_number_active = hex("#a1495c"), // nvim CursorLineNr fg (init.lua:45)
+        .line_active_bg = hex("#291c28"), // nvim CursorLine, CursorLineNr bg (init.lua:27,45)
     }),
     .code = code_colors(.{
         .none = .{},
