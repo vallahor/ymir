@@ -638,6 +638,16 @@ fn perform_intent(
                 try silent_command(client, arena, id, op.command_text());
             }
         },
+        .retry_turn => |prompt_row| if (app.current()) |id| {
+            if (prompt_row < app.timeline.row_count()) {
+                const row = app.timeline.row(prompt_row);
+                if (row.kind == .user_message and !row.automatic and
+                    std.mem.trim(u8, row.body, " \t\r\n").len > 0)
+                {
+                    try silent_command(client, arena, id, row.body);
+                }
+            }
+        },
         .queue_action => |action| try queue_link.act(app, client, arena, action),
         .interrupt => try interrupt(app, client, arena),
         .stop_turn => |index| try stop_turn_at(app, client, arena, index),

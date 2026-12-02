@@ -351,6 +351,7 @@ test "ymui buttons: the sizes give the control heights and their side padding" {
     }
 }
 
+// no reference test: ymui framed button geometry (Zig-only kit; commit f705cf4e)
 test "ymui buttons: the geometry of a button with icons in pixels" {
     var probe: Probe(Pair) = try .init(pixels, .{});
     defer probe.deinit();

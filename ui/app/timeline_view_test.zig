@@ -2490,3 +2490,134 @@ test "timeline rail: a click on the first strip brings the first prompt to the t
     const y = try std.fmt.parseFloat(f32, parts.next().?);
     try testing.expect(y < 60);
 }
+
+// no reference test: git grep -n -i retry a0301b53d -- src/gui (no failed-turn retry; user 12-02)
+test "failed turn retry: shown only on a failed last turn and clicking requests its prompt row" {
+    // 1. Failed last turn: Retry shows without hover, stays next to actions on hover, and fires.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":2,"session":{"id":"s","status":"idle","last_seq":2},
+            \\"turn":{"id":"t1","status":"failed"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"at":"2025-10-29T14:03:22Z","data":{"text":"fix the parser"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+            \\"at":"2025-10-29T14:04:25Z",
+            \\"data":{"text":"","x-ymir/error":"500 Internal Server Error"}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expect(f.ctx.find_tag("retry_turn") != null);
+        try testing.expect(f.ctx.find_tag("copy_message") == null);
+
+        // Hovering the error row shows Copy and Copy-turn-MD next to Retry.
+        const layout = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+        const err_center = try label_center(&layout, "500 Internal Server Error");
+        try f.renderer.push(.{ .motion = .{ .position = err_center } });
+        _ = try f.record();
+        try testing.expect(f.ctx.find_tag("retry_turn") != null);
+        try testing.expect(f.ctx.find_tag("copy_message") != null);
+
+        // Clicking Retry consumes the prompt row index (0) once.
+        try f.renderer.click_tag(f.ctx, "retry_turn");
+        _ = try f.record();
+        try testing.expectEqual(@as(?u32, 0), f.view.take_retry_row());
+        try testing.expectEqual(@as(?u32, null), f.view.take_retry_row());
+    }
+
+    // 2. Normal completed turn: no Retry.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":2,"session":{"id":"s","status":"idle","last_seq":2},
+            \\"turn":{"id":"t1","status":"completed"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"fix the parser"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"completed",
+            \\"data":{"text":"Done."}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+
+    // 3. Stopped turn (both runner notice form and headless aborted form): no Retry.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":3,"session":{"id":"s","status":"interrupted","last_seq":3},
+            \\"turn":{"id":"t1","status":"interrupted"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"go on"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"completed",
+            \\"data":{"text":"Partial"}},
+            \\{"id":"n1","turn":"t1","kind":"notice","status":"completed",
+            \\"data":{"level":"info","code":"notify","text":"Interrupted"}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":2,"session":{"id":"s","status":"idle","last_seq":2},
+            \\"turn":{"id":"t1","status":"completed"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"go on"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+            \\"data":{"text":"Partial","x-ymir/error":"Interrupted"}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+
+    // 4. Earlier failed turn followed by a newer turn: no Retry on the older failed turn.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":4,"session":{"id":"s","status":"idle","last_seq":4},
+            \\"turn":{"id":"t2","status":"completed"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"fix the parser"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+            \\"data":{"text":"","x-ymir/error":"500 Internal Server Error"}},
+            \\{"id":"u2","turn":"t2","kind":"user_message","status":"completed",
+            \\"data":{"text":"fix the parser"}},
+            \\{"id":"a2","turn":"t2","kind":"agent_message","status":"completed",
+            \\"data":{"text":"Fixed."}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+
+    // 5. While a turn is running: no Retry.
+    {
+        var f = try MarkdownFrame.init("");
+        defer f.deinit();
+        const arena = f.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":2,"session":{"id":"s","status":"running","last_seq":2},
+            \\"turn":{"id":"t1","status":"running"},"items":[
+            \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+            \\"data":{"text":"fix the parser"}},
+            \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+            \\"data":{"text":"","x-ymir/error":"500 Internal Server Error"}}]}
+        , .{ .ignore_unknown_fields = true });
+        try f.timeline.load(arena, snapshot);
+        _ = try f.record();
+        try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
+    }
+}
