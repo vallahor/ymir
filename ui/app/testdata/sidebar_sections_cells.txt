@@ -1,5 +1,5 @@
 frame cell 150x24
-rectangle 0,0 150x24 color=background radius=none tag=app
+rectangle 0,0 150x24 color=tab_bar radius=none tag=app
 scissor_start 58.5,0 32x1
 text 59.5,0 30x1 role=ui color=strong "Add a frame capture to the GUI"
 scissor_end 0,0 0x0
