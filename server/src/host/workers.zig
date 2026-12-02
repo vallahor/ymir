@@ -971,11 +971,11 @@ pub fn serve_set_model(
         };
         if (!known) continue;
         const arena = h.arena.allocator();
-        const why = scheduler.change_model(arena, cleanup_module.PERSON, session, change) catch |err|
-            {
-                std.log.warn("workers: the model of run {s} did not change: {t}", .{ session, err });
-                return host.reply_error(h, ref, id, .internal, "the worker did not change");
-            };
+        const person = cleanup_module.PERSON;
+        const why = scheduler.change_model(arena, person, session, change) catch |err| {
+            std.log.warn("workers: the model of run {s} did not change: {t}", .{ session, err });
+            return host.reply_error(h, ref, id, .internal, "the worker did not change");
+        };
         if (why.len > 0) return host.reply_error(h, ref, id, .conflict, why);
         return host.reply_raw(h, ref, id, .result, "{}");
     }

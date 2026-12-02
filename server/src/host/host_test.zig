@@ -3729,7 +3729,8 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         "workers/set_model",
         "{\"session\":\"yw_none\",\"model\":\"a/b\"}",
     );
-    try testing.expect(std.mem.find(u8, nobody, "\"message\":\"no worker \\\"yw_none\\\"\"") != null);
+    const no_worker = "\"message\":\"no worker \\\"yw_none\\\"\"";
+    try testing.expect(std.mem.find(u8, nobody, no_worker) != null);
     try testing.expect(std.mem.find(u8, nobody, "\"kind\":\"not_found\"") != null);
 
     // Cancel: it ends, and the event says so.
