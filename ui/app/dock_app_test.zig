@@ -822,11 +822,10 @@ test "dock strip: each panel draws as the Diff tab does: icon, label and × at t
     try std.testing.expectEqual(sizes.tab_height, diff_tab.height);
 }
 
-// reference: src/gui/app_tabs.odin:291 (an active flat tab takes tab_active, an idle tab no
-// fill); src/gui/app_tabs.odin:28-30 and :542-544 (the pill: TAB_PILL_TOP 2 below the tab top,
-// TAB_PILL_H 25, TAB_PILL_R 5). The rounded corners are the user decision of 12-02: the
-// reference flat tab is square (radius {} at :291).
-test "dock strip: the active tab is a rounded tab_active pill, an inactive tab has no box" {
+// reference: src/gui/app_tabs.odin:285 (the active tab runs TAB_STRIP_H - TAB_TOP down to the
+// strip bottom) and :288 (panel_color fill, rounded top corners, square bottom; an idle tab
+// no fill).
+test "dock strip: the active tab is a notebook tab down to the strip bottom, an idle one no box" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ui.Context.create(gpa, .{});
@@ -838,17 +837,26 @@ test "dock strip: the active tab is a rounded tab_active pill, an inactive tab h
     _ = try t.settle(ctx, &app);
     const recorded = t.recorded();
     const sizes = @import("diff_view.zig").Sizes.of(&ctx.metrics);
-    try std.testing.expectEqual(2, sizes.hover_top);
-    try std.testing.expectEqual(25, sizes.hover_height);
-    try std.testing.expectEqual(5, ctx.metrics.radius(.inner));
+    try std.testing.expectEqual(30, sizes.tab_height);
+    try std.testing.expectEqual(32, sizes.strip);
     // Main, a dock stack's tab, a single panel's tab and the views card's Diff tab.
-    for ([_][]const u8{ "main_tab", "dock_tab_chat", "dock_tab_plan", "panel_tab" }) |tag| {
+    const tags = [_][]const u8{ "main_tab", "dock_tab_chat", "dock_tab_plan", "panel_tab" };
+    const strips = [_][]const u8{ "center_tabs", "dock_tabs", "dock_tabs", "panel_tabs" };
+    for (tags, strips) |tag, strip_tag| {
         const tab = try box(ctx, tag);
-        const pill = try drawn(recorded, "rectangle", "color=tab_active radius=inner", tab);
-        try std.testing.expectEqual(tab.x, pill.x);
-        try std.testing.expectEqual(tab.width, pill.width);
-        try std.testing.expectEqual(tab.y + sizes.hover_top, pill.y);
-        try std.testing.expectEqual(sizes.hover_height, pill.height);
+        const part = try std.mem.concat(gpa, u8, &.{ "color=tab_active radius=round tag=", tag });
+        defer gpa.free(part);
+        const fill = try drawn(recorded, "rectangle", part, null);
+        try std.testing.expectEqual(tab, fill);
+        try std.testing.expectEqual(sizes.tab_height, fill.height);
+        // The bottom edge is the strip bottom: the content pane starts there.
+        const strip = try drawn(recorded, "rectangle", strip_tag, .{
+            .x = fill.x - 2000,
+            .y = fill.y - 2,
+            .width = 4000,
+            .height = sizes.strip,
+        });
+        try std.testing.expectEqual(strip.y + strip.height, fill.y + fill.height);
     }
     for ([_][]const u8{ "dock_tab_nets", "dock_tab_terminal" }) |tag| {
         const tab = try box(ctx, tag);
