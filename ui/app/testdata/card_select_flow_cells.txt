@@ -38,10 +38,6 @@ rectangle 28,1 74x1 color=background radius=none tag=center_tabs
 rectangle 28,1 6x1 color=surface radius=round tag=main_tab
 text 29,1 4x1 role=small color=text "Main"
 text 35,1 1x1 role=ui color=muted "+" icon=plus
-scissor_start 30,2 70x6
-text 30,2 7x1 role=ui color=faint "request"
-text 38,2 13x1 role=ui color=muted "Pick a branch"
-scissor_end 0,0 0x0
 rectangle 28,8 74x7 color=surface radius=card tag=card
 scissor_start 29,9 72x5
 text 29,9 10x1 role=bold color=warning "Choose one"
