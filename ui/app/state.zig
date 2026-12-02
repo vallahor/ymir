@@ -905,7 +905,7 @@ fn read_layout(object: ObjectMap, layout: *Layout) void {
 
 /// The trees of a "dock" object of DOCK_VERSION; another version, a name that is not of
 /// `dock.LAYOUT_NAMES` and a tree that is not whole give no tree.
-fn read_docks(object: ObjectMap) Docks {
+pub fn read_docks(object: ObjectMap) Docks {
     var docks: Docks = .{};
     const version = whole(object.get("version") orelse return docks) orelse return docks;
     if (version < DOCK_VERSION_FIRST or version > DOCK_VERSION) return docks;
@@ -1150,7 +1150,7 @@ fn write_state(
 }
 
 /// A state with no dock tree leaves the "dock" object out.
-fn docks_kept(docks: *const Docks) bool {
+pub fn docks_kept(docks: *const Docks) bool {
     if (docks.last != null) return true;
     for (docks.saved) |saved| {
         if (saved != null) return true;
@@ -1158,7 +1158,7 @@ fn docks_kept(docks: *const Docks) bool {
     return false;
 }
 
-fn write_docks(w: *std.json.Stringify, docks: *const Docks) std.Io.Writer.Error!void {
+pub fn write_docks(w: *std.json.Stringify, docks: *const Docks) std.Io.Writer.Error!void {
     try w.beginObject();
     try w.objectField("version");
     try w.write(DOCK_VERSION);
