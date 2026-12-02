@@ -395,6 +395,57 @@ pub fn place(
     return placed;
 }
 
+/// Where a dragged tab lands on a leaf: the center joins its stack, an edge splits it.
+pub const Drop = enum(u8) { center, left, right, top, bottom };
+
+/// The five drop hints over `rect`, a cross at its center: a hint is a square of 32 logical
+/// pixels (3 cells), 4 pixels apart.
+pub fn drop_hints(frame_metrics: *const Metrics, rect: Rect) std.EnumArray(Drop, Rect) {
+    const pixels = frame_metrics.unit == .pixel;
+    const scale = frame_metrics.line / PIXEL_LINE;
+    const hint: f32 = if (pixels) 32 * scale else 3;
+    const gap: f32 = if (pixels) 4 * scale else 0;
+    const mid = rect.center();
+    const step = hint + gap;
+    var hints: std.EnumArray(Drop, Rect) = undefined;
+    for (std.enums.values(Drop)) |drop| {
+        const dx: f32, const dy: f32 = switch (drop) {
+            .center => .{ 0, 0 },
+            .left => .{ -step, 0 },
+            .right => .{ step, 0 },
+            .top => .{ 0, -step },
+            .bottom => .{ 0, step },
+        };
+        hints.set(drop, .{
+            .x = mid.x + dx - hint / 2,
+            .y = mid.y + dy - hint / 2,
+            .width = hint,
+            .height = hint,
+        });
+    }
+    return hints;
+}
+
+/// The part of `rect` that a dropped tab takes: all of it for the center, else the half on
+/// the side of the drop.
+pub fn drop_area(rect: Rect, drop: Drop) Rect {
+    var area = rect;
+    switch (drop) {
+        .center => {},
+        .left => area.width = rect.width / 2,
+        .right => {
+            area.width = rect.width / 2;
+            area.x = rect.x + rect.width - area.width;
+        },
+        .top => area.height = rect.height / 2,
+        .bottom => {
+            area.height = rect.height / 2;
+            area.y = rect.y + rect.height - area.height;
+        },
+    }
+    return area;
+}
+
 /// Opens the frame: a column on the canvas with the gap around it. `frame_end` closes it.
 pub fn frame_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
     _ = try ymui.column_begin(ctx, src, .{

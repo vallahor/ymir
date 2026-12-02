@@ -326,6 +326,12 @@ pub const App = struct {
     panels: frame_layout.Panels = .{},
     /// Where each panel docks: the tree that the cards row draws.
     dock: dock_file.Tree = .default,
+    /// The areas of the tree's nodes in the last frame: the drop targets of a dragged tab.
+    dock_placed: frame_layout.Placed = .{},
+    /// The handle that drags each panel (a tab, or the sidebar's top edge), by its id.
+    dock_handles: std.EnumArray(dock_file.Item, ymui.Id) = .initFill(.none),
+    /// The sidebar card's top edge, which drags the sidebar panel.
+    dock_edge: ymui.Id = .none,
     /// The project folder's name for the breadcrumb.
     project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
     project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
@@ -2903,7 +2909,8 @@ pub const App = struct {
             frame_metrics.size,
             app.panel_maxed,
         );
-        const chat = placed.item_rect(&app.dock, .chat, 0);
+        app.dock_placed = placed;
+        const chat = placed.item_rect(&app.dock, .chat, diff_view.Sizes.of(frame_metrics).strip);
         const cards_height = chat.height;
         const pixels = frame_metrics.unit == .pixel;
         const cell_tab = !pixels and cards_height > 1;
@@ -3000,6 +3007,7 @@ pub const App = struct {
             .above = above,
             .card_row = card_row,
         } });
+        try app.dock_drop(ctx);
         frame_layout.cards_end(ctx);
         // Typing changed the composer's lines after its height was chosen: this frame has the
         // old height. reference: src/gui/app_center.odin:343-348
@@ -3531,6 +3539,15 @@ pub const App = struct {
         defer ctx.zone_end(zone);
         try frame_layout.card_begin(ctx, @src(), .sidebar, rect.width);
         if (ctx.metrics.unit == .pixel) {
+            // The empty edge above the search row drags the sidebar panel.
+            const space = ctx.metrics.space(.md) + ctx.metrics.space(.sm);
+            app.dock_edge = try ctx.make_id(@src(), .none);
+            _ = ymui.drag.source(ctx, @src(), .{ .id = app.dock_edge, .box = .{
+                .x = rect.x,
+                .y = rect.y,
+                .width = rect.width,
+                .height = sizes.gap + @as(f32, @floatFromInt(space)),
+            } }, .tab, .both);
             _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.gap } });
             ymui.box_end(ctx);
             try frame_layout.body_begin(ctx, @src());
@@ -3613,8 +3630,20 @@ pub const App = struct {
         node: dock_file.Index,
         args: DockDraw,
     ) Error!void {
-        const item = app.dock.leaf(node).?.shown();
-        const rect = placed.item_rect(&app.dock, item, 0);
+        const stack = app.dock.leaf(node).?;
+        const item = stack.shown();
+        const strip = diff_view.Sizes.of(&ctx.metrics).strip;
+        const rect = placed.item_rect(&app.dock, item, strip);
+        const tabs_shown = stack.len > 1;
+        if (tabs_shown) {
+            const area = placed.rects[@backingInt(node)];
+            _ = try ymui.column_begin(ctx, @src(), .{
+                .width = .{ .fixed = area.width },
+                .height = .{ .fixed = area.height },
+            });
+            try app.draw_dock_strip(ctx, node, strip);
+        }
+        defer if (tabs_shown) ymui.column_end(ctx);
         switch (item) {
             .sidebar => try app.draw_sidebar_card(ctx, rect, args.sizes),
             .chat => {
@@ -3623,6 +3652,168 @@ pub const App = struct {
                 try app.draw_center(ctx, center);
             },
             .views => try app.draw_views_card(ctx, rect.width),
+        }
+    }
+
+    /// The tabs of a stack of more than one panel: a click shows one, a drag moves it.
+    fn draw_dock_strip(app: *App, ctx: *Context, node: dock_file.Index, height: f32) Error!void {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "dock_tabs",
+            .width = .grow,
+            .height = .{ .fixed = height },
+            .align_y = .center,
+            .gap = .xs,
+            .padding_x = .xs,
+        });
+        defer ymui.row_end(ctx);
+        const stack = app.dock.leaf(node).?;
+        var picked: ?u8 = null;
+        for (stack.slice(), 0..) |item, slot| {
+            const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
+            app.dock_handles.set(item, id);
+            const active = slot == stack.active;
+            try ymui.element.box_open(ctx, id, .{
+                .tag = switch (item) {
+                    inline else => |each| "dock_tab_" ++ @tagName(each),
+                },
+                .padding_x = .sm,
+                .height = .grow,
+                .align_y = .center,
+                .fill = if (active) .surface else .none,
+                .radius = .round,
+            });
+            const label = switch (item) {
+                .sidebar => "Sidebar",
+                .chat => "Chat",
+                .views => "Views",
+            };
+            _ = try ymui.label(ctx, @src(), label, .{
+                .role = .small,
+                .color = if (active) .text else .muted,
+                .wrap = .none,
+            });
+            ymui.box_end(ctx);
+            const target = ctx.target_of(id) orelse continue;
+            if (ymui.drag.source(ctx, @src(), target, .tab, .both)) picked = @intCast(slot);
+        }
+        if (picked) |slot| {
+            stack.active = slot;
+            ctx.refresh(@src());
+        }
+    }
+
+    /// The panel that the drag handle `owner` moves.
+    fn dock_item(app: *const App, owner: ymui.Id) ?dock_file.Item {
+        if (owner == .none) return null;
+        if (owner == app.diff.dock_main) return .chat;
+        if (owner == app.diff.dock_views) return .views;
+        if (owner == app.dock_edge) return .sidebar;
+        for (std.enums.values(dock_file.Item)) |item| {
+            if (app.dock_handles.get(item) == owner) return item;
+        }
+        return null;
+    }
+
+    const DockDrop = struct {
+        drop: frame_layout.Drop,
+        /// The stack slot of a join.
+        slot: u32,
+        /// The part of the leaf the panel takes.
+        area: ymui.metrics.Rect,
+    };
+
+    const DockHover = struct {
+        leaf: dock_file.Index,
+        drop: ?DockDrop = null,
+    };
+
+    /// The leaf under `point` and the drop there: a hint of the cross, or a slot of the stack's
+    /// tabs. The dragged panel's own single leaf takes no drop.
+    fn dock_hover(
+        app: *App,
+        ctx: *Context,
+        item: dock_file.Item,
+        point: ymui.event.Point,
+    ) ?DockHover {
+        const placed = &app.dock_placed;
+        const strip = diff_view.Sizes.of(&ctx.metrics).strip;
+        for (0..dock_file.NODES_MAX) |number| {
+            const index: dock_file.Index = .at(@intCast(number));
+            const stack = app.dock.leaf(index) orelse continue;
+            const area = placed.rects[number];
+            if (!placed.shown[number] or !area.contains(point)) continue;
+            if (stack.len == 1 and stack.items[0] == item) return null;
+            var hover: DockHover = .{ .leaf = index };
+            if (stack.len > 1 and point.y < area.y + strip) {
+                var slot: u32 = 0;
+                for (stack.slice()) |each| {
+                    const tab = ctx.box_of(app.dock_handles.get(each)) orelse break;
+                    if (point.x < tab.center().x) break;
+                    slot += 1;
+                }
+                var row = area;
+                row.height = strip;
+                hover.drop = .{ .drop = .center, .slot = slot, .area = row };
+                return hover;
+            }
+            const hints = frame_layout.drop_hints(&ctx.metrics, area);
+            for (std.enums.values(frame_layout.Drop)) |drop| {
+                if (!hints.get(drop).contains(point)) continue;
+                hover.drop = .{
+                    .drop = drop,
+                    .slot = stack.len,
+                    .area = frame_layout.drop_area(area, drop),
+                };
+            }
+            return hover;
+        }
+        return null;
+    }
+
+    /// A tab dragged over a leaf shows the drop hints there; its release docks the panel.
+    fn dock_drop(app: *App, ctx: *Context) Error!void {
+        const drag = ctx.drag;
+        if (drag.name != .tab) return;
+        if (drag.phase != .moving and drag.phase != .released) return;
+        const item = app.dock_item(drag.owner) orelse return;
+        const hover = app.dock_hover(ctx, item, drag.position) orelse return;
+        if (drag.phase == .released) {
+            const drop = hover.drop orelse return;
+            ctx.drag = .{};
+            ctx.refresh(@src());
+            const result = switch (drop.drop) {
+                .center => app.dock.move(item, hover.leaf, drop.slot),
+                .left => app.dock.split(item, hover.leaf, .left),
+                .right => app.dock.split(item, hover.leaf, .right),
+                .top => app.dock.split(item, hover.leaf, .top),
+                .bottom => app.dock.split(item, hover.leaf, .bottom),
+            };
+            result catch |err| switch (err) {
+                error.Unchanged => {},
+                error.NotLeaf, error.NotEmpty, error.Last => {
+                    std.log.warn("The dock drop failed: {t}", .{err});
+                },
+            };
+            return;
+        }
+        if (hover.drop) |drop| try ymui.drag.preview(ctx, @src(), drop.area, .{
+            .tag = "dock_target",
+            .fill = .selection,
+            .radius = .round,
+        });
+        const area = app.dock_placed.rects[@backingInt(hover.leaf)];
+        const hints = frame_layout.drop_hints(&ctx.metrics, area);
+        for (std.enums.values(frame_layout.Drop)) |each| {
+            const lit = if (hover.drop) |drop| drop.drop == each else false;
+            try ymui.drag.preview(ctx, @src(), hints.get(each), .{
+                .key = .{ .number = @backingInt(each) },
+                .tag = switch (each) {
+                    inline else => |name| "dock_hint_" ++ @tagName(name),
+                },
+                .fill = if (lit) .accent else .raised,
+                .border = .thin,
+                .radius = .round,
+            });
         }
     }
 
