@@ -648,9 +648,20 @@ pub const Exit = struct {
 
 /// Separates the "Command exited with code N" line from a bash output.
 /// reference: src/gui/app_tools.odin:73-86 (exit_code)
+/// The guide line that the runner appends for the model at the end of a result
+/// (server/src/agent/guide.zig PREFIX).
+const GUIDE_MARK = "[ymir guide] ";
+
+/// `output` without the model's guide at its end: the user reads the tool's own output.
+pub fn without_guide(output: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, output, GUIDE_MARK)) return "";
+    const at = std.mem.find(u8, output, "\n" ++ GUIDE_MARK) orelse return output;
+    return output[0..at];
+}
+
 pub fn exit_code(output: []const u8) Exit {
     const mark = "Command exited with code ";
-    const text = std.mem.trimEnd(u8, output, "\n ");
+    const text = std.mem.trimEnd(u8, without_guide(output), "\n ");
     const k = std.mem.findLast(u8, text, mark) orelse return .{ .body = output, .code = null };
     if (k > 0 and text[k - 1] != '\n') return .{ .body = output, .code = null };
     const digits = text[k + mark.len ..];
@@ -862,7 +873,7 @@ pub fn parse_ansi_plain_opts(
     raw: []const u8,
     expand_tabs: bool,
 ) std.mem.Allocator.Error!PlainOutput {
-    var body = raw;
+    var body = without_guide(raw);
     var code: ?u32 = null;
     if (std.mem.eql(u8, tool_name, "bash")) {
         const parsed = exit_code(body);

@@ -5981,7 +5981,12 @@ fn draw_line(
                     ymui.anim_step(ctx, @src())
                 else
                     null;
-                try shimmer_label(ctx, verb_caption, step);
+                // A shell call that failed with no exit line did not run: "Listed" or "Ran"
+                // would read as done.
+                const shell_call = verb == .bash or verb == .shell_list;
+                const not_run = failed and shell_call and
+                    tool_row.exit_code(row.body).code == null;
+                try shimmer_label(ctx, if (not_run) "Failed to run" else verb_caption, step);
                 // A shell read shows its file as a read does (app_tools.odin:568-575).
                 const shell = if (verb == .bash or verb == .shell_list)
                     tool_row.bash_kind(row.subject)
