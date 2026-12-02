@@ -968,6 +968,7 @@ fn app_loop(
                 if (schedule.input) .input else .deadline;
             @import("session_path.zig").find(app, renderer.io, .{ .project = folder });
             app.composer.dialog_open = renderer.file_dialog_open or renderer.folder_dialog_open;
+            app.wall_ms = std.Io.Timestamp.now(renderer.io, .real).toMilliseconds();
             const frame = try renderer.draw(ctx, app, loop.report, reason);
             const image_opened = @import("composer_image.zig").open(app, renderer);
             if (app.take_folder_picker()) {

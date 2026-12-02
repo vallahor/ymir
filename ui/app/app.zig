@@ -412,6 +412,9 @@ pub const App = struct {
     agent_exited: bool = false,
     /// Monotonic view clock (ms) for strict MRU timestamps in `views`.
     view_clock_ms: u64 = 0,
+    /// The wall clock in Unix milliseconds, set before each frame; 0: unknown. A worker's
+    /// `ended_ms` is wall time, so its cleanup can count the time the app was closed.
+    wall_ms: i64 = 0,
     /// Most recently closed session id (for Undo/reopen).
     last_closed: ?session_views.Id = null,
     /// Configured automatic skills for this project, injected once the session catalog loads.
@@ -845,8 +848,16 @@ pub const App = struct {
                 continue;
             }
             const tab = app.workers.find_tab(@fromBackingInt(@as(u16, @intCast(worker))));
-            if (tab == null and app.workers.meta[worker].ended_ms == 0) continue;
-            app.workers.schedule_cleanup(worker, ctx.now_ms +| delay, false);
+            const ended_ms = app.workers.meta[worker].ended_ms;
+            if (tab == null and ended_ms == 0) continue;
+            // With no tab the delay counts from the recorded end, also across a restart.
+            var wait_ms: u64 = delay;
+            if (tab == null and app.wall_ms > 0) {
+                const due_ms = ended_ms +| @as(i64, @intCast(delay));
+                const left_ms = due_ms - app.wall_ms;
+                wait_ms = @intCast(std.math.clamp(left_ms, 0, @as(i64, @intCast(delay))));
+            }
+            app.workers.schedule_cleanup(worker, ctx.now_ms +| wait_ms, false);
             const at = app.workers.cleanup_at[worker].?;
             if (ctx.now_ms < at) {
                 ctx.wake_at(at, @src());

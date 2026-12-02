@@ -435,6 +435,12 @@ fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8) Err
     try app.worker_timeline.load(arena, snapshot);
     app.worker_view.reset();
     app.set_worker_load(id, .ready);
+    // A run's session/read finds no session; its own title names it until a live title.
+    const worker = app.workers.find(id) orelse return;
+    const named = app.workers.identities[@backingInt(worker)].name_len != null;
+    if (!named and snapshot.session.title.len > 0) {
+        app.workers.set_name(worker, snapshot.session.title);
+    }
 }
 
 /// An event of the worker on screen goes into its own timeline. A gap reads it again.
