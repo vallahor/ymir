@@ -1124,7 +1124,9 @@ fn app_loop(
             timeout_ms = @min(timeout_ms orelse delay, delay);
         }
         if (loop.report) |report| try report.wait(timeout_ms);
-        const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
+        // A live edge drag draws its frames from inside this wait.
+        var live: gui.window.LiveResize(App) = .{ .renderer = renderer, .ctx = ctx, .screen = app };
+        const wake = try live.wait(timeout_ms, handles[0..handle_count]);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
         if (wake == .input) schedule.input = true;
     }
