@@ -157,7 +157,18 @@ test "settings window: gear replaces the center column and keeps each region ins
         if (metrics.size.width == WIDE.size.width) try s.on_screen("sidebar");
         if (s.has("sidebar")) try testing.expect(root.x > 0);
         // The card rows are taller than the narrow window: the Thinking row is below the fold.
+        // The reference notes of the General rows (src/i18n/i18n.odin:1962) are long: in the
+        // wide window, the rows scroll until the Thinking row shows inside the window.
         if (metrics.size.height == WIDE.size.height) {
+            for (0..NAV_WHEELS_MAX) |_| {
+                const box = try s.rect("thinking");
+                if (box.y + box.height <= metrics.size.height) break;
+                try s.renderer.push(.{ .wheel = .{
+                    .position = (try s.rect("settings_rows")).center(),
+                    .delta = .{ .x = 0, .y = 1 },
+                } });
+                try s.settle();
+            }
             try s.on_screen("thinking");
             try testing.expect(s.shows("Thinking level"));
         } else try testing.expect(s.has("thinking"));
@@ -351,8 +362,9 @@ test "settings window: search lands on security and worker fields in their actua
     defer s.deinit();
     const destinations = .{
         .{ "Approval mode", "Security", "mode" },
-        .{ "Enable sandbox", "Security", "sandbox" },
-        .{ "Sandbox network access", "Security", "sandbox_net" },
+        // src/i18n/i18n.odin:1862 and :1864 (set_sandbox, set_sandbox_net)
+        .{ "OS sandbox for bash", "Security", "sandbox" },
+        .{ "Sandbox network", "Security", "sandbox_net" },
         .{ "Review risky changes", "Workers", "review_risky" },
     };
     inline for (destinations) |place| {
@@ -366,61 +378,95 @@ test "settings window: search lands on security and worker fields in their actua
     }
 }
 
-test "settings window: About shows the bundled GUI component licenses" {
+// reference: src/gui/app_settings_nav.odin:504-527 (settings_about): the build row, the state
+// row with Show in Finder, the licences as "name · licence" rows, then the grammar sections.
+// The component names are this build's own (THIRD_PARTY.md); the reference has no list line.
+test "settings window: About shows the build, the state folder and the licenses" {
     const expected = [_][]const u8{
-        "Clay: Zlib",
-        "SDL3: Zlib",
-        "stb_truetype: MIT or public domain",
-        "Source Sans 3: OFL-1.1",
-        "Source Code Pro: OFL-1.1",
-        "Lucide icons: ISC",
-        "Feather subset: MIT",
-        "Octicons: MIT",
-        "JetBrains icons: Apache-2.0 and MIT",
-        "Catppuccin palette: MIT",
-        "Rosé Pine palette: MIT",
-        "Nord palette: MIT",
-        "Dracula palette: MIT",
-        "Kanagawa palette: MIT",
-        "Everforest palette: MIT",
-        "One Dark palette: MIT",
-        "Solarized palette: MIT",
-        "GitHub palette: MIT",
-        "Tokyo Night palette: Apache-2.0",
-        "Gruvbox palette: MIT",
+        "Clay · Zlib",
+        "SDL3 · Zlib",
+        "stb_truetype · MIT or public domain",
+        "Source Sans 3 · OFL-1.1",
+        "Source Code Pro · OFL-1.1",
+        "Lucide icons · ISC",
+        "Feather subset · MIT",
+        "Octicons · MIT",
+        "JetBrains icons · Apache-2.0 and MIT",
+        "Catppuccin palette · MIT",
+        "Rosé Pine palette · MIT",
+        "Nord palette · MIT",
+        "Dracula palette · MIT",
+        "Kanagawa palette · MIT",
+        "Everforest palette · MIT",
+        "One Dark palette · MIT",
+        "Solarized palette · MIT",
+        "GitHub palette · MIT",
+        "Tokyo Night palette · Apache-2.0",
+        "Gruvbox palette · MIT",
     };
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
+    s.app.settings_window.about = .{
+        .exe_path = "/Users/alice/bin/ymir",
+        .version = "0.2.0",
+        .state_dir = "/Users/alice/.ymir",
+        .home_dir = "/Users/alice",
+    };
     for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
         try s.settle();
         try testing.expect(!s.has("about_credits"));
         try s.nav("about");
         try testing.expect(s.shows("\"About\" tag=settings_page"));
-        try testing.expect(s.shows("\"Component licenses\""));
-        try testing.expect(!s.has("settings_rows"));
+        try testing.expect(!s.shows("Component licenses"));
+        try testing.expect(s.shows("~/bin/ymir · 0.2.0 · "));
+        try testing.expect(s.shows("\"Settings and state\""));
         try testing.expect(!s.has("thinking"));
-        const bounds = try s.rect("about_credits");
-        // Read each actual text command within the scroll clip. Advance only by whole rows.
+        // The narrow frame cuts the state row's second line and its button at the clip's bottom.
+        if (std.meta.eql(metrics, WIDE)) {
+            try testing.expect(s.shows("\"~/.ymir\""));
+            try s.click("about_reveal_state");
+            try testing.expect(s.app.settings_window.take_reveal_state());
+            try testing.expect(!s.app.settings_window.take_reveal_state());
+        }
+        const bounds = try s.rect("settings_rows");
+        // Each credit shows whole inside the page's scroll clip at some wheel step; the rows
+        // out of the clip are cut by it.
         var seen: [expected.len]bool = @splat(false);
-        for (0..expected.len) |_| {
+        var licenses_seen = false;
+        // The page has the build, state and section rows above the credits: more wheel steps.
+        for (0..4 * expected.len) |_| {
             for ([_][]const u8{
                 "settings_header", "settings_search", "settings_close", "settings_nav",
-                "settings_page",   "about",           "about_credits",  "settings_content",
+                "settings_page",   "about",           "settings_rows",  "settings_content",
             }) |tag| try s.on_screen(tag);
+            if (s.shows("\"Licenses\"")) licenses_seen = true;
+            // The text lines whole inside the clip, joined with spaces: the narrow frame wraps
+            // the longer credits on two lines.
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(gpa);
             for (s.ctx.commands.items) |cmd| {
                 if (cmd.kind != .text) continue;
+                const box = cmd.box;
+                if (box.width <= 0 or box.height <= 0) continue;
+                if (box.x < bounds.x or box.y < bounds.y) continue;
+                if (box.x + box.width > bounds.x + bounds.width) continue;
+                if (box.y + box.height > bounds.y + bounds.height) continue;
                 const span = cmd.kind.text.text;
-                const bytes = s.ctx.text.items[span.start..][0..span.len];
-                for (expected, &seen) |credit, *visible| {
-                    if (!std.mem.eql(u8, credit, bytes)) continue;
-                    const box = cmd.box;
-                    try testing.expect(box.width > 0 and box.height > 0);
-                    try testing.expect(box.x >= bounds.x and box.y >= bounds.y);
-                    try testing.expect(box.x + box.width <= bounds.x + bounds.width);
-                    try testing.expect(box.y + box.height <= bounds.y + bounds.height);
-                    visible.* = true;
+                try joined.appendSlice(gpa, s.ctx.text.items[span.start..][0..span.len]);
+                try joined.append(gpa, '\n');
+            }
+            for (expected, &seen) |credit, *visible| {
+                var lines = std.mem.splitScalar(u8, joined.items, '\n');
+                while (lines.next()) |line| {
+                    if (std.mem.eql(u8, credit, line)) visible.* = true;
+                    const rest = lines.rest();
+                    const next = rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len];
+                    if (credit.len == line.len + 1 + next.len and
+                        std.mem.startsWith(u8, credit, line) and
+                        credit[line.len] == ' ' and
+                        std.mem.endsWith(u8, credit, next)) visible.* = true;
                 }
             }
             if (std.mem.allEqual(bool, &seen, true)) break;
@@ -431,6 +477,25 @@ test "settings window: About shows the bundled GUI component licenses" {
             try s.settle();
         }
         try testing.expect(std.mem.allEqual(bool, &seen, true));
+        try testing.expect(licenses_seen);
+        // The grammar sections follow the credits, at the page's end. The wheel goes back up
+        // first: the last credit step can pass the first heading.
+        const grammar_texts = [_][]const u8{
+            "\"Installed grammars\"", "\"Built-in grammars\"", "\"None installed\"",
+        };
+        var grammar_seen: [grammar_texts.len]bool = @splat(false);
+        for (0..2 * expected.len) |step| {
+            for (grammar_texts, &grammar_seen) |text, *visible| {
+                if (s.shows(text)) visible.* = true;
+            }
+            if (std.mem.allEqual(bool, &grammar_seen, true)) break;
+            try s.renderer.push(.{ .wheel = .{
+                .position = bounds.center(),
+                .delta = .{ .x = 0, .y = if (step < 4) -1 else 1 },
+            } });
+            try s.settle();
+        }
+        try testing.expect(std.mem.allEqual(bool, &grammar_seen, true));
         try s.nav("general");
         try testing.expect(!s.has("about_credits"));
         try testing.expect(s.has("thinking"));
@@ -507,7 +572,8 @@ test "settings window: search matches page section and field titles without open
     try s.init();
     defer s.deinit();
     const queries = [_][]const u8{ "aPPEarance", "shell isolation", "thinking level" };
-    const titles = [_][]const u8{ "Color theme", "Enable sandbox", "Thinking level" };
+    // src/i18n/i18n.odin:1862 (set_sandbox)
+    const titles = [_][]const u8{ "Color theme", "OS sandbox for bash", "Thinking level" };
     for (queries, titles) |query, title| {
         try s.query(query);
         try testing.expect(s.has("settings_hit_selected") and s.shows(title));
@@ -843,8 +909,8 @@ test "settings window: Models lists the session's models; picks and resets write
     for ([_][]const u8{
         "\"Default model\"",                     "\"Last used\"",
         "\"Model for this project\"",            "\"The default model\"",
-        "\"Reopen a session on its own model\"", "Not available yet",
-        "\"Fallback model\"",                    "\"None\"",
+        "\"Reopen a session on its own model\"", "\"Fallback model\"",
+        "\"None\"",
     }) |text| try testing.expect(s.shows(text));
     try testing.expect(!s.has("settings_reset") and !s.has("settings_empty"));
     // The default model: the list is the session's models, "NAME · provider".
@@ -881,6 +947,212 @@ test "settings window: Models lists the session's models; picks and resets write
     const restored = try s.take_write();
     try testing.expect(restored.value == .null);
     try testing.expectEqual(.project, restored.scope);
+}
+
+// reference: src/gui/app_settings_models.odin:19 (page_models: the no-list note at :27, the rows
+// at :51-79, prices_settings at :80 before page_tools_mode at :81; the reopen toggle at :70);
+// texts: src/i18n/i18n.odin:2051 and :2061-2091
+test "settings models: reference titles, notes, reopen toggle and the prices before the tools" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
+    s.app.set_project_root("/work/demo");
+    try s.app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "zai", .id = "glm-5", .name = "GLM 5", .context_window = 1000 },
+    } }, &.{
+        .{ .key = "model", .type = .string, .scopes = &.{ .session, .project, .global } },
+        .{ .key = "fallback", .type = .string, .scopes = &.{.global} },
+        .{ .key = "tools_mode", .type = .string, .scopes = &.{.global} },
+        .{ .key = "tools_mode_models", .type = .object, .scopes = &.{.global} },
+    });
+    s.app.palette.model_tools.ready = true;
+    try s.settle();
+    try s.nav("models");
+    try testing.expect(s.shows("\"Model for demo\""));
+    for ([_][]const u8{
+        "What a new session starts on. Last used: the model you picked last, in any session ",
+        "This project's new sessions start on it, over the default model ",
+        "On: a session goes on with the model picked in it. Off: every session opens on the " ++
+            "default model ",
+        "What a session runs when its model is not available here (its provider is not " ++
+            "signed in, or the model is gone) ",
+        "What the model gets: every tool and codemode, or codemode alone (every tool stays " ++
+            "callable in its scripts). A change applies from the next request; the model's " ++
+            "prompt cache is written again once ",
+        "Adds a row for the model with the other mode ",
+    }) |text| try testing.expect(try s.shows_wrapped(text));
+    try testing.expect(!try s.shows_wrapped(
+        "The lists are the models of the session on screen: open a session to fill them.",
+    ));
+    // The prices row comes after the fallback row and before the tools rows.
+    const frame: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = 1400, .height = 2400 };
+    const fallback = try s.text_rect("Fallback model", frame);
+    const prices = try s.text_rect("Model prices", frame);
+    const tools = try s.text_rect("Tools", frame);
+    try testing.expect(fallback.y < prices.y and prices.y < tools.y);
+    // The reopen row is a toggle of the client's settings.
+    try testing.expect(!s.app.client_settings.reopen_default);
+    try s.click("model_reopen");
+    try testing.expect(s.app.client_settings.reopen_default);
+    try testing.expect(s.app.take_intent() != .write_setting);
+    // With no models listed, the page says where the lists come from.
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{ .key = "model", .type = .string, .scopes = &.{ .session, .project, .global } },
+    });
+    try s.settle();
+    try testing.expect(try s.shows_wrapped(
+        "The lists are the models of the session on screen: open a session to fill them.",
+    ));
+}
+
+// reference: src/gui/app_context_settings.odin:45 (the rows; their texts: src/i18n/i18n.odin:1953)
+test "settings context: Summarize at and Keep show the reference titles and notes" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{ .key = "context", .type = .object, .scopes = &.{.global} },
+    });
+    try s.settle();
+    try s.nav("context");
+    for ([_][]const u8{ "\"Context summary\"", "\"Summarize at\"", "\"Keep\"" }) |text| {
+        try testing.expect(s.shows(text));
+    }
+    try testing.expect(try s.shows_wrapped("Context size where the model writes one summary of " ++
+        "the older steps. The default is the model's window less 15% (at least 16K), as in " ++
+        "opencode, but at most 180K; a set value may go up to that window limit. Agents and " ++
+        "workers read it at their next request"));
+    try testing.expect(try s.shows_wrapped("Tokens of the newest steps that stay as they are " ++
+        "after a summary (opencode: 15K). Agents and workers read it at their next request"));
+}
+
+// reference: src/gui/app_settings.odin:533 (page_security: the mode row and its description;
+// the sandbox rows at :539, :544 and :549, the last two only with the sandbox on); texts:
+// src/i18n/i18n.odin:1819-1826 (mode labels and descriptions), :1862-1880 (sandbox rows)
+test "settings security: reference titles, notes and labels; sandbox off hides network and bash" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{
+            .key = "mode",
+            .type = .string,
+            .scopes = &.{ .session, .project, .global },
+            .default = .{ .string = "auto" },
+        },
+        .{
+            .key = "sandbox",
+            .type = .string,
+            .scopes = &.{ .session, .project, .global },
+            .default = .{ .string = "on" },
+        },
+        .{
+            .key = "sandbox_net",
+            .type = .string,
+            .scopes = &.{ .session, .project, .global },
+            .default = .{ .string = "on" },
+        },
+        .{
+            .key = "sandbox_bash",
+            .type = .string,
+            .scopes = &.{ .session, .project, .global },
+            .default = .{ .string = "all" },
+        },
+    });
+    try s.settle();
+    try s.nav("security");
+    for ([_][]const u8{
+        "\"Read-only\"",   "\"Ask\"",                                "\"Auto\"",
+        "\"Full access\"", "\"OS sandbox for bash\"",                "\"Sandbox network\"",
+        "\"On\"",          "\"Off\"",                                "\"Localhost\"",
+        "\"All\"",         "\"Bash without asking in the sandbox\"",
+    }) |text| try testing.expect(s.shows(text));
+    try testing.expect(try s.shows_wrapped(
+        "Edit the project freely; ask for risky commands and paths outside it",
+    ));
+    try testing.expect(try s.shows_wrapped("The agent's shells and what they start write only " ++
+        "to the project, its worktrees, the temp folder and tool caches, and cannot read " ++
+        "~/.ssh or ymir's credentials (macOS: sandbox-exec; Linux: bwrap when installed; " ++
+        "Windows: none yet). In Ask mode, bash then runs without asking as the next setting " ++
+        "says"));
+    try testing.expect(try s.shows_wrapped("What the sandboxed shells may reach (Linux: " ++
+        "Localhost is the sandbox's own loopback)"));
+    try testing.expect(try s.shows_wrapped("Ask mode, when a command really runs inside the " ++
+        "OS sandbox: All runs every bash command without the approval card, Read-only only " ++
+        "commands that only read, Ask shows the card as before. The hard locks still block; " ++
+        "without a sandbox every command asks"));
+    try testing.expect(s.has("sandbox_net") and s.has("sandbox_bash"));
+    s.app.palette.schema.take_layer("sandbox", .{ .string = "off" }, .global);
+    s.app.palette.schema.take_layer("mode", .{ .string = "full" }, .global);
+    try s.settle();
+    try testing.expect(!s.has("sandbox_net") and !s.has("sandbox_bash"));
+    try testing.expect(s.has("sandbox"));
+    try testing.expect(try s.shows_wrapped("No questions, except the hard locks"));
+}
+
+// reference: src/gui/app_settings.odin:400-418 (page_general: Agent, Start at, Prefer codemode,
+// Streamed codemode) and src/gui/app_search.odin:129 (Search with); texts:
+// src/i18n/i18n.odin:1961-1962 (set_driver) and :2036-2037 (srch_tool)
+test "settings general: reference titles and notes of the agent, codemode and search rows" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{
+            .key = "driver",
+            .type = .string,
+            .scopes = &.{.global},
+            .default = .{ .string = "ymir" },
+        },
+        .{
+            .key = "codemode_preferred",
+            .type = .boolean,
+            .scopes = &.{.global},
+            .default = .{ .bool = true },
+        },
+        .{
+            .key = "codemode_stream",
+            .type = .string,
+            .scopes = &.{.global},
+            .default = .{ .string = "on" },
+        },
+        .{
+            .key = "search",
+            .type = .string,
+            .scopes = &.{.global},
+            .default = .{ .string = "fff" },
+        },
+    });
+    try s.settle();
+    for ([_][]const u8{
+        "\"Agent\"",
+        "\"Start at\"",
+        "\"Prefer codemode\"",
+        "\"Streamed codemode\"",
+        "\"Search with\"",
+    }) |text| try testing.expect(s.shows(text));
+    try testing.expect(try s.shows_wrapped("ymir: ymir's own agent with the keys of " ++
+        "Settings → Providers. Claude Code: claude -p with your own Claude login " ++
+        "(a subscription stays " ++
+        "inside Claude Code); its tool asks come to ymir's approval card. Claude Code sessions " ++
+        "run on the session host and are listed and reopened as other sessions; ymir's " ++
+        "workers, context folds and skills do not apply to them. New sessions only"));
+    try testing.expect(try s.shows_wrapped("The working folder of a session opened on a " ++
+        "folder: the launch folder (or the DIR given), or its git root. The project root " ++
+        "(.ymir, AGENTS.md, settings) is the git root either way. Applies the next time ymir " ++
+        "starts"));
+    try testing.expect(try s.shows_wrapped("Prefer safe multi-step tool flows in codemode. " ++
+        "Direct tools remain available. Custom workflow and safety controls take precedence."));
+    try testing.expect(try s.shows_wrapped("Run a codemode script's finished statements while " ++
+        "the model still writes it (native engine). Applies from the next answer."));
+    try testing.expect(try s.shows_wrapped("What ymir's agent greps and finds with first. When " ++
+        "it cannot run here, the next one answers (fff, then ripgrep, then ymir's built-in " ++
+        "search, which always runs). Each gives the same results. Applies to sessions started " ++
+        "from now on"));
 }
 
 test "settings window: the rich block toggle changes only the client preference" {
@@ -988,6 +1260,34 @@ test "settings fonts: the size rows explain what they change" {
     try testing.expect(try s.shows_wrapped(
         "Text size of code blocks, diffs and file views, in points",
     ));
+}
+
+// reference: src/gui/app_statusrow.odin:527-556 (settings_status_row), :584 (sfmt_inherit);
+// texts: src/i18n/i18n.odin:2264-2271, :2275-2294 (sfmt_*)
+test "settings status bar: the format note, fields list and inherit note" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.settings_window.open_page(.status_bar);
+    try s.settle();
+    try testing.expect(try s.shows_wrapped("What the line above the composer shows. {field} " ++
+        "shows a piece (click one below to insert it at the caret); {fill} takes the free " ++
+        "width, so what follows goes right (several fills share it, {fill:2} takes twice as " ++
+        "much; | is short for {fill}). A field with nothing to show disappears with one · " ++
+        "next to it. \\| and \\{ write the characters themselves. Other text is shown as typed."));
+    try testing.expect(s.shows("\"Fields\""));
+    const fields = .{
+        .{ "{ctx}", "context meter" },
+        .{ "{status:key}", "one extension status item" },
+        .{ "{error}", "build notes (else a banner; errors are toasts)" },
+        .{ "{more}", "the … button: Skills, plugins" },
+    };
+    inline for (fields) |field| {
+        try testing.expect(s.shows("\"" ++ field[0] ++ "\""));
+        try testing.expect(s.shows("\"" ++ field[1] ++ "\""));
+    }
+    try testing.expect(try s.shows_wrapped("Empty = inherit: a project's format wins over a " ++
+        "model's, which wins over the default."));
 }
 
 test "GUI status format: End and typing keep the field on one line" {
@@ -1449,6 +1749,11 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
     try testing.expect(s.has("wk_scope_global"));
     try testing.expect(s.has("wk_scope_project"));
     try testing.expect(s.has("wk_scope_session"));
+    // reference: src/gui/app_settings_workers.odin:183-189 (wk_field with the scope notes,
+    // src/i18n/i18n.odin:2453-2455)
+    try testing.expect(s.shows("The profile every project uses unless one is picked for it"));
+    try testing.expect(s.shows("Overrides All projects for this project only"));
+    try testing.expect(s.shows("Overrides the project's profile for this session only"));
     try testing.expect(s.has("wk_max"));
     try testing.expect(s.has("wk_quota"));
     try testing.expect(s.has("wk_cleanup"));
@@ -1676,15 +1981,14 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
     try testing.expect(s.shows("Format odin files"));
     try testing.expect(s.shows("ols (lsp)"));
 
-    // Mark a checker missing and record a write error; both appear in the page
+    // Mark a checker missing: the page names the missing program. A failed save is an error
+    // toast (src/gui/app_settings_checks.odin:22), tested in ui/gui/checks_io.zig.
     for (s.app.code_checks.checks) |*ch| {
         if (std.mem.eql(u8, ch.id, "odin")) ch.found = false;
     }
-    s.app.code_checks.set_write_error("/tmp/checks.json", "permission denied");
     try s.settle();
     try testing.expect(s.shows("not installed: odin"));
-    try testing.expect(s.has("checks_error"));
-    try testing.expect(s.shows("Could not save /tmp/checks.json: permission denied"));
+    try testing.expect(!s.has("checks_error"));
 
     // Toggling formatter queues a format_on edit
     try s.click("ck_fmt_odin");
