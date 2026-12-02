@@ -51,6 +51,11 @@ agent {"type": "message_end", "message": {"role": "assistant", "content": [{"typ
 agent {"type": "agent_end"}
 agent {"type": "agent_settled"}
 expect-not "Working for"
+# The finished turn folds its work above the answer and names the failed call
+# (src/agent/fold.odin:84-104, src/gui/app_markdown.odin:1143-1170). Open the fold.
+expect-not "5 tools"
+expect "All done."
+click "1 failed"
 expect "5 tools"
 expect "3 tools"
 expect "Now building."
