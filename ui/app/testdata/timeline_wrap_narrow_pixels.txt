@@ -36,8 +36,12 @@ scissor_start 26,373.5 348x71.5
 rectangle 26,373.5 348x71.5 color=code radius=card tag=markdown_fence
 text 40,401.5 320x16 role=mono color=text "const a_very_long_code_line = call(with,"
 scissor_end 0,0 0x0
-text 26,445 336x16 role=ui color=danger "The model stopped: the provider closed the"
-text 26,466.5 272x16 role=ui color=danger "stream before the end of the reply"
+text 26,455 336x16 role=ui color=danger "The model stopped: the provider closed the"
+text 26,476.5 272x16 role=ui color=danger "stream before the end of the reply"
+rectangle 26,498.25 64x18 color=input radius=round tag=retry_turn
+text 31,501.25 12x12 role=ui color=strong "↻" icon=refresh
+text 45,499.25 40x16 role=ui color=strong "Retry"
+border 26,498.25 64x18 color=border kind=thin radius=round width=1,1,1,1 tag=retry_turn
 scissor_end 0,0 0x0
 composer_hill 184,672 32x18
 text 193,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
