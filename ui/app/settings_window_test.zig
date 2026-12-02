@@ -505,6 +505,61 @@ test "settings window: About shows the build, the state folder and the licenses"
     }
 }
 
+// reference: src/gui/app_settings_nav.odin:508 (the "ymir" row: path · version · build · compiler),
+// :531 (home_short), src/gui/app_settings.odin:63-66 (padding 10 top and bottom, hairline under
+// the row), :70 (gap 3 between the title line and the description), :73 (title line 28 high).
+test "settings about: the About page draws the build version under the ymir title" {
+    const builtin = @import("builtin");
+    const mode = if (builtin.mode == .debug) "debug" else "release";
+    const version = @import("ymir_client").client.VERSION;
+    const expected = "~/bin/ymir · " ++ version ++ " · " ++ mode ++ " · Zig " ++
+        builtin.zig_version_string;
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.settings_window.set_executable("/Users/alice/bin/ymir", "/Users/alice");
+    // Both metrics have scale 1: one logical pixel of the reference is one pixel.
+    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+        s.renderer.frame_metrics = metrics;
+        try s.settle();
+        try s.nav("about");
+        const page = try s.rect("settings_content");
+        const row = try s.rect("about_version");
+        var title: ?ymui.metrics.Rect = null;
+        var description: ?ymui.metrics.Rect = null;
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            const span = cmd.kind.text.text;
+            const bytes = s.ctx.text.items[span.start..][0..span.len];
+            if (std.mem.eql(u8, bytes, "ymir")) title = cmd.box;
+            if (std.mem.eql(u8, bytes, expected)) description = cmd.box;
+        }
+        const title_box = title orelse return error.TitleNotDrawn;
+        const box = description orelse return error.VersionNotDrawn;
+        try testing.expect(box.width > 0 and box.height > 0);
+        try testing.expect(box.x >= page.x and box.y >= page.y);
+        try testing.expect(box.y + box.height <= page.y + page.height);
+        // The description is under the title, at the same left edge.
+        try testing.expect(box.y >= title_box.y + title_box.height);
+        try testing.expectEqual(title_box.x, box.x);
+        // Padding 10 above the 28-high title line, gap 3, the description, padding 10.
+        try testing.expectEqual(row.y + 10 + 28 + 3, box.y);
+        try testing.expectEqual(row.y + row.height, box.y + box.height + 10);
+        // The hairline: a border of the row box, at the bottom only.
+        var hairline = false;
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.kind != .border) continue;
+            const sides = cmd.kind.border.width;
+            if (!std.meta.eql(cmd.box, row)) continue;
+            if (sides.bottom >= 1 and sides.top == 0 and sides.left == 0 and sides.right == 0) {
+                hairline = true;
+            }
+        }
+        try testing.expect(hairline);
+        try s.nav("general");
+    }
+}
+
 test "settings window: a sparse schema keeps every page; a page with no rows says so" {
     var s: Screen = undefined;
     try s.init();

@@ -54,6 +54,7 @@ const REVEAL_FRAMES = 3;
 /// How long a jumped-to row stays lit after a search or palette jump (reference SET_FLASH_MS).
 pub const SET_FLASH_MS: u64 = 1600;
 const FLASH_BYTES_MAX = 128;
+const about_file = @import("settings_about.zig");
 const EMPTY_PAGE = "No settings on this page yet: the server has no keys for it.";
 // src/i18n/i18n.odin:2051 and :2073-2077
 const MODELS_NO_LIST = "The lists are the models of the session on screen: " ++
@@ -130,6 +131,9 @@ pub const Window = struct {
     /// When the anchor jump happened, for the highlight flash (`controls.FLASH_MS` / `SET_FLASH_MS`).
     flash_at_ms: u64 = 0,
     flash_bytes: [FLASH_BYTES_MAX]u8 = undefined,
+    /// The GUI's executable path for the About page, under the home folder as ~ (`set_executable`).
+    about_exe_bytes: [about_file.EXE_BYTES_MAX]u8 = undefined,
+    about_exe_len: u16 = 0,
     flash_len: u8 = 0,
     revision: ?u32 = null,
     /// The open list of the page's select fields.
@@ -233,17 +237,39 @@ pub const Window = struct {
         const saved_prices = window.prices;
         const saved_tools_env = window.tools_env;
         const saved_about = window.about;
+        const saved_exe_bytes = window.about_exe_bytes;
+        const saved_exe_len = window.about_exe_len;
         window.* = .{
             .search_undo = window.search_undo,
             .prices = saved_prices,
             .tools_env = saved_tools_env,
             .about = saved_about,
+            .about_exe_bytes = saved_exe_bytes,
+            .about_exe_len = saved_exe_len,
         };
     }
 
     pub fn take_reveal_state(window: *Window) bool {
         defer window.reveal_state = false;
         return window.reveal_state;
+    }
+
+    /// Keeps the GUI's executable path for the About page, with `home` shown as ~. A path
+    /// longer than `EXE_BYTES_MAX` is not kept: the page then shows "ymir".
+    /// reference: src/gui/app_settings_nav.odin:508 (home_short(os.args[0])).
+    pub fn set_executable(window: *Window, exe_path: []const u8, home: []const u8) void {
+        var short_buf: [about_file.EXE_BYTES_MAX]u8 = undefined;
+        const shown = about_file.home_short(&short_buf, exe_path, home);
+        if (shown.len > about_file.EXE_BYTES_MAX) {
+            window.about_exe_len = 0;
+            return;
+        }
+        @memcpy(window.about_exe_bytes[0..shown.len], shown);
+        window.about_exe_len = @intCast(shown.len);
+    }
+
+    fn about_exe(window: *const Window) []const u8 {
+        return window.about_exe_bytes[0..window.about_exe_len];
     }
 
     pub fn open(window: *Window) void {
@@ -1050,7 +1076,11 @@ pub const Window = struct {
                 .max_width = controls.PAGE_WIDTH_MAX,
             });
             defer controls.page_column_end(ctx);
-            if (try settings_about.draw_full(ctx, window.about)) window.reveal_state = true;
+            // With no path from the arguments, the row shows the executable path that
+            // `set_executable` kept (already shortened).
+            var about = window.about;
+            if (about.exe_path.len == 0) about.exe_path = window.about_exe();
+            if (try settings_about.draw_full(ctx, about)) window.reveal_state = true;
             return null;
         };
         const reveal: ?ymui.Id = if (window.reveal > 0 and window.anchor_id != .none)

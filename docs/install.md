@@ -92,6 +92,17 @@ The binaries go to `zig-out/bin`. The first build fetches the packages of `build
 release folder with the checksums and the licences, run `ymir-server script tools/release.lua`
 ([docs/scripts.md](scripts.md#project-scripts)).
 
+## Versions
+
+A ymir version is the UTC date of its release, a build counter and a channel:
+`YEAR.wWEEK.dDAY.LN-CHANNEL`, for example `2026.w49.d3.a1-nightly` (2026-12-02, a Wednesday).
+`wWEEK` is the week of the year: week 1 holds January 1 and a new week starts on each Monday (not
+the ISO week). `dDAY` is the week day, `d1` for Monday. `LN` counts the builds of that day and
+channel: `a1` to `a9`, then `b1` up to `z9`. The channel is `stable` or `nightly`. No field has a
+leading zero. A release tag is `v` and the version, and the release files are
+`ymir-VERSION-OS-ARCH.zip`. `ymir-server --version` prints it. A build from source without
+`-Dversion` is a local build: its version is `dev` (`shared/Version.zig`).
+
 ## Updates
 
 ymir does not check for updates by itself. To check, run:
@@ -101,7 +112,9 @@ ymir-server update --check
 ```
 
 It reads the latest release of the repository that the build names (the build option `-Drelease_repo`) from GitHub
-and compares its tag with this build's version (`server/src/update.zig`). It only reports. A build with no
+and compares its tag with this build's version (`server/src/update.zig`): by date, then by build
+counter. A stable build takes only a stable release; a nightly build takes either channel. A `dev`
+build has no version to compare. It only reports. A build with no
 repository says so and stops. Source builds name no repository by default. Releases made with
 `tools/release.lua` use `vallahor/ymir` unless `--repo OWNER/REPO` overrides it. The check waits
 at most 30 s for GitHub.

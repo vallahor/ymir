@@ -31,6 +31,8 @@ pub const ERROR_MESSAGE_BYTES_MAX: u32 = 256;
 /// The `server_info.build` of the host built with this client.
 pub const BUILD_ID: []const u8 = @import("build_options").build_id;
 pub const WIRE_ID: []const u8 = @import("build_options").wire_id;
+/// The product version of this build (`-Dversion`, shared/Version.zig), or `dev`.
+pub const VERSION: []const u8 = @import("build_options").version;
 /// The message of the error that a call of a method the host does not list gets.
 pub const NOT_SERVED_MESSAGE = "the host does not serve this method";
 /// The JSON-RPC code of method_not_found.

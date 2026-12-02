@@ -76,7 +76,7 @@ The reply:
 | Member | Value |
 |---|---|
 | `protocol_version` | 1 |
-| `server_info` | `name` "ymir-server", `version`, `backend` "ymir", `build` (the build id), `wire` (the wire id), `pid`, `started` (unix ms) |
+| `server_info` | `name` "ymir-server", `version` (the product version, `YEAR.wWEEK.dDAY.LN-CHANNEL`, or `dev` for a local build; docs/install.md), `backend` "ymir", `build` (the build id), `wire` (the wire id), `pid`, `started` (unix ms) |
 | `client` | `id` (`c_N`, never reused), `author` (`{id, name, via: "local"}`, from USER), `level` |
 | `capabilities` | `methods` (the methods someone serves), `events` (empty today), `limits.message_bytes` (4194304), `limits.queue` (64) |
 | `host` | `id` (`h_` and 16 hex digits, new per start), `projects` (`{id, name, root}` per known project) |

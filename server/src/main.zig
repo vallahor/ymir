@@ -224,7 +224,7 @@ pub fn main(os_init: std.process.Init) !u8 {
         .@"net-relay" => return ymir_server.sandbox.relay.run(io, rest, err),
         .update => {
             const repo = ymir_server.release_repo;
-            return ymir_server.update.run(init, rest, out, err, repo, ymir_server.build_id);
+            return ymir_server.update.run(init, rest, out, err, repo, ymir_server.version);
         },
         .@"--help", .@"-h" => {
             try out.writeAll(USAGE);

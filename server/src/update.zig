@@ -1,5 +1,7 @@
 //! `ymir-server update --check`: reads the latest release of this build's GitHub repository
 //! (the build option `-Drelease_repo`, OWNER/REPO) and says whether it is newer than this build.
+//! Both versions follow the calendar scheme of shared/Version.zig (lesson 150); a stable build
+//! takes only a stable release, a nightly build either channel (`Version.offers`).
 //! The check runs only when a person runs the command; the server never checks by itself. It
 //! sends one GET to api.github.com and nothing about the machine or its projects.
 //!
@@ -11,6 +13,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const transport = @import("providers/transport.zig");
+const Version = @import("ymir_version");
 
 /// The GitHub API prefix of a repository; the URL adds OWNER/REPO and `/releases/latest`.
 pub const API_URL = "https://api.github.com/repos/";
@@ -270,7 +273,7 @@ pub fn redirect_allowed(location: []const u8) bool {
 /// The failure of a build with no `-Drelease_repo`.
 pub const NO_REPO = "this build names no release repository (build option -Drelease_repo)";
 pub const BAD_REPO = "the release repository of this build is not OWNER/REPO";
-pub const NO_VERSION = "the latest release tag is not vX.Y.Z";
+pub const NO_VERSION = "the latest release tag is not vYEAR.wWEEK.dDAY.LN-CHANNEL";
 
 /// What one check found. Each text is in the arena of the check.
 pub const Outcome = union(enum) {
@@ -284,12 +287,13 @@ pub const Outcome = union(enum) {
     failure: []const u8,
 };
 
-/// Reads the latest release of `repo` from `source` and compares its tag with `build_id`.
+/// Reads the latest release of `repo` from `source` and compares its tag with `version`, the
+/// version of this build.
 pub fn check(
     arena: Allocator,
     source: Source,
     repo: []const u8,
-    build_id: []const u8,
+    version: []const u8,
 ) Allocator.Error!Outcome {
     if (repo.len == 0) return .{ .failure = NO_REPO };
     if (!repo_valid(repo)) return .{ .failure = BAD_REPO };
@@ -301,11 +305,9 @@ pub fn check(
     const no_tag = "the latest release has no valid tag_name";
     const tag = try tag_of(arena, text) orelse return .{ .failure = no_tag };
     const latest = version_of(tag) orelse return .{ .failure = NO_VERSION };
-    const current = version_of(build_id) orelse return .{ .unversioned = tag };
-    return switch (latest.order(current)) {
-        .gt => .{ .newer = tag },
-        .eq, .lt => .{ .current = tag },
-    };
+    const current = version_of(version) orelse return .{ .unversioned = tag };
+    if (current.offers(latest)) return .{ .newer = tag };
+    return .{ .current = tag };
 }
 
 /// OWNER/REPO: two parts of letters, digits, `.`, `-` and `_`, neither `.` nor `..`.
@@ -337,10 +339,11 @@ fn tag_of(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
     return release.tag_name;
 }
 
-/// A tag or build id as a semantic version; a leading `v` is dropped. Null when it is none.
-pub fn version_of(text: []const u8) ?std.SemanticVersion {
+/// A tag or a build's version as a ymir version; a leading `v` is dropped. Null when it is
+/// none, as for `dev`, a local build.
+pub fn version_of(text: []const u8) ?Version {
     const bare = if (std.mem.startsWith(u8, text, "v")) text[1..] else text;
-    return std.SemanticVersion.parse(bare) catch null;
+    return Version.parse(bare) catch null;
 }
 
 /// Writes the outcome for a person: the result to `out`, a failure to `err`. Returns the
@@ -348,23 +351,23 @@ pub fn version_of(text: []const u8) ?std.SemanticVersion {
 pub fn report(
     outcome: Outcome,
     repo: []const u8,
-    build_id: []const u8,
+    version: []const u8,
     out: *Writer,
     err: *Writer,
 ) Writer.Error!u8 {
     switch (outcome) {
         .current => |tag| {
             const text = "ymir-server {s} is up to date (latest release {s})\n";
-            try out.print(text, .{ build_id, tag });
+            try out.print(text, .{ version, tag });
         },
         .newer => |tag| {
             const text = "ymir-server {s} is available (this build: {s}): " ++
                 "https://github.com/{s}/releases/tag/{s}\n";
-            try out.print(text, .{ tag, build_id, repo, tag });
+            try out.print(text, .{ tag, version, repo, tag });
         },
         .unversioned => |tag| {
             const text = "the latest release is {s}; this build ({s}) has no version to compare\n";
-            try out.print(text, .{ tag, build_id });
+            try out.print(text, .{ tag, version });
         },
         .failure => |why| {
             try err.print("update: {s}\n", .{why});
@@ -381,7 +384,7 @@ pub fn run(
     out: *Writer,
     err: *Writer,
     repo: []const u8,
-    build_id: []const u8,
+    version: []const u8,
 ) !u8 {
     const option = if (args.len == 1) std.meta.stringToEnum(Option, args[0]) else null;
     if (option == null) {
@@ -393,16 +396,16 @@ pub fn run(
     defer client.deinit();
     var detached: std.Io.Group = .init;
     defer detached.cancel(init.io);
-    const user_agent = try std.mem.concat(arena, u8, &.{ "ymir-server/", build_id });
+    const user_agent = try std.mem.concat(arena, u8, &.{ "ymir-server/", version });
     var http: HttpSource = .{ .client = &client, .detached = &detached, .user_agent = user_agent };
     switch (option.?) {
         .@"--check" => {
-            const outcome = try check(arena, http.source(), repo, build_id);
-            return report(outcome, repo, build_id, out, err);
+            const outcome = try check(arena, http.source(), repo, version);
+            return report(outcome, repo, version, out, err);
         },
         .@"--install" => {
             const install = @import("update_install.zig");
-            return install.run(init.io, arena, http.source(), out, err, repo, build_id);
+            return install.run(init.io, arena, http.source(), out, err, repo, version);
         },
     }
 }
@@ -440,10 +443,10 @@ fn check_with(
     arena: Allocator,
     answer: Source.Fetched,
     repo: []const u8,
-    build_id: []const u8,
+    version: []const u8,
 ) !Outcome {
     var fake: FakeSource = .{ .answer = answer };
-    return check(arena, fake.source(), repo, build_id);
+    return check(arena, fake.source(), repo, version);
 }
 
 /// A release answer with the tag `tag`.
@@ -451,31 +454,44 @@ fn tagged(comptime tag: []const u8) Source.Fetched {
     return .{ .data = "{\"tag_name\":\"" ++ tag ++ "\"}" };
 }
 
+// no reference test: git grep -n version a0301b53d -- src (the reference uses a different scheme;
+// user decision lesson 150)
 test "update: a newer, equal or older latest tag against a versioned build" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const release = "{\"tag_name\":\"v1.3.0\",\"name\":\"x\",\"assets\":[]}";
+    const release = "{\"tag_name\":\"v2026.w49.d4.a1-stable\",\"name\":\"x\",\"assets\":[]}";
     var fake: FakeSource = .{ .answer = .{ .data = release } };
-    const newer = try check(arena, fake.source(), "owner/ymir", "1.2.9");
-    try testing.expectEqualStrings("v1.3.0", newer.newer);
+    const build = "2026.w49.d3.b2-stable";
+    const newer = try check(arena, fake.source(), "owner/ymir", build);
+    try testing.expectEqualStrings("v2026.w49.d4.a1-stable", newer.newer);
     const url = "https://api.github.com/repos/owner/ymir/releases/latest";
     try testing.expectEqualStrings(url, fake.url);
-    const equal = try check_with(arena, tagged("v1.2.9"), "owner/ymir", "1.2.9");
-    try testing.expectEqualStrings("v1.2.9", equal.current);
-    const older = try check_with(arena, tagged("v1.2.8"), "owner/ymir", "1.2.9+dirty");
-    try testing.expectEqualStrings("v1.2.8", older.current);
-    // A development build from release.lua is 0.0.0-dev: every release is newer.
-    const dev_build = "0.0.0-dev+abc1234.dirty";
-    const dev = try check_with(arena, tagged("v0.1.0"), "owner/ymir", dev_build);
-    try testing.expectEqualStrings("v0.1.0", dev.newer);
+    const same_tag = "v2026.w49.d3.b2-stable";
+    const equal = try check_with(arena, tagged(same_tag), "owner/ymir", build);
+    try testing.expectEqualStrings(same_tag, equal.current);
+    const older_tag = "v2026.w49.d3.b1-stable";
+    const older = try check_with(arena, tagged(older_tag), "owner/ymir", build ++ "+dirty");
+    try testing.expectEqualStrings(older_tag, older.current);
+    // A later build of the week before is older: the order is by number, not by text.
+    const week_10 = "2026.w10.d1.a1-stable";
+    const week_9 = try check_with(arena, tagged("v2026.w9.d1.a1-stable"), "o/r", week_10);
+    try testing.expectEqualStrings("v2026.w9.d1.a1-stable", week_9.current);
+    // A stable build takes only a stable release; a nightly build takes either channel.
+    const nightly_tag = "v2026.w49.d4.a1-nightly";
+    const stable_build = try check_with(arena, tagged(nightly_tag), "o/r", build);
+    try testing.expectEqualStrings(nightly_tag, stable_build.current);
+    const nightly = "2026.w49.d3.a1-nightly";
+    const nightly_build = try check_with(arena, tagged(nightly_tag), "o/r", nightly);
+    try testing.expectEqualStrings(nightly_tag, nightly_build.newer);
 }
 
 test "update: a build id that is no version gives the latest tag only" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const outcome = try check_with(arena_state.allocator(), tagged("v2.0.0"), "o/r", "dev");
-    try testing.expectEqualStrings("v2.0.0", outcome.unversioned);
+    const tag = "v2026.w49.d3.a1-stable";
+    const outcome = try check_with(arena_state.allocator(), tagged(tag), "o/r", "dev");
+    try testing.expectEqualStrings(tag, outcome.unversioned);
 }
 
 test "update: no repository or an invalid one fails before any fetch" {
@@ -487,8 +503,8 @@ test "update: no repository or an invalid one fails before any fetch" {
         "../repo", "owner/..", "own er/repo", "owner/rep?o",
     };
     for (repos) |repo| {
-        var fake: FakeSource = .{ .answer = tagged("v1.0.0") };
-        const outcome = try check(arena, fake.source(), repo, "1.0.0");
+        var fake: FakeSource = .{ .answer = tagged("v2026.w49.d3.a1-stable") };
+        const outcome = try check(arena, fake.source(), repo, "2026.w49.d3.a1-stable");
         try testing.expect(outcome == .failure);
         try testing.expectEqual(0, fake.calls);
     }
@@ -512,8 +528,13 @@ test "update: a fetch failure, bad JSON, no tag or a tag that is no version fail
         const outcome = try check_with(arena, .{ .data = body }, "o/r", "1.0.0");
         try testing.expectEqualStrings("the latest release has no valid tag_name", outcome.failure);
     }
-    const nightly = try check_with(arena, tagged("nightly"), "o/r", "1.0.0");
-    try testing.expectEqualStrings("the latest release tag is not vX.Y.Z", nightly.failure);
+    const no_versions = [_][]const u8{ "nightly", "v1.3.0", "v2026.w1.d1.a1-stable" };
+    for (no_versions) |no_version| {
+        const body = try std.mem.concat(arena, u8, &.{ "{\"tag_name\":\"", no_version, "\"}" });
+        const outcome = try check_with(arena, .{ .data = body }, "o/r", "1.0.0");
+        const text = "the latest release tag is not vYEAR.wWEEK.dDAY.LN-CHANNEL";
+        try testing.expectEqualStrings(text, outcome.failure);
+    }
     const long_tag = "{\"tag_name\":\"v1.0.0-" ++ @as([TAG_BYTES_MAX]u8, @splat('a')) ++ "\"}";
     try testing.expect(try check_with(arena, .{ .data = long_tag }, "o/r", "1.0.0") == .failure);
 }

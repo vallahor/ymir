@@ -2865,6 +2865,11 @@ pub fn run(
     app.view.chat_rich_blocks = options.display.chat_rich_blocks;
     app.view.rich_export_enabled = true;
     defer app.deinit();
+    // The About page shows this path; with no path it shows "ymir".
+    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_len = std.process.executablePath(io, &exe_buffer) catch 0;
+    const exe_home = options.environ_map.get("HOME") orelse "";
+    app.settings_window.set_executable(exe_buffer[0..exe_len], exe_home);
     var persistence = try @import("state_store").Persistence.open(
         gpa,
         io,

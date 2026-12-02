@@ -1,6 +1,8 @@
 //! The ymir-server library: every server process links it.
 
 pub const build_id: []const u8 = @import("build_options").build_id;
+/// The product version (`-Dversion`, shared/Version.zig), or `dev` for a local build.
+pub const version: []const u8 = @import("build_options").version;
 /// The GitHub repository (OWNER/REPO) whose releases `ymir-server update --check` reads; empty
 /// when the build names none.
 pub const release_repo: []const u8 = @import("build_options").release_repo;
