@@ -5761,16 +5761,25 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
 }
 
 /// A port that was free a moment ago: nothing listens there. Its digits hold no status that
-/// gives an end cause (a port 50312 reads as a 503).
+/// gives an end cause (a port 50312 reads as a 503). A rejected port stays bound until the
+/// end, so the next bind gets another port: the kernel can hand the port just freed back.
 fn test_closed_port(io: std.Io) !u16 {
     const Server = @import("../providers/fake.zig").Server;
-    for (0..32) |_| {
+    const TRIES_MAX = 32;
+    var held: [TRIES_MAX]Server = undefined;
+    var held_count: u32 = 0;
+    defer for (held[0..held_count]) |*server| server.deinit(io, std.testing.allocator);
+    for (0..TRIES_MAX) |_| {
         var gone = try Server.init(io, 0, &.{});
         const port = gone.port;
-        gone.deinit(io, std.testing.allocator);
         var digits: [8]u8 = undefined;
         const text = std.mem.print(&digits, "{d}", .{port}) catch unreachable;
-        if (worker_run_module.cause_of_text(text, .provider) == .provider) return port;
+        if (worker_run_module.cause_of_text(text, .provider) == .provider) {
+            gone.deinit(io, std.testing.allocator);
+            return port;
+        }
+        held[held_count] = gone;
+        held_count += 1;
     }
     return error.NoClosedPort;
 }
