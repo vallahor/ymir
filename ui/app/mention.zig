@@ -1527,6 +1527,7 @@ test "mention: paths, quoted paths and selectors" {
     try expect_mention("@\"open quote", "open quote", "", .incomplete);
 }
 
+// reference: src/trigger/mention_test.odin:7 (test_mention_forms: a closing @ is inline)
 test "mention: the closing @ makes it eager; the selectors leave it out" {
     const text = "@src/a.zig:main@ and @b.zig:run";
     const eager = next(text, 0, TRIGGERS_DEFAULT).?;
@@ -1538,6 +1539,7 @@ test "mention: the closing @ makes it eager; the selectors leave it out" {
     try testing.expectEqualStrings("run", deferred.selectors(text));
 }
 
+// reference: src/trigger/mention_test.odin:134 (test_mention_prose_exclusions)
 test "mention: no mention inside a word, a code span or a fence" {
     try testing.expectEqual(null, next("mail@host.org", 0, TRIGGERS_DEFAULT));
     try testing.expectEqual(null, next("`@src/a.zig`", 0, TRIGGERS_DEFAULT));
@@ -1556,6 +1558,7 @@ test "mention: the selectors split at each colon and skip empty ones" {
     try testing.expectEqual(null, selector_next(selectors, second.next));
 }
 
+// reference: src/trigger/trigger_test.odin:11 (test_detect_files: "see @src/ma")
 test "mention: the active part is the path or the selector at the caret" {
     const text = "see @src/ma";
     const path_part = active_at(text, 11, TRIGGERS_DEFAULT).?;
@@ -1572,6 +1575,7 @@ test "mention: the active part is the path or the selector at the caret" {
     try testing.expectEqual(null, active_at("see @a.zig", 3, TRIGGERS_DEFAULT));
 }
 
+// reference: src/trigger/trigger_test.odin:141 (test_apply_replace: "see @sr", a quoted path)
 test "mention: a file row takes the @ and the path; a path with a space is quoted" {
     const text = "see @sr more";
     const active = active_at(text, 7, TRIGGERS_DEFAULT).?;
@@ -1586,6 +1590,7 @@ test "mention: a file row takes the @ and the path; a path with a space is quote
     try testing.expectEqual(null, file_edit(text, active, "bad\"quote"));
 }
 
+// reference: src/trigger/mention_test.odin:149 (test_mention_apply_full_selector)
 test "mention: a selector row replaces the whole selector; a mention with no path binds one" {
     const text = "@a.zig:first:pa:last@";
     const active = active_at(text, 15, TRIGGERS_DEFAULT).?;
