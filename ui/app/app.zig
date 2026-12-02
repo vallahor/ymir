@@ -770,13 +770,7 @@ pub const App = struct {
     pub fn dismiss_workers(app: *App, owner: u32) worker_tabs.Dismissals.ReserveError!void {
         const count = app.listed_worker_count(owner);
         if (count == 0) return;
-        const id = app.session_id(owner);
-        const index = app.view_index(id) orelse index: {
-            try app.views.ensureUnusedCapacity(app.gpa, 1);
-            app.trim_views();
-            app.views.appendAssumeCapacity(.{ .session = .of(id) });
-            break :index app.views.items.len - 1;
-        };
+        const index = try app.owner_view(app.session_id(owner));
         const range = app.worker_rows(owner);
         const current_owner = app.is_current(owner);
         const view = &app.views.items[index];
@@ -799,6 +793,15 @@ pub const App = struct {
         }
     }
 
+    /// The view that keeps the dismissals of a session, made when it has none.
+    fn owner_view(app: *App, id: []const u8) Allocator.Error!usize {
+        if (app.view_index(id)) |index| return index;
+        try app.views.ensureUnusedCapacity(app.gpa, 1);
+        app.trim_views();
+        app.views.appendAssumeCapacity(.{ .session = .of(id) });
+        return app.views.items.len - 1;
+    }
+
     pub fn load_workers(app: *App, rows: []const wire.WorkerInfo) bool {
         const partial = app.workers.load(rows);
         app.side.forest_cache.invalidate();
@@ -819,6 +822,10 @@ pub const App = struct {
     }
 
     fn sweep_workers(app: *App, ctx: *Context) Allocator.Error!void {
+        if (app.workers_cleanup_s >= 0) {
+            const delay_ms = @as(i64, app.workers_cleanup_s) * 1000;
+            try app.sweep_background(ctx, delay_ms);
+        }
         if (app.current() == null) return;
         const list = &app.views.items[0].dismissed;
         if (app.workers_cleanup_s < 0) {
@@ -872,6 +879,38 @@ pub const App = struct {
             app.workers.cleanup_at[worker] = null;
             app.workers.cleanup_plan[worker] = false;
             app.side.forest_cache.invalidate();
+        }
+    }
+
+    /// The ended workers of the other session rows have no tab: each goes `delay_ms` after
+    /// its recorded end in wall time, also when it ended while the app was closed.
+    fn sweep_background(app: *App, ctx: *Context, delay_ms: i64) Allocator.Error!void {
+        if (app.wall_ms <= 0) return;
+        const background = &app.side.background;
+        for (0..background.owner_count) |o| {
+            const owner = background.owners[o].get();
+            if (app.current()) |open| if (std.mem.eql(u8, open, owner)) continue;
+            const range = background.ranges[o];
+            for (range.start..range.start + range.count) |i| {
+                const state = background.states[i];
+                const ended_ms = background.meta[i].ended_ms;
+                if (ended_ms == 0 or state == .running) continue;
+                if (!state.known_end() and state != .failed) continue;
+                const left_ms = ended_ms +| delay_ms - app.wall_ms;
+                if (left_ms > 0) {
+                    ctx.wake_at(ctx.now_ms +| @as(u64, @intCast(left_ms)), @src());
+                    continue;
+                }
+                const view = &app.views.items[try app.owner_view(owner)];
+                const id = background.ids[i].get();
+                if (view.dismissed.hidden(id)) continue;
+                view.dismissed.reserve(app.gpa, 1) catch |err| switch (err) {
+                    error.TooManyWorkers => continue,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+                view.dismissed.hide_at(id, state, ended_ms);
+                app.side.forest_cache.invalidate();
+            }
         }
     }
 

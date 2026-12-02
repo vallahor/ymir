@@ -676,6 +676,31 @@ test "dismiss workers: a restart lists no worker whose cleanup time passed while
     try T.expectEqual(1, s.app.listed_worker_count(0));
 }
 
+// no reference test: git grep -n 'workers_sweep' a0301b53d -- src/gui (it sweeps each open
+//   session; audit 1202 M9: a restart with no open session kept a row's ended workers)
+test "dismiss workers: a background row's ended workers go by wall time, with no open session" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root session", .status = .idle },
+        .{ .id = "other", .title = "Other session", .status = .idle },
+    });
+    s.app.workers_cleanup_s = 10;
+    const ended_ms: i64 = 1_800_000_000_000;
+    var old: client.wire.WorkerInfo = .{ .session = "old", .state = "done" };
+    old.ended_ms = ended_ms;
+    var recent: client.wire.WorkerInfo = .{ .session = "recent", .state = "done" };
+    recent.ended_ms = ended_ms + 15_000;
+    try s.app.side.background.append("other", &.{ OTHER, old, recent });
+    s.app.wall_ms = ended_ms + 20_000;
+    try s.frame();
+    try T.expectEqual(2, s.app.listed_worker_count(1));
+    s.t.clock_ms += 5_000;
+    s.app.wall_ms += 5_000;
+    try s.frame();
+    try T.expectEqual(1, s.app.listed_worker_count(1));
+}
+
 test "worker tabs: the running roster adds tabs without taking focus or replacing a preview" {
     var s = try Screen.init();
     defer s.deinit();
