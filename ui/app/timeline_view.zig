@@ -55,6 +55,7 @@ const rich_block = @import("rich_block.zig");
 const rich_view = @import("rich_block_view.zig");
 const ask = @import("ask.zig");
 const turn_card = @import("turn_card.zig");
+const turn_fold = @import("turn_fold.zig");
 const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const timeline_rail = @import("timeline_rail.zig");
@@ -210,6 +211,10 @@ pub const LineKind = enum(u8) {
     auto_notice_more,
     /// Expandable raw error details under a condensed notice row (`Details` / `Hide details`).
     notice_details,
+    /// Finished-turn fold header above the turn's final answer (`Show Work · <dur>`).
+    turn_fold,
+    /// Settled turn with only a blank assistant reply (`(empty response)`).
+    empty_response,
 };
 
 /// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
@@ -290,6 +295,7 @@ const RowLines = struct {
     /// The row shows no lines: an assistant item with no prose between tool batches in the
     /// same turn, or a call of a script that the script does not list.
     empty_message: bool = false,
+    empty_response: bool = false,
     /// A user message steered into the running turn: a "Steer" tag over its bubble.
     steer: bool = false,
     /// A user message with attached images and no inline "[Image #n]" marker: chips over it.
@@ -344,6 +350,10 @@ pub const View = struct {
     cursor_pointed: bool = false,
     /// The rows whose output shows; `set_open` changes it.
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// Finished turns whose turn fold the user opened (keyed by 1-based turn).
+    turn_folds_open: turn_fold.OpenSet = .empty,
+    /// Per-row finished-turn fold state (`turn_fold.compute`).
+    folds: std.ArrayList(turn_fold.Fold) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The scripts whose 'Executed calls' or 'Output' section the user closed, the tools
     /// whose whole output shows (Show all), and the tools whose output wraps (Wrap).
@@ -859,6 +869,7 @@ pub const View = struct {
         view.cached.deinit(gpa);
         view.pieces.deinit(gpa);
         view.card_folds.deinit(gpa);
+        view.folds.deinit(gpa);
         view.* = undefined;
     }
 
@@ -874,6 +885,7 @@ pub const View = struct {
         view.cite_len = 0;
         view.open = .empty;
         view.groups_open = .empty;
+        view.turn_folds_open = .empty;
         view.output_wrap_set = .empty;
         view.input_executed = .empty;
         view.tool_outs_reset = true;
@@ -918,6 +930,7 @@ pub const View = struct {
         view.pixel_offset = 0;
         view.rich_count = 0;
         view.rows.clearRetainingCapacity();
+        view.folds.clearRetainingCapacity();
         view.line_starts.clearRetainingCapacity();
         view.starts_valid = 0;
         view.cached.clearRetainingCapacity();
@@ -1182,6 +1195,8 @@ pub const View = struct {
             .card_head,
             .card_node,
             .work,
+            .turn_fold,
+            .empty_response,
             .language,
             .quote,
             .table_head,
@@ -1264,9 +1279,16 @@ pub const View = struct {
         }
         view.built_busy = busy;
         try view.rows.appendNTimes(gpa, .{}, count - old_count);
+        try view.folds.resize(gpa, count);
         try view.line_starts.resize(gpa, @as(usize, count) + 1);
         view.line_starts.items[0] = 0;
         view.starts_valid = @min(view.starts_valid, old_count);
+        const folds_dirty = count != old_count or busy != view.built_busy or
+            view.starts_valid < count or changes == null;
+        if (folds_dirty) {
+            turn_fold.compute(timeline, busy, true, &view.turn_folds_open, view.folds.items);
+            if (busy != view.built_busy or count != old_count) view.starts_valid = 0;
+        }
         if (changes) |found| {
             var rows = found;
             while (rows.next()) |row| {
@@ -1316,6 +1338,10 @@ pub const View = struct {
     pub fn line_at(view: *const View, line: u32) Line {
         const row = view.row_of_line(line);
         const offset = line - view.line_starts.items[row];
+        if (row < view.folds.items.len and view.folds.items[row].head) {
+            if (offset == 0) return .{ .row = row, .kind = .turn_fold };
+            return view.row_lines(row)[offset - 1];
+        }
         const header = view.rows.items[row].group.get() == row;
         if (header and offset == 0) return .{ .row = row, .kind = .work };
         return view.row_lines(row)[offset - @intFromBool(header)];
@@ -1352,12 +1378,15 @@ pub const View = struct {
             .card = turn_card.ends_turn(timeline, index),
             .script = view.script_key(timeline, row),
             .output = view.output_flags(index, layout.wrap_lines),
+            .empty_response = index < view.folds.items.len and
+                view.folds.items[index].empty_response,
         };
         if (old.laid and !old.fence_changed and !old.card_changed and
             old.revision == fresh_key.revision and
             old.open == fresh_key.open and old.card == fresh_key.card and
             old.covered == fresh_key.covered and old.script == fresh_key.script and
             old.output == fresh_key.output and
+            old.empty_response == fresh_key.empty_response and
             old.user_open == fresh_key.user_open and old.user_more == fresh_key.user_more and
             old.details_open == fresh_key.details_open and
             old.notice_open == fresh_key.notice_open) return;
@@ -1386,8 +1415,12 @@ pub const View = struct {
         errdefer view.cached.shrinkRetainingCapacity(start);
         view.row_start = start;
         const empty_message = row.kind == .agent_message and row.body.len == 0 and
-            row.extra.len == 0;
-        if (!empty_message) try view.add_row(gpa, timeline, row, layout, fresh_key);
+            row.extra.len == 0 and !fresh_key.empty_response;
+        if (fresh_key.empty_response) {
+            _ = try view.add(gpa, .{ .row = index, .kind = .empty_response, .first = true });
+        } else if (!empty_message) {
+            try view.add_row(gpa, timeline, row, layout, fresh_key);
+        }
         if (fresh_key.card) try view.add_card(gpa, timeline, index, layout.root);
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
@@ -1963,6 +1996,26 @@ pub const View = struct {
         while (i < count) {
             const first = i;
             const entry = &view.rows.items[first];
+            const fold = if (first < view.folds.items.len)
+                view.folds.items[first]
+            else
+                turn_fold.Fold{};
+            if (fold.hidden) {
+                entry.group = .none;
+                entry.failed = 0;
+                entry.failed_only = false;
+                starts[i + 1] = starts[i];
+                i += 1;
+                continue;
+            }
+            if (fold.head) {
+                entry.group = .none;
+                entry.failed = 0;
+                entry.failed_only = false;
+                starts[i + 1] = starts[i] +| entry.count +| 1;
+                i += 1;
+                continue;
+            }
             if (!entry.foldable) {
                 const first_row = timeline.row(first);
                 if (first_row.kind == .tool_call and first_row.state == .failed) {
@@ -2006,6 +2059,8 @@ pub const View = struct {
             entry.failed = 0;
             entry.failed_only = false;
             while (i < count) : (i += 1) {
+                if (i < view.folds.items.len and
+                    (view.folds.items[i].hidden or view.folds.items[i].head)) break;
                 const member = &view.rows.items[i];
                 if (member.empty_message) {
                     member.group = .of(first);
@@ -2032,6 +2087,14 @@ pub const View = struct {
         assert(view.rows.items[head].group.get() == head);
         view.groups_open.toggle(head);
         view.starts_valid = @min(view.starts_valid, head);
+        view.cursor = head;
+    }
+
+    pub fn toggle_turn_fold(view: *View, head: u32) void {
+        assert(head < view.folds.items.len and view.folds.items[head].head);
+        const fold = view.folds.items[head];
+        if (fold.turn < turn_fold.ROWS_MAX) view.turn_folds_open.toggle(fold.turn);
+        view.starts_valid = 0;
         view.cursor = head;
     }
 
@@ -3042,6 +3105,17 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             b.after = s.notice;
             return b;
         },
+        .turn_fold => {
+            b.before = 6 * scale;
+            b.body = s.action_line;
+            b.after = 8 * scale;
+            return b;
+        },
+        .empty_response => {
+            b.body = s.body_line;
+            b.after = s.message;
+            return b;
+        },
         .work, .tool => {
             if (index == 0) {
                 b.before = s.tool_row;
@@ -3653,6 +3727,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 },
                 .align_y = switch (line.kind) {
                     .work,
+                    .turn_fold,
                     .tool,
                     .rule,
                     .section,
@@ -4066,12 +4141,17 @@ fn list_press(
         }
         if (index >= view.line_count()) continue;
         const line = view.line_at(index);
-        if ((line.kind == .work) != (pass == .groups)) continue;
+        const is_fold = line.kind == .work or line.kind == .turn_fold;
+        if (is_fold != (pass == .groups)) continue;
         ctx.handle(event, @src());
         if (line.kind == .blank) continue;
-        if (line.kind == .work) {
+        if (is_fold) {
             const was_following = ctx.metrics.unit == .pixel and view.cursor == null;
-            view.toggle_group(line.row);
+            if (line.kind == .turn_fold) {
+                view.toggle_turn_fold(line.row);
+            } else {
+                view.toggle_group(line.row);
+            }
             if (was_following) view.cursor = null;
             ctx.refresh(@src());
             continue;
@@ -5042,6 +5122,7 @@ fn part_of(line: Line, row: RowView) []const u8 {
         // A count, not a part of a text.
         .more, .rich_failure, .card_head, .card_node => "",
         .section, .nested, .earlier, .output_bar, .no_output, .input_toggle => "",
+        .turn_fold, .empty_response => "",
         else => row.body[line.start..][0..line.len],
     };
 }
@@ -5919,6 +6000,39 @@ fn draw_line(
         // `draw_card` draws the card.
         .blank, .card_head, .card_node => {},
         .rule => try ymui.divider(ctx, @src(), .{}),
+        .turn_fold => {
+            const fold = if (line.row < view.folds.items.len)
+                view.folds.items[line.row]
+            else
+                turn_fold.Fold{};
+            var dur_buf: [turn_fold.DURATION_BYTES_MAX]u8 = undefined;
+            var cap_buf: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&cap_buf);
+            if (fold.dur_ms > 0) {
+                const dur = turn_fold.format_duration(&dur_buf, fold.dur_ms);
+                w.print("Show Work · {s}", .{dur}) catch unreachable;
+            } else {
+                w.writeAll("Show Work") catch unreachable;
+            }
+            if (fold.failed > 0) {
+                w.print(" · {d} failed", .{fold.failed}) catch unreachable;
+            }
+            try ymui.divider(ctx, @src(), .{});
+            _ = try ymui.label(ctx, @src(), w.buffered(), .{
+                .role = .small,
+                .color = if (fold.failed > 0) .danger else .muted,
+                .wrap = .none,
+            });
+            const arrow: ymui.command.Icon = if (fold.folded) .chevron_right else .chevron_down;
+            _ = try work_icon(ctx, @src(), arrow, .muted);
+            try ymui.divider(ctx, @src(), .{});
+        },
+        .empty_response => {
+            _ = try ymui.label(ctx, @src(), "(empty response)", .{
+                .color = .muted,
+                .wrap = .none,
+            });
+        },
         .work => {
             const entry = view.rows.items[line.row];
             const expanded = view.groups_open.isSet(line.row);

@@ -727,6 +727,7 @@ test "turn card: a closed turn shows its changed files under one card" {
 test "turn card: the counts of an edit row have the tool count tip" {
     var f = try turn_frame(&.{"a.zig"}, false);
     defer f.deinit();
+    f.view.turn_folds_open.set(1);
     _ = try f.record();
     _ = try tip_of(&f, "tool_counts");
     var joined: std.Io.Writer.Allocating = .init(gpa);
@@ -744,6 +745,7 @@ test "turn card: the counts of an edit row have the tool count tip" {
 test "turn card: one file says 1 changed file" {
     var f = try turn_frame(&.{"a.zig"}, false);
     defer f.deinit();
+    f.view.turn_folds_open.set(1);
     const recorded = try f.record();
     try testing.expect(std.mem.find(u8, recorded, "\"1 changed file\"") != null);
     // The edit row and the open card's tree row.
@@ -754,6 +756,7 @@ test "turn card: one file says 1 changed file" {
 test "turn card: more than six top rows start closed" {
     var f = try turn_frame(&.{ "a", "b", "c", "d", "e", "f", "g" }, false);
     defer f.deinit();
+    f.view.turn_folds_open.set(1);
     // A view tall enough for the seven patches and the card.
     f.renderer.deinit();
     f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 1600 }, 1));
@@ -2620,4 +2623,67 @@ test "failed turn retry: shown only on a failed last turn and clicking requests 
         _ = try f.record();
         try testing.expectEqual(@as(?ymui.Id, null), f.ctx.find_tag("retry_turn"));
     }
+}
+
+// reference: src/gui/app_markdown.odin:1146 (fold_row renders Show Work and toggles on click)
+// no reference test: user-approved difference from a0301b53d (turn fold rule)
+test "timeline view: finished turn fold shows Show Work, keeps retained replies, and expands" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const raw_json =
+        "{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[" ++
+        "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:16:40Z\",\"data\":{\"text\":\"Ship it\"}}," ++
+        "{\"id\":\"a0\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:16:41Z\",\"data\":{\"text\":\"Checking files.\"}}," ++
+        "{\"id\":\"w1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:16:42Z\",\"data\":{\"tool\":\"edit\"," ++
+        "\"args\":{\"path\":\"src/a.zig\"}}}," ++
+        "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:25:00Z\",\"data\":{\"text\":" ++
+        "\"Closed #25391, #24213, and #16016 as fixed, plus #16252 since it no longer occurs, " ++
+        "each with a reason comment; #25623 was already closed, and #25632 is now updated " ++
+        "with main merged in at 0a511f7.\"}}," ++
+        "{\"id\":\"w2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:30:00Z\",\"data\":{\"tool\":\"ymir_wait\"}}," ++
+        "{\"id\":\"a2\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:32:30Z\",\"data\":{\"text\":\"Watching #25632.\"}}" ++
+        "]}";
+    const snap = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena,
+        raw_json,
+        .{ .ignore_unknown_fields = true },
+    );
+    try f.timeline.load(arena, snap);
+    const collapsed = try f.record();
+    try testing.expect(std.mem.find(u8, collapsed, "Show Work · 15m 50s") != null);
+    try testing.expect(std.mem.find(u8, collapsed, "Checking files.") == null);
+    try testing.expect(std.mem.find(u8, collapsed, "Closed #25391") != null);
+    try testing.expect(std.mem.find(u8, collapsed, "Watching #25632.") != null);
+
+    // Click the turn fold row to expand the hidden work.
+    try click(&f, try label_center(&try f.frame(), "Show Work · 15m 50s"));
+    const expanded = try f.record();
+    try testing.expect(std.mem.find(u8, expanded, "Checking files.") != null);
+}
+
+// reference: turn fold rule apps/web/src/components/chat/MessagesTimeline.logic.test.ts:3146
+// no reference test: user-approved difference from a0301b53d (turn fold rule)
+test "timeline view: blank-only settled turn renders (empty response)" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Audit PRs"}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"bash"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":""}}
+        \\]}
+    , .{ .ignore_unknown_fields = true });
+    try f.timeline.load(arena, snap);
+    const out = try f.record();
+    try testing.expect(std.mem.find(u8, out, "(empty response)") != null);
 }
