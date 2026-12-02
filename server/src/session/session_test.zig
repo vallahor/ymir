@@ -11,6 +11,9 @@ const paths = @import("../platform/paths.zig");
 const project = @import("../platform/project.zig");
 const files = @import("../settings/files.zig");
 const settings_table = @import("../settings/table.zig");
+const frame = @import("../wire/frame.zig");
+const worker_db = @import("../workers/db.zig");
+const Run = @import("../workers/run.zig").Run;
 
 const TestDir = struct {
     tmp: testing.TmpDir,
@@ -925,4 +928,57 @@ test "session: a missing file reads as a read failure and is not created" {
     );
     defer result.deinit(testing.allocator);
     try testing.expectEqual(session.Failure.read, result.failure);
+}
+
+// no reference test: the reference snapshot has no workers member; a session with many large
+// runs (1,335 runs, 15.5 MB in real use) must still open.
+test "session: a snapshot keeps the newest workers that fit in one message" {
+    const gpa = testing.allocator;
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer gpa.free(path);
+    var writer = try session.Writer.open(gpa, testing.io, path, "s_1", T0);
+    defer writer.close();
+    const project_db = try paths.project_file(gpa, .native, dir.folder, .project_db);
+    defer gpa.free(project_db);
+    const project_db_z = try gpa.dupeSentinel(u8, project_db, 0);
+    defer gpa.free(project_db_z);
+    {
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.project, project_db_z, .read_write, &refusal);
+        defer db.close();
+        const task = try gpa.alloc(u8, 8 << 10);
+        defer gpa.free(task);
+        @memset(task, 'x');
+        try db.exec("BEGIN");
+        for (0..worker_db.ROWS_MAX + 1) |n| {
+            var id_buffer: [16]u8 = undefined;
+            const run: Run = .{
+                .id = try std.mem.print(&id_buffer, "yw_{d:0>6}", .{n}),
+                .parent = "sup:s_1",
+                .task = task,
+                .state = .done,
+                .created_ms = @intCast(n + 1),
+            };
+            try worker_db.run_put(db, gpa, &run, "s_1", null);
+        }
+        try db.exec("COMMIT");
+    }
+    const reply_id_bytes = 8;
+    var result = try session.read_subscribe(gpa, .{
+        .db_path = path,
+        .session = "s_1",
+        .project_id = "p_1",
+        .project_db_path = project_db_z,
+        .reply_id_bytes = reply_id_bytes,
+    });
+    defer result.deinit(gpa);
+    try testing.expectEqual(session.Failure.none, result.failure);
+    try testing.expect(result.snapshot.len + reply_id_bytes + session.SNAPSHOT_REPLY_BYTES <=
+        frame.MESSAGE_BYTES_MAX);
+    // The newest run is kept; the oldest is cut.
+    try testing.expect(std.mem.indexOf(u8, result.snapshot, "\"session\":\"yw_001024\"") != null);
+    try testing.expect(std.mem.indexOf(u8, result.snapshot, "\"session\":\"yw_000000\"") == null);
+    try testing.expect(std.mem.endsWith(u8, result.snapshot, "]}"));
 }

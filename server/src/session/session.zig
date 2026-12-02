@@ -447,7 +447,7 @@ pub fn read_subscribe(
             db,
             request,
             result.last_seq,
-            &out.writer,
+            &out,
         ) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             else => return result,
@@ -525,8 +525,9 @@ fn snapshot(
     db: Db,
     request: SubscribeRead,
     seq: i64,
-    w: *std.Io.Writer,
+    out: *std.Io.Writer.Allocating,
 ) !Failure {
+    const w = &out.writer;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -668,17 +669,62 @@ fn snapshot(
                 request.session,
             ) catch &.{};
             if (workers.len > 0) {
-                try w.writeAll(",\"workers\":");
-                codec.encode(w, workers) catch |err| switch (err) {
-                    error.WriteFailed => return error.WriteFailed,
-                    else => return .read,
-                };
+                const used = out.written().len + request.reply_id_bytes +
+                    SNAPSHOT_REPLY_BYTES + WORKERS_TAIL_BYTES;
+                const room = @as(usize, frame.MESSAGE_BYTES_MAX) -| used;
+                if (!try write_workers(arena, w, workers, room)) return .read;
             }
         }
     }
     if (cursor > 0) try w.print(",\"history_cursor\":\"{d}\"", .{cursor});
     try w.writeByte('}');
     return .none;
+}
+
+/// The bytes after the workers member: `,"history_cursor":"<seq>"` and the closing brace.
+const WORKERS_TAIL_BYTES = ",\"history_cursor\":\"\"}".len + 20;
+
+/// Writes `,"workers":[...]` with the newest of `workers` (start order) whose member fits in
+/// `room` bytes; the oldest are cut, as `workers/list` cuts them. Nothing when none fits.
+/// False: a worker did not encode.
+fn write_workers(
+    arena: std.mem.Allocator,
+    w: *std.Io.Writer,
+    workers: []const protocol.WorkerInfo,
+    room: usize,
+) !bool {
+    var all: std.Io.Writer.Allocating = .init(arena);
+    const ends = try arena.alloc(usize, workers.len);
+    for (workers, ends) |worker, *end| {
+        codec.encode(&all.writer, worker) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+            else => return false,
+        };
+        end.* = all.written().len;
+    }
+    const bytes = all.written();
+    const frame_bytes = ",\"workers\":[]".len;
+    // `first`: the oldest kept worker. Each step adds one older worker and its comma.
+    var first = workers.len;
+    while (first > 0) {
+        const start = if (first == 1) 0 else ends[first - 2];
+        const commas = workers.len - first;
+        if (bytes.len - start + commas + frame_bytes > room) break;
+        first -= 1;
+    }
+    if (first == workers.len) return true;
+    if (first > 0) std.log.info(
+        "session: the snapshot workers are over the message limit; {d} oldest runs cut",
+        .{first},
+    );
+    try w.writeAll(",\"workers\":[");
+    for (first..workers.len) |index| {
+        if (index > first) try w.writeByte(',');
+        const start = if (index == 0) 0 else ends[index - 1];
+        try w.writeAll(bytes[start..ends[index]]);
+    }
+    try w.writeByte(']');
+    return true;
 }
 
 /// The skill state before `before`: per skill name its last mark (on, off or dropped), by

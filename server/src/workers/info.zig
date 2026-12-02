@@ -153,8 +153,9 @@ pub fn depth_in_slice(runs: []const Run, run: *const Run) i64 {
     return depth;
 }
 
-/// Reads all workers belonging to `session_id` (or all runs in the project when `session_id` is
+/// Reads the workers belonging to `session_id` (or all runs in the project when `session_id` is
 /// null) from `project_db_path`, enriching each entry with tree depth and optional plan summary.
+/// Over `ROWS_MAX` runs, the newest are kept; the result is in start order.
 pub fn read_workers_db(
     arena: std.mem.Allocator,
     project_db_path: [:0]const u8,
@@ -177,15 +178,15 @@ pub fn read_workers_db(
 
     var statement = if (session_id != null)
         try db.prepare(
-            \\SELECT id, state, data FROM run
+            \\SELECT id, state, data FROM (SELECT id, state, data, created FROM run
             \\ WHERE supervisor IN (?1, 'sup:' || ?1) AND json_valid(data)
-            \\ ORDER BY created, id LIMIT ?2
+            \\ ORDER BY created DESC, id DESC LIMIT ?2) ORDER BY created, id
         )
     else
         try db.prepare(
-            \\SELECT id, state, data FROM run
+            \\SELECT id, state, data FROM (SELECT id, state, data, created FROM run
             \\ WHERE json_valid(data)
-            \\ ORDER BY created, id LIMIT ?1
+            \\ ORDER BY created DESC, id DESC LIMIT ?1) ORDER BY created, id
         );
     defer statement.finalize();
     if (session_id) |sid| {

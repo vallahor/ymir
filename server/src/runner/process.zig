@@ -256,10 +256,41 @@ fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?W
     var refusal: store.Refusal = undefined;
     var db = try store.open(.project, path_z, .read_only, &refusal);
     defer db.close();
-    for (try worker_db.run_load(db, arena, false)) |row| {
-        if (std.mem.eql(u8, row.id, id)) return row;
+    return worker_db.run_get(db, arena, id);
+}
+
+// no reference test: the Zig runner reads its own run row; this project has more runs than
+// one list read (`worker_db.ROWS_MAX`) returns.
+test "runner process: a worker finds its run row past the row cap of a list read" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("run row fixture: {t}", .{err});
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path) orelse return error.NoDirectory);
+    {
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.project, try arena.dupeSentinel(u8, db_path, 0), .read_write, &refusal);
+        defer db.close();
+        try db.exec("BEGIN");
+        for (0..worker_db.ROWS_MAX + 1) |n| {
+            const row: WorkerRun = .{
+                .id = try arena.print("yw_{d:0>6}", .{n}),
+                .created_ms = @intCast(n + 1),
+                .worktree = false,
+            };
+            try worker_db.run_put(db, arena, &row, "s_test", null);
+        }
+        try db.exec("COMMIT");
     }
-    return null;
+    const newest = try arena.print("yw_{d:0>6}", .{worker_db.ROWS_MAX});
+    const row = (try worker_run_of(arena, root, newest)) orelse return error.TestExpectedRunRow;
+    try testing.expectEqualStrings(newest, row.id);
+    try testing.expect(try worker_run_of(arena, root, "yw_missing") == null);
 }
 
 /// A worker's prompt: what woke or resumed it (else its task) with the resume note `note`,
