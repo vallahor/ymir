@@ -747,7 +747,7 @@ pub const COMMAND_DENIED = "the user denied it";
 const OPEN_TOOLS_MAX = 64;
 /// The error of a tool call that the end of its turn stopped.
 pub const TOOL_INTERRUPTED = "interrupted";
-/// The error of an agent message that a stop ended (src/i18n/i18n.odin:892).
+/// The text of the notice that a stop adds (src/i18n/i18n.odin:892).
 const INTERRUPTED_MARK = "Interrupted";
 
 /// Opens the session. `out` takes every line the runner writes.
@@ -2021,14 +2021,14 @@ fn close_agent_message(runner: *Runner, status: protocol.ItemStatus) !void {
     runner.message_text.clearRetainingCapacity();
 }
 
-/// A stop ends the agent message with the streamed text kept and the error "Interrupted", so
-/// the last text does not read like a finished answer. With no message open, an empty one
-/// carries the mark (src/agent/adapter.odin:132, run_settled: the marker of an aborted run).
+/// A stop completes the open reasoning and agent message with their streamed text and no
+/// error (src/runner/runner.odin:770-771), then adds an info notice "Interrupted", also when
+/// no text came, so the last text does not read like a finished answer
+/// (src/agent/adapter.odin:132 run_settled, :189 marker: a System item).
 fn mark_interrupted(runner: *Runner) !void {
-    if (runner.message_id.items.len == 0) try runner.open_agent_message();
-    try runner.publish_agent_item_error(.@"item.completed", .failed, INTERRUPTED_MARK);
-    runner.message_id.clearRetainingCapacity();
-    runner.message_text.clearRetainingCapacity();
+    try runner.close_reasoning(.completed);
+    if (runner.message_id.items.len > 0) try runner.close_agent_message(.completed);
+    try runner.publish_notice(.{ .level = .info, .text = INTERRUPTED_MARK });
 }
 
 /// Thinking text grows the open reasoning item; the first text opens one.

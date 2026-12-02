@@ -481,8 +481,9 @@ test "runner: turn/interrupt with no turn running answers the seq" {
 }
 
 // reference: src/agent/adapter.odin:132 (run_settled: an aborted run gets the marker
-// i18n.T.interrupted, "Interrupted" at src/i18n/i18n.odin:892) and :498 (stopReason aborted)
-test "runner: turn/interrupt keeps the streamed text and marks the message Interrupted" {
+// i18n.T.interrupted, "Interrupted" at src/i18n/i18n.odin:892; marker at :189 is a System item),
+// src/runner/runner.odin:770-771 (the aborted message completes with no error)
+test "runner: turn/interrupt keeps the streamed text and adds an Interrupted notice" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     const outputs = [_]agent_seam.Output{ .message_start, .{ .delta = "word word " } };
@@ -503,12 +504,16 @@ test "runner: turn/interrupt keeps the streamed text and marks the message Inter
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     try testing.expectEqual(1, count(lines, "\"status\":\"interrupted\""));
-    const marked = "\"text\":\"word word \",\"x-ymir/error\":\"Interrupted\"";
-    try testing.expectEqual(1, count(lines, marked));
+    try testing.expectEqual(0, count(lines, "\"x-ymir/error\":\"Interrupted\""));
+    try testing.expectEqual(0, count(lines, "\"kind\":\"agent_message\",\"status\":\"failed\""));
+    try testing.expectEqual(1, count(lines, "\"data\":{\"text\":\"word word \"}"));
+    try testing.expectEqual(1, count(lines, "\"kind\":\"notice\",\"status\":\"completed\""));
+    try testing.expectEqual(1, count(lines, "\"level\":\"info\",\"text\":\"Interrupted\""));
     try testing.expect(!runner.busy());
 }
 
-// reference: src/agent/adapter.odin:132 (the marker also when no text came before the stop)
+// reference: src/agent/adapter.odin:132 (the marker also when no text came before the stop) and
+// :189 (the marker is a System item, not a message)
 test "runner: turn/interrupt before any text still marks the turn Interrupted" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -521,7 +526,8 @@ test "runner: turn/interrupt before any text still marks the turn Interrupted" {
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     try testing.expectEqual(1, count(lines, "\"status\":\"interrupted\""));
-    try testing.expectEqual(1, count(lines, "\"text\":\"\",\"x-ymir/error\":\"Interrupted\""));
+    try testing.expectEqual(0, count(lines, "\"kind\":\"agent_message\""));
+    try testing.expectEqual(1, count(lines, "\"level\":\"info\",\"text\":\"Interrupted\""));
 }
 
 test "runner: queue/clear publishes queue.updated twice and answers the second seq" {
