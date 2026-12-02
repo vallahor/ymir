@@ -6,10 +6,12 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const dock = @import("dock.zig");
 
 const Context = ymui.Context;
 const Metrics = ymui.Metrics;
 const ColorToken = ymui.command.ColorToken;
+const Rect = ymui.metrics.Rect;
 const assert = std.debug.assert;
 
 pub const Error = ymui.context.Error;
@@ -131,6 +133,8 @@ pub const Panels = struct {
     grab_width: f32 = 0,
     /// The right pane is expanded over the chat area (not persisted across restarts).
     maxed: bool = false,
+    /// The dock tree has no leaf at the side this frame (not saved): its card does not draw.
+    absent: std.EnumArray(Side, bool) = .initFill(false),
 
     /// The GUI has a six-point grip centered on each gap. Cells keep fixed-width panels.
     pub fn splitters(panels: *Panels, ctx: *Context, sizes: *Sizes, enabled: bool) Error!void {
@@ -189,7 +193,7 @@ pub const Panels = struct {
     pub fn fit(panels: *Panels, sizes: Sizes, width: f32) void {
         const left_room = sizes.sidebar_min + sizes.center_narrow + 4 * sizes.gap;
         panels.narrow.set(.left, !panels.hidden.get(.left) and width < left_room);
-        const side = if (panels.shown(.left)) sizes.sidebar_min else 0;
+        const side = if (panels.drawn(.left)) sizes.sidebar_min else 0;
         const right_room = side + sizes.right_min + sizes.center_narrow + 5 * sizes.gap;
         panels.narrow.set(.right, !panels.hidden.get(.right) and width < right_room);
         for (std.enums.values(Side)) |each| {
@@ -201,6 +205,11 @@ pub const Panels = struct {
         if (panels.hidden.get(side)) return false;
         if (panels.narrow.get(side)) return panels.forced.get(side);
         return true;
+    }
+
+    /// The side's card draws: it shows and the dock tree has a leaf there.
+    pub fn drawn(panels: *const Panels, side: Side) bool {
+        return !panels.absent.get(side) and panels.shown(side);
     }
 
     /// The toggle of a side (its title strip button, Cmd+B or Cmd+D): a side the width hides
@@ -262,11 +271,11 @@ pub const Widths = struct {
 pub fn widths(sizes: Sizes, panels: *const Panels, width: f32) Widths {
     const gap = sizes.gap;
     const area = @max(0, width - 2 * gap);
-    const show_right = panels.shown(.right);
+    const show_right = panels.drawn(.right);
     var result: Widths = .{};
     var body_x = gap;
     var body_width = area;
-    if (panels.shown(.left)) {
+    if (panels.drawn(.left)) {
         const keep = sizes.center_keep + if (show_right) sizes.right_min else 0;
         const side_max = @max(0, @min(width - sizes.center_min, area - 2 * gap - keep));
         const side_min = @min(sizes.sidebar_min, side_max);
@@ -285,6 +294,105 @@ pub fn widths(sizes: Sizes, panels: *const Panels, width: f32) Widths {
         result.center = @max(0, start - body_x);
     }
     return result;
+}
+
+/// The area of each node of the dock tree in the frame: the side leaves take the side cards'
+/// widths, the center node the rest, and a split divides its area by its ratio.
+pub const Placed = struct {
+    rects: [dock.NODES_MAX]Rect = @splat(.{}),
+    shown: [dock.NODES_MAX]bool = @splat(false),
+    sides: dock.Sides = .{},
+    cards: Widths = .{},
+    /// The right side alone fills the row (the expanded right pane).
+    maxed: bool = false,
+    /// The bottom edge of the cards row.
+    bottom: f32 = 0,
+
+    /// The area of `item`'s card: zero when its leaf does not draw or another tab of the
+    /// stack shows. A stack of more than one tab gives `strip` of its height to its tabs.
+    pub fn item_rect(
+        placed: *const Placed,
+        tree: *const dock.Tree,
+        item: dock.Item,
+        strip: f32,
+    ) Rect {
+        const found = tree.find(item);
+        const number = @backingInt(found.leaf);
+        if (!placed.shown[number]) return .{};
+        const leaf = &tree.nodes[number].leaf;
+        if (leaf.active != found.slot) return .{};
+        var rect = placed.rects[number];
+        if (leaf.len > 1) {
+            rect.y += strip;
+            rect.height = @max(0, rect.height - strip);
+        }
+        return rect;
+    }
+};
+
+/// Places `tree` in a frame of `size`. `panels` has its `absent` sides set from the tree.
+pub fn place(
+    tree: *const dock.Tree,
+    sizes: Sizes,
+    panels: *const Panels,
+    size: ymui.metrics.Size,
+    maxed: bool,
+) Placed {
+    const gap = sizes.gap;
+    var placed: Placed = .{ .sides = tree.sides() };
+    placed.maxed = maxed and placed.sides.right != .none;
+    placed.cards = if (placed.maxed)
+        .{ .right = size.width - 2 * gap }
+    else
+        widths(sizes, panels, size.width);
+    const top = gap + sizes.title;
+    const height = @max(0, size.height - sizes.title - 2 * gap);
+    placed.bottom = top + height;
+    var x = gap;
+    const cards = placed.cards;
+    for ([_]dock.Index{ placed.sides.left, placed.sides.center, placed.sides.right }, [_]f32{
+        cards.sidebar, cards.center, cards.right,
+    }) |node, width| {
+        if (node == .none or width <= 0) continue;
+        placed.rects[@backingInt(node)] = .{ .x = x, .y = top, .width = width, .height = height };
+        placed.shown[@backingInt(node)] = true;
+        x += width + gap;
+    }
+    const center = placed.sides.center;
+    if (center == .none or !placed.shown[@backingInt(center)]) return placed;
+    var stack: [dock.NODES_MAX]dock.Index = undefined;
+    stack[0] = center;
+    var depth: u32 = 1;
+    while (depth > 0) {
+        depth -= 1;
+        const node = stack[depth];
+        const joint = tree.split_of(node) orelse continue;
+        const area = placed.rects[@backingInt(node)];
+        var first = area;
+        var second = area;
+        switch (joint.axis) {
+            .horizontal => {
+                const room = @max(0, area.width - gap);
+                first.width = @round(joint.ratio * room);
+                second.width = room - first.width;
+                second.x = area.x + first.width + gap;
+            },
+            .vertical => {
+                const room = @max(0, area.height - gap);
+                first.height = @round(joint.ratio * room);
+                second.height = room - first.height;
+                second.y = area.y + first.height + gap;
+            },
+        }
+        for ([_]dock.Index{ joint.first, joint.second }, [_]Rect{ first, second }) |child, rect| {
+            assert(depth < dock.NODES_MAX);
+            placed.rects[@backingInt(child)] = rect;
+            placed.shown[@backingInt(child)] = true;
+            stack[depth] = child;
+            depth += 1;
+        }
+    }
+    return placed;
 }
 
 /// Opens the frame: a column on the canvas with the gap around it. `frame_end` closes it.

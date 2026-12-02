@@ -66,6 +66,7 @@ test {
     _ = @import("composer_test.zig");
     _ = @import("pointer_test.zig");
     _ = @import("dock_test.zig");
+    _ = @import("dock_app_test.zig");
     _ = @import("drag_test.zig");
     _ = @import("host_test.zig");
     _ = @import("link_test.zig");
