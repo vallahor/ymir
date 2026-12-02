@@ -99,7 +99,9 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     });
     defer ymui.column_end(ctx);
 
-    if (app.session_count() == 0 and app.palette.providers.providers_none()) {
+    if (app.session_count() == 0 and app.status.model().len == 0 and
+        app.palette.providers.providers_none())
+    {
         if (try timeline_layout.draw_first_run(ctx)) action = .setup_provider;
     }
     if (try draw_recent(ctx, app)) |index| action = .{ .open = index };
@@ -263,7 +265,7 @@ fn draw_recent(ctx: *Context, app: *const App) Error!?u32 {
         });
         _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         const title = app.session_title(index);
-        _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "(empty)", .{
+        _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "New session", .{
             .color = .text,
             .wrap = .none,
         });

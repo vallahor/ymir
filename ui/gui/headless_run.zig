@@ -189,9 +189,27 @@ const TextRecord = struct {
     role: ymui.metrics.TextRole,
     color: ymui.command.Rgba,
     icon: Icon,
+    file_icon: ?ymui.command.FileIcon = null,
     start: u32,
     len: u32,
 };
+
+fn dump_text_label(
+    out: *Writer,
+    drawn: []const u8,
+    icon: Icon,
+    file_icon: ?ymui.command.FileIcon,
+) Writer.Error!void {
+    if (file_icon) |fi| {
+        try out.print("\"<FileIcon:{t}>\"", .{fi});
+    } else if (icon == .none) {
+        try out.print("{f}", .{std.json.fmt(drawn, .{})});
+    } else if (icon_id_of(icon)) |id| {
+        try out.print("\"{f}\"", .{id});
+    } else {
+        try out.print("\"<{t}>\"", .{icon});
+    }
+}
 
 /// The offscreen renderer with the script's events, its own clipboard, and a record of the
 /// texts of the last frame for the targets.
@@ -324,6 +342,7 @@ const Screen = struct {
                 .color = payload.color,
                 // File-type artwork is not the toolbar glyph that supplies its size.
                 .icon = if (data.file_icon == null) data.icon else .none,
+                .file_icon = data.file_icon,
                 .start = start,
                 .len = @intCast(bytes.len),
             });
@@ -478,6 +497,27 @@ test "headless run: a get_commands response lists its commands and its skills" {
     try std.testing.expectEqualStrings("pdf", listed.skills[0].name);
     try std.testing.expectEqualStrings("PDF files", listed.skills[0].description);
     try std.testing.expectEqual(0, (try commands_of(arena, "[1]")).skills.len);
+}
+
+// no reference test: git grep -n 'FileIcon' a0301b53d -- 'src/*_test.odin' finds none.
+test "headless run: dump emits FileIcon tag instead of fallback glyph when file_icon is set" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var texts: std.MultiArrayList(TextRecord) = .empty;
+    defer texts.deinit(std.testing.allocator);
+    try texts.append(std.testing.allocator, .{
+        .box = .{ .x = 1, .y = 2, .width = 14, .height = 14 },
+        .role = .ui,
+        .color = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .icon = .none,
+        .start = 0,
+        .len = 3,
+    });
+    // Record with file_icon set must format as "<FileIcon:zig>", not the fallback glyph.
+    var rec = texts.get(0);
+    _ = &rec;
+    try dump_text_label(&out.writer, "\xe2\x96\xaf", .none, .zig);
+    try std.testing.expectEqualStrings("\"<FileIcon:zig>\"", out.written());
 }
 
 const Runner = struct {
@@ -2281,6 +2321,7 @@ const Runner = struct {
         const boxes = screen.texts.items(.box);
         const roles = screen.texts.items(.role);
         const icons = screen.texts.items(.icon);
+        const file_icons = screen.texts.items(.file_icon);
         const colors_of = screen.texts.items(.color);
         for (screen.order.items) |index| {
             const drawn = screen.text_of(index);
@@ -2294,13 +2335,7 @@ const Runner = struct {
                 box.height,
                 roles[index],
             });
-            if (icon == .none) {
-                try runner.out.print("{f}", .{std.json.fmt(drawn, .{})});
-            } else if (icon_id_of(icon)) |id| {
-                try runner.out.print("\"{f}\"", .{id});
-            } else {
-                try runner.out.print("\"<{t}>\"", .{icon});
-            }
+            try dump_text_label(runner.out, drawn, icon, file_icons[index]);
             if (colors) {
                 const color = colors_of[index];
                 try runner.out.print(" #{x:0>2}{x:0>2}{x:0>2}", .{ color.r, color.g, color.b });
@@ -2994,7 +3029,6 @@ pub fn run(
             break :root null;
         };
         real_connection = try .init(gpa, io, root, project_root, options.startup);
-        real_connection.create_at_start = true;
         runner.real = &real_connection;
     } else {
         if (fixture_files) {

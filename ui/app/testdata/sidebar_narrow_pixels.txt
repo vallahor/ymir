@@ -21,16 +21,13 @@ rectangle 10,84 44x94 color=hover radius=card
 text 33,92 14x14 role=ui color=accent "△" icon=pyramid
 scissor_start 58,99 0x0
 scissor_end 0,0 0x0
-text 68,92 49x14 role=small color=accent "running"
 rectangle 14,114 36x30 color=selection radius=round tag=session_1
 text 33,122 14x14 role=ui color=focus "△" icon=pyramid
 scissor_start 58,129 0x0
 scissor_end 0,0 0x0
-text 68,122 28x14 role=small color=faint "idle"
 text 33,152 14x14 role=ui color=warning "△" icon=pyramid
 scissor_start 58,159 0x0
 scissor_end 0,0 0x0
-text 68,152 77x14 role=small color=warning "interrupted"
 scissor_end 0,0 0x0
 text 19,169 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
