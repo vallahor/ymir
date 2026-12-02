@@ -106,6 +106,31 @@ test "diff selection: Add to prompt puts the exact selected lines in the draft" 
     try testing.expectEqualStrings(expected, expanded);
 }
 
+// reference: src/gui/app_tokens.odin:348-353 (a chip draws its icon in the pad's room: the
+// file icon of its path) and :19-20 (TOK_PAD holds the icon, TOK_END the room after the label)
+test "diff selection: the prompt's diff chip draws its file icon in the pad, not blank room" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
+    defer screen.deinit();
+    const source = "@@ -1,3 +1,3 @@\n top\n-\told\n+\tnew\n end\n";
+    try screen.app.diff.load(&.{.{ .path = "src/entry.zig", .patch = source }}, "feat", "main");
+    try screen.settle();
+    const first = screen.ctx.box_of(screen.ctx.find_tag("diff_line_1") orelse
+        return error.MissingDiffRow) orelse return error.MissingDiffRow;
+    try screen.t.click(.{ .x = first.x + 5, .y = first.center().y });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "diff_selection_add");
+    try screen.settle();
+    try screen.t.press_key(.enter, .{ .super = true });
+    try screen.settle();
+    const recorded = screen.t.recorded();
+    // The label keeps the no-break space that holds the chip on one line.
+    try testing.expect(std.mem.find(u8, recorded, "\"entry.zig\u{a0}L2 (old)\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "icon=file") != null);
+    const mention = @import("mention.zig");
+    try testing.expect(std.mem.find(u8, recorded, mention.TOK_PAD ++ "entry.zig") == null);
+}
+
 test "file preview: a path click requests the file and draws its received text" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));

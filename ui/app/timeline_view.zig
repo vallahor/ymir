@@ -59,6 +59,7 @@ const tool_row = @import("tool_row.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const timeline_rail = @import("timeline_rail.zig");
 const mention_chips = @import("mention_chips.zig");
+const context_block = @import("context_block.zig");
 const ctx_menu = @import("ctx_menu.zig");
 const builtin = @import("builtin");
 
@@ -2030,7 +2031,9 @@ pub const View = struct {
         var image_runs: [2 * Images.COUNT_MAX + 1]text_wrap.Run = undefined;
         var block_start: u32 = 0;
         var cell_width: f32 = 0;
-        var lines: markdown.Lines = .init(row.body, !user);
+        // A sent prompt's context block is data for the model: the bubble shows its prose only.
+        const shown = if (user) context_block.prose(row.body) else row.body;
+        var lines: markdown.Lines = .init(shown, !user);
         var block_index: u8 = 0;
         var diagnostic: ?Line = null;
         while (lines.next()) |line| {
@@ -3401,6 +3404,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         rich_scale(ctx)
                 else
                     0;
+                const context_extra = context_chips_extra(ctx, row.body);
                 try bubble(
                     view,
                     gpa,
@@ -3412,8 +3416,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     lines,
                     @min(
                         width * BUBBLE_FRACTION,
-                        ctx.metrics.text_width(entry.bubble_text_width + mention_extra) +
-                            bubble_padding(ctx),
+                        ctx.metrics.text_width(
+                            entry.bubble_text_width + mention_extra + context_extra,
+                        ) + bubble_padding(ctx),
                     ),
                     bubble_edge(ctx, line.first),
                     bottom,
@@ -5145,7 +5150,10 @@ fn bubble(
     });
     try vertical_gap(ctx, @src(), row.index, top - border);
     const body = ctx.metrics.chat.body_line;
-    const sent_quote = if (ctx.metrics.unit == .pixel) quote_find(row.body) else null;
+    // A quote inside a hidden context block is no citation of the prose.
+    const prose = context_block.prose(row.body);
+    const sent_quote = if (ctx.metrics.unit == .pixel) quote_find(prose) else null;
+    const block = context_block.find(row.body);
     if (sent_quote) |q| {
         const quote_slice = row.body[q.lo..q.hi];
         var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
@@ -5215,7 +5223,11 @@ fn bubble(
             line.start + line.piece_start,
             line.start + line.piece_end,
         );
-        try bubble_text(view, gpa, root, ctx, marks, row.index, at, line_text);
+        const context: BubbleContext = if (block) |*found| .{
+            .block = found,
+            .at = line.start + line.piece_start,
+        } else .{};
+        try bubble_text(view, gpa, root, ctx, marks, row.index, at, line_text, context);
         ymui.row_end(ctx);
     }
     try vertical_gap(ctx, @src(), row.index, bottom - border);
@@ -5503,8 +5515,79 @@ fn bubble_text_images(ctx: *Context, marks: Marks, text: []const u8) Error!void 
     if (start < text.len) try marks.label(ctx, @src(), text[start..], BUBBLE_INK);
 }
 
-/// Draw user bubble text with mention chips (`mention_chips.zig`) and numbered image chips.
+/// The width that the chips of a sent context block add over their "[Context #n]" markers,
+/// which the wrap measured.
+fn context_chips_extra(ctx: *Context, body: []const u8) f32 {
+    if (ctx.metrics.unit != .pixel) return 0;
+    const block = context_block.find(body) orelse return 0;
+    var extra: f32 = 0;
+    for (block.marks[0..block.mark_count]) |marker| {
+        var label_buffer: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+        const label = context_block.cell_text(block.refs[marker.ref].label, &label_buffer) orelse
+            continue;
+        const chip = ctx.text_size(.ui, mention_file.TOK_PAD ++ mention_file.TOK_END).width +
+            ctx.text_size(.ui, label).width;
+        extra += @max(0, chip - ctx.text_size(.ui, body[marker.start..marker.end]).width);
+    }
+    return extra;
+}
+
+/// The context block of a bubble's message and the offset of the drawn line in it.
+const BubbleContext = struct {
+    block: ?*const context_block.Block = null,
+    at: usize = 0,
+};
+
+/// Draw a user bubble line: the markers of a sent context block as chips with the labels of
+/// the block, the prose between them with `bubble_prose`.
+/// reference: src/gui/app_context_tokens.odin:259 (bubble_context_tokens).
 fn bubble_text(
+    view: *View,
+    gpa: Allocator,
+    root: []const u8,
+    ctx: *Context,
+    marks: Marks,
+    row_index: u32,
+    line_at_row: usize,
+    text: []const u8,
+    context: BubbleContext,
+) Error!void {
+    const block = context.block orelse
+        return bubble_prose(view, gpa, root, ctx, marks, row_index, line_at_row, text);
+    const markers = block.marks_in(context.at, context.at + text.len);
+    var cursor: usize = 0;
+    for (markers) |marker| {
+        const lo = marker.start - context.at;
+        if (lo > cursor) {
+            try bubble_prose(view, gpa, root, ctx, marks, row_index, line_at_row, text[cursor..lo]);
+        }
+        const ref = block.refs[marker.ref];
+        var label_buffer: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+        const label = context_block.cell_text(ref.label, &label_buffer) orelse "Context";
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = context_block.cell_text(ref.path, &path_buffer) orelse "";
+        var chip_buffer: [mention_file.CHIP_BYTES_MAX]u8 = undefined;
+        const chip = std.mem.print(&chip_buffer, "{s}{s}{s}", .{
+            mention_file.TOK_PAD, label, mention_file.TOK_END,
+        }) catch unreachable;
+        const width = ctx.text_size(.ui, chip).width;
+        const density = ctx.metrics.density;
+        try Images.draw_chip(ctx, try ctx.make_id(@src(), .{ .number = marker.start }), label, .{
+            .pitch = ctx.metrics.chat.body_line,
+            .advance = if (density > 0) @ceil(width * density - 0.01) / density else width,
+            .ink = .strong,
+            .tag = "message_context_chip",
+            .file_icon = if (path.len > 0) .from_path(path) else .default,
+        });
+        cursor = marker.end - context.at;
+    }
+    if (cursor < text.len) {
+        try bubble_prose(view, gpa, root, ctx, marks, row_index, line_at_row, text[cursor..]);
+    }
+}
+
+/// Draw user bubble text with mention chips (`mention_chips.zig`) and numbered image chips.
+fn bubble_prose(
     view: *View,
     gpa: Allocator,
     root: []const u8,
