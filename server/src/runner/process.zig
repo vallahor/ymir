@@ -27,6 +27,7 @@ const provider_keys = @import("provider_keys.zig");
 const provider_check = @import("provider_check.zig");
 const AccountUsage = @import("AccountUsage.zig");
 const ChatgptLogin = @import("chatgpt_login.zig");
+const env_file_module = @import("env_file.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const ClaudeLogin = @import("claude_login.zig");
 const safe_root = @import("safe_root");
@@ -764,7 +765,11 @@ pub fn run(
         .io = io,
         .names = init.environ_map.keys(),
         .values = init.environ_map.values(),
-        .env_file = try layout.file(arena, os, ENV_FILE),
+        .env_file = try env_file_module.file_path(
+            arena,
+            init.environ_map.get(env_file_module.PATH_ENV),
+            init.environ_map.get("HOME"),
+        ),
         .files = settings_files,
         .home = folders.home,
         .tree_trusted = .init(workspace_trust.trusted),
@@ -2551,7 +2556,11 @@ pub fn project_models(
         if (std.process.Environ.Map.validateKeyForPut(key)) try env.put(key, value);
     }
     if (options.state.len == 0) return model_info(arena, try listed_models(arena, &env));
-    const env_file = try std.fs.path.join(arena, &.{ options.state, ENV_FILE });
+    const env_file = try env_file_module.file_path(
+        arena,
+        env.get(env_file_module.PATH_ENV),
+        env.get("HOME"),
+    );
     var keys: provider_keys.Keys = try .init(arena, io, &env, env_file);
     defer keys.deinit();
     var claude_login: ClaudeLogin = .init(arena, io, &env);
@@ -2622,7 +2631,11 @@ pub fn project_providers(
         const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
         if (std.process.Environ.Map.validateKeyForPut(key)) try env.put(key, value);
     }
-    const env_file = try std.fs.path.join(arena, &.{ options.state, ENV_FILE });
+    const env_file = try env_file_module.file_path(
+        arena,
+        env.get(env_file_module.PATH_ENV),
+        env.get("HOME"),
+    );
     var keys: provider_keys.Keys = try .init(arena, io, &env, env_file);
     defer keys.deinit();
     var service_http: plugin.service.HttpTransport = .init(arena, io);
@@ -4627,8 +4640,6 @@ fn reader_tree(trusted: bool) settings_layers.Tree {
     return if (trusted) .{ .trusted = &.{} } else .untrusted;
 }
 
-/// ymir's env file in the state root: `NAME=value` lines that only the user reads.
-const ENV_FILE = "env";
 /// The most bytes of ymir's env file that are read; a larger file gives no values.
 const ENV_FILE_BYTES_MAX: usize = 64 << 10;
 /// The most granted secret files that give tokens; the grants after it give none.

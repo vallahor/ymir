@@ -1971,7 +1971,9 @@ test "host: pre-session project settings and catalog before create" {
         "x-ymir/providers/list",
         providers_read,
     );
-    const env_path = try arena.print("{s}/env", .{state});
+    // reference: src/agent/envfile.odin:23 (a0301b53d): with no YMIR_ENV_FILE, the env file is
+    // HOME/.ymir/env, whatever the state folder is.
+    const env_path = try arena.print("{s}/.ymir/env", .{home});
     const before = try codec.decode(protocol.XProvidersResult, arena, try result_of(listed), null);
     try testing.expectEqualStrings(env_path, before.env_file);
     try testing.expectEqualStrings("anthropic", before.providers[0].id);

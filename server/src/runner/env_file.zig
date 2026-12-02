@@ -1,4 +1,5 @@
-//! ymir's env file (`<state>/env`): one `KEY=value` per line, read by the user only. It holds
+//! ymir's env file (`~/.ymir/env`, or `YMIR_ENV_FILE`): one `KEY=value` per line, read by the
+//! user only. It holds
 //! the provider keys and the login tokens, in the format the reference reads and writes: a
 //! write takes `<env>.lock`, reads the file again, changes only its own keys, then writes the
 //! header and the keys in order to a temporary file and renames it over the file. A change
@@ -29,6 +30,23 @@ pub const Values = std.array_hash_map.String([]const u8);
 pub const Change = struct { name: []const u8, value: ?[]const u8 };
 
 pub const WriteError = error{ OutOfMemory, LockTimeout, LockUnavailable, FileSystem };
+
+/// The variable that names the env file instead of `~/.ymir/env`.
+pub const PATH_ENV = "YMIR_ENV_FILE";
+
+/// The env file's path, found as the reference finds it (a0301b53d src/agent/envfile.odin:23):
+/// `explicit` (the value of `PATH_ENV`) when it is not empty, else `<home>/.ymir/env`,
+/// whatever the state folder is.
+pub fn file_path(
+    arena: std.mem.Allocator,
+    explicit: ?[]const u8,
+    home: ?[]const u8,
+) error{OutOfMemory}![]const u8 {
+    if (explicit) |value| {
+        if (value.len > 0) return arena.dupe(u8, value);
+    }
+    return arena.print("{s}/.ymir/env", .{home orelse ""});
+}
 
 /// The values of the file text: `KEY=value` lines, `export ` and quotes allowed, `#` starts a
 /// comment line. A later line of a key wins; an empty value is no value.
@@ -206,4 +224,15 @@ test "env file: a write keeps the other process's keys, sorts them and drops com
         const stat = try tmp.dir.statFile(io, "env", .{});
         try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
     }
+}
+
+// reference: src/agent/envfile.odin:23 (a0301b53d): YMIR_ENV_FILE when set, else
+// HOME/.ymir/env; an empty YMIR_ENV_FILE counts as unset there too.
+test "env file: the path is YMIR_ENV_FILE, else HOME/.ymir/env" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("/x/my.env", try file_path(arena, "/x/my.env", "/home/u"));
+    try testing.expectEqualStrings("/home/u/.ymir/env", try file_path(arena, null, "/home/u"));
+    try testing.expectEqualStrings("/home/u/.ymir/env", try file_path(arena, "", "/home/u"));
 }
