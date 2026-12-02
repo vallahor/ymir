@@ -135,21 +135,64 @@ pub fn check_api(api: ?*const Api, diagnostics: ?*Diagnostics) ApiError!*const A
     return table;
 }
 
+/// Why `library_path_windows` refuses a path.
+pub const LibraryPathError = error{ PathNotAbsolute, PathNotNormal } || Allocator.Error;
+
+/// The path LoadLibraryExW gets for the library at `path`: fully qualified (a drive or a UNC
+/// share), with `\` separators and no `.` or `..` part, so the loader searches no folder and
+/// loads the file that was checked. A file name with no extension gets a trailing `.`: else the
+/// loader appends `.dll` and loads another file (LoadLibraryExW, learn.microsoft.com).
+pub fn library_path_windows(scratch: Allocator, path: []const u8) LibraryPathError![]const u8 {
+    switch (std.fs.path.getWin32PathType(u8, path)) {
+        .drive_absolute, .unc_absolute => {},
+        .drive_relative, .rooted, .relative, .local_device, .root_local_device => {
+            return error.PathNotAbsolute;
+        },
+    }
+    const out = try scratch.alloc(u8, path.len + 1);
+    for (path, out[0..path.len]) |byte, *slot| slot.* = if (byte == '/') '\\' else byte;
+    const full = out[0..path.len];
+    var parts = std.mem.splitScalar(u8, full, '\\');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
+            return error.PathNotNormal;
+        }
+    }
+    const name_start = if (std.mem.findScalarLast(u8, full, '\\')) |at| at + 1 else 0;
+    if (std.mem.findScalar(u8, full[name_start..], '.') != null) return full;
+    out[path.len] = '.';
+    assert(out.len == path.len + 1);
+    return out;
+}
+
 /// A loaded shared library. std.DynLib has no Windows side in this Zig, so Windows calls
-/// LoadLibraryW and GetProcAddress itself.
+/// LoadLibraryExW and GetProcAddress itself.
 pub const Library = if (builtin.os.tag == .windows) struct {
     handle: *anyopaque,
 
-    extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+    /// The library's own folder and System32 only: never PATH, the current folder or the
+    /// application folder, for the library and for the libraries it imports.
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x00000100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x00000800;
+
+    pub const OpenError = LibraryPathError || error{ InvalidWtf8, FileNotFound };
+
+    extern "kernel32" fn LoadLibraryExW(
+        name: [*:0]const u16,
+        file: ?*anyopaque,
+        flags: u32,
+    ) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn GetProcAddress(
         module: *anyopaque,
         name: [*:0]const u8,
     ) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn FreeLibrary(module: *anyopaque) callconv(.winapi) c_int;
 
-    pub fn open(scratch: Allocator, path: []const u8) !@This() {
-        const wide = try std.unicode.wtf8ToWtf16LeAllocZ(scratch, path);
-        return .{ .handle = LoadLibraryW(wide.ptr) orelse return error.FileNotFound };
+    pub fn open(scratch: Allocator, path: []const u8) OpenError!@This() {
+        const full = try library_path_windows(scratch, path);
+        const wide = try std.unicode.wtf8ToWtf16LeAllocZ(scratch, full);
+        const flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        return .{ .handle = LoadLibraryExW(wide.ptr, null, flags) orelse return error.FileNotFound };
     }
 
     pub fn lookup(library: *@This(), comptime T: type, name: [:0]const u8) ?T {
@@ -532,4 +575,49 @@ test "native plugin: a library with no entry is refused" {
         error.LibraryOpen,
         plugin.load(testing.allocator, arena.allocator(), "/nonexistent/plugin.so", "{}", null),
     );
+}
+
+// no reference test: git grep -n -i "LoadLibrary" a0301b53d -- src (none; the reference
+// refuses plugins on Windows in src/platform/plugin_file_windows.odin:4)
+test "native plugin: the Windows library path is fully qualified and keeps its file name" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "C:\\state\\plugins\\native\\hello\\plugin.dll",
+        try library_path_windows(arena, "C:\\state\\plugins\\native\\hello\\plugin.dll"),
+    );
+    try std.testing.expectEqualStrings(
+        "C:\\state\\plugins\\native\\hello\\plugin.so",
+        try library_path_windows(arena, "C:\\state/plugins/native/hello/plugin.so"),
+    );
+    try std.testing.expectEqualStrings(
+        "C:\\state\\hello\\lib\\plugin.",
+        try library_path_windows(arena, "C:/state/hello/lib/plugin"),
+    );
+    try std.testing.expectEqualStrings(
+        "\\\\server\\share\\hello\\plugin.dll",
+        try library_path_windows(arena, "\\\\server\\share\\hello\\plugin.dll"),
+    );
+}
+
+// no reference test: git grep -n -i "LoadLibrary" a0301b53d -- src (none; the reference
+// refuses plugins on Windows in src/platform/plugin_file_windows.odin:4)
+test "native plugin: a Windows library path that the loader would search is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refused = [_]struct { []const u8, LibraryPathError }{
+        .{ "plugin.dll", error.PathNotAbsolute },
+        .{ "lib\\plugin.dll", error.PathNotAbsolute },
+        .{ "C:plugin.dll", error.PathNotAbsolute },
+        .{ "\\state\\plugin.dll", error.PathNotAbsolute },
+        .{ "\\\\?\\C:\\state\\plugin.dll", error.PathNotAbsolute },
+        .{ "\\\\.\\C:\\state\\plugin.dll", error.PathNotAbsolute },
+        .{ "C:\\state\\..\\other\\plugin.dll", error.PathNotNormal },
+        .{ "C:\\state\\.\\plugin.dll", error.PathNotNormal },
+    };
+    for (refused) |case| {
+        try std.testing.expectError(case[1], library_path_windows(arena, case[0]));
+    }
 }

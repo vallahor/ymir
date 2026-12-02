@@ -1,7 +1,10 @@
 //! One installed package: its manifest, its entry read safely, and the loaded plugin. Every
-//! path of the manifest stays inside the package and no part of it is a symbolic link, so a
-//! package cannot make the server read or load a file outside it. The library of a native
-//! package loads only after the manifest and the paths pass: loading can run its constructors.
+//! path of the manifest stays inside the package and no part of it is a symbolic link (on
+//! Windows: a junction or another reparse point), so a package cannot make the server read or
+//! load a file outside it. A file opens one part at a time, each part relative to the handle
+//! of the folder before it, and the open handle must be the object that was checked. The
+//! library of a native package loads only after the manifest and the paths pass: loading can
+//! run its constructors.
 
 const Package = @This();
 
@@ -45,10 +48,6 @@ pub fn load(
     harness: ?LuaPlugin.Harness,
     diagnostics: ?*Diagnostics,
 ) (LoadError || Allocator.Error)!void {
-    if (builtin.os.tag == .windows) {
-        // Fails closed: the reparse-safe traversal for Windows is not built yet.
-        return error.WindowsUnsupported;
-    }
     package.arena = .init(gpa);
     errdefer package.arena.deinit();
     const manifest = switch (try read_manifest(package.arena.allocator(), scratch, io, dir, root)) {
@@ -60,7 +59,14 @@ pub fn load(
     const entry = try scratch.dupe(u8, manifest.entry);
     switch (manifest.runtime) {
         .lua => {
-            const source = try read_file(scratch, io, dir, entry, SOURCE_BYTES_MAX) orelse
+            const source = try read_file(
+                scratch,
+                io,
+                dir,
+                entry,
+                SOURCE_BYTES_MAX,
+                NAME_RULES,
+            ) orelse
                 return refuse(diagnostics, .{
                     .root = root,
                     .entry = entry,
@@ -116,7 +122,7 @@ pub fn as_plugin(package: *Package) Plugin {
 }
 
 /// Why a package does not load.
-pub const LoadError = error{ WindowsUnsupported, ManifestRefused, EntryUnreadable } ||
+pub const LoadError = error{ ManifestRefused, EntryUnreadable } ||
     LuaPlugin.LoadError || NativePlugin.LoadError;
 
 /// The detail of a refused package.
@@ -137,7 +143,6 @@ pub fn describe(
 ) Allocator.Error![]const u8 {
     const d = diagnostics;
     return switch (err) {
-        error.WindowsUnsupported => "plugin packages do not load on Windows yet",
         error.ManifestRefused => d.manifest,
         error.EntryUnreadable => arena.print(
             "{s}: entry {s} is not readable or over 1 MiB",
@@ -168,6 +173,11 @@ pub const Read = union(enum) {
     refused: []const u8,
 };
 
+/// The file name rules a package path follows. Windows adds its own (`windows_name_valid`),
+/// and two paths of one package may not differ only in letter case there: they name one file.
+pub const NameRules = enum { posix, windows };
+pub const NAME_RULES: NameRules = if (builtin.os.tag == .windows) .windows else .posix;
+
 /// Reads the manifest in `dir` and checks every path of it; runs no plugin code. The
 /// manifest's strings live in `arena`; a refusal in `scratch`.
 pub fn read_manifest(
@@ -177,12 +187,25 @@ pub fn read_manifest(
     dir: std.Io.Dir,
     root: []const u8,
 ) Allocator.Error!Read {
+    return read_manifest_with(arena, scratch, io, dir, root, NAME_RULES);
+}
+
+/// `read_manifest` with the name rules of `rules`.
+fn read_manifest_with(
+    arena: Allocator,
+    scratch: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    root: []const u8,
+    rules: NameRules,
+) Allocator.Error!Read {
     const text = try read_file(
         scratch,
         io,
         dir,
         MANIFEST_NAME,
         manifest_module.MANIFEST_BYTES_MAX,
+        rules,
     ) orelse
         return .{ .refused = try scratch.print("{s}: no readable " ++ MANIFEST_NAME ++
             " of at most 64 KiB", .{root}) };
@@ -192,19 +215,27 @@ pub fn read_manifest(
     };
     assert(text.len <= manifest_module.MANIFEST_BYTES_MAX + 1);
     var part: []const u8 = "";
-    check_path(io, dir, manifest.entry, &part) catch |err| {
+    check_path(io, dir, manifest.entry, rules, &part) catch |err| {
         return .{ .refused = try scratch.print(
             "{s}: entry {s}: {s}",
             .{ root, manifest.entry, try describe_path(scratch, err, part) },
         ) };
     };
-    for (manifest.modules) |module| {
-        check_path(io, dir, module, &part) catch |err| {
+    for (manifest.modules, 0..) |module, index| {
+        check_path(io, dir, module, rules, &part) catch |err| {
             return .{ .refused = try scratch.print(
                 "{s}: module {s}: {s}",
                 .{ root, module, try describe_path(scratch, err, part) },
             ) };
         };
+        switch (rules) {
+            .posix => {},
+            .windows => if (same_file_windows(manifest.entry, manifest.modules[0..index], module)) |other|
+                return .{ .refused = try scratch.print(
+                    "{s}: module {s}: {s} names the same file on Windows",
+                    .{ root, module, other },
+                ) },
+        }
     }
     return .{ .manifest = .{ .text = text, .manifest = manifest } };
 }
@@ -218,22 +249,74 @@ pub fn register(arena: Allocator, plugin: Plugin) Allocator.Error!descriptor_mod
     return descriptor_module.parse_batch(arena, outcome.text);
 }
 
-/// The file at `path` in `dir`, or null when it does not open or is over `bytes_max`.
+/// The earlier path of the package (`entry` or one of `earlier`) that differs from `path`
+/// only in ASCII letter case, or null. Windows file names ignore that case, so both name one
+/// file there.
+fn same_file_windows(
+    entry: []const u8,
+    earlier: []const []const u8,
+    path: []const u8,
+) ?[]const u8 {
+    assert(earlier.len < manifest_module.MODULES_MAX);
+    if (std.ascii.eqlIgnoreCase(entry, path)) return entry;
+    for (earlier) |other| {
+        if (std.ascii.eqlIgnoreCase(other, path)) return other;
+    }
+    return null;
+}
+
+/// The file at `path` in `dir`, or null when it does not open safely or is over `bytes_max`.
 fn read_file(
     scratch: Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     path: []const u8,
     bytes_max: u32,
+    rules: NameRules,
 ) Allocator.Error!?[]const u8 {
-    return dir.readFileAlloc(io, path, scratch, .limited(bytes_max + 1)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+    var part: []const u8 = "";
+    const file = open_inside(io, dir, path, rules, &part) catch return null;
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(scratch, .limited(bytes_max + 1)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed, error.StreamTooLong => return null,
+        };
+}
+
+/// Opens the regular file `path` of the package in `dir` with the rules of this system: no
+/// part leaves the package or is a link. The caller closes the file.
+pub fn open_file(io: std.Io, dir: std.Io.Dir, path: []const u8) PathError!std.Io.File {
+    var part: []const u8 = "";
+    return open_inside(io, dir, path, NAME_RULES, &part);
+}
+
+/// Opens the folder `name` in `parent` and refuses a link at its end. On Windows an open with
+/// no follow does not fail for a junction or a symbolic link: it opens the reparse point
+/// itself. So the kind of the open handle decides, on every system.
+pub fn open_folder(
+    io: std.Io,
+    parent: std.Io.Dir,
+    name: []const u8,
+    options: std.Io.Dir.OpenOptions,
+) std.Io.Dir.OpenError!std.Io.Dir {
+    var no_follow = options;
+    no_follow.follow_symlinks = false;
+    const folder = try parent.openDir(io, name, no_follow);
+    const stat = folder.stat(io) catch {
+        folder.close(io);
+        return error.NotDir;
     };
+    if (stat.kind != .directory) {
+        folder.close(io);
+        return error.NotDir;
+    }
+    return folder;
 }
 
 /// Why a path of the package may not be read.
-const PathError = error{
+pub const PathError = error{
     PathLeaves,
     PathPartsMax,
     PartMissing,
@@ -241,6 +324,8 @@ const PathError = error{
     PathFolder,
     PartNotFolder,
     PartNotFile,
+    PartName,
+    PartChanged,
 };
 
 /// The refusal line of `err`; `part` is the part of the path it names.
@@ -253,24 +338,52 @@ fn describe_path(arena: Allocator, err: PathError, part: []const u8) Allocator.E
         error.PathFolder => "the path is a folder",
         error.PartNotFolder => arena.print("{s} is not a folder", .{part}),
         error.PartNotFile => arena.print("{s} is not a regular file", .{part}),
+        error.PartName => arena.print("{s} is not a valid Windows file name", .{part}),
+        error.PartChanged => arena.print("{s} changed while it was read", .{part}),
     };
 }
 
-/// Refuses a `path` that may not be read in the package: a part that escapes, a link, or no
-/// regular file at the end. `part` gets the part a refusal names.
-fn check_path(io: std.Io, dir: std.Io.Dir, path: []const u8, part: *[]const u8) PathError!void {
+/// Refuses a `path` that may not be read in the package: a part that escapes, a link, a
+/// name the rules refuse, or no regular file at the end. `part` gets the part a refusal names.
+fn check_path(
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    rules: NameRules,
+    part: *[]const u8,
+) PathError!void {
+    const file = try open_inside(io, dir, path, rules, part);
+    file.close(io);
+}
+
+/// Opens the regular file `path` in `dir`, one part at a time: each part is checked (not a
+/// link or a reparse point, an allowed name) relative to the folder handle before it, then
+/// opened with no follow, and the open handle must be the object that was checked. So a part
+/// that changes into a link between the check and the open is refused too.
+fn open_inside(
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    rules: NameRules,
+    part: *[]const u8,
+) PathError!std.Io.File {
     if (!manifest_module.inside_package(path)) return error.PathLeaves;
-    var parts: u32 = 0;
-    var end: usize = 0;
-    while (end < path.len) {
-        if (parts == PATH_PARTS_MAX) return error.PathPartsMax;
-        parts += 1;
-        end = if (std.mem.findScalarPos(u8, path, end, '/')) |at| at else path.len;
+    var folder = dir;
+    var owned = false;
+    defer if (owned) folder.close(io);
+    var start: usize = 0;
+    for (0..PATH_PARTS_MAX) |_| {
+        const end = std.mem.findScalarPos(u8, path, start, '/') orelse path.len;
+        const name = path[start..end];
         const last = end == path.len;
         part.* = path[0..end];
-        const stat = dir.statFile(
+        switch (rules) {
+            .posix => {},
+            .windows => if (!windows_name_valid(name)) return error.PartName,
+        }
+        const stat = folder.statFile(
             io,
-            path[0..end],
+            name,
             .{ .follow_symlinks = false },
         ) catch return error.PartMissing;
         switch (stat.kind) {
@@ -279,10 +392,75 @@ fn check_path(io: std.Io, dir: std.Io.Dir, path: []const u8, part: *[]const u8) 
             .file => if (!last) return error.PartNotFolder,
             else => return error.PartNotFile,
         }
-        end += 1;
+        if (last) {
+            const file = folder.openFile(io, name, .{
+                .follow_symlinks = false,
+                .allow_directory = false,
+            }) catch return error.PartMissing;
+            const opened = file.stat(io) catch {
+                file.close(io);
+                return error.PartMissing;
+            };
+            if (opened.kind != .file or opened.inode != stat.inode) {
+                file.close(io);
+                return error.PartChanged;
+            }
+            assert(part.*.len == path.len);
+            return file;
+        }
+        const next = folder.openDir(io, name, .{ .follow_symlinks = false }) catch
+            return error.PartMissing;
+        const opened = next.stat(io) catch {
+            next.close(io);
+            return error.PartMissing;
+        };
+        if (opened.kind != .directory or opened.inode != stat.inode) {
+            next.close(io);
+            return error.PartChanged;
+        }
+        if (owned) folder.close(io);
+        folder = next;
+        owned = true;
+        start = end + 1;
     }
-    assert(parts <= PATH_PARTS_MAX);
-    assert(part.*.len == path.len);
+    return error.PathPartsMax;
+}
+
+/// The longest reserved device name, `conout$`.
+const DEVICE_BYTES_MAX = 7;
+
+/// The reserved device names of Windows, in lower case. Source: Microsoft, "Naming Files,
+/// Paths, and Namespaces" (learn.microsoft.com/windows/win32/fileio/naming-a-file): CON, PRN,
+/// AUX, NUL, COM0 to COM9, LPT0 to LPT9 and the superscript digits ¹ ² ³; CONIN$ and CONOUT$
+/// name the console too.
+const RESERVED_NAMES = std.StaticStringMap(void).initComptime(.{
+    .{"con"},         .{"prn"},         .{"aux"},         .{"nul"},         .{"conin$"},
+    .{"conout$"},     .{"com0"},        .{"com1"},        .{"com2"},        .{"com3"},
+    .{"com4"},        .{"com5"},        .{"com6"},        .{"com7"},        .{"com8"},
+    .{"com9"},        .{"com\xc2\xb9"}, .{"com\xc2\xb2"}, .{"com\xc2\xb3"}, .{"lpt0"},
+    .{"lpt1"},        .{"lpt2"},        .{"lpt3"},        .{"lpt4"},        .{"lpt5"},
+    .{"lpt6"},        .{"lpt7"},        .{"lpt8"},        .{"lpt9"},        .{"lpt\xc2\xb9"},
+    .{"lpt\xc2\xb2"}, .{"lpt\xc2\xb3"},
+});
+
+/// True when Windows reads the file name `name` as written: no reserved device name (also
+/// with an extension, as `con.lua`), no trailing dot or space (Windows drops them), none of
+/// `< > : " / \ | ? *` or a control byte, and no `~` before a digit (an 8.3 short name can
+/// name another file of the folder).
+pub fn windows_name_valid(name: []const u8) bool {
+    if (name.len == 0) return false;
+    const tail = name[name.len - 1];
+    if (tail == '.' or tail == ' ') return false;
+    for (name, 0..) |byte, at| switch (byte) {
+        0...31, '<', '>', ':', '"', '/', '\\', '|', '?', '*' => return false,
+        '~' => if (at + 1 < name.len and std.ascii.isDigit(name[at + 1])) return false,
+        else => {},
+    };
+    const stem_end = std.mem.findScalar(u8, name, '.') orelse name.len;
+    const stem = std.mem.trimEnd(u8, name[0..stem_end], " ");
+    if (stem.len > DEVICE_BYTES_MAX) return true;
+    var lower: [DEVICE_BYTES_MAX]u8 = undefined;
+    return !RESERVED_NAMES.has(std.ascii.lowerString(&lower, stem));
 }
 
 const testing = std.testing;
@@ -438,4 +616,101 @@ test "plugin package: a harness call during registration fails the registration"
     );
     defer package.deinit();
     try testing.expect((try register(arena.allocator(), package.as_plugin())) == .refused);
+}
+
+// no reference test: git grep -n -i "reserved\|CON\b" a0301b53d -- src/platform src/plugin_host
+// (none; the reference refuses plugins on Windows in src/platform/plugin_file_windows.odin:4)
+test "plugin package: Windows names refuse devices, trailing dots and spaces, and short names" {
+    const refused = [_][]const u8{
+        "CON",     "con",         "con.lua", "Con.Lua",      "CON .lua", "nul",
+        "aux.txt", "prn",         "com1",    "COM9.dll",     "com0",     "lpt1",
+        "LPT9.x",  "com\xc2\xb9", "conin$",  "CONOUT$",      "plugin.",  "plugin ",
+        "a<b",     "a>b",         "a\"b",    "a|b",          "a?b",      "a*b",
+        "a:b",     "a\\b",        "a\x01b",  "PLUGIN~1.LUA", "",
+    };
+    for (refused) |name| {
+        if (windows_name_valid(name)) {
+            std.debug.print("expected a refusal of \"{s}\"\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    const accepted = [_][]const u8{
+        "plugin.lua", "console.lua", "com10", "lpt", "nul-free.lua", "connect", "a~b", ".hidden",
+    };
+    for (accepted) |name| {
+        if (!windows_name_valid(name)) {
+            std.debug.print("expected \"{s}\" to pass\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+// no reference test: git grep -n -i "reserved\|CON\b" a0301b53d -- src/platform src/plugin_host
+// (none; the reference refuses plugins on Windows in src/platform/plugin_file_windows.odin:4)
+test "plugin package: a reserved Windows name is refused under the Windows rules only" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const manifest = "{\"id\":\"hello\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
+        "\"runtime\":\"lua\",\"entry\":\"lib/CON.lua\",\"roles\":\"server\"}";
+    try write_package(tmp.dir, manifest);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib/CON.lua", .data = LUA_ENTRY });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const windows = try read_manifest_with(a, a, testing.io, tmp.dir, ".", .windows);
+    try testing.expectEqualStrings(
+        ".: entry lib/CON.lua: lib/CON.lua is not a valid Windows file name",
+        windows.refused,
+    );
+    const posix = try read_manifest_with(a, a, testing.io, tmp.dir, ".", .posix);
+    try testing.expect(posix == .manifest);
+}
+
+// no reference test: git grep -n -i "eqlIgnoreCase\|case" a0301b53d -- src/plugin_host (none;
+// the reference refuses plugins on Windows in src/platform/plugin_file_windows.odin:4)
+test "plugin package: two paths that differ only in case are refused under the Windows rules" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const manifest = "{\"id\":\"hello\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
+        "\"runtime\":\"lua\",\"entry\":\"lib/plugin.lua\",\"roles\":\"server\"," ++
+        "\"modules\":[\"lib/util.lua\",\"lib/Plugin.lua\"]}";
+    try write_package(tmp.dir, manifest);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib/plugin.lua", .data = LUA_ENTRY });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib/util.lua", .data = "return 1" });
+    // A case-sensitive file system needs the second name too.
+    tmp.dir.writeFile(testing.io, .{ .sub_path = "lib/Plugin.lua", .data = "return 2" }) catch |err|
+        switch (err) {
+            error.PathAlreadyExists => {},
+            else => |other| return other,
+        };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const windows = try read_manifest_with(a, a, testing.io, tmp.dir, ".", .windows);
+    try testing.expectEqualStrings(
+        ".: module lib/Plugin.lua: lib/plugin.lua names the same file on Windows",
+        windows.refused,
+    );
+}
+
+// no reference test: git grep -n "plugin.json" a0301b53d -- src/plugin_host/*_test.odin
+// (no test of a linked manifest)
+test "plugin package: a manifest behind a symbolic link is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "outside");
+    try tmp.dir.createDirPath(testing.io, "package/lib");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "outside/plugin.json", .data = LUA_MANIFEST });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "package/lib/plugin.lua",
+        .data = LUA_ENTRY,
+    });
+    try tmp.dir.symLink(testing.io, "../outside/plugin.json", "package/plugin.json", .{});
+    var package = try tmp.dir.openDir(testing.io, "package", .{});
+    defer package.close(testing.io);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const read = try read_manifest(a, a, testing.io, package, "pkg");
+    try testing.expectEqualStrings("pkg: no readable plugin.json of at most 64 KiB", read.refused);
 }
