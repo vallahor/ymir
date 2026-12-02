@@ -1561,8 +1561,10 @@ pub const View = struct {
                     });
                 }
             },
+            // reference: src/agent/api_events.odin:149-158 (an open request is a dialog, never a
+            // timeline row): the card shows its subject once.
+            .request => {},
             .reasoning,
-            .request,
             .mail,
             .reference,
             .worker,
@@ -3164,7 +3166,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .height = .{ .fixed = height },
             .direction = .column,
         });
-        try empty_hint(ctx, options.open, height, options.empty);
+        // A session whose rows draw no line (an open request: its card shows it) has started.
+        const hint = if (timeline.row_count() > 0) "" else options.empty;
+        try empty_hint(ctx, options.open, height, hint);
         ymui.box_end(ctx);
         return;
     }
@@ -4900,6 +4904,16 @@ fn keeps_fill(kind: LineKind) bool {
     };
 }
 
+/// The word before a note row's text: a user word, never the wire kind's name.
+fn note_label(kind: wire.ItemKind) []const u8 {
+    return switch (kind) {
+        .reasoning => "Thinking",
+        .reference => "Reference",
+        .worker => "Worker",
+        else => "",
+    };
+}
+
 /// The part of the row's text that a line shows.
 fn part_of(line: Line, row: RowView) []const u8 {
     if (line.input) return input_of(row)[line.start..][0..line.len];
@@ -5879,13 +5893,15 @@ fn draw_line(
                         .wrap = .none,
                     });
                 } else {
-                    const kind_opts: ymui.element.LabelOptions = .{
-                        .color = .faint,
-                        .wrap = .none,
+                    // A notice is its text alone (reference: src/agent/adapter.odin:186-190);
+                    // its level gives the color.
+                    const color: ymui.command.ColorToken = switch (row.detail.notice) {
+                        .info => .muted,
+                        .warning => .warning,
+                        .@"error" => .danger,
                     };
-                    _ = try ymui.label(ctx, @src(), @tagName(row.kind), kind_opts);
                     const text = clip(if (part.len > 0) part else row.title);
-                    _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
+                    _ = try ymui.label(ctx, @src(), text, .{ .color = color, .wrap = .none });
                 }
             },
             .mail => {
@@ -5904,7 +5920,7 @@ fn draw_line(
             },
             else => {
                 const kind_options: ymui.element.LabelOptions = .{ .color = .faint, .wrap = .none };
-                _ = try ymui.label(ctx, @src(), @tagName(row.kind), kind_options);
+                _ = try ymui.label(ctx, @src(), note_label(row.kind), kind_options);
                 const text = clip(if (part.len > 0) part else row.title);
                 _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
             },
