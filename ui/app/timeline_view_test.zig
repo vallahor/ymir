@@ -861,6 +861,23 @@ test "timeline notice: a failed answer after retries shows the error once" {
     try testing.expect(std.mem.find(u8, recorded, "gave up after 4 retries") != null);
 }
 
+// reference: src/gui/app_thinking.odin:29-30 ("Thinking" while it thinks, "Thought" after when
+// its time is unknown; i18n.odin:806-807) and :42 (a one-line preview of the text)
+test "timeline reasoning: a running thought reads Thinking, a completed one Thought" {
+    var live = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"running\"," ++
+        "\"data\":{\"text\":\"Check the parser first.\"}}");
+    defer live.deinit();
+    const live_recorded = try live.record();
+    try testing.expect(std.mem.find(u8, live_recorded, "\"Thinking\"") != null);
+    try testing.expect(std.mem.find(u8, live_recorded, "\"Check the parser first.\"") != null);
+    var done = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Check the parser first.\"}}");
+    defer done.deinit();
+    const done_recorded = try done.record();
+    try testing.expect(std.mem.find(u8, done_recorded, "\"Thought\"") != null);
+    try testing.expect(std.mem.find(u8, done_recorded, "\"Thinking\"") == null);
+}
+
 // reference: src/agent/api_events.odin:149-158 (request.opened is a dialog, never a timeline
 // row; request.resolved closes the dialog)
 test "timeline request: an approval request draws no row under its card" {

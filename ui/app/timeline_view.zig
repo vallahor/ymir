@@ -5922,7 +5922,10 @@ fn draw_line(
             },
             else => {
                 const kind_options: ymui.element.LabelOptions = .{ .color = .faint, .wrap = .none };
-                _ = try ymui.label(ctx, @src(), note_label(row.kind), kind_options);
+                // A thought that ended reads "Thought" (reference: src/gui/app_thinking.odin:29).
+                const done_thinking = row.kind == .reasoning and row.state != .running;
+                const label = if (done_thinking) "Thought" else note_label(row.kind);
+                _ = try ymui.label(ctx, @src(), label, kind_options);
                 const text = clip(if (part.len > 0) part else row.title);
                 _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
             },
