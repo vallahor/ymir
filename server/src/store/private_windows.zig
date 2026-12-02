@@ -1,9 +1,10 @@
 //! The owner checks of the user's private files on Windows: the consent stores (`mcp.db`,
 //! `plugins.db`, `trust.db`) and the plugin packages. A file the server makes gets the
 //! protected DACL `D:P(A;;FA;;;<user SID>)`: the user's entry only. A file and its folder are
-//! refused when they are a reparse point, the file has more than one link, the owner is not
-//! the user, or an allow entry gives a write right to a SID other than the user, SYSTEM
-//! (S-1-5-18) or Administrators (S-1-5-32-544): no other account, group or Everyone.
+//! refused when they are a reparse point, the file has more than one link, or the owner or an
+//! allow entry with a write right is a SID other than the user, SYSTEM (S-1-5-18) or
+//! Administrators (S-1-5-32-544): no other account, group or Everyone. Administrators is a
+//! valid owner because an elevated administrator's token makes it the owner of each new file.
 
 const std = @import("std");
 const win32 = @import("../loop/win32.zig");
@@ -176,7 +177,7 @@ fn check(handle: HANDLE, user: *named_pipe.TokenUser, folder: bool) Error!void {
         return error.Unsafe;
     }
     defer _ = win32.LocalFree(descriptor);
-    if (owner == null or win32.EqualSid(owner.?, user.sid()) == 0) return error.Unsafe;
+    if (!trusted(owner orelse return error.Unsafe, user)) return error.Unsafe;
     // A null DACL gives everyone every right.
     const list = dacl orelse return error.Unsafe;
     const header: *const AclHeader = @ptrCast(@alignCast(list));
@@ -186,10 +187,13 @@ fn check(handle: HANDLE, user: *named_pipe.TokenUser, folder: bool) Error!void {
         if (win32.GetAce(list, @intCast(index), &entry) == 0) return error.Unsafe;
         const ace: *AllowedAce = @ptrCast(@alignCast(entry.?));
         if (ace.AceType != ACCESS_ALLOWED_ACE_TYPE or ace.Mask & WRITE_RIGHTS == 0) continue;
-        const ace_sid: *anyopaque = @ptrCast(&ace.SidStart);
-        if (win32.EqualSid(ace_sid, user.sid()) != 0) continue;
-        if (win32.IsWellKnownSid(ace_sid, WIN_LOCAL_SYSTEM_SID) != 0) continue;
-        if (win32.IsWellKnownSid(ace_sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0) continue;
-        return error.Unsafe;
+        if (!trusted(@ptrCast(&ace.SidStart), user)) return error.Unsafe;
     }
+}
+
+/// True when `sid` may own or write a private file: the user, SYSTEM or Administrators.
+fn trusted(sid: *anyopaque, user: *named_pipe.TokenUser) bool {
+    if (win32.EqualSid(sid, user.sid()) != 0) return true;
+    if (win32.IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0) return true;
+    return win32.IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0;
 }
