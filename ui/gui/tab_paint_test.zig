@@ -556,3 +556,179 @@ test "tab paint: Main and a wire worker select, hover, pin and close" {
     defer image.deinit(gpa);
     _ = try check_tab(ctx, image, try box(ctx, "main_tab"), .active, true);
 }
+
+const ButtonInsets = struct {
+    outer_left: u32,
+    outer_right: u32,
+    outer_top: u32,
+    outer_bottom: u32,
+    inner_left: u32,
+    inner_right: u32,
+    inner_top: u32,
+    inner_bottom: u32,
+    ink_left: u32,
+    ink_right: u32,
+    ink_top: u32,
+    ink_bottom: u32,
+    pad_left: u32,
+    pad_right: u32,
+    pad_top: u32,
+    pad_bottom: u32,
+};
+
+fn measure_button_insets(
+    image: Image,
+    rect: Rect,
+    density: u8,
+    fill: Color,
+    border: ?Color,
+) !ButtonInsets {
+    const d: f32 = @floatFromInt(density);
+    const outer_left: u32 = @intFromFloat(@round(rect.x * d));
+    const outer_top: u32 = @intFromFloat(@round(rect.y * d));
+    const outer_right: u32 = @intFromFloat(@round((rect.x + rect.width) * d));
+    const outer_bottom: u32 = @intFromFloat(@round((rect.y + rect.height) * d));
+    try expect(outer_right > outer_left and outer_bottom > outer_top);
+
+    const mid_y = (outer_top + outer_bottom) / 2;
+    const mid_x = (outer_left + outer_right) / 2;
+    var inner_left = outer_left;
+    var inner_right = outer_right;
+    var inner_top = outer_top;
+    var inner_bottom = outer_bottom;
+    if (border) |stroke| {
+        while (inner_left < outer_right and
+            std.meta.eql(image.pixel(inner_left, mid_y).*, stroke))
+        {
+            inner_left += 1;
+        }
+        while (inner_right > inner_left and
+            std.meta.eql(image.pixel(inner_right - 1, mid_y).*, stroke))
+        {
+            inner_right -= 1;
+        }
+        while (inner_top < outer_bottom and
+            std.meta.eql(image.pixel(mid_x, inner_top).*, stroke))
+        {
+            inner_top += 1;
+        }
+        while (inner_bottom > inner_top and
+            std.meta.eql(image.pixel(mid_x, inner_bottom - 1).*, stroke))
+        {
+            inner_bottom -= 1;
+        }
+    }
+    try expect(inner_right > inner_left and inner_bottom > inner_top);
+
+    var ink_left = inner_right;
+    var ink_right = inner_left;
+    var ink_top = inner_bottom;
+    var ink_bottom = inner_top;
+    for (inner_top..inner_bottom) |y| {
+        for (inner_left..inner_right) |x| {
+            const px = image.pixel(@intCast(x), @intCast(y)).*;
+            if (std.meta.eql(px, fill)) continue;
+            if (border) |stroke| {
+                if (std.meta.eql(px, stroke)) continue;
+            }
+            // Skip rounded corner exterior pixels near the button corners.
+            const xi: u32 = @intCast(x);
+            const yi: u32 = @intCast(y);
+            const near_x = (xi - outer_left) < 6 * @as(u32, density) or
+                (outer_right - 1 - xi) < 6 * @as(u32, density);
+            const near_y = (yi - outer_top) < 6 * @as(u32, density) or
+                (outer_bottom - 1 - yi) < 6 * @as(u32, density);
+            if (near_x and near_y) continue;
+            ink_left = @min(ink_left, xi);
+            ink_right = @max(ink_right, xi + 1);
+            ink_top = @min(ink_top, yi);
+            ink_bottom = @max(ink_bottom, yi + 1);
+        }
+    }
+    try expect(ink_left < ink_right and ink_top < ink_bottom);
+    return .{
+        .outer_left = outer_left,
+        .outer_right = outer_right,
+        .outer_top = outer_top,
+        .outer_bottom = outer_bottom,
+        .inner_left = inner_left,
+        .inner_right = inner_right,
+        .inner_top = inner_top,
+        .inner_bottom = inner_bottom,
+        .ink_left = ink_left,
+        .ink_right = ink_right,
+        .ink_top = ink_top,
+        .ink_bottom = ink_bottom,
+        .pad_left = ink_left - inner_left,
+        .pad_right = inner_right - ink_right,
+        .pad_top = ink_top - inner_top,
+        .pad_bottom = inner_bottom - ink_bottom,
+    };
+}
+
+// no reference test: git grep -n -i 'Start worktree' a0301b53d -- src/gui finds none;
+// item 6 (user 2026-12-02): Start chat and Start worktree share height and inner padding.
+test "start view paint: Start chat and Start worktree share height and inner padding at s1 and s2" {
+    for ([_]u8{ 1, 2 }) |density| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.set_project("ymir");
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+
+        const chat = try box(ctx, "start_chat");
+        const worktree = try box(ctx, "start_worktree");
+        try std.testing.expectEqual(chat.height, worktree.height);
+        try std.testing.expectEqual(chat.y, worktree.y);
+
+        var image = try driver.inner.capture(gpa);
+        defer image.deinit(gpa);
+        const theme = &ctx.options.theme;
+        const rgba_bytes = struct {
+            fn f(c: ymui.command.Rgba) Color {
+                return .{ c.r, c.g, c.b, c.a };
+            }
+        }.f;
+        const accent = rgba_bytes(theme.rgba(.accent));
+        const input_fill = rgba_bytes(theme.rgba(.input));
+        const border_col = rgba_bytes(theme.rgba(.border));
+
+        const chat_label = try caption(ctx, chat, "Start chat");
+        const wt_label = try caption(ctx, worktree, "Start worktree");
+        const chat_m = try measure_button_insets(image, chat, density, accent, null);
+        const wt_m = try measure_button_insets(image, worktree, density, input_fill, border_col);
+        const d: f32 = @floatFromInt(density);
+        // Layout label insets from the drawn inner edge match symmetrically within 1 physical px.
+        const chat_box_l = chat_label.x * d - @as(f32, @floatFromInt(chat_m.inner_left));
+        const chat_box_r = @as(f32, @floatFromInt(chat_m.inner_right)) -
+            (chat_label.x + chat_label.width) * d;
+        const wt_box_l = wt_label.x * d - @as(f32, @floatFromInt(wt_m.inner_left));
+        const wt_box_r = @as(f32, @floatFromInt(wt_m.inner_right)) -
+            (wt_label.x + wt_label.width) * d;
+        try std.testing.expectApproxEqAbs(chat_box_l, chat_box_r, 1);
+        try std.testing.expectApproxEqAbs(wt_box_l, wt_box_r, 1);
+        try std.testing.expectApproxEqAbs(chat_box_l, wt_box_l, 1);
+        try std.testing.expectApproxEqAbs(chat_box_r, wt_box_r, 1);
+        // Rendered ink insets from the drawn inner edge match within 1 physical px.
+        try std.testing.expectApproxEqAbs(
+            @as(f32, @floatFromInt(chat_m.pad_left)),
+            @as(f32, @floatFromInt(wt_m.pad_left)),
+            1,
+        );
+        try std.testing.expectApproxEqAbs(
+            @as(f32, @floatFromInt(chat_m.pad_right)),
+            @as(f32, @floatFromInt(wt_m.pad_right)),
+            1,
+        );
+    }
+}
