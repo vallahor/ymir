@@ -49,6 +49,9 @@ pub const ALDUIN: themes.Preset = .{
         .splitter = hex("#3a3a3a"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#878787"),
+        .line_number_active = hex("#458588"),
+        .line_active_bg = hex("#262626"),
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

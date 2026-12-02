@@ -40,6 +40,9 @@ pub fn classic() Theme {
             .splitter = rgb(74, 79, 76),
             .pane_border = .{},
             .clear = .{},
+            .line_number = rgb(146, 154, 146),
+            .line_number_active = rgb(108, 160, 224),
+            .line_active_bg = rgb(31, 38, 38),
         }),
         .code = ymui.themes.code_colors(.{
             .none = .{},

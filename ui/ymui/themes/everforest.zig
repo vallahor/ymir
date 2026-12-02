@@ -49,6 +49,9 @@ pub const EVERFOREST_LIGHT: themes.Preset = .{
         .splitter = hex("#e7e5d4"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#828689"),
+        .line_number_active = hex("#e69875"),
+        .line_active_bg = hex("#e6e9d4"),
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

@@ -80,6 +80,9 @@ test "themes: Targino has the values of its source table" {
         .{ .warning, "#af7c55" }, // warn
         .{ .diff_add, "#14221d" }, // editor.diff_hunk.added.background over the editor
         .{ .diff_remove, "#2e151b" }, // editor.diff_hunk.deleted.background over the editor
+        .{ .line_number, "#493441" }, // targino.nvim LineNr (init.lua:42-44)
+        .{ .line_number_active, "#a1495c" }, // targino.nvim CursorLineNr fg (init.lua:45)
+        .{ .line_active_bg, "#291c28" }, // targino.nvim CursorLine, CursorLineNr bg (27,45)
     };
     for (ui_rows) |row| {
         errdefer std.debug.print("{t}\n", .{row[0]});

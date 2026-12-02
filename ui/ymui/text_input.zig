@@ -1091,13 +1091,17 @@ fn draw_lines(
                 else
                     .fit,
                 .fill = if (options.code) |code|
-                    if (code.current_line and line == look.caret_line) .selection else .none
+                    if (code.current_line and line == look.caret_line) .line_active_bg else .none
                 else
                     .none,
             });
             if (look.focused and line == look.caret_line) caret_row = row_id;
             if (look.gutter > 0) {
-                try draw_line_number(ctx, source_line, look.gutter, options.role);
+                const active = if (options.code) |code|
+                    code.current_line and line == look.caret_line
+                else
+                    false;
+                try draw_line_number(ctx, source_line, look.gutter, options.role, active);
             }
             // In cells, a one-line view starts on a whole codepoint.
             const from = if (edit.first > start and edit.first <= end) edit.first else start;
@@ -1189,13 +1193,19 @@ fn draw_lines(
     return caret_row;
 }
 
-fn draw_line_number(ctx: *Context, line: u32, width: f32, role: metrics.TextRole) Error!void {
+fn draw_line_number(
+    ctx: *Context,
+    line: u32,
+    width: f32,
+    role: metrics.TextRole,
+    active: bool,
+) Error!void {
     _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = width }, .align_x = .end });
     defer element.box_end(ctx);
     var bytes: [NUMBER_BYTES_MAX]u8 = undefined;
     _ = try element.label(ctx, @src(), line_number(&bytes, line), .{
         .role = role,
-        .color = .muted,
+        .color = if (active) .line_number_active else .line_number,
         .wrap = .none,
     });
 }

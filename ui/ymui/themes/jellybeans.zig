@@ -49,6 +49,9 @@ pub const JELLYBEANS: themes.Preset = .{
         .splitter = hex("#2e2e2e"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#797979"),
+        .line_number_active = hex("#97bedc"),
+        .line_active_bg = hex("#2a2f34"),
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

@@ -73,6 +73,9 @@ fn colors(palette: *const Palette) themes.Colors {
         .splitter = palette.border,
         .pane_border = .{},
         .clear = .{},
+        .line_number = palette.muted,
+        .line_number_active = palette.accent,
+        .line_active_bg = mix(palette.surface, palette.active_border, 13),
     });
 }
 
