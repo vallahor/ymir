@@ -38,10 +38,6 @@ rectangle 28,1 72x1 color=background radius=none tag=center_tabs
 rectangle 28,1 6x1 color=surface radius=round tag=main_tab
 text 29,1 4x1 role=small color=text "Main"
 text 35,1 1x1 role=ui color=muted "+" icon=plus
-scissor_start 29,2 70x13
-text 29,2 7x1 role=ui color=faint "request"
-text 37,2 18x1 role=ui color=muted "bash: rm -rf build"
-scissor_end 0,0 0x0
 scissor_start 29,15 70x4
 rectangle 29,15 70x4 color=background radius=pill tag=prompt_card
 scissor_start 30,16 68x1

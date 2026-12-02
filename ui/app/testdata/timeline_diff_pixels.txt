@@ -52,7 +52,7 @@ rectangle 660,80 114x37.5 color=code radius=bubble tag=user_bubble
 text 672,88 88x16 role=ui color=strong "Rename them"
 border 660,80 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
 text 192,154.75 16x16 role=ui color=muted "‹" icon=chevron_left
-text 216,154.75 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+text 216,154.75 144x16 role=ui color=muted "Hide Work · 1 tool"
 text 759,154.75 16x16 role=ui color=muted "▾" icon=chevron_down
 text 192,178.25 16x16 role=ui color=muted "✎" icon=square_pen
 text 216,178.25 48x16 role=ui color=muted "Edited"

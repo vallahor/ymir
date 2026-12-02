@@ -49,6 +49,9 @@ pub const Output = union(enum) {
     delta: []const u8,
     /// The open message ends with this whole text; valid until the next call.
     message_end: []const u8,
+    /// Thinking text of the model call; valid until the next call. The runner shows it as a
+    /// reasoning item until the answer or a tool call starts.
+    thinking: []const u8,
     /// The turn is done.
     done,
     /// A tool call waits for the user's answer: the runner opens an approval request, then
@@ -872,6 +875,8 @@ pub const FakeAgent = struct {
     capture_row: i64 = 0,
     /// The failure text of each prompt (owned); empty: the reply echoes the prompt.
     guide: []u8 = &.{},
+    /// The thinking text before each reply (not owned); empty: no thinking.
+    thought: []const u8 = "",
 
     pub const REPLY_PREFIX = "fake reply: ";
     pub const RAN_PREFIX = "fake tool ran: ";
@@ -880,7 +885,7 @@ pub const FakeAgent = struct {
     /// The most steers waiting in one turn: the runner's queue limit.
     pub const STEERS_MAX = 64;
 
-    const State = enum { idle, tool, waiting, start, deltas, ended, finish, guide };
+    const State = enum { idle, tool, waiting, think, start, deltas, ended, finish, guide };
 
     pub fn init(gpa: std.mem.Allocator) FakeAgent {
         return .{ .gpa = gpa };
@@ -983,7 +988,7 @@ pub const FakeAgent = struct {
             fake.state = .guide;
             return;
         }
-        fake.state = if (fake.tool != null) .tool else .start;
+        fake.state = if (fake.tool != null) .tool else if (fake.thought.len > 0) .think else .start;
     }
 
     fn answer(context: *anyopaque, key: ApprovalKey, allow: bool) void {
@@ -1048,6 +1053,10 @@ pub const FakeAgent = struct {
             },
             // The runner does not pull while an approval is open.
             .waiting => return null,
+            .think => {
+                fake.state = .start;
+                return .{ .thinking = fake.thought };
+            },
             .start => {
                 fake.state = .deltas;
                 return .message_start;

@@ -173,6 +173,35 @@ test "ask card: one question with its options and the Recommended badge, a digit
     try testing.expectEqualStrings(picked, try screen.value());
 }
 
+// reference: src/gui/app_ask_refs.odin:225-240 (the Related button: the 14 px Search icon 6 px
+// in, then its label "Related" 5 px after it, i18n.odin:1855)
+test "ask card: the Related button shows its label beside the Search icon" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(ONE);
+    try testing.expect(screen.ctx.find_tag("ask_related") != null);
+    // A label with an icon draws only the icon: the word is its own text, after the icon.
+    try testing.expect(screen.shows("\"Related\"\n"));
+    try testing.expect(screen.shows("icon=search"));
+    const button_id = screen.ctx.find_tag("ask_related") orelse return error.TagNotFound;
+    const button = screen.ctx.box_of(button_id) orelse return error.TagNotFound;
+    var icon: ?ymui.metrics.Rect = null;
+    var word: ?ymui.metrics.Rect = null;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.y < button.y or cmd.box.y > button.y + button.height) continue;
+        const text = screen.ctx.event_text(cmd.kind.text.text);
+        if (std.mem.eql(u8, text, "⌕")) icon = cmd.box;
+        if (std.mem.eql(u8, text, "Related")) word = cmd.box;
+    }
+    const icon_box = icon orelse return error.TestUnexpectedResult;
+    const word_box = word orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(14, icon_box.width);
+    try testing.expectEqual(6, icon_box.x - button.x);
+    try testing.expectEqual(5, word_box.x - (icon_box.x + icon_box.width));
+}
+
 // no reference test: git grep -n -l 'ask_other_field' a0301b53d -- 'src/gui/*test*'
 // The Other row: src/gui/app_ask.odin:656 (ask_other_field); Escape: app_ask.odin:110.
 test "ask card: the Other field replaces the pick and Enter sends it; Escape cancels" {

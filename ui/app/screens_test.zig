@@ -893,6 +893,8 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
     try testing.expectApproxEqAbs(@as(f32, 274), heading, 0.5);
 }
 
+// no reference test: git grep -n "running\b" a0301b53d -- src/i18n/i18n.odin (the fold row has
+// no live count; the caption names the running calls in plain words: " · 1 running")
 test "timeline: only a visible running tool verb shimmers" {
     const json =
         \\{"snapshot_seq":2,"session":{"id":"s_beta","status":"idle","last_seq":2},"items":[
@@ -913,7 +915,7 @@ test "timeline: only a visible running tool verb shimmers" {
     t.clock_ms = 1000;
     t.frame_ms = 0;
     _ = try t.settle(ctx, &app);
-    try testing.expect(std.mem.find(u8, t.recorded(), "1 running shown") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), " · 1 running\"") != null);
     const folded = try ymui.renderer.run_frame(ctx, &t, &app);
     for (folded.commands) |item| {
         if (item.kind == .custom) try testing.expect(item.kind.custom != .shimmer);
@@ -961,7 +963,7 @@ test "timeline: show work fold and script rows" {
     var t: Testing = .init(gpa, .cells(80, 24));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    const caption = "Show Work · 3 tools · 0 retained calls";
+    const caption = "\"Show Work · 3 tools · ran 1 command\"";
     try testing.expect(std.mem.find(u8, t.recorded(), caption) != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "main.zig") == null);
     const list = try box_of(ctx, "timeline");

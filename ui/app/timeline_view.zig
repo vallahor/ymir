@@ -88,8 +88,9 @@ pub const BLOCK_LINES_COLLAPSED: u32 = 8;
 pub const PATCH_LINES_COLLAPSED: u32 = 24;
 /// The parts of one code line; the rest of the line is one plain part.
 pub const CODE_PARTS_MAX: u32 = 64;
-/// The inline parts of one markdown line; the rest of the line is one plain part.
-pub const INLINE_SPANS_MAX: u32 = 64;
+/// The inline parts of one markdown line; the rest of the line is one plain part. A line is a
+/// whole paragraph, and a long answer has hundreds of code and bold spans in one.
+pub const INLINE_SPANS_MAX: u32 = 1024;
 /// The stale lines of the wrap cache before it starts again, if they are half of it.
 pub const WRAP_STALE_MIN: u32 = 4096;
 /// The bytes of a code block's Run command; a longer one does not run.
@@ -312,7 +313,8 @@ const RowLines = struct {
     card_changed: bool = false,
     group: timeline_file.RowIndex = .none,
     tools: u32 = 0,
-    retained: u32 = 0,
+    /// The group's shell commands (`ran N commands` in its caption).
+    commands: u32 = 0,
     running: u32 = 0,
     failed: u32 = 0,
     failed_only: bool = false,
@@ -1556,6 +1558,8 @@ pub const View = struct {
                 _ = try view.add_tool(gpa, timeline, row, layout, entry, .tool);
             },
             .notice => {
+                // The failed answer below says the same error with the retry count.
+                if (row.detail.notice.code == .retry_exhausted) return;
                 _ = try view.add(gpa, .{
                     .row = row.index,
                     .kind = .note,
@@ -1577,8 +1581,10 @@ pub const View = struct {
                     });
                 }
             },
+            // reference: src/agent/api_events.odin:149-158 (an open request is a dialog, never a
+            // timeline row): the card shows its subject once.
+            .request => {},
             .reasoning,
-            .request,
             .mail,
             .reference,
             .worker,
@@ -1964,7 +1970,7 @@ pub const View = struct {
                     if (failed_count > 0 and scan < count and
                         timeline.row(scan).kind == .agent_message)
                     {
-                        entry.retained = 0;
+                        entry.commands = 0;
                         entry.running = 0;
                         entry.tools = failed_count;
                         entry.failed = failed_count;
@@ -1984,7 +1990,7 @@ pub const View = struct {
                 i += 1;
                 continue;
             }
-            entry.retained = 0;
+            entry.commands = 0;
             entry.running = 0;
             entry.tools = 0;
             entry.failed = 0;
@@ -1999,8 +2005,11 @@ pub const View = struct {
                 if (!member.foldable) break;
                 member.group = .of(first);
                 const row = timeline.row(i);
-                if (row.detail.tool.depth == 0) entry.tools += 1;
-                entry.retained +|= row.detail.tool.retained;
+                if (row.detail.tool.depth == 0) {
+                    entry.tools += 1;
+                    const verb = row.detail.tool.verb;
+                    if (verb == .bash or verb == .shell_list) entry.commands += 1;
+                }
                 if (row.state == .running) entry.running += 1;
                 const body = if (view.groups_open.isSet(first)) member.count else 0;
                 starts[i + 1] = starts[i] +| body +| @intFromBool(i == first);
@@ -3258,7 +3267,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .height = .{ .fixed = height },
             .direction = .column,
         });
-        try empty_hint(ctx, options.open, height, options.empty);
+        // A session whose rows draw no line (an open request: its card shows it) has started.
+        const hint = if (timeline.row_count() > 0) "" else options.empty;
+        try empty_hint(ctx, options.open, height, hint);
         ymui.box_end(ctx);
         return;
     }
@@ -3667,6 +3678,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 options,
                 row_hot,
                 if (view.shifted(line)) shift_width else 0,
+                thought_seconds(timeline, line.row),
             );
             ymui.row_end(ctx);
             break :body b;
@@ -4996,6 +5008,16 @@ fn keeps_fill(kind: LineKind) bool {
     };
 }
 
+/// The word before a note row's text: a user word, never the wire kind's name.
+fn note_label(kind: wire.ItemKind) []const u8 {
+    return switch (kind) {
+        .reasoning => "Thinking",
+        .reference => "Reference",
+        .worker => "Worker",
+        else => "",
+    };
+}
+
 /// The part of the row's text that a line shows.
 fn part_of(line: Line, row: RowView) []const u8 {
     if (line.input) return input_of(row)[line.start..][0..line.len];
@@ -5809,6 +5831,32 @@ fn bubble_text(
     }
 }
 
+const WORK_CAPTION_BYTES_MAX = 128;
+
+/// The work row's caption in plain words: "Show Work · 3 tools · ran 1 command · 1 running".
+/// The parts the reference fold row has (src/gui/app_markdown.odin:1143-1156), plus the live
+/// count, since this row also shows while the turn runs; a zero count says nothing.
+fn work_caption(
+    buffer: *[WORK_CAPTION_BYTES_MAX]u8,
+    expanded: bool,
+    entry: RowLines,
+) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    // 4 counts of u32 fit: the longest caption is under 100 bytes.
+    w.print("{s} Work · {d} {s}", .{
+        if (expanded) "Hide" else "Show",
+        entry.tools,
+        if (entry.tools == 1) "tool" else "tools",
+    }) catch unreachable;
+    if (entry.commands > 0) w.print(" · ran {d} {s}", .{
+        entry.commands,
+        if (entry.commands == 1) "command" else "commands",
+    }) catch unreachable;
+    if (entry.running > 0) w.print(" · {d} running", .{entry.running}) catch unreachable;
+    if (entry.failed > 0) w.print(" · {d} failed", .{entry.failed}) catch unreachable;
+    return w.buffered();
+}
+
 fn draw_line(
     view: *View,
     gpa: Allocator,
@@ -5818,6 +5866,8 @@ fn draw_line(
     draw_options: DrawOptions,
     row_hot: bool,
     offset: f32,
+    /// A thought that ended: how long it took, in seconds; null: unknown.
+    thought_s: ?i64,
 ) Error!void {
     const diff = draw_options.diff;
     const part = view_part_of(view, line, row);
@@ -5833,24 +5883,8 @@ fn draw_line(
             const entry = view.rows.items[line.row];
             const expanded = view.groups_open.isSet(line.row);
             _ = try work_icon(ctx, @src(), .chevron_left, .muted);
-            var buffer: [128]u8 = undefined;
-            const caption = if (entry.failed > 0)
-                std.mem.print(
-                    &buffer,
-                    "{s} Work · {d} tools · {d} failed",
-                    .{ if (expanded) "Hide" else "Show", entry.tools, entry.failed },
-                ) catch unreachable
-            else
-                std.mem.print(
-                    &buffer,
-                    "{s} Work · {d} tools · {d} retained calls · {d} running shown",
-                    .{
-                        if (expanded) "Hide" else "Show",
-                        entry.tools,
-                        entry.retained,
-                        entry.running,
-                    },
-                ) catch unreachable;
+            var buffer: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
+            const caption = work_caption(&buffer, expanded, entry);
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
             if (expanded) {
                 try ymui.spacer(ctx, @src(), .none);
@@ -6112,13 +6146,15 @@ fn draw_line(
                         .wrap = .none,
                     });
                 } else {
-                    const kind_opts: ymui.element.LabelOptions = .{
-                        .color = .faint,
-                        .wrap = .none,
+                    // A notice is its text alone (reference: src/agent/adapter.odin:186-190);
+                    // its level gives the color.
+                    const color: ymui.command.ColorToken = switch (row.detail.notice.level) {
+                        .info => .muted,
+                        .warning => .warning,
+                        .@"error" => .danger,
                     };
-                    _ = try ymui.label(ctx, @src(), @tagName(row.kind), kind_opts);
                     const text = clip(if (part.len > 0) part else row.title);
-                    _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
+                    _ = try ymui.label(ctx, @src(), text, .{ .color = color, .wrap = .none });
                 }
             },
             .mail => {
@@ -6137,8 +6173,20 @@ fn draw_line(
             },
             else => {
                 const kind_options: ymui.element.LabelOptions = .{ .color = .faint, .wrap = .none };
-                _ = try ymui.label(ctx, @src(), @tagName(row.kind), kind_options);
-                const text = clip(if (part.len > 0) part else row.title);
+                // A thought that ended reads "Thought", or "Thought for 12s" when its time is
+                // known (reference: src/gui/app_thinking.odin:29-31).
+                const done_thinking = row.kind == .reasoning and row.state != .running;
+                var thought_buffer: [THOUGHT_BYTES_MAX]u8 = undefined;
+                const label = if (done_thinking)
+                    thought_label(&thought_buffer, thought_s)
+                else
+                    note_label(row.kind);
+                _ = try ymui.label(ctx, @src(), label, kind_options);
+                var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
+                const shown = if (row.kind == .reasoning)
+                    thinking_preview(&preview_buffer, row.body)
+                else if (part.len > 0) part else row.title;
+                const text = clip(shown);
                 _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
             },
         },
@@ -6196,7 +6244,12 @@ fn draw_line(
                     ymui.anim_step(ctx, @src())
                 else
                     null;
-                try shimmer_label(ctx, verb_caption, step);
+                // A shell call that failed with no exit line did not run: "Listed" or "Ran"
+                // would read as done.
+                const shell_call = verb == .bash or verb == .shell_list;
+                const not_run = failed and shell_call and
+                    tool_row.exit_code(row.body).code == null;
+                try shimmer_label(ctx, if (not_run) "Failed to run" else verb_caption, step);
                 // A shell read shows its file as a read does (app_tools.odin:568-575).
                 const shell = if (verb == .bash or verb == .shell_list)
                     tool_row.bash_kind(row.subject)
@@ -6759,6 +6812,83 @@ pub const CLOCK_BYTES_MAX = 26;
 
 /// A running time as "0:12", "12:05" or "1:02:03".
 /// reference: src/gui/app_working.odin:98-102 (`clock`)
+const THOUGHT_BYTES_MAX = 40;
+const PREVIEW_BYTES_MAX = 512;
+
+/// The first line of a thought as plain text, up to its first sentence's end: no heading,
+/// quote, list or emphasis marks. reference: src/gui/app_thinking.odin:68-85
+fn thinking_preview(buffer: *[PREVIEW_BYTES_MAX]u8, text: []const u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var line: []const u8 = "";
+    while (lines.next()) |each| {
+        line = std.mem.trim(u8, each, " \t\r");
+        if (line.len > 0) break;
+    }
+    line = std.mem.trimStart(u8, line, "#>-+ ");
+    // Only a whole bold line or joined headings are titles; inline emphasis is prose.
+    if (std.mem.startsWith(u8, line, "**")) {
+        if (std.mem.find(u8, line[2..], "**")) |end| {
+            const tail = line[2 + end + 2 ..];
+            if (tail.len == 0 or std.mem.startsWith(u8, tail, "**")) line = line[2 .. 2 + end];
+        }
+    }
+    line = markdown.clip_utf8(line, PREVIEW_BYTES_MAX);
+    @memcpy(buffer[0..line.len], line);
+    var plain = buffer[0..line.len];
+    // The reference removes "*", then "__", then "`", in that order.
+    for ([_][]const u8{ "*", "__", "`" }) |mark| {
+        var write: usize = 0;
+        var read: usize = 0;
+        while (read < plain.len) {
+            if (std.mem.startsWith(u8, plain[read..], mark)) {
+                read += mark.len;
+            } else {
+                plain[write] = plain[read];
+                write += 1;
+                read += 1;
+            }
+        }
+        plain = plain[0..write];
+    }
+    const trimmed = std.mem.trim(u8, plain, "_ ");
+    if (std.mem.find(u8, trimmed, ". ")) |end| return trimmed[0 .. end + 1];
+    return trimmed;
+}
+
+/// How long the thought at `index` took: until the row after it (the answer or a tool call),
+/// in seconds. Null: not an ended thought, or its time is unknown.
+/// reference: src/gui/app_thinking.odin:60-65 (thought_ms)
+fn thought_seconds(timeline: *const Timeline, index: u32) ?i64 {
+    const row = timeline.row(index);
+    if (row.kind != .reasoning or row.state == .running) return null;
+    if (index + 1 >= timeline.row_count()) return null;
+    const next = timeline.row(index + 1);
+    // A user message after it would count the user's time.
+    if (next.kind == .user_message) return null;
+    const start = row.at_s orelse return null;
+    const end = next.at_s orelse return null;
+    if (end <= start) return null;
+    return end - start;
+}
+
+/// "Thought", or "Thought for" and the time (reference: src/gui/app_thinking.odin:31 and
+/// src/agent/fold.odin:110-117, format_duration: "12s", "2m 5s", "1h 3m").
+fn thought_label(buffer: *[THOUGHT_BYTES_MAX]u8, seconds: ?i64) []const u8 {
+    const s = seconds orelse return "Thought";
+    assert(s > 0);
+    const result = if (s < 60)
+        std.mem.print(buffer, "Thought for {d}s", .{s})
+    else if (s < 3600)
+        std.mem.print(buffer, "Thought for {d}m {d}s", .{ @divFloor(s, 60), @mod(s, 60) })
+    else
+        std.mem.print(buffer, "Thought for {d}h {d}m", .{
+            @divFloor(s, 3600),
+            @mod(@divFloor(s, 60), 60),
+        });
+    // The longest text, "Thought for " and two i64 numbers, fits the buffer.
+    return result catch unreachable;
+}
+
 pub fn clock(buffer: *[CLOCK_BYTES_MAX]u8, seconds: u64) []const u8 {
     const minute = seconds / 60 % 60;
     const second = seconds % 60;

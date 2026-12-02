@@ -108,7 +108,7 @@ text 224,545 56x16 role=mono color=text "    new" code=function
 text 280,545 24x16 role=mono color=text "();"
 text 224,566.5 8x16 role=mono color=text "}"
 text 192,592.75 16x16 role=ui color=muted "‹" icon=chevron_left
-text 216,592.75 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+text 216,592.75 144x16 role=ui color=muted "Hide Work · 1 tool"
 text 759,592.75 16x16 role=ui color=muted "▾" icon=chevron_down
 text 192,616.25 16x16 role=ui color=muted "✎" icon=square_pen
 text 216,616.25 48x16 role=ui color=muted "Edited"

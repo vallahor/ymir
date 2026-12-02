@@ -823,6 +823,99 @@ test "timeline: a batch of automatic messages draws one header and body per mess
     try testing.expect(second < two);
 }
 
+/// A frame of one user message, then `item_json` (one more snapshot item).
+fn item_frame(comptime item_json: []const u8) !MarkdownFrame {
+    var f = try MarkdownFrame.init("x");
+    errdefer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"hi\"}}," ++ item_json ++ "]}");
+    return f;
+}
+
+// no reference test: git grep -n "tagName\|kind_name" a0301b53d -- src/gui (the reference
+// draws a notice as its text alone, src/agent/adapter.odin:186-190 marker; no kind word)
+test "timeline notice: an error notice shows its text in the danger color, with no kind word" {
+    var f = try item_frame("{\"id\":\"n\",\"kind\":\"notice\",\"status\":\"completed\"," ++
+        "\"data\":{\"level\":\"error\",\"text\":\"retries exhausted (transient): down\"}}");
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "color=danger " ++
+        "\"retries exhausted (transient): down\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"notice\"") == null);
+}
+
+// no reference test: git grep -n retry_exhausted a0301b53d -- src/gui (none; the reference shows
+// the notice and the failed answer, both with the same error). The provider's fail() sends the
+// series end and then the error that says the same with the retry count (transport.zig:871-892).
+test "timeline notice: a failed answer after retries shows the error once" {
+    var f = try item_frame("{\"id\":\"n\",\"kind\":\"notice\",\"status\":\"completed\"," ++
+        "\"data\":{\"level\":\"error\",\"code\":\"retry_exhausted\"," ++
+        "\"text\":\"retries exhausted (transient): curl: down\"}}," ++
+        "{\"id\":\"a\",\"kind\":\"agent_message\",\"status\":\"failed\",\"data\":{\"text\":\"\"," ++
+        "\"x-ymir/error\":\"curl: down [transient: gave up after 4 retries]\"}}");
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expectEqual(1, std.mem.count(u8, recorded, "curl: down"));
+    try testing.expect(std.mem.find(u8, recorded, "gave up after 4 retries") != null);
+}
+
+// reference: src/gui/app_thinking.odin:29-30 ("Thinking" while it thinks, "Thought" after when
+// its time is unknown; i18n.odin:806-807) and :42 (a one-line preview of the text)
+test "timeline reasoning: a running thought reads Thinking, a completed one Thought" {
+    var live = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"running\"," ++
+        "\"data\":{\"text\":\"Check the parser first.\"}}");
+    defer live.deinit();
+    const live_recorded = try live.record();
+    try testing.expect(std.mem.find(u8, live_recorded, "\"Thinking\"") != null);
+    try testing.expect(std.mem.find(u8, live_recorded, "\"Check the parser first.\"") != null);
+    var done = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Check the parser first.\"}}");
+    defer done.deinit();
+    const done_recorded = try done.record();
+    try testing.expect(std.mem.find(u8, done_recorded, "\"Thought\"") != null);
+    try testing.expect(std.mem.find(u8, done_recorded, "\"Thinking\"") == null);
+}
+
+// reference: src/gui/app_thinking.odin:68-85 (thinking_preview: the first line up to its first
+// sentence's end, without heading, list or emphasis marks)
+test "timeline reasoning: the preview is the first sentence without its marks" {
+    var f = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"running\"," ++
+        "\"data\":{\"text\":\"\\n## Check the `parser` *first*. Then the tests.\\nMore.\"}}");
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Check the parser first.\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "Then the tests") == null);
+}
+
+// reference: src/gui/app_thinking.odin:25,31 (a thought that ended reads "Thought for %s",
+// i18n.odin:809) and :60-65 (thought_ms: until the next message), fold.odin:110-117 ("12s")
+test "timeline reasoning: a completed thought reads Thought for its time until the answer" {
+    var f = try MarkdownFrame.init("x");
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+        "\"at\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"text\":\"Check the parser.\"}}," ++
+        "{\"id\":\"m\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"at\":\"2026-12-02T10:00:12.000Z\",\"data\":{\"text\":\"Done.\"}}]}");
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Thought for 12s\"") != null);
+}
+
+// reference: src/agent/api_events.odin:149-158 (request.opened is a dialog, never a timeline
+// row; request.resolved closes the dialog)
+test "timeline request: an approval request draws no row under its card" {
+    var f = try item_frame("{\"id\":\"q\",\"kind\":\"request\",\"status\":\"running\"," ++
+        "\"data\":{\"request\":{\"request\":\"q\",\"session\":\"s\",\"kind\":\"file_change\"," ++
+        "\"title\":\"Allow write?\",\"reason\":\"out.txt\"}}}");
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"request\"") == null);
+    try testing.expect(std.mem.find(u8, recorded, "out.txt") == null);
+}
+
 fn notice_frame(comptime text_json: []const u8) !MarkdownFrame {
     var f = try MarkdownFrame.init("x");
     errdefer f.deinit();
@@ -883,20 +976,84 @@ test "tool card: a folded running tool shows its last output line" {
         "running",
     );
     defer f.deinit();
-    const group = "Show Work · 1 tools · 0 retained calls · 1 running shown";
+    const group = "Show Work · 1 tool · ran 1 command · 1 running";
     try click(&f, try label_center(&try f.frame(), group));
     const recorded = try f.record();
     try testing.expect(std.mem.find(u8, recorded, "color=faint_text \"step 2\"") != null);
     try testing.expect(std.mem.find(u8, recorded, "\"step 1\"") == null);
 }
 
+// reference: src/gui/app_markdown.odin:1143-1156 (fold_row: "Show Work", "ran %d command",
+// no nested-call or running-shown counts); src/i18n/i18n.odin:825-826 (group_commands_one)
+test "work caption: one finished command reads as a sentence, with no internal counts" {
+    var f = try MarkdownFrame.init_tool(
+        "bash",
+        "\"args\":{\"command\":\"make\"},\"output\":\"ok\"",
+        "completed",
+    );
+    defer f.deinit();
+    const recorded = try f.record();
+    const caption = "\"Show Work · 1 tool · ran 1 command\"";
+    try testing.expect(std.mem.find(u8, recorded, caption) != null);
+    try testing.expect(std.mem.find(u8, recorded, "retained calls") == null);
+    try testing.expect(std.mem.find(u8, recorded, "running shown") == null);
+    try testing.expect(std.mem.find(u8, recorded, "1 tools") == null);
+}
+
+// no reference test: git grep -n "running\b" a0301b53d -- src/i18n/i18n.odin (the fold row has
+// no live count; Zig shows the live work row, so it names the running calls in plain words)
+test "work caption: a running call is named once while it runs" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"args\":{\"path\":\"a.txt\"},\"output\":\"\"",
+        "running",
+    );
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Show Work · 1 tool · 1 running\"") != null);
+}
+
+// no reference test: git grep -n "Failed to run" a0301b53d -- src/gui (none; tool_verb,
+// app_tools.odin:359-372, words only a failed edit, write or read). A shell call that failed
+// with no exit line did not run: its verb says so, not "Listed".
+test "tool row: a refused shell call reads Failed to run, with its X" {
+    const fields = "\"args\":{\"command\":\"ls\"},\"output\":" ++
+        "\"Direct tool calls are off for this model: bash did not run.\"";
+    var f = try MarkdownFrame.init_tool("bash", fields, "failed");
+    defer f.deinit();
+    try open_group(&f);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Failed to run\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Listed\"") == null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger \"×\" icon=close") != null);
+}
+
+// no reference test: git grep -n -F "[ymir guide]" a0301b53d -- src/gui (none). The runner
+// appends the guide for the model at the end of a result (server/src/runner/process.zig:9289).
+test "tool output: the model's guide after the output does not show" {
+    const fields = "\"args\":{\"command\":\"make\"},\"output\":" ++
+        "\"built\\nCommand exited with code 2\\n[ymir guide] No change yet.\\nNext: read.\"";
+    var f = try MarkdownFrame.init_tool("bash", fields, "failed");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"built\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"exit 2\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "ymir guide") == null);
+    try testing.expect(std.mem.find(u8, recorded, "Next: read.") == null);
+}
+
 fn open_group(f: *MarkdownFrame) !void {
-    const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
+    // The caption of a one-call group starts so; its other parts name the call's kind.
+    const group = "Show Work · 1 tool";
+    const result = try f.frame();
     // A failed call is not folded into a group.
-    const at = label_center(&try f.frame(), group) catch |err| switch (err) {
-        error.LabelNotShown => return,
-    };
-    try click(f, at);
+    for (result.commands) |cmd| {
+        if (cmd.kind == .text and std.mem.startsWith(u8, result.bytes(cmd.kind.text.text), group)) {
+            return click(f, cmd.box.center());
+        }
+    }
 }
 
 // no reference test: git grep -n "fnamemodify\|span gap" a0301b53d -- src/gui finds none; the
@@ -1741,6 +1898,20 @@ test "markdown: list items, bold and inline code wrap inside the column" {
         }
     }
     try testing.expect(texts > 6);
+}
+
+// no reference test: git grep -n -i "spans_max\|max_spans" a0301b53d -- src/gui finds no cap;
+// the reference keeps each inline span of a line in a dynamic array (app_markdown.odin)
+test "markdown: a long paragraph with many bold and code spans renders each one" {
+    const part = "Step **bold** and `code` here. ";
+    var bytes: [part.len * 40]u8 = undefined;
+    for (0..40) |index| @memcpy(bytes[index * part.len ..][0..part.len], part);
+    var f = try MarkdownFrame.init(&bytes);
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "**") == null);
+    try testing.expect(std.mem.find(u8, recorded, "`") == null);
+    try testing.expect(std.mem.find(u8, recorded, "\"code\"") != null);
 }
 
 /// The tooltip text over the element with `tag`, after the hover delay.

@@ -165,6 +165,12 @@ backend: Backend = .ymir,
 /// The open agent message: its id (empty: none) and its text so far.
 message_id: std.ArrayList(u8) = .empty,
 message_text: std.ArrayList(u8) = .empty,
+/// The open reasoning item of the model call and its text so far; empty: none.
+reasoning_id: std.ArrayList(u8) = .empty,
+reasoning_text: std.ArrayList(u8) = .empty,
+/// When the open reasoning item started: its `at` on each event, so a client can tell how
+/// long the model thought (until the item after it).
+reasoning_at_ms: i64 = 0,
 /// Ids are `<prefix><epoch>.<n>`: the open time and a counter, unique across opens.
 id_epoch: i64,
 id_count: u64 = 0,
@@ -1252,6 +1258,8 @@ pub fn close(runner: *Runner) void {
     runner.turn.deinit(runner.gpa);
     runner.message_id.deinit(runner.gpa);
     runner.message_text.deinit(runner.gpa);
+    runner.reasoning_id.deinit(runner.gpa);
+    runner.reasoning_text.deinit(runner.gpa);
     runner.last_text.deinit(runner.gpa);
     runner.settings_arena.deinit();
     runner.settings_set_arena.deinit();
@@ -2000,6 +2008,55 @@ fn mark_interrupted(runner: *Runner) !void {
     runner.message_text.clearRetainingCapacity();
 }
 
+/// Thinking text grows the open reasoning item; the first text opens one.
+/// reference: src/runner/runner.odin:644-657 (item_delta)
+fn reasoning_delta(runner: *Runner, text: []const u8) !void {
+    if (runner.reasoning_id.items.len == 0) {
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        try runner.reasoning_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "r"));
+        runner.reasoning_text.clearRetainingCapacity();
+        runner.reasoning_at_ms = runner.clock.wall_ms();
+        try runner.publish_reasoning_item(.@"item.started", .running);
+    }
+    const offset: i64 = @intCast(runner.reasoning_text.items.len);
+    try runner.reasoning_text.appendSlice(runner.gpa, text);
+    const id = runner.reasoning_id.items;
+    _ = try runner.publish(.@"item.delta", runner.turn.items, id, null, protocol.ItemDeltaData{
+        .item = id,
+        .field = "text",
+        .offset = offset,
+        .text = text,
+    }, null);
+}
+
+/// The open reasoning item, if any, completes with its text: the answer, a tool call or the
+/// turn's end follows it. reference: src/runner/runner.odin:660-668 (thinking_end)
+fn close_reasoning(runner: *Runner, status: protocol.ItemStatus) !void {
+    if (runner.reasoning_id.items.len == 0) return;
+    try runner.publish_reasoning_item(.@"item.completed", status);
+    runner.reasoning_id.clearRetainingCapacity();
+    runner.reasoning_text.clearRetainingCapacity();
+}
+
+fn publish_reasoning_item(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    status: protocol.ItemStatus,
+) !void {
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.ReasoningData);
+    const item: Item = .{
+        .id = runner.reasoning_id.items,
+        .turn = runner.turn.items,
+        .kind = .reasoning,
+        .status = status,
+        .at = session.rfc3339_ms(&time_buffer, runner.reasoning_at_ms),
+        .data = .{ .text = runner.reasoning_text.items },
+    };
+    const id = runner.reasoning_id.items;
+    _ = try runner.publish(event_type, runner.turn.items, id, null, item, item);
+}
+
 /// The spans of the streaming agent message's fenced blocks, at most once per
 /// `highlight.STREAM_INTERVAL_NS`; the text after the last highlight stays plain.
 fn publish_message_highlights(runner: *Runner) !void {
@@ -2304,8 +2361,12 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     assert(runner.busy());
     runner.agent_waiting = false;
     try runner.fail_open_tools();
+    try runner.close_reasoning(if (status == .failed) .failed else .completed);
+    // A stop is no failure of the streamed answer: the turn says it was interrupted
+    // (reference: src/runner/runner.odin:770-771). A failure closes its message with the error
+    // before it ends the turn.
     if (runner.message_id.items.len > 0) {
-        try runner.close_agent_message(if (status == .completed) .completed else .failed);
+        try runner.close_agent_message(if (status == .failed) .failed else .completed);
     }
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn = id_buffer[0..runner.turn.items.len];
@@ -2375,7 +2436,10 @@ pub fn step(runner: *Runner) !void {
     const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
     switch (output) {
         .user_item => |user| try runner.publish_user_item(user),
-        .message_start => try runner.open_agent_message(),
+        .message_start => {
+            try runner.close_reasoning(.completed);
+            try runner.open_agent_message();
+        },
         .delta => |text| {
             const offset: i64 = @intCast(runner.message_text.items.len);
             try runner.message_text.appendSlice(runner.gpa, text);
@@ -2395,13 +2459,17 @@ pub fn step(runner: *Runner) !void {
             try runner.message_text.appendSlice(runner.gpa, text);
             try runner.close_agent_message(.completed);
         },
+        .thinking => |text| try runner.reasoning_delta(text),
         .done => {
             try runner.publish_run_ended();
             try runner.end_turn(.completed, true);
         },
         .approval => |approval| try runner.open_approval(approval),
         .pending => runner.agent_waiting = true,
-        .tool_start => |start| try runner.tool_started(start),
+        .tool_start => |start| {
+            try runner.close_reasoning(.completed);
+            try runner.tool_started(start);
+        },
         .tool_status => |status| if (runner.open_tool_item(status.call_id)) |id| {
             const update: protocol.ItemUpdatedData = .{ .item = id, .status_text = status.text };
             _ = try runner.publish(.@"item.updated", runner.turn.items, id, null, update, null);

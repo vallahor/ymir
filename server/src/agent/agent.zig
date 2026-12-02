@@ -506,6 +506,7 @@ const Kind = enum {
     message_start,
     delta,
     message_end,
+    thinking,
     tool_start,
     tool_status,
     tool_end,
@@ -585,6 +586,7 @@ const Item = struct {
             .message_start => .message_start,
             .delta => .{ .delta = item.a },
             .message_end => .{ .message_end = item.a },
+            .thinking => .{ .thinking = item.a },
             .tool_start => .{ .tool_start = .{
                 .call_id = item.a,
                 .name = item.b,
@@ -4420,9 +4422,8 @@ fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
     native.lock();
     defer native.unlock();
     const queue = &native.queue;
-    if (owned.kind == .delta and queue.items.len > 0 and
-        queue.items[queue.items.len - 1].kind == .delta)
-    {
+    const joins = owned.kind == .delta or owned.kind == .thinking;
+    if (joins and queue.items.len > 0 and queue.items[queue.items.len - 1].kind == owned.kind) {
         const last = &queue.items[queue.items.len - 1];
         const joined = native.gpa.realloc(last.a, last.a.len + owned.a.len) catch |err| {
             owned.free(native.gpa);
@@ -4892,6 +4893,10 @@ const Collect = struct {
                 collect.thinking_bytes += text.len;
                 collect.in_thinking = true;
                 try collect.thought.appendSlice(arena, text);
+                if (!collect.stream) return;
+                const native = collect.native;
+                try native.push(.{ .kind = .thinking, .a = try native.gpa.dupe(u8, text) });
+                native.wake.call();
             },
             .signature => |text| {
                 collect.in_thinking = true;
