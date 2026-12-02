@@ -108,6 +108,8 @@ plan_tab: needs host state: planner
 plugins_client: menus: no client plugins in the palette: does not draw "A client-only palette callback" (line 6)
 pr_detail: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 pr_error: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
+pr_list: a git/jj view: the + launcher has no Pull requests (user decision, docs/gui-parity.md:23)
+pr_list_keys: a git/jj view: the + launcher has no Pull requests (user decision, docs/gui-parity.md:23)
 pr_none: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 providers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 qa2_bg_events: timeline: no ask_user card (=Block, line 20)

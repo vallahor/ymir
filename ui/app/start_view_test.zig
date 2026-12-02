@@ -239,11 +239,15 @@ test "app git wiring: launcher opens Git panel, forwards keys, dispatches action
     });
     try screen.settle();
 
-    // Open "+" launcher and select Git ("G").
+    // The "+" launcher no longer offers Git (user decision, docs/gui-parity.md:23); the kept
+    // panel code is set up as the removed menu item did.
     try screen.t.click_tag(ctx, "center_plus");
     try screen.settle();
-    try testing.expect(ctx.find_tag("view_git") != null);
-    try screen.t.click_tag(ctx, "view_git");
+    try testing.expect(ctx.find_tag("view_git") == null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    app.diff.surface = .git;
+    ctx.refresh(@src());
     try screen.settle();
     try testing.expectEqual(diff_view.Surface.git, app.diff.surface);
     try testing.expect(screen.has("Ask the agent"));
