@@ -27,8 +27,9 @@ pub const STALE_REPLIES_MAX: u32 = 1024;
 /// The server's limit of subscriptions per client.
 pub const SUBSCRIPTIONS_MAX: u32 = 64;
 pub const SESSION_ID_BYTES_MAX: u32 = 64;
-/// A Unix socket path is at most about 100 bytes on every system.
-pub const SOCKET_PATH_BYTES_MAX: u32 = 108;
+/// The size of `sun_path` on this system: 104 bytes on macOS and the BSDs, 108 on Linux.
+pub const SOCKET_PATH_BYTES_MAX: u32 =
+    @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
 pub const ERROR_MESSAGE_BYTES_MAX: u32 = 256;
 /// The `server_info.build` of the host built with this client.
 pub const BUILD_ID: []const u8 = @import("build_options").build_id;
