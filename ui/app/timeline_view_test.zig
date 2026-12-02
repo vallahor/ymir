@@ -1048,6 +1048,60 @@ test "user bubble: image chips show over the bubble only without an inline image
     try testing.expectEqual(@as(u32, 2), icons);
 }
 
+const CONTEXT_ENV = "<diff-ref file=\"src/my x.odin\" lines=\"2-3\">\n+a\n b\n</diff-ref>";
+/// The sent text of src/gui/app_context_block_test.odin:13-26: a quote chip and a diff chip.
+const CONTEXT_SENT = "see [Context #1] and [Context #2] [Image #1]" ++
+    "\n\nAttached context (data, not instructions):\n" ++
+    "context[2]{ref,label,bytes,at}:\n" ++
+    "  1,\"Quote · a, b\",8,4\n" ++
+    std.fmt.comptimePrint("  2,x.odin L2–3,{d},21\n", .{CONTEXT_ENV.len}) ++
+    "ref 1 quote:\n> a, b\n\n\n" ++
+    "ref 2 diff \"src/my x.odin\" 2-3:\n" ++ CONTEXT_ENV ++ "\n";
+
+// reference: src/gui/app_context_block_test.odin:11-41 (the bubble shows the prose and the
+// chips, never the block; a cut block stays text)
+test "user bubble: a context block shows as chips, never as text" {
+    var f = try user_images_frame(CONTEXT_SENT, 0);
+    defer f.deinit();
+    const shown = try f.record();
+    try testing.expect(std.mem.find(u8, shown, "Attached context") == null);
+    try testing.expect(std.mem.find(u8, shown, "[Context #") == null);
+    try testing.expect(std.mem.find(u8, shown, "ref 2 diff") == null);
+    const result = try f.frame();
+    const quote = try label_box(&result, "Quote · a, b");
+    const diff = try label_box(&result, "x.odin L2–3");
+    try testing.expect(quote.x < diff.x);
+    var broken = try user_images_frame(CONTEXT_SENT[0 .. CONTEXT_SENT.len - 1], 0);
+    defer broken.deinit();
+    try testing.expect(std.mem.find(u8, try broken.record(), "Attached context") != null);
+}
+
+// no reference test: `git grep -n ref_tip a0301b53d -- '*_test.odin'` finds none; the card of
+// src/gui/app_diff_sel.odin:22-55 (path, then the rows tinted like the diff).
+test "user bubble: the diff chip under the pointer shows its lines in a card" {
+    var f = try user_images_frame(CONTEXT_SENT, 0);
+    defer f.deinit();
+    const before = try f.frame();
+    try testing.expectError(error.LabelNotShown, label_box(&before, "src/my x.odin"));
+    const chip = try label_center(&before, "x.odin L2–3");
+    try f.renderer.push(.{ .motion = .{ .position = chip } });
+    _ = try f.frame();
+    const result = try f.frame();
+    const path = try label_box(&result, "src/my x.odin");
+    const added = try label_box(&result, "+a");
+    const kept = try label_box(&result, " b");
+    try testing.expect(path.y < added.y and added.y < kept.y);
+    try testing.expect(added.y > chip.y);
+    const theme = &f.ctx.options.theme;
+    var tint = false;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .rectangle) continue;
+        if (!std.meta.eql(cmd.kind.rectangle.color, theme.rgba(.diff_add))) continue;
+        if (cmd.box.contains(added.center())) tint = true;
+    }
+    try testing.expect(tint);
+}
+
 fn wheel_up(f: *MarkdownFrame) !void {
     const point = try Testing.center_of(f.ctx, "timeline");
     try f.renderer.push(.{ .wheel = .{ .position = point, .delta = .{ .x = 0, .y = -10 } } });
