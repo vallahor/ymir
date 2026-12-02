@@ -258,6 +258,20 @@ pub const Client = struct {
         return stream.socket.handle;
     }
 
+    /// The link's handle as 32 bits, for a wait on more than one handle (a renderer's wait):
+    /// the socket, or on Windows the pipe; null when not connected. A 64-bit Windows kernel
+    /// handle keeps its value in the low 32 bits, so that 32-bit and 64-bit processes can
+    /// share it ("Interprocess Communication Between 32-bit and 64-bit Applications",
+    /// Microsoft Learn).
+    pub fn wait_handle(client: *const Client) ?u32 {
+        if (builtin.os.tag == .windows) {
+            const pipe = client.pipe orelse return null;
+            return @truncate(@intFromPtr(pipe.handle));
+        }
+        const handle = client.socket_handle() orelse return null;
+        return @intCast(handle);
+    }
+
     /// Ends the link; the subscriptions stay for `reconnect`.
     pub fn close_link(client: *Client) void {
         client.provider_usage = .{};
@@ -608,21 +622,21 @@ pub const Client = struct {
         client.read_end += @intCast(read.data_len);
     }
 
-    /// Waits for bytes with `PeekNamedPipe`, then reads what came: a read that starts only
-    /// when bytes wait never stays pending after a timeout. `.none` waits with no end.
+    /// Waits for bytes on the pipe's own wait (`host_pipe.wait_readable`), then reads what
+    /// came: a read that starts only when bytes wait never stays pending after a timeout.
+    /// `.none` waits with no end.
     fn fill_pipe(client: *Client, pipe: Io.File, deadline_at: Io.Timeout) Error!void {
-        while (true) {
-            const ready = host_pipe.available(pipe) catch |err| {
-                client.link_error = err;
-                client.close_link();
-                return error.Closed;
-            };
-            if (ready > 0) break;
-            if (deadline_at.toDurationFromNow(client.io)) |left| {
-                if (left.raw.nanoseconds <= 0) return error.Timeout;
-            }
-            try client.io.sleep(.fromMilliseconds(host_pipe.POLL_MS), .awake);
-        }
+        // INFINITE is the largest u32: a finite wait stays below it.
+        const wait_ms: ?u32 = if (deadline_at.toDurationFromNow(client.io)) |left|
+            std.math.lossyCast(u32, @min(left.raw.toMilliseconds(), std.math.maxInt(u32) - 1))
+        else
+            null;
+        const ready = host_pipe.wait_readable(pipe.handle, wait_ms) catch |err| {
+            client.link_error = err;
+            client.close_link();
+            return error.Closed;
+        };
+        if (!ready) return error.Timeout;
         var vectors = [1][]u8{client.read_buffer[client.read_end..]};
         assert(vectors[0].len > 0);
         const operation: Io.Operation = .{ .file_read_streaming = .{
