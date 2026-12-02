@@ -235,6 +235,7 @@ pub fn theme_at_contrast(id: ThemeId, percent: i32) Theme {
     for ([_]ColorToken{
         .text,         .strong, .muted, .faint_text, .faint,       .border,
         .border_focus, .focus,  .off,   .splitter,   .pane_border, .border_variant,
+        .tab_outline,
     }) |role| {
         const color = result.colors.getPtr(role);
         if (color.a == 0) continue;
@@ -322,6 +323,7 @@ const BaseColors = struct {
     tab_bar: ?Rgba = null,
     tab_active: ?Rgba = null,
     border_variant: ?Rgba = null,
+    tab_outline: ?Rgba = null,
 };
 
 /// Fill the chrome roles from each family's palette once, not for each drawn element.
@@ -338,6 +340,7 @@ fn semantic_colors(base: BaseColors) Colors {
             .tab_bar => base.tab_bar orelse base.background,
             .tab_active => base.tab_active orelse base.surface,
             .border_variant => base.border_variant orelse base.border,
+            .tab_outline => base.tab_outline orelse .{},
             .input => base.input orelse base.surface,
             .faint_text => base.faint_text orelse if (terminal) base.text else base.muted,
             .border_focus => base.border_focus orelse if (terminal)
@@ -433,37 +436,39 @@ const TARGINO: Preset = .{
     .diff_remove_ink = hex("#9d2640"), // zed version_control.deleted
     .diff_fills = .preset,
     .notice_success_border = hex("#887589"),
-    // Prototype Option B (Recommended): Targino Zed-Ladder (deep #121112 canvas + Zed dL* steps)
+    // User decision 12-02 (Option A). The window background outside the panes (the title bar,
+    // the tab strip, the gutters) is the title bar color of the reference Targino
+    // (src/themes/presets.odin:123 at a0301b53d, zed title_bar.background #191319). The
+    // active tab is the reference selected-tab fill. No pane outline and no tab outline.
     .colors = semantic_colors(.{
         .none = Rgba{},
-        .background = hex("#121112"), // content canvas (editor.background, L*=5.2)
-        .input = hex("#121112"), // composer input canvas
-        .code = hex("#121112"), // code block canvas
-        .bubble = hex("#1d171f"), // user message bubble (step 1)
-        .surface = hex("#1d171f"), // grounded panel (L*=8.8, dL*=+3.6)
-        .raised = hex("#28202a"), // floating modals/popovers/menus (L*=13.5, dL*=+4.8)
-        .title_bar = hex("#28202a"), // outer window chrome (L*=13.5)
-        .tab_bar = hex("#1d171f"), // tab strip (L*=8.8)
-        .tab_active = hex("#121112"), // active tab seamless with content canvas
-        .border = hex("#463245"), // structural border (CR 1.62:1 over canvas)
-        .border_variant = hex("#2e222e"), // subtle internal divider
-        .pane_border = hex("#463245"), // pane_group.border
-        .border_focus = hex("#7c5c74"), // focused panel/control border
-        .text = hex("#b89ea3"), // primary text (CR 7.59:1 on canvas)
-        .muted = hex("#8e7e80"), // secondary text (CR 4.54:1 on panel — WCAG AA)
-        .accent = hex("#c46b80"), // rose-wine accent (CR 5.17:1 on canvas — WCAG AA)
-        .focus = hex("#b89ea3"), // focus ring
+        .background = hex("#121112"), // zed background and panel.background
+        .input = hex("#121112"), // zed editor.background
+        .code = hex("#121112"),
+        .bubble = hex("#191319"), // zed elevated_surface.background
+        .surface = hex("#121112"), // zed panel.background
+        .raised = hex("#191319"), // zed elevated_surface.background
+        .title_bar = hex("#191319"), // zed title_bar.background
+        .tab_bar = hex("#191319"), // zed tab_bar.background
+        .tab_active = hex("#3f303f"), // zed tab.active_background (presets.odin:126)
+        .border = hex("#382536"), // zed border
+        .border_variant = hex("#382536"), // repeats border
+        .border_focus = hex("#715569"), // zed panel.focused_border
+        .text = hex("#a98d92"), // zed text
+        .muted = hex("#7e706c"), // zed text.muted
+        .accent = hex("#995464"), // zed text.accent
+        .focus = hex("#a98d92"), // zed text: a focus ring (border.focused is too faint)
         .danger = hex("#d98592"),
         .success = hex("#82af5f"),
-        .warning = hex("#b8845a"),
-        .selection = hex("#392b3b"), // element.selected (CR 1.31:1 over panel)
-        .text_selection = hex("#422035"), // element.selection_background
+        .warning = hex("#af7c55"),
+        .selection = hex("#291c28"), // zed element.selected
+        .text_selection = hex("#2d1524"), // zed element.selection_background
         .diff_add = hex("#14221d"), // zed editor.diff_hunk.added.background #1a563f40
         .diff_remove = hex("#2e151b"), // zed editor.diff_hunk.deleted.background #9d264033
-        .hover = hex("#2c232e"), // element.hover
-        .strong = hex("#d5c1c5"), // emphasized text (CR 11.00:1)
-        .faint = hex("#685d66"), // disabled text/icons
-        .scrim = with_alpha(hex("#121112"), 0xa8),
+        .hover = hex("#20151f"), // zed element.hover
+        .strong = hex("#c2adb0"), // zed terminal.bright_foreground
+        .faint = hex("#5d595d"), // zed icon.disabled, text.disabled
+        .scrim = with_alpha(hex("#121112"), 0xa0),
     }),
     .code = .init(.{
         .none = .{},

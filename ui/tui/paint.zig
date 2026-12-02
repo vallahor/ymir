@@ -89,6 +89,7 @@ fn terminal_fill_mods(token: command.ColorToken) cells.Mods {
         .focus => .{ .bold = true },
         .input, .bubble, .code, .tab_hover, .border_focus, .faint_text => .{},
         .off, .splitter, .pane_border, .title_bar, .tab_bar, .tab_active, .border_variant => .{},
+        .tab_outline => .{},
         .clear => .{},
         .hover => .{ .underline = .single },
         .none, .background, .surface, .raised, .border, .text, .muted, .accent => .{},
