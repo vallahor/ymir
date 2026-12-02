@@ -183,6 +183,61 @@ fn note_missing(diagnostics: *StartDiagnostics, server_path: []const u8) void {
     diagnostics.len = @intCast(text.len);
 }
 
+/// Windows: `std.process.spawn` calls CreateProcessW with bInheritHandles set, so the child
+/// gets every inheritable handle of this process. The standard handles that this process got
+/// from its caller (an ssh or a shell pipe) are often inheritable. A host that holds them keeps
+/// the caller's pipe open after this process exits, and the caller waits for its end forever.
+/// The host gets its own standard handles (`.ignore`, `.pipe`), so these stay out of the spawn.
+/// The reference passes only the child's stdio with PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+/// (src/spawn/session_windows.odin:44-46 at a0301b53d); std has no option for that list.
+const StdHandlesHidden = struct {
+    const COUNT = 3;
+    /// A handle whose inherit flag `hide` cleared, else null.
+    handles: [COUNT]?std.os.windows.HANDLE = @splat(null),
+    flags: [COUNT]std.os.windows.OBJECT.HANDLE_FLAG = @splat(.{}),
+
+    /// A handle that cannot be read or changed keeps its flags: the spawn then runs as before.
+    fn hide() StdHandlesHidden {
+        var hidden: StdHandlesHidden = .{};
+        if (builtin.os.tag != .windows) return hidden;
+        const windows = std.os.windows;
+        const parameters = windows.peb().ProcessParameters;
+        const standard = [COUNT]?windows.HANDLE{
+            parameters.hStdInput,
+            parameters.hStdOutput,
+            parameters.hStdError,
+        };
+        for (standard, 0..) |maybe_handle, index| {
+            const handle = maybe_handle orelse continue;
+            var flag: windows.OBJECT.HANDLE_FLAG = .{};
+            const size = @sizeOf(windows.OBJECT.HANDLE_FLAG);
+            if (windows.ntdll.NtQueryObject(handle, .HandleFlag, &flag, size, null) != .SUCCESS)
+                continue;
+            // The same handle in two slots: the first slot cleared it and restores it.
+            if (!flag.INHERIT) continue;
+            var private = flag;
+            private.INHERIT = false;
+            const set = windows.ntdll.NtSetInformationObject(handle, .HandleFlag, &private, size);
+            if (set != .SUCCESS) continue;
+            hidden.handles[index] = handle;
+            hidden.flags[index] = flag;
+        }
+        return hidden;
+    }
+
+    fn restore(hidden: *const StdHandlesHidden) void {
+        if (builtin.os.tag != .windows) return;
+        const windows = std.os.windows;
+        for (hidden.handles, &hidden.flags) |maybe_handle, *flag| {
+            const handle = maybe_handle orelse continue;
+            const size = @sizeOf(windows.OBJECT.HANDLE_FLAG);
+            // A failure leaves the handle private: a later child with `.inherit` gets no such
+            // stream, and nothing else changes.
+            _ = windows.ntdll.NtSetInformationObject(handle, .HandleFlag, flag, size);
+        }
+    }
+};
+
 /// Starts `ymir-server --host ARGS` and waits for its ready line.
 pub fn start_host(io: Io, options: StartOptions) StartError!Host {
     if (options.args.len > HOST_ARGS_MAX) return error.TooManyArgs;
@@ -190,6 +245,11 @@ pub fn start_host(io: Io, options: StartOptions) StartError!Host {
     argv_buffer[0] = options.server_path;
     argv_buffer[1] = "--host";
     @memcpy(argv_buffer[2..][0..options.args.len], options.args);
+    // no reference test: the hang needs a Windows caller whose standard handles are an
+    // inheritable pipe; the proof is `ymir-server -p` over ssh on the Windows VM, before and
+    // after (.ymir/local/runs/yw_836e9d227283ef65/wt-report.md).
+    const hidden: StdHandlesHidden = .hide();
+    defer hidden.restore();
     var host: Host = .{
         .child = std.process.spawn(io, .{
             .argv = argv_buffer[0 .. options.args.len + 2],
