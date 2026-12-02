@@ -3974,6 +3974,30 @@ test "runner: a settings/write of model changes the model of the next turn" {
     try testing.expectEqualStrings("c/d", fixture.fake.model.items);
 }
 
+// A bad value of a session mode: an error that names an unknown security mode.
+// reference: src/runner/runner_agent_test.odin:805
+test "runner: settings/write refuses a bad mode or thinking value with the reference text" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"settings/write\",\"params\":" ++
+        "{\"session\":\"s_1\",\"scope\":\"session\",\"values\":";
+    const mode = try send(fixture, &runner, request ++ "{\"mode\":\"lax\"}}}");
+    defer testing.allocator.free(mode);
+    try testing.expectEqual(1, count(mode, "\"error\""));
+    try testing.expectEqual(1, count(mode, "unknown security mode"));
+    // The texts of src/runner/settings.odin:250-251, with the value as JSON.
+    try testing.expectEqual(1, count(mode, "\"message\":\"unknown security mode \\\"lax\\\" " ++
+        "(read-only, ask, auto or full)\""));
+    // no reference test: git grep -n 'turbo\|not a valid' a0301b53d -- 'src/runner/*_test.odin'
+    // finds none; the probe of both binaries gives this text (settings.odin:251).
+    const thinking = try send(fixture, &runner, request ++ "{\"thinking\":\"turbo\"}}}");
+    defer testing.allocator.free(thinking);
+    try testing.expectEqual(1, count(thinking, "{\"code\":-32602,\"message\":\"thinking: " ++
+        "not a valid value: \\\"turbo\\\"\",\"data\":{\"kind\":\"invalid_params\"}}"));
+}
+
 test "runner: model and start settings obey their wire contracts without changing refused files" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

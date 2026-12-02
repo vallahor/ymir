@@ -7435,11 +7435,15 @@ fn settings_write(
             }
         }
         if (check == .ok) continue;
-        if (check == .bad_value and table.key_of(pair.key) == .model) {
-            return runner.reply_kind(message.id, .invalid_params, try arena.print(
-                "model: not a valid value: {s}",
-                .{pair.value orelse "null"},
-            ));
+        if (check == .bad_value) {
+            // The value as JSON, as in src/runner/settings.odin:250-251.
+            const value = pair.value orelse "null";
+            const is_mode = if (table.key_of(pair.key)) |key| key == .mode else false;
+            const mode_text = "unknown security mode {s} (read-only, ask, auto or full)";
+            return runner.reply_kind(message.id, .invalid_params, if (is_mode)
+                try arena.print(mode_text, .{value})
+            else
+                try arena.print("{s}: not a valid value: {s}", .{ pair.key, value }));
         }
         var text: std.Io.Writer.Allocating = .init(arena);
         try layers.write_refusal(&text.writer, layer, pair.key, check);
