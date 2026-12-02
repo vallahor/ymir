@@ -575,14 +575,15 @@ pub fn drop_area(rect: Rect, drop: Drop) Rect {
     return area;
 }
 
-/// Opens the frame: a column on the canvas with the gap around it. `frame_end` closes it.
+/// Opens the frame: a column with the gap around it. `frame_end` closes it. The gutters take
+/// the tab strip color: the window background outside the panes is one surface.
 pub fn frame_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
     _ = try ymui.column_begin(ctx, src, .{
         .tag = "app",
         .width = .grow,
         .height = .grow,
         .padding = .xs,
-        .fill = .background,
+        .fill = .tab_bar,
     });
 }
 
@@ -644,6 +645,19 @@ pub fn card_begin(
 /// The painted body starts below the tab strip, or just below the title for the sidebar.
 pub fn body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
     try pane_body_begin(ctx, src, true);
+}
+
+/// Sidebar panel body: grounded panel surface (`.surface`) with optional `pane_border`.
+pub fn sidebar_body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
+    _ = try ymui.column_begin(ctx, src, .{
+        .width = .grow,
+        .height = .grow,
+        .fill = .surface,
+        .radius = .card,
+        .border = if (ctx.options.theme.rgba(.pane_border).a != 0) .thin else .none,
+        .border_color = .pane_border,
+        .overlay_border = true,
+    });
 }
 
 pub fn pane_body_begin(ctx: *Context, src: std.lang.SourceLocation, top_edge: bool) Error!void {

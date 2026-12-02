@@ -3806,7 +3806,7 @@ pub const App = struct {
             } }, .tab, .both);
             _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.gap } });
             ymui.box_end(ctx);
-            try frame_layout.body_begin(ctx, @src());
+            try frame_layout.sidebar_body_begin(ctx, @src());
         }
         try sidebar.draw(app, ctx, .{
             .width = rect.width,
@@ -3963,16 +3963,6 @@ pub const App = struct {
         }
         switch (item) {
             .files, .file => {
-                if (app.files.open_path() != null) {
-                    if (try ymui.button(ctx, @src(), "Files", .{
-                        .style = .subtle,
-                        .tag = "files_back",
-                        .role = .small,
-                    })) {
-                        app.files.open_len = 0;
-                        ctx.refresh(@src());
-                    }
-                }
                 try app.files.draw(ctx, rect.width, .{
                     .font = app.code_font,
                     .focused = app.focus == .diff_view,
@@ -4019,10 +4009,6 @@ pub const App = struct {
                     .gap = .sm,
                 });
                 defer ymui.column_end(ctx);
-                _ = try ymui.label(ctx, @src(), "Settings", .{
-                    .role = .bold,
-                    .color = .text,
-                });
                 _ = try ymui.label(ctx, @src(), "Press ⌘, for full settings", .{
                     .role = .small,
                     .color = .muted,
@@ -4070,7 +4056,16 @@ pub const App = struct {
             });
             switch (action) {
                 .none, .pin => {},
-                .select => picked = @intCast(slot),
+                .select => {
+                    // The strip's tab names the panel: the active Files tab leaves an open
+                    // file for the tree, as a title button under the strip would.
+                    const files_shown = switch (item) {
+                        .files, .file => slot == stack.active,
+                        else => false,
+                    };
+                    if (files_shown) app.files.open_len = 0;
+                    picked = @intCast(slot);
+                },
                 .close => {
                     app.dock_close(item);
                     ctx.refresh(@src());

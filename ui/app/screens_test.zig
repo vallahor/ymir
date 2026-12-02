@@ -1773,12 +1773,14 @@ test "app pixel surfaces: title, editor, bubble, code and Diff in each window th
         const bubble = try surface_color(ctx, &frame, "user_bubble");
         const code = try surface_color(ctx, &frame, "markdown_fence");
         const file = try surface_color(ctx, &frame, "file_0");
+        errdefer std.debug.print("theme {s}\n", .{name});
         try testing.expectEqual(chat, diff);
         try testing.expectEqual(chat, file);
-        try testing.expectEqual(bubble, prompt);
-        try testing.expectEqual(bubble, code);
         try testing.expectEqual(bubble, title);
+        try testing.expectEqual(bubble, code);
         try testing.expectEqual(bubble, search);
+        // The prompt card takes the input fill (prototype 126d2268: Zed editor.background).
+        try testing.expectEqual(ctx.options.theme.rgba(.input), prompt);
         try testing.expect(!std.meta.eql(chat, bubble));
         app.settings_window.open();
         _ = try t.settle(ctx, &app);

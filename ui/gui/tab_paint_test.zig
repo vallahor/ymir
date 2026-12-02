@@ -149,7 +149,7 @@ fn check_tab(ctx: *Context, image: Image, tab: Rect, state: State, first: bool) 
     const mid = tab.center().x;
     const strip = try box(ctx, "center_tabs");
     const ground = sample(image, strip.x + strip.width - 10, strip.y + 1);
-    const panel = ctx.options.theme.rgba(.surface);
+    const panel = ctx.options.theme.rgba(.tab_active);
     const active = Color{ panel.r, panel.g, panel.b, panel.a };
     const inset: f32 = 0.75; // 1.5 device pixels: inside the box, outside the rounded corner.
     // An active Main tab over an empty timeline paints an accent line on its bottom edge.
@@ -161,7 +161,13 @@ fn check_tab(ctx: *Context, image: Image, tab: Rect, state: State, first: bool) 
         active;
     try std.testing.expectApproxEqAbs(@as(f32, 30), tab.height, 0.01);
     switch (state) {
+        // reference: src/gui/app_tabs.odin:285 (the tab runs TAB_STRIP_H - TAB_TOP = 30 pt
+        // down to the strip bottom), :288 (panel_color fill, radius TAB_R 6 on the top
+        // corners, square bottom) and :466-538 (tab_feet_draw: the feet join the card).
         .active => {
+            // Targino: the tab takes the content pane fill (user decision 12-02).
+            const pane = ctx.options.theme.rgba(ctx.options.theme.panel_fill);
+            try std.testing.expectEqual(Color{ pane.r, pane.g, pane.b, pane.a }, active);
             try expect_radius(image, x, y, 6, ground, active);
             try expect_pixel(image, mid, y + inset, active);
             for ([_]f32{ x + inset, right - inset }) |side| {
@@ -497,6 +503,93 @@ test "palette paint: Skills action and submenu center their ink at both densitie
         try expect(ctx.find_tag("skills") != null);
         try expect(ctx.find_tag("status_more_menu") == null);
     }
+}
+
+fn pixel_at(image: Image, x: i32, y: i32) Color {
+    return image.pixel(@intCast(x), @intCast(y)).*;
+}
+
+fn rgba_color(rgba: ymui.command.Rgba) Color {
+    return .{ rgba.r, rgba.g, rgba.b, rgba.a };
+}
+
+// no reference test: git grep -n -e outline -e tab_bar a0301b53d -- src/gui/app_tabs.odin
+// (none): the user decision of 12-02 (Targino Option A) defines the notebook outline.
+test "tab paint: a theme with tab_outline draws a notebook outline of one physical pixel" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const event = try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(),
+        \\{"session":"s_1","type":"worker.updated","data":{"session":"yw_parser","state":"running"}}
+    , .{});
+    const ids = [_]ymui.themes.ThemeId{ .macos_classic_dark, .targino };
+    for (ids) |id| for ([_]u8{ 1, 2 }) |density| {
+        const d: f32 = @floatFromInt(density);
+        var app = App.init(gpa);
+        defer app.deinit();
+        try app.set_current("s_1");
+        app.take_setting(.{ .key = "theme", .value = .{ .string = @tagName(id) } });
+        _ = try ymir_app.link.apply(&app, arena.allocator(), .{ .event = event });
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1280,
+            .height = 800,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{
+            .reduce_motion = true,
+            .theme = ymui.themes.theme(id),
+        });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        try driver.script.click_tag(ctx, "center_plus");
+        _ = try driver.settle(ctx, &app);
+        try driver.script.click_tag(ctx, "worker_open_0");
+        _ = try driver.settle(ctx, &app);
+        try driver.script.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
+        _ = try driver.settle(ctx, &app);
+        var image = try driver.inner.capture(gpa);
+        defer image.deinit(gpa);
+        const theme = ctx.options.theme;
+        const outline = rgba_color(theme.rgba(.tab_outline));
+        const strip = gui.paint.pixel_rect(try box(ctx, "center_tabs"), d);
+        const tab = gui.paint.pixel_rect(try box(ctx, "worker_tab_0"), d);
+        const idle = gui.paint.pixel_rect(try box(ctx, "main_tab"), d);
+        const bottom = strip.y + strip.height - 1;
+        try std.testing.expectEqual(strip.y + strip.height, tab.y + tab.height);
+        const mid_x = tab.x + @divTrunc(tab.width, 2);
+        const mid_y = tab.y + @divTrunc(tab.height, 2);
+        const idle_x = idle.x + @divTrunc(idle.width, 2);
+        if (id == .targino) {
+            // Off: the strip, the tabs and the strip bottom are one surface.
+            try std.testing.expectEqual(0, outline[3]);
+            const ground = pixel_at(image, idle_x, bottom - 2);
+            try std.testing.expectEqual(ground, pixel_at(image, idle_x, bottom));
+            const fill = rgba_color(theme.rgba(.tab_active));
+            try std.testing.expectEqual(fill, pixel_at(image, mid_x, bottom));
+            try std.testing.expectEqual(fill, pixel_at(image, tab.x + 1, mid_y));
+            continue;
+        }
+        try expect(outline[3] != 0);
+        // The left side, the top and the right side, each one physical pixel wide.
+        try std.testing.expectEqual(outline, pixel_at(image, tab.x, mid_y));
+        try expect(!std.meta.eql(outline, pixel_at(image, tab.x + 1, mid_y)));
+        try std.testing.expectEqual(outline, pixel_at(image, tab.x + tab.width - 1, mid_y));
+        try expect(!std.meta.eql(outline, pixel_at(image, tab.x + tab.width - 2, mid_y)));
+        try std.testing.expectEqual(outline, pixel_at(image, mid_x, tab.y));
+        try expect(!std.meta.eql(outline, pixel_at(image, mid_x, tab.y + 1)));
+        // The active tab is open at the bottom: its own fill, no line.
+        const active = rgba_color(theme.rgba(.tab_active));
+        try std.testing.expectEqual(active, pixel_at(image, mid_x, bottom));
+        // The sides meet the strip line, which runs under the inactive tab.
+        try std.testing.expectEqual(outline, pixel_at(image, tab.x, bottom));
+        try std.testing.expectEqual(outline, pixel_at(image, tab.x + tab.width - 1, bottom));
+        try std.testing.expectEqual(outline, pixel_at(image, idle_x, bottom));
+        try expect(!std.meta.eql(outline, pixel_at(image, idle_x, bottom - 1)));
+        try std.testing.expectEqual(outline, pixel_at(image, strip.x + strip.width - 2, bottom));
+    };
 }
 
 test "tab paint: Main and a wire worker select, hover, pin and close" {

@@ -1040,7 +1040,8 @@ test "Files list: plain folder click opens text and Refresh finds a new path" {
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
     try testing.expect(files_label(ctx, "plain text marker"));
-    try files_click(&t, &app, ctx, "files_back");
+    // The active Files tab goes back to the tree (no second "Files" title under the strip).
+    try files_click(&t, &app, ctx, "dock_tab_files");
     try testing.expect(files_label(ctx, "plain-file.txt"));
     try testing.expect(!files_label(ctx, "plain text marker"));
     try testing.expectError(error.Remote, client.call(arena, .@"fs/read", .{

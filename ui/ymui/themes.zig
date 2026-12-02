@@ -198,6 +198,12 @@ pub const DIFF_LINE_PERCENT: u8 = 10;
 pub fn theme(id: ThemeId) Theme {
     const chosen = preset(id);
     var colors = chosen.colors;
+    if (chosen.source == .rgb) {
+        if (colors.get(.title_bar).a == 0) colors.set(.title_bar, colors.get(chosen.title_fill));
+        if (colors.get(.tab_bar).a == 0) colors.set(.tab_bar, colors.get(.background));
+        if (colors.get(.tab_active).a == 0) colors.set(.tab_active, colors.get(chosen.panel_fill));
+        if (colors.get(.border_variant).a == 0) colors.set(.border_variant, colors.get(.border));
+    }
     if (chosen.source == .rgb and chosen.diff_fills == .mixed) {
         const panel = colors.get(chosen.panel_fill);
         colors.set(.diff_add, mix(panel, colors.get(.success), DIFF_LINE_PERCENT));
@@ -229,8 +235,9 @@ pub fn theme_at_contrast(id: ThemeId, percent: i32) Theme {
     const pct = std.math.clamp(percent, 50, 200);
     const surface = result.rgba(.surface);
     for ([_]ColorToken{
-        .text,  .strong, .muted,    .faint_text,  .faint, .border, .border_focus,
-        .focus, .off,    .splitter, .pane_border,
+        .text,         .strong, .muted, .faint_text, .faint,       .border,
+        .border_focus, .focus,  .off,   .splitter,   .pane_border, .border_variant,
+        .tab_outline,
     }) |role| {
         const color = result.colors.getPtr(role);
         if (color.a == 0) continue;
@@ -316,6 +323,12 @@ const BaseColors = struct {
     line_number: ?Rgba = null,
     line_number_active: ?Rgba = null,
     line_active_bg: ?Rgba = null,
+    pane_border: ?Rgba = null,
+    title_bar: ?Rgba = null,
+    tab_bar: ?Rgba = null,
+    tab_active: ?Rgba = null,
+    border_variant: ?Rgba = null,
+    tab_outline: ?Rgba = null,
 };
 
 /// Fill the chrome roles from each family's palette once, not for each drawn element.
@@ -325,7 +338,14 @@ fn semantic_colors(base: BaseColors) Colors {
     var colors: Colors = undefined;
     inline for (std.enums.values(ColorToken)) |token| {
         const color: Rgba = switch (token) {
-            .pane_border, .clear => .{},
+            .clear => .{},
+            .pane_border => base.pane_border orelse .{},
+            .title_bar => base.title_bar orelse (base.code orelse
+                if (terminal) base.surface else mix(base.surface, base.text, 4)),
+            .tab_bar => base.tab_bar orelse base.background,
+            .tab_active => base.tab_active orelse base.surface,
+            .border_variant => base.border_variant orelse base.border,
+            .tab_outline => base.tab_outline orelse .{},
             .input => base.input orelse base.surface,
             .faint_text => base.faint_text orelse if (terminal) base.text else base.muted,
             .border_focus => base.border_focus orelse if (terminal)
@@ -495,6 +515,8 @@ const TERMINAL: Preset = .{
 const TARGINO: Preset = .{
     .name = "Targino",
     .tone = .dark,
+    .panel_fill = .background,
+    .title_fill = .title_bar,
     .session_current_ink = hex("#d16d8a"),
     .diff_add_gutter = hex("#213f1c"),
     .diff_remove_gutter = hex("#502533"),
@@ -505,15 +527,24 @@ const TARGINO: Preset = .{
     .diff_remove_ink = hex("#9d2640"), // zed version_control.deleted
     .diff_fills = .preset,
     .notice_success_border = hex("#887589"),
+    // User decision 12-02 (Option A). The window background outside the panes (the title bar,
+    // the tab strip, the gutters) is the title bar color of the reference Targino
+    // (src/themes/presets.odin:123 at a0301b53d, zed title_bar.background #191319). The
+    // active tab takes the content background (user 12-02: the tab and the pane under it are
+    // one surface). No pane outline and no tab outline.
     .colors = semantic_colors(.{
         .none = Rgba{},
         .background = hex("#121112"), // zed background and panel.background
         .input = hex("#121112"), // zed editor.background
         .code = hex("#121112"),
-        .bubble = hex("#121112"),
-        .surface = hex("#191319"), // zed elevated_surface.background
-        .raised = hex("#3f303f"), // zed tab.active_background
+        .bubble = hex("#191319"), // zed elevated_surface.background
+        .surface = hex("#121112"), // zed panel.background
+        .raised = hex("#191319"), // zed elevated_surface.background
+        .title_bar = hex("#191319"), // zed title_bar.background
+        .tab_bar = hex("#191319"), // zed tab_bar.background
+        .tab_active = hex("#121112"), // the content background (user 12-02)
         .border = hex("#382536"), // zed border
+        .border_variant = hex("#382536"), // repeats border
         .border_focus = hex("#715569"), // zed panel.focused_border
         .text = hex("#a98d92"), // zed text
         .muted = hex("#7e706c"), // zed text.muted

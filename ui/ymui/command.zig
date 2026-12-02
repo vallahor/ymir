@@ -61,6 +61,17 @@ pub const ColorToken = enum(u8) {
     splitter,
     /// Alpha zero leaves the pane outline unset.
     pane_border,
+    /// Outer window chrome (title bar, status bar); Zed title_bar.background.
+    title_bar,
+    /// Tab strip behind inactive tabs; Zed tab_bar.background.
+    tab_bar,
+    /// Active tab fill; Zed tab.active_background.
+    tab_active,
+    /// Subtle internal divider inside modals, lists and toolbars; Zed border.variant.
+    border_variant,
+    /// The notebook outline of the active tab and the line along the strip bottom under the
+    /// other tabs, one physical pixel. Alpha zero turns the outline off for the theme.
+    tab_outline,
     /// Unlike none in a Look, clear overrides the lower fill.
     clear,
     /// Dim line numbers in a code gutter.
