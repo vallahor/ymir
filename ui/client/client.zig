@@ -759,3 +759,18 @@ test "client: decode a reply, an event, an unknown event type and a server reque
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"turn.completed","at":"t","data":{},"seq":"x"}}
     ));
 }
+
+// no reference test: the Odin client has no length check of its own (sun_path holds the path);
+// this guards a std panic in addressUnixToPosix on a path longer than sun_path.
+test "client: a socket path longer than sun_path is an error, not a panic" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const path_max = @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
+    var client: Client = try .init(std.testing.allocator, std.testing.io, .{});
+    defer client.deinit();
+    var buffer: [path_max + 1]u8 = undefined;
+    @memset(&buffer, 'a');
+    buffer[0] = '/';
+    try std.testing.expectError(error.SocketPathTooLong, client.connect(&buffer));
+    // A path that fills sun_path exactly gets to connect: no socket is there.
+    try std.testing.expectError(error.FileNotFound, client.connect(buffer[0..path_max]));
+}
