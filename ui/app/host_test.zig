@@ -91,6 +91,40 @@ test "queue controls: a real host delivers the steer in this turn and keeps the 
     try testing.expectEqualStrings("follow-up", app.local_queue().?.text(0));
 }
 
+// The host gives its runners YMIR_STATE_DB (server/src/host/serve.zig state_db_entry), so the
+// app's global settings write through a session still lands in the state's settings.json.
+// no reference test: git grep -n YMIR_STATE_DB a0301b53d -- src/gui src/host (the reference app
+// sets it in src/gui/app_context_settings.odin:22 and has no test of the write through a host)
+test "app: a real host: a global settings write through a session lands in settings.json" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.intent = .create;
+    try link.perform(&app, &client, arena, project);
+    _ = try client.call(arena, .@"settings/write", .{
+        .session = app.current().?,
+        .scope = .global,
+        .key = "thinking",
+        .value = .{ .string = "high" },
+    });
+    const settings = try std.fs.path.join(arena, &.{ fixture.state_dir(), "settings.json" });
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, settings, arena, .limited(64 * 1024));
+    try testing.expectEqualStrings("{\n  \"thinking\": \"high\"\n}\n", text);
+}
+
 test "app: a real host: n makes a session, a turn shows in the timeline" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

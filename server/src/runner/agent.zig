@@ -147,9 +147,9 @@ pub const Stats = struct {
     output: i64 = 0,
     cache_read: i64 = 0,
     cache_write: i64 = 0,
-    /// US$: the provider's cost, and the model_price estimate of calls with none.
+    /// US$: the cost the provider reported. An estimate never enters it.
     cost: f64 = 0,
-    /// The part of `cost` that model_price estimated.
+    /// US$: model_price's estimate of the calls with no reported cost.
     estimated: f64 = 0,
     /// Calls whose cost the provider reported, calls that model_price priced, and calls whose
     /// cost is unknown.

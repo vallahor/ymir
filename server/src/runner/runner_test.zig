@@ -561,6 +561,29 @@ test "runner: session/stats with no counted call reads one call of unknown cost"
     try testing.expectEqual(1, count(counted, "\"known\":1,\"estimates\":0,\"unknown\":0,"));
 }
 
+// A resumed session's cost is the reported cost of its saved answers; their estimates stay in
+// the accounting. reference: src/agent_core/session.odin:289-294 (a.usage.cost += u.cost)
+test "runner: session/stats cost leaves out the estimates of saved answers" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    fixture.fake.totals.model = "fake/m";
+    var runner = try fixture.open();
+    defer runner.close();
+    runner.saved_usage = .{ .has_answers = true, .cost = .{
+        .reported = 0.25,
+        .estimated = 0.5,
+        .known = 1,
+        .estimates = 1,
+    } };
+    const stats_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/stats\"," ++
+        "\"params\":{\"session\":\"s_1\"}}";
+    const read = try send(fixture, &runner, stats_line);
+    defer testing.allocator.free(read);
+    errdefer std.debug.print("session/stats: {s}\n", .{read});
+    try testing.expectEqual(1, count(read, "\"cost\":0.25,"));
+    try testing.expectEqual(1, count(read, "\"estimated\":0.5,"));
+}
+
 /// The texts of the queue.updated events of `lines`, in order, one `|` after each event.
 fn queue_texts(lines: []const u8, buffer: []u8) error{NoSpaceLeft}![]const u8 {
     var w: std.Io.Writer = .fixed(buffer);
@@ -2497,9 +2520,8 @@ fn expect_thinking(
     try testing.expectEqual(@as(usize, 1), count(state, want));
 }
 
+// Not ported: the unknown parent value ("bogus") has no form in the parent's enum.
 // reference: src/agent_core/prefix_pin_test.odin:306
-// Not ported: the unknown parent value ("bogus") has no form in the parent's enum, and the
-// settings check refuses the older name "max" of the session's pick.
 test "runner: session/read names the thinking level in force and its source" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -2526,9 +2548,9 @@ test "runner: session/read names the thinking level in force and its source" {
     try expect_thinking(fixture, &runner, "high", "workers");
     runner.run_thinking = .{ .level = .xhigh, .from = .worker_start };
     try expect_thinking(fixture, &runner, "xhigh", "worker_start");
-    // The session's pick wins over the parent's level.
+    // A pick stored with an older name.
     runner.run_thinking = .{ .level = .high, .from = .workers };
-    try put(fixture, "session.json", "{\"thinking\":\"xhigh\"}");
+    try put(fixture, "session.json", "{\"thinking\":\"max\"}");
     try expect_thinking(fixture, &runner, "xhigh", "session");
 }
 
@@ -2823,6 +2845,56 @@ test "runner: settings/schema lists every key of the table with its type, scopes
     ) == 1);
     try testing.expect(count(out, "{\"key\":\"review_timeout\",\"type\":\"integer\",") == 1);
     try testing.expect(count(out, "{\"key\":\"codemode_preferred\",\"type\":\"boolean\",") == 1);
+}
+
+// reference: src/runner/settings.odin:54 (state_db_path: the env's "db", "" when not JSON)
+test "runner: YMIR_STATE_DB names a ymir.db only as an object with a db string" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try testing.expect(try Runner.names_state_db(arena, "{\"db\":\"/s/ymir.db\",\"at\":1}"));
+    try testing.expect(!try Runner.names_state_db(arena, ""));
+    try testing.expect(!try Runner.names_state_db(arena, "/s/ymir.db"));
+    try testing.expect(!try Runner.names_state_db(arena, "{\"db\":\"\"}"));
+    try testing.expect(!try Runner.names_state_db(arena, "{\"keep\":3}"));
+}
+
+// A key check comes first; then a runner that knows no ymir.db refuses a global write.
+// no reference test: git grep -n "no global settings" a0301b53d -- src (the text only:
+// src/runner/settings.odin:299; the probe of the reference binary gives these bytes)
+test "runner: a global write without YMIR_STATE_DB is refused after the key checks" {
+    const gpa = testing.allocator;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| gpa.free(name);
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .global = names[0], .session = names[1] };
+    options.state_db_named = false;
+    var runner = try Runner.open(gpa, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const refused = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":3,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"global","values":{"model":"a/b"}}}
+    );
+    defer gpa.free(refused);
+    try testing.expectEqual(1, count(refused, "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":" ++
+        "{\"code\":-32004,\"message\":\"no global settings here: the runner knows no " ++
+        "ymir.db (YMIR_STATE_DB)\",\"data\":{\"kind\":\"unsupported\"}}}"));
+    try testing.expectEqual(0, count(refused, "settings.updated"));
+    try testing.expect(layer_value(&runner, .global, "model") == null);
+    const bad = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":4,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"global","values":{"thinking":"turbo"}}}
+    );
+    defer gpa.free(bad);
+    try testing.expectEqual(1, count(bad, "\"code\":-32602"));
+    const session_write = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":5,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"session","values":{"thinking":"max"}}}
+    );
+    defer gpa.free(session_write);
+    try testing.expectEqual(1, count(session_write, "\"id\":5,\"result\":"));
 }
 
 test "runner: Settings keys write and reset through the existing scopes" {
@@ -3998,6 +4070,38 @@ test "runner: a settings/write of model changes the model of the next turn" {
     testing.allocator.free(third);
     try run_turn(&runner);
     try testing.expectEqualStrings("c/d", fixture.fake.model.items);
+}
+
+// A bad value of a session mode: an error that names an unknown security mode.
+// reference: src/runner/runner_agent_test.odin:805
+test "runner: settings/write refuses a bad mode or thinking value with the reference text" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"settings/write\",\"params\":" ++
+        "{\"session\":\"s_1\",\"scope\":\"session\",\"values\":";
+    const mode = try send(fixture, &runner, request ++ "{\"mode\":\"lax\"}}}");
+    defer testing.allocator.free(mode);
+    try testing.expectEqual(1, count(mode, "\"error\""));
+    try testing.expectEqual(1, count(mode, "unknown security mode"));
+    // The texts of src/runner/settings.odin:250-251, with the value as JSON.
+    try testing.expectEqual(1, count(mode, "\"message\":\"unknown security mode \\\"lax\\\" " ++
+        "(read-only, ask, auto or full)\""));
+    // no reference test: git grep -n 'turbo\|not a valid' a0301b53d -- 'src/runner/*_test.odin'
+    // finds none; the probe of both binaries gives this text (settings.odin:251).
+    const thinking = try send(fixture, &runner, request ++ "{\"thinking\":\"turbo\"}}}");
+    defer testing.allocator.free(thinking);
+    try testing.expectEqual(1, count(thinking, "{\"code\":-32602,\"message\":\"thinking: " ++
+        "not a valid value: \\\"turbo\\\"\",\"data\":{\"kind\":\"invalid_params\"}}"));
+    // A project-only key in the session scope: a setting_scope error.
+    // reference: src/runner/runner_agent_test.odin:802
+    const env = try send(fixture, &runner, request ++ "{\"env\":{}}}}");
+    defer testing.allocator.free(env);
+    try testing.expectEqual(1, count(env, "\"setting_scope\""));
+    // The text of src/runner/settings.odin:248.
+    try testing.expectEqual(1, count(env, "{\"code\":-32007,\"message\":\"env: not a session " ++
+        "setting\",\"data\":{\"kind\":\"setting_scope\"}}"));
 }
 
 test "runner: model and start settings obey their wire contracts without changing refused files" {

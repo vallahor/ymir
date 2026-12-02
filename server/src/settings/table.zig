@@ -129,6 +129,9 @@ pub const SANDBOX_NET_VALUES = [_][]const u8{ "off", "localhost", "allowlist", "
 pub const SANDBOX_BASH_VALUES = [_][]const u8{ "ask", "read", "all" };
 pub const TOOLS_MODES = [_][]const u8{ "all", "codemode" };
 pub const THINKING_VALUES = [_][]const u8{ "adaptive", "off", "low", "medium", "high", "xhigh" };
+/// The thinking values and the older names a stored value may still have (minimal, max).
+/// Reference: src/settings_layers/settings_layers.odin:134 (`THINKING`).
+pub const THINKING_CHOICES = THINKING_VALUES ++ [_][]const u8{ "minimal", "max" };
 pub const ON_OFF = [_][]const u8{ "on", "off" };
 pub const OFF_ON = [_][]const u8{ "off", "on" };
 pub const GRAMMAR_OFFER_VALUES = [_][]const u8{ "ask", "never" };
@@ -273,7 +276,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         },
         .thinking = .{
             .kind = .choice,
-            .choices = &THINKING_VALUES,
+            .choices = &THINKING_CHOICES,
             .default = "\"adaptive\"",
             .layers = ALL,
             .effect = "The thinking level of requests.",
