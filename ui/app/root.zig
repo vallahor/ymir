@@ -60,6 +60,7 @@ test {
     _ = @import("screens_test.zig");
     _ = @import("timeline_view_test.zig");
     _ = @import("context_block.zig");
+    _ = @import("diff_park.zig");
     _ = @import("tool_row_test.zig");
     _ = @import("turn_card.zig");
     _ = @import("rich_block_test.zig");

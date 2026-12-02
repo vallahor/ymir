@@ -2146,6 +2146,40 @@ test "app Diff toolbar: a stale Git view says Changed until Refresh" {
     }
 }
 
+// reference: src/gui/app_panel_keep_test.odin:54-75 (back in a project its kept view shows; a
+// held answer that differs keeps it, marked), src/gui/app_git.odin:159 (git_held drops it)
+test "app Diff toolbar: back in a project a changed Git answer keeps the old view, Changed" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const FileInput = @import("diff_view.zig").FileInput;
+    const a = [_]FileInput{.{ .path = "a.txt", .add = 1, .patch = "@@ -0,0 +1 @@\n+a\n" }};
+    const b = [_]FileInput{.{ .path = "b.txt", .add = 1, .patch = "@@ -0,0 +1 @@\n+b\n" }};
+    app.diff.pick = .changes;
+    app.set_project_root("/p");
+    try app.take_git_diff(&a);
+    app.set_project_root("/q");
+    try app.take_git_diff(&b);
+    try testing.expectEqualStrings("b.txt", app.diff.path(0));
+    app.set_project_root("/p");
+    try app.take_git_diff(&b);
+    try testing.expectEqualStrings("a.txt", app.diff.path(0));
+    try testing.expect(app.diff.stale);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 500 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try expect_recorded(&t, "color=warning \"Changed\"", true);
+    // Refresh asks again; that answer goes in.
+    try t.click_tag(ctx, "refresh");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.diff.stale);
+    try app.take_git_diff(&b);
+    try testing.expectEqualStrings("b.txt", app.diff.path(0));
+    try testing.expect(!app.diff.stale);
+}
+
 // no reference test: the DF1 repro (12 files of 8 lines, one frame, then a jump to file 10);
 // grep "test" in src/gui/app_diff.odin and app_panel.odin at a0301b53d finds no list test.
 test "app Diff list: a far jump after the first frame draws the file's section" {
