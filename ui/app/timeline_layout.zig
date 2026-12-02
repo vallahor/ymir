@@ -797,6 +797,26 @@ pub fn draw_user_fold_buttons(
     return action;
 }
 
+/// The width of the fold controls `draw_user_fold_buttons` draws for these flags: each link
+/// button's text and side padding, and the gaps between them; 0 with no control.
+pub fn user_fold_width(ctx: *const Context, can_less: bool, can_more: bool) f32 {
+    const link_style = ctx.options.theme.style_of(ymui.buttons.Variant.link.style());
+    const border: f32 = @floatFromInt(ctx.metrics.border(link_style.border));
+    const pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const texts = [_][]const u8{ "Show less", "Show more", "Show full message" };
+    const shown = [_]bool{ can_less, can_more, can_more };
+    var width: f32 = 0;
+    var count: u32 = 0;
+    for (texts, shown) |text, on| {
+        if (!on) continue;
+        width += ctx.label_size(.{}, text).width + 2 * (pad + border);
+        count += 1;
+    }
+    if (count == 0) return 0;
+    return width + @as(f32, @floatFromInt(count - 1)) * gap;
+}
+
 /// Computes the step count to fall back to when clicking "Show less" from a fully opened message:
 /// the largest step `k` whose `USER_FOLD_H + k * USER_MORE_H` stays strictly below `full_h`.
 pub fn step_below_full(full_h: f32, scale: f32) u8 {

@@ -39,6 +39,9 @@ pub const Run = struct {
     role: TextRole = .ui,
     /// A replaced span, such as an image chip, is one unbreakable box.
     box_width: ?f32 = null,
+    /// The width a line adds once for each piece of the run on it: the side padding of a chip
+    /// that breaks across lines and draws one chip per line.
+    pad: f32 = 0,
 
     fn end(run: Run) u32 {
         return run.start + run.len;
@@ -288,7 +291,8 @@ const Wrapper = struct {
             if (run.start >= end) break;
             const from = @max(run.start, start);
             const to = @min(run.end(), end);
-            total += run.box_width orelse wrapper.width_of(run.role, wrapper.text[from..to]);
+            total += run.box_width orelse
+                wrapper.width_of(run.role, wrapper.text[from..to]) + run.pad;
         }
         return total;
     }
