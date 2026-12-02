@@ -3734,6 +3734,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     .table_head, .table_body, .code => .none,
                     // Code spans side by side; `code_lead` keeps the gap after the indent.
                     .output, .diff_add, .diff_remove, .diff_context => .none,
+                    // reference: src/gui/app_notices.odin:61 and 69 (the header and the body
+                    // start at one x: the indent only)
+                    .auto_notice_body, .auto_notice_more => .none,
                     else => .sm,
                 },
                 .align_y = switch (line.kind) {
