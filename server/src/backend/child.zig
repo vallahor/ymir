@@ -289,18 +289,46 @@ fn has_env_set_key(items: []const EnvSet, key: []const u8) bool {
     return false;
 }
 
-/// Builds the `agent_backend` sandbox profile: network open, writes confined to `folder` and
-/// `sandbox_trees`, and the worktree read-only to the child.
+/// Builds the `agent_backend` sandbox profile: network open, writes confined to `folder`,
+/// `sandbox_trees` and the shared writes (`temp`, its parent on macOS, `/tmp`, the home's
+/// `Profile.CACHE_TREES` that exist), and the worktree read-only to the child. The shared
+/// writes follow the reference, whose claude child profile gets them too
+/// (`src/platform/sandbox.odin:66` at a0301b53d).
 pub fn agent_backend_profile(
     arena: Allocator,
     io: std.Io,
     folder_path: []const u8,
     sandbox_trees: []const []const u8,
     home: []const u8,
+    temp: []const u8,
 ) Allocator.Error!Profile {
-    const resolved_folder = try resolve_writable_path(arena, io, folder_path);
-    const write_roots = try arena.alloc([]const u8, 1);
-    write_roots[0] = resolved_folder;
+    var write_roots: std.ArrayList([]const u8) = .empty;
+    try write_roots.append(arena, try resolve_writable_path(arena, io, folder_path));
+    if (temp.len > 0) {
+        const resolved_temp = try resolve_writable_path(arena, io, temp);
+        try write_roots.append(arena, resolved_temp);
+        // macOS: the per-user folder above T/ holds C/ (the user cache folder).
+        if (IS_MACOS) {
+            if (std.fs.path.dirname(resolved_temp)) |parent| try write_roots.append(arena, parent);
+        }
+    }
+    if (paths.real_path(arena, io, "/tmp")) |real_tmp| {
+        try write_roots.append(arena, real_tmp);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+    if (home.len > 0) {
+        for (Profile.CACHE_TREES) |tree| {
+            const cache = try std.fs.path.join(arena, &.{ home, tree });
+            if (paths.real_path(arena, io, cache)) |real_cache| {
+                try write_roots.append(arena, real_cache);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+        }
+    }
 
     var own_resolved: std.ArrayList([]const u8) = .empty;
     var own_names: std.ArrayList([]const u8) = .empty;
@@ -313,8 +341,8 @@ pub fn agent_backend_profile(
     }
 
     var profile: Profile = .{
-        .write_roots = write_roots,
-        .write_named = write_roots,
+        .write_roots = write_roots.items,
+        .write_named = write_roots.items,
         .net = .{ .mode = .on },
         .writes_open = false,
     };
@@ -621,6 +649,7 @@ pub fn start(
             self.session_folder.folder,
             desc.sandbox_trees,
             plan.home,
+            plan.runner_env.get("TMPDIR") orelse "",
         )
     else
         null;
@@ -1705,6 +1734,58 @@ test "backend_child: stop kills process group after grace and emits single exit 
     try std.testing.expect(dead);
 }
 
+// reference: src/platform/sandbox.odin:197 (sandbox_sbpl adds sandbox_shared_writes to every
+// profile, the claude child's too: src/agent_core/policy_claude.odin:185); the list is
+// src/platform/sandbox.odin:66 (the temp folder, its parent on macOS, /tmp, the caches that exist).
+test "backend_child: agent_backend profile writes the shared temp folders and caches" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_root);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const home = try std.fs.path.join(arena, &.{ tmp_root, "home" });
+    const cache = try std.fs.path.join(arena, &.{ home, ".cache" });
+    const library_caches = try std.fs.path.join(arena, &.{ home, "Library", "Caches" });
+    const npm = try std.fs.path.join(arena, &.{ home, ".npm" });
+    const temp_parent = try std.fs.path.join(arena, &.{ tmp_root, "per_user" });
+    const temp = try std.fs.path.join(arena, &.{ temp_parent, "T" });
+    const session = try std.fs.path.join(arena, &.{ tmp_root, "backends", "test-backend", "s-1" });
+    for ([_][]const u8{ cache, library_caches, temp, session }) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+
+    const profile = try agent_backend_profile(arena, io, session, &.{}, home, temp);
+    const real_tmp = try paths.real_path(arena, io, "/tmp");
+    const has = struct {
+        fn root(roots: []const []const u8, path: []const u8) bool {
+            for (roots) |item| {
+                if (std.mem.eql(u8, item, path)) return true;
+            }
+            return false;
+        }
+    }.root;
+    try std.testing.expect(has(profile.write_roots, session));
+    try std.testing.expect(has(profile.write_roots, temp));
+    try std.testing.expectEqual(IS_MACOS, has(profile.write_roots, temp_parent));
+    try std.testing.expect(has(profile.write_roots, real_tmp));
+    try std.testing.expect(has(profile.write_roots, cache));
+    try std.testing.expect(has(profile.write_roots, library_caches));
+    try std.testing.expect(!has(profile.write_roots, npm));
+
+    var sbpl: std.Io.Writer.Allocating = .init(arena);
+    try seatbelt.write_profile(&sbpl.writer, &profile);
+    const temp_rule = try std.fmt.allocPrint(arena, "(subpath \"{s}\")", .{temp});
+    try std.testing.expect(std.mem.find(u8, sbpl.written(), temp_rule) != null);
+}
+
 // no reference test: backend/child.zig is new in this repo and absent at a0301b53d
 test "backend_child: env filtering, private TMPDIR, and agent_backend sandbox profile" {
     if (IS_WINDOWS) return;
@@ -1742,10 +1823,16 @@ test "backend_child: env filtering, private TMPDIR, and agent_backend sandbox pr
             sess_folder,
             desc.sandbox_trees,
             tmp_root,
+            "",
         );
         try std.testing.expectEqual(Profile.NetMode.on, profile.net.effective());
         try std.testing.expect(!profile.writes_open);
-        try std.testing.expectEqual(@as(usize, 1), profile.write_roots.len);
+        // The session folder and the shared `/tmp`: no temp given, no cache in this home.
+        try std.testing.expectEqual(@as(usize, 2), profile.write_roots.len);
+        try std.testing.expectEqualStrings(
+            try paths.real_path(arena, io, "/tmp"),
+            profile.write_roots[1],
+        );
         try std.testing.expectEqual(@as(usize, 1), profile.own.len);
 
         var sbpl: std.Io.Writer.Allocating = .init(arena);
