@@ -3266,6 +3266,7 @@ pub const App = struct {
         try app.layout_dialog.draw(ctx, &app.ui_state.docks);
         if (app.layout_dialog.take_saved()) |name| {
             app.dock_save_named(name);
+            app.toasts.push(.info, "Saved layout", ctx.now_ms +| toasts_file.ERROR_MS);
             ctx.refresh(@src());
         }
         var quit_live_buf: [QuitDialog.LIVE_MAX]QuitDialog.WorkerSnap = undefined;
@@ -5008,7 +5009,7 @@ pub const App = struct {
             .can_find_files = app.current() != null,
             .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
-                app.focus == .composer and
+                app.focus == .composer and !app.layout_dialog.open and
                 !app.diff.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette) or
