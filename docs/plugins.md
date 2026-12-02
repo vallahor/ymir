@@ -98,6 +98,22 @@ and its `ymir.json` texts and the strings in them are at most 65 MiB, not 1 MiB.
      configuration object each call gets; `ymir-server plugin inspect` lists the packages and their consent.
    - The consent lives in the user's `<state>/plugins.db`, one row per working-tree root and plugin id. A linked
      worktree needs its own consent; files in a repository cannot grant it.
+   - `--global` on `trust`, `enable` and `disable` changes the global row: it holds for every working tree
+     (`server/src/plugin/consent.zig:effective`). The rules:
+     - A row of the working tree wins over the global row; with no row of its own, a working tree uses the global
+       row. A row of the working tree that does not decode grants nothing and still wins.
+     - The first row of a working tree starts from the global row (trust, enable, configuration). So
+       `plugin disable ID` in one project disables a global plugin there only, and a later `plugin enable ID`
+       there needs no new trust. `plugin config ID JSON` also makes that row: later global changes do not reach
+       that project.
+     - Trust names the content in both scopes: a changed package is trusted in neither, and an enabled row whose
+       trust is not the current content loads nothing. A global enable needs a global trust; a project trust does
+       not count.
+     - A global disable stops the calls of an active plugin in each working tree that has no enabled row of its
+       own.
+   - `inspect` (and `x-ymir/plugin/inspect`) gives each plugin's `scope`: `project`, `global`, or null for no row.
+     Tests: `server/src/plugin/host.zig` "plugin host: a project disable beats a global enable and keeps the
+     trust" and "plugin host: a changed package is trusted in neither scope".
 3. **Load.** The server reads the manifest, checks the paths, then parses the Lua entry or opens the library and
    negotiates the version (`server/src/plugin/package.zig:Package`).
 4. **Registration.** The server calls `register` with the input `{}`. Registration only describes: it does no I/O,

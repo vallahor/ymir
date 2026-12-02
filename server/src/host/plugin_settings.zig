@@ -140,9 +140,9 @@ fn refusal_of(
             plugins.install(arena, change.plugin, &refused)
         else
             return "plugin install: the folder is not an absolute path",
-        .trust => plugins.set(arena, change.plugin, .trust, &refused),
-        .enable => plugins.set(arena, change.plugin, .enable, &refused),
-        .disable => plugins.set(arena, change.plugin, .disable, &refused),
+        .trust => plugins.set_in(arena, change.plugin, .trust, scope_of(change), &refused),
+        .enable => plugins.set_in(arena, change.plugin, .enable, scope_of(change), &refused),
+        .disable => plugins.set_in(arena, change.plugin, .disable, scope_of(change), &refused),
     };
     result catch |failure| switch (failure) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -152,6 +152,13 @@ fn refusal_of(
         }),
     };
     return null;
+}
+
+fn scope_of(change: protocol.XPluginSetParams) plugin.consent.Scope {
+    return switch (change.scope) {
+        .project => .project,
+        .global => .global,
+    };
 }
 
 pub fn complete(h: *host.Host) void {
@@ -170,4 +177,29 @@ pub fn complete(h: *host.Host) void {
 pub fn release(h: *host.Host) void {
     if (h.plugin_job) |*job| job.arena.deinit();
     h.plugin_job = null;
+}
+
+// no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
+// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+test "plugin settings: x-ymir/plugin/set takes a scope; with none it is the project" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const global = (try change_of(
+        arena,
+        .@"x-ymir/plugin/set",
+        "{\"session\":\"\",\"action\":\"enable\",\"plugin\":\"demo\",\"scope\":\"global\"}",
+    )).?;
+    try std.testing.expectEqual(plugin.consent.Scope.global, scope_of(global));
+    const project = (try change_of(
+        arena,
+        .@"x-ymir/plugin/set",
+        "{\"session\":\"\",\"action\":\"disable\",\"plugin\":\"demo\"}",
+    )).?;
+    try std.testing.expectEqual(plugin.consent.Scope.project, scope_of(project));
+    try std.testing.expectError(error.BadParams, change_of(
+        arena,
+        .@"x-ymir/plugin/set",
+        "{\"session\":\"\",\"action\":\"enable\",\"plugin\":\"demo\",\"scope\":\"all\"}",
+    ));
 }
