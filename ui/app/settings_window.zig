@@ -1034,9 +1034,11 @@ pub const Window = struct {
         main_session: bool,
     ) Error!?Action {
         const page = window.schema_page orelse {
-            const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
+            const about = @import("settings_about.zig");
+            const reserve = sizes.row + about.version_row_height(sizes.row) +
+                (if (tip) sizes.row * 2 else 0);
             const rows = sizes.rows(ctx, reserve, sizes.row);
-            try @import("settings_about.zig").draw(ctx, sizes.row, rows, window.reveal > 0);
+            try about.draw(ctx, sizes.row, rows, window.reveal > 0);
             window.reveal = 0;
             return null;
         };

@@ -56,6 +56,23 @@ pub fn home_short(buf: []u8, path: []const u8, home: []const u8) []const u8 {
     return path;
 }
 
+/// The description of the "ymir" row: path · version · build · compiler.
+/// reference: src/gui/app_settings_nav.odin:508.
+fn build_description(buf: []u8, info: AboutInfo) []const u8 {
+    const build_mode = switch (builtin.mode) {
+        .debug => "debug",
+        .safe, .fast, .small => "release",
+    };
+    var exe_buf: [256]u8 = undefined;
+    const exe_shown = if (info.exe_path.len > 0)
+        home_short(&exe_buf, info.exe_path, info.home_dir)
+    else
+        "ymir";
+    return std.mem.print(buf, "{s} · {s} · {s} · Zig {s}", .{
+        exe_shown, info.version, build_mode, builtin.zig_version_string,
+    }) catch info.version;
+}
+
 /// Draws the full About page: build details, state folder with Show in Finder, component
 /// licenses, and installed / built-in grammar licenses. Returns true when Show in Finder clicked.
 /// reference: src/gui/app_settings_nav.odin:504 (settings_about).
@@ -63,19 +80,8 @@ pub fn draw_full(ctx: *ymui.Context, info: AboutInfo) ymui.context.Error!bool {
     var reveal_clicked = false;
     try controls.section_header(ctx, @src(), "About", .{ .tag = "settings_page" });
 
-    const build_mode = switch (builtin.mode) {
-        .Debug => "debug",
-        .ReleaseSafe, .ReleaseFast, .ReleaseSmall => "release",
-    };
-    var exe_buf: [256]u8 = undefined;
     var build_buf: [384]u8 = undefined;
-    const exe_shown = if (info.exe_path.len > 0)
-        home_short(&exe_buf, info.exe_path, info.home_dir)
-    else
-        "ymir";
-    const build_desc = std.mem.print(&build_buf, "{s} · {s} · {s} · Zig {s}", .{
-        exe_shown, info.version, build_mode, builtin.zig_version_string,
-    }) catch info.version;
+    const build_desc = build_description(&build_buf, info);
     _ = try controls.settings_row_begin(ctx, @src(), .{
         .title = "ymir",
         .description = build_desc,
@@ -137,6 +143,13 @@ pub fn draw_full(ctx: *ymui.Context, info: AboutInfo) ymui.context.Error!bool {
     return reveal_clicked;
 }
 
+/// The height of the "ymir" row that `draw` puts above the licences: the title line and the
+/// description line.
+pub fn version_row_height(row_height: f32) f32 {
+    return 2 * row_height;
+}
+
+/// Draws the About page: the "ymir" row with this build's version, then the component licences.
 pub fn draw(ctx: *ymui.Context, row_height: f32, rows: u16, opened: bool) ymui.context.Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
@@ -148,6 +161,26 @@ pub fn draw(ctx: *ymui.Context, row_height: f32, rows: u16, opened: bool) ymui.c
     _ = try ymui.label(ctx, @src(), "About", .{ .role = .bold, .tag = "settings_page" });
     _ = try ymui.label(ctx, @src(), "Component licenses", .{ .color = .muted });
     ymui.row_end(ctx);
+
+    // The "ymir" row of the reference: the title in the UI font and text color, the
+    // description under it in the small font and the dim (muted) color.
+    // reference: src/gui/app_settings_nav.odin:508, src/gui/app_settings.odin:80,88.
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .tag = "about_version",
+        .width = .grow,
+        .height = .{ .fixed = version_row_height(row_height) },
+        .padding_x = .sm,
+        .gap = .xs,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), "ymir", .{ .wrap = .none });
+    var build_buf: [384]u8 = undefined;
+    _ = try ymui.label(ctx, @src(), build_description(&build_buf, .{}), .{
+        .role = .small,
+        .color = .muted,
+        .wrap = .none,
+    });
+    ymui.column_end(ctx);
 
     const list = try ymui.scroll.scroll_list_begin(ctx, @src(), CREDITS.len, .{
         .tag = "about_credits",
