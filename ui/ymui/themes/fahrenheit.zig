@@ -50,8 +50,11 @@ pub const FAHRENHEIT: themes.Preset = .{
         .splitter = hex("#252525"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#828282"),
+        .line_number_active = hex("#720202"),
+        .line_active_bg = hex("#291a1a"),
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#dcdcdc"), // embedded
         .keyword = hex("#cb4a05"), // keyword

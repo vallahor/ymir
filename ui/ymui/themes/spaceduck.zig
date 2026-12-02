@@ -49,8 +49,11 @@ pub const SPACEDUCK: themes.Preset = .{
         .splitter = hex("#272c42"), // border
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
+        .line_number = hex("#6f8394"),
+        .line_number_active = hex("#089cc5"),
+        .line_active_bg = hex("#014162"),
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#ecf0c1"), // embedded
         .keyword = hex("#c86d8c"), // keyword

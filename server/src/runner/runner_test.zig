@@ -3681,7 +3681,8 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
         @as(usize, 2),
         count(
             lines,
-            "\"x-ymir/highlight\":[{\"field\":\"args.code\",\"spans\":[[0,5,1],[10,1,10]]}]",
+            "\"x-ymir/highlight\":[{\"field\":\"args.code\"," ++
+                "\"spans\":[[0,5,1],[8,1,18],[10,1,10]]}]",
         ),
     );
     try testing.expectEqual(@as(usize, 2), count(lines, "\"field\":\"args.code\""));

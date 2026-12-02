@@ -85,10 +85,10 @@ fn cell_color(source: command.ColorSource, color: Rgba) cells.Color {
 /// focus bold and the hover underlined; the other fills have none.
 fn terminal_fill_mods(token: command.ColorToken) cells.Mods {
     return switch (token) {
-        .selection, .text_selection => .{ .reverse = true },
+        .selection, .text_selection, .line_active_bg => .{ .reverse = true },
         .focus => .{ .bold = true },
         .input, .bubble, .code, .tab_hover, .border_focus, .faint_text => .{},
-        .off, .splitter, .pane_border, .clear => .{},
+        .off, .splitter, .pane_border, .clear, .line_number, .line_number_active => .{},
         .hover => .{ .underline = .single },
         .none, .background, .surface, .raised, .border, .text, .muted, .accent => .{},
         .danger, .success, .warning, .diff_add, .diff_remove, .strong, .faint, .scrim => .{},

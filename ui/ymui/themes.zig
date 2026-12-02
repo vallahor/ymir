@@ -104,6 +104,7 @@ pub const Preset = struct {
     diff_remove_gutter: ?Rgba = null,
     diff_line_number: ?Rgba = null,
     diff_selection_gutter: ?Rgba = null,
+    diff_selection_bg: ?Rgba = null,
     diff_add_ink: ?Rgba = null,
     diff_remove_ink: ?Rgba = null,
     diff_fills: DiffFills = .mixed,
@@ -213,6 +214,7 @@ pub fn theme(id: ThemeId) Theme {
         .diff_remove_gutter = chosen.diff_remove_gutter,
         .diff_line_number = chosen.diff_line_number,
         .diff_selection_gutter = chosen.diff_selection_gutter,
+        .diff_selection_bg = chosen.diff_selection_bg,
         .diff_add_ink = chosen.diff_add_ink,
         .diff_remove_ink = chosen.diff_remove_ink,
         .notice_success_border = chosen.notice_success_border,
@@ -311,6 +313,9 @@ const BaseColors = struct {
     code: ?Rgba = null,
     border_focus: ?Rgba = null,
     faint_text: ?Rgba = null,
+    line_number: ?Rgba = null,
+    line_number_active: ?Rgba = null,
+    line_active_bg: ?Rgba = null,
 };
 
 /// Fill the chrome roles from each family's palette once, not for each drawn element.
@@ -332,11 +337,96 @@ fn semantic_colors(base: BaseColors) Colors {
             .tab_hover => if (terminal) base.hover else mix(base.surface, base.text, 3),
             .off => if (terminal) base.faint else mix(base.surface, base.text, 56),
             .splitter => if (terminal) base.border else mix(base.surface, base.text, 28),
+            .line_number => base.line_number orelse base.muted,
+            .line_number_active => base.line_number_active orelse base.accent,
+            .line_active_bg => base.line_active_bg orelse base.selection,
             else => @field(base, @tagName(token)),
         };
         colors.set(token, color);
     }
     return colors;
+}
+
+/// The base syntax roles a preset names. Optional fine-grained roles fall back to their parent
+/// group so themes without an explicit entry keep their existing palette.
+pub const BaseCode = struct {
+    none: Rgba,
+    plain: Rgba,
+    keyword: Rgba,
+    keyword_control: Rgba,
+    keyword_import: Rgba,
+    type: Rgba,
+    function: Rgba,
+    constant: Rgba,
+    constant_builtin: Rgba,
+    string: Rgba,
+    string_escape: Rgba,
+    number: Rgba,
+    boolean: Rgba,
+    comment: Rgba,
+    punctuation: Rgba,
+    punct_bracket: Rgba,
+    variable_builtin: Rgba,
+    property: Rgba,
+    attribute: Rgba,
+    operator: ?Rgba = null,
+    keyword_operator: ?Rgba = null,
+    keyword_directive: ?Rgba = null,
+    punct_delimiter: ?Rgba = null,
+    punct_special: ?Rgba = null,
+    string_special: ?Rgba = null,
+    function_macro: ?Rgba = null,
+    namespace: ?Rgba = null,
+    module: ?Rgba = null,
+    label: ?Rgba = null,
+    macro: ?Rgba = null,
+    todo: ?Rgba = null,
+    debug: ?Rgba = null,
+    lifetime: ?Rgba = null,
+    text_literal: ?Rgba = null,
+    text_uri: ?Rgba = null,
+    parameter: ?Rgba = null,
+    parameter_reference: ?Rgba = null,
+    tag: ?Rgba = null,
+    tag_delimiter: ?Rgba = null,
+    tag_attribute: ?Rgba = null,
+    tag_tsx: ?Rgba = null,
+};
+
+/// Resolve every `CodeRole` from `base`, using the longest-prefix parent fallback when unset.
+pub fn code_colors(base: BaseCode) Code {
+    @setEvalBranchQuota(10_000);
+    var out: Code = undefined;
+    inline for (std.enums.values(CodeRole)) |role| {
+        const color: Rgba = switch (role) {
+            .operator => base.operator orelse base.punctuation,
+            .keyword_operator => base.keyword_operator orelse base.keyword,
+            .keyword_directive => base.keyword_directive orelse base.keyword,
+            .punct_delimiter => base.punct_delimiter orelse base.punctuation,
+            .punct_special => base.punct_special orelse base.punctuation,
+            .string_special => base.string_special orelse base.string,
+            .function_macro => base.function_macro orelse base.function,
+            .namespace => base.namespace orelse base.type,
+            .module => base.module orelse base.type,
+            .label => base.label orelse base.keyword,
+            .macro => base.macro orelse (base.function_macro orelse base.function),
+            .todo => base.todo orelse base.comment,
+            .debug => base.debug orelse base.keyword_control,
+            .lifetime => base.lifetime orelse base.keyword,
+            .text_literal => base.text_literal orelse base.string,
+            .text_uri => base.text_uri orelse base.string,
+            .parameter => base.parameter orelse base.plain,
+            .parameter_reference => base.parameter_reference orelse
+                (base.parameter orelse base.plain),
+            .tag => base.tag orelse base.keyword,
+            .tag_delimiter => base.tag_delimiter orelse base.punct_bracket,
+            .tag_attribute => base.tag_attribute orelse base.attribute,
+            .tag_tsx => base.tag_tsx orelse (base.tag orelse base.type),
+            else => @field(base, @tagName(role)),
+        };
+        out.set(role, color);
+    }
+    return out;
 }
 
 /// The terminal's own colors: the canvas, the text and the surfaces are the terminal's
@@ -370,7 +460,7 @@ const TERMINAL: Preset = .{
         .faint = ANSI_16[8],
         .scrim = TERMINAL_DEFAULT,
     }),
-    .code = .init(.{
+    .code = code_colors(.{
         .none = .{},
         .plain = TERMINAL_DEFAULT,
         .keyword = ANSI_16[5],
@@ -409,6 +499,7 @@ const TARGINO: Preset = .{
     .diff_add_gutter = hex("#213f1c"),
     .diff_remove_gutter = hex("#502533"),
     .diff_selection_gutter = hex("#3c2e3c"),
+    .diff_selection_bg = hex("#2d1524"), // nvim Visual bg (init.lua:77)
     .diff_line_number = hex("#493441"), // zed editor.line_number
     .diff_add_ink = hex("#1a563f"), // zed version_control.added
     .diff_remove_ink = hex("#9d2640"), // zed version_control.deleted
@@ -432,34 +523,60 @@ const TARGINO: Preset = .{
         .success = hex("#82af5f"),
         .warning = hex("#af7c55"),
         .selection = hex("#291c28"), // zed element.selected
-        .text_selection = hex("#2d1524"), // zed element.selection_background
+        // zed element.selection_background; nvim Visual bg (init.lua:77)
+        .text_selection = hex("#2d1524"),
         .diff_add = hex("#14221d"), // zed editor.diff_hunk.added.background #1a563f40
         .diff_remove = hex("#2e151b"), // zed editor.diff_hunk.deleted.background #9d264033
         .hover = hex("#20151f"), // zed element.hover
         .strong = hex("#c2adb0"), // zed terminal.bright_foreground
         .faint = hex("#5d595d"), // zed icon.disabled, text.disabled
         .scrim = with_alpha(hex("#121112"), 0xa0),
+        .line_number = hex("#493441"), // nvim LineNr, LineNrAbove, LineNrBelow (init.lua:42-44)
+        .line_number_active = hex("#a1495c"), // nvim CursorLineNr fg (init.lua:45)
+        .line_active_bg = hex("#291c28"), // nvim CursorLine, CursorLineNr bg (init.lua:27,45)
     }),
-    .code = .init(.{
+    .code = code_colors(.{
         .none = .{},
-        .plain = hex("#a98d92"), // nvim Normal, @variable
-        .keyword = hex("#a1495c"), // nvim @keyword
-        .keyword_control = hex("#794966"), // nvim @keyword.return, .conditional, .repeat
-        .keyword_import = hex("#96674e"), // nvim @keyword.import
-        .type = hex("#806292"), // nvim @type
-        .function = hex("#c58d5d"), // nvim @function, @function.call, @function.builtin
-        .constant = hex("#a8899c"), // nvim @constant
-        .constant_builtin = hex("#9b668f"), // nvim @constant.builtin, @function.macro
-        .string = hex("#b16d8a"), // nvim @string
-        .string_escape = hex("#794966"), // nvim @string.escape
-        .number = hex("#d16d8a"), // nvim @number
-        .boolean = hex("#d16d8a"), // nvim @boolean
-        .comment = hex("#445544"), // nvim @comment
-        .punctuation = hex("#794966"), // nvim @punctuation.delimiter, @operator
-        .punct_bracket = hex("#95667c"), // nvim @punctuation.bracket
-        .variable_builtin = hex("#806292"), // nvim @variable.builtin
-        .property = hex("#926c83"), // nvim @property, @variable.member
-        .attribute = hex("#a8899c"), // nvim @attribute
+        .plain = hex("#a98d92"), // nvim Normal, @variable (init.lua:14,214)
+        .keyword = hex("#a1495c"), // nvim @keyword, @keyword.function (init.lua:208-209)
+        .keyword_control = hex("#794966"), // nvim @keyword.return/.conditional/.repeat (210,250)
+        .keyword_import = hex("#96674e"), // nvim @keyword.import/@include/@define (200-203,259)
+        .type = hex("#806292"), // nvim @type, @type.builtin, @constructor (225,227-229,234)
+        .function = hex("#c58d5d"), // nvim @function/.call/.builtin/@method (230,232,264-265)
+        .constant = hex("#a8899c"), // nvim @constant, @constant.macro (init.lua:243,245)
+        .constant_builtin = hex("#9b668f"), // nvim @constant.builtin (init.lua:244)
+        .string = hex("#b16d8a"), // nvim @string, @character, @string.regex (init.lua:202,204-205)
+        .string_escape = hex("#794966"), // nvim @string.escape (init.lua:206)
+        .number = hex("#d16d8a"), // nvim @number, @float (init.lua:240-241)
+        .boolean = hex("#d16d8a"), // nvim @boolean (init.lua:242)
+        .comment = hex("#445544"), // nvim @comment (init.lua:263)
+        .punctuation = hex("#794966"), // nvim @punctuation.delimiter, .special (init.lua:246,248)
+        .punct_bracket = hex("#95667c"), // nvim @punctuation.bracket (init.lua:247)
+        .variable_builtin = hex("#806292"), // nvim @variable.builtin (init.lua:215)
+        .property = hex("#926c83"), // nvim @property, @field, @variable.member (216,235-237)
+        .attribute = hex("#a8899c"), // nvim @attribute (init.lua:219)
+        .operator = hex("#794966"), // nvim @operator (init.lua:249)
+        .keyword_operator = hex("#794966"), // nvim @keyword.operator (init.lua:212)
+        .keyword_directive = hex("#95667c"), // nvim @keyword.directive (init.lua:213)
+        .punct_delimiter = hex("#794966"), // nvim @punctuation.delimiter (init.lua:246)
+        .punct_special = hex("#794966"), // nvim @punctuation.special (init.lua:248)
+        .string_special = hex("#95667c"), // nvim @string.special (init.lua:207)
+        .function_macro = hex("#9b668f"), // nvim @function.macro (init.lua:231)
+        .namespace = hex("#8f5e7b"), // nvim @namespace (init.lua:224)
+        .module = hex("#806292"), // nvim @module (init.lua:226)
+        .label = hex("#96516e"), // nvim @label (init.lua:256)
+        .macro = hex("#926c83"), // nvim @macro (init.lua:257)
+        .todo = hex("#af655a"), // nvim @todo (init.lua:258)
+        .debug = hex("#794966"), // nvim @debug (init.lua:260)
+        .lifetime = hex("#9b668f"), // nvim @storageclass.lifetime (init.lua:262)
+        .text_literal = hex("#9f8d8c"), // nvim @text.literal (init.lua:267)
+        .text_uri = hex("#b16d8a"), // nvim @text.uri (init.lua:223)
+        .parameter = hex("#a98d92"), // nvim @variable.parameter (init.lua:238)
+        .parameter_reference = hex("#9f8d8c"), // nvim @variable.parameter.reference (init.lua:239)
+        .tag = hex("#a1495c"), // nvim @tag, @tag.builtin (init.lua:270-271)
+        .tag_delimiter = hex("#95667c"), // nvim @tag.delimiter (init.lua:217)
+        .tag_attribute = hex("#926c83"), // nvim @tag.attribute (init.lua:273)
+        .tag_tsx = hex("#c58d5d"), // nvim @tag.tsx (init.lua:272)
     }),
 };
 
@@ -613,7 +730,7 @@ fn catppuccin(palette: CatppuccinPalette, name: []const u8, tone: Tone) Preset {
             .faint = palette.overlay0,
             .scrim = with_alpha(palette.crust, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = palette.text,
             .keyword = palette.mauve,
@@ -748,7 +865,7 @@ fn rose_pine(palette: RosePinePalette, name: []const u8, tone: Tone) Preset {
             .faint = palette.muted,
             .scrim = with_alpha(palette.base, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = palette.text,
             .keyword = palette.pine,
@@ -826,7 +943,7 @@ const NORD: Preset = nord: {
             .faint = nord3,
             .scrim = with_alpha(nord0, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = nord4,
             .keyword = nord9,
@@ -905,7 +1022,7 @@ const DRACULA: Preset = dracula: {
             .faint = comment,
             .scrim = with_alpha(bg_darker, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = fg,
             .keyword = pink,
@@ -994,7 +1111,7 @@ const KANAGAWA_WAVE: Preset = kanagawa: {
             .faint = sumi_ink6,
             .scrim = with_alpha(sumi_ink0, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = fuji_white,
             .keyword = oni_violet,
@@ -1076,7 +1193,7 @@ const EVERFOREST_DARK: Preset = everforest: {
             .faint = grey0,
             .scrim = with_alpha(bg_dim, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = fg,
             .keyword = red,
@@ -1156,7 +1273,7 @@ const ONE_DARK: Preset = one_dark: {
             .faint = comment_grey,
             .scrim = with_alpha(black, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = foreground,
             .keyword = purple,
@@ -1272,7 +1389,7 @@ fn solarized(base: SolarizedBase, name: []const u8, tone: Tone) Preset {
             .faint = base.rebase01,
             .scrim = with_alpha(base.rebase03, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = base.rebase0,
             .keyword = SOLARIZED_GREEN,
@@ -1426,7 +1543,7 @@ fn github(palette: GitHubPalette, name: []const u8, tone: Tone) Preset {
             .faint = palette.fg_disabled,
             .scrim = palette.canvas_backdrop,
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = palette.fg_default,
             .keyword = palette.syntax_keyword,
@@ -1603,7 +1720,7 @@ fn tokyo_night(palette: TokyoNightPalette, name: []const u8, tone: Tone) Preset 
             .faint = palette.comment,
             .scrim = with_alpha(palette.black, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = palette.fg,
             .keyword = palette.purple,
@@ -1729,7 +1846,7 @@ fn gruvbox(palette: GruvboxPalette, name: []const u8, tone: Tone) Preset {
             .faint = palette.gray,
             .scrim = with_alpha(palette.shade, 0xa0),
         }),
-        .code = .init(.{
+        .code = code_colors(.{
             .none = .{},
             .plain = palette.fg1,
             .keyword = palette.red,

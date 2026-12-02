@@ -1896,7 +1896,7 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
     _ = try apply_text(&timeline, arena,
         \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
         \\ "args":{"code":"local x = 1"},"x-ymir/highlight":[
-        \\  {"field":"args.code","spans":[[0,5,1],[6,1,18],[4,2,8],[2,1,8],[10,9,10],"x",[1,2]]},
+        \\  {"field":"args.code","spans":[[0,5,1],[6,1,255],[4,2,8],[2,1,8],[10,9,10],"x",[1,2]]},
         \\  {"field":"x-other","spans":[[0,1,1]]}]}}}
     );
     const script = timeline.row(0);
