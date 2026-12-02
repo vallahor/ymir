@@ -419,18 +419,20 @@ pub const Body = struct {
         };
         const source = store.original(i);
         const selected = if (body.selection) |s| s.range(i, @intCast(source.len)) else null;
-        const marked = body.revealed_row == i or (selected != null and body.selection.?.lines);
+        const line_selected = selected != null and body.selection.?.lines;
+        const marked = body.revealed_row == i or line_selected;
         const height: ymui.element.Sizing = .{ .fixed = g.pitch };
         var tag_buf: [24]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "diff_line_{d}", .{i}) catch unreachable;
         const theme = &ctx.options.theme;
         const row_fill: Color = if (marked) .selection else fill;
+        const row_tint: ?Rgba = if (line_selected and pixels) theme.diff_selection_bg else null;
         // A row is no clip container (the list clips): Clay keeps at most 100 clip containers,
         // also those of the last frame, and a far jump gives each row a new id. The reference
         // clips only scrolled text (src/gui/app_diff.odin:1093).
         // The fill is a light tint and the bar the solid ink: the syntax colors stay readable
         // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
-        try tinted_box(ctx, @src(), null, .{
+        try tinted_box(ctx, @src(), row_tint, .{
             .key = .{ .number = i },
             .tag = tag,
             .width = .{ .percent = 1 },
@@ -684,4 +686,108 @@ fn stripe(
         .fill = fill,
     });
     ymui.box_end(ctx);
+}
+
+// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:77
+test "diff body: Targino selection uses Visual bg #2d1524 with syntax fg unchanged; other themes keep theirs" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const diff_text =
+        "diff --git a/init.lua b/init.lua\n" ++
+        "--- a/init.lua\n" ++
+        "+++ b/init.lua\n" ++
+        "@@ -1,1 +1,1 @@\n" ++
+        " local x = 1\n";
+    const kw_at = std.mem.find(u8, diff_text, "local").?;
+    const files = [_]patch.FileInput{.{
+        .path = "init.lua",
+        .patch = diff_text,
+        .spans = &.{.{ .start = @intCast(kw_at), .len = 5, .role = .keyword }},
+    }};
+    var store: patch.Store = .{};
+    defer store.deinit(gpa);
+    try store.load(gpa, &files);
+
+    const Screen = struct {
+        body: *Body,
+        store: *const patch.Store,
+        pub fn run(self: *@This(), c: *Context) Error!void {
+            const g = Geometry.of(c, @import("spacing.zig").CODE_FONT_DEFAULT);
+            try self.body.draw_line(self.store, c, g, 0, 0, 0, .{});
+        }
+    };
+
+    const visual_bg = comptime ymui.themes.hex("#2d1524");
+    const kw_fg = comptime ymui.themes.hex("#a1495c");
+
+    // 1) Targino line selection and character selection: Visual bg #2d1524, syntax fg unchanged.
+    for ([_]bool{ true, false }) |lines_mode| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
+        defer t.deinit();
+        var body: Body = .{
+            .selection = .{
+                .file = 0,
+                .anchor = .{ .row = 0, .byte = 0 },
+                .end = .{ .row = 0, .byte = 5 },
+                .lines = lines_mode,
+                .dragging = false,
+            },
+        };
+        var screen: Screen = .{ .body = &body, .store = &store };
+        _ = try t.settle(ctx, &screen);
+        const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+        var found_bg = false;
+        var found_kw = false;
+        for (frame.commands) |cmd| {
+            switch (cmd.kind) {
+                .rectangle => |rect| {
+                    if (std.meta.eql(visual_bg, rect.color)) found_bg = true;
+                },
+                .text => |t_cmd| {
+                    const bytes = frame.text[t_cmd.text.start..][0..t_cmd.text.len];
+                    if (std.mem.eql(u8, bytes, "local")) {
+                        found_kw = true;
+                        try testing.expectEqual(kw_fg, t_cmd.color);
+                    }
+                },
+                else => {},
+            }
+        }
+        try testing.expect(found_bg);
+        try testing.expect(found_kw);
+    }
+
+    // 2) Another theme (Nord) keeps its own selection fill.
+    {
+        const ctx = try Context.create(gpa, .{ .theme = ymui.themes.theme(.nord) });
+        defer ctx.destroy(gpa);
+        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
+        defer t.deinit();
+        var body: Body = .{
+            .selection = .{
+                .file = 0,
+                .anchor = .{ .row = 0, .byte = 0 },
+                .end = .{ .row = 0, .byte = 5 },
+                .lines = true,
+                .dragging = false,
+            },
+        };
+        var screen: Screen = .{ .body = &body, .store = &store };
+        _ = try t.settle(ctx, &screen);
+        const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+        const tn_sel = ctx.options.theme.rgba(.selection);
+        var found_tn_sel = false;
+        for (frame.commands) |cmd| {
+            switch (cmd.kind) {
+                .rectangle => |rect| {
+                    if (std.meta.eql(tn_sel, rect.color)) found_tn_sel = true;
+                    try testing.expect(!std.meta.eql(visual_bg, rect.color));
+                },
+                else => {},
+            }
+        }
+        try testing.expect(found_tn_sel);
+    }
 }
