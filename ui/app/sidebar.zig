@@ -1599,9 +1599,8 @@ pub fn sync_active_session_attention(app: *App) void {
     if (last_agent) |agent_idx| {
         const row = app.timeline.row(agent_idx);
         if (row.state == .failed) {
-            const msg = if (row.extra.len > 0) row.extra else row.body;
             entry.failed = true;
-            entry.set_fail_msg(msg);
+            entry.set_fail_msg(row.extra);
         } else {
             entry.failed = false;
             entry.set_fail_msg("");
@@ -3529,6 +3528,27 @@ test "sidebar: nest_reviews nests explicit reviews, flattens cycles, and worker_
 
     try testing.expectEqual(@as(u8, 0), worker_depth(.ymir, "a/session/b"));
     try testing.expectEqual(@as(u8, 2), worker_depth(.subagent, "root/session/child/session/leaf"));
+}
+
+// reference: src/agent/model.odin:233 (fail_msg is the agent's error while failed, "" otherwise:
+// never the answer's words)
+test "sidebar: a failed answer with no error gives no reason; its words never show" {
+    const gpa = testing.allocator;
+    const wire = @import("ymir_client").wire;
+    var app = App.init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s1", .title = "alpha", .status = .idle }});
+    try app.set_current("s1");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const json = "{\"snapshot_seq\":1,\"session\":{\"id\":\"s1\",\"status\":\"idle\"," ++
+        "\"last_seq\":1},\"items\":[{\"id\":\"a\",\"kind\":\"agent_message\"," ++
+        "\"status\":\"failed\",\"data\":{\"text\":\"word word word\"}}]}";
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{});
+    try app.timeline.load(arena.allocator(), snapshot);
+    sync_active_session_attention(&app);
+    try testing.expect(app.sessions.items[0].failed);
+    try testing.expectEqualStrings("", app.sessions.items[0].fail_msg());
 }
 
 // reference: src/gui/app_sidebar.odin:163

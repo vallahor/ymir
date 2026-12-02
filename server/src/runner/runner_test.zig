@@ -420,6 +420,29 @@ test "image input: invalid attachments fail before a turn starts or stops" {
     try testing.expectEqual(2, count(fixture.out.written(), "\"base64\":\"iVBORw0KGgo=\""));
 }
 
+// reference: src/runner/runner.odin:770-771 (an abort is no failure: the turn says it, and the
+// streamed message ends completed)
+test "runner: a stop keeps the streamed answer completed; only the turn is interrupted" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    // message_start, then the first delta: the answer streams.
+    try runner.step();
+    try runner.step();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\"," ++
+        "\"params\":{\"session\":\"s_1\"}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(0, count(lines, "\"kind\":\"agent_message\",\"status\":\"failed\""));
+    try testing.expectEqual(1, count(lines, "\"kind\":\"agent_message\",\"status\":\"completed\""));
+    try testing.expectEqual(1, count(lines, "\"data\":{\"text\":\"fake reply: hi\"}"));
+    try testing.expectEqual(1, count(lines, "\"status\":\"interrupted\",\"usage\""));
+}
+
 test "runner: turn/interrupt with no turn running answers the seq" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

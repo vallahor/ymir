@@ -2286,8 +2286,11 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     assert(runner.busy());
     runner.agent_waiting = false;
     try runner.fail_open_tools();
+    // A stop is no failure of the streamed answer: the turn says it was interrupted
+    // (reference: src/runner/runner.odin:770-771). A failure closes its message with the error
+    // before it ends the turn.
     if (runner.message_id.items.len > 0) {
-        try runner.close_agent_message(if (status == .completed) .completed else .failed);
+        try runner.close_agent_message(if (status == .failed) .failed else .completed);
     }
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn = id_buffer[0..runner.turn.items.len];
