@@ -1244,15 +1244,17 @@ pub const AskCard = struct {
         const open = card.related_open and card.related_for == card.cur;
         const button = try ymui.row_begin(ctx, @src(), .{
             .tag = "ask_related",
-            .padding_x = .sm,
+            // reference: src/gui/app_ask_refs.odin:229 and 239-240: 6 px, the 14 px icon,
+            // 5 px, the label, 8 px.
+            .padding_left = .toolbar_pad,
+            .padding_right = .md,
             .padding_y = .xs,
-            .gap = .xs,
+            .gap = .picker_tail,
             .align_y = .center,
             .fill = if (open) .raised else .none,
             .radius = .inner,
         });
-        // reference: src/gui/app_ask_refs.odin:239-240. A label with an icon draws only the
-        // icon, so the word is a label of its own.
+        // A label with an icon draws only the icon, so the word is a label of its own.
         const ink: ymui.command.ColorToken = if (open) .strong else .muted;
         // The icon's text is what a terminal draws in its place.
         _ = try ymui.label(ctx, @src(), "⌕", .{
@@ -1260,7 +1262,7 @@ pub const AskCard = struct {
             .color = .muted,
             .wrap = .none,
             .icon = .search,
-            .icon_size = .small,
+            .icon_size = .medium,
         });
         const word: ymui.element.LabelOptions = .{ .role = .small, .color = ink, .wrap = .none };
         _ = try ymui.label(ctx, @src(), TEXT_RELATED, word);
