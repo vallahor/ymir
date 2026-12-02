@@ -1122,10 +1122,11 @@ pub fn main_strip(
         ids[i] = try ctx.make_id(@src(), .{
             .number = app.workers.view_keys[app.workers.index_at(worker)],
         });
+        var label_buf: [WORKER_TAB_BYTES_MAX]u8 = undefined;
         const result = try center_tab(view, ctx, sizes, .{
             .id = ids[i],
             .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
-            .label = app.worker_tab_label(worker),
+            .label = worker_tab_caption(app.worker_tab_label(worker), &label_buf),
             .active = active == worker,
             .worker = true,
             .icon_color = app.workers.icon_color(worker),
@@ -1147,6 +1148,28 @@ pub fn main_strip(
     }
     ctx.refresh(@src());
     return picked;
+}
+
+const WORKER_TAB_RUNES: usize = 28;
+const WORKER_TAB_BYTES_MAX: usize = WORKER_TAB_RUNES * 4 + 3;
+
+/// Truncate a worker tab label to `WORKER_TAB_RUNES` codepoints with "…" (app_tabs.odin:397-407).
+fn worker_tab_caption(raw: []const u8, buffer: *[WORKER_TAB_BYTES_MAX]u8) []const u8 {
+    var count: usize = 0;
+    var index: usize = 0;
+    while (index < raw.len) {
+        if (count == WORKER_TAB_RUNES) {
+            const trimmed = std.mem.trimEnd(u8, raw[0..index], " \t\r\n");
+            const ellipsis = "…";
+            @memcpy(buffer[0..trimmed.len], trimmed);
+            @memcpy(buffer[trimmed.len..][0..ellipsis.len], ellipsis);
+            return buffer[0 .. trimmed.len + ellipsis.len];
+        }
+        const seq = std.unicode.utf8ByteSequenceLength(raw[index]) catch 1;
+        index = @min(raw.len, index + seq);
+        count += 1;
+    }
+    return raw;
 }
 
 /// Resolve both directions after all sources have seen the release. The insertion

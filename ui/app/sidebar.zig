@@ -1971,7 +1971,7 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
         .loose => |head| try draw_loose(app, ctx, sizes, head, item.card),
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
-        .child => |child| try draw_child(app, ctx, sizes, child, item.card),
+        .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card),
         .gap => try gap_box(ctx, @src(), line_height(sizes, item)),
@@ -2786,7 +2786,14 @@ pub fn worker_square_icon(ctx: *Context, side: f32, color: ColorToken) Error!voi
     ymui.box_end(ctx);
 }
 
-fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) Error!void {
+fn draw_child(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    row_width: f32,
+    child: Child,
+    card: bool,
+) Error!void {
     const current = app.is_current(child.owner);
     const i = child.index;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
@@ -2854,28 +2861,42 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         try side_icon(ctx, @src(), sizes.icon_tile, .triangle_alert, .warning, null);
         extra_indent += sizes.icon_tile;
     }
+    var time_buf: [TAG_BYTES_MAX]u8 = undefined;
+    const took: []const u8 = if (app.side.now_s > 0) blk: {
+        const started_ms = if (current)
+            app.workers.meta[i].started_ms
+        else
+            app.side.background.meta[i].started_ms;
+        const ended_ms = if (current)
+            app.workers.meta[i].ended_ms
+        else
+            app.side.background.meta[i].ended_ms;
+        if (state == .running and started_ms > 0) {
+            break :blk elapsed_short(app.side.now_s - @divTrunc(started_ms, 1000), &time_buf);
+        }
+        if (state != .running and ended_ms > 0) {
+            break :blk age_short(app.side.now_s - @divTrunc(ended_ms, 1000), &time_buf);
+        }
+        break :blk "";
+    } else "";
+    const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
+    const row_left = sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0;
+    const left_used = row_left + sizes.worker_arrow + extra_indent + sizes.worker_title_left;
+    const time_w = if (took.len > 0) ctx.text_size(.small, took).width else 0;
+    const title_room = @max(0, row_width - inset - left_used - sizes.row_right - time_w);
+    const raw_title = if (title.len > 0) title else "Unnamed worker";
+    var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     try space(ctx, @src(), sizes.worker_title_left);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "Unnamed worker", .{
+    _ = try ymui.label(ctx, @src(), shown_title, .{
         .role = .small,
         .color = if (selected or hit.hovered) .strong else .muted,
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    // Elapsed time while running, or age since end when finished.
-    if (app.side.now_s > 0) {
-        const started_ms = if (current) app.workers.meta[i].started_ms else app.side.background.meta[i].started_ms;
-        const ended_ms = if (current) app.workers.meta[i].ended_ms else app.side.background.meta[i].ended_ms;
-        var time_buf: [TAG_BYTES_MAX]u8 = undefined;
-        const took: []const u8 = if (state == .running and started_ms > 0)
-            elapsed_short(app.side.now_s - @divTrunc(started_ms, 1000), &time_buf)
-        else if (state != .running and ended_ms > 0)
-            age_short(app.side.now_s - @divTrunc(ended_ms, 1000), &time_buf)
-        else
-            "";
-        if (took.len > 0) {
-            _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
-        }
+    if (took.len > 0) {
+        _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
     }
     ymui.row_end(ctx);
 
@@ -2898,6 +2919,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         .ready = app.side.background.meta[i].diff_ready,
     };
     const progress_text = if (current) app.workers.meta[i].plan_summary.get() else "";
+    const col_width = @max(0, row_width - inset - row_left - sizes.row_right);
     try sidebar_detail.draw(
         ctx,
         snap,
@@ -2906,6 +2928,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         col,
         sizes.worker_arrow + extra_indent + sizes.worker_title_left,
         app.spacing.pixels(&ctx.metrics, .run),
+        col_width,
     );
     ymui.column_end(ctx);
     try space(ctx, @src(), sizes.row_right);

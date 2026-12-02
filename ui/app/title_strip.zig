@@ -267,7 +267,15 @@ fn crumb_part(
         .clip_x = true,
     });
     const text_color: ColorToken = if (hit.hovered or open) .strong else color;
-    _ = try ymui.label(ctx, src, text, .{
+    var fit_buf: [256]u8 = undefined;
+    const shown = @import("sidebar.zig").fit_text(
+        ctx,
+        .ui,
+        text,
+        @max(0, width - sizes.crumb_extra),
+        &fit_buf,
+    );
+    _ = try ymui.label(ctx, src, shown, .{
         .tag = if (part == .worker) "crumb_owner" else "",
         .color = text_color,
         .wrap = .none,
