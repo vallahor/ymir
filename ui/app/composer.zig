@@ -812,13 +812,12 @@ pub const Composer = struct {
 
     /// The server took the text: the box empties, or gets the user's own text back when it
     /// showed a history entry.
-    pub fn sent(composer: *Composer, queued: bool) void {
+    pub fn sent(composer: *Composer) void {
         if (composer.history_cursor != null) {
             composer.history_cancel();
         } else {
             composer.set_text("");
         }
-        _ = queued;
         composer.clear_notice();
     }
 
@@ -1513,11 +1512,13 @@ test "composer: a sent text empties the box; a refused one stays with its reason
     try testing.expectEqualStrings("hello", composer.text());
     try testing.expectEqualStrings("conflict: a command runs", composer.notice());
     try testing.expectEqual(NoticeLevel.failure, composer.notice_level);
-    composer.sent(true);
+    // A sent text clears the notice; no "Message queued" notice (removed in 26a34299; the
+    // reference has none: git grep -i 'message queued' a0301b53d -- src).
+    composer.sent();
     try testing.expectEqualStrings("", composer.text());
     try testing.expectEqual(0, composer.notice_len);
     composer.set_notice(.failure, "{s}", .{"stale"});
-    composer.sent(false);
+    composer.sent();
     try testing.expectEqual(0, composer.notice_len);
     // A history entry sent: the user's own text comes back.
     try composer.push_history(gpa, "old");
@@ -1525,7 +1526,7 @@ test "composer: a sent text empties the box; a refused one stays with its reason
     composer.caret = 2;
     try composer.history_up(gpa);
     try testing.expectEqualStrings("old", composer.text());
-    composer.sent(false);
+    composer.sent();
     try testing.expectEqualStrings("mine", composer.text());
     try testing.expectEqual(@as(?u32, 2), composer.caret_to);
     // A long notice keeps what fits.

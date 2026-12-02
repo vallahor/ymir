@@ -37,7 +37,7 @@ pub fn enqueue(app: *App, session: []const u8) Error!void {
     const body = app.composer.text();
     try q.reserve_prompt(app.gpa, body);
     _ = q.push(body);
-    app.composer.sent(true);
+    app.composer.sent();
 }
 
 pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -149,12 +149,12 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
         q.hold.kind = if (err == error.Timeout) .draft_send else .send;
         q.hold.bytes.appendSliceAssumeCapacity(body);
         // Keep a timed-out draft editable, but the hold prevents another send until review.
-        if (err != error.Timeout) app.composer.sent(false);
+        if (err != error.Timeout) app.composer.sent();
         return err;
     };
     if (mode == .queue and started.queued) {
         _ = q.push(body);
-        app.composer.sent(true);
+        app.composer.sent();
         const last = q.count - 1;
         const session = app.current().?;
         try take_raced_prompt(app, client, arena, session, &app.pending, q, last, started.item);
@@ -166,7 +166,7 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
                 try q.steer_accepted(app.gpa, input.text, body, app.composer.take_sent());
             }
         }
-        app.composer.sent(started.queued);
+        app.composer.sent();
     }
 }
 

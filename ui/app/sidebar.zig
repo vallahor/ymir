@@ -2555,10 +2555,16 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     const is_cur = app.is_current(owner_idx);
     var live_workers: [workers.WORKERS_MAX]sidebar_actions.LiveWorker = undefined;
     var live_count: usize = 0;
+    // A paused worker's menu has Resume (src/gui/app_ctxmenu.odin:150).
+    var paused = false;
+    const target_id = menu.target.target_id();
     if (is_cur) {
         const n = @min(app.worker_count(), workers.WORKERS_MAX);
         for (0..n) |k| {
             const idx: u32 = @intCast(k);
+            if (std.mem.eql(u8, app.workers.session_id(idx), target_id)) {
+                paused = app.workers.meta[idx].paused;
+            }
             live_workers[live_count] = .{
                 .id = app.workers.session_id(idx),
                 .name = app.worker_label(idx),
@@ -2572,6 +2578,9 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         const end = @min(range.start + range.count, app.side.background.count);
         for (range.start..end) |k| {
             if (live_count >= workers.WORKERS_MAX) break;
+            if (std.mem.eql(u8, app.side.background.ids[k].get(), target_id)) {
+                paused = app.side.background.meta[k].paused;
+            }
             live_workers[live_count] = .{
                 .id = app.side.background.ids[k].get(),
                 .name = app.side.background.meta[k].name.get(),
@@ -2647,6 +2656,13 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
             menu.clear();
             ctx.refresh(@src());
             return;
+        }
+    }
+    if (menu.target.kind == .worker and paused) {
+        if (try ymui.list_item(ctx, @src(), "Resume", .{ .tag = "target_resume" })) {
+            if (menu.target.id) |id| app.request_resume(id);
+            menu.clear();
+            ctx.refresh(@src());
         }
     }
 }

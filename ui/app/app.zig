@@ -165,6 +165,9 @@ pub const Intent = union(enum) {
     cancel_dialogs,
     /// Pause live worker trees when quitting with Stop and save (src/gui/app_quit.odin:128).
     quit_pause_workers,
+    /// A paused worker's menu → Resume: `workers/resume` for `pending_resume`
+    /// (src/gui/app_worker_model.odin:177).
+    worker_resume,
     /// Fetch discard plan or resolve waiting worker cleanups (src/gui/app_cleanup.odin:83).
     cleanup_request,
     /// Save an edited session title to the host: `session/update`.
@@ -321,6 +324,8 @@ pub const App = struct {
     subs_poll: worker_tabs.PollCadence = .{},
     ui_state: state_file.State = state_file.defaults(.{}),
     pending_rename_id: ?worker_tabs.RunId = null,
+    /// The worker that the sidebar menu's Resume wakes.
+    pending_resume: ?worker_tabs.RunId = null,
     pending_rename_title: [TITLE_BYTES_MAX]u8 = undefined,
     pending_rename_len: u16 = 0,
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
@@ -686,6 +691,12 @@ pub const App = struct {
         app.pending_rename_len = @intCast(clipped.len);
         app.pending_rename_id = rid;
         app.intent = .rename_session;
+    }
+
+    /// A paused worker's menu → Resume (src/gui/app_ctxmenu.odin:292).
+    pub fn request_resume(app: *App, id: worker_tabs.RunId) void {
+        app.pending_resume = id;
+        app.ask(.worker_resume);
     }
 
     /// First user prompt line from the open session's timeline (for `sidebar.new_title`).
@@ -2170,6 +2181,7 @@ pub const App = struct {
             .read_plan,
             .cancel_dialogs,
             .quit_pause_workers,
+            .worker_resume,
             .cleanup_request,
             .rename_session,
             .refresh_projects,
@@ -2197,7 +2209,7 @@ pub const App = struct {
                 app.view.set_open(row, true);
                 app.view.follow_requested = true;
                 if (std.hash.Wyhash.hash(0, app.composer.text()) == outcome.chat_composer_hash) {
-                    app.composer.sent(false);
+                    app.composer.sent();
                 }
             }
         } else if (outcome.chat_missing) |missing| {
