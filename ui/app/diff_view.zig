@@ -34,6 +34,8 @@ pub const FILES_MAX: u32 = 256;
 pub const PATH_BYTES_MAX: u32 = 32 << 10;
 /// The bytes of a branch name.
 pub const BRANCH_BYTES_MAX: u32 = 128;
+/// The toolbar's mark of a stale Git view (src/i18n/i18n.odin:1542).
+const STALE_LABEL = "Changed";
 /// The copy button shows its check this long after a click.
 pub const COPIED_MS: u64 = 1500;
 const REVEAL_MS: u32 = 1200;
@@ -440,6 +442,9 @@ pub const DiffView = struct {
     /// A diff load waits: Refresh spins (src/gui/app_panel.odin:387).
     loading: bool = false,
     wants_refresh: bool = false,
+    /// The Git view was kept from before, and Git now says otherwise: "Changed" until a
+    /// Refresh (src/gui/app_panel.odin:385).
+    stale: bool = false,
     surface: Surface = .diff,
     git_is_jj: bool = false,
     launcher_choice: ?LauncherChoice = null,
@@ -786,7 +791,12 @@ fn tool_tip(view: *const DiffView, control: Tool, buffer: *[64]u8) []const u8 {
             "worktree totals are net changes." else "Net Git changes for all visible files " ++
             "in this source, not just the selected file. Hidden test files are excluded. " ++
             "Transcript edit totals can count repeated edits and omit command-produced changes.",
-        .refresh => if (view.loading) "Refreshing diff…" else "Refresh diff",
+        .refresh => if (view.loading)
+            "Refreshing diff…"
+        else if (view.stale)
+            "Changed since you were here: refresh"
+        else
+            "Refresh diff",
         .all => if (view.any_open()) "Collapse all files" else "Expand all files",
         .stacked => "Stacked view",
         .split => "Split view",
@@ -1501,6 +1511,10 @@ pub fn worker_toolbar_width(view: *const DiffView, ctx: *const Context, sizes: S
     if (!view.pick.recorded()) {
         w += sizes.tool_button;
         n += 1;
+        if (view.stale) {
+            w += ctx.text_advance(.small, STALE_LABEL);
+            n += 1;
+        }
     }
     // Segmented pair + wrap + ws + tree.
     w += 2 * sizes.segment + 6 * scale + 3 * sizes.tool_button;
@@ -1548,6 +1562,7 @@ fn draw_toolbar(
         .tests_present = view.tests_count > 0,
         .compact = compact,
         .spin_ms = if (view.loading) ctx.now_ms else 0,
+        .stale = view.stale,
     } });
     if (compact) {
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -1660,15 +1675,24 @@ fn draw_toolbar_items(
     }
     const button = sizes.tool_button;
     const ids = &view.tool_ids;
+    const stale = view.stale and !view.pick.recorded();
+    if (stale) {
+        _ = try ymui.label(ctx, @src(), STALE_LABEL, .{
+            .role = .small,
+            .color = .warning,
+            .wrap = .none,
+        });
+    }
     const refresh = if (view.loading)
         try square_with(ctx, @src(), .none, .loader_circle, .medium, button, .{
             .tag = "refresh",
             .spin = true,
         })
     else
-        try tool(ctx, @src(), .refresh, button, false, false, "refresh");
+        try tool(ctx, @src(), .refresh, button, stale, false, "refresh");
     ids.set(.refresh, refresh.id);
     view.wants_refresh = refresh.fired;
+    if (refresh.fired) view.stale = false;
     ids.set(.all, .none);
     if (view.count > 0) {
         const open = view.any_open();

@@ -135,6 +135,12 @@ pub const Body = struct {
                             s.anchor.byte = bounds[0];
                             s.end.byte = bounds[1];
                         }
+                        // A triple click on code selects the line's text, not a line pick
+                        // (src/gui/app_diff_text.odin:145-149).
+                        if (mouse.clicks >= 3 and x >= 0) {
+                            s.anchor.byte = 0;
+                            s.end.byte = @intCast(source.len);
+                        }
                         ctx.capture_set(id);
                     }
                     ctx.handle(event, @src());
@@ -398,10 +404,11 @@ pub const Body = struct {
         marks: Marks,
     ) Error!void {
         const row = store.row(i);
+        const gutter = g.gutter(store.section(file).digits);
         if (row.kind == .gap and ctx.metrics.unit == .pixel) {
+            if (row.gap > 0) return draw_gap_count(ctx, g, gutter, i, row.gap);
             return draw_gap(ctx, g.pitch, i);
         }
-        const gutter = g.gutter(store.section(file).digits);
         const pixels = ctx.metrics.unit == .pixel;
         const neutral: Color = if (pixels) .faint_text else .faint;
         const fill: Color, const ink: Color = switch (row.kind) {
@@ -508,6 +515,30 @@ fn diff_ink(theme: *const ymui.command.Theme, kind: patch.RowKind) ?Rgba {
         .removed => theme.diff_remove_ink,
         .context, .note, .gap => null,
     };
+}
+
+/// "N unmodified lines" on the code fill at the code column, with no gutter marks
+/// (reference: src/gui/app_diff.odin:1057, 1066-1073).
+fn draw_gap_count(ctx: *Context, g: Geometry, gutter: f32, index: u32, gap: u32) Error!void {
+    var tag_buffer: [24]u8 = undefined;
+    const tag = std.mem.print(&tag_buffer, "diff_line_{d}", .{index}) catch unreachable;
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .tag = tag,
+        .width = .{ .percent = 1 },
+        .height = .{ .fixed = g.pitch },
+        .fill = .code,
+        .align_y = .center,
+    });
+    try stripe(ctx, @src(), gutter + g.separator + g.text_pad, g.pitch, .none, null);
+    var buffer: [32]u8 = undefined;
+    const label = std.mem.print(&buffer, "{d} unmodified lines", .{gap}) catch unreachable;
+    _ = try ymui.label(ctx, @src(), label, .{
+        .role = .small,
+        .color = .faint_text,
+        .wrap = .none,
+    });
+    ymui.row_end(ctx);
 }
 
 fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
@@ -633,7 +664,7 @@ fn new_selection(file: u32, point: sel.Position, x: f32, clicks: u8) sel.Selecti
         .file = file,
         .anchor = point,
         .end = point,
-        .lines = x < 0 or clicks >= 3,
+        .lines = x < 0,
         .dragging = clicks == 1,
     };
 }

@@ -182,7 +182,10 @@ const Data = struct {
                 const close = words.next() orelse return error.InvalidPatch;
                 if (!std.mem.eql(u8, close, "@@")) return error.InvalidPatch;
                 if (a.next < old.next or b.next < new.next) return error.InvalidPatch;
-                if (a.next > old.next or b.next > new.next) try s.append(.gap, 0, "", 0, &colors);
+                // The gap counts the old side's unmodified lines (src/diff/diff.odin:94).
+                if (a.next > old.next or b.next > new.next) {
+                    try s.recorded_gap(a.next - old.next, &colors);
+                }
                 old = a;
                 new = b;
                 hunk = true;
@@ -467,6 +470,21 @@ test "diff patch: gaps, adjacent hunks, deletion and EOF note" {
     try testing.expectEqual(.gap, s.row(3).kind);
     try testing.expectEqual(.note, s.row(5).kind);
     try testing.expectEqualStrings("\\ No newline at end of file", s.text(5));
+}
+
+// reference: src/diff/diff_test.odin:11 (test_rows_numbers_and_gaps)
+test "diff patch: a gap row counts the unmodified lines before its hunk" {
+    const patch = "--- a.txt\n+++ a.txt\n@@ -3,3 +3,3 @@\n c\n-old\n+new\n d\n" ++
+        "@@ -20,2 +20,3 @@\n x\n+y\n z\n\\ No newline at end of file\n";
+    var s: Store = .{};
+    defer s.deinit(testing.allocator);
+    try s.load(testing.allocator, &[_]FileInput{.{ .path = "a.txt", .patch = patch }});
+    try testing.expectEqual(10, s.section(0).count);
+    try testing.expectEqual(Row{ .number = 0, .kind = .gap, .gap = 2 }, s.row(0));
+    try testing.expectEqual(Row{ .number = 3, .kind = .context }, s.row(1));
+    try testing.expectEqual(Row{ .number = 0, .kind = .gap, .gap = 14 }, s.row(5));
+    try testing.expectEqual(Row{ .number = 20, .kind = .context }, s.row(6));
+    try testing.expectEqual(.note, s.row(9).kind);
 }
 
 test "diff patch: overlapping recorded parts keep their line numbers" {
