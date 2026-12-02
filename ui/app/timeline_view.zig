@@ -6173,14 +6173,25 @@ fn draw_line(
             },
             else => {
                 const kind_options: ymui.element.LabelOptions = .{ .color = .faint, .wrap = .none };
-                // A thought that ended reads "Thought", or "Thought for 12s" when its time is
-                // known (reference: src/gui/app_thinking.odin:29-31).
+                // A running thought reads "Thinking" or "Thinking for 12s" and ticks at 1 Hz; an
+                // ended thought reads "Thought" or "Thought for 12s" (app_thinking.odin:26-31).
                 const done_thinking = row.kind == .reasoning and row.state != .running;
+                const live_thinking = row.kind == .reasoning and row.state == .running;
                 var thought_buffer: [THOUGHT_BYTES_MAX]u8 = undefined;
                 const label = if (done_thinking)
-                    thought_label(&thought_buffer, thought_s)
-                else
-                    note_label(row.kind);
+                    thought_label(&thought_buffer, thought_s, false)
+                else if (live_thinking) blk: {
+                    const live_ms = live_thought_ms(row.at_s, draw_options.now_unix_ms);
+                    if (live_ms) |ms| {
+                        const wait_ms: u64 = @intCast(1000 - @mod(ms, 1000));
+                        ctx.wake_at(ctx.now_ms +| wait_ms, @src());
+                    }
+                    const live_s: ?i64 = if (live_ms) |ms|
+                        if (ms >= 1000) @divFloor(ms, 1000) else null
+                    else
+                        null;
+                    break :blk thought_label(&thought_buffer, live_s, true);
+                } else note_label(row.kind);
                 _ = try ymui.label(ctx, @src(), label, kind_options);
                 var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
                 const shown = if (row.kind == .reasoning)
@@ -6812,7 +6823,7 @@ pub const CLOCK_BYTES_MAX = 26;
 
 /// A running time as "0:12", "12:05" or "1:02:03".
 /// reference: src/gui/app_working.odin:98-102 (`clock`)
-const THOUGHT_BYTES_MAX = 40;
+const THOUGHT_BYTES_MAX = 48;
 const PREVIEW_BYTES_MAX = 512;
 
 /// The first line of a thought as plain text, up to its first sentence's end: no heading,
@@ -6871,21 +6882,30 @@ fn thought_seconds(timeline: *const Timeline, index: u32) ?i64 {
     return end - start;
 }
 
-/// "Thought", or "Thought for" and the time (reference: src/gui/app_thinking.odin:31 and
-/// src/agent/fold.odin:110-117, format_duration: "12s", "2m 5s", "1h 3m").
-fn thought_label(buffer: *[THOUGHT_BYTES_MAX]u8, seconds: ?i64) []const u8 {
-    const s = seconds orelse return "Thought";
+/// Milliseconds elapsed for a running thought using the app wall clock; null if unknown.
+fn live_thought_ms(at_s: ?i64, now_unix_ms: i64) ?i64 {
+    if (now_unix_ms <= 0) return null;
+    const start_s = at_s orelse return null;
+    return @max(now_unix_ms - start_s * 1000, 0);
+}
+
+/// "Thinking"/"Thought", or with " for " and duration (reference: src/gui/app_thinking.odin:29-31
+/// and src/agent/fold.odin:110-117, format_duration: "12s", "2m 5s", "1h 3m").
+fn thought_label(buffer: *[THOUGHT_BYTES_MAX]u8, seconds: ?i64, live: bool) []const u8 {
+    const prefix = if (live) "Thinking" else "Thought";
+    const s = seconds orelse return prefix;
     assert(s > 0);
     const result = if (s < 60)
-        std.mem.print(buffer, "Thought for {d}s", .{s})
+        std.mem.print(buffer, "{s} for {d}s", .{ prefix, s })
     else if (s < 3600)
-        std.mem.print(buffer, "Thought for {d}m {d}s", .{ @divFloor(s, 60), @mod(s, 60) })
+        std.mem.print(buffer, "{s} for {d}m {d}s", .{ prefix, @divFloor(s, 60), @mod(s, 60) })
     else
-        std.mem.print(buffer, "Thought for {d}h {d}m", .{
+        std.mem.print(buffer, "{s} for {d}h {d}m", .{
+            prefix,
             @divFloor(s, 3600),
             @mod(@divFloor(s, 60), 60),
         });
-    // The longest text, "Thought for " and two i64 numbers, fits the buffer.
+    // The longest text, "Thinking for " and two i64 numbers, fits the buffer.
     return result catch unreachable;
 }
 

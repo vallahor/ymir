@@ -904,6 +904,42 @@ test "timeline reasoning: a completed thought reads Thought for its time until t
     try testing.expect(std.mem.find(u8, recorded, "\"Thought for 12s\"") != null);
 }
 
+// reference: src/gui/app_thinking.odin:26-31 (live thought ticks "Thinking for %s" at 1 Hz)
+test "timeline reasoning: a running thought ticks Thinking for Ns at 1 Hz from app wall clock" {
+    const App = @import("app.zig").App;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s", .title = "Chat", .status = .idle }});
+    try app.set_current("s");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(),
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},
+        \\"items":[{"id":"r","kind":"reasoning","status":"running",
+        \\"at":"1970-01-01T00:00:10.000Z","data":{"text":"Check the parser."}}]}
+    , .{});
+    try app.timeline.load(arena.allocator(), snap);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+
+    // Under 1s: shows "Thinking" and schedules wake for the 1s boundary.
+    app.wall_ms = 10_400;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Thinking\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Thinking for ") == null);
+    try testing.expectEqual(@as(?u64, ctx.now_ms + 600), ctx.wake_at_ms);
+
+    // At 5.25s: shows "Thinking for 5s" and schedules wake 750 ms later (1 Hz).
+    app.wall_ms = 15_250;
+    t.clock_ms = 2_000;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Thinking for 5s\"") != null);
+    try testing.expectEqual(@as(?u64, ctx.now_ms + 750), ctx.wake_at_ms);
+}
+
 // reference: src/agent/api_events.odin:149-158 (request.opened is a dialog, never a timeline
 // row; request.resolved closes the dialog)
 test "timeline request: an approval request draws no row under its card" {
