@@ -13,6 +13,9 @@ pub const FONT_SCALE_PERCENT_MAX = 300;
 pub const Display = struct {
     reduce_motion: bool = false,
     log_drag: bool = false,
+    /// macOS: the content under a transparent title bar (`titlebar.zig`); off with
+    /// YMIR_TITLEBAR=0.
+    unified_title: bool = true,
     hover_fades: bool = false,
     chat_rich_blocks: bool = true,
     font_scale_percent: u16 = 100,

@@ -37,6 +37,14 @@ pub const Crumbs = struct {
     project_entries: []const crumb_menu.ProjectEntry = &.{},
 };
 
+/// The empty parts of the strip that drag the window. A replayed row keeps the IDs of its last
+/// build here.
+pub const Drag = struct {
+    pad: ymui.Id = .none,
+    left: ymui.Id = .none,
+    middle: ymui.Id = .none,
+};
+
 pub const Action = union(enum) {
     none,
     toggle: Side,
@@ -51,6 +59,7 @@ pub fn draw(
     panels: *const Panels,
     workers: *const Tabs,
     menu: *crumb_menu.Menu,
+    drag: *Drag,
 ) Error!Action {
     assert(sizes.title > 0);
     var action: Action = .none;
@@ -75,12 +84,18 @@ pub fn draw(
         .worker_active = active != null,
         .menu_kind = @backingInt(menu.kind),
         .session_menu_open = crumbs.session_menu_open,
+        .inset = ctx.title_inset,
     } });
     // A replayed row keeps the crumb IDs of its last build in `menu`.
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
-        try space(ctx, @src(), sizes.title_pad_left);
-        try ymui.spacer(ctx, @src(), .none);
+        // The window buttons float over the left of the strip (src/gui/app_header.odin:902).
+        drag.pad = try ymui.element.box_begin(ctx, @src(), .{
+            .width = .{ .fixed = @max(sizes.title_pad_left, ctx.title_inset) },
+            .height = .grow,
+        });
+        ymui.box_end(ctx);
+        drag.left = try grow(ctx, @src());
         var project_id: ymui.Id = .none;
         if (crumbs.project.len > 0) {
             const proj_open = menu.kind == .project and menu.anchor != .none and
@@ -154,7 +169,7 @@ pub fn draw(
             .height = .grow,
             .align_y = .center,
         });
-        try ymui.spacer(ctx, @src(), .none);
+        drag.middle = try grow(ctx, @src());
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "panel_pair",
             .height = .{ .fixed = sizes.chip },
@@ -177,6 +192,12 @@ pub fn draw(
         try space(ctx, @src(), sizes.title_pad_right);
     }
     ymui.row_end(ctx);
+    // The empty parts drag the window (src/gui/app_header.odin:939-941).
+    if (ctx.metrics.unit == .pixel) {
+        ctx.window_drag(drag.pad);
+        ctx.window_drag(drag.left);
+        ctx.window_drag(drag.middle);
+    }
     if (menu.anchor != .none) {
         const valid = menu.anchor == menu.session or menu.anchor == menu.worker or
             menu.anchor == menu.project;
@@ -195,6 +216,13 @@ pub fn draw(
         }
     }
     return action;
+}
+
+/// An empty box that takes the space left in the row; its ID for the drag rectangles.
+fn grow(ctx: *Context, src: SourceLocation) Error!ymui.Id {
+    const id = try ymui.element.box_begin(ctx, src, .{ .width = .grow, .height = .grow });
+    ymui.box_end(ctx);
+    return id;
 }
 
 /// An empty place `width` wide; none for a width of 0.

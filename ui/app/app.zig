@@ -295,6 +295,7 @@ pub const App = struct {
     crumb_title_bytes: [TITLE_BYTES_MAX]u8 = undefined,
     crumb_title_len: u32 = 0,
     crumb_menu: crumb_menu_file.Menu = .{},
+    title_drag: title_strip.Drag = .{},
     workers: worker_tabs.Tabs = .{},
     worker_profiles: @import("WorkerProfiles.zig"),
     terminals: @import("TerminalTabs.zig") = .{},
@@ -3056,6 +3057,7 @@ pub const App = struct {
             &app.panels,
             &app.workers,
             &app.crumb_menu,
+            &app.title_drag,
         )) {
             .none => {},
             .toggle => |side| {

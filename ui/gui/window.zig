@@ -28,6 +28,7 @@ const ToastShape = @import("toast_shadow.zig").Shape;
 const ShadowPainter = @import("shadow_painter.zig");
 const settings = @import("settings.zig");
 const pacing = @import("pacing.zig");
+const titlebar = @import("titlebar.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -150,6 +151,11 @@ pub const Renderer = struct {
     last_present_ms: ?u64 = null,
     expose_pending: bool = false,
     wait_events: u32 = 0,
+    /// The content is under a transparent title bar (`titlebar.zig`). SDL's hit test then
+    /// keeps a pointer to this renderer, which stays in place from `init` to `deinit`.
+    unified_title: bool = false,
+    /// The window drag rectangles of the last frame, for the hit test.
+    drag: ymui.command.WindowDrag = .{},
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -251,9 +257,54 @@ pub const Renderer = struct {
         };
         r.take_scale();
         r.measure_state = .of(&r.fonts, r.scale);
+        if (options.target == .window and options.display.unified_title and
+            titlebar.unify(window))
+        {
+            if (c.SDL_SetWindowHitTest(window, drag_hit, r)) {
+                r.unified_title = true;
+            } else log.info("SDL_SetWindowHitTest: {s}", .{std.mem.span(c.SDL_GetError())});
+        }
+    }
+
+    /// SDL's hit test: a press on a drag rectangle of the last frame moves the window. SDL
+    /// passes window points, the layout unit.
+    fn drag_hit(
+        _: ?*c.SDL_Window,
+        point: [*c]const c.SDL_Point,
+        data: ?*anyopaque,
+    ) callconv(.c) c.SDL_HitTestResult {
+        const r: *const Renderer = @ptrCast(@alignCast(data orelse return c.SDL_HITTEST_NORMAL));
+        if (!r.unified_title or r.fullscreen()) return c.SDL_HITTEST_NORMAL;
+        const at: ymui.metrics.Point = .{
+            .x = @floatFromInt(point.*.x),
+            .y = @floatFromInt(point.*.y),
+        };
+        return if (r.drag.contains(at)) c.SDL_HITTEST_DRAGGABLE else c.SDL_HITTEST_NORMAL;
+    }
+
+    fn fullscreen(r: *const Renderer) bool {
+        return c.SDL_GetWindowFlags(r.window) & c.SDL_WINDOW_FULLSCREEN != 0;
+    }
+
+    /// The width at the left of the title strip that the window buttons take, in layout units;
+    /// 0 without a unified title bar or in fullscreen.
+    pub fn title_inset(r: *const Renderer) f32 {
+        if (!r.unified_title or r.fullscreen()) return 0;
+        const end = titlebar.lights_end(r.window);
+        if (end <= 0) return 0;
+        return end + titlebar.LIGHTS_MARGIN;
+    }
+
+    pub fn drag_set(r: *Renderer, drag: ymui.command.WindowDrag) void {
+        r.drag = drag;
     }
 
     pub fn deinit(r: *Renderer) void {
+        if (r.unified_title) {
+            titlebar.stop();
+            if (!c.SDL_SetWindowHitTest(r.window, null, null))
+                log.info("SDL_SetWindowHitTest: {s}", .{std.mem.span(c.SDL_GetError())});
+        }
         if (r.watch) |watch| {
             watch.stop();
             r.gpa.destroy(watch);

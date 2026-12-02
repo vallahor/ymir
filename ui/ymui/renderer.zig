@@ -110,6 +110,10 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
             .support_hover = comptime support(@TypeOf(renderer.*)).hover,
             .measure = .of(renderer),
             .now_ms = if (@hasDecl(@TypeOf(renderer.*), "now_ms")) renderer.now_ms() else 0,
+            .title_inset = if (@hasDecl(@TypeOf(renderer.*), "title_inset"))
+                renderer.title_inset()
+            else
+                0,
         });
         const observed = @hasDecl(@TypeOf(renderer.*), "zone_start");
         const start = if (observed) renderer.zone_start() else {};
@@ -127,6 +131,7 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
             continue;
         }
         try renderer.end_frame(&frame);
+        if (@hasDecl(@TypeOf(renderer.*), "drag_set")) renderer.drag_set(frame.extras.drag);
         return frame;
     }
     unreachable;
