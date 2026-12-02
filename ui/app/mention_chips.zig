@@ -4,6 +4,8 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const mention = @import("mention.zig");
+/// The server's mention records name `@` mentions: its parser knows no trigger table.
+const SERVER_TRIGGERS = &@import("state.zig").TRIGGERS_DEFAULT;
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
@@ -166,7 +168,7 @@ pub fn parse_envelope(
                 std.mem.eql(u8, name, "oversized mention"));
         if (!is_aggregate) {
             var matched = false;
-            while (mention.next(original, from)) |m| {
+            while (mention.next(original, from, SERVER_TRIGGERS)) |m| {
                 from = m.end;
                 if (m.selectors_start == 0) continue;
                 if (!std.mem.eql(u8, original[m.start..m.end], name)) continue;
@@ -271,7 +273,7 @@ pub fn bubble_mention_tokens(
     var ri: usize = 0;
     var aggregate: []const u8 = "";
 
-    while (mention.next(source, from)) |m| {
+    while (mention.next(source, from, SERVER_TRIGGERS)) |m| {
         from = m.end;
         if (m.selectors_start == 0) continue;
         while (ri < records.len and records[ri].start == null) : (ri += 1) {

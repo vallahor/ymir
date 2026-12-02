@@ -23,6 +23,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const palette_file = @import("palette.zig");
 const slash_menu_file = @import("slash_menu.zig");
+const state = @import("state.zig");
 const wire = @import("ymir_client").wire;
 
 const Context = ymui.Context;
@@ -98,8 +99,9 @@ pub const Mention = struct {
 };
 
 /// The first mention that starts at or after `from`. The scan starts at the text's start, so
-/// a code span before `from` still hides the mentions in it.
-pub fn next(text: []const u8, from: u32) ?Mention {
+/// a code span before `from` still hides the mentions in it. A mention starts with a symbol of
+/// a `files` row of `triggers` (src/trigger/mention.odin:46).
+pub fn next(text: []const u8, from: u32, triggers: *const state.TriggerTable) ?Mention {
     const len: u32 = @intCast(text.len);
     var fence: u8 = 0;
     var fence_width: u32 = 0;
@@ -129,8 +131,10 @@ pub fn next(text: []const u8, from: u32) ?Mention {
             }
         }
         const boundary = at == 0 or is_space(code_point_before(text, at));
-        if (fence == 0 and boundary and byte == '@') {
-            const found = mention_at(text, at);
+        const code_point = text_edit.code_point_at(text, at);
+        if (fence == 0 and boundary and files_symbol(code_point, triggers)) {
+            const width = std.unicode.utf8CodepointSequenceLength(code_point) catch unreachable;
+            const found = mention_at(text, at, width);
             if (found.start >= from) return found;
             assert(found.end > at);
             at = found.end;
@@ -147,11 +151,19 @@ fn fence_line_start(text: []const u8, at: u32) bool {
     return at - start <= FENCE_INDENT_MAX and (start == 0 or text[start - 1] == '\n');
 }
 
-/// The mention whose `@` is at `start`.
-fn mention_at(text: []const u8, start: u32) Mention {
-    assert(text[start] == '@');
+/// A `files` row of the table has this symbol (src/trigger/trigger.odin:136).
+fn files_symbol(code_point: u21, triggers: *const state.TriggerTable) bool {
+    for (triggers) |row| {
+        if (row.action == .files and row.symbol == code_point) return true;
+    }
+    return false;
+}
+
+/// The mention whose symbol, `symbol_len` bytes, is at `start`.
+fn mention_at(text: []const u8, start: u32, symbol_len: u32) Mention {
+    assert(symbol_len > 0 and start + symbol_len <= text.len);
     const len: u32 = @intCast(text.len);
-    var at = start + 1;
+    var at = start + symbol_len;
     var mention: Mention = .{ .start = start, .end = at, .path_start = at, .path_end = at };
     if (at < len and text[at] == '"') {
         mention.quoted = true;
@@ -315,10 +327,11 @@ fn code_point_before(text: []const u8, at: u32) u21 {
 }
 
 /// The mention that holds the caret, for the word keys: they step code words inside it.
+/// The composer's word keys know no settings: the default trigger table.
 pub fn word_scope(text: []const u8, caret: u32) ?Range {
     var from: u32 = 0;
     for (0..text.len + 1) |_| {
-        const mention = next(text, from) orelse return null;
+        const mention = next(text, from, &state.TRIGGERS_DEFAULT) orelse return null;
         if (mention.start > caret) return null;
         if (caret <= mention.end) return .{ .start = mention.start, .end = mention.end };
         from = mention.end;
@@ -346,12 +359,12 @@ pub const Active = struct {
 };
 
 /// The mention part the caret is in, or null.
-pub fn active_at(text: []const u8, caret: u32) ?Active {
+pub fn active_at(text: []const u8, caret: u32, triggers: *const state.TriggerTable) ?Active {
     if (caret > text.len) return null;
     if (caret < text.len and text[caret] & 0xc0 == 0x80) return null;
     var from: u32 = 0;
     for (0..text.len + 1) |_| {
-        const mention = next(text, from) orelse return null;
+        const mention = next(text, from, triggers) orelse return null;
         if (mention.start >= caret) return null;
         from = mention.end;
         if (caret > mention.end) continue;
@@ -456,7 +469,9 @@ pub fn file_edit(text: []const u8, active: Active, path: []const u8) ?Edit {
     const replace = &edit.parts[0];
     replace.* = .{ .start = mention.start, .end = end };
     const quote: []const u8 = if (path_needs_quotes(path)) "\"" else "";
-    replace.put(&.{ "@", quote, path, quote });
+    // The mention keeps the symbol it was typed with.
+    const opening = if (mention.quoted) mention.path_start - 1 else mention.path_start;
+    replace.put(&.{ text[mention.start..opening], quote, path, quote });
     edit.caret = mention.start + replace.len;
     return edit;
 }
@@ -599,6 +614,8 @@ const Symbol = struct {
 };
 
 pub const Menu = struct {
+    /// Settings > Composer triggers: the symbols that start a mention.
+    triggers: state.TriggerTable = state.TRIGGERS_DEFAULT,
     /// A mention holds the caret, with a query the server takes.
     active: bool = false,
     /// Escape closed the popup until the typed part changes.
@@ -680,7 +697,7 @@ pub const Menu = struct {
     /// Follows the composer's text and caret. True when the server must be asked for the paths
     /// or the declarations of a new query.
     pub fn follow(menu: *Menu, text: []const u8, caret: u32) bool {
-        const active = active_at(text, caret) orelse return menu.close();
+        const active = active_at(text, caret, &menu.triggers) orelse return menu.close();
         const typed = active.query(text);
         if (typed.len > QUERY_BYTES_MAX) return menu.close();
         const same_mention = menu.active and menu.start == active.mention.start;
@@ -1013,7 +1030,7 @@ pub const Menu = struct {
 
     /// The text change that a row makes.
     pub fn edit_of(menu: *const Menu, text: []const u8, caret: u32, row: Row) ?Edit {
-        const active = active_at(text, caret) orelse return null;
+        const active = active_at(text, caret, &menu.triggers) orelse return null;
         return switch (row.kind) {
             .file => file_edit(text, active, menu.path(row.index)),
             .kind => if (active.in_selector())
@@ -1465,13 +1482,32 @@ fn put_cell(
 }
 
 const testing = std.testing;
+const TRIGGERS_DEFAULT = &state.TRIGGERS_DEFAULT;
+
+// reference: src/trigger/trigger_test.odin:92 (a files row with `#`; the `@` row off)
+test "mention: the files rows of the trigger table start a mention" {
+    var table = state.TRIGGERS_DEFAULT;
+    table[4] = .{ .symbol = '#', .action = .files };
+    const active = active_at("a #src", 6, &table).?;
+    try testing.expectEqualStrings("src", active.query("a #src"));
+    try testing.expectEqual(2, active.mention.start);
+    // A file row keeps the symbol the mention was typed with.
+    const edit = file_edit("a #src", active, "src/main.zig").?;
+    try testing.expectEqualStrings("#src/main.zig", edit.parts[0].text());
+    table[0].action = .off;
+    try testing.expectEqual(null, active_at("@x", 2, &table));
+    // A symbol of two bytes.
+    table[0] = .{ .symbol = 0xBF, .action = .files };
+    const two = active_at("¿ab", 4, &table).?;
+    try testing.expectEqualStrings("ab", two.query("¿ab"));
+}
 
 test {
     _ = @import("mention_pointer_test.zig");
 }
 
 fn expect_mention(text: []const u8, path: []const u8, selectors: []const u8, status: Status) !void {
-    const mention = next(text, 0) orelse return error.TestExpectedMention;
+    const mention = next(text, 0, TRIGGERS_DEFAULT) orelse return error.TestExpectedMention;
     try testing.expectEqualStrings(path, mention.path(text));
     try testing.expectEqualStrings(selectors, mention.selectors(text));
     try testing.expectEqual(status, mention.status);
@@ -1493,22 +1529,22 @@ test "mention: paths, quoted paths and selectors" {
 
 test "mention: the closing @ makes it eager; the selectors leave it out" {
     const text = "@src/a.zig:main@ and @b.zig:run";
-    const eager = next(text, 0).?;
+    const eager = next(text, 0, TRIGGERS_DEFAULT).?;
     try testing.expect(eager.eager);
     try testing.expectEqualStrings("main", eager.selectors(text));
     try testing.expectEqual(16, eager.end);
-    const deferred = next(text, eager.end).?;
+    const deferred = next(text, eager.end, TRIGGERS_DEFAULT).?;
     try testing.expect(!deferred.eager);
     try testing.expectEqualStrings("run", deferred.selectors(text));
 }
 
 test "mention: no mention inside a word, a code span or a fence" {
-    try testing.expectEqual(null, next("mail@host.org", 0));
-    try testing.expectEqual(null, next("`@src/a.zig`", 0));
-    try testing.expectEqual(null, next("```\n@src/a.zig\n```", 0));
+    try testing.expectEqual(null, next("mail@host.org", 0, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, next("`@src/a.zig`", 0, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, next("```\n@src/a.zig\n```", 0, TRIGGERS_DEFAULT));
     const after = "`x` @b.zig";
-    try testing.expectEqualStrings("b.zig", next(after, 0).?.path(after));
-    try testing.expectEqual(null, next("~~~\n@a\n~~~", 0));
+    try testing.expectEqualStrings("b.zig", next(after, 0, TRIGGERS_DEFAULT).?.path(after));
+    try testing.expectEqual(null, next("~~~\n@a\n~~~", 0, TRIGGERS_DEFAULT));
 }
 
 test "mention: the selectors split at each colon and skip empty ones" {
@@ -1522,23 +1558,23 @@ test "mention: the selectors split at each colon and skip empty ones" {
 
 test "mention: the active part is the path or the selector at the caret" {
     const text = "see @src/ma";
-    const path_part = active_at(text, 11).?;
+    const path_part = active_at(text, 11, TRIGGERS_DEFAULT).?;
     try testing.expectEqualStrings("src/ma", path_part.query(text));
     try testing.expect(!path_part.in_selector());
     const symbol = "@a.zig:first:par:last@";
-    const selector = active_at(symbol, 16).?;
+    const selector = active_at(symbol, 16, TRIGGERS_DEFAULT).?;
     try testing.expectEqualStrings("par", selector.query(symbol));
     try testing.expectEqual(13, selector.selector_start);
     try testing.expectEqual(16, selector.selector_end);
     // After the closing `@`, or out of every mention: none.
-    try testing.expectEqual(null, active_at(symbol, 22));
-    try testing.expectEqual(null, active_at("see @a.zig now", 14));
-    try testing.expectEqual(null, active_at("see @a.zig", 3));
+    try testing.expectEqual(null, active_at(symbol, 22, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, active_at("see @a.zig now", 14, TRIGGERS_DEFAULT));
+    try testing.expectEqual(null, active_at("see @a.zig", 3, TRIGGERS_DEFAULT));
 }
 
 test "mention: a file row takes the @ and the path; a path with a space is quoted" {
     const text = "see @sr more";
-    const active = active_at(text, 7).?;
+    const active = active_at(text, 7, TRIGGERS_DEFAULT).?;
     const edit = file_edit(text, active, "src/main.zig").?;
     try testing.expectEqual(1, edit.count);
     try testing.expectEqual(4, edit.parts[0].start);
@@ -1552,7 +1588,7 @@ test "mention: a file row takes the @ and the path; a path with a space is quote
 
 test "mention: a selector row replaces the whole selector; a mention with no path binds one" {
     const text = "@a.zig:first:pa:last@";
-    const active = active_at(text, 15).?;
+    const active = active_at(text, 15, TRIGGERS_DEFAULT).?;
     const edit = selector_edit(text, active, "parse", "b.zig", false).?;
     try testing.expectEqual(1, edit.count);
     try testing.expectEqual(13, edit.parts[0].start);
@@ -1560,7 +1596,7 @@ test "mention: a selector row replaces the whole selector; a mention with no pat
     try testing.expectEqualStrings("parse", edit.parts[0].text());
     try testing.expectEqual(18, edit.caret);
     const bare = "@:ma";
-    const bare_active = active_at(bare, 4).?;
+    const bare_active = active_at(bare, 4, TRIGGERS_DEFAULT).?;
     const bound = selector_edit(bare, bare_active, "main", "my src/a.zig", false).?;
     try testing.expectEqual(2, bound.count);
     try testing.expectEqualStrings("\"my src/a.zig\"", bound.parts[0].text());
