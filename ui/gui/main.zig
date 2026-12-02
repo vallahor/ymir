@@ -1063,6 +1063,10 @@ fn app_loop(
                 renderer.now_ms(),
             );
             if (app.rebuild.take_reload()) return .reload;
+            // A click on a failed build's note: the log in the default app.
+            if (app.rebuild.take_open_log()) if (loop.state_root) |root| {
+                open_build_log(arena, root);
+            };
             const storage_changed = Persistence.refresh_storage(renderer.io, app, loop.state_dir);
             const skill_added = try skills_ctrl.tick(app, ctx, renderer.io, loop.environ, home);
             pending = if (app.intent != .none or export_request != null or
@@ -1156,13 +1160,31 @@ fn perform_rebuild(
         return true;
     };
     defer std.heap.page_allocator.free(outcome.output);
-    if (!outcome.success) if (state_dir) |dir| {
-        dir.writeFile(io, .{ .sub_path = "build.log", .data = outcome.output }) catch |err| {
-            std.log.warn("Cannot write build.log: {t}", .{err});
-        };
-    };
+    if (!outcome.success) {
+        var written = false;
+        if (state_dir) |dir| {
+            if (dir.writeFile(io, .{ .sub_path = "build.log", .data = outcome.output })) {
+                written = true;
+            } else |err| {
+                std.log.warn("Cannot write build.log: {t}", .{err});
+            }
+        }
+        app.rebuild.set_log(written);
+    }
     app.rebuild.done(&app.composer, outcome.success, outcome.output, app.reload_busy(), now_ms);
     return true;
+}
+
+/// Opens <state>/build.log in the default app (src/gui/app_rebuild.odin:178, dev_open_log).
+fn open_build_log(arena: std.mem.Allocator, state_root: []const u8) void {
+    const sdl = @import("sdl");
+    const url = std.fmt.allocPrintSentinel(arena, "file://{s}/build.log", .{state_root}, 0) catch {
+        std.log.warn("Cannot open build.log: out of memory", .{});
+        return;
+    };
+    if (!sdl.SDL_OpenURL(url.ptr)) {
+        std.log.warn("Could not open build.log: {s}", .{std.mem.span(sdl.SDL_GetError())});
+    }
 }
 
 fn load_system_font_catalog(app: *App, arena: std.mem.Allocator) bool {

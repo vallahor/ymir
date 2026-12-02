@@ -1111,7 +1111,13 @@ pub const Composer = struct {
 
     /// The notice and its close at the right, one line high. The terminal draws it on top of
     /// the composer; the window draws it above the status row, so it never covers the row.
-    pub fn draw_notice(composer: *Composer, ctx: *Context, width: f32) ymui.context.Error!void {
+    /// `link`: the text opens something on a click (in pixels); true when it was clicked.
+    pub fn draw_notice(
+        composer: *Composer,
+        ctx: *Context,
+        width: f32,
+        link: bool,
+    ) ymui.context.Error!bool {
         const pixels = ctx.metrics.unit == .pixel;
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .grow,
@@ -1128,6 +1134,12 @@ pub const Composer = struct {
             .clip_x = true,
             .tag = "notice_body",
         }) else ymui.Id.none;
+        var link_fired = false;
+        if (pixels and link) {
+            const hit = try ymui.element.interact(ctx, @src(), text_slot, .{ .tab = null });
+            if (hit.hovered) ctx.extras.pointer = .hand;
+            link_fired = hit.fired();
+        }
         _ = try ymui.label(ctx, @src(), composer.notice(), .{
             .tag = "notice",
             .color = switch (composer.notice_level) {
@@ -1136,7 +1148,7 @@ pub const Composer = struct {
             },
             .wrap = .none,
         });
-        if (!pixels) return;
+        if (!pixels) return false;
         ymui.row_end(ctx);
         const available = width - ctx.metrics.line - ctx.metrics.gap(.toolbar_pad);
         if (ctx.text_size(.ui, composer.notice()).width > available) {
@@ -1167,6 +1179,7 @@ pub const Composer = struct {
             composer.clear_notice();
             ctx.refresh(@src());
         }
+        return link_fired;
     }
 
     pub fn exclude_focused(composer: *const Composer, ctx: *const Context) bool {
@@ -1192,7 +1205,9 @@ pub const Composer = struct {
             .height = .{ .fixed = options.height },
             .align_y = .end,
         });
-        if (!pixels and composer.notice_len > 0) try composer.draw_notice(ctx, options.width);
+        if (!pixels and composer.notice_len > 0) {
+            _ = try composer.draw_notice(ctx, options.width, false);
+        }
         composer.exclude_id = .none;
         if (composer.shell()) |kind| {
             // The tag says what Enter does before the line goes.
