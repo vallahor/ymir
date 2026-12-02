@@ -42,6 +42,7 @@ const headless_run = @import("headless_run.zig");
 const rich_export = @import("rich_export.zig");
 const Startup = @import("startup.zig").Session;
 const rebuild_job = @import("rebuild_job.zig");
+const io_threaded = @import("io_threaded");
 
 /// The debug log of a Debug build (ymui logs each handled key) is noise for a window.
 pub const std_options: std.Options = .{
@@ -75,7 +76,11 @@ const FIXTURE_BYTES_MAX = 4 << 20;
 /// The smallest capture side in logical pixels; the largest is `gui.png.SIDE_MAX` physical.
 const SIDE_MIN = 64;
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(os_init: std.process.Init) !u8 {
+    // Windows: std's Threaded with the park fix (shared/io_threaded.zig).
+    var threaded: ?io_threaded.Threaded = null;
+    defer if (threaded) |*t| t.deinit();
+    const init = io_threaded.process_init(os_init, &threaded);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (oneshot.wanted(args[1..])) return oneshot.main_run(init, args[1..]);
     var stderr_buffer: [1024]u8 = undefined;
