@@ -823,6 +823,41 @@ test "timeline: a batch of automatic messages draws one header and body per mess
     try testing.expect(second < two);
 }
 
+/// A frame of one user message, then `item_json` (one more snapshot item).
+fn item_frame(comptime item_json: []const u8) !MarkdownFrame {
+    var f = try MarkdownFrame.init("x");
+    errdefer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"hi\"}}," ++ item_json ++ "]}");
+    return f;
+}
+
+// no reference test: git grep -n "tagName\|kind_name" a0301b53d -- src/gui (the reference
+// draws a notice as its text alone, src/agent/adapter.odin:186-190 marker; no kind word)
+test "timeline notice: an error notice shows its text in the danger color, with no kind word" {
+    var f = try item_frame("{\"id\":\"n\",\"kind\":\"notice\",\"status\":\"completed\"," ++
+        "\"data\":{\"level\":\"error\",\"text\":\"retries exhausted (transient): down\"}}");
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "color=danger " ++
+        "\"retries exhausted (transient): down\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"notice\"") == null);
+}
+
+// reference: src/agent/api_events.odin:149-158 (request.opened is a dialog, never a timeline
+// row; request.resolved closes the dialog)
+test "timeline request: an approval request draws no row under its card" {
+    var f = try item_frame("{\"id\":\"q\",\"kind\":\"request\",\"status\":\"running\"," ++
+        "\"data\":{\"request\":{\"request\":\"q\",\"session\":\"s\",\"kind\":\"file_change\"," ++
+        "\"title\":\"Allow write?\",\"reason\":\"out.txt\"}}}");
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"request\"") == null);
+    try testing.expect(std.mem.find(u8, recorded, "out.txt") == null);
+}
+
 fn notice_frame(comptime text_json: []const u8) !MarkdownFrame {
     var f = try MarkdownFrame.init("x");
     errdefer f.deinit();
