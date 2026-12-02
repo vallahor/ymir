@@ -538,7 +538,13 @@ fn add_ui(
     );
     check.dependOn(&b.addTest(.{ .root_module = app }).step);
 
-    const ui_modules: UiModules = .{ .ymui = ymui, .client = client, .app = app };
+    const ui_modules: UiModules = .{
+        .ymui = ymui,
+        .client = client,
+        .app = app,
+        .client_test = client_test,
+        .app_test = app_test,
+    };
     const state_store = settings_store(b, target, optimize, state_db, state_paths, ymui, app);
     // Print mode needs the wire client and its settings, but no terminal renderer.
     const oneshot = b.createModule(.{
@@ -720,6 +726,9 @@ const UiModules = struct {
     ymui: *std.Build.Module,
     client: *std.Build.Module,
     app: *std.Build.Module,
+    /// The client and the app with the server binary, for the real-host tests.
+    client_test: *std.Build.Module,
+    app_test: *std.Build.Module,
 };
 
 /// The GUI client (`ui/gui`, binary `ymir`) on SDL3, which its Zig package builds from source
@@ -858,6 +867,21 @@ fn add_gui(
         .filters = test_filters,
     });
     ui_test.dependOn(&b.addRunArtifact(terminal_tests).step);
+    // The host connection's tests attach to a real host: the modules with the server binary.
+    const connection_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ui/gui/HostConnection.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "ymir_app", .module = modules.app_test },
+                .{ .name = "ymir_client", .module = modules.client_test },
+            },
+        }),
+        .filters = test_filters,
+    });
+    ui_test.dependOn(&b.addRunArtifact(connection_tests).step);
     var skill_options = main_options;
     skill_options.root_source_file = b.path("ui/gui/skill_install.zig");
     const skill_tests = b.addTest(.{

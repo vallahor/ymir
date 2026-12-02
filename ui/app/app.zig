@@ -2315,6 +2315,16 @@ pub const App = struct {
         return action;
     }
 
+    /// Puts a hidden project back at its old place in the sidebar's list
+    /// (src/gui/app_toasts.odin:125-130).
+    pub fn undo_hide_project(app: *App, cwd: []const u8, index: u32) Allocator.Error!void {
+        const projects = &app.ui_state.projects;
+        if (state_file.is_pinned(projects.items, cwd)) return;
+        const owned = try app.gpa.dupe(u8, cwd);
+        errdefer app.gpa.free(owned);
+        try projects.insert(app.gpa, @min(index, projects.items.len), owned);
+    }
+
     /// Applies a toast action (Open Storage, Reopen Session, or Undo reversal)
     /// (src/gui/app_toasts.odin:118).
     pub fn apply_toast_action(app: *App, ctx: *Context, action: toasts_file.Action) void {
@@ -2332,7 +2342,12 @@ pub const App = struct {
                 }
                 ctx.refresh(@src());
             },
-            .unhide_project, .unhide_session, .untrash_session => {
+            .unhide_project => |unhide| {
+                app.undo_hide_project(unhide.cwd.slice(), unhide.index) catch |err|
+                    app.toasts.push_error(@errorName(err), ctx.now_ms);
+                ctx.refresh(@src());
+            },
+            .unhide_session, .untrash_session => {
                 app.pending_undo = action;
                 ctx.refresh(@src());
             },

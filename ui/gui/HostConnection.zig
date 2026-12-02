@@ -49,6 +49,11 @@ backoff_ms: u32 = BACKOFF_FIRST_MS,
 server_build: [64]u8 = undefined,
 server_build_len: u8 = 0,
 server_pid: i64 = 0,
+/// The ymir-server that starts a host; "" is the one next to this program. The reference
+/// connect takes its exe and env the same way (src/host_conn/host_conn_unix.odin:32).
+server_path: []const u8 = "",
+/// The started host's environment; null is this process's.
+host_environ: ?*const std.process.Environ.Map = null,
 
 pub fn init(
     gpa: Allocator,
@@ -254,6 +259,7 @@ fn finish(connection: *HostConnection, app: *App, result: Failure!Attached, now:
 fn activate(connection: *HostConnection, app: *App, page: ?*link.SessionPage) link.Error!void {
     const client = &connection.client;
     const arena = connection.arena.allocator();
+    try link.load_project_groups(app, client, arena);
     if (page) |rows| try link.install_sessions(app, rows);
     client.deadline = discover.timeout_of(client.io, ACTIVATE_TIMEOUT_MS);
     defer client.deadline = null;
@@ -280,10 +286,9 @@ fn execute(connection: *HostConnection, attempt: Attempt) Failure!Attached {
     const socket = try std.mem.print(&socket_buffer, "{s}/run/host/server.sock", .{root});
     if (attempt == .restart) try connection.stop(socket);
     if (client.connect(socket)) {} else |err| switch (err) {
-        error.FileNotFound, error.ConnectionRefused => {
-            if (attempt == .attach) return err;
-            try connection.spawn(socket);
-        },
+        // No host answers: start one, also on a reconnect after the host ended
+        // (src/host_conn/host_conn_unix.odin:49-61). A running host is attached.
+        error.FileNotFound, error.ConnectionRefused => try connection.spawn(socket),
         else => |other| return other,
     }
     client.deadline = discover.timeout_of(io, ATTACH_TIMEOUT_MS);
@@ -312,10 +317,16 @@ fn spawn(connection: *HostConnection, socket: []const u8) Failure!void {
     const client = &connection.client;
     const io = client.io;
     var buffer: [4096]u8 = undefined;
-    const server = try discover.server_next_to_self(io, &buffer);
+    const server = if (connection.server_path.len > 0)
+        connection.server_path
+    else
+        try discover.server_next_to_self(io, &buffer);
     var host = discover.start_host(io, .{
         .server_path = server,
         .args = &.{ "--state", connection.root.?, "--project", connection.folder },
+        .environ_map = connection.host_environ,
+        // The reference starts the host in the state folder (host_conn_unix.odin:163).
+        .cwd = connection.root.?,
         .diagnostics = &connection.diagnostics,
     }) catch |err| switch (err) {
         // Another window may have won the host lock while we were starting.
@@ -349,6 +360,116 @@ fn stop(connection: *HostConnection, socket: []const u8) Failure!void {
         try io.sleep(.fromMilliseconds(POLL_MS), .awake);
     }
     return error.StopFailed;
+}
+
+/// The passes of `settle_online` before it gives up.
+const SETTLE_PASSES_MAX = 2000;
+
+/// Runs the frame loop's pump and perform until the app is online.
+fn settle_online(connection: *HostConnection, app: *App, arena: Allocator, now: *u64) !void {
+    const io = connection.client.io;
+    for (0..SETTLE_PASSES_MAX) |_| {
+        _ = connection.pump(app, arena, now.*);
+        connection.perform(app, arena, now.*);
+        if (online(app)) return;
+        try io.sleep(.fromMilliseconds(10), .awake);
+        now.* += 10;
+    }
+    return error.NotOnline;
+}
+
+// no reference test: the reference GUI has no reconnect loop; each link calls
+// host_conn.connect (src/host_conn/host_conn_unix.odin:49-61), which dials the host first and
+// starts one only when none answers. A search of src/gui for "reconnect" found nothing.
+test "host connection: a lost link attaches again to the running host" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var connection: HostConnection = try .init(
+        gpa,
+        io,
+        fixture.state_dir(),
+        fixture.project(),
+        .normal,
+    );
+    defer connection.deinit();
+    var now: u64 = 1000;
+    try connection.settle_online(&app, arena, &now);
+    const host_pid: i64 = fixture.host.?.child.id orelse return error.NoHostPid;
+    try std.testing.expectEqual(host_pid, connection.server_pid);
+    try std.testing.expect(connection.attached_once);
+
+    connection.lost(&app, now);
+    try std.testing.expectEqual(.retrying, app.host_status.state);
+    try connection.settle_online(&app, arena, &now);
+    try std.testing.expectEqual(host_pid, connection.server_pid);
+    try std.testing.expectEqual(0, connection.diagnostics.len);
+}
+
+// reference: src/host_conn/host_conn_unix.odin:49-61 (each link dials the host's socket and
+// starts a host when none answers), src/host_conn/host_conn_unix.odin:158-177 (start_host)
+test "host connection: a lost link starts a new host when the old one is gone" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const fixture_file = ymir_client.fixture;
+    var fixture: fixture_file.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The new host gets the fixture's private HOME and state, and ends with the test process.
+    var home_buffer: [128]u8 = undefined;
+    const home = try std.mem.print(&home_buffer, "{s}/h", .{fixture.root()});
+    var environ_map: std.process.Environ.Map = .init(gpa);
+    defer environ_map.deinit();
+    try environ_map.put("PATH", "/usr/bin:/bin");
+    try environ_map.put("HOME", home);
+    try environ_map.put("TMPDIR", fixture.root());
+    try environ_map.put(discover.STATE_ENV, fixture.state_dir());
+    var pid_buffer: [24]u8 = undefined;
+    const self_pid = try std.mem.print(&pid_buffer, "{d}", .{fixture_file.self_pid()});
+    try environ_map.put(fixture_file.HARNESS_ENV, self_pid);
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var connection: HostConnection = try .init(
+        gpa,
+        io,
+        fixture.state_dir(),
+        fixture.project(),
+        .normal,
+    );
+    defer connection.deinit();
+    connection.server_path = fixture.server_path();
+    connection.host_environ = &environ_map;
+    var now: u64 = 1000;
+    try connection.settle_online(&app, arena, &now);
+    const old_pid: i64 = fixture.host.?.child.id orelse return error.NoHostPid;
+    try std.testing.expectEqual(old_pid, connection.server_pid);
+
+    // The host ends; the link is lost; no Retry press.
+    var old_host = fixture.host.?;
+    fixture.host = null;
+    _ = try old_host.stop(io);
+    connection.lost(&app, now);
+    try connection.settle_online(&app, arena, &now);
+    const new_pid = connection.server_pid;
+    defer if (new_pid > 1) std.posix.kill(@intCast(-new_pid), .KILL) catch |err|
+        std.log.warn("host connection test: the new host stays: {t}", .{err});
+    try std.testing.expectEqual(.none, app.host_status.action);
+    try std.testing.expect(new_pid > 1);
+    try std.testing.expect(new_pid != old_pid);
 }
 
 /// Never signal a PID based on untrusted initialize JSON alone.
