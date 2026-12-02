@@ -29,6 +29,7 @@ const sidebar = @import("sidebar.zig");
 const HostStatus = @import("HostStatus.zig");
 const client_plugins = @import("client_plugins.zig");
 const frame_layout = @import("frame_layout.zig");
+const dock = @import("dock.zig");
 
 pub const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -171,7 +172,17 @@ pub const Action = union(enum) {
 };
 
 /// Command-palette actions wired through `Palette.take_command` without altering `Action`.
-pub const CommandHook = enum(u8) { none, new_session, new_session_in, toggle_left };
+pub const CommandHook = union(enum) {
+    none,
+    new_session,
+    new_session_in,
+    toggle_left,
+    save_layout,
+    reset_layout,
+    /// The slot of `dock.LAYOUT_NAMES`.
+    load_layout: u8,
+    delete_layout: u8,
+};
 
 /// Client-plugin palette actions wired through `Palette.take_plugin_command`.
 pub const PluginCommandHook = union(enum) {
@@ -180,6 +191,50 @@ pub const PluginCommandHook = union(enum) {
     inspect,
     invoke: u16,
 };
+
+const LOAD_LAYOUT_LABELS = layout_labels("Load layout: ");
+const DELETE_LAYOUT_LABELS = layout_labels("Delete layout: ");
+
+fn layout_labels(comptime verb: []const u8) [dock.LAYOUTS_MAX][]const u8 {
+    var labels: [dock.LAYOUTS_MAX][]const u8 = undefined;
+    for (&labels, dock.LAYOUT_NAMES) |*label, name| label.* = verb ++ name;
+    return labels;
+}
+
+/// Save layout, Reset layout, and a Load and a Delete row per saved layout, from `count` on
+/// while the buffer has room; returns the new count.
+fn layout_rows(palette: *const Palette, buffer: *[ROWS_MAX]Row, count: usize) usize {
+    var next = count;
+    for ([_]Row{
+        .{ .label = "Save layout", .action = .settings, .command_hook = .save_layout },
+        .{ .label = "Reset layout", .action = .settings, .command_hook = .reset_layout },
+    }) |row| {
+        if (next >= buffer.len) return next;
+        buffer[next] = row;
+        next += 1;
+    }
+    for (0..dock.LAYOUTS_MAX) |slot| {
+        if (!palette.layouts_saved.isSet(slot)) continue;
+        const number: u8 = @intCast(slot);
+        for ([_]Row{
+            .{
+                .label = LOAD_LAYOUT_LABELS[slot],
+                .action = .settings,
+                .command_hook = .{ .load_layout = number },
+            },
+            .{
+                .label = DELETE_LAYOUT_LABELS[slot],
+                .action = .settings,
+                .command_hook = .{ .delete_layout = number },
+            },
+        }) |row| {
+            if (next >= buffer.len) return next;
+            buffer[next] = row;
+            next += 1;
+        }
+    }
+    return next;
+}
 
 pub const Row = struct {
     label: []const u8,
@@ -224,6 +279,8 @@ pub const Palette = struct {
     can_copy_session_path: bool = false,
     can_install_skills: bool = false,
     pending_command: CommandHook = .none,
+    /// The slots of `dock.LAYOUT_NAMES` that hold a saved layout: each has a Load and a Delete row.
+    layouts_saved: std.bit_set.Static(dock.LAYOUTS_MAX) = .empty,
     pending_plugin: PluginCommandHook = .none,
     plugin_commands: client_plugins.PaletteCatalog = .{},
     /// The index in `schema` of the setting whose level shows.
@@ -874,6 +931,7 @@ pub const Palette = struct {
                     .command_hook = .toggle_left,
                 };
                 count += 1;
+                count = layout_rows(palette, buffer, count);
                 if (count < buffer.len) {
                     buffer[count] = .{
                         .label = client_plugins.LABEL_RELOAD,

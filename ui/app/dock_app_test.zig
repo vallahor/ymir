@@ -1,0 +1,252 @@
+const std = @import("std");
+const ui = @import("ymui");
+const App = @import("app.zig").App;
+const dock = @import("dock.zig");
+const frame_layout = @import("frame_layout.zig");
+const palette_file = @import("palette.zig");
+const Testing = ui.testing.Testing;
+const gpa = std.testing.allocator;
+
+fn box(ctx: *ui.Context, tag: []const u8) !ui.metrics.Rect {
+    const id = ctx.find_tag(tag) orelse return error.TagMissing;
+    return ctx.box_of(id) orelse error.BoxMissing;
+}
+
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock frame: the views split below the chat draw under it in the center" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const sidebar = try box(ctx, "sidebar_card");
+    const wide = try box(ctx, "center_card");
+    try app.dock.split(.views, app.dock.find(.chat).leaf, .bottom);
+    _ = try t.settle(ctx, &app);
+    const chat = try box(ctx, "center_card");
+    const views = try box(ctx, "right_card");
+    try std.testing.expectEqual(sidebar.width, (try box(ctx, "sidebar_card")).width);
+    // The center takes the width the right card left; the two share it, one over the other.
+    try std.testing.expect(chat.width > wide.width);
+    try std.testing.expectEqual(chat.x, views.x);
+    try std.testing.expectEqual(chat.width, views.width);
+    try std.testing.expect(views.y > chat.y + chat.height);
+    const bottom = views.y + views.height;
+    try std.testing.expectApproxEqAbs(wide.y + wide.height, bottom, 1);
+}
+
+fn drag(t: *Testing, ctx: *ui.Context, app: *App, from: ui.event.Point, to: ui.event.Point) !void {
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try t.push(.{ .motion = .{ .button = .left, .position = to } });
+    _ = try ui.renderer.run_frame(ctx, t, app);
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
+    _ = try t.settle(ctx, app);
+}
+
+/// The center of `item`'s leaf's drop hint `drop`.
+fn hint(ctx: *ui.Context, app: *App, item: dock.Item, drop: frame_layout.Drop) ui.event.Point {
+    const rect = app.dock_placed.rects[@backingInt(app.dock.find(item).leaf)];
+    return frame_layout.drop_hints(&ctx.metrics, rect).get(drop).center();
+}
+
+fn sidebar_edge(ctx: *ui.Context) !ui.event.Point {
+    const card = try box(ctx, "sidebar_card");
+    return .{ .x = card.x + card.width / 2, .y = card.y + 4 };
+}
+
+const Fixture = struct {
+    app: App,
+    ctx: *ui.Context,
+    t: Testing,
+
+    fn init(fixture: *Fixture) !void {
+        fixture.app = .init(gpa);
+        fixture.ctx = try ui.Context.create(gpa, .{});
+        fixture.t = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+        _ = try fixture.t.settle(fixture.ctx, &fixture.app);
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.t.deinit();
+        fixture.ctx.destroy(gpa);
+        fixture.app.deinit();
+    }
+};
+
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock drag: a stack's tabs reorder on its strip" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.dock.move(.views, f.app.dock.find(.chat).leaf, 1);
+    _ = try f.t.settle(f.ctx, &f.app);
+    const chat = try box(f.ctx, "dock_tab_chat");
+    const from = (try box(f.ctx, "dock_tab_views")).center();
+    try drag(&f.t, f.ctx, &f.app, from, .{ .x = chat.x + 2, .y = chat.center().y });
+    const leaf = f.app.dock.leaf(f.app.dock.find(.chat).leaf).?;
+    try std.testing.expectEqualSlices(dock.Item, &.{ .views, .chat }, leaf.slice());
+    try std.testing.expectEqual(.views, leaf.shown());
+}
+
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock drag: the panel tab joins the chat's stack through the center hint" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const from = (try box(f.ctx, "panel_tab")).center();
+    const to = hint(f.ctx, &f.app, .chat, .center);
+    try f.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try f.t.push(.{ .motion = .{ .button = .left, .position = to } });
+    _ = try ui.renderer.run_frame(f.ctx, &f.t, &f.app);
+    // The hints show over the hovered leaf, and the area the tab would take.
+    for ([_][]const u8{
+        "dock_hint_center", "dock_hint_left",   "dock_hint_right",
+        "dock_hint_top",    "dock_hint_bottom", "dock_target",
+    }) |tag| try std.testing.expect(f.ctx.find_tag(tag) != null);
+    const leaf_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    try std.testing.expectEqual(leaf_rect.width, (try box(f.ctx, "dock_target")).width);
+    try f.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(f.app.dock.find(.chat).leaf, f.app.dock.find(.views).leaf);
+    try std.testing.expect(f.ctx.find_tag("dock_tab_views") != null);
+    try std.testing.expect(f.ctx.find_tag("dock_hint_center") == null);
+}
+
+fn parent_split(app: *App, item: dock.Item) !dock.Split {
+    const leaf = app.dock.find(item).leaf;
+    return app.dock.split_of(app.dock.parents[@backingInt(leaf)]) orelse error.NoSplit;
+}
+
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock drag: the sidebar's top edge splits it to the right of the chat" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const to = hint(f.ctx, &f.app, .chat, .right);
+    try drag(&f.t, f.ctx, &f.app, try sidebar_edge(f.ctx), to);
+    const joint = try parent_split(&f.app, .sidebar);
+    try std.testing.expectEqual(.horizontal, joint.axis);
+    try std.testing.expectEqual(f.app.dock.find(.chat).leaf, joint.first);
+    try std.testing.expectEqual(f.app.dock.find(.sidebar).leaf, joint.second);
+    const chat = try box(f.ctx, "center_card");
+    try std.testing.expect((try box(f.ctx, "sidebar_card")).x > chat.x + chat.width);
+}
+
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock drag: the panel tab splits the views below the chat" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const from = (try box(f.ctx, "panel_tab")).center();
+    try drag(&f.t, f.ctx, &f.app, from, hint(f.ctx, &f.app, .chat, .bottom));
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    try std.testing.expectEqual(f.app.dock.find(.views).leaf, joint.second);
+    const chat = try box(f.ctx, "center_card");
+    try std.testing.expect((try box(f.ctx, "right_card")).y > chat.y + chat.height);
+}
+
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock drag: the sidebar moves into a split below the views" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const to = hint(f.ctx, &f.app, .views, .bottom);
+    try drag(&f.t, f.ctx, &f.app, try sidebar_edge(f.ctx), to);
+    const joint = try parent_split(&f.app, .sidebar);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    try std.testing.expectEqual(f.app.dock.find(.views).leaf, joint.first);
+    try std.testing.expectEqual(f.app.dock.find(.sidebar).leaf, joint.second);
+    const views = try box(f.ctx, "right_card");
+    try std.testing.expect((try box(f.ctx, "sidebar_card")).y > views.y + views.height);
+}
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock layouts: Save layout, Load layout, Delete layout and Reset layout" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const app = &f.app;
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    app.palette.open_command();
+    try std.testing.expect(has_row(app, &buffer, "Save layout"));
+    try std.testing.expect(has_row(app, &buffer, "Reset layout"));
+    try std.testing.expect(!has_row(app, &buffer, "Load layout: Layout 1"));
+
+    try app.dock.split(.views, app.dock.find(.chat).leaf, .bottom);
+    const split = app.dock;
+    app.dock_command(.save_layout);
+    try std.testing.expect(app.ui_state.docks.saved[0] != null);
+    try std.testing.expect(has_row(app, &buffer, "Load layout: Layout 1"));
+    try std.testing.expect(has_row(app, &buffer, "Delete layout: Layout 1"));
+    try std.testing.expect(!has_row(app, &buffer, "Load layout: Layout 2"));
+
+    app.dock_command(.reset_layout);
+    try std.testing.expectEqual(dock.Tree.default.sides(), app.dock.sides());
+    try std.testing.expect(app.ui_state.docks.last != null);
+    _ = try f.t.settle(f.ctx, app);
+    try std.testing.expect(f.ctx.find_tag("right_card") != null);
+
+    app.dock_command(.{ .load_layout = 0 });
+    try std.testing.expectEqual(split.root, app.dock.root);
+    const joint = app.dock.split_of(app.dock.parents[@backingInt(app.dock.find(.views).leaf)]);
+    try std.testing.expectEqual(.vertical, (joint orelse return error.NoSplit).axis);
+    const last = app.ui_state.docks.last orelse return error.NoTree;
+    try std.testing.expectEqual(app.dock.root, last.root);
+
+    app.dock_command(.{ .delete_layout = 0 });
+    try std.testing.expectEqual(null, app.ui_state.docks.saved[0]);
+    try std.testing.expect(!has_row(app, &buffer, "Load layout: Layout 1"));
+    // A load of an empty slot keeps the tree.
+    app.dock_command(.{ .load_layout = 0 });
+    try std.testing.expectEqual(.vertical, (try parent_split(app, .views)).axis);
+}
+
+fn has_row(app: *App, buffer: *[palette_file.ROWS_MAX]palette_file.Row, label: []const u8) bool {
+    for (app.palette.rows(&app.status, buffer)) |row| {
+        if (std.mem.eql(u8, row.label, label)) return true;
+    }
+    return false;
+}
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock layouts: the last tree comes back at start; a broken one gives the default" {
+    var tree: dock.Tree = .default;
+    try tree.split(.sidebar, tree.find(.views).leaf, .bottom);
+    var broken: dock.Tree = .default;
+    broken.nodes[4] = .free;
+    for ([_]dock.Tree{ tree, broken }, [_]dock.Axis{ .vertical, .horizontal }) |last, axis| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.ui_state.docks.last = last;
+        const ctx = try ui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        try std.testing.expect(app.dock.valid());
+        try std.testing.expectEqual(axis, (try parent_split(&app, .sidebar)).axis);
+    }
+}
+
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock layouts: a drop keeps the new tree as the last tree" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const from = (try box(f.ctx, "panel_tab")).center();
+    try drag(&f.t, f.ctx, &f.app, from, hint(f.ctx, &f.app, .chat, .bottom));
+    const last = f.app.ui_state.docks.last orelse return error.NoTree;
+    try std.testing.expectEqual(f.app.dock.root, last.root);
+    const views_leaf = last.find(.views).leaf;
+    try std.testing.expect(last.split_of(last.parents[@backingInt(views_leaf)]) != null);
+}
