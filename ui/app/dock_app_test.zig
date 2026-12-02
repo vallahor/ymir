@@ -790,7 +790,7 @@ test "dock strip: each panel draws as the Diff tab does: icon, label and × at t
     const strip = try drawn(recorded, "rectangle", "tag=dock_tabs", null);
     const session = try drawn(recorded, "rectangle", "tag=center_tabs", null);
     try std.testing.expectEqual(session.height, strip.height);
-    const fill = "color=background radius=none tag=";
+    const fill = "color=tab_bar radius=none tag=";
     _ = try drawn(recorded, "rectangle", fill ++ "dock_tabs", null);
     const active = try drawn(recorded, "rectangle", "tag=dock_tab_chat", null);
     const main = try drawn(recorded, "rectangle", "tag=main_tab", null);

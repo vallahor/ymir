@@ -919,12 +919,50 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     return if (action == .none) files_action else action;
 }
 
+/// The theme draws the notebook outline: its `tab_outline` color has alpha.
+fn tab_outline(ctx: *const Context) bool {
+    return ctx.metrics.unit == .pixel and ctx.options.theme.rgba(.tab_outline).a != 0;
+}
+
+/// Opens the active tab at the bottom. Clay paints a border after the children, so the strip
+/// line lies over the tab; a floating box paints after it. Its fill covers the line between
+/// the two sides, and its own side borders keep the corners where the sides meet the line.
+fn tab_opening(ctx: *Context) Error!void {
+    const id = try ctx.make_id(@src(), .none);
+    var declaration = ymui.element.box_declaration(ctx, .{
+        .width = .grow,
+        .height = .{ .fixed = 1 / ctx.metrics.density },
+        .fill = .tab_active,
+        .border = .hairline,
+        .border_color = .tab_outline,
+        .border_sides = .{ .top = false, .bottom = false },
+        .overlay_border = true,
+    });
+    declaration.floating = .{
+        .attach_to = .parent,
+        .attach_points = .{ .element = .left_bottom, .parent = .left_bottom },
+        .pointer_capture_mode = .passthrough,
+        .z_index = ctx.layer.z(),
+    };
+    try ctx.open(id, declaration, .{
+        .color = .tab_active,
+        .border = .hairline,
+        .border_color = .tab_outline,
+    });
+    ctx.close();
+}
+
 pub fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
+    const outline = tab_outline(ctx);
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = tag,
         .width = .grow,
         .height = .{ .fixed = sizes.strip },
         .fill = if (ctx.metrics.unit == .pixel) .tab_bar else .none,
+        .border = if (outline) .hairline else .none,
+        .border_color = .tab_outline,
+        .border_sides = .{ .left = false, .top = false, .right = false },
+        .overlay_border = true,
         .align_y = .end,
     });
     _ = try ymui.row_begin(ctx, @src(), .{
@@ -947,16 +985,22 @@ fn tab_begin(
     tab: PanelTab,
     insets: ymui.element.Insets,
 ) Error!ymui.Id {
+    const outline = tab_outline(ctx);
     const id = try ymui.row_begin(ctx, @src(), .{
         .tag = @tagName(tab),
         .height = .{ .fixed = sizes.tab_height },
         .insets = insets,
         .square_bottom = ctx.metrics.unit == .pixel,
-        .join = if (ctx.metrics.unit == .pixel) .flush_left else .none,
+        .join = if (ctx.metrics.unit == .pixel and !outline) .flush_left else .none,
         .fill = if (ctx.metrics.unit == .pixel) .tab_active else .raised,
-        .radius = .round,
+        .radius = if (outline) .none else .round,
+        .border = if (outline) .hairline else .none,
+        .border_color = .tab_outline,
+        .border_sides = .{ .bottom = false },
+        .overlay_border = true,
         .align_y = .center,
     });
+    if (outline) try tab_opening(ctx);
     const inset = switch (tab) {
         .panel_tab => sizes.tab_pad,
         .open_file_tab => @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1),
@@ -995,6 +1039,7 @@ pub fn tab_chrome(sizes: Sizes) f32 {
 pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Error!TabAction {
     const id = tab.id;
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .click = false });
+    const outline = tab.active and tab_outline(ctx);
     try ymui.element.box_open(ctx, id, .{
         .tag = tab.tag,
         .height = .{ .fixed = sizes.tab_height },
@@ -1003,12 +1048,17 @@ pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) 
             if (ctx.metrics.unit == .pixel) .tab_active else .surface
         else
             .none,
-        .radius = .round,
+        .radius = if (outline) .none else .round,
         .square_bottom = true,
-        .join = if (!tab.active)
+        .join = if (!tab.active or outline)
             .none
         else if (!tab.worker and tab.first) .flush_left else .curved,
+        .border = if (outline) .hairline else .none,
+        .border_color = .tab_outline,
+        .border_sides = .{ .bottom = false },
+        .overlay_border = true,
     });
+    if (outline) try tab_opening(ctx);
     _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.hover_top } });
     ymui.box_end(ctx);
     _ = try ymui.row_begin(ctx, @src(), .{

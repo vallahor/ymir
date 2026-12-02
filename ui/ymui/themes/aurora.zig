@@ -53,6 +53,7 @@ pub const AURORA_LIGHT: themes.Preset = .{
         .tab_bar = .{},
         .tab_active = .{},
         .border_variant = .{},
+        .tab_outline = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

@@ -52,6 +52,7 @@ pub const MACOS_CLASSIC_DARK: themes.Preset = .{
         .tab_bar = .{},
         .tab_active = .{},
         .border_variant = .{},
+        .tab_outline = hex("#303030"), // border: the notebook tab outline is on
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{
@@ -114,6 +115,7 @@ pub const MACOS_CLASSIC_LIGHT: themes.Preset = .{
         .tab_bar = .{},
         .tab_active = .{},
         .border_variant = .{},
+        .tab_outline = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

@@ -43,6 +43,7 @@ pub fn classic() Theme {
             .tab_bar = rgb(6, 7, 6),
             .tab_active = rgb(15, 21, 22),
             .border_variant = rgb(36, 41, 42),
+            .tab_outline = .{},
             .clear = .{},
         }),
         .code = .init(.{
@@ -104,6 +105,11 @@ pub const UiRole = enum {
     del_gut,
     diff_select_gut,
     pane_border,
+    title_bar,
+    tab_bar,
+    tab_active,
+    border_variant,
+    tab_outline,
 
     pub fn apply(role: UiRole, theme: *Theme, color: Rgba) void {
         const token: ymui.command.ColorToken = switch (role) {

@@ -575,14 +575,15 @@ pub fn drop_area(rect: Rect, drop: Drop) Rect {
     return area;
 }
 
-/// Opens the frame: a column on the canvas with the gap around it. `frame_end` closes it.
+/// Opens the frame: a column with the gap around it. `frame_end` closes it. The gutters take
+/// the tab strip color: the window background outside the panes is one surface.
 pub fn frame_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
     _ = try ymui.column_begin(ctx, src, .{
         .tag = "app",
         .width = .grow,
         .height = .grow,
         .padding = .xs,
-        .fill = .background,
+        .fill = .tab_bar,
     });
 }
 

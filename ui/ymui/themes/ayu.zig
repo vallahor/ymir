@@ -76,6 +76,7 @@ fn colors(palette: *const Palette) themes.Colors {
         .tab_bar = .{},
         .tab_active = .{},
         .border_variant = .{},
+        .tab_outline = .{},
         .clear = .{},
     });
 }
