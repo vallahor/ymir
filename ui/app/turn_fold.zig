@@ -355,7 +355,7 @@ fn fold_segment(
         const row = timeline.row(i);
         if (row.kind == .agent_message) {
             if (!retained.isSet(i)) out[i].hidden = true;
-        } else if (is_work_item(row) and !is_answered_ask_tool(row)) {
+        } else if (is_work_item(row) and !is_answered_ask_tool(row) and !is_failed_tool(row)) {
             out[i].hidden = true;
         }
     }
