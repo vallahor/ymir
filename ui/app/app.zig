@@ -332,6 +332,8 @@ pub const App = struct {
     dock_handles: std.EnumArray(dock_file.Item, ymui.Id) = .initFill(.none),
     /// The sidebar card's top edge, which drags the sidebar panel.
     dock_edge: ymui.Id = .none,
+    /// The saved last tree was taken at the first frame.
+    dock_restored: bool = false,
     /// The project folder's name for the breadcrumb.
     project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
     project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
@@ -2505,6 +2507,7 @@ pub const App = struct {
                 ctx.reduce_motion = enabled;
             }
         }
+        app.dock_restore();
         const dock_sides = app.dock.sides();
         app.panels.absent.set(.left, dock_sides.left == .none);
         app.panels.absent.set(.right, dock_sides.right == .none);
@@ -3702,6 +3705,53 @@ pub const App = struct {
         }
     }
 
+    /// A layout command of the palette: Save layout keeps the tree in the first free slot (all
+    /// full: the last slot), Load layout takes a saved tree, Reset layout the default.
+    pub fn dock_command(app: *App, hook: palette_file.CommandHook) void {
+        const docks = &app.ui_state.docks;
+        switch (hook) {
+            .save_layout => {
+                var free: u32 = dock_file.LAYOUTS_MAX - 1;
+                for (docks.saved, 0..) |saved, slot| {
+                    if (saved == null) {
+                        free = @intCast(slot);
+                        break;
+                    }
+                }
+                docks.saved[free] = app.dock;
+            },
+            .reset_layout => app.dock_set(.default),
+            .load_layout => |slot| if (docks.saved[slot]) |tree| app.dock_set(tree),
+            .delete_layout => |slot| docks.saved[slot] = null,
+            .none, .new_session, .new_session_in, .toggle_left => unreachable,
+        }
+        app.dock_layouts_list();
+    }
+
+    /// Takes `tree` as the frame's dock tree and keeps it as the last tree in the state.
+    fn dock_set(app: *App, tree: dock_file.Tree) void {
+        assert(tree.valid());
+        app.dock = tree;
+        app.ui_state.docks.last = tree;
+    }
+
+    /// The palette lists a Load and a Delete row per saved layout.
+    fn dock_layouts_list(app: *App) void {
+        app.palette.layouts_saved = .empty;
+        for (app.ui_state.docks.saved, 0..) |saved, slot| {
+            if (saved != null) app.palette.layouts_saved.set(slot);
+        }
+    }
+
+    /// The first frame takes the state's last tree when it is whole, else keeps the default.
+    fn dock_restore(app: *App) void {
+        if (app.dock_restored) return;
+        app.dock_restored = true;
+        app.dock_layouts_list();
+        const last = app.ui_state.docks.last orelse return;
+        if (last.valid()) app.dock = last;
+    }
+
     /// The panel that the drag handle `owner` moves.
     fn dock_item(app: *const App, owner: ymui.Id) ?dock_file.Item {
         if (owner == .none) return null;
@@ -3789,11 +3839,13 @@ pub const App = struct {
                 .bottom => app.dock.split(item, hover.leaf, .bottom),
             };
             result catch |err| switch (err) {
-                error.Unchanged => {},
+                error.Unchanged => return,
                 error.NotLeaf, error.NotEmpty, error.Last => {
                     std.log.warn("The dock drop failed: {t}", .{err});
+                    return;
                 },
             };
+            app.ui_state.docks.last = app.dock;
             return;
         }
         if (hover.drop) |drop| try ymui.drag.preview(ctx, @src(), drop.area, .{
@@ -4562,7 +4614,8 @@ pub const App = struct {
                 else
                     try app.palette.draw(ctx, &app.status);
                 if (choice) |action| try app.palette_action(ctx, action);
-                switch (app.palette.take_command()) {
+                const hook = app.palette.take_command();
+                switch (hook) {
                     .none => {},
                     .new_session => {
                         app.ask(.create);
@@ -4571,6 +4624,10 @@ pub const App = struct {
                     .new_session_in => app.folder_picker_requested = true,
                     .toggle_left => {
                         app.toggle_side(.left);
+                        ctx.refresh(@src());
+                    },
+                    .save_layout, .reset_layout, .load_layout, .delete_layout => {
+                        app.dock_command(hook);
                         ctx.refresh(@src());
                     },
                 }

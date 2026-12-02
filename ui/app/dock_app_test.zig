@@ -3,6 +3,7 @@ const ui = @import("ymui");
 const App = @import("app.zig").App;
 const dock = @import("dock.zig");
 const frame_layout = @import("frame_layout.zig");
+const palette_file = @import("palette.zig");
 const Testing = ui.testing.Testing;
 const gpa = std.testing.allocator;
 
@@ -166,4 +167,86 @@ test "dock drag: the sidebar moves into a split below the views" {
     try std.testing.expectEqual(f.app.dock.find(.sidebar).leaf, joint.second);
     const views = try box(f.ctx, "right_card");
     try std.testing.expect((try box(f.ctx, "sidebar_card")).y > views.y + views.height);
+}
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock layouts: Save layout, Load layout, Delete layout and Reset layout" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const app = &f.app;
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    app.palette.open_command();
+    try std.testing.expect(has_row(app, &buffer, "Save layout"));
+    try std.testing.expect(has_row(app, &buffer, "Reset layout"));
+    try std.testing.expect(!has_row(app, &buffer, "Load layout: Layout 1"));
+
+    try app.dock.split(.views, app.dock.find(.chat).leaf, .bottom);
+    const split = app.dock;
+    app.dock_command(.save_layout);
+    try std.testing.expect(app.ui_state.docks.saved[0] != null);
+    try std.testing.expect(has_row(app, &buffer, "Load layout: Layout 1"));
+    try std.testing.expect(has_row(app, &buffer, "Delete layout: Layout 1"));
+    try std.testing.expect(!has_row(app, &buffer, "Load layout: Layout 2"));
+
+    app.dock_command(.reset_layout);
+    try std.testing.expectEqual(dock.Tree.default.sides(), app.dock.sides());
+    try std.testing.expect(app.ui_state.docks.last != null);
+    _ = try f.t.settle(f.ctx, app);
+    try std.testing.expect(f.ctx.find_tag("right_card") != null);
+
+    app.dock_command(.{ .load_layout = 0 });
+    try std.testing.expectEqual(split.root, app.dock.root);
+    const joint = app.dock.split_of(app.dock.parents[@backingInt(app.dock.find(.views).leaf)]);
+    try std.testing.expectEqual(.vertical, (joint orelse return error.NoSplit).axis);
+    const last = app.ui_state.docks.last orelse return error.NoTree;
+    try std.testing.expectEqual(app.dock.root, last.root);
+
+    app.dock_command(.{ .delete_layout = 0 });
+    try std.testing.expectEqual(null, app.ui_state.docks.saved[0]);
+    try std.testing.expect(!has_row(app, &buffer, "Load layout: Layout 1"));
+    // A load of an empty slot keeps the tree.
+    app.dock_command(.{ .load_layout = 0 });
+    try std.testing.expectEqual(.vertical, (try parent_split(app, .views)).axis);
+}
+
+fn has_row(app: *App, buffer: *[palette_file.ROWS_MAX]palette_file.Row, label: []const u8) bool {
+    for (app.palette.rows(&app.status, buffer)) |row| {
+        if (std.mem.eql(u8, row.label, label)) return true;
+    }
+    return false;
+}
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock layouts: the last tree comes back at start; a broken one gives the default" {
+    var tree: dock.Tree = .default;
+    try tree.split(.sidebar, tree.find(.views).leaf, .bottom);
+    var broken: dock.Tree = .default;
+    broken.nodes[4] = .free;
+    for ([_]dock.Tree{ tree, broken }, [_]dock.Axis{ .vertical, .horizontal }) |last, axis| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.ui_state.docks.last = last;
+        const ctx = try ui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        try std.testing.expect(app.dock.valid());
+        try std.testing.expectEqual(axis, (try parent_split(&app, .sidebar)).axis);
+    }
+}
+
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock layouts: a drop keeps the new tree as the last tree" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const from = (try box(f.ctx, "panel_tab")).center();
+    try drag(&f.t, f.ctx, &f.app, from, hint(f.ctx, &f.app, .chat, .bottom));
+    const last = f.app.ui_state.docks.last orelse return error.NoTree;
+    try std.testing.expectEqual(f.app.dock.root, last.root);
+    const views_leaf = last.find(.views).leaf;
+    try std.testing.expect(last.split_of(last.parents[@backingInt(views_leaf)]) != null);
 }

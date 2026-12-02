@@ -114,3 +114,83 @@ test "dock: limits of the operations" {
     try testing.expect(tree.valid());
     try testing.expectEqual(dock.NODES_MAX, tree.used());
 }
+
+const state_file = @import("state.zig");
+const gpa = std.testing.allocator;
+
+/// The same nodes, stacks and ratios (the unused stack slots are not compared).
+fn expect_same(expected: *const dock.Tree, actual: *const dock.Tree) !void {
+    try std.testing.expectEqual(expected.root, actual.root);
+    try std.testing.expectEqualSlices(dock.Index, &expected.parents, &actual.parents);
+    for (expected.nodes, actual.nodes) |want, got| {
+        try std.testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+        switch (want) {
+            .free => {},
+            .leaf => |leaf| {
+                try std.testing.expectEqualSlices(dock.Item, leaf.slice(), got.leaf.slice());
+                try std.testing.expectEqual(leaf.active, got.leaf.active);
+            },
+            .split => |joint| try std.testing.expectEqual(joint, got.split),
+        }
+    }
+}
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock layouts: the last tree and a saved layout come back from the state file" {
+    var state = state_file.defaults(.{});
+    defer state.deinit(gpa);
+    var tree: dock.Tree = .default;
+    try tree.split(.views, tree.find(.chat).leaf, .bottom);
+    try tree.move(.sidebar, tree.find(.chat).leaf, 0);
+    state.docks.last = tree;
+    state.docks.saved[2] = .default;
+    const text = try state_file.marshal(gpa, &state);
+    defer gpa.free(text);
+    var loaded = try state_file.parse(gpa, text, .{});
+    defer loaded.deinit(gpa);
+    try expect_same(&tree, &(loaded.docks.last orelse return error.NoTree));
+    try expect_same(&dock.Tree.default, &(loaded.docks.saved[2] orelse return error.NoTree));
+    for (loaded.docks.saved, 0..) |saved, slot| {
+        if (slot != 2) try std.testing.expectEqual(null, saved);
+    }
+}
+// no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
+// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+test "dock layouts: an unknown version or a broken tree loads no tree and keeps the file" {
+    const cases = [_][]const u8{
+        \\{"version":1,"layout":{"sidebar_w":300},"dock":{"version":2,"tree":
+        \\{"root":0,"nodes":[{"leaf":{"items":["sidebar","chat","views"],"active":0}}]}}}
+        ,
+        \\{"version":1,"layout":{"sidebar_w":300},"dock":{"version":1,"tree":
+        \\{"root":0,"nodes":[{"leaf":{"items":["chat","chat","views"],"active":0}}]}}}
+        ,
+        \\{"version":1,"layout":{"sidebar_w":300},"dock":{"version":1,"tree":
+        \\{"root":0,"nodes":[{"split":{"axis":"horizontal","ratio":0.5,"first":0,
+        \\"second":1}},{"leaf":{"items":["sidebar","chat","views"],"active":0}}]}}}
+        ,
+        \\{"version":1,"layout":{"sidebar_w":300},"dock":{"version":1,"tree":
+        \\{"root":0,"nodes":[{"leaf":{"items":["sidebar","chat","views"],"active":7}}]}}}
+        ,
+        \\{"version":1,"layout":{"sidebar_w":300},"dock":5}
+        ,
+        \\{"version":1,"layout":{"sidebar_w":300},"dock":{"version":1,"tree":"left",
+        \\"saved":{"Mine":{"root":0,"nodes":[{"leaf":{"items":["sidebar","chat","views"],
+        \\"active":0}}]},"Layout 1":[]}}}
+    };
+    for (cases) |case| {
+        var state = try state_file.parse(gpa, case, .{});
+        defer state.deinit(gpa);
+        try std.testing.expectEqual(300, state.layout.sidebar_w);
+        try std.testing.expectEqual(null, state.docks.last);
+        for (state.docks.saved) |saved| try std.testing.expectEqual(null, saved);
+    }
+    // The same tree, whole, loads.
+    var state = try state_file.parse(gpa,
+        \\{"version":1,"dock":{"version":1,"tree":
+        \\{"root":0,"nodes":[{"leaf":{"items":["sidebar","chat","views"],"active":1}}]}}}
+    , .{});
+    defer state.deinit(gpa);
+    const tree = state.docks.last orelse return error.NoTree;
+    const items = tree.nodes[0].leaf.slice();
+    try std.testing.expectEqualSlices(dock.Item, &.{ .sidebar, .chat, .views }, items);
+}
