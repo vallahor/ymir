@@ -614,6 +614,91 @@ test "backend_integration: rate limit stops turn without retry and subscription 
     try testing.expect(driver.agent().next() == null);
 }
 
+// no reference test: grep for "allowed_warning" in a0301b53d found none
+test "backend_integration: rate_limit allowed emits no note and allowed_warning warns" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock_state: SystemClock = .{ .io = io };
+    const clock = clock_state.clock();
+
+    var fake_child = FakeChild.init(gpa);
+    defer fake_child.deinit();
+
+    var driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .@"claude-code",
+        .cwd = "/tmp",
+        .test_child_ops = fake_child.ops(),
+    });
+    defer driver.deinit();
+    try driver.open();
+    try driver.agent().prompt(.{ .text = "hello" });
+    try driver.feed_line(
+        "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-lim-ok\"," ++
+            "\"model\":\"claude-haiku-4-5\",\"tools\":[\"mcp__ymir__codemode\"]," ++
+            "\"mcp_servers\":[{\"name\":\"ymir\",\"status\":\"connected\"}]}",
+    );
+
+    // Normal "allowed" rate_limit_event emits on every Claude turn and must stay silent.
+    try driver.feed_line(
+        "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\"," ++
+            "\"resetsAt\":1796100000,\"rateLimitType\":\"five_hour\"}}",
+    );
+    var saw_note = false;
+    var saw_failure = false;
+    while (driver.agent().next()) |ev| {
+        switch (ev) {
+            .note => saw_note = true,
+            .failure => saw_failure = true,
+            .pending => break,
+            else => {},
+        }
+    }
+    try testing.expect(!saw_note);
+    try testing.expect(!saw_failure);
+
+    // "allowed_warning" still emits a warning note without stopping the turn.
+    try driver.feed_line(
+        "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed_warning\"," ++
+            "\"resetsAt\":1796100000,\"rateLimitType\":\"five_hour\"}}",
+    );
+    var saw_warning = false;
+    while (driver.agent().next()) |ev| {
+        switch (ev) {
+            .note => |n| {
+                saw_warning = true;
+                try testing.expectEqual(.warning, n.level);
+                try testing.expectEqualStrings("allowed_warning (five_hour)", n.text);
+            },
+            .failure => saw_failure = true,
+            .pending => break,
+            else => {},
+        }
+    }
+    try testing.expect(saw_warning);
+    try testing.expect(!saw_failure);
+
+    // Unknown status (.other) still emits a warning note without stopping the turn.
+    try driver.feed_line(
+        "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"throttled\"," ++
+            "\"resetsAt\":1796100000,\"rateLimitType\":\"five_hour\"}}",
+    );
+    var saw_other = false;
+    while (driver.agent().next()) |ev| {
+        switch (ev) {
+            .note => |n| {
+                saw_other = true;
+                try testing.expectEqual(.warning, n.level);
+                try testing.expectEqualStrings("throttled (five_hour)", n.text);
+            },
+            .failure => saw_failure = true,
+            .pending => break,
+            else => {},
+        }
+    }
+    try testing.expect(saw_other);
+    try testing.expect(!saw_failure);
+}
+
 // no reference test: grep for "antigravity usage" CLI test in a0301b53d found none
 test "backend_integration: antigravity usage command args and output formatting" {
     try testing.expect(usage_cli.valid_args(&.{"usage"}));
