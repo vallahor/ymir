@@ -1187,3 +1187,90 @@ test "workers housekeeping: the leftover rows of one ended session read its bell
     try testing.expectEqual(true, snapshot.sessions.get("s1"));
     try testing.expectEqual(false, snapshot.sessions.get("s2"));
 }
+
+// no reference test: Odin runs_all in src/worker_data/db.odin has no ROWS_MAX cap;
+// searched src/worker_host/housekeep_test.odin for 1024/cap/limit/large and found none.
+test "workers housekeeping: live inspect works past the run_load row cap" {
+    var t = try worker_db.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ended_count = worker_db.ROWS_MAX + 5;
+    for (0..ended_count) |number| {
+        var run: Run = .{ .state = .done, .created_ms = @intCast(number + 1) };
+        try run.set(arena, "id", try arena.print("yw_{d:0>4}", .{number}));
+        try run.set(arena, "parent", "sup:s0");
+        try worker_db.run_put(t.db, arena, &run, "s0", null);
+    }
+    // Live runs created after the cap: direct child, grandchild of an ended run, and another tree.
+    var live_direct: Run = .{ .state = .running, .created_ms = ended_count + 10 };
+    try live_direct.set(arena, "id", "yw_live_1");
+    try live_direct.set(arena, "parent", "sup:s0");
+    try worker_db.run_put(t.db, arena, &live_direct, "s0", null);
+
+    var live_child: Run = .{ .state = .queued, .created_ms = ended_count + 11 };
+    try live_child.set(arena, "id", "yw_live_2");
+    try live_child.set(arena, "parent", "yw_0000");
+    try worker_db.run_put(t.db, arena, &live_child, "s0", null);
+
+    var other_live: Run = .{ .state = .running, .created_ms = ended_count + 12 };
+    try other_live.set(arena, "id", "yw_other");
+    try other_live.set(arena, "parent", "sup:s1");
+    try worker_db.run_put(t.db, arena, &other_live, "s1", null);
+
+    const result = try inspect(arena, .{
+        .db = t.db,
+        .io = testing.io,
+        .caller = .{ .id = "sup:s0", .session = "s0", .cwd = "" },
+        .root = "",
+        .now = 10_000,
+    }, .find, .{ .state = .live });
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "yw_live_1") != null);
+    try testing.expect(std.mem.find(u8, result.text, "yw_live_2") != null);
+    try testing.expect(std.mem.find(u8, result.text, "yw_other") == null);
+}
+
+// no reference test: Odin runs_all in src/worker_data/db.odin has no ROWS_MAX cap;
+// searched src/worker_host/housekeep_test.odin for 1024/cap/limit/large and found none.
+test "workers housekeeping: leftovers and delete preview work past the run_load row cap" {
+    var t = try worker_db.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ended_count = worker_db.ROWS_MAX + 2;
+    for (0..ended_count) |number| {
+        var run: Run = .{ .state = .done, .created_ms = @intCast(number + 1) };
+        try run.set(arena, "id", try arena.print("yw_{d:0>4}", .{number}));
+        try run.set(arena, "parent", if (number == ended_count - 1) "sup:s1" else "sup:s0");
+        try worker_db.run_put(t.db, arena, &run, "", null);
+    }
+    var snapshot: Snapshot = .{};
+    const leftovers = try select(arena, .{
+        .db = t.db,
+        .io = testing.io,
+        .caller = .{ .id = "sup:s0", .session = "s0", .cwd = "" },
+        .root = "",
+        .now = 10_000,
+    }, .find, .{ .leftovers = true }, &snapshot);
+    switch (leftovers) {
+        .rows => |rows| try testing.expectEqual(0, rows.len),
+        .refused => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(true, snapshot.sessions.get("s1"));
+
+    var delete_snapshot: Snapshot = .{};
+    const preview = try select(arena, .{
+        .db = t.db,
+        .io = testing.io,
+        .caller = .{ .id = "sup:s0", .session = "s0", .cwd = "" },
+        .root = "",
+        .now = 10_000,
+    }, .delete, .{ .state = .ended, .dry = true }, &delete_snapshot);
+    switch (preview) {
+        .rows => |rows| try testing.expectEqual(0, rows.len),
+        .refused => return error.TestUnexpectedResult,
+    }
+}
