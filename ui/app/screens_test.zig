@@ -2395,6 +2395,7 @@ test "app Diff pixels: a changed line has a 2 px sign bar and the code does not 
     try testing.expectEqual(3 + 8 + 8 + 8 + 2 + 8, app.diff.body.hits[0].text_x);
 }
 
+// no reference test: the selection colour is Targino's Visual background, not a0301b53d's
 test "app right pane: mono geometry, semantic colors and stable disclosure" {
     var app: App = undefined;
     try frame_app(&app);
@@ -2443,7 +2444,8 @@ test "app right pane: mono geometry, semantic colors and stable disclosure" {
     _ = try t.settle(ctx, &app);
     try testing.expectEqualStrings("\told\n\tnew", t.clipboard_text());
     const frame = try ymui.renderer.run_frame(ctx, &t, &app);
-    const selection = comptime ymui.themes.hex("#291c28");
+    // Targino's Visual background (SH b023ad15, targino.nvim init.lua:77).
+    const selection = comptime ymui.themes.hex("#2d1524");
     try testing.expectEqual(selection, try surface_color(ctx, &frame, "diff_line_1"));
     try testing.expectEqual(selection, try surface_color(ctx, &frame, "diff_line_2"));
     const gutter = comptime ymui.themes.hex("#3c2e3c");
