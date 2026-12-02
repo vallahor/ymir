@@ -346,6 +346,8 @@ test "themes: Mocha diff lines are a light tint that keeps every syntax color re
     }
 }
 
+// no reference test: the chrome roles (title_bar, tab_bar, tab_active, tab_outline) are user
+// decisions (lessons 166 and 170, docs/lessons/decisions/), not reference behavior.
 test "themes: all presets supply chrome roles and contrast keeps unset edges and fills" {
     for (std.enums.values(themes.ThemeId)) |id| {
         const base = themes.theme(id);
