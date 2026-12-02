@@ -8,6 +8,7 @@ const T = std.testing;
 const gpa = T.allocator;
 const Testing = ymui.testing.Testing;
 const Icon = ymui.command.Icon;
+const worker_tabs = @import("worker_tabs.zig");
 
 /// The icons drawn inside the box of `tag`, in draw order; at most `out.len`.
 fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
@@ -126,4 +127,44 @@ test "worker tab rules: a plain worker has no role icon, a supervisor has the di
     try T.expectEqual(.corner_down_right, plain_row[0]);
     try T.expect(has(try icons_in(ctx, "child_0_1", &buffer), .diamond));
     try T.expect(has(try icons_in(ctx, "child_0_2", &buffer), .box));
+}
+
+// no reference test: the reference has no dock (git grep -n -i dock_open a0301b53d -- src/gui);
+//   a dock Worker panel with no active tab shows the first open tab, timeline included.
+test "worker tab rules: the dock Worker panel with no active tab draws the timeline" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    try app.set_current("root");
+    try T.expect(!app.load_workers(&.{.{ .session = "w_run", .state = "running" }}));
+    app.open_worker(0);
+    app.toggle_worker_tab_pin(0);
+    app.activate_worker_tab(null);
+    try T.expectEqual(1, app.worker_tab_count());
+    app.dock_open(.worker, app.dock.find(.views).leaf);
+    _ = try t.settle(ctx, &app);
+    var buffer: [worker_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+    const empty = app.worker_empty_text(&buffer);
+    try T.expect(empty.len > 0);
+    try T.expect(std.mem.find(u8, t.recorded(), empty) != null);
+}
+
+// no reference test: the reference has no dock (git grep -n -i dock_open a0301b53d -- src/gui);
+//   with no open worker tab, which is the normal state now, the panel says so.
+test "worker tab rules: the dock Worker panel with no open tab shows no worker" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    try app.set_current("root");
+    try T.expect(!app.load_workers(&.{.{ .session = "w_run", .state = "running" }}));
+    try T.expectEqual(0, app.worker_tab_count());
+    app.dock_open(.worker, app.dock.find(.views).leaf);
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "No worker open") != null);
 }

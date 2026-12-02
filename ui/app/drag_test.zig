@@ -53,6 +53,32 @@ test "popup drag: the worker strip reorders on release within the pinned group" 
     }
 }
 
+// no reference test: the user asked on 2026-12-02 that leaving an unpinned tab closes it, so
+//   this setup has no preview tab; the active tab follows its worker through the drag.
+test "popup drag: the active pinned tab keeps its worker when a drag moves it" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    try app.set_current("s_1");
+    for ([_][]const u8{ "alpha", "bravo", "charlie" }, 0..) |label, i| {
+        try app.workers.update(.{ .session = label, .state = "running" });
+        app.open_worker(@intCast(i));
+        app.toggle_worker_tab_pin(@intCast(i));
+    }
+    app.activate_worker_tab(1);
+    _ = try t.settle(ctx, &app);
+    try std.testing.expectEqual(1, app.active_worker_tab().?);
+    const from = try Testing.center_of(ctx, "worker_tab_0");
+    const to = try Testing.center_of(ctx, "worker_tab_2");
+    try gesture(&t, from, to);
+    _ = try t.settle(ctx, &app);
+    try std.testing.expectEqualStrings("bravo", app.worker_tab_id(0));
+    try std.testing.expectEqual(0, app.active_worker_tab().?);
+}
+
 test "popup drag: pixel splitters grow the sidebar and shrink the right pane" {
     var app: App = .init(gpa);
     defer app.deinit();
