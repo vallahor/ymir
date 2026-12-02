@@ -15,7 +15,7 @@ pub const GrammarLicense = struct {
 
 pub const AboutInfo = struct {
     exe_path: []const u8 = "",
-    version: []const u8 = "0.1.0",
+    version: []const u8 = @import("ymir_client").client.VERSION,
     state_dir: []const u8 = "",
     home_dir: []const u8 = "",
     grammars: []const GrammarLicense = &.{},
