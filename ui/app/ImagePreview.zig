@@ -60,13 +60,16 @@ pub fn draw_menu(preview: *ImagePreview, ctx: *ymui.Context) Error!void {
 }
 
 /// The queue keeps the editor's text and attachment IDs. Only the labels differ here.
+/// `piece` is the line of `whole` to draw: an image is "Image n", its number in the whole text.
 pub fn draw_queue(
     preview: *ImagePreview,
     ctx: *ymui.Context,
     images: *const Images,
-    text: []const u8,
+    whole: []const u8,
+    piece: ymui.text_wrap.Piece,
 ) Error!void {
     const mention = @import("mention.zig");
+    const text = whole[piece.start..piece.end];
     var from: u32 = 0;
     var copied: u32 = 0;
     for (0..text.len) |_| {
@@ -77,13 +80,30 @@ pub fn draw_queue(
             .key = .{ .number = copied },
             .wrap = .none,
         });
-        const id = try ymui.box_begin(ctx, @src(), .{
-            .key = .{ .number = chip.start },
-            .fill = .raised,
-        });
-        preview.add(id, image);
-        _ = try ymui.label(ctx, @src(), "Image", .{ .color = .accent, .wrap = .none });
-        ymui.box_end(ctx);
+        if (ctx.metrics.unit == .pixel) {
+            // reference: src/gui/app_queue.odin:481-519: a queued "[Image #n]" is the
+            // chip of a sent message.
+            const id = try ctx.make_id(@src(), .{ .number = chip.start });
+            preview.add(id, image);
+            const number = images.ordinal(whole[0 .. piece.start + chip.end], image) orelse 1;
+            const marker: Images.SentMarker = .{ .start = 0, .end = 0, .number = number };
+            var buffer: [9]u8 = undefined;
+            const name = marker.label(&buffer);
+            try Images.draw_chip(ctx, id, name, .{
+                .pitch = ctx.metrics.line,
+                .advance = Images.sent_advance(ctx.measure.?, ctx.metrics.density, name),
+                .ink = .strong,
+                .tag = "queue_image_chip",
+            });
+        } else {
+            const id = try ymui.box_begin(ctx, @src(), .{
+                .key = .{ .number = chip.start },
+                .fill = .raised,
+            });
+            preview.add(id, image);
+            _ = try ymui.label(ctx, @src(), "Image", .{ .color = .accent, .wrap = .none });
+            ymui.box_end(ctx);
+        }
         copied = chip.end;
     }
     if (copied < text.len) _ = try ymui.label(ctx, @src(), text[copied..], .{ .wrap = .none });

@@ -8,6 +8,7 @@ const link = @import("link.zig");
 const FakeHost = @import("link_test.zig").FakeHost;
 const wire = client_file.wire;
 const t = std.testing;
+const mention = @import("mention.zig");
 const gpa = t.allocator;
 const io = t.io;
 const Testing = ymui.testing.Testing;
@@ -290,6 +291,38 @@ test "queue controls: a folded long prompt keeps the bordered bubble" {
         bordered = std.mem.find(u8, line, "width=1,1,1,1") != null;
     }
     try t.expect(bordered);
+}
+
+// reference: src/gui/app_queue.odin:481-535 (a queued message: its image tokens are chips, in
+// a dashed, unfilled bubble: `paint.fill(..., {}, max(S, 1), edge, dash = 4 * S)`)
+test "queue controls: a queued image shows its chip in a dashed bubble" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    var buffer: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    const token = try s.app.composer.images.insert(gpa, &buffer, .{
+        .source = "dot.png",
+        .data = "\x89PNG\r\n\x1a\n",
+        .text = "",
+        .caret = 0,
+    });
+    var body: [256]u8 = undefined;
+    try s.enqueue(try std.mem.print(&body, "look at {s}please", .{token}));
+    try t.expect(s.ctx.find_tag("queue_image_chip") != null);
+    try t.expect(s.visible("\"Image 1\""));
+    try t.expect(!s.visible("dot.png"));
+    var lines = std.mem.splitScalar(u8, s.view.recorded(), '\n');
+    var dashed = false;
+    var filled = false;
+    while (lines.next()) |line| {
+        if (!std.mem.endsWith(u8, line, "tag=queue_bubble")) continue;
+        if (std.mem.startsWith(u8, line, "rectangle ")) filled = true;
+        if (std.mem.startsWith(u8, line, "border ")) {
+            dashed = std.mem.find(u8, line, " dash=4,4") != null;
+        }
+    }
+    try t.expect(dashed);
+    try t.expect(!filled);
 }
 
 fn bubble_box(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {
