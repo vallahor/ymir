@@ -1105,7 +1105,8 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
             },
             .limit => |lim| {
                 // Spec 3.8 #4: rate-limit / rejected quota stops the turn with product text
-                // (no retry and no account switch). Warnings surface as notice without stopping.
+                // (no retry and no account switch). Warnings surface as notice without stopping;
+                // normal allowed events stay silent (matches src/agent/claude.odin).
                 switch (lim.status) {
                     .rejected => {
                         const msg = if (lim.text.len > 0)
@@ -1115,7 +1116,8 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                         try self.push_failure_locked(msg);
                         emitted = true;
                     },
-                    .allowed_warning, .allowed, .other => {
+                    .allowed => {},
+                    .allowed_warning, .other => {
                         if (lim.text.len > 0) {
                             var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                             errdefer arena_state.deinit();
