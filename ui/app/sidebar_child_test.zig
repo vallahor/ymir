@@ -323,6 +323,8 @@ fn reply(comptime id: u32, comptime result: []const u8) []const u8 {
         ",\"result\":" ++ result ++ "}\n";
 }
 
+// reference: src/gui/app_sessions.odin:251 (show_open: the session shown until now goes on in
+// the background) and src/gui/app_sessions_test.odin:50: no unsubscribe on a switch.
 test "sidebar children: switch owners by run id and show resumed state from the socket" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = T.io;

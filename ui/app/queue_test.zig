@@ -868,6 +868,8 @@ test "queue controls: a parked resync blocks replay until the owner gets a full 
     });
 }
 
+// reference: src/gui/app_sessions.odin:251 (show_open: the session shown until now goes on in
+// the background) and src/gui/app_sessions_test.odin:50: no unsubscribe on a switch.
 test "queue controls: missing pending text after a resync is for review, not delivery" {
     var s: Screen = undefined;
     try s.init();
