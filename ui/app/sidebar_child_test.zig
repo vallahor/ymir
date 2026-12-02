@@ -351,7 +351,7 @@ test "sidebar children: switch owners by run id and show resumed state from the 
         reply(4, "{\"workers\":[" ++ vanished ++ "]}") ++
         reply(5, "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++ session ++
             ",\"workers\":[{\"session\":\"other\",\"state\":\"done\"}," ++ roster ++ "]}}") ++
-        reply(6, "{\"session\":" ++ session ++ "}") ++ reply(7, "{}"));
+        reply(6, "{\"session\":" ++ session ++ "}"));
     // The test peer serves only these calls; do not send a settings or grammar request.
     c.served = .empty;
     inline for (.{
@@ -390,8 +390,9 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     const present = "{\"session\":\"replacement\",\"state\":\"running\"}";
     const snapshot = "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++
         owner ++ ",\"workers\":[" ++ present ++ "]}}";
-    try w.interface.writeAll(comptime reply(8, snapshot) ++
-        reply(9, "{\"session\":" ++ owner ++ "}") ++ reply(10, "{}"));
+    // The session left stays subscribed in the background (F22): no unsubscribe.
+    try w.interface.writeAll(comptime reply(7, snapshot) ++
+        reply(8, "{\"session\":" ++ owner ++ "}"));
     try s.click("child_2_1");
     try link.perform(&s.app, &c, arena, project);
     try s.frame();

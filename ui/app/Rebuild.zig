@@ -53,6 +53,10 @@ note_bytes: [NOTE_BYTES_MAX]u8 = undefined,
 note_len: u16 = 0,
 /// When the note goes away; 0: it stays.
 until_ms: u64 = 0,
+/// The last failed build's output is in <state>/build.log.
+log_written: bool = false,
+/// A click on the note asked the loop to open the log.
+open_log_asked: bool = false,
 
 pub fn source(rebuild: *const Rebuild) []const u8 {
     return rebuild.source_bytes[0..rebuild.source_len];
@@ -87,6 +91,26 @@ pub fn start(rebuild: *Rebuild, composer: *Composer, now_ms: u64) void {
         .idle, .reload_asked => rebuild.step = .build_asked,
     }
     rebuild.note(composer, .info, TEXT_BUILDING, now_ms, 0);
+}
+
+/// ⌘R: the restart in place without a build (src/gui/app_rebuild.odin:85, dev_reload).
+/// `busy`: a session runs something, and the restart would kill it (:151, dev_exec).
+pub fn reload(rebuild: *Rebuild, composer: *Composer, busy: bool, now_ms: u64) void {
+    var buffer: [NOTE_BYTES_MAX]u8 = undefined;
+    const why = rebuild.blocked(&buffer);
+    if (why.len > 0) {
+        rebuild.note(composer, .info, why, now_ms, NOTE_MS);
+        return;
+    }
+    switch (rebuild.step) {
+        // A good build reloads when it ends.
+        .build_asked, .building => rebuild.note(composer, .info, TEXT_BUILDING, now_ms, 0),
+        .idle, .reload_asked => if (busy) {
+            rebuild.note(composer, .info, TEXT_BUSY, now_ms, NOTE_MS);
+        } else {
+            rebuild.step = .reload_asked;
+        },
+    }
 }
 
 /// The loop takes the build to start.
@@ -125,6 +149,7 @@ pub fn done(
         rebuild.note(composer, .info, TEXT_BUSY, now_ms, NOTE_MS);
         return;
     }
+    rebuild.log_written = false;
     rebuild.step = .reload_asked;
 }
 
@@ -140,6 +165,32 @@ pub fn reload_failed(rebuild: *Rebuild, composer: *Composer, why: []const u8, no
     var buffer: [NOTE_BYTES_MAX]u8 = undefined;
     const text = std.mem.print(&buffer, TEXT_EXEC_FAILED, .{why}) catch buffer[0..];
     rebuild.note(composer, .failure, text, now_ms, 0);
+}
+
+/// The loop wrote the failed build's output to <state>/build.log, or could not
+/// (src/gui/app_rebuild.odin:132): only a written log is linked.
+pub fn set_log(rebuild: *Rebuild, written: bool) void {
+    rebuild.log_written = written;
+}
+
+/// A click on the note opens the log: it is a failure note that is still shown, and the log
+/// was written (src/gui/app_statusrow.odin:145).
+pub fn log_link(rebuild: *const Rebuild, composer: *const Composer) bool {
+    if (!rebuild.log_written) return false;
+    if (composer.notice_level != .failure) return false;
+    return std.mem.eql(u8, composer.notice(), rebuild.note_bytes[0..rebuild.note_len]);
+}
+
+/// A click on the error note (src/gui/app_rebuild.odin:178, dev_open_log).
+pub fn open_log(rebuild: *Rebuild) void {
+    assert(rebuild.log_written);
+    rebuild.open_log_asked = true;
+}
+
+/// The loop takes the open of <state>/build.log.
+pub fn take_open_log(rebuild: *Rebuild) bool {
+    defer rebuild.open_log_asked = false;
+    return rebuild.open_log_asked;
 }
 
 /// Drops an expired note (src/gui/app_rebuild.odin:194, dev_note_tick). Returns when the

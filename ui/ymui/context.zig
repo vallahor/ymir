@@ -157,6 +157,8 @@ pub const Input = struct {
     support_hover: bool = false,
     /// The renderer's clock, for `wake_at`.
     now_ms: u64 = 0,
+    /// The width at the left of the top strip that the window's own buttons take (macOS).
+    title_inset: f32 = 0,
 };
 
 pub const Error = error{
@@ -273,6 +275,11 @@ pub const Context = struct {
     /// The generation of the measures in Clay's text cache.
     measure_generation: u32 = 0,
     now_ms: u64 = 0,
+    /// The width at the left of the top strip that the window's own buttons take (`Input`).
+    title_inset: f32 = 0,
+    /// The elements whose boxes drag the window; `end` puts their boxes in `Extras.drag`.
+    drag_ids: [command.WindowDrag.rects_max]Id = undefined,
+    drag_id_count: u8 = 0,
     in_frame: bool = false,
     frame_index: u64 = 0,
 
@@ -619,6 +626,15 @@ pub const Context = struct {
     /// The window title of this frame (`Extras.title`): a renderer shows it when it changes.
     pub fn set_title(ctx: *Context, bytes: []const u8) Error!void {
         ctx.extras.title = try ctx.add_text(bytes);
+    }
+
+    /// An element whose box drags the window: `end` puts the box of this frame's layout in
+    /// `Extras.drag`.
+    pub fn window_drag(ctx: *Context, id: Id) void {
+        assert(ctx.in_frame);
+        assert(ctx.drag_id_count < ctx.drag_ids.len);
+        ctx.drag_ids[ctx.drag_id_count] = id;
+        ctx.drag_id_count += 1;
     }
 
     /// The caret of the focused input, with its box relative to the box of `owner`: the end of
@@ -1059,6 +1075,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.build_zones.len = 0;
     ctx.build_zones.dropped = 0;
     ctx.extras = .{};
+    ctx.drag_id_count = 0;
     ctx.scroll_viewport = null;
     ctx.caret_owner = .none;
     ctx.refresh_source = null;
@@ -1121,6 +1138,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.tooltip_request = null;
     ctx.measure = input.measure;
     ctx.now_ms = input.now_ms;
+    ctx.title_inset = input.title_inset;
     ctx.in_frame = true;
     clay.Clay_SetCurrentContext(ctx.clay_context);
     clay.Clay_SetLayoutDimensions(.{ .width = input.metrics.size.width, .height = input.metrics.size.height });
@@ -1223,6 +1241,9 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         }
     }
     try view.finish_frame(ctx);
+    for (ctx.drag_ids[0..ctx.drag_id_count]) |id| {
+        if (ctx.box_of(id)) |box| ctx.extras.drag.add(box);
+    }
     // Pair the final command stream, including expanded views. Snapshots keep no frame links.
     if (ctx.metrics.unit == .pixel) pair_surfaces(
         ctx.commands.items,

@@ -29,6 +29,7 @@ const ShadowPainter = @import("shadow_painter.zig");
 const settings = @import("settings.zig");
 const pacing = @import("pacing.zig");
 const host_pipe = @import("ymir_client").host_pipe;
+const titlebar = @import("titlebar.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -166,6 +167,11 @@ pub const Renderer = struct {
     last_present_ms: ?u64 = null,
     expose_pending: bool = false,
     wait_events: u32 = 0,
+    /// The content is under a transparent title bar (`titlebar.zig`). SDL's hit test then
+    /// keeps a pointer to this renderer, which stays in place from `init` to `deinit`.
+    unified_title: bool = false,
+    /// The window drag rectangles of the last frame, for the hit test.
+    drag: ymui.command.WindowDrag = .{},
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -277,9 +283,54 @@ pub const Renderer = struct {
         };
         r.take_scale();
         r.measure_state = .of(&r.fonts, r.scale);
+        if (options.target == .window and options.display.unified_title and
+            titlebar.unify(window))
+        {
+            if (c.SDL_SetWindowHitTest(window, drag_hit, r)) {
+                r.unified_title = true;
+            } else log.info("SDL_SetWindowHitTest: {s}", .{std.mem.span(c.SDL_GetError())});
+        }
+    }
+
+    /// SDL's hit test: a press on a drag rectangle of the last frame moves the window. SDL
+    /// passes window points, the layout unit.
+    fn drag_hit(
+        _: ?*c.SDL_Window,
+        point: [*c]const c.SDL_Point,
+        data: ?*anyopaque,
+    ) callconv(.c) c.SDL_HitTestResult {
+        const r: *const Renderer = @ptrCast(@alignCast(data orelse return c.SDL_HITTEST_NORMAL));
+        if (!r.unified_title or r.fullscreen()) return c.SDL_HITTEST_NORMAL;
+        const at: ymui.metrics.Point = .{
+            .x = @floatFromInt(point.*.x),
+            .y = @floatFromInt(point.*.y),
+        };
+        return if (r.drag.contains(at)) c.SDL_HITTEST_DRAGGABLE else c.SDL_HITTEST_NORMAL;
+    }
+
+    fn fullscreen(r: *const Renderer) bool {
+        return c.SDL_GetWindowFlags(r.window) & c.SDL_WINDOW_FULLSCREEN != 0;
+    }
+
+    /// The width at the left of the title strip that the window buttons take, in layout units;
+    /// 0 without a unified title bar or in fullscreen.
+    pub fn title_inset(r: *const Renderer) f32 {
+        if (!r.unified_title or r.fullscreen()) return 0;
+        const end = titlebar.lights_end(r.window);
+        if (end <= 0) return 0;
+        return end + titlebar.LIGHTS_MARGIN;
+    }
+
+    pub fn drag_set(r: *Renderer, drag: ymui.command.WindowDrag) void {
+        r.drag = drag;
     }
 
     pub fn deinit(r: *Renderer) void {
+        if (r.unified_title) {
+            titlebar.stop();
+            if (!c.SDL_SetWindowHitTest(r.window, null, null))
+                log.info("SDL_SetWindowHitTest: {s}", .{std.mem.span(c.SDL_GetError())});
+        }
         if (r.watch) |watch| {
             watch.stop();
             r.gpa.destroy(watch);
@@ -1607,6 +1658,64 @@ extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 /// The frame loop of a screen: draw, wait, and draw again only when an event came or a timer
 /// is due. It runs until the window closes, or for `frames_max` frames (a smoke run). A
 /// `report` gets the time, the draws and the atlas use of each frame (`--metrics`).
+/// Live resize: while the user drags a window edge, AppKit runs its own loop inside SDL's event
+/// pump, so `Renderer.wait` returns only when the mouse goes up and the window shows the old
+/// frame stretched. SDL calls event watches from inside that loop and marks those exposes with
+/// data1 = 1 (SDL_events.h, SDL_EVENT_WINDOW_EXPOSED); the watch draws a frame at the new size
+/// there (src/gui/app_live_resize.odin:6). It is registered only for the time of one `wait`.
+pub fn LiveResize(comptime Screen: type) type {
+    return struct {
+        const Live = @This();
+
+        renderer: *Renderer,
+        ctx: *ymui.Context,
+        screen: *Screen,
+        /// True while the watch draws: no frame starts inside that frame.
+        drawing: bool = false,
+
+        pub fn filter(_: *const Live) c.SDL_EventFilter {
+            return &watch;
+        }
+
+        /// `Renderer.wait` with the watch registered.
+        pub fn wait(live: *Live, timeout_ms: ?u32, handles: []const u32) WaitError!Wake {
+            return live.wait_with(timeout_ms, handles, &.{});
+        }
+
+        /// `Renderer.wait_with` with the watch registered.
+        pub fn wait_with(
+            live: *Live,
+            timeout_ms: ?u32,
+            handles: []const u32,
+            others: []const ?*Renderer,
+        ) WaitError!Wake {
+            const added = c.SDL_AddEventWatch(live.filter(), live);
+            if (!added) log.warn("live resize watch: {s}", .{std.mem.span(c.SDL_GetError())});
+            defer if (added) c.SDL_RemoveEventWatch(live.filter(), live);
+            return live.renderer.wait_with(timeout_ms, handles, others);
+        }
+
+        fn watch(userdata: ?*anyopaque, event: [*c]c.SDL_Event) callconv(.c) bool {
+            const live: *Live = @ptrCast(@alignCast(userdata orelse return true));
+            if (event.*.type != c.SDL_EVENT_WINDOW_EXPOSED) return true;
+            if (event.*.window.data1 != 1 or live.drawing) return true;
+            const r = live.renderer;
+            if (event.*.window.windowID != c.SDL_GetWindowID(r.window)) return true;
+            live.drawing = true;
+            defer live.drawing = false;
+            r.take_scale();
+            r.append_size() catch |err| {
+                log.warn("live resize: {t}", .{err});
+                return true;
+            };
+            _ = r.draw(live.ctx, live.screen, null, .input) catch |err| {
+                log.warn("live resize frame: {t}", .{err});
+            };
+            return true;
+        }
+    };
+}
+
 pub fn run(
     r: *Renderer,
     ctx: *ymui.Context,

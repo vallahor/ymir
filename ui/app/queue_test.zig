@@ -114,7 +114,7 @@ const Screen = struct {
         try s.frame();
     }
 
-    // B has no pending work, so open reads A and drops B's subscription.
+    // Open reads A; B goes on in the background and keeps its subscription (F22).
     fn reopen_a(s: *Screen, items: []const u8) !void {
         // This peer implements the snapshot and session read, not the optional listings.
         s.client.served.remove(.@"queue/list");
@@ -129,7 +129,6 @@ const Screen = struct {
             "]}}",
         }));
         try s.reply(1, "\"result\":{\"session\":" ++ session ++ "}");
-        try s.reply(2, "\"result\":{}");
         try link.open(&s.app, &s.client, s.arena.allocator(), "s_1");
         // This peer has no Diff service: skip the vcs/diff load that an open asks for.
         s.app.diff_pending = false;
@@ -329,10 +328,11 @@ test "popup registry: a queue edit turns the session shortcuts off until it ends
     try t.expect(s.app.composer.editing != .none);
     const left = s.app.panels.shown(.left);
     const right = s.app.panels.shown(.right);
-    for ([_]u21{ 'b', 'd' }) |letter| {
+    for ([_]u21{ 'b', 'd', 'f' }) |letter| {
         try s.view.push(.{ .key = .{ .code = .codepoint, .codepoint = letter, .mods = command } });
         try s.dispatch();
     }
+    try t.expect(!s.app.view.find.shown);
     try s.view.push(.{ .key = .{ .code = .escape, .mods = .{ .shift = true } } });
     try s.dispatch();
     try t.expectEqual(left, s.app.panels.shown(.left));
@@ -344,6 +344,9 @@ test "popup registry: a queue edit turns the session shortcuts off until it ends
     try s.view.push(.{ .key = .{ .code = .codepoint, .codepoint = 'd', .mods = command } });
     try s.dispatch();
     try t.expectEqual(!right, s.app.panels.shown(.right));
+    try s.view.push(.{ .key = .{ .code = .codepoint, .codepoint = 'f', .mods = command } });
+    try s.dispatch();
+    try t.expect(s.app.view.find.shown);
     try s.requests(&.{});
 }
 
@@ -732,7 +735,6 @@ test "queue controls: the reopened shell owner advances only after its command c
     try s.requests(&.{
         &.{"session/subscribe"},
         &.{"session/read"},
-        &.{"session/unsubscribe"},
         &.{ "turn/start", "s_1", "after command" },
     });
 }
@@ -862,7 +864,6 @@ test "queue controls: a parked resync blocks replay until the owner gets a full 
         &.{"session/subscribe"},
         &.{"session/subscribe"},
         &.{"session/read"},
-        &.{ "session/unsubscribe", "s_2" },
         &.{ "turn/start", "s_1", "from A" },
     });
 }
@@ -887,7 +888,7 @@ test "queue controls: missing pending text after a resync is for review, not del
     try t.expectEqualStrings("local", q.text(0));
     try t.expectEqualStrings("", s.app.composer.text());
     try t.expect(s.visible("Review last known text"));
-    try s.requests(&.{ &.{"session/subscribe"}, &.{"session/read"}, &.{"session/unsubscribe"} });
+    try s.requests(&.{ &.{"session/subscribe"}, &.{"session/read"} });
 }
 
 /// Second socket, after the runner exited during the disconnect. Replay has no exit event.
