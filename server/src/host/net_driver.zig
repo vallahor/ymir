@@ -119,8 +119,13 @@ pub const Driver = struct {
     /// Single-flight guard per net run ID: prevents re-entrant double-driving of the same run.
     in_flight: std.StringHashMapUnmanaged(void) = .empty,
     /// Last run `seq` dispatched to `drive_runner`, preventing duplicate host/net.drive notes.
-    dispatched_seq: std.StringHashMapUnmanaged(i64) = .empty,
+    dispatched_seq: std.StringHashMapUnmanaged(Dispatched) = .empty,
     stopped: bool = false,
+
+    const Dispatched = struct {
+        seq: i64,
+        owner: []u8,
+    };
 
     pub fn init(
         gpa: Allocator,
@@ -152,8 +157,11 @@ pub const Driver = struct {
         var keys = self.in_flight.keyIterator();
         while (keys.next()) |key| self.gpa.free(key.*);
         self.in_flight.deinit(self.gpa);
-        var dkeys = self.dispatched_seq.keyIterator();
-        while (dkeys.next()) |key| self.gpa.free(key.*);
+        var dit = self.dispatched_seq.iterator();
+        while (dit.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.owner);
+        }
         self.dispatched_seq.deinit(self.gpa);
     }
 
@@ -595,22 +603,58 @@ pub const Driver = struct {
     ) void {
         const sink = self.drive_runner orelse return;
         if (self.dispatched_seq.get(run_id)) |last| {
-            if (last == seq) return;
+            if (last.seq == seq) return;
         }
         if (!sink.drive(project_index, owner, run_id)) return;
         if (self.dispatched_seq.getPtr(run_id)) |ptr| {
-            ptr.* = seq;
+            ptr.seq = seq;
+            if (!std.mem.eql(u8, ptr.owner, owner)) {
+                const owned = self.gpa.dupe(u8, owner) catch return;
+                self.gpa.free(ptr.owner);
+                ptr.owner = owned;
+            }
             return;
         }
         const key = self.gpa.dupe(u8, run_id) catch return;
-        self.dispatched_seq.put(self.gpa, key, seq) catch {
+        const owned_owner = self.gpa.dupe(u8, owner) catch {
             self.gpa.free(key);
+            return;
+        };
+        self.dispatched_seq.put(self.gpa, key, .{ .seq = seq, .owner = owned_owner }) catch {
+            self.gpa.free(key);
+            self.gpa.free(owned_owner);
         };
     }
 
     fn clear_dispatched(self: *Driver, run_id: []const u8) void {
         if (self.dispatched_seq.fetchRemove(run_id)) |kv| {
             self.gpa.free(kv.key);
+            self.gpa.free(kv.value.owner);
+        }
+    }
+
+    /// Clears recorded `dispatched_seq` entries belonging to `session` so a runner that just
+    /// finished a turn or restarted receives open runner-scoped ops again.
+    pub fn clear_owner_dispatched(self: *Driver, session: []const u8) void {
+        if (session.len == 0) return;
+        const max_steps = self.dispatched_seq.count();
+        var step: usize = 0;
+        while (step < max_steps) : (step += 1) {
+            var matched: ?[]const u8 = null;
+            var it = self.dispatched_seq.iterator();
+            while (it.next()) |entry| {
+                const raw_owner = entry.value_ptr.owner;
+                const owner_session = if (std.mem.startsWith(u8, raw_owner, "sup:"))
+                    raw_owner[4..]
+                else
+                    raw_owner;
+                if (std.mem.eql(u8, owner_session, session)) {
+                    matched = entry.key_ptr.*;
+                    break;
+                }
+            }
+            const key = matched orelse break;
+            self.clear_dispatched(key);
         }
     }
 };
@@ -642,6 +686,15 @@ pub fn on_worker_terminal(h: *Host, project_index: u32) void {
 }
 
 pub fn on_poke(h: *Host) void {
+    drive_host(h, false);
+}
+
+/// Clears any pending dispatch record for `session` and drives open nets now that the runner is
+/// ready or its turn has completed.
+pub fn on_runner_idle(h: *Host, session: []const u8) void {
+    const driver = if (h.net_driver) |*d| d else return;
+    if (h.stopping or driver.stopped) return;
+    driver.clear_owner_dispatched(session);
     drive_host(h, false);
 }
 
@@ -738,7 +791,7 @@ fn host_drive_runner(
     const session = if (std.mem.startsWith(u8, owner, "sup:")) owner[4..] else owner;
     if (session.len == 0) return false;
     for (h.runners, 0..) |entry, slot| {
-        if (entry.state != .live or !entry.ready) continue;
+        if (entry.state != .live or !entry.ready or entry.turn_open) continue;
         if (entry.project != project_index) continue;
         if (std.mem.eql(u8, entry.session, session)) {
             return host.runners.send_net_drive(h, @intCast(slot), run_id);

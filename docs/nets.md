@@ -515,10 +515,12 @@ server emits `x-ymir/net.updated` (with `kind` set to the event kind: `started`,
 `settled`, `failed`, `edited`, `paused`, `resumed`, `stopped`, `ended`, or `checkpoint`) and serves
 `x-ymir/net/list`, `x-ymir/net/get`, `x-ymir/net/edit`, and `x-ymir/net/control` (see
 [wire.md](wire.md)). Host `NetDriver` (`server/src/host/net_driver.zig`) drives timers, worker
-completions, `wait`, and `msg` on the host loop, broadcasts `x-ymir/net.updated` to subscribed
-clients of the project, and dispatches open `bash` and `check` operations to the owning idle
-session runner via `host/net.drive` so every effect runs through that session's policy, sandbox,
-and tool catalog.
+completions, `wait`, and `msg` on the host loop, broadcasts `x-ymir/net.updated` (once per
+subscription) to subscribed clients of the project, and dispatches open `bash` and `check`
+operations to the owning idle session runner via `host/net.drive` so every effect runs through
+that session's policy, sandbox, and tool catalog without blocking the runner loop. When driving a
+run, the runner also starts open `worker` operations that have not started yet. In a background
+drive, a policy `ask` decision currently settles the operation as `refused`.
 
 ### Recovery
 

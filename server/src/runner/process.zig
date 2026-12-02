@@ -1688,8 +1688,9 @@ pub fn run(
         var timeout: ?u64 = if (runner.wants_step())
             0
         else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
-        // A user's shell line streams its output: poll it.
-        if (runner.command_runs()) timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
+        // A user's shell line or background net drive job runs: poll it.
+        if (runner.command_runs() or runner.net_drive_runs())
+            timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         if (waits) |service| if (service.has_saved_wait()) {
             timeout = @min(timeout orelse AGENT_POLL_NS, AGENT_POLL_NS);
         };
@@ -1719,6 +1720,10 @@ pub fn run(
             else => {},
         };
         runner.command_poll() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
+        runner.net_drive_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
