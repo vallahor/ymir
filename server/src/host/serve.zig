@@ -10,6 +10,7 @@ const host = @import("host.zig");
 const trust = @import("../settings/trust.zig");
 const runners = @import("runners.zig");
 const paths = @import("../platform/paths.zig");
+const runner_module = @import("../runner/runner.zig");
 const project = @import("../platform/project.zig");
 const lifeline = @import("../platform/lifeline.zig");
 const spill = @import("../harness/spill.zig");
@@ -221,12 +222,14 @@ pub fn run(
     var env: std.ArrayList([]const u8) = .empty;
     var iterator = init.environ_map.iterator();
     while (iterator.next()) |entry| {
-        if (env.items.len >= ENV_MAX - 2) break;
+        if (env.items.len >= ENV_MAX - 3) break;
         if (std.mem.eql(u8, entry.key_ptr.*, lifeline.OWNER_ENV)) continue;
         if (std.mem.eql(u8, entry.key_ptr.*, host.records.groups.ENV)) continue;
         try env.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
     }
     try env.append(arena, try arena.print("{s}={s}", .{ host.records.groups.ENV, records_dir }));
+    if (try state_db_entry(arena, init.environ_map, layout.root)) |entry|
+        try env.append(arena, entry);
     if (lifeline.self(io)) |me| {
         var ident_buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
         try env.append(arena, try arena.print(
@@ -311,6 +314,36 @@ test "host serve: a bench variable at the start gives one warning line; none giv
     const line = BENCH_HEAD ++ " YMIR_TOOLS=codemode, CTX_AT=24?000, YMIR_RUN_STATS=/w/" ++
         kept ++ BENCH_TAIL;
     try testing.expectEqualStrings(line, out.written());
+}
+
+/// The YMIR_STATE_DB entry of the runners and workers the host starts: none when the host got
+/// one (it passes on), else `{"db":"<state>/ymir.db"}`, the form the reference app gives its
+/// sessions (src/gui/app_context_settings.odin:22). A runner without it refuses a global
+/// settings/write; the global file stays the state layout's settings.json.
+fn state_db_entry(
+    arena: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    state_root: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    if (environ.get(paths.STATE_DB_ENV)) |value| if (value.len > 0) return null;
+    const db = try std.fs.path.join(arena, &.{ state_root, "ymir.db" });
+    return try arena.print("{s}={{\"db\":{f}}}", .{ paths.STATE_DB_ENV, std.json.fmt(db, .{}) });
+}
+
+// no reference test: git grep -n YMIR_STATE_DB a0301b53d -- src/host (none: the reference
+// host passes on its own env; the value form is src/gui/app_context_settings.odin:22)
+test "host serve: runners get YMIR_STATE_DB beside the state folder unless the host has one" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const made = (try state_db_entry(arena, &env, "/s/\"q\"")).?;
+    try testing.expectEqualStrings("YMIR_STATE_DB={\"db\":\"/s/\\\"q\\\"/ymir.db\"}", made);
+    try testing.expect(try runner_module.names_state_db(arena, made["YMIR_STATE_DB=".len..]));
+    try env.put("YMIR_STATE_DB", "{\"db\":\"/app/ymir.db\"}");
+    try testing.expectEqual(null, try state_db_entry(arena, &env, "/s"));
 }
 
 test "host flags: parse names its error set" {

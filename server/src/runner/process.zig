@@ -1473,6 +1473,12 @@ pub fn run(
         .highlighter = &highlighter,
         .grammars = &session_catalog.store,
         .state_root = layout.root,
+        .state_db_named = try Runner.names_state_db(arena, state_db: {
+            // YMIR_VAULT: its old name (src/runner/settings.odin:57).
+            const value = init.environ_map.get(paths.STATE_DB_ENV) orelse "";
+            if (value.len > 0) break :state_db value;
+            break :state_db init.environ_map.get("YMIR_VAULT") orelse "";
+        }),
         .approvals = gate.approval_server(),
         .invocation_root = if (decided.given and workspace_trust.trusted)
             workspace_trust.root

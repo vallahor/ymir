@@ -333,8 +333,8 @@ test "plan view: opens from add-view menu, renders empty and populated states, c
     try s.click_tag("center_plus");
     try testing.expect(s.ctx.find_tag("view_plan") != null);
     try s.click_tag("view_plan");
-    try testing.expect(s.app.panels.shown(.right));
-    try testing.expectEqual(diff_view.Surface.plan, s.app.diff.surface);
+    try testing.expect(s.app.dock.contains(.plan));
+    try testing.expectEqual(.plan, s.app.dock.leaf(s.app.dock.find(.plan).leaf).?.shown());
     try testing.expect(s.ctx.find_tag("plan_empty") != null);
     try testing.expectEqual(app_file.Intent.read_plan, s.app.take_intent());
 
@@ -395,9 +395,9 @@ test "plan view: opens from add-view menu, renders empty and populated states, c
     try testing.expectEqual(app_file.Intent.read_plan, s.app.take_intent());
 
     // Shortcut 'P' in add-view menu also selects Plan view.
-    s.app.diff.surface = .diff;
+    s.app.dock.show(.chat);
     try s.draw();
     try s.click_tag("center_plus");
     try s.char_key('p');
-    try testing.expectEqual(diff_view.Surface.plan, s.app.diff.surface);
+    try testing.expectEqual(.plan, s.app.dock.leaf(s.app.dock.find(.plan).leaf).?.shown());
 }

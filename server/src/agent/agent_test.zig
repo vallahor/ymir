@@ -2246,7 +2246,9 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
     try testing.expectEqual(@as(i64, 0), stats.unknown);
     const estimated = (100.0 * 3.0 + 12.0 * 15.0) / 1_000_000.0;
     try testing.expectApproxEqAbs(estimated, stats.estimated, 1e-12);
-    try testing.expectApproxEqAbs(0.25 + estimated, stats.cost, 1e-12);
+    // The cost is the provider's only: an estimate stays in the accounting.
+    // reference: src/agent_core/native_fixture_test.odin:363
+    try testing.expectApproxEqAbs(0.25, stats.cost, 1e-12);
     try testing.expectEqual(@as(?i64, 11), stats.context_tokens);
     try h.finish();
 
@@ -3384,10 +3386,29 @@ const PingStats = struct {
     errors: i64,
     input: i64,
     requests: i64,
+    /// run_stats `pingCost` and `cost`, and the session's cost.
+    ping_cost: f64,
+    cost: f64,
+    session_cost: f64,
 };
 
 /// The run_stats line of a turn with one tool round whose tool spends it as `round` says.
-fn ping_turn(round: PingRound, bodies: *std.ArrayList([]u8)) !PingStats {
+fn ping_turn(round: PingRound, bodies: *std.ArrayList([]u8), priced: bool) !PingStats {
+    // `priced`: model_price has a price of every token the calls and the ping report.
+    var home = try ymir_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+    try prices.put_manual(db, testing.allocator, .{
+        .provider = "fake",
+        .model = "m",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3," ++
+            "\"cache_write\":3.75}}",
+    });
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -3412,6 +3433,7 @@ fn ping_turn(round: PingRound, bodies: *std.ArrayList([]u8)) !PingStats {
     try h.start(replies, true);
     defer h.close();
     h.native.keepwarm.ttl_ms = PING_TTL_MS;
+    if (priced) h.native.config.pricer = db_pricer.pricer();
     h.native.config.run_stats = try arena.print("{s}/run_stats.jsonl", .{folder});
     var t: TestTools = .{ .ping_round = .{ .harness = &h, .round = round } };
     defer t.runs.deinit(testing.allocator);
@@ -3443,16 +3465,36 @@ fn ping_turn(round: PingRound, bodies: *std.ArrayList([]u8)) !PingStats {
         .errors = run.get("pingErrors").?.integer,
         .input = run.get("pingInput").?.integer,
         .requests = run.get("requests").?.integer,
+        .ping_cost = run.get("pingCost").?.float,
+        .cost = run.get("cost").?.float,
+        .session_cost = totals.cost,
     };
 }
 
+// A ping and the turn's calls report no cost: model_price estimates them, and the estimates
+// stay out of the session's cost and of run_stats' cost and pingCost.
+// reference: src/agent_core/keepwarm.odin:155-162 (k.usage.cost: the reported cost only)
+test "agent core: priced pings and calls with no reported cost add nothing to the cost" {
+    var bodies: std.ArrayList([]u8) = .empty;
+    defer {
+        for (bodies.items) |body| testing.allocator.free(body);
+        bodies.deinit(testing.allocator);
+    }
+    const run = try ping_turn(.ping, &bodies, true);
+    try testing.expectEqual(@as(i64, 1), run.pings);
+    try testing.expectEqual(0, run.ping_cost);
+    try testing.expectEqual(0, run.cost);
+    try testing.expectEqual(0, run.session_cost);
+}
+
+// reference: src/agent_core/keepwarm_test.odin:151
 test "agent core: a long tool round pings the kept request; run and session stats count it" {
     var bodies: std.ArrayList([]u8) = .empty;
     defer {
         for (bodies.items) |body| testing.allocator.free(body);
         bodies.deinit(testing.allocator);
     }
-    const run = try ping_turn(.ping, &bodies);
+    const run = try ping_turn(.ping, &bodies, false);
     try testing.expectEqual(@as(i64, 1), run.pings);
     try testing.expectEqual(@as(i64, 20_000), run.read);
     try testing.expectEqual(@as(i64, 0), run.write);
@@ -3475,25 +3517,27 @@ test "agent core: a long tool round pings the kept request; run and session stat
     try testing.expectEqualStrings(bodies.items[0], as_sent);
 }
 
+// reference: src/agent_core/keepwarm_test.odin:244
 test "agent core: no ping while an approval waits in the round" {
     var bodies: std.ArrayList([]u8) = .empty;
     defer {
         for (bodies.items) |body| testing.allocator.free(body);
         bodies.deinit(testing.allocator);
     }
-    const run = try ping_turn(.approval, &bodies);
+    const run = try ping_turn(.approval, &bodies, false);
     try testing.expectEqual(@as(i64, 0), run.pings);
     try testing.expectEqual(@as(i64, 0), run.errors);
     try testing.expectEqual(@as(usize, 2), bodies.items.len);
 }
 
+// reference: src/agent_core/keepwarm_test.odin:375
 test "agent core: no ping in a round that calls wait" {
     var bodies: std.ArrayList([]u8) = .empty;
     defer {
         for (bodies.items) |body| testing.allocator.free(body);
         bodies.deinit(testing.allocator);
     }
-    const run = try ping_turn(.wait, &bodies);
+    const run = try ping_turn(.wait, &bodies, false);
     try testing.expectEqual(@as(i64, 0), run.pings);
     try testing.expectEqual(@as(i64, 0), run.errors);
     try testing.expectEqual(@as(usize, 2), bodies.items.len);
@@ -8776,7 +8820,10 @@ test "runner restart restores saved answer usage for session stats and read" {
     try testing.expectEqual(7, before.cache_read);
     try testing.expectEqual(0, before.cache_write);
     try testing.expectEqual(@as(?i64, 32), before.context_tokens);
-    try testing.expectEqual(0.375, before.cost);
+    // The reported cost only; the 0.125 estimate stays in the accounting (decision
+    // sv-session-settings-reference-for-max-global-write-and-cost-z).
+    // reference: src/agent_core/native_fixture_test.odin:363
+    try testing.expectEqual(0.25, before.cost);
     const cost = before.cost_accounting orelse return error.MissingCostAccounting;
     try testing.expectEqual(0.25, cost.reported);
     try testing.expectEqual(0.125, cost.estimated);

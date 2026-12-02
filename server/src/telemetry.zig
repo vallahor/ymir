@@ -306,8 +306,8 @@ pub const RunStats = struct {
                 stats.cost_reported += value;
                 stats.known += 1;
             },
+            // `cost` is the reported cost only (src/agent_core/stats.odin:54).
             .estimated => |value| {
-                stats.cost += value;
                 stats.cost_estimated += value;
                 stats.estimates += 1;
             },

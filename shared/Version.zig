@@ -163,14 +163,10 @@ pub fn order(a: Version, b: Version) std.math.Order {
 }
 
 /// Whether a build of `current` takes the release `latest` (update --check and --install): the
-/// release is later, and a stable build takes only a stable release. A nightly build takes
-/// either channel.
+/// release is later, and of the build's own channel: stable takes stable, nightly takes nightly
+/// (decision update-channels-stay-separate).
 pub fn offers(current: Version, latest: Version) bool {
-    const channel_ok = switch (current.channel) {
-        .nightly => true,
-        .stable => latest.channel == .stable,
-    };
-    return channel_ok and latest.order(current) == .gt;
+    return latest.channel == current.channel and latest.order(current) == .gt;
 }
 
 /// The week day of a day of the year, 0 to 6, with WEEK_START as 0.
@@ -366,8 +362,8 @@ test "version: every day of 2023 to 2028 and 2040 has its own text, in date orde
 }
 
 // no reference test: git grep -n version a0301b53d -- src (the reference uses a different scheme;
-// user decision lesson 150)
-test "version: a stable build takes only a later stable release, a nightly build either" {
+// user decisions lesson 150 and update-channels-stay-separate)
+test "version: a build takes only a later release of its own channel" {
     const stable = try parse("2026.w49.d3.a1-stable");
     const later_stable = try parse("2026.w49.d4.a1-stable");
     const later_nightly = try parse("2026.w49.d4.a1-nightly");
@@ -375,7 +371,7 @@ test "version: a stable build takes only a later stable release, a nightly build
     try testing.expect(stable.offers(later_stable));
     try testing.expect(!stable.offers(later_nightly));
     try testing.expect(nightly.offers(later_nightly));
-    try testing.expect(nightly.offers(later_stable));
+    try testing.expect(!nightly.offers(later_stable));
     try testing.expect(!later_stable.offers(stable));
     try testing.expect(!stable.offers(stable));
 }
