@@ -196,6 +196,28 @@ test "sidebar worker tree: a default worker row is arrow, name, then status and 
     try T.expect(counts.y > title.y);
 }
 
+// reference: src/gui/app_ctxmenu.odin:150 (Resume row for a paused worker), :292 (case 104).
+// no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d
+//   -- 'src/gui/*_test.odin'
+test "sidebar worker menu: Resume shows for a paused worker and asks workers/resume" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try s.open_menu("child_0_0");
+    try T.expect(s.shown("target_menu"));
+    try T.expect(!s.shown("target_resume"));
+    s.app.side.target_menu.clear();
+    try s.app.workers.update(.{ .session = "child", .state = "running", .paused = true });
+    try s.frame();
+    try s.open_menu("child_0_0");
+    try T.expect(s.shown("target_resume"));
+    _ = try s.text_box("target_resume", "Resume");
+    try s.click("target_resume");
+    try T.expect(!s.shown("target_menu"));
+    try T.expectEqual(.worker_resume, std.meta.activeTag(s.app.take_intent()));
+    try T.expectEqualStrings("child", s.app.pending_resume.?.get());
+}
+
 // reference: src/gui/app_sidebar_card.odin:20-55 (worker_card_view), :152-213 (side_card)
 test "sidebar worker card: hover shows the card beside the row, line by line" {
     var s = try Screen.init();

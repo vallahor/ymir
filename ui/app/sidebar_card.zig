@@ -36,8 +36,9 @@ pub const IDENTITY_BYTES_MAX = app_file.TITLE_BYTES_MAX + " · ".len +
     app_file.SESSION_ID_BYTES_MAX;
 /// Status line with optional warning prefix, cleanup note and " · 5m ago".
 pub const METADATA_BYTES_MAX = worker_activity.STATUS_BYTES_MAX + 64;
-/// Prefix trimmed from cleanup result text (src/agent/worker_cleanup.odin).
-pub const AWAITING_YOU_PREFIX = "Awaiting you: ";
+/// Prefix trimmed from cleanup result text: the server's `run.NEEDS_YOU`
+/// (server/src/workers/run.zig), as in CleanupDialog.
+pub const AWAITING_YOU_PREFIX = "needs you: ";
 
 /// Discriminator for a deferred sidebar hover card (src/gui/app_sidebar_card.odin:14).
 pub const CardKind = enum(u8) { worker, oracle };
@@ -123,14 +124,7 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
         }
     }
 
-    const has_stats = snap.model.len > 0 or snap.thinking.len > 0 or
-        snap.cost_kind != .unknown or snap.cost > 0 or
-        snap.input > 0 or snap.output > 0 or
-        (snap.ctx_window > 0 and snap.ctx_tokens > 0);
-    const stats = if (has_stats)
-        worker_activity.worker_stats_line(snap, &buffers.stats)
-    else
-        "";
+    const stats = worker_activity.worker_stats_line(snap, &buffers.stats);
 
     const failed = worker.state == .failed or worker.state == .died;
     const running = worker.state == .running;
@@ -171,11 +165,11 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
     var meta_work: [METADATA_BYTES_MAX]u8 = undefined;
     var metadata: []const u8 = base_meta;
     if (snap.needs_you) {
-        heading = "Needs you";
+        heading = "Its cleanup waits for you";
         body = trim_prefix(worker.result, AWAITING_YOU_PREFIX);
         metadata = std.mem.print(&meta_work, "⚠ {s} · Awaiting cleanup", .{base_meta}) catch base_meta;
         status_color = .warning;
-        footer = "Click to open and clean up";
+        footer = "Click to keep, retry or discard its files";
     }
     if (took.len > 0) {
         metadata = std.mem.print(&buffers.metadata, "{s} · {s}", .{ metadata, took }) catch metadata;
@@ -312,7 +306,7 @@ pub fn oracle_view(oracle: Oracle, buffers: *Buffers) View {
             "No description available.",
         .heading = heading,
         .body = body,
-        .footer = "Click to open this conversation",
+        .footer = "Click to open conversation",
         .status_color = status_color,
         .body_color = body_color,
     };
@@ -641,7 +635,7 @@ test "sidebar_card: worker_view includes stats, activity, cleanup and age" {
         .title = "Cleanup lane",
         .id = "yw_2",
         .state = .done,
-        .result = "Awaiting you: merge conflict in main.zig",
+        .result = AWAITING_YOU_PREFIX ++ "merge conflict in main.zig",
         .ended_s = 1000,
         .now_s = 1300,
         .snapshot = .{
@@ -649,7 +643,8 @@ test "sidebar_card: worker_view includes stats, activity, cleanup and age" {
             .needs_you = true,
         },
     }, &bufs2);
-    try testing.expectEqualStrings("Needs you", cleanup.heading);
+    // i18n wtip_cleanup (src/i18n/i18n.odin:932).
+    try testing.expectEqualStrings("Its cleanup waits for you", cleanup.heading);
     try testing.expectEqualStrings("merge conflict in main.zig", cleanup.body);
     try testing.expectEqual(.warning, cleanup.status_color);
     try testing.expect(std.mem.find(u8, cleanup.metadata, "⚠") != null);
@@ -680,7 +675,83 @@ test "sidebar_card: oracle_view formats resident session status and usage" {
     try testing.expectEqualStrings("Running · 3m", view.metadata);
     try testing.expect(std.mem.find(u8, view.stats, "ctx 20%") != null);
     try testing.expect(std.mem.find(u8, view.stats, "4k in / 800 out") != null);
-    try testing.expectEqualStrings("Click to open this conversation", view.footer);
+    // i18n wtip_conversation (src/i18n/i18n.odin:927).
+    try testing.expectEqualStrings("Click to open conversation", view.footer);
+}
+
+// reference: src/gui/app_sidebar_card_test.odin:123 (test_side_card_real_adapters); texts: wtip_*,
+// wk_role_* in src/i18n/i18n.odin:921-934, 1155-1160. Titles come from the sidebar, not the view.
+test "sidebar_card: real adapters give the reference card texts" {
+    var bufs: Buffers = .{};
+    var w: Worker = .{
+        .title = "entry-store",
+        .id = "yw_1",
+        .state = .done,
+        .result = "Original result",
+        .snapshot = .{ .kind = .delegate, .state = .done, .agent = "supervisor" },
+    };
+    var v = worker_view(w, &bufs);
+    try testing.expectEqualStrings("supervisor", v.kind);
+    try testing.expectEqualStrings("No description available.", v.description);
+    try testing.expectEqualStrings("Original result", v.body);
+    try testing.expectEqualStrings("Result", v.heading);
+
+    w.snapshot.?.needs_you = true;
+    w.result = AWAITING_YOU_PREFIX ++ "Retained files";
+    v = worker_view(w, &bufs);
+    try testing.expectEqualStrings("Its cleanup waits for you", v.heading);
+    try testing.expectEqualStrings("Click to keep, retry or discard its files", v.footer);
+    try testing.expectEqualStrings("Retained files", v.body);
+    try testing.expectEqual(.warning, v.status_color);
+
+    w.snapshot.?.needs_you = false;
+    w.state = .failed;
+    w.result = "Storage failed";
+    v = worker_view(w, &bufs);
+    try testing.expectEqualStrings("Why it failed", v.heading);
+    try testing.expectEqualStrings("Storage failed", v.body);
+    try testing.expectEqual(.danger, v.status_color);
+    try testing.expectEqual(.danger, v.body_color);
+
+    // The reference Worker's zero kind is Delegate (src/agent/workers.odin:22).
+    v = worker_view(.{
+        .title = "Unnamed worker",
+        .id = "",
+        .state = .queued,
+        .snapshot = .{ .kind = .delegate, .state = .queued },
+    }, &bufs);
+    try testing.expectEqualStrings("Worker", v.kind);
+    try testing.expectEqualStrings("cost unknown", v.stats);
+    try testing.expectEqualStrings("No description available.", v.description);
+    try testing.expectEqual(.muted, v.status_color);
+
+    var oracle: Oracle = .{
+        .session_name = "Oracle's actual name",
+        .session_id = "ys_1",
+        .input = 12000,
+        .output = 1100,
+        .cost = 0.004,
+        .cost_kind = .estimated,
+        .ctx_tokens = 380,
+        .ctx_window = 1000,
+    };
+    v = oracle_view(oracle, &bufs);
+    try testing.expectEqualStrings("Oracle", v.kind);
+    try testing.expectEqualStrings("Oracle's actual name", v.title);
+    try testing.expectEqualStrings("No current activity.", v.body);
+    try testing.expectEqualStrings("No description available.", v.description);
+    try testing.expectEqualStrings("estimated <$0.01 · ctx 38% · 12k in / 1.1k out", v.stats);
+    try testing.expectEqualStrings("Click to open conversation", v.footer);
+    oracle.failed = true;
+    oracle.fail_msg = "Provider failed";
+    v = oracle_view(oracle, &bufs);
+    try testing.expectEqualStrings("Why it failed", v.heading);
+    try testing.expectEqualStrings("Provider failed", v.body);
+    try testing.expectEqual(.danger, v.body_color);
+    v = oracle_view(.{ .session_id = "" }, &bufs);
+    try testing.expectEqualStrings("Unnamed conversation", v.title);
+    try testing.expectEqualStrings("", v.stats);
+    try testing.expectEqualStrings("No current activity.", v.body);
 }
 
 // reference: src/gui/app_sidebar_card.odin:134 (side_card_stats)

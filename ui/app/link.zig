@@ -639,6 +639,7 @@ fn perform_intent(
         .read_plan => try read_plan(app, client, arena, project),
         .cancel_dialogs => try cancel_pending_dialogs(app, client, arena),
         .quit_pause_workers => try quit_pause_workers(app, client, arena),
+        .worker_resume => try worker_resume(app, client, arena),
         .cleanup_request => try dispatch_cleanup_request(app, client, arena, project),
         .rename_session => {
             if (app.pending_rename_id) |rid| {
@@ -1085,7 +1086,7 @@ fn submit(
     if (is_compact(app.composer.text())) {
         compact(client, arena, session) catch |err|
             return report(app, client, "context/compact", err);
-        app.composer.sent(false);
+        app.composer.sent();
         return;
     }
     switch (@import("SandboxView.zig").parse_command(app.composer.text())) {
@@ -1102,7 +1103,7 @@ fn submit(
                     .value = .{ .sandbox = sb_mode },
                 },
             });
-            app.composer.sent(false);
+            app.composer.sent();
             return;
         },
     }
@@ -1135,7 +1136,7 @@ fn exec(
         else => |other| return other,
     };
     app.set_shell_item(started.item);
-    app.composer.sent(false);
+    app.composer.sent();
 }
 
 /// `command/interrupt` of the running shell line, else `turn/interrupt` of the open session;
@@ -1200,6 +1201,25 @@ fn quit_pause_workers(app: *App, client: *Client, arena: Allocator) Error!void {
             else => |other| return other,
         };
     }
+}
+
+/// A paused worker's Resume (worker_resume and wm_tick, src/gui/app_worker_model.odin:177-221):
+/// the host wakes it; a toast says "Resume: <run>", or "Resume: <why>" when the host refuses.
+fn worker_resume(app: *App, client: *Client, arena: Allocator) Error!void {
+    const pending = app.pending_resume orelse return;
+    app.pending_resume = null;
+    if (!client.serves(.@"workers/resume")) return;
+    const run = try arena.dupe(u8, pending.get());
+    const until = (app.toasts.live_ms orelse 0) +| toasts_file.ERROR_MS;
+    _ = client.call(arena, .@"workers/resume", .{ .session = run }) catch |err| switch (err) {
+        error.Remote => {
+            const why = try arena.print("Resume: {s}", .{client.last_error.message()});
+            app.toasts.push(.failure, why, until);
+            return;
+        },
+        else => |other| return other,
+    };
+    app.toasts.push(.info, try arena.print("Resume: {s}", .{run}), until);
 }
 
 fn dispatch_cleanup_request(
@@ -2609,7 +2629,7 @@ fn take_draft(app: *App, item: []const u8) void {
     const index = app.timeline.find(item) orelse return;
     const row = app.timeline.row(index);
     if (row.kind != .user_message or row.state != .completed or row.automatic) return;
-    if (std.mem.eql(u8, app.composer.text(), row.body)) app.composer.sent(false);
+    if (std.mem.eql(u8, app.composer.text(), row.body)) app.composer.sent();
 }
 
 /// Only sessions with pending work stay subscribed. These events must not touch the active
