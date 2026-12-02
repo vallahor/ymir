@@ -2430,3 +2430,22 @@ test "direct ChatGPT usage: do not send quota reads or publish a previous reply"
     try app.switch_session("s_beta", .existing);
     try testing.expectEqual(null, usage.website());
 }
+
+// no reference test: git grep -n 'skills_menu' a0301b53d -- src/gui finds no palette Skills popover
+// test with zero skills; verified against the ymir-ui skill contract.
+test "palette Skills action opens Skills popover even with zero skills" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &.{});
+    defer screen.deinit();
+    screen.app.palette.can_install_skills = true;
+    screen.app.palette.open_command();
+    try screen.settle();
+    try screen.t.write_text("Skills");
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(!screen.app.settings_window.shown);
+    try testing.expect(screen.app.skills.shown);
+    try testing.expect(screen.ctx.find_tag("skills") != null);
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+}

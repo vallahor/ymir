@@ -420,11 +420,13 @@ test "palette paint: search opens under the tabs and close and session rows rece
     }
 }
 
+// no reference test: git grep -n 'status_more_skills' a0301b53d -- src/gui finds none.
 test "palette paint: Skills action and submenu center their ink at both densities" {
     for ([_]u8{ 1, 2 }) |density| {
         const scale: f32 = @floatFromInt(density);
         var app: App = .init(gpa);
         defer app.deinit();
+        try app.set_current("s_1");
         app.palette.skill_rows = false;
         app.skills.removable = true;
         try app.palette.fill(gpa, .{ .skills = &.{

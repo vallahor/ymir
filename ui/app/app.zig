@@ -3206,12 +3206,8 @@ pub const App = struct {
         }
     }
 
-    /// The skills menu shows while the session's lists hold a skill (or have not come yet).
+    /// The skills menu stays open when requested, including with zero skills installed.
     fn skills_shown(app: *App) bool {
-        if (!app.skills.shown) return false;
-        const total = skills_menu_file.skill_count(&app.palette, true) +
-            skills_menu_file.skill_count(&app.palette, false);
-        if (app.palette.loaded and total == 0) app.skills.close();
         return app.skills.shown;
     }
 
@@ -4670,7 +4666,7 @@ pub const App = struct {
             }
         }
         if (popup == .skills and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
-            const id = ctx.find_tag("status_skills") orelse {
+            const id = ctx.find_tag("status_skills") orelse ctx.find_tag("status_more") orelse {
                 app.skills.close();
                 return;
             };
