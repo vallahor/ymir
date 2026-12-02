@@ -49,7 +49,7 @@ text 220,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x654 color=surface radius=card
 scissor_start 188,80 586x510
 text 192,84.75 16x16 role=ui color=muted "‹" icon=chevron_left
-text 216,84.75 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+text 216,84.75 144x16 role=ui color=muted "Hide Work · 1 tool"
 text 759,84.75 16x16 role=ui color=muted "▾" icon=chevron_down
 text 192,108.25 16x16 role=ui color=muted "ϟ" icon=zap
 text 216,108.25 48x16 role=ui color=muted "Script"

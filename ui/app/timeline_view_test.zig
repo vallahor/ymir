@@ -883,20 +883,52 @@ test "tool card: a folded running tool shows its last output line" {
         "running",
     );
     defer f.deinit();
-    const group = "Show Work · 1 tools · 0 retained calls · 1 running shown";
+    const group = "Show Work · 1 tool · ran 1 command · 1 running";
     try click(&f, try label_center(&try f.frame(), group));
     const recorded = try f.record();
     try testing.expect(std.mem.find(u8, recorded, "color=faint_text \"step 2\"") != null);
     try testing.expect(std.mem.find(u8, recorded, "\"step 1\"") == null);
 }
 
+// reference: src/gui/app_markdown.odin:1143-1156 (fold_row: "Show Work", "ran %d command",
+// no nested-call or running-shown counts); src/i18n/i18n.odin:825-826 (group_commands_one)
+test "work caption: one finished command reads as a sentence, with no internal counts" {
+    var f = try MarkdownFrame.init_tool(
+        "bash",
+        "\"args\":{\"command\":\"make\"},\"output\":\"ok\"",
+        "completed",
+    );
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Show Work · 1 tool · ran 1 command\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "retained calls") == null);
+    try testing.expect(std.mem.find(u8, recorded, "running shown") == null);
+    try testing.expect(std.mem.find(u8, recorded, "1 tools") == null);
+}
+
+// no reference test: git grep -n "running\b" a0301b53d -- src/i18n/i18n.odin (the fold row has
+// no live count; Zig shows the live work row, so it names the running calls in plain words)
+test "work caption: a running call is named once while it runs" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"args\":{\"path\":\"a.txt\"},\"output\":\"\"",
+        "running",
+    );
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Show Work · 1 tool · 1 running\"") != null);
+}
+
 fn open_group(f: *MarkdownFrame) !void {
-    const group = "Show Work · 1 tools · 0 retained calls · 0 running shown";
+    // The caption of a one-call group starts so; its other parts name the call's kind.
+    const group = "Show Work · 1 tool";
+    const result = try f.frame();
     // A failed call is not folded into a group.
-    const at = label_center(&try f.frame(), group) catch |err| switch (err) {
-        error.LabelNotShown => return,
-    };
-    try click(f, at);
+    for (result.commands) |cmd| {
+        if (cmd.kind == .text and std.mem.startsWith(u8, result.bytes(cmd.kind.text.text), group)) {
+            return click(f, cmd.box.center());
+        }
+    }
 }
 
 // no reference test: git grep -n "fnamemodify\|span gap" a0301b53d -- src/gui finds none; the

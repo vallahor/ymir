@@ -24,7 +24,7 @@ rectangle 1,7 78x1 color=raised radius=none
 text 1,7 14x1 role=mono color=text "zig build test"
 text 1,8 5x1 role=ui color=text "Done."
 text 1,9 1x1 role=ui color=muted "‹" icon=chevron_left
-text 3,9 56x1 role=ui color=muted "Show Work · 1 tools · 0 retained calls · 0 running shown"
+text 3,9 18x1 role=ui color=muted "Show Work · 1 tool"
 text 4,10 1x1 role=ui color=danger ">" icon=terminal
 text 6,10 3x1 role=ui color=muted "Ran"
 scissor_start 10,10 67x1
