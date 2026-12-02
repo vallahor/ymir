@@ -707,7 +707,8 @@ test "dismiss workers: a background row's ended workers go by wall time, with no
     try T.expectEqual(1, s.app.listed_worker_count(1));
 }
 
-// A worker tab opens only when the user selects it (user decision 2026-12-02).
+// no reference test: the user asked on 2026-12-02 that a worker tab opens only on selection;
+//   the reference opens running workers by themselves (src/gui/app_workers.odin, wtab_adopt).
 test "worker tabs: the running roster adds no tab and keeps the selected tab's focus" {
     var s = try Screen.init();
     defer s.deinit();
