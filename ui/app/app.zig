@@ -4025,6 +4025,7 @@ pub const App = struct {
             frame_layout.card_end(ctx);
             return;
         }
+
         // No timeline or composer before a session (lesson 128): the start view fills the tab.
         if (pixels and app.current() == null) {
             if (app.status.update_mode_highlight(ctx.now_ms)) |wake_ms| {
