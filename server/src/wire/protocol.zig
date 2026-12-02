@@ -884,12 +884,15 @@ pub const InitializeParams = struct {
     pub const omit_empty = .{"capabilities"};
 };
 
-/// A grammar built into the server, for a client's About page: `repo` is host/owner/name.
+/// A grammar built into or installed on the server, for a client's About page: `repo` is
+/// host/owner/name.
 pub const GrammarLicence = struct {
     name: []const u8,
     version: []const u8,
     licence: []const u8,
     repo: []const u8,
+    installed: bool = false,
+    local: bool = false,
 };
 
 pub const ServerInfo = struct {

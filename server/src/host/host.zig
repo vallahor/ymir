@@ -1532,6 +1532,25 @@ fn client_level(h: *Host, ref: Ref, params: []const Member) void {
     }
 }
 
+fn write_grammar_licence(
+    w: *std.Io.Writer,
+    row: protocol.GrammarLicence,
+    comma: bool,
+) std.Io.Writer.Error!void {
+    if (comma) try w.writeByte(',');
+    try w.writeAll("{\"name\":");
+    try quote(w, row.name);
+    try w.writeAll(",\"version\":");
+    try quote(w, row.version);
+    try w.writeAll(",\"licence\":");
+    try quote(w, row.licence);
+    try w.writeAll(",\"repo\":");
+    try quote(w, row.repo);
+    if (row.installed) try w.writeAll(",\"installed\":true");
+    if (row.local) try w.writeAll(",\"local\":true");
+    try w.writeByte('}');
+}
+
 fn reply_initialize(h: *Host, ref: Ref, id: []const u8, version: i64) void {
     const entry = h.client(ref) orelse return;
     const w = h.begin();
@@ -1554,17 +1573,23 @@ fn write_initialize(
     try w.print(",\"wire\":\"{s}\",\"pid\":{d},\"started\":{d},\"grammars\":[", .{
         &h.wire, process_id(), h.started_ms,
     });
-    for (grammars_table.GRAMMARS, 0..) |row, index| {
-        if (index > 0) try w.writeByte(',');
-        try w.writeAll("{\"name\":");
-        try quote(w, row.name);
-        try w.writeAll(",\"version\":");
-        try quote(w, row.version);
-        try w.writeAll(",\"licence\":");
-        try quote(w, row.licence);
-        try w.writeAll(",\"repo\":");
-        try quote(w, row.repo);
-        try w.writeByte('}');
+    var gram_count: usize = 0;
+    for (grammars_table.GRAMMARS) |row| {
+        try write_grammar_licence(w, row, gram_count > 0);
+        gram_count += 1;
+    }
+    if (h.config.state_root.len > 0) {
+        var gram_arena: std.heap.ArenaAllocator = .init(h.gpa);
+        defer gram_arena.deinit();
+        const ga = gram_arena.allocator();
+        if (std.fs.path.join(ga, &.{ h.config.state_root, "grammars" })) |groot| {
+            if (grammars_table.read_installed(ga, h.io, groot)) |installed| {
+                for (installed) |row| {
+                    try write_grammar_licence(w, row, gram_count > 0);
+                    gram_count += 1;
+                }
+            } else |_| {}
+        } else |_| {}
     }
     try w.print("]}},\"client\":{{\"id\":\"c_{d}\",\"author\":", .{entry.id});
     try write_author(h, w);
@@ -1652,6 +1677,96 @@ test "host: the initialize reply lists the built-in grammars with their licences
     );
     const grammars = reply.result.server_info.grammars;
     try std.testing.expectEqual(std.enums.values(grammars_table.Builtin).len + 1, grammars.len);
+}
+
+// reference: src/syntax_tree/store_test.odin:96-98 (local grammar) and :119-121 (installed
+// grammar); fields and sort order: src/syntax_tree/licences.odin:78-102.
+test "host: the initialize reply lists installed and local grammars from the store" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const state_root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+
+    try tmp.dir.createDirPath(io, "grammars/mine/local");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "grammars/mine/local/meta.json",
+        .data = "{\"name\":\"Mine\",\"licence\":\"MIT\"," ++
+            "\"repo\":\"https://github.com/example/mine\"}",
+    });
+    try tmp.dir.createDirPath(io, "grammars/fixture/1");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "grammars/fixture/1/meta.json",
+        .data = "{\"name\":\"Fixture\",\"version\":\"1\",\"licence\":\"MIT\"," ++
+            "\"queries_licence\":\"Apache-2.0\"," ++
+            "\"repo\":\"https://github.com/example/fixture\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "grammars/index.json",
+        .data = "{\"langs\":{\"fixture\":{\"version\":\"1\"}," ++
+            "\"mine\":{\"version\":\"9\"}," ++
+            "\"kotlin\":{\"version\":\"1852ea17b7f60fb3f9d84e0b1555d56b46b39fb1\"}}}",
+    });
+
+    var h: Host = .{
+        .gpa = gpa,
+        .io = io,
+        .loop = undefined,
+        .pool = undefined,
+        .config = .{
+            .listen_dir = "",
+            .state_root = state_root,
+            .starter = undefined,
+            .clock = undefined,
+            .build = "test",
+        },
+        .id = @splat('a'),
+        .wire = @splat('b'),
+        .out = .init(gpa),
+        .arena = .init(gpa),
+    };
+    defer h.out.deinit();
+    defer h.arena.deinit();
+    const entry: Client = .{};
+    const writer = h.begin();
+    try write_initialize(&h, writer, &entry, "1", PROTOCOL_VERSION);
+    const reply = try std.json.parseFromSliceLeaky(
+        struct { result: protocol.InitializeResult },
+        alloc,
+        h.written(),
+        .{ .ignore_unknown_fields = true },
+    );
+    const all = reply.result.server_info.grammars;
+    const base = grammars_table.GRAMMARS.len;
+    try std.testing.expectEqual(base + 3, all.len);
+    const installed = all[base..];
+    // Sorted by name: Fixture, Kotlin, Mine (local mine overrides index mine).
+    try std.testing.expectEqualStrings("Fixture", installed[0].name);
+    try std.testing.expectEqualStrings("1", installed[0].version);
+    try std.testing.expectEqualStrings(
+        "MIT (parser); Apache-2.0 (queries)",
+        installed[0].licence,
+    );
+    try std.testing.expectEqualStrings("github.com/example/fixture", installed[0].repo);
+    try std.testing.expect(installed[0].installed);
+    try std.testing.expect(!installed[0].local);
+
+    try std.testing.expectEqualStrings("Kotlin", installed[1].name);
+    try std.testing.expectEqualStrings("1852ea17", installed[1].version);
+    try std.testing.expectEqualStrings("MIT (parser); MIT (queries)", installed[1].licence);
+    try std.testing.expectEqualStrings("github.com/fwcd/tree-sitter-kotlin", installed[1].repo);
+    try std.testing.expect(installed[1].installed);
+    try std.testing.expect(!installed[1].local);
+
+    try std.testing.expectEqualStrings("Mine", installed[2].name);
+    try std.testing.expectEqualStrings("local", installed[2].version);
+    try std.testing.expectEqualStrings("MIT", installed[2].licence);
+    try std.testing.expectEqualStrings("github.com/example/mine", installed[2].repo);
+    try std.testing.expect(installed[2].installed);
+    try std.testing.expect(installed[2].local);
 }
 
 /// The client checks this pid against the link's server before it stops a stale host.

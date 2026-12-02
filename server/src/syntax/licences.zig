@@ -2,9 +2,10 @@
 //! (`server_info.grammars` of the initialize reply). The revisions are the pins of build.zig.zon
 //! and of server/vendor/tree_sitter/*/ORIGIN.md; the licences are the ones THIRD_PARTY.md names.
 const std = @import("std");
+const grammars = @import("grammars.zig");
 const protocol = @import("../wire/protocol.zig");
 
-pub const Builtin = @import("grammars.zig").Builtin;
+pub const Builtin = grammars.Builtin;
 
 const Source = struct {
     /// owner/name on github.com.
@@ -152,3 +153,219 @@ pub const GRAMMARS: [std.enums.values(Builtin).len + 1]protocol.GrammarLicence =
     };
     break :list out;
 };
+
+const DownloadSource = struct {
+    name: []const u8,
+    repo: []const u8,
+    licence: []const u8,
+    queries_licence: []const u8,
+};
+
+const DOWNLOAD_SOURCES = std.EnumArray(grammars.Download, DownloadSource).init(.{
+    .perl = .{
+        .name = "Perl",
+        .repo = "tree-sitter-perl/tree-sitter-perl",
+        .licence = "MIT",
+        .queries_licence = "MIT",
+    },
+    .kotlin = .{
+        .name = "Kotlin",
+        .repo = "fwcd/tree-sitter-kotlin",
+        .licence = "MIT",
+        .queries_licence = "MIT",
+    },
+    .swift = .{
+        .name = "Swift",
+        .repo = "alex-pinkus/tree-sitter-swift",
+        .licence = "MIT",
+        .queries_licence = "Apache-2.0",
+    },
+});
+
+const LOCAL_DIR = "local";
+const INDEX_FILE = "index.json";
+const META_FILE = "meta.json";
+const INSTALLED_MAX = 128;
+const ENTRIES_MAX = 256;
+const META_BYTES_MAX = 64 * 1024;
+
+const LocalMeta = struct {
+    name: []const u8 = "",
+    licence: []const u8 = "",
+    repo: []const u8 = "",
+};
+
+const StoreMeta = struct {
+    name: []const u8 = "",
+    version: []const u8 = "",
+    licence: []const u8 = "",
+    queries_licence: []const u8 = "",
+    repo: []const u8 = "",
+};
+
+const IndexEntry = struct { version: []const u8 = "" };
+const Index = struct { langs: std.json.ArrayHashMap(IndexEntry) = .{} };
+
+fn trim_scheme(url: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, url, "https://")) return url["https://".len..];
+    if (std.mem.startsWith(u8, url, "http://")) return url["http://".len..];
+    return url;
+}
+
+fn combine_licence(
+    arena: std.mem.Allocator,
+    parser: []const u8,
+    queries: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (queries.len == 0) return parser;
+    return std.fmt.allocPrint(arena, "{s} (parser); {s} (queries)", .{ parser, queries });
+}
+
+fn less_by_name(_: void, a: protocol.GrammarLicence, b: protocol.GrammarLicence) bool {
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+/// Reads local and store-installed grammars under `grammar_root`, sorted by name.
+/// Local grammars (`<id>/local`) take precedence over `index.json` entries for the same id.
+/// reference: src/syntax_tree/licences.odin:78-102.
+pub fn read_installed(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    grammar_root: []const u8,
+) std.mem.Allocator.Error![]const protocol.GrammarLicence {
+    if (grammar_root.len == 0) return &.{};
+    const cwd = std.Io.Dir.cwd();
+    var out: std.ArrayList(protocol.GrammarLicence) = .empty;
+    var local_ids: std.ArrayList([]const u8) = .empty;
+
+    if (cwd.openDir(io, grammar_root, .{ .iterate = true })) |dir_val| {
+        var dir = dir_val;
+        defer dir.close(io);
+        var it = dir.iterate();
+        var seen: u32 = 0;
+        while (seen < ENTRIES_MAX and out.items.len < INSTALLED_MAX) : (seen += 1) {
+            const entry = (it.next(io) catch break) orelse break;
+            if (entry.kind != .directory) continue;
+            const local_dir = try std.fs.path.join(arena, &.{ grammar_root, entry.name, LOCAL_DIR });
+            cwd.access(io, local_dir, .{}) catch continue;
+            const id = try arena.dupe(u8, entry.name);
+            try local_ids.append(arena, id);
+            var meta: LocalMeta = .{};
+            const mpath = try std.fs.path.join(arena, &.{ local_dir, META_FILE });
+            if (cwd.readFileAlloc(io, mpath, arena, .limited(META_BYTES_MAX))) |data| {
+                meta = std.json.parseFromSliceLeaky(
+                    LocalMeta,
+                    arena,
+                    data,
+                    .{ .ignore_unknown_fields = true },
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => .{},
+                };
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+            const name = if (meta.name.len > 0) meta.name else id;
+            try out.append(arena, .{
+                .name = name,
+                .version = LOCAL_DIR,
+                .licence = meta.licence,
+                .repo = trim_scheme(meta.repo),
+                .installed = true,
+                .local = true,
+            });
+        }
+    } else |_| {}
+
+    const index_path = try std.fs.path.join(arena, &.{ grammar_root, INDEX_FILE });
+    if (cwd.readFileAlloc(io, index_path, arena, .limited(META_BYTES_MAX))) |index_data| {
+        const index = std.json.parseFromSliceLeaky(
+            Index,
+            arena,
+            index_data,
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => Index{},
+        };
+        var it = index.langs.map.iterator();
+        while (it.next()) |kv| {
+            if (out.items.len >= INSTALLED_MAX) break;
+            const id = kv.key_ptr.*;
+            const entry = kv.value_ptr.*;
+            if (entry.version.len == 0) continue;
+            var is_local = false;
+            for (local_ids.items) |lid| {
+                if (std.mem.eql(u8, lid, id)) {
+                    is_local = true;
+                    break;
+                }
+            }
+            if (is_local) continue;
+
+            const mpath = try std.fs.path.join(
+                arena,
+                &.{ grammar_root, id, entry.version, META_FILE },
+            );
+            if (cwd.readFileAlloc(io, mpath, arena, .limited(META_BYTES_MAX))) |mdata| {
+                const meta = std.json.parseFromSliceLeaky(
+                    StoreMeta,
+                    arena,
+                    mdata,
+                    .{ .ignore_unknown_fields = true },
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                const name = if (meta.name.len > 0)
+                    meta.name
+                else if (grammars.known_of_id(id)) |k| switch (k) {
+                    .download => |dl| DOWNLOAD_SOURCES.get(dl).name,
+                    .builtin => id,
+                } else id;
+                const ver = if (meta.version.len > 0) meta.version else version_of(entry.version);
+                const lic = try combine_licence(arena, meta.licence, meta.queries_licence);
+                try out.append(arena, .{
+                    .name = name,
+                    .version = ver,
+                    .licence = lic,
+                    .repo = trim_scheme(meta.repo),
+                    .installed = true,
+                    .local = false,
+                });
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    const known = grammars.known_of_id(id) orelse continue;
+                    switch (known) {
+                        .download => |dl| {
+                            const src = DOWNLOAD_SOURCES.get(dl);
+                            const lic = try combine_licence(
+                                arena,
+                                src.licence,
+                                src.queries_licence,
+                            );
+                            const repo = try std.fmt.allocPrint(arena, "github.com/{s}", .{src.repo});
+                            try out.append(arena, .{
+                                .name = src.name,
+                                .version = version_of(entry.version),
+                                .licence = lic,
+                                .repo = repo,
+                                .installed = true,
+                                .local = false,
+                            });
+                        },
+                        .builtin => continue,
+                    }
+                },
+            }
+        }
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+
+    std.mem.sort(protocol.GrammarLicence, out.items, {}, less_by_name);
+    return out.items;
+}

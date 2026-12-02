@@ -308,12 +308,14 @@ pub const ServerInfo = struct {
     grammars: []const GrammarLicence = &.{},
 };
 
-/// A built-in grammar of the server: `repo` is host/owner/name.
+/// A grammar built into or installed on the server: `repo` is host/owner/name.
 pub const GrammarLicence = struct {
     name: []const u8,
     version: []const u8,
     licence: []const u8,
     repo: []const u8,
+    installed: bool = false,
+    local: bool = false,
 };
 
 pub const ClientIdent = struct {
