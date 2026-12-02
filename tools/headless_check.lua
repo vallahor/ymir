@@ -645,6 +645,12 @@ local function real_setup(job, index)
       { cwd = work, timeout = 10 })
     assert(trust.ok, "trust the private project: " .. tostring(trust.stderr))
   end
+  if job.name == "real_plugins_scope" then
+    local package = path.join(path.dir(TOOLS_DIR), "examples/plugins/custom_wire_lua")
+    local installed = proc.run(clean({ SERVER, "plugin", "install", package, "--state",
+      vars.YMIR_STATE_DIR }, vars), { cwd = work, timeout = 30 })
+    assert(installed.ok, "install the example plugin: " .. tostring(installed.stderr))
+  end
   local host, socket = spawn_ready(clean(host_argv, vars), work, "^ready unix:(%S+)$", "the host")
   assert(socket == expected_socket, "refuse unexpected host socket: " .. socket)
   if other then continue_setup(vars, work, project, other, socket) end
