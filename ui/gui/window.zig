@@ -56,7 +56,18 @@ pub const Options = struct {
     density: u8 = 1,
     /// The font scale.
     display: settings.Display = .{},
+    /// The window's top left corner on the desktop; null lets the system choose.
+    position: ?Place = null,
+    /// A second window of a process whose first window started SDL: it neither starts nor
+    /// ends SDL.
+    shared: bool = false,
 };
+
+/// A window's place on the desktop, in logical pixels.
+pub const Place = struct { x: i32, y: i32, width: i32, height: i32 };
+
+/// The most windows that one wait takes events for besides its own (the floating windows).
+pub const OTHERS_MAX = 8;
 
 /// Where the frames go: a window on the display, or a surface in memory (a capture).
 pub const Target = enum { window, offscreen };
@@ -125,8 +136,12 @@ pub const Renderer = struct {
     theme: ymui.command.Theme = .default,
     display: settings.Display = .{},
     event_list: ymui.EventList = .empty,
-    /// The window closed or the app quit: the loop ends.
+    /// The window closed or the app quit: the loop ends. A floating window's close button
+    /// docks its panels back.
     quit_requested: bool = false,
+    window_id: c.SDL_WindowID = 0,
+    /// The window started SDL and ends it.
+    owns_sdl: bool = true,
     /// The SDL event type of the host watch's wake.
     wake_type: u32,
     file_dialog_open: bool = false,
@@ -174,10 +189,12 @@ pub const Renderer = struct {
         }
         // The window shows the IME's composition at the caret (compose events); the system
         // shows its candidate list. SDL reads the hint at init.
-        if (!c.SDL_SetHint(c.SDL_HINT_IME_IMPLEMENTED_UI, "composition"))
-            log.info("SDL_SetHint IME: {s}", .{std.mem.span(c.SDL_GetError())});
-        if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdl_error("SDL_Init");
-        errdefer c.SDL_Quit();
+        if (!options.shared) {
+            if (!c.SDL_SetHint(c.SDL_HINT_IME_IMPLEMENTED_UI, "composition"))
+                log.info("SDL_SetHint IME: {s}", .{std.mem.span(c.SDL_GetError())});
+            if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdl_error("SDL_Init");
+        }
+        errdefer if (!options.shared) c.SDL_Quit();
         const flags = switch (options.target) {
             .window => c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY,
             .offscreen => c.SDL_WINDOW_HIDDEN,
@@ -189,6 +206,12 @@ pub const Renderer = struct {
             flags,
         ) orelse return sdl_error("SDL_CreateWindow");
         errdefer c.SDL_DestroyWindow(window);
+        if (options.position) |position| {
+            if (!c.SDL_SetWindowPosition(window, position.x, position.y))
+                log.warn("SDL_SetWindowPosition: {s}", .{std.mem.span(c.SDL_GetError())});
+        }
+        const window_id = c.SDL_GetWindowID(window);
+        if (window_id == 0) return sdl_error("SDL_GetWindowID");
         const surface: ?*c.SDL_Surface = switch (options.target) {
             .window => null,
             .offscreen => c.SDL_CreateSurface(
@@ -232,6 +255,8 @@ pub const Renderer = struct {
             .gpa = gpa,
             .io = io,
             .window = window,
+            .window_id = window_id,
+            .owns_sdl = !options.shared,
             .sdl_renderer = sdl_renderer,
             .fonts = fonts,
             .atlas = atlas,
@@ -277,7 +302,7 @@ pub const Renderer = struct {
         c.SDL_DestroyRenderer(r.sdl_renderer);
         if (r.surface) |surface| c.SDL_DestroySurface(surface);
         c.SDL_DestroyWindow(r.window);
-        c.SDL_Quit();
+        if (r.owns_sdl) c.SDL_Quit();
         r.* = undefined;
     }
 
@@ -336,6 +361,17 @@ pub const Renderer = struct {
     }
 
     /// True when the OS window currently holds input focus (src/gui/app_dialogs.odin:571).
+    /// The window's place on the desktop; an offscreen target is at the origin.
+    pub fn place(r: *const Renderer) Place {
+        var result: Place = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+        if (r.surface != null) return result;
+        if (!c.SDL_GetWindowPosition(r.window, &result.x, &result.y))
+            log.warn("SDL_GetWindowPosition: {s}", .{std.mem.span(c.SDL_GetError())});
+        if (!c.SDL_GetWindowSize(r.window, &result.width, &result.height))
+            log.warn("SDL_GetWindowSize: {s}", .{std.mem.span(c.SDL_GetError())});
+        return result;
+    }
+
     pub fn is_focused(r: *const Renderer) bool {
         if (r.surface != null) return true;
         return (c.SDL_GetWindowFlags(r.window) & c.SDL_WINDOW_INPUT_FOCUS) != 0;
@@ -907,7 +943,23 @@ pub const Renderer = struct {
     /// (null: none). With events in the list it returns `.input`, also when the handle woke,
     /// so a caller reads its handle after each wait.
     pub fn wait(r: *Renderer, timeout_ms: ?u32, handles: []const u32) WaitError!Wake {
+        return r.wait_with(timeout_ms, handles, &.{});
+    }
+
+    /// `wait`, and the events of the windows of `others` (by slot; null is a free slot) go to
+    /// their renderers. An event in one of them is `.input` too.
+    pub fn wait_with(
+        r: *Renderer,
+        timeout_ms: ?u32,
+        handles: []const u32,
+        others: []const ?*Renderer,
+    ) WaitError!Wake {
         assert(handles.len <= 1);
+        assert(others.len <= OTHERS_MAX);
+        var ids: [OTHERS_MAX]c.SDL_WindowID = @splat(0);
+        for (others, ids[0..others.len]) |other, *id| {
+            if (other) |item| id.* = item.window_id;
+        }
         var timeout = timeout_ms;
         if (r.expose_pending) {
             if (r.frame_delay(.{}, true)) |delay| timeout = @min(timeout orelse delay, delay);
@@ -931,14 +983,20 @@ pub const Renderer = struct {
             c.SDL_WaitEvent(&sdl_event);
         r.wait_events = @intFromBool(got);
         if (got) {
-            if (try r.take(&sdl_event, &exposed)) woke = true;
+            if (try r.take_routed(others, ids[0..others.len], &sdl_event, &exposed)) woke = true;
             for (0..EVENTS_PER_WAIT_MAX) |_| {
                 if (!c.SDL_PollEvent(&sdl_event)) break;
                 r.wait_events += 1;
-                if (try r.take(&sdl_event, &exposed)) woke = true;
+                if (try r.take_routed(others, ids[0..others.len], &sdl_event, &exposed))
+                    woke = true;
             }
         } else if (timeout_is_wake) woke = true;
         if (r.event_list.events.items.len > 0 or r.quit_requested) return .input;
+        for (others) |other| {
+            const item = other orelse continue;
+            if (item.event_list.events.items.len > 0 or item.quit_requested) return .input;
+            if (item.expose_pending) return .input;
+        }
         // Preserve an expose across the background floor. A regular frame satisfies it too.
         r.expose_pending = r.expose_pending or (exposed and r.surface == null);
         if (r.expose_pending and r.frame_delay(.{}, true) == 0) {
@@ -960,6 +1018,29 @@ pub const Renderer = struct {
         }
         if (woke) return .{ .handle = 0 };
         return .timeout;
+    }
+
+    /// One SDL event into the list of its window's renderer: this one or one of `others`
+    /// (with their window ids `ids`). An SDL event of a window that closed goes nowhere. True
+    /// when it is the host watch's wake.
+    fn take_routed(
+        r: *Renderer,
+        others: []const ?*Renderer,
+        ids: []const c.SDL_WindowID,
+        sdl_event: *const c.SDL_Event,
+        exposed: *bool,
+    ) WaitError!bool {
+        switch (input.route(sdl_event, r.window_id, ids)) {
+            .main => return r.take(sdl_event, exposed),
+            .float => |slot| {
+                const other = others[slot].?;
+                var other_exposed = false;
+                _ = try other.take(sdl_event, &other_exposed);
+                other.expose_pending = other.expose_pending or other_exposed;
+                return false;
+            },
+            .none => return false,
+        }
     }
 
     /// One SDL event into the list; true when it is the host watch's wake.

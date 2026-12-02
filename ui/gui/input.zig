@@ -171,6 +171,48 @@ fn held_button(state: c.SDL_MouseButtonFlags) ?event.MouseButton {
 }
 
 /// Appends what `sdl_event` means to `list`, or tells the window what to do.
+/// The window that takes an SDL event: the main window, a floating window by its slot, or
+/// none (a window that closed already).
+pub const Route = union(enum) { main, float: u32, none };
+
+/// The window of `sdl_event` among the main window's id `main` and the floating windows'
+/// ids `floats` by slot (0 is a free slot). An event of no window is the main window's.
+pub fn route(
+    sdl_event: *const c.SDL_Event,
+    main: c.SDL_WindowID,
+    floats: []const c.SDL_WindowID,
+) Route {
+    const id = window_of(sdl_event);
+    if (id == 0 or id == main) return .main;
+    for (floats, 0..) |float, slot| {
+        if (float == id) return .{ .float = @intCast(slot) };
+    }
+    return .none;
+}
+
+/// The window id of an event of one window, else 0.
+fn window_of(sdl_event: *const c.SDL_Event) c.SDL_WindowID {
+    const kind = sdl_event.type;
+    if (kind >= c.SDL_EVENT_WINDOW_FIRST and kind <= c.SDL_EVENT_WINDOW_LAST)
+        return sdl_event.window.windowID;
+    return switch (kind) {
+        c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => sdl_event.key.windowID,
+        c.SDL_EVENT_TEXT_EDITING => sdl_event.edit.windowID,
+        c.SDL_EVENT_TEXT_EDITING_CANDIDATES => sdl_event.edit_candidates.windowID,
+        c.SDL_EVENT_TEXT_INPUT => sdl_event.text.windowID,
+        c.SDL_EVENT_MOUSE_MOTION => sdl_event.motion.windowID,
+        c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => sdl_event.button.windowID,
+        c.SDL_EVENT_MOUSE_WHEEL => sdl_event.wheel.windowID,
+        c.SDL_EVENT_DROP_BEGIN,
+        c.SDL_EVENT_DROP_FILE,
+        c.SDL_EVENT_DROP_TEXT,
+        c.SDL_EVENT_DROP_COMPLETE,
+        c.SDL_EVENT_DROP_POSITION,
+        => sdl_event.drop.windowID,
+        else => 0,
+    };
+}
+
 pub fn translate(
     list: *EventList,
     gpa: std.mem.Allocator,
