@@ -2943,6 +2943,7 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
                     if (message.event.type == .@"turn.completed") {
                         const id = message.event.session;
                         try refresh_untitled_session(app, client, arena, project, id);
+                        try refresh_stats(app, client, arena, id);
                     }
                 }
             },
@@ -2955,6 +2956,17 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
         }
     }
     return true;
+}
+
+// The host sends the token totals on request only: stats.updated has no token counts
+// (src/gui/main.odin:1216 asks again after each settled run).
+fn refresh_stats(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+    if (!client.serves(.@"session/stats")) return;
+    const index = app.find_session(id) orelse return;
+    if (!app.is_current(index)) return;
+    const stats = client.call(arena, .@"session/stats", .{ .session = id }) catch |err|
+        return report(app, client, "session/stats", err);
+    app.status.set_stats(stats);
 }
 
 // The project index can derive a title from the first prompt even if the runner has none.
