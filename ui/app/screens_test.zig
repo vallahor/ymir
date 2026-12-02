@@ -2784,7 +2784,9 @@ test "diff source picker: Changes opens the menu; All recorded edits switches th
     try testing.expectEqual(app_file.Intent.load_diff, app.take_intent());
 }
 
-test "app right pane: an untrusted tree reads no diff until one Trust click" {
+// no reference test: git grep -n -i trust a0301b53d -- src/gui/app_diff.odin src/gui/app_panel.odin
+// (none: the reference diff does not wait for trust; read-only git is safe, src/git/run.odin:12)
+test "app right pane: an untrusted tree reads its diff at once; Trust stays one click" {
     var app: App = undefined;
     try diff_app(&app);
     defer app.deinit();
@@ -2805,17 +2807,18 @@ test "app right pane: an untrusted tree reads no diff until one Trust click" {
     try testing.expectEqualStrings("/work/p", app.status.trust_root());
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("status_trust") != null);
-    // Refresh asks for the diff; it waits for the trust, so no vcs/diff error shows.
+    // Refresh reads the diff before the trust: the server's read-only git diff is safe
+    // (runner.zig vcs_diff), so the panel never waits with a spinner for a trust click.
     try t.click_tag(ctx, "refresh");
     _ = try t.settle(ctx, &app);
-    try testing.expectEqual(app_file.Intent.none, app.take_intent());
-    try testing.expect(app.diff_pending);
+    try testing.expectEqual(app_file.Intent.load_diff, app.take_intent());
+    try testing.expect(!app.diff_pending);
     // One click sends the trust command and hides the button until the agent reports again.
     try t.click_tag(ctx, "status_trust");
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent.trust, app.take_intent());
     try testing.expect(ctx.find_tag("status_trust") == null);
-    try testing.expectEqual(app_file.Intent.load_diff, app.take_intent());
+    // The diff loaded already; `link.trust` asks a new load after the trust call.
     try testing.expectEqual(app_file.Intent.none, app.take_intent());
     // A trusted state keeps the button hidden; a state without the trust changes nothing.
     app.status.set_setting(.{ .key = "x-ymir/state", .value = .{ .object = .empty } });

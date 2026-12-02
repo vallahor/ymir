@@ -2177,10 +2177,9 @@ pub const App = struct {
     pub fn take_intent(app: *App) Intent {
         const intent = app.intent;
         app.intent = .none;
-        // The server reads no Git diff of an untrusted tree: the diff waits for the trust.
-        // Recorded edits come from the timeline and need no trust.
-        const readable = !app.status.untrusted or app.diff.pick.recorded();
-        if (intent == .none and app.diff_pending and app.panels.shown(.right) and readable) {
+        // The server's Git diff is read-only and safe before trust (runner.zig vcs_diff), so
+        // an untrusted tree loads its diff too: no spinner waits for a trust click.
+        if (intent == .none and app.diff_pending and app.panels.shown(.right)) {
             app.diff_pending = false;
             return .load_diff;
         }
