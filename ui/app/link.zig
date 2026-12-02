@@ -2679,7 +2679,9 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         app.set_status(id, app.timeline.session_status);
         if (app.timeline.revision != before) app.take_crumb_prompt(before);
     }
-    if (change == .applied and event.type == .@"item.completed") {
+    // A stop the user asked for ends the message with "Interrupted" in the timeline: no error
+    // toast (src/agent/adapter.odin:487: an aborted message gets no message error notice).
+    if (change == .applied and event.type == .@"item.completed" and app.stopping_ms == null) {
         if (app.toasts.live_ms) |now| {
             if (event.item) |item| {
                 if (app.timeline.find(item)) |at| {
