@@ -2361,6 +2361,35 @@ test "app Diff list: a far jump after the first frame draws the file's section" 
     }
 }
 
+// no reference test: src/gui/app_diff_refresh_test.odin counts no drawn rows; the reference
+// draws only the sections from first_visible on (src/gui/app_diff.odin:798-804).
+test "app Diff list: a tall diff in a small view lays out only the visible rows" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const names = [_][]const u8{ "a.txt", "b.txt", "c.txt" };
+    var patches: [names.len]std.Io.Writer.Allocating = undefined;
+    for (&patches) |*p| p.* = .init(gpa);
+    defer for (&patches) |*p| p.deinit();
+    var inputs: [names.len]@import("diff_view.zig").FileInput = undefined;
+    for (&patches, &inputs, names) |*p, *input, name| {
+        try p.writer.writeAll("@@ -0,0 +1,1000 @@\n");
+        for (0..1000) |_| try p.writer.writeAll("+row\n");
+        input.* = .{ .path = name, .add = 1000, .patch = p.written() };
+    }
+    try app.diff.load_ordered(&inputs, "feat", "main");
+    for (app.diff.files[0..names.len]) |*file| file.open = true;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("file_0") != null);
+    try testing.expect(app.diff.body.count > 0);
+    // 900 px at a 19.5 px pitch holds 46 rows: the frame lays out no row past the view.
+    try testing.expect(app.diff.body.count <= 47);
+}
+
 // no reference test: the reference bar is DIFF_BAR :: 3 (src/gui/app_diff.odin:28); lesson 127
 // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md)
 // makes it 2 px in the chat and the panel. The code keeps its x.
