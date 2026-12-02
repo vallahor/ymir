@@ -90,7 +90,9 @@ zig build -Doptimize=ReleaseFast
 
 The binaries go to `zig-out/bin`. The first build fetches the packages of `build.zig.zon` into `zig-pkg/`. To make a
 release folder with the checksums and the licences, run `ymir-server script tools/release.lua`
-([docs/scripts.md](scripts.md#project-scripts)).
+([docs/scripts.md](scripts.md#project-scripts)). A Windows release, also from another system:
+`zig build release -Dtarget=x86_64-windows -Dgui -Doptimize=ReleaseFast` (or `-Dtarget=aarch64-windows`); the folder
+`ymir-VERSION-windows-ARCH`, its zip and `SHA256SUMS` go to `zig-out/release`.
 
 ## Versions
 
