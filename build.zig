@@ -834,6 +834,10 @@ fn add_gui(
         .optimize = optimize,
         .link_libc = true,
     });
+    // Rebuild & reload runs `zig build` in the checkout this binary was built from
+    // (ui/app/Rebuild.zig; YMIR_SRC overrides it).
+    const gui_build_options = b.addOptions();
+    gui_build_options.addOptionPathUntracked("source_root", b.path("."));
     const main_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("ui/gui/main.zig"),
         .target = target,
@@ -849,6 +853,7 @@ fn add_gui(
             .{ .name = "ymir_client", .module = modules.client },
             .{ .name = "oneshot", .module = oneshot },
             .{ .name = "sdl", .module = sdl },
+            .{ .name = "gui_build_options", .module = gui_build_options.createModule() },
         },
     };
     var terminal_options = main_options;
@@ -872,6 +877,13 @@ fn add_gui(
         .filters = test_filters,
     });
     ui_test.dependOn(&b.addRunArtifact(checks_io_tests).step);
+    var rebuild_job_options = main_options;
+    rebuild_job_options.root_source_file = b.path("ui/gui/rebuild_job.zig");
+    const rebuild_job_tests = b.addTest(.{
+        .root_module = b.createModule(rebuild_job_options),
+        .filters = test_filters,
+    });
+    ui_test.dependOn(&b.addRunArtifact(rebuild_job_tests).step);
     // Exercise SDL event translation and the app together without a window or a host.
     var drop_options = main_options;
     drop_options.root_source_file = b.path("ui/gui/composer_drop_test.zig");
