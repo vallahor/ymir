@@ -250,6 +250,47 @@ test "sidebar worker card: hover shows the card beside the row, line by line" {
     try T.expect(bottom <= card.y + card.height);
 }
 
+/// A full roster: a chain of 32 nested workers, then 32 workers of the session.
+fn full_tree(s: *Screen) !void {
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    var ids: [64][8]u8 = undefined;
+    var rows: [64]client.wire.WorkerInfo = undefined;
+    for (&rows, &ids, 0..) |*row, *id, i| {
+        const text = try std.mem.print(id, "yw_{d:0>2}", .{i});
+        const nested = i > 0 and i < 32;
+        row.* = .{
+            .session = text,
+            .state = "done",
+            .name = "audit worker",
+            .parent_id = if (nested) rows[i - 1].session else "",
+            .depth = if (nested) @intCast(i) else 0,
+        };
+    }
+    try s.load_workers(&rows);
+}
+
+// no reference test: git grep -n -E 'depth|indent' a0301b53d -- src/gui/app_sidebar.odin
+//   (it indents each level with no cap; audit 1202 M8 shows labels past the sidebar edge)
+test "sidebar worker tree: the indent stops at the fourth level" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try full_tree(&s);
+    try T.expectEqual(0, s.ctx.clay_error_count);
+    const list = s.ctx.box_of(s.ctx.find_tag("sessions") orelse return error.TagNotFound) orelse
+        return error.TagNotFound;
+    const first = try s.text_box("child_0_0", "audit worker");
+    const second = try s.text_box("child_0_1", "audit worker");
+    const fourth = try s.text_box("child_0_3", "audit worker");
+    try T.expect(second.x > first.x);
+    try T.expectEqual(fourth.x, (try s.text_box("child_0_4", "audit worker")).x);
+    for ([_][]const u8{ "child_0_3", "child_0_8", "child_0_12" }) |tag| {
+        const label = try s.text_box(tag, "audit worker");
+        try T.expectEqual(fourth.x, label.x);
+        try T.expect(label.x + label.width <= list.x + list.width);
+    }
+}
+
 test "sidebar children: fold and expand without selecting a row" {
     var s = try Screen.init();
     defer s.deinit();

@@ -55,6 +55,9 @@ pub const REASON_H: f32 = 16;
 pub const DIVIDER_H: f32 = 12;
 /// Horizontal nesting indent per worker depth level in logical pixels.
 pub const WORKER_INDENT: f32 = 14;
+/// The deepest indent: a worker below the fourth level keeps the fourth level's indent, so its
+/// label stays in the sidebar. The server starts no worker past the fourth level.
+pub const WORKER_INDENT_DEPTH_MAX: u32 = 3;
 /// Maximum collapsed session IDs tracked across listing refreshes.
 const COLLAPSED_MAX: usize = 64;
 
@@ -2748,7 +2751,8 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child, card: bool) 
         .radius = .round,
         .clip_x = true,
     });
-    const depth_indent = @as(f32, @floatFromInt(child.depth)) * sizes.worker_indent;
+    const indent_depth = @min(child.depth, WORKER_INDENT_DEPTH_MAX);
+    const depth_indent = @as(f32, @floatFromInt(indent_depth)) * sizes.worker_indent;
     try space(ctx, @src(), sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0);
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
