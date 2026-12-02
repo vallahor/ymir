@@ -1580,8 +1580,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     const ctx = screen.ctx;
     const hit = ctx.box_of(ctx.find_tag("status_more").?).?;
-    // A project without a session has the start view in the prompt card's place.
-    const card_id = ctx.find_tag("prompt_card") orelse ctx.find_tag("start_view").?;
+    const card_id = ctx.find_tag("prompt_card").?;
     const prompt = ctx.box_of(card_id).?;
     const face_tag = if (plain) "more_plain" else "more_tab";
     const face_id = ctx.find_tag(face_tag) orelse return error.WrongMoreShape;
@@ -1810,8 +1809,9 @@ test "status More: 470 px composer and wide composer, two screen densities" {
 }
 
 // no reference test: git grep -n 'Start worktree' a0301b53d -- src/gui src/i18n finds none;
-// lesson 128: a fresh app shows the start view, and More sits on it as on the prompt card.
-test "status More: the fresh start view has a centered handle and no session skills" {
+// lesson 128: a fresh app shows the full-tab start view (no More pill); an empty session shows
+// More centered on the prompt card with the no-skills tooltip.
+test "status More: start view omits More; empty session has centered handle and no skills" {
     var screen: Screen = .{};
     try screen.init(pixels);
     defer screen.deinit();
@@ -1821,6 +1821,15 @@ test "status More: the fresh start view has a centered handle and no session ski
     screen.app.focus = .composer;
     try screen.settle();
     try testing.expectEqual(null, screen.app.current());
+    try testing.expect(screen.ctx.find_tag("start_view") != null);
+    try testing.expect(screen.ctx.find_tag("status_more") == null);
+    try testing.expect(screen.ctx.find_tag("prompt_card") == null);
+
+    try screen.app.set_sessions(&.{.{ .id = "s_empty", .title = "Empty", .status = .idle }});
+    try screen.app.set_current("s_empty");
+    screen.app.palette.loaded = true;
+    try screen.settle();
+    _ = screen.app.take_intent();
     try more_record(&screen, 1, false, false, false);
     try open_more(&screen);
     try screen.t.move_to(screen.ctx, "status_more_skills");
