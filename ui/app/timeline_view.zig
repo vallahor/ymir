@@ -1074,7 +1074,11 @@ pub const View = struct {
                     view.set_open(row, !view.open.isSet(row));
                 }
             },
-            .follow => view.cursor = null,
+            .follow => {
+                // As the Scroll to end pill: away from the end, the list moves only on a request.
+                view.cursor = null;
+                view.follow_requested = true;
+            },
             .copy => view.copy_pending = view.cursor != null,
             .left => view.shift -|= SHIFT_STEP_COLUMNS,
             .right => view.shift = @min(view.shift + SHIFT_STEP_COLUMNS, LINE_BYTES_MAX),
