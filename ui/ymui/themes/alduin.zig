@@ -57,6 +57,7 @@ pub const ALDUIN: themes.Preset = .{
         .line_number = hex("#878787"),
         .line_number_active = hex("#458588"),
         .line_active_bg = hex("#262626"),
+        .danger_text = .{}, // themes.theme mixes it from muted and danger.
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

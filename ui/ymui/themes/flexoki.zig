@@ -57,6 +57,7 @@ pub const FLEXOKI_DARK: themes.Preset = .{
         .line_number = hex("#878580"),
         .line_number_active = hex("#24837b"),
         .line_active_bg = hex("#2b261a"),
+        .danger_text = .{}, // themes.theme mixes it from muted and danger.
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
@@ -123,6 +124,7 @@ pub const FLEXOKI_LIGHT: themes.Preset = .{
         .line_number = hex("#6f6e69"),
         .line_number_active = hex("#3aa99f"),
         .line_active_bg = hex("#eee6cb"),
+        .danger_text = .{}, // themes.theme mixes it from muted and danger.
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

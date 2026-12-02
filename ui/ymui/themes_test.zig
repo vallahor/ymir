@@ -57,6 +57,27 @@ fn channel_difference(a: Rgba, b: Rgba) u8 {
     return most;
 }
 
+// no reference test: user decision 12-02 (docs/lessons/decisions/
+// a-failed-tool-s-output-body-is-danger-text-not-danger.md); the reference has no such color.
+test "themes: each theme has a danger_text of muted with danger, apart from danger" {
+    for (std.enums.values(themes.ThemeId)) |id| {
+        errdefer std.debug.print("theme {t}\n", .{id});
+        const theme = themes.theme(id);
+        const danger = theme.rgba(.danger);
+        const danger_text = theme.rgba(.danger_text);
+        switch (theme.source) {
+            // A terminal color is an ANSI index: a mix has no index, so the token keeps danger.
+            .terminal => try testing.expectEqual(danger, danger_text),
+            .rgb => {
+                const muted = theme.rgba(.muted);
+                const percent = themes.DANGER_TEXT_PERCENT;
+                try testing.expectEqual(themes.mix(muted, danger, percent), danger_text);
+                try testing.expect(!std.meta.eql(danger, danger_text));
+            },
+        }
+    }
+}
+
 test "themes: Targino has the values of its source table" {
     const targino = themes.preset(.targino);
     // The role, then the value of the source table (Zed keys for the UI; the keys of the
@@ -400,7 +421,8 @@ fn expect_gpui_preset(id: themes.ThemeId, name: []const u8, tone: themes.Tone) !
             .none, .clear, .pane_border => try testing.expectEqual(0, alpha),
             .tab_outline => try testing.expectEqual(id == .macos_classic_dark, alpha != 0),
             // The window roles fall back to the preset's own roles when it leaves them unset.
-            .title_bar, .tab_bar, .tab_active, .border_variant => {
+            // `themes.theme` mixes danger_text from the preset's muted and danger.
+            .title_bar, .tab_bar, .tab_active, .border_variant, .danger_text => {
                 try testing.expectEqual(0xff, themes.theme(id).rgba(token).a);
             },
             .scrim => try testing.expect(alpha > 0),

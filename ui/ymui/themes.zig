@@ -103,7 +103,6 @@ pub const Preset = struct {
     diff_add_gutter: ?Rgba = null,
     diff_remove_gutter: ?Rgba = null,
     diff_line_number: ?Rgba = null,
-    diff_selection_gutter: ?Rgba = null,
     diff_selection_bg: ?Rgba = null,
     diff_add_ink: ?Rgba = null,
     diff_remove_ink: ?Rgba = null,
@@ -194,6 +193,16 @@ pub fn preset(id: ThemeId) *const Preset {
 /// more. The chat cards and the Diff panel use these fills; their sign and bar are solid.
 pub const DIFF_LINE_PERCENT: u8 = 10;
 
+/// The danger in the body text of a failed tool's output, over the muted text. User decision
+/// 12-02 (docs/lessons/decisions/a-failed-tool-s-output-body-is-danger-text-not-danger.md): the
+/// body in full danger is too strong; the X and the exit mark keep danger.
+pub const DANGER_TEXT_PERCENT: u8 = 40;
+
+/// The `danger_text` color of a theme with these `muted` and `danger` colors.
+pub fn danger_text(muted: Rgba, danger: Rgba) Rgba {
+    return mix(muted, danger, DANGER_TEXT_PERCENT);
+}
+
 /// The theme of a preset, with the default styles.
 pub fn theme(id: ThemeId) Theme {
     const chosen = preset(id);
@@ -209,6 +218,9 @@ pub fn theme(id: ThemeId) Theme {
         colors.set(.diff_add, mix(panel, colors.get(.success), DIFF_LINE_PERCENT));
         colors.set(.diff_remove, mix(panel, colors.get(.danger), DIFF_LINE_PERCENT));
     }
+    if (chosen.source == .rgb) {
+        colors.set(.danger_text, danger_text(colors.get(.muted), colors.get(.danger)));
+    }
     return .{
         .colors = colors,
         .code = chosen.code,
@@ -219,7 +231,6 @@ pub fn theme(id: ThemeId) Theme {
         .diff_add_gutter = chosen.diff_add_gutter,
         .diff_remove_gutter = chosen.diff_remove_gutter,
         .diff_line_number = chosen.diff_line_number,
-        .diff_selection_gutter = chosen.diff_selection_gutter,
         .diff_selection_bg = chosen.diff_selection_bg,
         .diff_add_ink = chosen.diff_add_ink,
         .diff_remove_ink = chosen.diff_remove_ink,
@@ -360,6 +371,8 @@ fn semantic_colors(base: BaseColors) Colors {
             .line_number => base.line_number orelse base.muted,
             .line_number_active => base.line_number_active orelse base.accent,
             .line_active_bg => base.line_active_bg orelse base.selection,
+            // A terminal color is an ANSI index, which a mix has not; `theme` mixes the others.
+            .danger_text => base.danger,
             else => @field(base, @tagName(token)),
         };
         colors.set(token, color);
@@ -520,7 +533,6 @@ const TARGINO: Preset = .{
     .session_current_ink = hex("#d16d8a"),
     .diff_add_gutter = hex("#213f1c"),
     .diff_remove_gutter = hex("#502533"),
-    .diff_selection_gutter = hex("#3c2e3c"),
     .diff_selection_bg = hex("#2d1524"), // nvim Visual bg (init.lua:77)
     .diff_line_number = hex("#493441"), // zed editor.line_number
     .diff_add_ink = hex("#1a563f"), // zed version_control.added

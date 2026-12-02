@@ -57,6 +57,7 @@ pub const ASCIINEMA: themes.Preset = .{
         .line_number = hex("#6d6d6d"),
         .line_number_active = hex("#26b0d7"),
         .line_active_bg = hex("#1b272b"),
+        .danger_text = .{}, // themes.theme mixes it from muted and danger.
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
