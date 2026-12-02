@@ -208,13 +208,14 @@ pub const Field = enum {
             .thinking => "Thinking level",
             .effort_escalate => "Increase effort after a failure",
             .mode => "Approval mode",
-            .sandbox => "Enable sandbox",
-            .sandbox_net => "Sandbox network access",
-            .sandbox_bash => "Shell approval rules",
+            // src/i18n/i18n.odin:1862, :1864 and :1876
+            .sandbox => "OS sandbox for bash",
+            .sandbox_net => "Sandbox network",
+            .sandbox_bash => "Bash without asking in the sandbox",
             .tools_mode => "Tools",
             .driver => "Agent",
             .codemode_preferred => "Prefer codemode",
-            .codemode_stream => "Stream codemode calls",
+            .codemode_stream => "Streamed codemode", // src/gui/app_settings.odin:415
             .search => "Search with",
             .session_start => "Starting folder",
             .roots_file => "Library roots file",
@@ -230,31 +231,48 @@ pub const Field = enum {
 
     pub fn description(field: Field) []const u8 {
         return switch (field) {
+            // src/i18n/i18n.odin:2062 and :2079
             .model => "What a new session starts on. Last used: the model you picked last, " ++
-                "in any session.",
+                "in any session",
             .fallback => "What a session runs when its model is not available here (its " ++
-                "provider is not signed in, or the model is gone).",
+                "provider is not signed in, or the model is gone)",
             .thinking => "The thinking level of requests.",
             .effort_escalate => "After a structured failure, send the next request one " ++
                 "effort level up: on where the prompt cache keeps, force always, off never.",
             .mode => "What asks: read-only denies writes, ask asks for every action that is " ++
                 "not a read inside the workspace, auto and full allow all.",
-            .sandbox => "The OS sandbox around the agent's shells, in every mode.",
-            .sandbox_net => "The network of sandboxed shells: off, localhost only, the hosts " ++
-                "of the allowlist, or open.",
-            .sandbox_bash => "In ask mode, which sandboxed bash calls run without a card: " ++
-                "none, read-only commands, or all.",
-            .tools_mode => "The tools the provider gets: all sends every tool and codemode, " ++
-                "codemode sends codemode alone.",
-            .driver => "The agent for new sessions. Claude Code uses your own Claude login.",
+            // src/i18n/i18n.odin:1863, :1865 and :1877
+            .sandbox => "The agent's shells and what they start write only to the project, " ++
+                "its worktrees, the temp folder and tool caches, and cannot read ~/.ssh or " ++
+                "ymir's credentials (macOS: sandbox-exec; Linux: bwrap when installed; " ++
+                "Windows: none yet). In Ask mode, bash then runs without asking as the next " ++
+                "setting says",
+            .sandbox_net => "What the sandboxed shells may reach (Linux: Localhost is the " ++
+                "sandbox's own loopback)",
+            .sandbox_bash => "Ask mode, when a command really runs inside the OS sandbox: All " ++
+                "runs every bash command without the approval card, Read-only only commands " ++
+                "that only read, Ask shows the card as before. The hard locks still block; " ++
+                "without a sandbox every command asks",
+            // src/i18n/i18n.odin:2082
+            .tools_mode => "What the model gets: every tool and codemode, or codemode alone " ++
+                "(every tool stays callable in its scripts). A change applies from the next " ++
+                "request; the model's prompt cache is written again once",
+            // src/i18n/i18n.odin:1962 (set_driver_note)
+            .driver => "ymir: ymir's own agent with the keys of Settings → Providers. Claude " ++
+                "Code: claude -p with your own Claude login (a subscription stays inside " ++
+                "Claude Code); its tool asks come to ymir's approval card. Claude Code sessions " ++
+                "run on the session host and are listed and reopened as other sessions; ymir's " ++
+                "workers, context folds and skills do not apply to them. New sessions only",
+            // src/gui/app_settings.odin:409 and :413
             .codemode_preferred => "Prefer safe multi-step tool flows in codemode. Direct " ++
-                "tools remain available. It is prompt text only: it allows or refuses no tool.",
-            .codemode_stream => "What a codemode call runs while the model still writes it: " ++
-                "on runs each complete statement at once, reads starts its reads early, off " ++
-                "runs it all at the end.",
+                "tools remain available. Custom workflow and safety controls take precedence.",
+            .codemode_stream => "Run a codemode script's finished statements while the model " ++
+                "still writes it (native engine). Applies from the next answer.",
+            // src/i18n/i18n.odin:2037 (srch_tool_note)
             .search => "What ymir's agent greps and finds with first. When it cannot run " ++
                 "here, the next one answers (fff, then ripgrep, then ymir's built-in search, " ++
-                "which always runs). Each gives the same results.",
+                "which always runs). Each gives the same results. Applies to sessions started " ++
+                "from now on",
             .session_start => "Where a new session starts: the folder where ymir was started, " ++
                 "or the project root (the first folder at or above it with a .git entry).",
             .roots_file => "The user's library roots file, in place of ~/.ymir/roots.json.",
@@ -450,8 +468,8 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
     .{ .page = .models, .title = "Tools", .key = "row:Tools" },
     .{ .page = .models, .title = "Model prices", .key = "row:Model prices" },
     .{ .page = .security, .title = "Approval mode", .key = "row:Approval mode" },
-    .{ .page = .security, .title = "Enable sandbox", .key = "row:Enable sandbox" },
-    .{ .page = .security, .title = "Sandbox network access", .key = "row:Sandbox network access" },
+    .{ .page = .security, .title = "OS sandbox for bash", .key = "row:OS sandbox for bash" },
+    .{ .page = .security, .title = "Sandbox network", .key = "row:Sandbox network" },
     .{ .page = .code_checks, .title = "Checks", .key = "row:Checks" },
     .{ .page = .status_bar, .title = "Default status row", .key = "row:Default status row" },
     .{ .page = .github, .title = "GitHub token", .key = "row:GitHub token" },

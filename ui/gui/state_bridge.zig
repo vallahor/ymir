@@ -76,6 +76,7 @@ pub fn restore_with_images(
     app.client_settings.grammars_auto = state.settings.grammars_auto;
     app.client_settings.vsync_off = state.settings.vsync_off;
     app.client_settings.update_check = state.settings.update_check;
+    app.client_settings.reopen_default = state.settings.reopen_default;
     app.client_settings.set_update_url(state.settings.update_url);
     for (state.hidden_projects) |proj| {
         if (proj.bytes.len > 0) try screens.state.add_pin(app.gpa, &app.hidden_projects, proj.bytes);
@@ -268,6 +269,7 @@ pub fn capture(
     next.settings.grammars_auto = app.client_settings.grammars_auto;
     next.settings.vsync_off = app.client_settings.vsync_off;
     next.settings.update_check = app.client_settings.update_check;
+    next.settings.reopen_default = app.client_settings.reopen_default;
     next.settings.update_url = try arena.dupe(u8, app.client_settings.update_url());
     {
         var hp: std.ArrayList(saved.ProjectId) = .empty;
@@ -694,6 +696,7 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
         app.client_settings.grammars_auto = true;
         app.client_settings.vsync_off = true;
         app.client_settings.update_check = true;
+        app.client_settings.reopen_default = true;
         app.client_settings.set_update_url("https://example.com/releases.json");
         try screens.state.add_pin(gpa, &app.hidden_projects, "/tmp/old");
         try screens.state.add_pin(gpa, &app.hidden_status, "context");
@@ -739,6 +742,7 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
     try std.testing.expect(app.client_settings.grammars_auto);
     try std.testing.expect(app.client_settings.vsync_off);
     try std.testing.expect(app.client_settings.update_check);
+    try std.testing.expect(app.client_settings.reopen_default);
     try std.testing.expectEqualStrings("https://example.com/releases.json", app.client_settings.update_url());
     try std.testing.expectEqual(@as(usize, 1), app.hidden_projects.items.len);
     try std.testing.expectEqualStrings("/tmp/old", app.hidden_projects.items[0]);

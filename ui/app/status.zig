@@ -79,6 +79,8 @@ pub const SETTINGS = [_]Setting{
         .key = "mode",
         .about = "the security mode: what asks",
         .values = &.{ "read-only", "ask", "auto", "full" },
+        // src/i18n/i18n.odin:1819-1822 (mode_read_only ... mode_full)
+        .labels = &.{ "Read-only", "Ask", "Auto", "Full access" },
     },
     .{
         .key = "thinking",
@@ -99,11 +101,15 @@ pub const SETTINGS = [_]Setting{
         .key = "sandbox_net",
         .about = "the network of sandboxed shells",
         .values = &.{ "off", "localhost", "allowlist", "on" },
+        // src/i18n/i18n.odin:1866-1868; Allowlist is a value the reference does not have.
+        .labels = &.{ "Off", "Localhost", "Allowlist", "On" },
     },
     .{
         .key = "sandbox_bash",
         .about = "in ask mode, the bash calls that run with no card",
         .values = &.{ "ask", "read", "all" },
+        // src/i18n/i18n.odin:1878-1880 (set_sandbox_bash_ask, _read, _all)
+        .labels = &.{ "Ask", "Read-only", "All" },
     },
     .{
         .key = "codemode_stream",

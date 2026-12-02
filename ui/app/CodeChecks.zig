@@ -132,8 +132,6 @@ user_path_bytes: [PATH_BYTES_MAX]u8 = undefined,
 user_path_len: usize = 0,
 project_path_bytes: [PATH_BYTES_MAX]u8 = undefined,
 project_path_len: usize = 0,
-write_error_bytes: [ERROR_BYTES_MAX]u8 = undefined,
-write_error_len: usize = 0,
 pending_toggle: ?PendingToggle = null,
 
 pub fn deinit(self: *CodeChecks) void {
@@ -173,24 +171,17 @@ pub fn set_last_project(self: *CodeChecks, project_root: []const u8) void {
     self.last_project_len = n;
 }
 
-pub fn write_error(self: *const CodeChecks) []const u8 {
-    return self.write_error_bytes[0..self.write_error_len];
-}
-
-pub fn clear_write_error(self: *CodeChecks) void {
-    self.write_error_len = 0;
-}
-
-/// Format and record a checks.json save failure (`ck_failed`).
-pub fn set_write_error(self: *CodeChecks, file_path: []const u8, detail: []const u8) void {
-    const formatted = std.mem.print(
-        &self.write_error_bytes,
-        "Could not save {s}: {s}",
-        .{ file_path, detail },
-    ) catch |err| switch (err) {
-        error.NoSpaceLeft => self.write_error_bytes[0..self.write_error_bytes.len],
-    };
-    self.write_error_len = formatted.len;
+/// The text of a checks.json save failure (src/i18n/i18n.odin:2099, `ck_failed`); cut at
+/// the buffer's end.
+pub fn failed_text(
+    buffer: *[ERROR_BYTES_MAX]u8,
+    file_path: []const u8,
+    detail: []const u8,
+) []const u8 {
+    return std.mem.print(buffer, "Could not save {s}: {s}", .{ file_path, detail }) catch |err|
+        switch (err) {
+            error.NoSpaceLeft => buffer,
+        };
 }
 
 pub fn take_load_request(self: *CodeChecks) bool {
@@ -284,14 +275,6 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
         .role = .small,
         .color = .muted,
     });
-
-    if (self.write_error_len > 0) {
-        _ = try ymui.label(ctx, @src(), self.write_error(), .{
-            .tag = "checks_error",
-            .role = .small,
-            .color = .danger,
-        });
-    }
 
     try controls.section_header(ctx, @src(), "Checkers", .{ .tag = "checks_head" });
     for (self.checks, 0..) |*ch, idx| {

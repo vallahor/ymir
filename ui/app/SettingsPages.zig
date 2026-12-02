@@ -56,6 +56,8 @@ pub const ClientSettings = struct {
     grammars_auto: bool = false,
     vsync_off: bool = false,
     update_check: bool = false,
+    /// Every session opens on the default model (reference st.reopen_default).
+    reopen_default: bool = false,
     update_url_bytes: [UPDATE_URL_BYTES_MAX]u8 = undefined,
     update_url_len: u16 = 0,
     // Trigger editor field buffers (UI-only state).
@@ -133,7 +135,10 @@ pub fn draw_general(
     const start_labels = [_][]const u8{ "Launch folder", "Git root", "Home" };
     const start_row = try controls.settings_row_begin(ctx, @src(), .{
         .title = "Start at",
-        .description = "Where a new session opens when no folder is named",
+        // src/gui/app_settings.odin:405
+        .description = "The working folder of a session opened on a folder: the launch " ++
+            "folder (or the DIR given), or its git root. The project root (.ymir, AGENTS.md, " ++
+            "settings) is the git root either way. Applies the next time ymir starts",
         .dirty = cs.start_at != .cwd,
     });
     if (start_row.reset) {
