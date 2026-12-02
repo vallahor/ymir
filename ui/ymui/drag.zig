@@ -124,6 +124,16 @@ pub fn preview(
     options: element.BoxOptions,
 ) context.Error!void {
     if (ctx.drag.phase != .moving) return;
+    try overlay(ctx, src, box, options);
+}
+
+/// Paint drag feedback for a drag that another context owns (a drag from another window).
+pub fn overlay(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    box: Rect,
+    options: element.BoxOptions,
+) context.Error!void {
     const id = try ctx.make_id(src, options.key);
     var decl = element.box_declaration(ctx, options);
     decl.layout.sizing = .{

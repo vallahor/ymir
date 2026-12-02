@@ -115,6 +115,145 @@ test "dock: limits of the operations" {
     try testing.expectEqual(dock.NODES_MAX, tree.used());
 }
 
+/// The tree under `node` as text: "h0.20(sidebar,v0.50(chat,views))", a stack "[chat|views]".
+fn shape(tree: *const Tree, node: dock.Index, w: *std.Io.Writer) !void {
+    switch (tree.nodes[@backingInt(node)]) {
+        .free => try w.writeAll("free"),
+        .leaf => |leaf| {
+            if (leaf.len > 1) try w.writeByte('[');
+            for (leaf.slice(), 0..) |item, slot| {
+                if (slot > 0) try w.writeByte('|');
+                try w.writeAll(@tagName(item));
+            }
+            if (leaf.len > 1) try w.writeByte(']');
+        },
+        .split => |joint| {
+            const axis: u8 = if (joint.axis == .horizontal) 'h' else 'v';
+            try w.print("{c}{d:.2}(", .{ axis, joint.ratio });
+            try shape(tree, joint.first, w);
+            try w.writeByte(',');
+            try shape(tree, joint.second, w);
+            try w.writeByte(')');
+        },
+    }
+}
+
+fn expect_shape(expected: []const u8, tree: *const Tree, node: dock.Index) !void {
+    var buffer: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try shape(tree, node, &w);
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+const RECT: dock.WindowRect = .{ .x = 1600, .y = 120, .width = 400, .height = 500 };
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock floats: a panel floats in its own window and comes back where it was" {
+    var tree: Tree = .default;
+    const slot = try tree.float(.sidebar, RECT);
+    try testing.expect(tree.valid());
+    const float = tree.floats[slot];
+    try testing.expectEqual(RECT, float.rect);
+    try testing.expectEqual(.sidebar, float.panel);
+    try expect_shape("sidebar", &tree, float.root);
+    try testing.expectEqual(slot, tree.float_of(tree.find(.sidebar).leaf));
+    try testing.expectEqual(null, tree.float_of(tree.find(.chat).leaf));
+    try expect_shape("h0.60(chat,views)", &tree, tree.root);
+    try testing.expectEqual(dock.Index.none, tree.sides().left);
+    tree.unfloat(slot);
+    try testing.expect(tree.valid());
+    try testing.expectEqual(dock.Index.none, tree.floats[slot].root);
+    try expect_shape("h0.20(sidebar,h0.60(chat,views))", &tree, tree.root);
+    try testing.expectEqual(dock.Tree.default.sides().left != .none, tree.sides().left != .none);
+    // A panel that left a stack comes back into it, at its slot.
+    try tree.move(.views, tree.find(.chat).leaf, 0);
+    const views = try tree.float(.views, RECT);
+    try expect_shape("h0.20(sidebar,chat)", &tree, tree.root);
+    tree.unfloat(views);
+    try expect_shape("h0.20(sidebar,[views|chat])", &tree, tree.root);
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock floats: a split leaf comes back beside the node it was beside" {
+    var tree: Tree = .default;
+    try tree.split(.views, tree.find(.chat).leaf, .bottom);
+    try expect_shape("h0.20(sidebar,v0.50(chat,views))", &tree, tree.root);
+    const slot = try tree.float(.sidebar, RECT);
+    try expect_shape("v0.50(chat,views)", &tree, tree.root);
+    tree.unfloat(slot);
+    try expect_shape("h0.20(sidebar,v0.50(chat,views))", &tree, tree.root);
+    const views = try tree.float(.views, RECT);
+    tree.unfloat(views);
+    try expect_shape("h0.20(sidebar,v0.50(chat,views))", &tree, tree.root);
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock floats: a panel joins a floating window, and all come back when it closes" {
+    var tree: Tree = .default;
+    const slot = try tree.float(.views, RECT);
+    try tree.move(.sidebar, tree.floats[slot].root, 9);
+    try testing.expect(tree.valid());
+    try expect_shape("chat", &tree, tree.root);
+    try expect_shape("[views|sidebar]", &tree, tree.floats[slot].root);
+    // A split inside the floating window.
+    try tree.split(.sidebar, tree.find(.views).leaf, .left);
+    try expect_shape("h0.50(sidebar,views)", &tree, tree.floats[slot].root);
+    try testing.expect(tree.valid());
+    tree.unfloat(slot);
+    try testing.expect(tree.valid());
+    try expect_shape("h0.60(chat,[views|sidebar])", &tree, tree.root);
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock floats: a home that floats too gives the default place" {
+    var tree: Tree = .default;
+    try tree.split(.sidebar, tree.find(.views).leaf, .right);
+    const sidebar = try tree.float(.sidebar, RECT);
+    const views = try tree.float(.views, RECT);
+    try testing.expect(sidebar != views);
+    try expect_shape("chat", &tree, tree.root);
+    tree.unfloat(sidebar);
+    try expect_shape("h0.20(sidebar,chat)", &tree, tree.root);
+    tree.unfloat(views);
+    try expect_shape("h0.20(sidebar,h0.60(chat,views))", &tree, tree.root);
+    try testing.expect(tree.valid());
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock floats: the chat stays in the main window; limits and broken floats" {
+    var tree: Tree = .default;
+    try testing.expectError(error.Pinned, tree.float(.chat, RECT));
+    const slot = try tree.float(.views, RECT);
+    const root = tree.floats[slot].root;
+    try testing.expectError(error.Pinned, tree.move(.chat, root, 0));
+    try testing.expectError(error.Pinned, tree.split(.chat, root, .left));
+    // A panel alone in its window does not float again.
+    try testing.expectError(error.Unchanged, tree.float(.views, RECT));
+    // A panel of a window with two panels floats in a second window.
+    try tree.move(.sidebar, root, 1);
+    const second = try tree.float(.sidebar, RECT);
+    try testing.expect(second != slot);
+    try testing.expect(tree.valid());
+    var broken = tree;
+    broken.floats[second].rect.width = 0;
+    try testing.expect(!broken.valid());
+    broken = tree;
+    broken.floats[second].root = tree.root;
+    try testing.expect(!broken.valid());
+    broken = tree;
+    broken.floats[second].root = .none;
+    try testing.expect(!broken.valid());
+    // The last panel of a window moved out closes the window.
+    try tree.move(.sidebar, tree.root, 0);
+    try testing.expectEqual(dock.Index.none, tree.floats[second].root);
+    try testing.expect(tree.valid());
+}
+
 const state_file = @import("state.zig");
 const gpa = std.testing.allocator;
 
@@ -133,6 +272,65 @@ fn expect_same(expected: *const dock.Tree, actual: *const dock.Tree) !void {
             .split => |joint| try std.testing.expectEqual(joint, got.split),
         }
     }
+    for (expected.floats, actual.floats) |want, got| {
+        try std.testing.expectEqual(want.root, got.root);
+        if (want.root == .none) continue;
+        try std.testing.expectEqual(want.rect, got.rect);
+        try std.testing.expectEqual(want.panel, got.panel);
+        try std.testing.expectEqual(want.home, got.home);
+    }
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock layouts: floating windows save and load with their place in version 2" {
+    var state = state_file.defaults(.{});
+    defer state.deinit(gpa);
+    var tree: dock.Tree = .default;
+    try tree.split(.views, tree.find(.chat).leaf, .bottom);
+    _ = try tree.float(.sidebar, .{ .x = -40, .y = 30, .width = 420, .height = 610 });
+    var joined: dock.Tree = .default;
+    try joined.move(.views, joined.find(.chat).leaf, 1);
+    _ = try joined.float(.views, .{ .x = 5, .y = 6, .width = 700, .height = 800 });
+    try std.testing.expect(joined.floats[0].home == .join);
+    state.docks.last = tree;
+    state.docks.saved[4] = joined;
+    const text = try state_file.marshal(gpa, &state);
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "\"dock\": {\n\t\t\"version\": 2,\n") != null);
+    var loaded = try state_file.parse(gpa, text, .{});
+    defer loaded.deinit(gpa);
+    try expect_same(&tree, &(loaded.docks.last orelse return error.NoTree));
+    try expect_same(&joined, &(loaded.docks.saved[4] orelse return error.NoTree));
+    // A floating window that is not whole drops the tree.
+    const broken =
+        \\{"version":1,"dock":{"version":2,"tree":{"root":0,"nodes":[{"leaf":{"items":
+        \\["chat","views"],"active":0}},{"leaf":{"items":["sidebar"],"active":0}}],
+        \\"floats":[{"root":1,"x":0,"y":0,"width":0,"height":300,"panel":"sidebar",
+        \\"home":{"default":{}}}]}}}
+    ;
+    var dropped = try state_file.parse(gpa, broken, .{});
+    defer dropped.deinit(gpa);
+    try std.testing.expectEqual(null, dropped.docks.last);
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock layouts: a version 1 tree loads unchanged, with no floating window" {
+    var state = try state_file.parse(gpa,
+        \\{"version":1,"dock":{"version":1,"tree":{"root":0,"nodes":[
+        \\{"split":{"axis":"horizontal","ratio":0.2,"first":1,"second":2}},
+        \\{"leaf":{"items":["sidebar"],"active":0}},
+        \\{"split":{"axis":"horizontal","ratio":0.6,"first":3,"second":4}},
+        \\{"leaf":{"items":["chat"],"active":0}},{"leaf":{"items":["views"],"active":0}}]},
+        \\"saved":{"Layout 2":{"root":0,"nodes":[{"leaf":{"items":["chat","sidebar","views"],
+        \\"active":2}}]}}}}
+    , .{});
+    defer state.deinit(gpa);
+    try expect_same(&dock.Tree.default, &(state.docks.last orelse return error.NoTree));
+    const saved = state.docks.saved[1] orelse return error.NoTree;
+    try std.testing.expectEqual(.views, saved.nodes[0].leaf.shown());
+    for (saved.floats) |float| try std.testing.expectEqual(dock.Index.none, float.root);
 }
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
 // in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
@@ -158,7 +356,7 @@ test "dock layouts: the last tree and a saved layout come back from the state fi
 // in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
 test "dock layouts: an unknown version or a broken tree loads no tree and keeps the file" {
     const cases = [_][]const u8{
-        \\{"version":1,"layout":{"sidebar_w":300},"dock":{"version":2,"tree":
+        \\{"version":1,"layout":{"sidebar_w":300},"dock":{"version":3,"tree":
         \\{"root":0,"nodes":[{"leaf":{"items":["sidebar","chat","views"],"active":0}}]}}}
         ,
         \\{"version":1,"layout":{"sidebar_w":300},"dock":{"version":1,"tree":
