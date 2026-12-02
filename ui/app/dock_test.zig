@@ -225,20 +225,29 @@ test "dock floats: a home that floats too gives the default place" {
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
-test "dock floats: the chat stays in the main window; limits and broken floats" {
+test "dock floats: chat floats too; last main panel stays; limits and broken floats" {
     var tree: Tree = .default;
-    try testing.expectError(error.Pinned, tree.float(.chat, RECT));
+    const chat_slot = try tree.float(.chat, RECT);
+    try testing.expectEqual(chat_slot, tree.float_of(tree.find(.chat).leaf));
+    try testing.expect(tree.valid());
+    tree.unfloat(chat_slot);
+    try testing.expectEqual(null, tree.float_of(tree.find(.chat).leaf));
+    try testing.expect(tree.valid());
     const slot = try tree.float(.views, RECT);
     const root = tree.floats[slot].root;
-    try testing.expectError(error.Pinned, tree.move(.chat, root, 0));
-    try testing.expectError(error.Pinned, tree.split(.chat, root, .left));
-    // A panel alone in its window does not float again.
-    try testing.expectError(error.Unchanged, tree.float(.views, RECT));
+    try tree.move(.chat, root, 0);
+    try testing.expectEqual(slot, tree.float_of(tree.find(.chat).leaf));
+    try testing.expect(tree.valid());
+    // The last remaining panel in the main window cannot float or move into a float.
+    try testing.expectError(error.Last, tree.float(.sidebar, RECT));
+    try testing.expectError(error.Last, tree.move(.sidebar, root, 0));
+    try testing.expectError(error.Last, tree.split(.sidebar, root, .left));
     // A panel of a window with two panels floats in a second window.
-    try tree.move(.sidebar, root, 1);
-    const second = try tree.float(.sidebar, RECT);
+    const second = try tree.float(.chat, RECT);
     try testing.expect(second != slot);
     try testing.expect(tree.valid());
+    // A panel alone in its window does not float again.
+    try testing.expectError(error.Unchanged, tree.float(.views, RECT));
     var broken = tree;
     broken.floats[second].rect.width = 0;
     try testing.expect(!broken.valid());
@@ -249,7 +258,7 @@ test "dock floats: the chat stays in the main window; limits and broken floats" 
     broken.floats[second].root = .none;
     try testing.expect(!broken.valid());
     // The last panel of a window moved out closes the window.
-    try tree.move(.sidebar, tree.root, 0);
+    try tree.move(.chat, tree.root, 0);
     try testing.expectEqual(dock.Index.none, tree.floats[second].root);
     try testing.expect(tree.valid());
 }
