@@ -3578,6 +3578,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 options,
                 row_hot,
                 if (view.shifted(line)) shift_width else 0,
+                thought_seconds(timeline, line.row),
             );
             ymui.row_end(ctx);
             break :body b;
@@ -5618,6 +5619,8 @@ fn draw_line(
     draw_options: DrawOptions,
     row_hot: bool,
     offset: f32,
+    /// A thought that ended: how long it took, in seconds; null: unknown.
+    thought_s: ?i64,
 ) Error!void {
     const diff = draw_options.diff;
     const part = view_part_of(view, line, row);
@@ -5923,11 +5926,20 @@ fn draw_line(
             },
             else => {
                 const kind_options: ymui.element.LabelOptions = .{ .color = .faint, .wrap = .none };
-                // A thought that ended reads "Thought" (reference: src/gui/app_thinking.odin:29).
+                // A thought that ended reads "Thought", or "Thought for 12s" when its time is
+                // known (reference: src/gui/app_thinking.odin:29-31).
                 const done_thinking = row.kind == .reasoning and row.state != .running;
-                const label = if (done_thinking) "Thought" else note_label(row.kind);
+                var thought_buffer: [THOUGHT_BYTES_MAX]u8 = undefined;
+                const label = if (done_thinking)
+                    thought_label(&thought_buffer, thought_s)
+                else
+                    note_label(row.kind);
                 _ = try ymui.label(ctx, @src(), label, kind_options);
-                const text = clip(if (part.len > 0) part else row.title);
+                var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
+                const shown = if (row.kind == .reasoning)
+                    thinking_preview(&preview_buffer, row.body)
+                else if (part.len > 0) part else row.title;
+                const text = clip(shown);
                 _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
             },
         },
@@ -6553,6 +6565,83 @@ pub const CLOCK_BYTES_MAX = 26;
 
 /// A running time as "0:12", "12:05" or "1:02:03".
 /// reference: src/gui/app_working.odin:98-102 (`clock`)
+const THOUGHT_BYTES_MAX = 40;
+const PREVIEW_BYTES_MAX = 512;
+
+/// The first line of a thought as plain text, up to its first sentence's end: no heading,
+/// quote, list or emphasis marks. reference: src/gui/app_thinking.odin:68-85
+fn thinking_preview(buffer: *[PREVIEW_BYTES_MAX]u8, text: []const u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var line: []const u8 = "";
+    while (lines.next()) |each| {
+        line = std.mem.trim(u8, each, " \t\r");
+        if (line.len > 0) break;
+    }
+    line = std.mem.trimStart(u8, line, "#>-+ ");
+    // Only a whole bold line or joined headings are titles; inline emphasis is prose.
+    if (std.mem.startsWith(u8, line, "**")) {
+        if (std.mem.find(u8, line[2..], "**")) |end| {
+            const tail = line[2 + end + 2 ..];
+            if (tail.len == 0 or std.mem.startsWith(u8, tail, "**")) line = line[2 .. 2 + end];
+        }
+    }
+    line = markdown.clip_utf8(line, PREVIEW_BYTES_MAX);
+    @memcpy(buffer[0..line.len], line);
+    var plain = buffer[0..line.len];
+    // The reference removes "*", then "__", then "`", in that order.
+    for ([_][]const u8{ "*", "__", "`" }) |mark| {
+        var write: usize = 0;
+        var read: usize = 0;
+        while (read < plain.len) {
+            if (std.mem.startsWith(u8, plain[read..], mark)) {
+                read += mark.len;
+            } else {
+                plain[write] = plain[read];
+                write += 1;
+                read += 1;
+            }
+        }
+        plain = plain[0..write];
+    }
+    const trimmed = std.mem.trim(u8, plain, "_ ");
+    if (std.mem.find(u8, trimmed, ". ")) |end| return trimmed[0 .. end + 1];
+    return trimmed;
+}
+
+/// How long the thought at `index` took: until the row after it (the answer or a tool call),
+/// in seconds. Null: not an ended thought, or its time is unknown.
+/// reference: src/gui/app_thinking.odin:60-65 (thought_ms)
+fn thought_seconds(timeline: *const Timeline, index: u32) ?i64 {
+    const row = timeline.row(index);
+    if (row.kind != .reasoning or row.state == .running) return null;
+    if (index + 1 >= timeline.row_count()) return null;
+    const next = timeline.row(index + 1);
+    // A user message after it would count the user's time.
+    if (next.kind == .user_message) return null;
+    const start = row.at_s orelse return null;
+    const end = next.at_s orelse return null;
+    if (end <= start) return null;
+    return end - start;
+}
+
+/// "Thought", or "Thought for" and the time (reference: src/gui/app_thinking.odin:31 and
+/// src/agent/fold.odin:110-117, format_duration: "12s", "2m 5s", "1h 3m").
+fn thought_label(buffer: *[THOUGHT_BYTES_MAX]u8, seconds: ?i64) []const u8 {
+    const s = seconds orelse return "Thought";
+    assert(s > 0);
+    const result = if (s < 60)
+        std.mem.print(buffer, "Thought for {d}s", .{s})
+    else if (s < 3600)
+        std.mem.print(buffer, "Thought for {d}m {d}s", .{ @divFloor(s, 60), @mod(s, 60) })
+    else
+        std.mem.print(buffer, "Thought for {d}h {d}m", .{
+            @divFloor(s, 3600),
+            @mod(@divFloor(s, 60), 60),
+        });
+    // The longest text, "Thought for " and two i64 numbers, fits the buffer.
+    return result catch unreachable;
+}
+
 pub fn clock(buffer: *[CLOCK_BYTES_MAX]u8, seconds: u64) []const u8 {
     const minute = seconds / 60 % 60;
     const second = seconds % 60;

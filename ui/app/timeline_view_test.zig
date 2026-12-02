@@ -878,6 +878,32 @@ test "timeline reasoning: a running thought reads Thinking, a completed one Thou
     try testing.expect(std.mem.find(u8, done_recorded, "\"Thinking\"") == null);
 }
 
+// reference: src/gui/app_thinking.odin:68-85 (thinking_preview: the first line up to its first
+// sentence's end, without heading, list or emphasis marks)
+test "timeline reasoning: the preview is the first sentence without its marks" {
+    var f = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"running\"," ++
+        "\"data\":{\"text\":\"\\n## Check the `parser` *first*. Then the tests.\\nMore.\"}}");
+    defer f.deinit();
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Check the parser first.\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "Then the tests") == null);
+}
+
+// reference: src/gui/app_thinking.odin:25,31 (a thought that ended reads "Thought for %s",
+// i18n.odin:809) and :60-65 (thought_ms: until the next message), fold.odin:110-117 ("12s")
+test "timeline reasoning: a completed thought reads Thought for its time until the answer" {
+    var f = try MarkdownFrame.init("x");
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+        "\"at\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"text\":\"Check the parser.\"}}," ++
+        "{\"id\":\"m\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"at\":\"2026-12-02T10:00:12.000Z\",\"data\":{\"text\":\"Done.\"}}]}");
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Thought for 12s\"") != null);
+}
+
 // reference: src/agent/api_events.odin:149-158 (request.opened is a dialog, never a timeline
 // row; request.resolved closes the dialog)
 test "timeline request: an approval request draws no row under its card" {

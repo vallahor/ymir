@@ -167,6 +167,9 @@ message_text: std.ArrayList(u8) = .empty,
 /// The open reasoning item of the model call and its text so far; empty: none.
 reasoning_id: std.ArrayList(u8) = .empty,
 reasoning_text: std.ArrayList(u8) = .empty,
+/// When the open reasoning item started: its `at` on each event, so a client can tell how
+/// long the model thought (until the item after it).
+reasoning_at_ms: i64 = 0,
 /// Ids are `<prefix><epoch>.<n>`: the open time and a counter, unique across opens.
 id_epoch: i64,
 id_count: u64 = 0,
@@ -1999,6 +2002,7 @@ fn reasoning_delta(runner: *Runner, text: []const u8) !void {
         var id_buffer: [ID_BYTES]u8 = undefined;
         try runner.reasoning_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "r"));
         runner.reasoning_text.clearRetainingCapacity();
+        runner.reasoning_at_ms = runner.clock.wall_ms();
         try runner.publish_reasoning_item(.@"item.started", .running);
     }
     const offset: i64 = @intCast(runner.reasoning_text.items.len);
@@ -2033,7 +2037,7 @@ fn publish_reasoning_item(
         .turn = runner.turn.items,
         .kind = .reasoning,
         .status = status,
-        .at = runner.now_text(&time_buffer),
+        .at = session.rfc3339_ms(&time_buffer, runner.reasoning_at_ms),
         .data = .{ .text = runner.reasoning_text.items },
     };
     const id = runner.reasoning_id.items;
