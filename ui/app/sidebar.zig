@@ -813,13 +813,11 @@ pub fn row_title(app: *const App, index: u32, buffer: *[TEXT_BYTES_MAX]u8) []con
     }
     const title = app.session_title(index);
     if (title.len > 0) return title;
-    const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
-    if (ungrouped) return id;
     if (app.is_current(index)) {
         const prompt = app.first_user_prompt();
         if (prompt.len > 0) return new_title(prompt, buffer);
     }
-    return id;
+    return "New session";
 }
 
 /// Derive provider subagent depth from its session path ("/session/" count)
@@ -2325,8 +2323,13 @@ fn draw_session(
     const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
     const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
     const cell_gap = if (ctx.metrics.unit == .cell and left > 0) gap else 0;
-    var room = frame.width - inset - cell_gap - left - sizes.icon_tile - 2 * gap -
-        detail_width - sizes.row_right;
+    const min_title: f32 = 64;
+    const cmd_jump = app.side.cmd_held and session.jump_n > 0 and session.jump_n <= 9;
+    const base_room = frame.width - inset - cell_gap - left - sizes.icon_tile - gap -
+        sizes.row_right;
+    const show_detail = ctx.metrics.unit != .pixel or cmd_jump or
+        base_room - detail_width - gap >= min_title;
+    var room = if (show_detail) base_room - detail_width - gap else base_room;
     var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
     const arrow: Icon = if (is_workers_collapsed(app, index)) .chevron_right else .chevron_down;
     const fold_text = if (count > 0)
@@ -2340,8 +2343,12 @@ fn draw_session(
         const entry = app.sessions.items[index];
         const quarter = frame.width / 4;
         const name = project_name(app, entry.project);
-        project_text = fit_text(ctx, .small, name, quarter, &project_buffer);
-        if (project_text.len > 0) room -= ctx.text_size(.small, project_text).width + gap;
+        const candidate = fit_text(ctx, .small, name, quarter, &project_buffer);
+        const proj_w = if (candidate.len > 0) ctx.text_size(.small, candidate).width + gap else 0;
+        if (candidate.len > 0 and (ctx.metrics.unit != .pixel or room - proj_w >= min_title)) {
+            project_text = candidate;
+            room -= proj_w;
+        }
     }
     var resolved_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const title_or_id = row_title(app, index, &resolved_buf);
@@ -2395,35 +2402,52 @@ fn draw_session(
             .wrap = .none,
         });
     }
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = detail_width },
-        .align_x = .end,
-        .align_y = .center,
-    });
-    const active_s = app.sessions.items[index].active_s;
-    if (app.side.cmd_held and session.jump_n > 0 and session.jump_n <= 9) {
-        var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
-        const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
-        _ = try ymui.label(ctx, @src(), cmd_text, .{ .role = .small, .color = .faint, .wrap = .none });
-    } else if (hit.hovered and ctx.metrics.unit == .pixel and !ungrouped) {
-        const pinned = app.sessions.items[index].pinned;
-        const pin_tip = if (pinned) "Unpin session" else "Pin session";
-        if (try icon_button_tip(ctx, @src(), .oct_pin, sizes.icon_tile + 4, "session_pin", pin_tip)) {
-            app.sessions.items[index].pinned = !pinned;
-            ctx.refresh(@src());
-        }
-    } else if (ungrouped) {
-        _ = try ymui.label(ctx, @src(), status_text, .{
-            .role = .small,
-            .color = status_color(status),
-            .wrap = .none,
+    if (show_detail) {
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .width = .{ .fixed = detail_width },
+            .align_x = .end,
+            .align_y = .center,
         });
-    } else if (app.side.now_s > 0 and active_s > 0) {
-        var age_buffer: [TAG_BYTES_MAX]u8 = undefined;
-        const age = age_short(app.side.now_s - active_s, &age_buffer);
-        _ = try ymui.label(ctx, @src(), age, .{ .role = .small, .color = .faint, .wrap = .none });
+        const active_s = app.sessions.items[index].active_s;
+        if (cmd_jump) {
+            var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
+            const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
+            _ = try ymui.label(ctx, @src(), cmd_text, .{
+                .role = .small,
+                .color = .faint,
+                .wrap = .none,
+            });
+        } else if (hit.hovered and ctx.metrics.unit == .pixel and !ungrouped) {
+            const pinned = app.sessions.items[index].pinned;
+            const pin_tip = if (pinned) "Unpin session" else "Pin session";
+            if (try icon_button_tip(
+                ctx,
+                @src(),
+                .oct_pin,
+                sizes.icon_tile + 4,
+                "session_pin",
+                pin_tip,
+            )) {
+                app.sessions.items[index].pinned = !pinned;
+                ctx.refresh(@src());
+            }
+        } else if (ungrouped) {
+            _ = try ymui.label(ctx, @src(), status_text, .{
+                .role = .small,
+                .color = status_color(status),
+                .wrap = .none,
+            });
+        } else if (app.side.now_s > 0 and active_s > 0) {
+            var age_buffer: [TAG_BYTES_MAX]u8 = undefined;
+            const age = age_short(app.side.now_s - active_s, &age_buffer);
+            _ = try ymui.label(ctx, @src(), age, .{
+                .role = .small,
+                .color = .faint,
+                .wrap = .none,
+            });
+        }
+        ymui.box_end(ctx);
     }
-    ymui.box_end(ctx);
     ymui.row_end(ctx);
     if (pixel_reason) {
         _ = try ymui.row_begin(ctx, @src(), .{
@@ -3569,4 +3593,33 @@ test "sidebar: row_reason formats Awaiting, Asked, and Failed prefixes" {
         "\"header\":\"Database\",\"options\":[{\"label\":\"Postgres\",\"description\":\"\"}]}]}";
     const parsed_q = ask_first_question(ask_title, &q_buf) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("Which database should the service use?", parsed_q);
+}
+
+// reference: src/gui/app_sidebar.odin:329-337 (row_title never returns a raw session id)
+test "sidebar: row_title shows New session for untitled sessions instead of raw id" {
+    const gpa = testing.allocator;
+    var app = App.init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_f0cc0240da88be9d", .title = "", .status = .idle },
+    });
+    var buf: [TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("New session", row_title(&app, 0, &buf));
+}
+
+// no reference test: git grep -n '760' a0301b53d -- 'src/gui/*_test.odin' finds none.
+test "sidebar: narrow pixel row hides detail column to keep title readable" {
+    const gpa = testing.allocator;
+    var app = App.init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_1", .title = "Refactor auth middleware", .status = .idle },
+    });
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Refactor") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"…\"") == null);
 }
