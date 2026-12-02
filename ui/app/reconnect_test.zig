@@ -337,13 +337,14 @@ test "session browsing: a live title event renames the open row" {
     try s.frames(&.{ "Named now", "Other work" });
 }
 
-// no reference test: GUI tests for first-prompt title refresh over the wire.
+// no reference test: GUI tests for first-prompt title refresh over the wire. The untitled row
+// reads "New session" before (src/gui/app_sidebar.odin:329-337 row_title).
 test "session browsing: the first completed turn reads the server title" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
     try s.start("{\"sessions\":[" ++ ROOT ++ "]}", &.{ROSTER});
-    try s.frames(&.{"root"});
+    try s.frames(&.{"New session"});
     const event =
         \\{"session":"root","seq":8,"type":"turn.completed","data":{"status":"completed"}}
     ;
@@ -354,6 +355,7 @@ test "session browsing: the first completed turn reads the server title" {
     s.reset();
     try s.frames(&.{"Root work"});
     try testing.expectEqual(0, s.title_count("root"));
+    try testing.expectEqual(0, s.title_count("New session"));
 }
 
 // no reference test: GUI tests for Show More or paging through project/sessions.
