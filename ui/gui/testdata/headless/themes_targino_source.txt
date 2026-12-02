@@ -6,10 +6,10 @@ wait "Send a prompt to start"
 click "<Oct_Gear>"
 click "=Appearance"
 wait "=Interface theme"
-click "=Classic (default)"
+click "=Server theme"
 wait "=Targino"
 click "=Targino"
-click "=Classic (default)"
+click "=Server theme"
 wait "=Targino" #2
 # the open menu: elevated_surface.background, element.selected (current row), element.hover
 expect-fill 820 735 #191319

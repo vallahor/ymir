@@ -40,7 +40,7 @@ diff_source: git branches (the work folder is no git repo): does not draw "=feat
 diff_toolbar: right pane: the Changes view (git): does not draw "a_big.txt" (line 6)
 edit_counts: the Show Work toggle: does not draw "Show Work" (line 16)
 error_line: does not draw "retry 1/10: 502 · upstream/network reset" (line 10)
-files_view: the view launcher does not offer "Pull requests" (line 8)
+files_view: the file view has no line pick on the numbers: does not draw "Add to prompt" (line 30)
 find_tool_output: the tool-group row (N tools): does not draw "2 tools" (line 21)
 first_run: the reference start screen (the project name and the provider setup): does not draw "launch" (line 5)
 footers: does not draw "what time is it" (line 18)
@@ -149,7 +149,7 @@ tabs_scroll: needs host state: workers
 tabs_scroll_reverse: needs host state: workers
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-themes_targino_source: settings: does not draw "<Oct_Gear>" (line 6)
+themes_targino_source: the headless runner has no expect-fill command (line 15)
 themes_workers: needs host state: workers
 thinking: does not draw "0 tools" (line 12)
 tool_output: drawn 1 times, want none (line 16)
