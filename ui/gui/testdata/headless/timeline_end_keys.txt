@@ -1,0 +1,30 @@
+# A1-05: after a wheel scroll up and a click in the timeline, End and Cmd+Down go back to the
+# end and follow again.
+# no reference test: git grep -n 'key end' a0301b53d -- src/gui/testdata (the reference binds no
+# End in the timeline)
+size 1400 900
+wait "Send a prompt to start"
+type "explain"
+key enter
+agent-expect prompt
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"explain"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"explain"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Paragraph 1 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 2 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 3 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 4 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 5 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 6 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 7 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 8 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 9 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 10 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 11 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 12 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 13 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 14 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 15 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 16 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 17 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 18 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 19 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 20 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 21 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 22 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 23 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 24 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 25 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 26 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 27 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 28 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 29 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 30 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 31 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 32 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 33 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 34 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 35 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 36 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 37 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 38 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 39 explains a detail of the sample project so the answer is long enough to scroll.\n\nParagraph 40 explains a detail of the sample project so the answer is long enough to scroll.\n\nFINAL LINE."}],"timestamp":1761700001000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait "FINAL LINE."
+wheel "Paragraph 39 explains" 30
+wait-gone "FINAL LINE."
+expect "Scroll to end"
+click 700 300
+key end
+wait "FINAL LINE."
+wait-gone "Scroll to end"
+wheel "Paragraph 39 explains" 30
+wait-gone "FINAL LINE."
+click 700 300
+key cmd+down
+wait "FINAL LINE."
+wait-gone "Scroll to end"

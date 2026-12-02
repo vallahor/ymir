@@ -26,6 +26,37 @@ test "ctx meter: ring color switches at 70 and 90 percent" {
     try testing.expectEqual(ymui.command.ColorToken.danger, status_file.ring_color(100));
 }
 
+// reference: src/gui/app_center.odin:279 (Esc closes ctx_open, takes the key, and does no
+// queue edit end or stop)
+test "ctx meter: Esc closes the popup and keeps the draft" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_ctx", .title = "Ctx", .status = .idle }});
+    try app.set_current("s_ctx");
+    app.status.set_stats(.{
+        .tokens = 42_000,
+        .context_tokens = 42_000,
+        .context_window = 100_000,
+    });
+    app.composer.set_text("keep my draft");
+
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "status_ctx");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("status_ctx_popover") != null);
+
+    try t.push(.{ .key = .{ .code = .escape, .action = .press } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.status.context_open);
+    try testing.expectEqual(null, ctx.find_tag("status_ctx_popover"));
+    try testing.expectEqualStrings("keep my draft", app.composer.text());
+    try testing.expectEqual(Intent.none, app.intent);
+}
+
 // reference: src/gui/app_ctxmeter.odin:49
 test "ctx meter: popup shows Compress for ymir, hides for claude-code, and sends /compact" {
     var app: App = .init(gpa);

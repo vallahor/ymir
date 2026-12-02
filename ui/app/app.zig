@@ -3044,6 +3044,7 @@ pub const App = struct {
                 &app.timeline,
                 app.view.last_list,
                 &app.view.cursor,
+                &app.view.cursor_pointed,
                 !finding and !app.panel_maxed and !app.skills.shown and app.focus == .timeline,
             );
             if (app.skills.shown) {
@@ -5846,8 +5847,25 @@ pub const App = struct {
                 ctx.refresh(@src());
                 continue;
             }
+            // The context popover closes before a queue edit or a stop: one Esc, one thing
+            // (src/gui/app_center.odin:279).
+            if (app.status.context_open) {
+                ctx.handle(event, @src());
+                app.status.context_open = false;
+                ctx.refresh(@src());
+                continue;
+            }
+            // A queue edit ends first, whatever has the focus: a click in the timeline during the
+            // edit must not make Esc stop the run (src/gui/app_center.odin:272).
+            if (app.composer.editing != .none) {
+                ctx.handle(event, @src());
+                app.composer.end_edit();
+                ctx.refresh(@src());
+                continue;
+            }
             if (!app.turn_running() and !app.command_running()) continue;
             ctx.handle(event, @src());
+            if (app.turn_running()) app.stopping_ms = @max(ctx.now_ms, 1);
             app.ask(.interrupt);
         }
     }
@@ -6148,6 +6166,8 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     if ((pane == .timeline or pane == .diff_view) and letter_c and key.mods.is_command()) {
         return .copy;
     }
+    // Cmd+Down goes to the end as End does; in the composer it stays the text input's key.
+    if (pane == .timeline and key.code == .down and key.mods.is_command()) return .follow;
     if (!key.mods.is_none()) return null;
     if (key.code == .tab) return .switch_pane;
     if (pane == .composer or pane == .diff_view) return null;

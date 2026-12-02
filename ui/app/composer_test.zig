@@ -1482,6 +1482,25 @@ test "composer images: paste replaces the selection with one atomic chip" {
     try testing.expect(std.mem.find(u8, composer.text(), "pasted-1.png") != null);
 }
 
+// reference: src/attach/attach.odin:131 (mention: relative to root when inside it, else absolute)
+// and src/attach/attach_test.odin:129 (test_mention)
+test "composer drop: a project file becomes a relative mention, another stays absolute" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    screen.app.set_project_root("/proj");
+    try screen.settle();
+    const center = try ymui.testing.Testing.center_of(screen.ctx, "prompt");
+    const inside = try screen.t.script.events.append_text(gpa, "/proj/src/main.py");
+    try screen.t.push(.{ .drop = .{ .path = inside, .position = center } });
+    try screen.settle();
+    try testing.expectEqualStrings("@src/main.py ", screen.app.composer.text());
+    const outside = try screen.t.script.events.append_text(gpa, "/projects/b.py");
+    try screen.t.push(.{ .drop = .{ .path = outside, .position = center } });
+    try screen.settle();
+    try testing.expectEqualStrings("@src/main.py @/projects/b.py ", screen.app.composer.text());
+}
+
 test "app composer: a paste is one edit with its new lines" {
     var screen: Screen = .{};
     try screen.init(cells);

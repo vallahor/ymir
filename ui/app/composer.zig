@@ -155,12 +155,12 @@ const Drop = struct {
             }),
             .pointer, .file_picker => selected: {
                 if (!Images.path_is_image(data)) {
-                    return mention_file.format_drop(out, data, text, caret);
+                    return composer.drop_mention(out, data, text, caret);
                 }
                 const io = composer.image_io orelse return null;
                 const bytes = Images.read_file(io, drop.gpa, data) catch |err| {
                     if (err == error.NotImage) {
-                        return mention_file.format_drop(out, data, text, caret);
+                        return composer.drop_mention(out, data, text, caret);
                     }
                     break :selected err;
                 };
@@ -174,7 +174,7 @@ const Drop = struct {
                     .width = drop.width,
                 }) catch |err| {
                     if (err == error.NotImage) {
-                        return mention_file.format_drop(out, data, text, caret);
+                        return composer.drop_mention(out, data, text, caret);
                     }
                     break :selected err;
                 };
@@ -415,6 +415,22 @@ pub const Composer = struct {
         const formatted = Images.format_mention(&mention_buf, file_path, "", false) orelse
             return null;
         return try gpa.dupe(u8, std.mem.trimEnd(u8, formatted, " "));
+    }
+
+    /// A dropped path as a mention: relative inside the project root, else absolute; the root
+    /// itself stays absolute (src/attach/attach.odin:131, mention).
+    fn drop_mention(
+        composer: *const Composer,
+        out: []u8,
+        path: []const u8,
+        draft: []const u8,
+        caret: u32,
+    ) ?[]const u8 {
+        const absolute = mention_file.format_drop(out, path, draft, caret) orelse return null;
+        const root = composer.project_root_bytes[0..composer.project_root_len];
+        if (root.len == 0 or path.len <= root.len + 1) return absolute;
+        if (!std.mem.startsWith(u8, path, root) or path[root.len] != '/') return absolute;
+        return mention_file.format_path(out, path[root.len + 1 ..], draft, caret);
     }
 
     fn format_path_insert(
