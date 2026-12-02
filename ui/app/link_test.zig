@@ -946,6 +946,68 @@ test "worker timeline: the tab shows its own transcript and its live events" {
     try testing.expect(std.mem.find(u8, t.recorded(), "Live line") != null);
 }
 
+// no reference test: `git grep -n worker_id a0301b53d -- 'src/gui/*_test.odin'` finds only the
+// scroll key (app_diff_refresh_test.odin:10) and the counts (app_worker_diff_test.odin); the rule
+// is src/gui/app_panel.odin:182-217 (a worker tab lists its own view's recorded changes).
+test "worker diff: a worker tab lists the worker's own recorded edits, not the root's" {
+    const gpa = testing.allocator;
+    var client: Client = try .init(gpa, testing.io, .{ .name = "worker-diff" });
+    defer client.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const root = try std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, scratch,
+        \\{"snapshot_seq":2,"session":{"id":"root","status":"idle","last_seq":2},"items":[
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"go"}},
+        \\{"id":"f","kind":"file_change","status":"completed","data":{"path":"root.zig",
+        \\"kind":"modify","diff":"--- a/root.zig\n+++ b/root.zig\n@@ -1 +1 @@\n-a\n+b"}}]}
+    , options);
+    try app.timeline.load(scratch, root);
+    try app.workers.update(.{ .session = "w", .state = "running" });
+    app.open_worker(0);
+    const own = try std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, scratch,
+        \\{"snapshot_seq":2,"session":{"id":"w","status":"running","last_seq":2},"items":[
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"edit"}},
+        \\{"id":"f","kind":"file_change","status":"completed","data":{"path":"own.zig",
+        \\"kind":"modify","diff":"--- a/own.zig\n+++ b/own.zig\n@@ -1 +1,2 @@\n-a\n+b\n+c"}}]}
+    , options);
+    try app.worker_timeline.load(scratch, own);
+    app.set_worker_load("w", .ready);
+    app.intent = .none;
+    app.diff.pick = .all;
+    app.panel_show();
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(1, app.diff.count);
+    try testing.expectEqualStrings("own.zig", app.diff.path(0));
+    try testing.expectEqual(2, app.diff.files[0].add);
+    try testing.expectEqual(1, app.diff.files[0].del);
+    // A live edit of the worker loads its diff again.
+    try testing.expect(!app.diff_pending);
+    for ([_][]const u8{ "item.started", "item.completed" }, 3..) |kind, seq| {
+        const text = try std.fmt.allocPrint(scratch,
+            \\{{"session":"w","seq":{d},"type":"{s}","item":"g","data":{{"id":"g",
+            \\"kind":"file_change","status":"completed","data":{{"path":"two.zig","kind":"modify",
+            \\"diff":"--- a/two.zig\n+++ b/two.zig\n@@ -1 +1 @@\n-a\n+b"}}}}}}
+        , .{ seq, kind });
+        const event = try std.json.parseFromSliceLeaky(ymir_client.wire.Event, scratch, text, .{});
+        try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
+    }
+    try testing.expect(app.diff_pending);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(2, app.diff.count);
+    // Back on Main, the root's own edits list again.
+    app.activate_worker_tab(null);
+    app.intent = .none;
+    app.diff_pending = true;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(1, app.diff.count);
+    try testing.expectEqualStrings("root.zig", app.diff.path(0));
+}
+
 // reference: src/gui/app_workers.odin:339 (worker_empty_text); the texts are
 // src/i18n/i18n.odin:800-802, 905 and 909 (EN).
 test "worker timeline: an empty view names why it has no rows" {

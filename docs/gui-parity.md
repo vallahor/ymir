@@ -158,7 +158,7 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 | F71 | Diff selection to prompt | `gui/app_diff_sel` [326] | The number column picks lines; they go to the prompt as a token; a sent message shows them as chips with a hover card. | `turn/start` ✓ | done (line pick and Add to prompt; sent context chips and the diff hover card: `context_block.zig`, `timeline_view.zig` draw_ref_card) | M |
 | F72 | Diff text select, copy | `gui/app_diff_text` [205] | Drag over code, double and triple click, ⌘C. | none | done (triple click 96801e06) | S |
 | F73 | Diff find | `gui/app_diff_find` [188] | ⌘F in the diff: a bar, hits tinted, Enter and Shift+Enter, Esc. | none | done (`diff_find.zig`) | S |
-| F74 | Worker diff | `gui/app_worker_diff` [168] | A worker's own edits in the diff. | the worker's `file_change` items ✓ | partial: worker source context only; the worker session's recorded edits are not read | S |
+| F74 | Worker diff | `gui/app_worker_diff` [168] | A worker's own edits in the diff. | the worker's `file_change` items ✓ | done (worker source context; a worker tab's recorded sources list its own timeline: `App.diff_timeline`) | S |
 | F75 | Branch picker, commits source | `gui/app_branches` [314], `gui/app_commits` [437] | Excluded, user decision: switch, create branch, commit lists, cherry-pick. The base chip stays, read only. | none | excluded | – |
 
 ### Git and jj (excluded, user decision 1)

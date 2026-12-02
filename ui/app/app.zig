@@ -854,6 +854,14 @@ pub const App = struct {
         return std.mem.eql(u8, loaded, app.worker_tab_id(tab));
     }
 
+    /// The timeline whose recorded edits the diff lists: the worker tab's own, else the open
+    /// session's (src/gui/app_panel.odin:182-217).
+    pub fn diff_timeline(app: *const App) *const Timeline {
+        const tab = app.active_worker_tab() orelse return &app.timeline;
+        if (app.worker_shown(tab)) return &app.worker_timeline;
+        return &app.timeline;
+    }
+
     /// Why the worker on screen shows no rows.
     pub fn worker_empty_text(
         app: *const App,
@@ -3036,7 +3044,7 @@ pub const App = struct {
                     const changes = ymir_client.diff;
                     var turn_buffer: [changes.TURNS_MAX]changes.TurnRef = undefined;
                     const turns: []const changes.TurnRef = if (app.diff.source_menu)
-                        changes.changed_turns(&app.timeline, &turn_buffer)
+                        changes.changed_turns(app.diff_timeline(), &turn_buffer)
                     else
                         &.{};
                     break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
