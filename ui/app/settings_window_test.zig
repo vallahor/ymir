@@ -1749,6 +1749,11 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
     try testing.expect(s.has("wk_scope_global"));
     try testing.expect(s.has("wk_scope_project"));
     try testing.expect(s.has("wk_scope_session"));
+    // reference: src/gui/app_settings_workers.odin:183-189 (wk_field with the scope notes,
+    // src/i18n/i18n.odin:2453-2455)
+    try testing.expect(s.shows("The profile every project uses unless one is picked for it"));
+    try testing.expect(s.shows("Overrides All projects for this project only"));
+    try testing.expect(s.shows("Overrides the project's profile for this session only"));
     try testing.expect(s.has("wk_max"));
     try testing.expect(s.has("wk_quota"));
     try testing.expect(s.has("wk_cleanup"));
