@@ -16,8 +16,11 @@ const Allocator = std.mem.Allocator;
 const POLL_MS = 25;
 const BACKOFF_FIRST_MS = 100;
 const BACKOFF_MAX_MS = 2000;
+/// One deadline for the whole attach: the handshake and replay, then the activation's reads.
+/// The reference waits up to 30 s for each reply of its first attach
+/// (src/host_conn/host_conn_unix.odin:23); a host on Windows answers settings/read in up to
+/// 370 ms, because its trust check starts `git rev-parse`.
 const ATTACH_TIMEOUT_MS = 5000;
-const ACTIVATE_TIMEOUT_MS = 300;
 const STOP_TRIES_MAX = 200;
 
 const Attempt = enum { start, attach, restart };
@@ -257,7 +260,7 @@ fn activate(connection: *HostConnection, app: *App, page: ?*link.SessionPage) li
     const client = &connection.client;
     const arena = connection.arena.allocator();
     if (page) |rows| try link.install_sessions(app, rows);
-    client.deadline = discover.timeout_of(client.io, ACTIVATE_TIMEOUT_MS);
+    client.deadline = discover.timeout_of(client.io, ATTACH_TIMEOUT_MS);
     defer client.deadline = null;
     if (connection.attached_once or app.current() != null) {
         try link.restore_link(app, client, arena, connection.project);
@@ -355,6 +358,62 @@ fn stop(connection: *HostConnection, socket: []const u8) Failure!void {
         try io.sleep(.fromMilliseconds(POLL_MS), .awake);
     }
     return error.StopFailed;
+}
+
+/// The test host's side: reads one request, waits `delay_ms`, then answers it with no settings.
+fn answer_late(io: Io, peer: Io.net.Stream, delay_ms: u32) !void {
+    var read_buffer: [1024]u8 = undefined;
+    var reader = peer.reader(io, &read_buffer);
+    const line = try reader.interface.takeDelimiterExclusive('\n');
+    var scratch: [1024]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+    const Head = struct { id: u64 };
+    const head = try std.json.parseFromSliceLeaky(Head, fixed.allocator(), line, .{
+        .ignore_unknown_fields = true,
+    });
+    try io.sleep(.fromMilliseconds(delay_ms), .awake);
+    var reply_buffer: [128]u8 = undefined;
+    const reply = try std.mem.print(&reply_buffer,
+        \\{{"jsonrpc":"2.0","id":{d},"result":{{"settings":[]}}}}
+        \\
+    , .{head.id});
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(reply);
+}
+
+// no reference test: `git grep -n -i 'REPLY_DEADLINE' a0301b53d -- 'src/*_test.odin'` finds
+// none. The reference waits up to REPLY_DEADLINE (30 s) for each reply of its first attach
+// (src/host_conn/host_conn_unix.odin:23 and :203); the Windows host answers settings/read in
+// 180 to 370 ms, because its trust check starts `git rev-parse`.
+test "host connection: the first attach waits for a project settings reply of 400 ms" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var path_buffer: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, "{s}/{s}/host", .{
+        std.testing.TmpDir.parent_dir_path, &dir.sub_path,
+    });
+    const address: Io.net.UnixAddress = try .init(path);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+
+    var connection: HostConnection = try .init(gpa, io, null, "/p", .normal);
+    defer connection.deinit();
+    try connection.client.connect(path);
+    connection.client.served.insert(.@"settings/read");
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    var late = try io.concurrent(answer_late, .{ io, peer, 400 });
+    defer late.cancel(io) catch |err| std.log.warn("test host: {t}", .{err});
+    connection.project = .{ .root = "/p" };
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try connection.activate(&app, null);
+    try late.await(io);
+    try std.testing.expectEqualStrings("", app.composer.notice());
 }
 
 /// Never signal a PID based on untrusted initialize JSON alone.
