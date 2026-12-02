@@ -3014,6 +3014,8 @@ pub const DrawOptions = struct {
     workers: []const WorkerRef = &.{},
     /// The user turned the minimap rail off (Settings, Outline).
     rail_hidden: bool = false,
+    /// A fixed time zone offset for the notice times; null: the local offset.
+    tz_offset_s: ?i64 = null,
 };
 
 const Band = struct {
@@ -6251,7 +6253,8 @@ fn draw_line(
             // reference: src/gui/app_notices.odin:51-53 and 61 (the time at the end; the header
             // ellipsized in the body's width)
             var stamped: [256 + NOTICE_TIME_BYTES]u8 = undefined;
-            const header = notice_header(&stamped, parsed.header, row.at_s);
+            const header =
+                notice_header(&stamped, parsed.header, row.at_s, draw_options.tz_offset_s);
             const header_width = @max(0, view.wrap_width - notice_indent(rich_scale(ctx)));
             var fit_buffer: [256 + NOTICE_TIME_BYTES]u8 = undefined;
             const shown = sidebar.fit_text(ctx, .small, header, header_width, &fit_buffer);
@@ -8074,11 +8077,17 @@ fn custom_head(text: []const u8, buffer: *[HEAD_BYTES_MAX]u8) []const u8 {
 /// The bytes of " · HH:MM" after a notice header.
 const NOTICE_TIME_BYTES = " · 00:00".len;
 
-/// The notice header with its time at the end, as the message footer shows it
+/// The notice header with its local time at the end; `tz_offset_s` replaces the local offset
 /// (reference: src/gui/app_notices.odin:51-53).
-fn notice_header(buffer: *[256 + NOTICE_TIME_BYTES]u8, header: []const u8, at_s: ?i64) []const u8 {
+fn notice_header(
+    buffer: *[256 + NOTICE_TIME_BYTES]u8,
+    header: []const u8,
+    at_s: ?i64,
+    tz_offset_s: ?i64,
+) []const u8 {
     const seconds = at_s orelse return header;
-    const minutes: u16 = @intCast(@mod(@divFloor(seconds, 60), 24 * 60));
+    const offset = tz_offset_s orelse ymir_client.time.local_offset_s(seconds);
+    const minutes: u16 = @intCast(@mod(@divFloor(seconds + offset, 60), 24 * 60));
     return std.mem.print(buffer, "{s} · {d:0>2}:{d:0>2}", .{
         header, minutes / 60, minutes % 60,
     }) catch header;

@@ -452,6 +452,8 @@ const MarkdownFrame = struct {
     queued: u32 = 0,
     focused: bool = false,
     lines: u16 = 24,
+    /// The time zone offset of the drawn times; null: the local one.
+    tz_offset_s: ?i64 = null,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -508,6 +510,7 @@ const MarkdownFrame = struct {
             .focused = f.focused,
             .width = ctx.metrics.size.width,
             .queued = f.queued,
+            .tz_offset_s = f.tz_offset_s,
         });
     }
 
@@ -1095,15 +1098,17 @@ test "timeline notice: a wrapped worker report shows 3 lines then Show more" {
     try testing.expect(std.mem.find(u8, f.renderer.recorded(), "\"- second\"") == null);
 }
 
-// reference: src/gui/app_notices.odin:51-53 and 61 (header "who · kind · HH:MM", drawn with
-// label_ellipsis in tw - (x - left))
+// reference: src/gui/app_notices.odin:51-53 and 61 (header "who · kind · HH:MM" in local time,
+// drawn with label_ellipsis in tw - (x - left))
 test "timeline notice: the header ends with its time and ellipsizes in the column" {
     {
         var f = try notice_frame_at("[ymir_worker completed] **w** (runId `yw_1`)\\nok", 640);
         defer f.deinit();
+        // 14:03:22Z at UTC-3 is 11:03 local.
+        f.tz_offset_s = -3 * 3600;
         _ = try f.record();
         const result = try f.frame();
-        _ = try label_box(&result, "w · Worker ended · 14:03");
+        _ = try label_box(&result, "w · Worker ended · 11:03");
     }
     var f = try notice_frame_at("[ymir_worker completed] **a-very-long-worker-name-" ++
         "that-does-not-fit-in-the-narrow-column-of-the-chat** (runId `yw_1`)\\nok", 420);
