@@ -2794,7 +2794,8 @@ fn count_usage(native: *Native, usage: ?types.Usage, kind: UsageKind) ?telemetry
         t.reported += 1;
         return .{ .reported = cost };
     } else if (estimate) |cost| {
-        t.cost += cost;
+        // The cost is the provider's only; an estimate goes to the accounting
+        // (src/llm/cost.odin:33, src/agent_core/agent_core.odin:1863).
         t.estimated += cost;
         t.estimates += 1;
         return .{ .estimated = cost };
@@ -4489,20 +4490,8 @@ fn ping_round_end(native: *Native) void {
     native.ping_thread = null;
     const round = native.keepwarm.round;
     if (round.pings == 0 and round.errors == 0) return;
-    const unpriced = round.unpriced;
-    const tokens = unpriced.input + unpriced.output + unpriced.cache_read + unpriced.cache_write;
-    const estimate: f64 = if (tokens == 0) 0 else native.config.pricer.cost(
-        native.config.descriptor.id,
-        native.config.model,
-        .{
-            .input = unpriced.input,
-            .output = unpriced.output,
-            .cache_read = unpriced.cache_read,
-            .cache_write = unpriced.cache_write,
-            .cache_write_1h = unpriced.cache_write_1h,
-        },
-    ) orelse 0;
-    const cost = round.cost_reported + estimate;
+    // Only the reported cost: a ping is never priced (src/agent_core/keepwarm.odin:155-162).
+    const cost = round.cost_reported;
     const stats = &native.run_stats;
     stats.pings += round.pings;
     stats.ping_errors += round.errors;

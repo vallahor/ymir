@@ -4179,7 +4179,8 @@ fn stats(runner: *const Runner) protocol.SessionStats {
     const cache_write = of.cache_write +| saved.cache_write;
     var out: protocol.SessionStats = .{
         .tokens = input +| output +| cache_read +| cache_write,
-        .cost = of.cost + (saved.cost.reported + saved.cost.estimated),
+        // The reported cost only (src/agent_core/session.odin:294).
+        .cost = of.cost + saved.cost.reported,
         // Saved answers restore totals, not a measurement of the current context.
         .context_tokens = of.context_tokens,
         .context_window = of.context_window,
@@ -4189,8 +4190,7 @@ fn stats(runner: *const Runner) protocol.SessionStats {
         .cache_write = cache_write,
     };
     if (of.model.len > 0 or saved.has_answers) out.cost_accounting = accounting_read(.{
-        // The cost holds the estimates: the difference is never below zero.
-        .reported = @max(0, of.cost - of.estimated) + saved.cost.reported,
+        .reported = of.cost + saved.cost.reported,
         .estimated = of.estimated + saved.cost.estimated,
         .known = of.reported +| saved.cost.known,
         .estimates = of.estimates +| saved.cost.estimates,

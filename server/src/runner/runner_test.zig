@@ -463,6 +463,29 @@ test "runner: session/stats with no counted call reads one call of unknown cost"
     try testing.expectEqual(1, count(counted, "\"known\":1,\"estimates\":0,\"unknown\":0,"));
 }
 
+// A resumed session's cost is the reported cost of its saved answers; their estimates stay in
+// the accounting. reference: src/agent_core/session.odin:289-294 (a.usage.cost += u.cost)
+test "runner: session/stats cost leaves out the estimates of saved answers" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    fixture.fake.totals.model = "fake/m";
+    var runner = try fixture.open();
+    defer runner.close();
+    runner.saved_usage = .{ .has_answers = true, .cost = .{
+        .reported = 0.25,
+        .estimated = 0.5,
+        .known = 1,
+        .estimates = 1,
+    } };
+    const stats_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/stats\"," ++
+        "\"params\":{\"session\":\"s_1\"}}";
+    const read = try send(fixture, &runner, stats_line);
+    defer testing.allocator.free(read);
+    errdefer std.debug.print("session/stats: {s}\n", .{read});
+    try testing.expectEqual(1, count(read, "\"cost\":0.25,"));
+    try testing.expectEqual(1, count(read, "\"estimated\":0.5,"));
+}
+
 /// The texts of the queue.updated events of `lines`, in order, one `|` after each event.
 fn queue_texts(lines: []const u8, buffer: []u8) error{NoSpaceLeft}![]const u8 {
     var w: std.Io.Writer = .fixed(buffer);
