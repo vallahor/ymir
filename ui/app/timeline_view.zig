@@ -485,6 +485,8 @@ pub const View = struct {
     rail: timeline_rail.Rail = .{},
     /// The row that a click on the rail brings to the top in the next frame.
     rail_go: ?u32 = null,
+    /// User prompt row index requested by clicking Retry on a failed turn.
+    retry_row: ?u32 = null,
     /// Per-session last-seen row counts persisted across `reset()` so background updates show
     /// the "New since" divider upon returning to a session.
     session_seen: std.ArrayList(SessionSeen) = .empty,
@@ -736,6 +738,13 @@ pub const View = struct {
         return index;
     }
 
+    /// Consumes the user prompt row index requested by clicking Retry on a failed turn.
+    pub fn take_retry_row(view: *View) ?u32 {
+        const row = view.retry_row orelse return null;
+        view.retry_row = null;
+        return row;
+    }
+
     /// Whether tool `row` shows its full output ("Show all").
     /// reference: src/gui/app_tools.odin:878-881 (tool_out_full)
     pub fn tool_out_full(view: *const View, row: u32) bool {
@@ -879,6 +888,7 @@ pub const View = struct {
         view.unseen_reveal = false;
         view.loaded_seen_checked = false;
         view.open_worker_index = null;
+        view.retry_row = null;
         view.working_since_ms = null;
         view.retry_until_ms = null;
         view.follow_requested = false;
@@ -3080,7 +3090,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     }
     const message = switch (line.kind) {
         .text, .list, .rule, .heading, .code, .language, .quote, .table_head, .table_body => true,
-        .rich_block, .rich_failure => true,
+        .rich_block, .rich_failure, .failure => true,
         else => false,
     };
     if (message) {
@@ -5494,6 +5504,20 @@ pub fn write_turn_markdown(
     }
 }
 
+/// Returns the user prompt row index to resend when `row` is the failed assistant message of
+/// the current (last) turn and no turn is running. Returns null on normal or stopped turns.
+fn failed_turn_prompt_row(timeline: *const Timeline, row: RowView) ?u32 {
+    if (row.kind != .agent_message or row.state != .failed) return null;
+    if (timeline.busy() or timeline.turn_status == .interrupted) return null;
+    if (std.mem.eql(u8, row.extra, "Interrupted")) return null;
+    const span = turn_span(timeline, row.index);
+    if (!span.last or span.end != timeline.row_count()) return null;
+    const prompt = timeline.row(span.start);
+    if (prompt.kind != .user_message or prompt.automatic) return null;
+    if (std.mem.trim(u8, prompt.body, " \t\r\n").len == 0) return null;
+    return span.start;
+}
+
 fn message_footer(
     view: *View,
     timeline: ?*const Timeline,
@@ -5508,6 +5532,22 @@ fn message_footer(
         .align_y = .center,
     });
     defer ymui.row_end(ctx);
+    const retry_row: ?u32 = if (row.kind == .agent_message)
+        if (timeline) |tl| failed_turn_prompt_row(tl, row) else null
+    else
+        null;
+    if (retry_row) |prompt_row| {
+        if (try ymui.buttons.button(ctx, @src(), "Retry", .{
+            .key = .{ .number = row.index },
+            .tag = "retry_turn",
+            .variant = .secondary,
+            .size = .compact,
+            .icon = .refresh,
+        })) {
+            view.retry_row = prompt_row;
+            ctx.refresh(@src());
+        }
+    }
     const copy = try ctx.make_id(@src(), .none);
     const layers = try ctx.make_id(@src(), .none);
     const group_hit = try ctx.tab_stop(group, .field, 0);

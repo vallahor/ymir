@@ -1419,6 +1419,17 @@ const Runner = struct {
                 try runner.log_sent(.clear_queue, "{\"type\":\"clear_queue\"}");
                 return .{ .command = .clear_queue };
             },
+            .retry_turn => |prompt_row| {
+                if (prompt_row < app.timeline.row_count()) {
+                    const row = app.timeline.row(prompt_row);
+                    if (row.kind == .user_message and !row.automatic and
+                        std.mem.trim(u8, row.body, " \t\r\n").len > 0)
+                    {
+                        return runner.log_prompt(row.body, false);
+                    }
+                }
+                return .{};
+            },
             .write_setting => |chosen| return runner.log_setting(chosen),
             .none,
             .worker_read,
@@ -1758,6 +1769,10 @@ const Runner = struct {
                 }
                 if (asked.command == .bash) app.set_shell_item("headless-command");
                 app.composer.sent();
+            },
+            .retry_turn => {
+                if (asked.command == null) return;
+                if (runner.scripted_current()) |open| try runner.start_session(open);
             },
             .respond => {
                 const open = runner.scripted_current() orelse return;

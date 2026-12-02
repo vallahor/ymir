@@ -1521,3 +1521,53 @@ test "link: session/create sends backend for antigravity driver" {
     try testing.expect(std.mem.find(u8, r1, "\"method\":\"session/create\"") != null);
     try testing.expect(std.mem.find(u8, r1, "\"backend\":\"antigravity\"") != null);
 }
+
+// no reference test: git grep -n -i retry a0301b53d -- src/gui (no failed-turn retry; user 12-02)
+test "link: failed turn retry resends the same prompt and keeps the composer draft" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "retry-turn-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"turn/start");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"turn\":\"t2\"}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_1");
+    app.composer.set_text("unsent draft");
+    const wire = ymir_client.wire;
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(),
+        \\{"snapshot_seq":2,"session":{"id":"s_1","status":"idle","last_seq":2},
+        \\"turn":{"id":"t1","status":"failed"},"items":[
+        \\{"id":"u1","turn":"t1","kind":"user_message","status":"completed",
+        \\"data":{"text":"fix the parser"}},
+        \\{"id":"a1","turn":"t1","kind":"agent_message","status":"failed",
+        \\"data":{"text":"","x-ymir/error":"500 Internal Server Error"}}]}
+    , .{ .ignore_unknown_fields = true });
+    try app.timeline.load(arena.allocator(), snapshot);
+    app.intent = .{ .retry_turn = 0 };
+
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const r1 = try reader.interface.takeDelimiterExclusive('\n');
+    try testing.expect(std.mem.find(u8, r1, "\"method\":\"turn/start\"") != null);
+    try testing.expect(std.mem.find(u8, r1, "\"session\":\"s_1\"") != null);
+    try testing.expect(std.mem.find(u8, r1, "\"text\":\"fix the parser\"") != null);
+    try testing.expectEqualStrings("unsent draft", app.composer.text());
+}

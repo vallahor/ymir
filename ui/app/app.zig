@@ -126,6 +126,8 @@ pub const Intent = union(enum) {
     held_continue,
     /// Send `/continue_at <op>` silently without modifying the composer draft.
     continue_command: Continuation.Operation,
+    /// Resend the user prompt at this row index for a failed turn without modifying the draft.
+    retry_turn: u32,
     queue_action: queue_file.Action,
     /// Interrupt the running shell line, else the running turn.
     interrupt,
@@ -4533,6 +4535,15 @@ pub const App = struct {
             }
             if (app.view.take_open_worker()) |worker_index| app.open_worker(worker_index);
             if (app.view.take_run()) |command| try app.run_in_terminal(ctx, command);
+            if (app.view.take_retry_row()) |prompt_row| {
+                if (app.current() != null and !app.turn_running() and !app.switching and
+                    !app.awaiting())
+                {
+                    app.ask(.{ .retry_turn = prompt_row });
+                    app.focus = .composer;
+                    ctx.refresh(@src());
+                }
+            }
             if (app.view.take_cite()) |body| {
                 if (try app.composer.append_cite(app.gpa, body, ctx.now_ms)) {
                     app.focus = .composer;
