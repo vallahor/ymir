@@ -969,6 +969,37 @@ test "work caption: a running call is named once while it runs" {
     try testing.expect(std.mem.find(u8, recorded, "\"Show Work · 1 tool · 1 running\"") != null);
 }
 
+// no reference test: git grep -n "Failed to run" a0301b53d -- src/gui (none; tool_verb,
+// app_tools.odin:359-372, words only a failed edit, write or read). A shell call that failed
+// with no exit line did not run: its verb says so, not "Listed".
+test "tool row: a refused shell call reads Failed to run, with its X" {
+    const fields = "\"args\":{\"command\":\"ls\"},\"output\":" ++
+        "\"Direct tool calls are off for this model: bash did not run.\"";
+    var f = try MarkdownFrame.init_tool("bash", fields, "failed");
+    defer f.deinit();
+    try open_group(&f);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Failed to run\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Listed\"") == null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger \"×\" icon=close") != null);
+}
+
+// no reference test: git grep -n -F "[ymir guide]" a0301b53d -- src/gui (none). The runner
+// appends the guide for the model at the end of a result (server/src/runner/process.zig:9289).
+test "tool output: the model's guide after the output does not show" {
+    const fields = "\"args\":{\"command\":\"make\"},\"output\":" ++
+        "\"built\\nCommand exited with code 2\\n[ymir guide] No change yet.\\nNext: read.\"";
+    var f = try MarkdownFrame.init_tool("bash", fields, "failed");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"built\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"exit 2\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "ymir guide") == null);
+    try testing.expect(std.mem.find(u8, recorded, "Next: read.") == null);
+}
+
 fn open_group(f: *MarkdownFrame) !void {
     // The caption of a one-call group starts so; its other parts name the call's kind.
     const group = "Show Work · 1 tool";
