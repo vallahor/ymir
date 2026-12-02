@@ -1012,6 +1012,61 @@ test "link: quit_pause_workers calls workers/pause for running workers and settl
     try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
 }
 
+// no reference test: git grep -n -e worker_model_apply -e wm_tick a0301b53d --
+// 'src/gui/*_test.odin' (none). The toast texts come from src/gui/app_worker_model.odin:222-226
+// (wm_tick) and src/i18n/i18n.odin:2112 (target_model).
+test "link: a worker's model pick calls workers/set_model and toasts the change" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-model-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"workers/set_model");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32008," ++
+        "\"message\":\"no worker \\\"yw_run\\\"\",\"data\":{\"kind\":\"not_found\"}}}\n");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const worker = try @import("worker_tabs.zig").RunId.from("yw_run");
+    const typed = "fake/picked";
+    @memcpy(app.palette.typed_bytes[0..typed.len], typed);
+    app.palette.typed_len = typed.len;
+    app.intent = .{ .set_worker_model = .{ .worker = worker, .chosen = .typed } };
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const req = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, req, "\"method\":\"workers/set_model\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"model\":\"fake/picked\"") != null);
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expectEqualStrings("yw_run → fake/picked", app.toasts.list[0].text());
+
+    app.intent = .{ .set_worker_model = .{ .worker = worker, .chosen = .{ .thinking = .high } } };
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "p1" });
+    const second = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, second, "\"thinking\":\"high\"") != null);
+    try testing.expect(std.mem.find(u8, second, "\"model\"") == null);
+    try testing.expectEqual(2, app.toasts.count);
+    try testing.expectEqualStrings(
+        "Change model…: no worker \"yw_run\"",
+        app.toasts.list[1].text(),
+    );
+}
+
 // no reference test: Zig GUI link cleanup_request dispatches x-ymir/workers/cleanup
 test "link: cleanup_request dispatches x-ymir/workers/cleanup plan and discard results" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

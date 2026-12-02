@@ -38,6 +38,7 @@ const Status = status_file.Status;
 const SETTINGS = status_file.SETTINGS;
 const THINKING_SETTING = status_file.THINKING_SETTING;
 const Thinking = status_file.Thinking;
+const WorkerId = @import("worker_tabs.zig").RunId;
 const THEME_SETTING = status_file.THEME_SETTING;
 const Schema = schema_file.Schema;
 const themes = ymui.themes;
@@ -144,6 +145,12 @@ pub const Chosen = union(enum) {
     sandbox: @import("SandboxView.zig").Edit,
 };
 
+/// A choice of the models level for a worker: `workers/set_model`.
+pub const WorkerPick = struct {
+    worker: WorkerId,
+    chosen: Chosen,
+};
+
 /// What a row does on Enter.
 pub const Action = union(enum) {
     /// Open the settings level.
@@ -248,6 +255,9 @@ pub const Palette = struct {
     loaded: bool = false,
     /// The model picker's card in the last frame: a press outside it closes the picker.
     model_card: ymui.Id = .none,
+    /// The worker whose model the models level picks (a worker's "Change model…"); null: the
+    /// session's model. Each other open of the models level clears it.
+    worker_target: ?WorkerId = null,
     /// The host's state: the models level says why no list comes.
     host: HostStatus.State = .hidden,
     /// The skills are top rows (`skill:NAME`); false in the window, whose skills menu lists
@@ -337,11 +347,32 @@ pub const Palette = struct {
 
     /// Open the session's models even while the catalog is loading.
     pub fn open_models(palette: *Palette) void {
+        palette.worker_target = null;
         palette.open_settings();
         palette.level = .models;
         const len = palette.model_filter_len;
         @memcpy(palette.filter_bytes[0..len], palette.model_filter_bytes[0..len]);
         palette.filter_len = len;
+    }
+
+    /// A worker's "Change model…": the models level picks the model of `worker`.
+    /// reference: src/gui/app_worker_model.odin:53 (worker_model_open).
+    pub fn open_worker_models(palette: *Palette, worker: WorkerId) void {
+        palette.open_models();
+        palette.worker_target = worker;
+    }
+
+    /// The pick for the worker target: a model row, the typed model, or the thinking band of
+    /// the open models level. Null: the choice is the session's (`settings/write`).
+    pub fn worker_pick(palette: *const Palette, chosen: Chosen) ?WorkerPick {
+        const worker = palette.worker_target orelse return null;
+        switch (chosen) {
+            .model, .typed => {},
+            // The thinking band keeps the models level open; elsewhere it is the session's.
+            .thinking => if (!palette.shown or palette.level != .models) return null,
+            else => return null,
+        }
+        return .{ .worker = worker, .chosen = chosen };
     }
 
     /// Ctrl+K, ⌘K on macOS: the command palette.
@@ -3176,6 +3207,36 @@ test "palette: the models stay grouped by provider under a filter; a provider wi
     set_filter(&palette, "openai/gpt-x");
     const typed = palette.rows(&status, &buffer);
     try testing.expectEqual(null, row_provider(typed[typed.len - 1]));
+}
+
+// reference: src/gui/app_worker_model.odin:53 (worker_model_open: the model menu opens with the
+// worker as its target); no reference test: git grep -n worker_model_open a0301b53d --
+// 'src/gui/*_test.odin' (none).
+test "palette: a worker's Change model picks for the worker until the next open" {
+    var palette: Palette = .{};
+    defer palette.deinit(testing.allocator);
+    const status: Status = .{};
+    const models: wire.ModelListResult = .{ .models = &.{
+        .{ .provider = "zai", .id = "glm-flash", .name = "GLM Flash" },
+    } };
+    try palette.fill(testing.allocator, .{}, models, &.{});
+    const worker = try WorkerId.from("yw_1");
+    palette.open_worker_models(worker);
+    try testing.expectEqual(Level.models, palette.level);
+    var buffer: [ROWS_MAX]Row = undefined;
+    const rows = palette.rows(&status, &buffer);
+    const action = palette.take(rows[0].action, &status).?;
+    const pick = palette.worker_pick(action.chosen).?;
+    try testing.expectEqualStrings("yw_1", pick.worker.get());
+    try testing.expectEqualStrings("zai/glm-flash", palette.write_of(pick.chosen).?.value.string);
+    // The thinking band of the open models level is the worker's; a theme is not.
+    palette.open_worker_models(worker);
+    try testing.expect(palette.worker_pick(.{ .thinking = .high }) != null);
+    try testing.expectEqual(null, palette.worker_pick(.{ .setting = .{ .setting = 0, .value = 0 } }));
+    // The session's model chip opens the models level for the session again.
+    palette.close();
+    palette.open_footer(.model);
+    try testing.expectEqual(null, palette.worker_pick(action.chosen));
 }
 
 test "palette: model groups match words across the provider and model and retain the filter" {
