@@ -193,7 +193,11 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     // Restore the default access setting before checking the frame.
     try set_sandbox(&client, arena, session, .on);
     _ = try next_event(&app, &client, arena, .@"settings.updated");
+    // The host stamps each item with the wall clock in seconds, so the turn fold's duration
+    // (src/agent/fold.odin:107) would change from run to run: the golden has none.
+    for (app.timeline.rows.items(.at_s)) |*at_s| at_s.* = null;
     // A narrow frame: the timeline takes the whole width, and its frame has no random id.
+    // The new width lays out every row again, with the folds.
     t.frame_metrics = .cells(80, 16);
     _ = try t.settle(ctx, &app);
     try expect_golden("host_timeline_cells.txt", t.recorded());
