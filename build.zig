@@ -352,6 +352,31 @@ pub fn build(b: *std.Build) void {
     release_dry.has_side_effects = true;
     const release_dry_text = "Print the release plan and check its inputs";
     b.step("release_dry", release_dry_text).dependOn(&release_dry.step);
+    // `zig build release [-Dtarget=ARCH-windows|ARCH-linux] [-Dgui] [-- --version V --out DIR]`:
+    // the release folder and its zip from this tree alone (tools/release.lua, run by the
+    // ymir-server built here). The arguments after -- go to the script.
+    const release_step = b.step("release", "Build the release folder and its zip");
+    if (target.query.isNative()) {
+        const release = b.addRunArtifact(exe);
+        release.setCwd(b.path("."));
+        release.addArgs(&.{ "script", "tools/release.lua", "--zig", b.graph.zig_exe });
+        if (gui_enabled) release.addArg("--gui");
+        release.addPassthruArgs();
+        release.has_side_effects = true;
+        release_step.dependOn(&release.step);
+    } else {
+        // The script runs on this machine; only the binaries that it packs are for the target.
+        // A server built for the target may not run here, so a second build for this machine
+        // runs the script with --target.
+        const release = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "release" });
+        release.setCwd(b.path("."));
+        if (gui_enabled) release.addArg("-Dgui");
+        const os_arch = .{ target.result.cpu.arch, target.result.os.tag };
+        release.addArgs(&.{ "--", "--target", b.fmt("{t}-{t}", os_arch) });
+        release.addPassthruArgs();
+        release.has_side_effects = true;
+        release_step.dependOn(&release.step);
+    }
 
     // The parse bench: the Lua parser alone on the vm_golden scripts (and the files after --).
     const parse_bench_module = b.createModule(.{
