@@ -522,6 +522,52 @@ fn project_name(app: *const App, project: u8) []const u8 {
     return name;
 }
 
+/// The end of a project's folder that tells it from the other projects of its name
+/// ("projects/ymir" and "work/ymir"); "" when no other project has its name. The reference
+/// shows the folder's base name only (src/gui/app_sidebar.odin:985), so two folders of one
+/// name looked the same.
+pub fn project_place(app: *const App, project: u8) []const u8 {
+    const own = app.side.projects[project].cwd.get();
+    const name = project_name(app, project);
+    var parts: u32 = 0;
+    for (0..app.side.project_count) |other_index| {
+        const other: u8 = @intCast(other_index);
+        if (other == project) continue;
+        if (!std.mem.eql(u8, project_name(app, other), name)) continue;
+        parts = @max(parts, parts_to_differ(own, app.side.projects[other].cwd.get()));
+    }
+    if (parts == 0) return "";
+    return path_tail(own, parts);
+}
+
+/// The count of last path parts that tells `own` from `other`: the parts they share, and one.
+fn parts_to_differ(own: []const u8, other: []const u8) u32 {
+    var parts: u32 = 1;
+    var own_end = own.len;
+    var other_end = other.len;
+    while (own_end > 0 and other_end > 0) : (parts += 1) {
+        const own_start = if (std.mem.findScalarLast(u8, own[0..own_end], '/')) |at| at + 1 else 0;
+        const other_start =
+            if (std.mem.findScalarLast(u8, other[0..other_end], '/')) |at| at + 1 else 0;
+        if (!std.mem.eql(u8, own[own_start..own_end], other[other_start..other_end])) break;
+        own_end = own_start -| 1;
+        other_end = other_start -| 1;
+    }
+    return parts;
+}
+
+/// The last `parts` parts of `path`; the whole path when it has no more.
+fn path_tail(path: []const u8, parts: u32) []const u8 {
+    std.debug.assert(parts > 0);
+    var start = path.len;
+    for (0..parts) |_| {
+        const at = std.mem.findScalarLast(u8, path[0..start -| 1], '/') orelse return path;
+        start = at + 1;
+        if (start <= 1) return path;
+    }
+    return path[start..];
+}
+
 /// The group of the app's open folder: the project with the app's root as its folder; 0 when
 /// none has it.
 pub fn current_project(app: *const App) u8 {
@@ -1990,11 +2036,12 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
     }
 }
 
-/// Fit a project name and optional branch, showing a hover tooltip when ellipsized
-/// (side_name, src/gui/app_sidebar.odin:643-658).
+/// Fit a project name, the place that tells it from a project of the same name, and optional
+/// branch, showing a hover tooltip when ellipsized (side_name, src/gui/app_sidebar.odin:643-658).
 fn side_name(
     ctx: *Context,
     name: []const u8,
+    place: []const u8,
     branch: []const u8,
     name_color: ColorToken,
 ) Error!void {
@@ -2010,6 +2057,22 @@ fn side_name(
         .color = name_color,
         .wrap = .none,
     });
+    if (place.len > 0) {
+        // The row's width of the frame before; the first frame shows the whole place.
+        const row_width = if (ctx.box_of(row_id)) |box| box.width else 0;
+        const room = row_width - ctx.text_size(.bold, shown_name).width -
+            ctx.metrics.gap(.label_gap);
+        var place_buffer: [TEXT_BYTES_MAX]u8 = undefined;
+        const shown_place = if (row_width > 0)
+            fit_text(ctx, .small, place, @max(0, room), &place_buffer)
+        else
+            place;
+        _ = try ymui.label(ctx, @src(), shown_place, .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+    }
     if (branch.len > 0) {
         _ = try ymui.label(ctx, @src(), branch, .{
             .role = .small,
@@ -2077,7 +2140,8 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     const folder_color: ColorToken = if (hot) .text else .muted;
     try side_icon(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color, null);
     const name_color: ColorToken = if (card or hot) .strong else .text;
-    try side_name(ctx, project_name(app, head.project), state.branch.get(), name_color);
+    const name = project_name(app, head.project);
+    try side_name(ctx, name, project_place(app, head.project), state.branch.get(), name_color);
     if (hot and ctx.metrics.unit == .pixel and !app.side.cmd_held) {
         const pin_tip = if (head.pinned) "Unpin" else "Pin";
         if (try icon_button_tip(ctx, @src(), .oct_pin, sizes.icon_tile + 6, "project_pin", pin_tip)) {
@@ -3704,4 +3768,55 @@ test "sidebar: narrow pixel row hides detail column to keep title readable" {
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Refactor") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "\"…\"") == null);
+}
+
+// no reference test: `git grep -n -i 'same name\|duplicate\|disambig' a0301b53d -- src/gui`
+// finds no rule for two projects of one name; the reference header shows filepath.base(p.cwd)
+// (src/gui/app_sidebar.odin:985). The user could not tell two "ymir" projects apart.
+test "sidebar: two projects of one name show the end of their folders; a unique name does not" {
+    const gpa = testing.allocator;
+    for ([_]f32{ 1, 2 }) |scale| {
+        var app = App.init(gpa);
+        defer app.deinit();
+        try app.set_sessions(&.{
+            .{ .id = "s_1", .title = "One", .status = .idle },
+            .{ .id = "s_2", .title = "Two", .status = .idle },
+            .{ .id = "s_3", .title = "Three", .status = .idle },
+        });
+        try load_fixture(&app, .{
+            .projects = &.{
+                .{ .name = "ymir", .cwd = "/Users/u/projects/ymir" },
+                .{ .name = "ymir", .cwd = "/Users/u/work/ymir" },
+                .{ .name = "mtg_kassio_clone", .cwd = "/Users/u/projects/mtg_kassio_clone" },
+            },
+            .rows = &.{
+                .{ .id = "s_1", .project = 0 },
+                .{ .id = "s_2", .project = 1 },
+                .{ .id = "s_3", .project = 2 },
+            },
+        });
+        try testing.expectEqualStrings("projects/ymir", project_place(&app, 0));
+        try testing.expectEqualStrings("work/ymir", project_place(&app, 1));
+        try testing.expectEqualStrings("", project_place(&app, 2));
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: ymui.testing.Testing =
+            .init(gpa, .pixels(.{ .width = 1400 * scale, .height = 900 * scale }, scale));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        const drawn = t.recorded();
+        try testing.expect(std.mem.find(u8, drawn, "\"projects/ymir\"") != null);
+        try testing.expect(std.mem.find(u8, drawn, "\"work/ymir\"") != null);
+        try testing.expect(std.mem.find(u8, drawn, "\"mtg_kassio_clone\"") != null);
+        try testing.expect(std.mem.find(u8, drawn, "projects/mtg_kassio_clone") == null);
+    }
+}
+
+// no reference test: the same search; a folder that ends a deeper one of its name shows whole.
+test "sidebar: a folder that is the end of another folder of its name shows its whole path" {
+    try testing.expectEqual(3, parts_to_differ("/a/ymir", "/b/a/ymir"));
+    try testing.expectEqualStrings("/a/ymir", path_tail("/a/ymir", 3));
+    // Three parts of "/b/a/ymir" reach its root: it shows whole too.
+    try testing.expectEqualStrings("/b/a/ymir", path_tail("/b/a/ymir", 3));
+    try testing.expectEqualStrings("a/ymir", path_tail("/b/a/ymir", 2));
 }
