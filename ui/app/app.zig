@@ -178,6 +178,8 @@ pub const Intent = union(enum) {
     rename_session,
     /// Reload project session lists and worker rosters.
     refresh_projects,
+    /// ⌘N, ⌘⇧T: show the side session of the open session, forked when it has none.
+    btw: @import("Btw.zig").Open,
 };
 
 /// What a key does in the app.
@@ -298,6 +300,7 @@ pub const App = struct {
     crumb_title_bytes: [TITLE_BYTES_MAX]u8 = undefined,
     crumb_title_len: u32 = 0,
     crumb_menu: crumb_menu_file.Menu = .{},
+    title_drag: title_strip.Drag = .{},
     workers: worker_tabs.Tabs = .{},
     worker_profiles: @import("WorkerProfiles.zig"),
     terminals: @import("TerminalTabs.zig") = .{},
@@ -396,6 +399,8 @@ pub const App = struct {
     code_checks: @import("CodeChecks.zig") = .{},
     /// Rebuild & reload: the build in the source folder and the restart it asks.
     rebuild: @import("Rebuild.zig") = .{},
+    /// The /btw side session of the last session that asked one.
+    btw: @import("Btw.zig") = .{},
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
@@ -2975,13 +2980,15 @@ pub const App = struct {
             try app.palette_keys(ctx);
         } else {
             // Cmd+F after a press in the Changes panel is its find (src/gui/app_state.odin:370).
-            if (app.focus == .diff_view and app.panels.shown(.right) and
+            // A queue edit turns both finds off (app_state.odin:355, keys_blocked).
+            const blocked = app.shortcuts_blocked();
+            if (!blocked and app.focus == .diff_view and app.panels.shown(.right) and
                 app.terminals.selected == null and app.diff.surface == .diff)
             {
                 app.diff.find.open_keys(ctx);
             }
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
-                try timeline_view.Find.keys(&app.view, ctx, &app.focus);
+                !blocked and try timeline_view.Find.keys(&app.view, ctx, &app.focus);
             if (!app.view.ctx_menu.open) try app.view.selection.input(
                 ctx,
                 &app.timeline,
@@ -3093,6 +3100,7 @@ pub const App = struct {
             &app.panels,
             &app.workers,
             &app.crumb_menu,
+            &app.title_drag,
         )) {
             .none => {},
             .toggle => |side| {
@@ -4719,7 +4727,8 @@ pub const App = struct {
             .width = .{ .fixed = width },
         });
         defer ymui.column_end(ctx);
-        try app.composer.draw_notice(ctx, width);
+        const link = app.rebuild.log_link(&app.composer);
+        if (try app.composer.draw_notice(ctx, width, link)) app.rebuild.open_log();
     }
 
     fn draw_status(app: *App, ctx: *Context, center: Center) Error!void {
@@ -5834,6 +5843,13 @@ pub const App = struct {
                     ctx.refresh(@src());
                     continue;
                 }
+                // Reload in place (K_R with Cmd only).
+                if (!key.mods.shift and key.mods.is_command()) {
+                    ctx.handle(event, @src());
+                    app.rebuild.reload(&app.composer, app.reload_busy(), ctx.now_ms);
+                    ctx.refresh(@src());
+                    continue;
+                }
             }
             // Cmd+\ cycles the chat width (src/gui/app_input.odin:273, app_state.odin:379).
             if (key.action == .press and key.code == .codepoint and key.codepoint == '\\' and
@@ -5862,6 +5878,26 @@ pub const App = struct {
                 if (!blocked and key.mods.shift and mods.is_command()) {
                     ctx.handle(event, @src());
                     app.ask(.create);
+                    app.focus = .composer;
+                    continue;
+                }
+                // ⌘N: the /btw side chat (src/gui/app_input.odin:288).
+                if (!blocked and !key.mods.shift and key.mods.is_command()) {
+                    ctx.handle(event, @src());
+                    if (app.current() != null) app.ask(.{ .btw = .side });
+                    app.focus = .composer;
+                    continue;
+                }
+            }
+            // ⌘⇧T: the last /btw side chat again (src/gui/app_input.odin:291).
+            if (!blocked and key.action == .press and key.code == .codepoint and
+                (key.codepoint == 't' or key.codepoint == 'T') and key.mods.shift)
+            {
+                var mods = key.mods;
+                mods.shift = false;
+                if (mods.is_command()) {
+                    ctx.handle(event, @src());
+                    if (app.current() != null) app.ask(.{ .btw = .reopen });
                     app.focus = .composer;
                     continue;
                 }

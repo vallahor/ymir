@@ -87,6 +87,9 @@ pub fn main(init: std.process.Init) !u8 {
     defer out.flush() catch {};
     var options = options_of(args[1..]) catch return fail(err_out, USAGE, .{});
     options.display.log_drag = init.environ_map.get("YMIR_LOG_DRAG") != null;
+    if (init.environ_map.get("YMIR_TITLEBAR")) |value| {
+        if (std.mem.eql(u8, value, "0")) options.display.unified_title = false;
+    }
     var memory = gui.frame_stats.CountingAllocator.init(init.io, init.gpa);
     const gpa = if (options.metrics) memory.allocator() else init.gpa;
     switch (options.mode) {
@@ -1072,6 +1075,10 @@ fn app_loop(
                 renderer.now_ms(),
             );
             if (app.rebuild.take_reload()) return .reload;
+            // A click on a failed build's note: the log in the default app.
+            if (app.rebuild.take_open_log()) if (loop.state_root) |root| {
+                open_build_log(arena, root);
+            };
             const storage_changed = Persistence.refresh_storage(renderer.io, app, loop.state_dir);
             const skill_added = try skills_ctrl.tick(app, ctx, renderer.io, loop.environ, home);
             pending = if (app.intent != .none or export_request != null or
@@ -1136,8 +1143,10 @@ fn app_loop(
         }
         if (floats.delay()) |delay| timeout_ms = @min(timeout_ms orelse delay, delay);
         if (loop.report) |report| try report.wait(timeout_ms);
+        // A live edge drag draws its frames from inside this wait.
         const others = floats.renderers();
-        const wake = try renderer.wait_with(timeout_ms, handles[0..handle_count], &others);
+        var live: gui.window.LiveResize(App) = .{ .renderer = renderer, .ctx = ctx, .screen = app };
+        const wake = try live.wait_with(timeout_ms, handles[0..handle_count], &others);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
         if (wake == .input) schedule.input = true;
     }
@@ -1173,13 +1182,31 @@ fn perform_rebuild(
         return true;
     };
     defer std.heap.page_allocator.free(outcome.output);
-    if (!outcome.success) if (state_dir) |dir| {
-        dir.writeFile(io, .{ .sub_path = "build.log", .data = outcome.output }) catch |err| {
-            std.log.warn("Cannot write build.log: {t}", .{err});
-        };
-    };
+    if (!outcome.success) {
+        var written = false;
+        if (state_dir) |dir| {
+            if (dir.writeFile(io, .{ .sub_path = "build.log", .data = outcome.output })) {
+                written = true;
+            } else |err| {
+                std.log.warn("Cannot write build.log: {t}", .{err});
+            }
+        }
+        app.rebuild.set_log(written);
+    }
     app.rebuild.done(&app.composer, outcome.success, outcome.output, app.reload_busy(), now_ms);
     return true;
+}
+
+/// Opens <state>/build.log in the default app (src/gui/app_rebuild.odin:178, dev_open_log).
+fn open_build_log(arena: std.mem.Allocator, state_root: []const u8) void {
+    const sdl = @import("sdl");
+    const url = std.fmt.allocPrintSentinel(arena, "file://{s}/build.log", .{state_root}, 0) catch {
+        std.log.warn("Cannot open build.log: out of memory", .{});
+        return;
+    };
+    if (!sdl.SDL_OpenURL(url.ptr)) {
+        std.log.warn("Could not open build.log: {s}", .{std.mem.span(sdl.SDL_GetError())});
+    }
 }
 
 fn load_system_font_catalog(app: *App, arena: std.mem.Allocator) bool {

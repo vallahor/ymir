@@ -705,6 +705,34 @@ pub const Extras = struct {
     title: ?Span = null,
     /// Text to put on the clipboard (a copy in a text input).
     clipboard: ?Span = null,
+    /// The parts of the frame where a press drags the window (the empty title strip).
+    drag: WindowDrag = .{},
+};
+
+/// The rectangles, in layout units, where a press moves the window instead of the frame.
+pub const WindowDrag = struct {
+    pub const rects_max = 8;
+
+    rects: [rects_max]Rect = undefined,
+    count: u8 = 0,
+
+    pub fn add(drag: *WindowDrag, rect: Rect) void {
+        std.debug.assert(drag.count < rects_max);
+        drag.rects[drag.count] = rect;
+        drag.count += 1;
+    }
+
+    pub fn slice(drag: *const WindowDrag) []const Rect {
+        return drag.rects[0..drag.count];
+    }
+
+    pub fn contains(drag: *const WindowDrag, point: metrics.Point) bool {
+        for (drag.slice()) |rect| {
+            if (point.x >= rect.x and point.x < rect.x + rect.width and
+                point.y >= rect.y and point.y < rect.y + rect.height) return true;
+        }
+        return false;
+    }
 };
 
 /// A logical viewport and its scroll displacement: content y = screen y + offset_y.

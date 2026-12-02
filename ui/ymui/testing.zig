@@ -194,6 +194,15 @@ pub fn Driver(comptime Inner: type) type {
             d.inner.title_set(text);
         }
 
+        pub fn title_inset(d: *D) f32 {
+            if (@hasDecl(Inner, "title_inset")) return d.inner.title_inset();
+            return 0;
+        }
+
+        pub fn drag_set(d: *D, drag: command.WindowDrag) void {
+            if (@hasDecl(Inner, "drag_set")) d.inner.drag_set(drag);
+        }
+
         pub fn settle(d: *D, ctx: *context.Context, build: anytype) !u32 {
             return settle_frames(ctx, d, build);
         }
@@ -211,6 +220,10 @@ pub const Testing = struct {
     frame_ms: u32 = 16,
     clipboard: [clipboard_bytes_max]u8 = undefined,
     clipboard_len: u32 = 0,
+    /// What `title_inset` answers: the window buttons' width that a test sets.
+    inset: f32 = 0,
+    /// The window drag rectangles of the last frame.
+    drag: command.WindowDrag = .{},
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -293,6 +306,14 @@ pub const Testing = struct {
     pub fn title_set(t: *Testing, text: []const u8) void {
         _ = t;
         _ = text;
+    }
+
+    pub fn title_inset(t: *const Testing) f32 {
+        return t.inset;
+    }
+
+    pub fn drag_set(t: *Testing, drag: command.WindowDrag) void {
+        t.drag = drag;
     }
 
     /// The hash includes elements with no paint commands, their state and their names.

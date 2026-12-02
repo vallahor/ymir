@@ -151,6 +151,58 @@ test "SDL window event: expose requests a redraw without a cached target" {
     try testing.expectEqual(0, renderer.last_paint.composites);
 }
 
+/// Counts the frames that the live resize watch builds.
+const Counted = struct {
+    frames: u32 = 0,
+
+    pub fn run(screen: *Counted, ctx: *ymui.Context) !void {
+        screen.frames += 1;
+        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .height = .grow, .fill = .surface });
+        ymui.box_end(ctx);
+    }
+};
+
+fn push_expose(renderer: *Renderer, live: bool) !void {
+    var event = std.mem.zeroes(sdl.SDL_Event);
+    event.type = sdl.SDL_EVENT_WINDOW_EXPOSED;
+    event.window.windowID = sdl.SDL_GetWindowID(renderer.window);
+    event.window.data1 = @intFromBool(live);
+    try testing.expect(sdl.SDL_PushEvent(&event));
+}
+
+// reference: src/gui/app_live_resize.odin:24 (live_resize_watch: only an expose with data1 = 1
+// draws, from the watch, a frame at the new size; a frame never starts inside that frame).
+test "SDL window event: a live resize expose draws a frame at the new size from the watch" {
+    var renderer: Renderer = undefined;
+    try event_window(&renderer);
+    defer renderer.deinit();
+    try draw(&renderer);
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var screen: Counted = .{};
+    var live: gui.window.LiveResize(Counted) = .{
+        .renderer = &renderer,
+        .ctx = ctx,
+        .screen = &screen,
+    };
+    try testing.expect(sdl.SDL_AddEventWatch(live.filter(), &live));
+    defer sdl.SDL_RemoveEventWatch(live.filter(), &live);
+    try testing.expect(sdl.SDL_SetWindowSize(renderer.window, 218, 133));
+    sdl.SDL_PumpEvents();
+    const presents = renderer.presents;
+    try push_expose(&renderer, false);
+    try testing.expectEqual(0, screen.frames);
+    try testing.expectEqual(presents, renderer.presents);
+    try push_expose(&renderer, true);
+    try testing.expectEqual(1, screen.frames);
+    try testing.expectEqual(presents + 1, renderer.presents);
+    try testing.expectEqual(218, renderer.target_width);
+    try testing.expectEqual(133, renderer.target_height);
+    live.drawing = true;
+    try push_expose(&renderer, true);
+    try testing.expectEqual(1, screen.frames);
+}
+
 test "SDL window event: device loss reports an error" {
     var renderer: Renderer = undefined;
     try event_window(&renderer);

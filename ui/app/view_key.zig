@@ -13,6 +13,7 @@ pub const Title = struct {
     worker_active: bool,
     menu_kind: u8 = 0,
     session_menu_open: bool = false,
+    inset: f32 = 0,
 };
 
 pub const Toolbar = struct {

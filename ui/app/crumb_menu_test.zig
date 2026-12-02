@@ -217,3 +217,42 @@ test "worker breadcrumb: a reordered roster does not give a captured press to an
     try testing.expectEqualStrings(first.session, s.app.worker_tab_id(s.app.active_worker_tab().?));
     try s.expect_text("\"w_first\" tag=crumb_owner");
 }
+fn inside(rect: ymui.metrics.Rect, point: ymui.metrics.Point) bool {
+    return point.x >= rect.x and point.x < rect.x + rect.width and
+        point.y >= rect.y and point.y < rect.y + rect.height;
+}
+
+// no reference test: git -C <reference> grep -n -i 'titlebar\|drag_add\|TITLE_H' a0301b53d --
+// 'src/**/*_test.odin' tests (no match). Behavior: src/gui/app_header.odin:902 and :939-941.
+test "title strip: the title inset moves the breadcrumb past the buttons; the empty strip drags" {
+    var s: Screen = undefined;
+    try s.init(&.{});
+    defer s.deinit();
+    const before = try s.box("crumb_session");
+    s.t.inset = 120;
+    s.ctx.refresh(@src());
+    try s.settle();
+    const title = try s.box("title");
+    const crumb = try s.box("crumb_project");
+    const session = try s.box("crumb_session");
+    const pair = try s.box("panel_pair");
+    try testing.expect(session.x > before.x);
+    const rects = s.t.drag.slice();
+    try testing.expectEqual(3, rects.len);
+    // The left part: from the window's left edge past the inset, up to the first crumb.
+    try testing.expectEqual(title.x, rects[0].x);
+    try testing.expect(rects[0].width >= 120);
+    try testing.expectEqual(rects[0].x + rects[0].width, rects[1].x);
+    try testing.expect(rects[1].x + rects[1].width <= crumb.x);
+    // The middle part: between the breadcrumb and the pane toggles.
+    try testing.expect(rects[2].x >= session.x + session.width);
+    try testing.expect(rects[2].x + rects[2].width <= pair.x);
+    try testing.expect(rects[2].width > 0);
+    for (rects) |rect| {
+        try testing.expectEqual(title.y, rect.y);
+        try testing.expectEqual(title.height, rect.height);
+        try testing.expect(!inside(rect, crumb.center()));
+        try testing.expect(!inside(rect, session.center()));
+        try testing.expect(!inside(rect, pair.center()));
+    }
+}
