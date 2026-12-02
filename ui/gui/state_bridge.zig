@@ -77,6 +77,11 @@ pub fn restore_with_images(
     app.client_settings.vsync_off = state.settings.vsync_off;
     app.client_settings.update_check = state.settings.update_check;
     app.client_settings.reopen_default = state.settings.reopen_default;
+    try screens.state.set_font_name(
+        app.gpa,
+        &app.ui_state.settings.last_model,
+        state.settings.last_model.bytes,
+    );
     app.client_settings.set_update_url(state.settings.update_url);
     for (state.hidden_projects) |proj| {
         if (proj.bytes.len > 0) try screens.state.add_pin(app.gpa, &app.hidden_projects, proj.bytes);
@@ -270,6 +275,9 @@ pub fn capture(
     next.settings.vsync_off = app.client_settings.vsync_off;
     next.settings.update_check = app.client_settings.update_check;
     next.settings.reopen_default = app.client_settings.reopen_default;
+    next.settings.last_model = .{
+        .bytes = try arena.dupe(u8, app.ui_state.settings.last_model),
+    };
     next.settings.update_url = try arena.dupe(u8, app.client_settings.update_url());
     {
         var hp: std.ArrayList(saved.ProjectId) = .empty;
@@ -698,6 +706,7 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
         app.client_settings.update_check = true;
         app.client_settings.reopen_default = true;
         app.client_settings.set_update_url("https://example.com/releases.json");
+        try screens.state.set_font_name(gpa, &app.ui_state.settings.last_model, "fake/picked");
         try screens.state.add_pin(gpa, &app.hidden_projects, "/tmp/old");
         try screens.state.add_pin(gpa, &app.hidden_status, "context");
         try screens.state.add_pin(gpa, &app.auto_skills, "zig-lang");
@@ -743,6 +752,7 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
     try std.testing.expect(app.client_settings.vsync_off);
     try std.testing.expect(app.client_settings.update_check);
     try std.testing.expect(app.client_settings.reopen_default);
+    try std.testing.expectEqualStrings("fake/picked", app.ui_state.settings.last_model);
     try std.testing.expectEqualStrings("https://example.com/releases.json", app.client_settings.update_url());
     try std.testing.expectEqual(@as(usize, 1), app.hidden_projects.items.len);
     try std.testing.expectEqualStrings("/tmp/old", app.hidden_projects.items[0]);

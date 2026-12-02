@@ -286,6 +286,12 @@ pub fn load_project_draft(
     project: Project,
 ) LinkError!void {
     try read_project_draft(app, client, arena, project);
+    // With no model of the project or of the host, a new session starts on the last model
+    // picked (src/gui/app_security.odin:26, start_model; src/session_launch/launch.odin:13-14).
+    const last = app.ui_state.settings.last_model;
+    if (app.status.model().len == 0 and last.len > 0) {
+        app.take_setting(.{ .key = "model", .value = .{ .string = last } });
+    }
     if (app.status.model().len == 0) return;
     load_project_catalog(app, client, arena, project) catch |err|
         return report(app, client, "model/list", err);
@@ -1775,6 +1781,17 @@ fn write_context(
     app.take_setting(.{ .key = "context", .value = value, .scope = .global });
 }
 
+/// A model picked for ymir's agent is the last model: a new session starts on it when nothing
+/// else names one (src/gui/app_header.odin:122-127). A model of another backend (Claude Code,
+/// Antigravity) is not kept: the reference hands its pick to that agent (model_pick). Called
+/// after the app took the value.
+fn remember_model(app: *App, key: []const u8, value: wire.Value) Allocator.Error!void {
+    if (std.meta.stringToEnum(enum { model }, key) == null) return;
+    if (value != .string or value.string.len == 0) return;
+    if (draft_backend(&app.status) != null) return;
+    try state_file.set_font_name(app.gpa, &app.ui_state.settings.last_model, value.string);
+}
+
 /// Save a launch choice without creating a session, then read the effective settings.
 fn write_project_draft(
     app: *App,
@@ -1809,6 +1826,7 @@ fn write_project_draft(
             if (client.last_error.kind == .conflict) {
                 if (chosen == .model or chosen == .typed or chosen == .thinking) {
                     app.take_setting(.{ .key = write.key, .value = write.value });
+                    try remember_model(app, write.key, write.value);
                     if (chosen == .model and write.value == .string) {
                         const entry = app.palette.entries.items[chosen.model];
                         app.status.set_model_name(app.palette.text(entry.detail));
@@ -1830,6 +1848,7 @@ fn write_project_draft(
     };
     if (is_mode) app.draft_mode = null;
     try read_project_draft(app, client, arena, project);
+    try remember_model(app, write.key, write.value);
     if (chosen == .model and write.value == .string) {
         if (std.mem.eql(u8, app.status.model(), write.value.string)) {
             const entry = app.palette.entries.items[chosen.model];
@@ -1939,6 +1958,7 @@ fn write_setting(
     };
     // The value counts at once: a chosen theme stays, with no frame of the one before it.
     app.take_setting(.{ .key = key, .value = value, .scope = write.scope.layer() });
+    try remember_model(app, key, value);
     const key_kind = std.meta.stringToEnum(enum { model }, key);
     if (key_kind == .model) {
         try read_session(app, client, arena, session);
