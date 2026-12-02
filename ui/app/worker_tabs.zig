@@ -415,7 +415,6 @@ pub const Dismissals = struct {
         const id = tabs.session_id(index);
         const i = list.find(id) orelse return;
         const phase = &list.entries.items(.phase)[i];
-        const was_closed = phase.* == .closed;
         observe(
             phase,
             tabs.states[index],
@@ -423,7 +422,6 @@ pub const Dismissals = struct {
             tabs.meta[index].cleanup != .none,
         );
         if (phase.* != .reopen) return;
-        if (!was_closed) tabs.reopen(worker);
         list.entries.swapRemove(i);
     }
 
@@ -580,6 +578,10 @@ pub const Tabs = struct {
     pub fn active_running(self: *const Tabs) bool {
         const tab = self.active orelse return false;
         return self.states[self.index_at(tab)] == .running;
+    }
+
+    pub fn role_icon(self: *const Tabs, tab: u32) ?@import("ymui").command.Icon {
+        return worker_activity.worker_role_icon(self.meta[self.index_at(tab)].role);
     }
 
     pub fn icon_color(self: *const Tabs, tab: u32) @import("ymui").command.ColorToken {
@@ -769,19 +771,15 @@ pub const Tabs = struct {
         self.add_tab(worker, .preview);
     }
 
-    pub fn adopt(self: *Tabs, list: *const Dismissals, index: u32) void {
-        std.debug.assert(index < self.count);
-        if (self.states[index] != .running) return;
-        if (self.meta[index].cleanup != .none) return;
-        if (list.blocks_tab(self.session_id(index))) return;
-        self.reopen(@fromBackingInt(@as(u16, @intCast(index))));
-    }
-
-    fn reopen(self: *Tabs, worker: Worker) void {
-        for (self.opened[0..self.open_count]) |opened| {
-            if (opened == worker) return;
-        }
-        self.add_tab(worker, .automatic);
+    /// Leaving an unpinned tab closes it (user decision 2026-12-02): only a pinned tab
+    /// stays without the user on it. Returns `next` with the closed tab taken out.
+    pub fn leave(self: *Tabs, next: ?u32) ?u32 {
+        const left = self.active orelse return next;
+        if (next) |tab| if (tab == left) return next;
+        if (self.kinds[left] == .pinned) return next;
+        self.close(left);
+        const tab = next orelse return null;
+        return if (tab > left) tab - 1 else tab;
     }
 
     fn preview_tab(self: *const Tabs) ?u32 {
@@ -817,10 +815,11 @@ pub const Tabs = struct {
         const worker: Worker = @fromBackingInt(@intCast(index));
         for (0..self.open_count) |i| {
             if (self.opened[i] == worker) {
-                self.active = @intCast(i);
+                self.active = self.leave(@intCast(i));
                 return;
             }
         }
+        _ = self.leave(null);
         const preview = self.preview_tab();
         const tab = preview orelse self.open_count;
         if (preview == null) self.open_count += 1;

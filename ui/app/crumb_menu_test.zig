@@ -94,7 +94,8 @@ test "worker breadcrumb: pick the second worker and return to Main without movin
     try s.click("crumb_session");
     try s.click("crumb_main");
     try testing.expectEqual(null, s.app.active_worker_tab());
-    try testing.expectEqual(1, s.app.worker_tab_count());
+    // Main closes the unpinned worker tab (user decision 2026-12-02).
+    try testing.expectEqual(0, s.app.worker_tab_count());
     try s.expect_text("\"Main\" tag=crumb_owner");
     try s.expect_text("color=tab_active radius=round tag=main_tab");
     try testing.expect(s.ctx.find_tag("prompt") != null);

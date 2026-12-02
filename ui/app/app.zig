@@ -840,7 +840,6 @@ pub const App = struct {
         app.restore_worker_order();
         const dismissed = &app.views.items[0].dismissed;
         dismissed.load(&app.workers, !partial);
-        for (0..app.worker_count()) |i| app.workers.adopt(dismissed, @intCast(i));
         return partial;
     }
 
@@ -850,7 +849,6 @@ pub const App = struct {
         const worker = app.workers.find(row.session).?;
         const dismissed = &app.views.items[0].dismissed;
         dismissed.update(&app.workers, worker);
-        app.workers.adopt(dismissed, @backingInt(worker));
     }
 
     fn sweep_workers(app: *App, ctx: *Context) Allocator.Error!void {
@@ -1013,8 +1011,8 @@ pub const App = struct {
         if (app.workers.active != index) {
             app.save_active_worker_cache();
         }
-        app.workers.active = index;
-        if (index) |tab| {
+        app.workers.active = app.workers.leave(index);
+        if (app.workers.active) |tab| {
             const widx = app.workers.index_at(tab);
             const id = app.workers.session_id(widx);
             if (app.panel_keep.load(id)) |choice| {
@@ -1035,7 +1033,7 @@ pub const App = struct {
                 if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
             }
         }
-        app.intent = if (index != null) .worker_read else .none;
+        app.intent = if (app.workers.active != null) .worker_read else .none;
     }
 
     pub fn close_worker_tab(app: *App, index: u32) void {
