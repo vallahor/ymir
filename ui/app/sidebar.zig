@@ -812,7 +812,8 @@ pub fn session_rename(app: *App, ctx: ?*Context, session_id: []const u8, typed: 
 pub fn row_title(app: *const App, index: u32, buffer: *[TEXT_BYTES_MAX]u8) []const u8 {
     const id = app.session_id(index);
     if (app.ui_state.session_names.get(id)) |override| {
-        if (override.len > 0) return override;
+        // Older builds offered the raw id in the rename field; a name kept from it is no name.
+        if (override.len > 0 and !std.mem.eql(u8, override, id)) return override;
     }
     if (app.workers.find(id)) |worker| {
         return app.worker_label(@backingInt(worker));
@@ -3685,6 +3686,19 @@ test "sidebar: row_title shows New session for untitled sessions instead of raw 
     try app.set_sessions(&.{
         .{ .id = "s_f0cc0240da88be9d", .title = "", .status = .idle },
     });
+    var buf: [TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("New session", row_title(&app, 0, &buf));
+}
+
+// no reference test: row_title (src/gui/app_sidebar.odin:329-337) returns any name; builds before
+// b5213d13 put the raw id in the rename field, so Enter kept the id as the session's name.
+test "sidebar: row_title shows New session when the kept name is the raw session id" {
+    const gpa = testing.allocator;
+    var app = App.init(gpa);
+    defer app.deinit();
+    const id = "s_3da66f0ca17248d1";
+    try app.set_sessions(&.{.{ .id = id, .title = "", .status = .idle }});
+    try state_file.set_status_override(gpa, &app.ui_state.session_names, id, id);
     var buf: [TEXT_BYTES_MAX]u8 = undefined;
     try testing.expectEqualStrings("New session", row_title(&app, 0, &buf));
 }
