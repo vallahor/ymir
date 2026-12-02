@@ -5,7 +5,7 @@ size 1400 900
 wait "Send a prompt to start"
 # the panel's + launcher
 click "<Plus>"
-wait "=Pull requests"
+wait "=Files"
 click "=Files"
 wait "=README.md"
 click "=README.md"
