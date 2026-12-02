@@ -1042,7 +1042,10 @@ const WORKER_REPORT = "[ymir_worker completed] **w** (runId `yw_1`, agent worker
 // reference: src/gui/app_notices.odin:36 and 58-74 (lh := ctx.line_h[.Small]; the header, each
 // body line and "Show more" take one lh)
 test "timeline notice: each notice line is one Small line high" {
-    var f = try notice_frame_at("[ymir_worker completed] **w** (runId `yw_1`)\\nl1\\nl2\\nl3\\nl4", 640);
+    var f = try notice_frame_at(
+        "[ymir_worker completed] **w** (runId `yw_1`)\\nl1\\nl2\\nl3\\nl4",
+        640,
+    );
     defer f.deinit();
     _ = try f.record();
     const result = try f.frame();
@@ -1074,7 +1077,8 @@ test "timeline notice: the body wraps at the drawn column and no line passes it"
     // The first wrapped line of the bullet fills the column: one more " word" does not fit.
     const bullet = boxes[2];
     try testing.expectApproxEqAbs(first.x, bullet.x, 0.01);
-    try testing.expect(bullet.x + bullet.width + f.renderer.measure_text(.small, " word").width > right);
+    const word = f.renderer.measure_text(.small, " word").width;
+    try testing.expect(bullet.x + bullet.width + word > right);
 }
 
 // reference: src/gui/app_notices.odin:67-75 (the wrapped lines: 3 shown, then "Show more")
