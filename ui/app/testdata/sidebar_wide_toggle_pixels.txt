@@ -11,7 +11,7 @@ rectangle 973,7 20x20 color=selection radius=inner tag=toggle_diff
 text 975,9 16x16 role=ui color=strong "◨" icon=panel_right
 scissor_start 2,32 454x166
 rectangle 2,32 454x32 color=tab_bar radius=none tag=center_tabs
-rectangle 2,34 48x30 color=tab_active radius=round tag=main_tab
+rectangle 2,36 48x25 color=tab_active radius=inner
 text 12,41.5 28x14 role=small color=text "Main"
 text 58,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 2,64 454x134 color=background radius=card
@@ -41,7 +41,7 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 458,32 540x166
 rectangle 458,32 540x32 color=tab_bar radius=none tag=panel_tabs
-rectangle 458,34 83x30 color=tab_active radius=round tag=panel_tab
+rectangle 458,36 83x25 color=tab_active radius=inner
 text 468,42.5 12x12 role=ui color=strong "±" icon=file_diff
 text 487,41.5 28x14 role=small color=text "Diff"
 text 523,42.5 12x12 role=ui color=muted "×" icon=close
