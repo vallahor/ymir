@@ -904,6 +904,8 @@ fn files_click(t: *Testing, app: *App, ctx: *Context, tag: []const u8) !void {
     _ = try t.settle(ctx, app);
 }
 
+// no reference test: git grep -n "plain-file" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no reference Files list host test.
 test "Files list: plain folder click opens text and Refresh finds a new path" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
