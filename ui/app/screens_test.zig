@@ -1735,6 +1735,8 @@ fn surface_value(color: ymui.command.Rgba) u32 {
     return @as(u32, color.r) << 24 | @as(u32, color.g) << 16 | @as(u32, color.b) << 8 | color.a;
 }
 
+// no reference test: the title_bar, tab_bar, tab_active and input roles are user decisions
+// (lessons 166 and 170, docs/lessons/decisions/), not reference behavior.
 test "app pixel surfaces: title, editor, bubble, code and Diff in each window theme" {
     var app: App = undefined;
     try frame_app(&app);
