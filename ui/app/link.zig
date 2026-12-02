@@ -1183,7 +1183,7 @@ fn quit_pause_workers(app: *App, client: *Client, arena: Allocator) Error!void {
 
 /// A worker's model pick (`workers/set_model`): a toast says the change, or why the host
 /// refused it.
-/// reference: src/gui/app_worker_model.odin:207 (wm_tick).
+/// reference: src/gui/app_worker_model.odin:222-224 (wm_tick), :117 (worker_apply_text).
 fn set_worker_model(
     app: *App,
     client: *Client,

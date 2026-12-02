@@ -1013,7 +1013,7 @@ test "link: quit_pause_workers calls workers/pause for running workers and settl
 }
 
 // no reference test: git grep -n -e worker_model_apply -e wm_tick a0301b53d --
-// 'src/gui/*_test.odin' (none). The toast texts come from src/gui/app_worker_model.odin:222-226
+// 'src/gui/*_test.odin' (none). The toast texts come from src/gui/app_worker_model.odin:222-224
 // (wm_tick) and src/i18n/i18n.odin:2112 (target_model).
 test "link: a worker's model pick calls workers/set_model and toasts the change" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
