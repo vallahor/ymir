@@ -250,3 +250,109 @@ test "dock layouts: a drop keeps the new tree as the last tree" {
     const views_leaf = last.find(.views).leaf;
     try std.testing.expect(last.split_of(last.parents[@backingInt(views_leaf)]) != null);
 }
+fn floating(app: *App, item: dock.Item) !dock.Float {
+    const slot = app.dock.float_of(app.dock.find(item).leaf) orelse return error.NotFloating;
+    return app.dock.floats[slot];
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock float: a drop outside the main window opens a window for the panel there" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.app.window_origin = .{ .x = 100, .y = 50 };
+    try drag(&f.t, f.ctx, &f.app, try sidebar_edge(f.ctx), .{ .x = -80, .y = 300 });
+    const float = try floating(&f.app, .sidebar);
+    // The window's corner is under the pointer on the desktop, less the grab offset.
+    try std.testing.expectEqual(100 - 80 - 24, float.rect.x);
+    try std.testing.expectEqual(50 + 300 - 12, float.rect.y);
+    try std.testing.expect(float.rect.width >= 320);
+    try std.testing.expect(float.rect.height >= 240);
+    try std.testing.expect(f.ctx.find_tag("sidebar_card") == null);
+    const last = f.app.ui_state.docks.last orelse return error.NoTree;
+    try std.testing.expect(last.float_of(last.find(.sidebar).leaf) != null);
+    // The chat stays in the main window: its drop outside does nothing.
+    try f.app.dock.move(.views, f.app.dock.find(.chat).leaf, 1);
+    _ = try f.t.settle(f.ctx, &f.app);
+    const tab = (try box(f.ctx, "dock_tab_chat")).center();
+    try drag(&f.t, f.ctx, &f.app, tab, .{ .x = -80, .y = 300 });
+    try std.testing.expectEqual(null, f.app.dock.float_of(f.app.dock.find(.chat).leaf));
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock float: the New window hint opens a window for the panel" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const from = (try box(f.ctx, "panel_tab")).center();
+    const to = hint(f.ctx, &f.app, .chat, .window);
+    try f.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try f.t.push(.{ .motion = .{ .button = .left, .position = to } });
+    _ = try ui.renderer.run_frame(f.ctx, &f.t, &f.app);
+    try std.testing.expect(f.ctx.find_tag("dock_hint_window") != null);
+    try f.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
+    _ = try f.t.settle(f.ctx, &f.app);
+    const float = try floating(&f.app, .views);
+    try std.testing.expectEqual(@as(i32, @intFromFloat(to.x)) - 24, float.rect.x);
+    try std.testing.expect(f.ctx.find_tag("right_card") == null);
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock float: the window draws its panel; a drag from it splits the main window" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const rect: dock.WindowRect = .{ .x = 1500, .y = 100, .width = 400, .height = 600 };
+    const slot = try f.app.dock.float(.views, rect);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("right_card") == null);
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 400, .height = 600 }, 1));
+    defer t.deinit();
+    var screen = f.app.float_screen(slot);
+    _ = try t.settle(ctx, &screen);
+    try std.testing.expect(ctx.find_tag("right_card") != null);
+    try std.testing.expect(ctx.find_tag("sidebar_card") == null);
+    // The pointer leaves the floating window over the main window's right hint of the chat.
+    const target = hint(f.ctx, &f.app, .chat, .right);
+    const to: ui.event.Point = .{ .x = target.x - 1500, .y = target.y - 100 };
+    const from = (try box(ctx, "panel_tab")).center();
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try t.push(.{ .motion = .{ .button = .left, .position = to } });
+    _ = try ui.renderer.run_frame(ctx, &t, &screen);
+    try std.testing.expect(f.app.take_dock_redraw());
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("dock_hint_right") != null);
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
+    _ = try t.settle(ctx, &screen);
+    _ = try f.t.settle(f.ctx, &f.app);
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(.horizontal, joint.axis);
+    try std.testing.expectEqual(f.app.dock.find(.views).leaf, joint.second);
+    try std.testing.expectEqual(dock.Index.none, f.app.dock.floats[slot].root);
+    try std.testing.expect(f.ctx.find_tag("right_card") != null);
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock float: closing the window docks the panel back where it was" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const rect: dock.WindowRect = .{ .x = 10, .y = 10, .width = 400, .height = 600 };
+    const slot = try f.app.dock.float(.views, rect);
+    _ = try f.t.settle(f.ctx, &f.app);
+    f.app.dock_float_close(slot);
+    try std.testing.expectEqual(dock.Index.none, f.app.dock.floats[slot].root);
+    const last = f.app.ui_state.docks.last orelse return error.NoTree;
+    try std.testing.expectEqual(dock.Index.none, last.floats[slot].root);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("right_card") != null);
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(f.app.dock.find(.views).leaf, joint.second);
+    try std.testing.expectEqual(0.6, joint.ratio);
+}

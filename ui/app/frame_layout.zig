@@ -360,8 +360,36 @@ pub fn place(
     }
     const center = placed.sides.center;
     if (center == .none or !placed.shown[@backingInt(center)]) return placed;
+    place_splits(tree, &placed, center, gap);
+    return placed;
+}
+
+/// Places the subtree of a floating window's `root` in its window of `size`: the root takes
+/// the whole window less the gap around it.
+pub fn place_float(
+    tree: *const dock.Tree,
+    root: dock.Index,
+    sizes: Sizes,
+    size: ymui.metrics.Size,
+) Placed {
+    const gap = sizes.gap;
+    var placed: Placed = .{ .sides = .{ .center = root } };
+    placed.bottom = @max(gap, size.height - gap);
+    placed.rects[@backingInt(root)] = .{
+        .x = gap,
+        .y = gap,
+        .width = @max(0, size.width - 2 * gap),
+        .height = @max(0, size.height - 2 * gap),
+    };
+    placed.shown[@backingInt(root)] = true;
+    place_splits(tree, &placed, root, gap);
+    return placed;
+}
+
+/// Divides the area of `start` among the nodes under it by the ratios of their splits.
+fn place_splits(tree: *const dock.Tree, placed: *Placed, start: dock.Index, gap: f32) void {
     var stack: [dock.NODES_MAX]dock.Index = undefined;
-    stack[0] = center;
+    stack[0] = start;
     var depth: u32 = 1;
     while (depth > 0) {
         depth -= 1;
@@ -392,14 +420,14 @@ pub fn place(
             depth += 1;
         }
     }
-    return placed;
 }
 
-/// Where a dragged tab lands on a leaf: the center joins its stack, an edge splits it.
-pub const Drop = enum(u8) { center, left, right, top, bottom };
+/// Where a dragged tab lands on a leaf: the center joins its stack, an edge splits it, the
+/// window hint opens a new window for it.
+pub const Drop = enum(u8) { center, left, right, top, bottom, window };
 
-/// The five drop hints over `rect`, a cross at its center: a hint is a square of 32 logical
-/// pixels (3 cells), 4 pixels apart.
+/// The drop hints over `rect`: a cross of five at its center, the New window hint under the
+/// cross. A hint is a square of 32 logical pixels (3 cells), 4 pixels apart.
 pub fn drop_hints(frame_metrics: *const Metrics, rect: Rect) std.EnumArray(Drop, Rect) {
     const pixels = frame_metrics.unit == .pixel;
     const scale = frame_metrics.line / PIXEL_LINE;
@@ -415,6 +443,7 @@ pub fn drop_hints(frame_metrics: *const Metrics, rect: Rect) std.EnumArray(Drop,
             .right => .{ step, 0 },
             .top => .{ 0, -step },
             .bottom => .{ 0, step },
+            .window => .{ 0, 2 * step },
         };
         hints.set(drop, .{
             .x = mid.x + dx - hint / 2,
@@ -431,7 +460,7 @@ pub fn drop_hints(frame_metrics: *const Metrics, rect: Rect) std.EnumArray(Drop,
 pub fn drop_area(rect: Rect, drop: Drop) Rect {
     var area = rect;
     switch (drop) {
-        .center => {},
+        .center, .window => {},
         .left => area.width = rect.width / 2,
         .right => {
             area.width = rect.width / 2;

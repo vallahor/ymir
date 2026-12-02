@@ -2,7 +2,8 @@
 //! holds two nodes side by side or one over the other. Every panel is in exactly one stack,
 //! so a drag moves a panel and never copies or loses it. Nodes live in a fixed array and name
 //! each other by index: a tree is a plain value that a saved layout stores, and a subtree
-//! keeps its meaning when a later floating window owns it.
+//! keeps its meaning when a floating window owns it. A floating window is a second root: its
+//! subtree draws in its own OS window, and the window keeps where its panel came from.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -86,6 +87,31 @@ pub const Split = struct {
 
 pub const Node = union(enum) { free, leaf: Leaf, split: Split };
 
+/// A floating window's place on the desktop, in logical pixels.
+pub const WindowRect = struct { x: i32 = 0, y: i32 = 0, width: i32 = 0, height: i32 = 0 };
+
+/// Where a floating panel docks when its window closes.
+pub const Home = union(enum) {
+    /// Beside the main root: the sidebar on the left, the views on the right.
+    default,
+    /// Into the stack that holds `anchor`, before `slot`.
+    join: struct { anchor: Item, slot: u8 },
+    /// On `side` of the node `levels` splits above the leaf of `anchor`, with the old ratio.
+    split: struct { anchor: Item, levels: u8, side: Side, ratio: f32 },
+};
+
+/// A floating window: the root of its subtree (none: the slot is free), its place, and the
+/// panel it was made for with that panel's place in the main tree.
+pub const Float = struct {
+    root: Index = .none,
+    rect: WindowRect = .{},
+    panel: Item = .sidebar,
+    home: Home = .default,
+};
+
+/// The chat stays in the main window: the other panels float, one window each at most.
+pub const FLOATS_MAX: u32 = ITEMS_MAX - 1;
+
 pub const Place = struct { leaf: Index, slot: u32 };
 
 /// The frame's side cards: the leaf at the left edge of a horizontal root and the leaf at the
@@ -93,12 +119,13 @@ pub const Place = struct { leaf: Index, slot: u32 };
 /// widths and toggles. The center is the node between them.
 pub const Sides = struct { left: Index = .none, right: Index = .none, center: Index = .none };
 
-pub const Error = error{ NotLeaf, NotEmpty, Unchanged, Last };
+pub const Error = error{ NotLeaf, NotEmpty, Unchanged, Last, Pinned };
 
 pub const Tree = struct {
     nodes: [NODES_MAX]Node = @splat(.free),
     parents: [NODES_MAX]Index = @splat(.none),
     root: Index = .none,
+    floats: [FLOATS_MAX]Float = @splat(.{}),
 
     /// The frame as it was before docking: the sidebar, the chat, the views, side by side.
     pub const default: Tree = make_default();
@@ -193,10 +220,153 @@ pub const Tree = struct {
         };
     }
 
+    /// The floating window whose subtree holds `index`; null: the main tree.
+    pub fn float_of(tree: *const Tree, index: Index) ?u32 {
+        assert(index != .none);
+        var node = index;
+        for (0..NODES_MAX) |_| {
+            const parent = tree.parents[@backingInt(node)];
+            if (parent == .none) break;
+            node = parent;
+        }
+        return tree.float_rooted(node);
+    }
+
+    fn float_rooted(tree: *const Tree, root: Index) ?u32 {
+        for (tree.floats, 0..) |each, slot| {
+            if (each.root == root) return @intCast(slot);
+        }
+        return null;
+    }
+
+    /// Moves `item` into a new floating window at `rect` and returns the window's slot. A
+    /// panel from the main tree keeps its place there as the window's home.
+    pub fn float(tree: *Tree, item: Item, rect: WindowRect) Error!u32 {
+        if (item == .chat) return error.Pinned;
+        const from = tree.find(item);
+        const owner = tree.float_of(from.leaf);
+        const alone = tree.nodes[@backingInt(from.leaf)].leaf.len == 1 and
+            tree.parents[@backingInt(from.leaf)] == .none;
+        if (owner != null and alone) return error.Unchanged;
+        const home: Home = if (owner == null) tree.home_of(from) else .default;
+        tree.take(from);
+        // Each window holds a panel and the chat floats never, so a slot is free.
+        const slot = tree.float_rooted(.none).?;
+        const fresh = tree.alloc();
+        tree.nodes[@backingInt(fresh)] = .{ .leaf = .of(item) };
+        tree.parents[@backingInt(fresh)] = .none;
+        tree.floats[slot] = .{ .root = fresh, .rect = rect, .panel = item, .home = home };
+        return slot;
+    }
+
+    /// The place of the panel at `from` in the main tree: the stack it shares, or the side
+    /// of the node beside it.
+    fn home_of(tree: *const Tree, from: Place) Home {
+        const stack = &tree.nodes[@backingInt(from.leaf)].leaf;
+        if (stack.len > 1) {
+            const other: u32 = if (from.slot == 0) 1 else 0;
+            return .{ .join = .{ .anchor = stack.items[other], .slot = @intCast(from.slot) } };
+        }
+        const joint = tree.split_of(tree.parents[@backingInt(from.leaf)]) orelse return .default;
+        const first = joint.first == from.leaf;
+        const side: Side = switch (joint.axis) {
+            .horizontal => if (first) .left else .right,
+            .vertical => if (first) .top else .bottom,
+        };
+        // The leaf at the near edge of the sibling, and the splits down to it.
+        var node = if (first) joint.second else joint.first;
+        var levels: u8 = 0;
+        for (0..NODES_MAX) |_| {
+            const inner = tree.split_of(node) orelse break;
+            node = if (first) inner.first else inner.second;
+            levels += 1;
+        }
+        const anchor = tree.nodes[@backingInt(node)].leaf.items[0];
+        return .{ .split = .{
+            .anchor = anchor,
+            .levels = levels,
+            .side = side,
+            .ratio = joint.ratio,
+        } };
+    }
+
+    /// Closes the floating window `slot`: its panel docks at its home (or its default place
+    /// when the home is gone), the other panels of the window join the panel's stack.
+    pub fn unfloat(tree: *Tree, slot: u32) void {
+        const window = tree.floats[slot];
+        assert(window.root != .none);
+        var items: [ITEMS_MAX]Item = undefined;
+        var count: u32 = 0;
+        var stack: [NODES_MAX]Index = undefined;
+        stack[0] = window.root;
+        var top: u32 = 1;
+        while (top > 0) {
+            top -= 1;
+            switch (tree.nodes[@backingInt(stack[top])]) {
+                .free => unreachable,
+                .leaf => |each| for (each.slice()) |item| {
+                    items[count] = item;
+                    count += 1;
+                },
+                .split => |joint| {
+                    assert(top + 2 <= NODES_MAX);
+                    stack[top] = joint.second;
+                    stack[top + 1] = joint.first;
+                    top += 2;
+                },
+            }
+        }
+        assert(count > 0);
+        const kept = std.mem.findScalar(Item, items[0..count], window.panel) != null;
+        const first = if (kept) window.panel else items[0];
+        tree.take(tree.find(first));
+        tree.dock_home(first, if (kept) window.home else .default);
+        for (items[0..count]) |item| {
+            if (item == first) continue;
+            tree.take(tree.find(item));
+            const target = tree.leaf(tree.find(first).leaf).?;
+            target.insert(target.len, item);
+        }
+        tree.show(first);
+        assert(tree.floats[slot].root == .none);
+    }
+
+    /// Puts `item`, which no stack holds, at `home` in the main tree, else at its default
+    /// place beside the main root.
+    fn dock_home(tree: *Tree, item: Item, home: Home) void {
+        switch (home) {
+            .default => {},
+            .join => |at| {
+                const place = tree.find(at.anchor);
+                if (tree.float_of(place.leaf) == null) {
+                    const stack = tree.leaf(place.leaf).?;
+                    stack.insert(@min(at.slot, stack.len), item);
+                    return;
+                }
+            },
+            .split => |at| {
+                const place = tree.find(at.anchor);
+                if (tree.float_of(place.leaf) == null) {
+                    var node = place.leaf;
+                    for (0..at.levels) |_| {
+                        const parent = tree.parents[@backingInt(node)];
+                        if (parent == .none) break;
+                        node = parent;
+                    }
+                    tree.insert_split(item, node, at.side, at.ratio);
+                    return;
+                }
+            },
+        }
+        const side: Side = if (item == .sidebar) .left else .right;
+        tree.insert_split(item, tree.root, side, if (item == .sidebar) 0.2 else 0.6);
+    }
+
     /// Puts `item` into the stack `target` before `slot` (past the end: last) and shows it.
     /// The stack it leaves closes when it empties.
     pub fn move(tree: *Tree, item: Item, target: Index, slot: u32) Error!void {
         const stack = tree.leaf(target) orelse return error.NotLeaf;
+        if (item == .chat and tree.float_of(target) != null) return error.Pinned;
         const from = tree.find(item);
         if (from.leaf == target) {
             var dest = @min(slot, stack.len);
@@ -213,10 +383,17 @@ pub const Tree = struct {
     /// Puts `item` in a new leaf on `side` of the leaf `target`; they share a new split.
     pub fn split(tree: *Tree, item: Item, target: Index, side: Side) Error!void {
         const stack = tree.leaf(target) orelse return error.NotLeaf;
+        if (item == .chat and tree.float_of(target) != null) return error.Pinned;
         const from = tree.find(item);
         if (from.leaf == target and stack.len == 1) return error.Unchanged;
         // The source closes first, so the new nodes always fit.
         tree.take(from);
+        tree.insert_split(item, target, side, 0.5);
+    }
+
+    /// Puts `item`, which no stack holds, in a new leaf on `side` of the node `target`.
+    fn insert_split(tree: *Tree, item: Item, target: Index, side: Side, ratio: f32) void {
+        assert(ratio > 0 and ratio < 1);
         const fresh = tree.alloc();
         tree.nodes[@backingInt(fresh)] = .{ .leaf = .of(item) };
         const joint = tree.alloc();
@@ -225,7 +402,7 @@ pub const Tree = struct {
         const before = side == .left or side == .top;
         tree.nodes[@backingInt(joint)] = .{ .split = .{
             .axis = if (side == .left or side == .right) .horizontal else .vertical,
-            .ratio = 0.5,
+            .ratio = ratio,
             .first = if (before) fresh else target,
             .second = if (before) target else fresh,
         } };
@@ -234,12 +411,18 @@ pub const Tree = struct {
         tree.parents[@backingInt(fresh)] = joint;
     }
 
-    /// Closes the empty leaf `target`: its sibling takes the place of their split.
+    /// Closes the empty leaf `target`: its sibling takes the place of their split. The root
+    /// leaf of a floating window closes the window.
     pub fn close(tree: *Tree, target: Index) Error!void {
         const stack = tree.leaf(target) orelse return error.NotLeaf;
         if (stack.len != 0) return error.NotEmpty;
         const parent = tree.parents[@backingInt(target)];
-        if (parent == .none) return error.Last;
+        if (parent == .none) {
+            const slot = tree.float_rooted(target) orelse return error.Last;
+            tree.nodes[@backingInt(target)] = .free;
+            tree.floats[slot] = .{};
+            return;
+        }
         const joint = tree.split_of(parent).?;
         const sibling = if (joint.first == target) joint.second else joint.first;
         const grand = tree.parents[@backingInt(parent)];
@@ -268,8 +451,11 @@ pub const Tree = struct {
 
     fn replace(tree: *Tree, parent: Index, old: Index, new: Index) void {
         if (parent == .none) {
-            assert(tree.root == old);
-            tree.root = new;
+            if (tree.root == old) {
+                tree.root = new;
+            } else {
+                tree.floats[tree.float_rooted(old).?].root = new;
+            }
             return;
         }
         const joint = &tree.nodes[@backingInt(parent)].split;
@@ -281,16 +467,30 @@ pub const Tree = struct {
         }
     }
 
-    /// The tree is whole: every node reached once from the root, each item in one non-empty
-    /// stack, ratios inside (0, 1). A saved tree loads only when it is valid.
+    /// The tree is whole: every node reached once from the main root or a floating window's
+    /// root, each item in one non-empty stack, ratios inside (0, 1), each window with a size,
+    /// and the chat in the main tree. A saved tree loads only when it is valid.
     pub fn valid(tree: *const Tree) bool {
-        if (tree.root == .none or @backingInt(tree.root) >= NODES_MAX) return false;
-        if (tree.parents[@backingInt(tree.root)] != .none) return false;
         var seen: [NODES_MAX]bool = @splat(false);
         var counts: [ITEMS_MAX]u8 = @splat(0);
         var stack: [NODES_MAX]Index = undefined;
-        stack[0] = tree.root;
-        var top: u32 = 1;
+        var top: u32 = 0;
+        var roots: [FLOATS_MAX + 1]Index = undefined;
+        roots[0] = tree.root;
+        var roots_count: u32 = 1;
+        for (tree.floats) |each| {
+            if (each.root == .none) continue;
+            if (each.rect.width <= 0 or each.rect.height <= 0) return false;
+            roots[roots_count] = each.root;
+            roots_count += 1;
+        }
+        for (roots[0..roots_count]) |root| {
+            if (root == .none or @backingInt(root) >= NODES_MAX) return false;
+            if (tree.parents[@backingInt(root)] != .none) return false;
+            if (top >= NODES_MAX) return false;
+            stack[top] = root;
+            top += 1;
+        }
         while (top > 0) {
             top -= 1;
             const index = stack[top];
@@ -322,6 +522,6 @@ pub const Tree = struct {
         for (tree.nodes, seen) |node, reached| {
             if (!reached and node != .free) return false;
         }
-        return true;
+        return tree.float_of(tree.find(.chat).leaf) == null;
     }
 };
