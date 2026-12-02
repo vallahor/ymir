@@ -69,7 +69,7 @@ pub const Options = struct {
 pub const Place = struct { x: i32, y: i32, width: i32, height: i32 };
 
 /// The most windows that one wait takes events for besides its own (the floating windows).
-pub const OTHERS_MAX = 8;
+pub const OTHERS_MAX = 16;
 
 /// Where the frames go: a window on the display, or a surface in memory (a capture).
 pub const Target = enum { window, offscreen };
