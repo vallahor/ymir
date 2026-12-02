@@ -196,7 +196,7 @@ test "sidebar worker tree: a default worker row is arrow, name, then status and 
     try T.expect(counts.y > title.y);
 }
 
-// reference: src/gui/app_ctxmenu.odin:150 (Resume row for a paused worker), :292 (case 104).
+// reference: src/gui/app_ctxmenu.odin:155 (Resume row for a paused worker), :292 (case 104).
 // no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d
 //   -- 'src/gui/*_test.odin'
 test "sidebar worker menu: Resume shows for a paused worker and asks workers/resume" {

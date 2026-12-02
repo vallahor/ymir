@@ -36,9 +36,9 @@ pub const IDENTITY_BYTES_MAX = app_file.TITLE_BYTES_MAX + " · ".len +
     app_file.SESSION_ID_BYTES_MAX;
 /// Status line with optional warning prefix, cleanup note and " · 5m ago".
 pub const METADATA_BYTES_MAX = worker_activity.STATUS_BYTES_MAX + 64;
-/// Prefix trimmed from cleanup result text: the server's `run.NEEDS_YOU`
-/// (server/src/workers/run.zig), as in CleanupDialog.
-pub const AWAITING_YOU_PREFIX = "needs you: ";
+/// Prefix trimmed from a cleanup result: the reference AWAITING_YOU
+/// (src/agent/ymir_workers.odin:83). The server sends the run result without it.
+pub const AWAITING_YOU_PREFIX = "awaiting cleanup · needs you: ";
 
 /// Discriminator for a deferred sidebar hover card (src/gui/app_sidebar_card.odin:14).
 pub const CardKind = enum(u8) { worker, oracle };
@@ -677,6 +677,20 @@ test "sidebar_card: oracle_view formats resident session status and usage" {
     try testing.expect(std.mem.find(u8, view.stats, "4k in / 800 out") != null);
     // i18n wtip_conversation (src/i18n/i18n.odin:927).
     try testing.expectEqualStrings("Click to open conversation", view.footer);
+}
+
+// reference: src/gui/app_sidebar_card_test.odin:134 (agent.AWAITING_YOU + "Retained files");
+// the prefix is src/agent/ymir_workers.odin:83.
+test "sidebar_card: the cleanup body drops the reference awaiting-you prefix" {
+    var bufs: Buffers = .{};
+    const v = worker_view(.{
+        .title = "entry-store",
+        .id = "yw_1",
+        .state = .done,
+        .result = "awaiting cleanup · needs you: Retained files",
+        .snapshot = .{ .kind = .delegate, .state = .done, .needs_you = true },
+    }, &bufs);
+    try testing.expectEqualStrings("Retained files", v.body);
 }
 
 // reference: src/gui/app_sidebar_card_test.odin:123 (test_side_card_real_adapters); texts: wtip_*,
