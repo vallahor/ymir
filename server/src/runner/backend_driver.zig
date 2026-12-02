@@ -2,10 +2,10 @@
 //! runner `Agent` seam, model catalog, codemode policy gate, worker steers, and session API.
 //!
 //! Design invariants:
-//! - Model routing: `claude-code/<m>` routes to `.native` when an enabled provider plugin uses
-//!   the `claude-subscription` credential strategy, else `.backend(.@"claude-code")` when L0
-//!   discovery finds a valid `claude` binary (`>= min_version`). `antigravity/<m>` routes to
-//!   `.backend(.antigravity)` when L0 discovery finds a valid `agy` binary (`>= min_version`).
+//! - Model routing: `claude-code/<m>` always routes to `.backend(.@"claude-code")` (lesson 165),
+//!   offered when L0 discovery finds a valid `claude` binary (`>= min_version`).
+//!   `antigravity/<m>` routes to `.backend(.antigravity)` when L0 discovery finds a valid
+//!   `agy` binary (`>= min_version`).
 //!   API-key providers NEVER route through a backend.
 //! - Policy / ask flow: Backend product permission prompts are answered internally by L4
 //!   `Session` (codemode auto-allowed, every other tool denied) and NEVER emit an approval card.
@@ -38,7 +38,6 @@ const agent_module = @import("agent.zig");
 const Output = agent_module.Output;
 const claude_module = @import("claude.zig");
 const protocol = @import("../wire/protocol.zig");
-const plugin = @import("../plugin/root.zig");
 const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
 const thinking_module = @import("../agent/thinking.zig");
@@ -122,21 +121,15 @@ pub const RouteDecision = union(enum) {
 };
 
 /// Resolves whether `model` (`provider/id`) runs on Ymir's native agent or an external product
-/// backend. API-key providers ALWAYS resolve to `.native`. When a `claude-subscription` provider
-/// plugin is enabled, `claude-code/<model>` stays on `.native`.
-pub fn resolve_route(
-    model: []const u8,
-    entries: []const plugin.Registry.Entry,
-) RouteDecision {
+/// backend. API-key providers ALWAYS resolve to `.native`; `claude-code/<model>` always runs in
+/// Claude Code (lesson 165; a0301b53d src/agent/claude.odin:13).
+pub fn resolve_route(model: []const u8) RouteDecision {
     const slash = std.mem.findScalar(u8, model, '/') orelse return .native;
     if (slash == 0 or slash + 1 >= model.len) return .native;
     const provider = model[0..slash];
     const id = products.parse_id(provider) orelse return .native;
     return switch (id) {
-        .@"claude-code" => switch (claude_module.route_of(entries)) {
-            .native => .native,
-            .child => .{ .backend = .@"claude-code" },
-        },
+        .@"claude-code" => .{ .backend = .@"claude-code" },
         .antigravity => .{ .backend = .antigravity },
     };
 }
@@ -191,7 +184,6 @@ pub fn models_for(id: products.ProductId) []const agent_module.Model {
 
 /// Discovers installed backend products through L0 `DiscoveryCache` (respecting
 /// `backends.<id>.path`) and returns ONLY the model rows whose binary passed validation.
-/// Skips `claude-code` when an enabled `claude-subscription` provider plugin handles it natively.
 pub fn discovered_models(
     arena: Allocator,
     io: std.Io,
@@ -199,12 +191,10 @@ pub fn discovered_models(
     cache: *descriptor.DiscoveryCache,
     environ: *const std.process.Environ.Map,
     overrides: BackendOverrides,
-    entries: []const plugin.Registry.Entry,
 ) Allocator.Error![]const agent_module.Model {
     const probe_guard = guard_module.detect(arena, io, guard_module.Kind.native());
     var list: std.ArrayList(agent_module.Model) = .empty;
     for ([_]products.ProductId{ .@"claude-code", .antigravity }) |id| {
-        if (id == .@"claude-code" and claude_module.route_of(entries) == .native) continue;
         const desc = products.descriptor_for(id);
         const cfg = overrides.for_id(id);
         const found = try cache.discover(io, clock, &probe_guard, .full, desc, environ, cfg.path);
