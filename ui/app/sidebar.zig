@@ -2555,7 +2555,7 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     const is_cur = app.is_current(owner_idx);
     var live_workers: [workers.WORKERS_MAX]sidebar_actions.LiveWorker = undefined;
     var live_count: usize = 0;
-    // A paused worker's menu has Resume (src/gui/app_ctxmenu.odin:150).
+    // A paused worker's menu has Resume (src/gui/app_ctxmenu.odin:155).
     var paused = false;
     const target_id = menu.target.target_id();
     if (is_cur) {
