@@ -175,6 +175,7 @@ later `initialize` replies.
 | `workers/pause` | admin | host | `session` | `{}` |
 | `workers/cancel` | admin | host | `session` | `{}` |
 | `workers/discard` | admin | host | `session` | `{}` |
+| `workers/set_model` | admin | host | `session`, `model`, `thinking` | `{}` |
 | `plan/read` | view | host | `project`, `plan` | `{plans}` |
 | `inbox/list` | view | unsupported | `session` | `{items}` |
 | `inbox/release` | drive | unsupported | `session`, `ids` | `{seq}` |
@@ -277,6 +278,10 @@ Notes on the served methods:
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
+- `workers/set_model` changes a worker's model (`provider/id`), its thinking value (`adaptive`, `off`, `low`,
+  `medium`, `high` or `xhigh`) or both, for the user. A live worker reads the pick before its next model request;
+  an ended one keeps it for its next resume. A bad model, a bad thinking value or neither is `invalid_params`; an
+  unknown worker is `not_found` (`no worker "ID"`).
 - `x-ymir/session/trash` closes the session's runner (honouring `force`) and moves the session's files into the
   project's trash folder (`{trashed, trash_path, ended, held, held_outside, lock}`); `x-ymir/session/untrash` moves
   them back (`{restored}`).

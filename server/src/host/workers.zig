@@ -15,6 +15,7 @@ const db_module = @import("../workers/db.zig");
 const Scheduler = @import("../workers/scheduler.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const requests = @import("../workers/requests.zig");
+const ThinkingLevel = @import("../agent/thinking.zig").Level;
 const Prep = @import("../workers/prep.zig");
 const bell_module = @import("../workers/bell.zig");
 const run_module = @import("../workers/run.zig");
@@ -758,12 +759,7 @@ fn find_run(h: *Host, id: []const u8) ?Found {
     const count = @min(h.projects.items.len, h.workers.len);
     for (h.projects.items[0..count], 0..) |entry, i| {
         const index: u32 = @intCast(i);
-        if (!h.workers[index].open) {
-            const folder = paths.run_file(h.gpa, .native, entry.root, .run, id) catch continue;
-            defer h.gpa.free(folder);
-            std.Io.Dir.cwd().access(h.io, folder, .{}) catch continue;
-            if (!open(h, index, .existing)) continue;
-        }
+        if (!open_for_run(h, index, entry.root, id)) continue;
         const scheduler = &h.workers[index].scheduler;
         const run = scheduler.find_or_adopt(id) catch |err| {
             std.log.warn("workers: run {s} was not looked up: {t}", .{ id, err });
@@ -901,6 +897,94 @@ pub fn serve_cleanup(
         .plan = plan_items.items,
     }) catch return host.reply_error(h, ref, id, .internal, "out of memory");
     host.reply_raw(h, ref, id, .result, out.written());
+}
+
+/// True when project `index` is open, or opens because it has the folder of run `id`.
+fn open_for_run(h: *Host, index: u32, root: []const u8, id: []const u8) bool {
+    if (h.workers[index].open) return true;
+    const folder = paths.run_file(h.gpa, .native, root, .run, id) catch return false;
+    defer h.gpa.free(folder);
+    std.Io.Dir.cwd().access(h.io, folder, .{}) catch return false;
+    return open(h, index, .existing);
+}
+
+/// True when the scheduler holds run `id`, live or ended (an ended run is a row only).
+fn run_known(scheduler: *Scheduler, id: []const u8) Scheduler.Error!bool {
+    if (scheduler.actor.find(id) != null) return true;
+    var row = try scheduler.db.prepare("SELECT 1 FROM run WHERE id = ?1");
+    defer row.finalize();
+    try row.bind_text(1, id);
+    return try row.step();
+}
+
+/// workers/set_model {session, model?, thinking?}: the user changes a worker's model, its
+/// thinking value or both, as the reference's worker picker does (user_set_model and
+/// user_set_thinking, src/worker_host/set_model.odin:114). The texts and the order of the
+/// checks are the reference's: the model, the thinking value, then the worker. A live worker
+/// reads the pick before its next model request; an ended one keeps it for its next resume.
+pub fn serve_set_model(
+    h: *Host,
+    ref: host.Ref,
+    id: []const u8,
+    session: []const u8,
+    params: []const host.Member,
+) void {
+    const model_text = host.string_member(h, params, "model");
+    const thinking_text = host.string_member(h, params, "thinking");
+    if (model_text == null and thinking_text == null) {
+        // no reference text: the reference picker sends nothing when nothing changed.
+        return host.reply_error(h, ref, id, .invalid_params, "model, thinking: one or both");
+    }
+    var text_buffer: [requests.MODEL_BYTES_MAX + 64]u8 = undefined;
+    var change: Scheduler.ModelChange = .{ .model = "", .thinking = null };
+    if (model_text) |text| {
+        const base = std.mem.trim(u8, text, " \t\r\n");
+        if (!requests.valid_model(base)) {
+            const why = std.mem.print(
+                &text_buffer,
+                "bad model \"{f}\": use provider/id",
+                .{std.zig.fmtString(text)},
+            ) catch "bad model: use provider/id";
+            return host.reply_error(h, ref, id, .invalid_params, why);
+        }
+        change.model = base;
+    }
+    if (thinking_text) |text| {
+        const value = std.mem.trim(u8, text, " \t\r\n");
+        change.thinking = std.meta.stringToEnum(ThinkingLevel, value) orelse {
+            const why = std.mem.print(
+                &text_buffer,
+                "bad thinking \"{f}\": use adaptive, off, low, medium, high or xhigh",
+                .{std.zig.fmtString(text)},
+            ) catch "bad thinking: use adaptive, off, low, medium, high or xhigh";
+            return host.reply_error(h, ref, id, .invalid_params, why);
+        };
+    }
+    const count = @min(h.projects.items.len, h.workers.len);
+    for (h.projects.items[0..count], 0..) |entry, i| {
+        const index: u32 = @intCast(i);
+        if (!open_for_run(h, index, entry.root, session)) continue;
+        const scheduler = &h.workers[index].scheduler;
+        const known = run_known(scheduler, session) catch |err| {
+            std.log.warn("workers: run {s} was not looked up: {t}", .{ session, err });
+            continue;
+        };
+        if (!known) continue;
+        const arena = h.arena.allocator();
+        const why = scheduler.change_model(arena, cleanup_module.PERSON, session, change) catch |err|
+            {
+                std.log.warn("workers: the model of run {s} did not change: {t}", .{ session, err });
+                return host.reply_error(h, ref, id, .internal, "the worker did not change");
+            };
+        if (why.len > 0) return host.reply_error(h, ref, id, .conflict, why);
+        return host.reply_raw(h, ref, id, .result, "{}");
+    }
+    const why = std.mem.print(
+        &text_buffer,
+        "no worker \"{f}\"",
+        .{std.zig.fmtString(session[0..@min(session.len, requests.MODEL_BYTES_MAX)])},
+    ) catch "no worker";
+    host.reply_error(h, ref, id, .not_found, why);
 }
 
 /// workers/cancel, pause, resume or discard {session}: `session` is the worker's own session

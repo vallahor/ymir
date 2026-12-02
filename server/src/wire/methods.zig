@@ -93,6 +93,7 @@ pub const table = [_]Method{
     entry("workers/pause", .admin, .client, .{}, .host),
     entry("workers/cancel", .admin, .client, .{}, .host),
     entry("workers/discard", .admin, .client, .{}, .host),
+    entry("workers/set_model", .admin, .client, .{}, .host),
     entry("plan/read", .view, .client, .{}, .host),
     entry("inbox/list", .view, .client, .{}, .none),
     entry("inbox/release", .drive, .client, mutating, .none),

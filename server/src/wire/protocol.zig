@@ -1893,6 +1893,16 @@ pub const WorkersStartParams = struct {
     model: ?[]const u8 = null,
 };
 
+/// `workers/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
+pub const WorkersSetModelParams = struct {
+    /// The worker's own session (its run id).
+    session: []const u8,
+    /// `provider/id`.
+    model: ?[]const u8 = null,
+    /// adaptive, off, low, medium, high or xhigh.
+    thinking: ?[]const u8 = null,
+};
+
 pub const PlanReadParams = struct {
     project: []const u8,
     plan: ?i64 = null,
@@ -2382,6 +2392,7 @@ pub const method_types = [_]MethodTypes{
     types("workers/pause", SessionParams, Empty),
     types("workers/cancel", SessionParams, Empty),
     types("workers/discard", SessionParams, Empty),
+    types("workers/set_model", WorkersSetModelParams, Empty),
     types("plan/read", PlanReadParams, PlanReadResult),
     types("inbox/list", SessionParams, InboxResult),
     types("inbox/release", InboxReleaseParams, SeqResult),

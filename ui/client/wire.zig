@@ -152,6 +152,7 @@ pub const Method = enum {
     @"workers/resume",
     @"workers/cancel",
     @"workers/discard",
+    @"workers/set_model",
     @"plan/read",
     @"x-ymir/continuation",
     @"x-ymir/payload",
@@ -1174,6 +1175,14 @@ pub const WorkersStartParams = struct {
     model: ?[]const u8 = null,
 };
 
+/// `workers/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
+pub const WorkersSetModelParams = struct {
+    session: []const u8,
+    /// `provider/id`.
+    model: ?[]const u8 = null,
+    thinking: ?[]const u8 = null,
+};
+
 /// Open params of experimental methods (`x-ymir/continuation`, `x-ymir/payload`).
 pub const XParams = struct {
     session: []const u8,
@@ -1467,6 +1476,7 @@ pub fn Params(comptime method: Method) type {
         .@"files/history" => FilesHistoryParams,
         .@"files/undo" => FilesUndoParams,
         .@"workers/start" => WorkersStartParams,
+        .@"workers/set_model" => WorkersSetModelParams,
         .@"x-ymir/continuation", .@"x-ymir/payload" => XParams,
         .@"model/list" => ModelListParams,
         .@"turn/start" => TurnStartParams,
@@ -1526,6 +1536,7 @@ pub fn Result(comptime method: Method) type {
         .@"workers/resume",
         .@"workers/cancel",
         .@"workers/discard",
+        .@"workers/set_model",
         => Empty,
         .@"workers/list" => WorkersListResult,
         .@"plan/read" => PlanReadResult,

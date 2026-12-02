@@ -1519,7 +1519,10 @@ pub fn change_model(
     id: []const u8,
     change: ModelChange,
 ) Error![]const u8 {
-    if (!try scheduler.commands(arena, sender, id))
+    // The user (a client's worker picker) may change any worker, as in the reference
+    // (src/worker_host/set_model.odin:114, user_set_model).
+    const person = std.mem.eql(u8, sender, cleanup_module.PERSON);
+    if (!person and !try scheduler.commands(arena, sender, id))
         return "only the parent or a supervisor of the worker can change its model or effort";
     if (scheduler.actor.find(id)) |index| {
         const run = scheduler.actor.get(index);

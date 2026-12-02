@@ -3251,6 +3251,35 @@
       },
       "type": "object"
     },
+    "Workers_Set_Model_Params": {
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
     "Workers_Start_Params": {
       "properties": {
         "model": {
@@ -4143,6 +4172,16 @@
       "level": "admin",
       "params": {
         "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "workers/set_model": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Workers_Set_Model_Params"
       },
       "result": {
         "$ref": "#/$defs/Empty"

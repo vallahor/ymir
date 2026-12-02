@@ -1314,6 +1314,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         .@"workers/pause" => return workers.serve_action(h, ref, id, session, .pause),
         .@"workers/resume" => return workers.serve_action(h, ref, id, session, .@"resume"),
         .@"workers/discard" => return workers.serve_action(h, ref, id, session, .discard),
+        .@"workers/set_model" => return workers.serve_set_model(h, ref, id, session, params),
         .@"session/unsubscribe" => return unsubscribe(h, ref, session, id),
         .@"participants/list" => return participants(h, ref, session, id),
         .@"session/close" => {
