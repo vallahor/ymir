@@ -1230,6 +1230,12 @@ pub const Window = struct {
             return null;
         }
         if (!main_session) {
+            if (page == .general and pixel) {
+                try SettingsPages.draw_general(ctx, &window.select, client_settings);
+                try window.draw_general_thinking(ctx, sizes.narrow);
+            } else if (page == .security and pixel) {
+                try SettingsPages.draw_security_local(ctx, client_settings);
+            }
             const note = switch (page) {
                 // src/i18n/i18n.odin:2050
                 .models => MODELS_NO_LIST,
@@ -1240,12 +1246,7 @@ pub const Window = struct {
                 .tag = "settings_session_note",
                 .color = .muted,
             });
-            if (page == .general and pixel) {
-                try SettingsPages.draw_general(ctx, &window.select, client_settings);
-                try window.draw_general_thinking(ctx, sizes.narrow);
-            } else if (page == .security and pixel) {
-                try SettingsPages.draw_security_local(ctx, client_settings);
-            } else if (page == .advanced) {
+            if (page == .advanced) {
                 try toasts_file.draw_recent_errors(toasts, ctx);
             }
             return null;
