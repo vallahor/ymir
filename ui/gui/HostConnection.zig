@@ -106,7 +106,11 @@ pub fn open_folder(
     arena: Allocator,
     path: []const u8,
 ) bool {
-    if (connection.future != null or !online(app)) return false;
+    if (connection.future != null or !online(app)) {
+        // The client is away: the folder joins the sidebar; its sessions load at the attach.
+        link.list_folder(app, connection.client.io, path);
+        return false;
+    }
     if (!link.open_folder(app, &connection.client, arena, path)) return false;
     // Both the folder and the project must survive the next reconnect.
     connection.folder = app.project_root();
@@ -419,6 +423,52 @@ test "host connection: a lost link attaches again to the running host" {
     try connection.settle_online(&app, arena, &now);
     try std.testing.expectEqual(host_pid, connection.server_pid);
     try std.testing.expectEqual(0, connection.diagnostics.len);
+}
+
+// reference: src/gui/main.odin:526 (a picked folder becomes dir_action) and
+// src/gui/app_palette.odin:176-181 (dir_action lists the folder through unhide_project; no host
+// call decides it). The GUI drops the pick while the link is down; the link test calls
+// link.open_folder and misses that guard.
+test "host connection: a folder picked while the link is down joins the sidebar" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sidebar = ymir_app.sidebar;
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var path_buffer: [256]u8 = undefined;
+    const other_folder = try std.mem.print(&path_buffer, "{s}/q", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
+    var folder_buffer: [256]u8 = undefined;
+    const other = try discover.real_folder(io, other_folder, &folder_buffer);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    // As the GUI starts (main.zig app_screen): the launch folder is the app's.
+    var launch_buffer: [256]u8 = undefined;
+    const launch = try discover.real_folder(io, fixture.project(), &launch_buffer);
+    app.set_project(std.fs.path.basename(launch));
+    app.set_project_root(launch);
+    var connection: HostConnection = try .init(gpa, io, fixture.state_dir(), launch, .normal);
+    defer connection.deinit();
+    var now: u64 = 1000;
+    try connection.settle_online(&app, arena, &now);
+
+    connection.lost(&app, now);
+    try std.testing.expect(!online(&app));
+    _ = connection.open_folder(&app, arena, other);
+    try std.testing.expectEqual(2, app.side.project_count);
+    try std.testing.expectEqualStrings(launch, app.side.projects[0].cwd.get());
+    try std.testing.expectEqualStrings(other, app.side.projects[1].cwd.get());
+    try std.testing.expectEqualStrings("q", app.side.projects[1].name.get());
+
+    // The link comes back: the folder stays and no group is added twice.
+    try connection.settle_online(&app, arena, &now);
+    try std.testing.expectEqual(2, app.side.project_count);
+    try std.testing.expectEqual(0, sidebar.current_project(&app));
 }
 
 // reference: src/host_conn/host_conn_unix.odin:49-61 (each link dials the host's socket and
