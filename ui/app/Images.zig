@@ -287,6 +287,7 @@ pub const ChipLook = struct {
     ink: ymui.command.ColorToken,
     tag: []const u8 = "chip",
     remove: ?ymui.Id = null,
+    file_icon: ymui.command.FileIcon = .image,
 };
 
 pub const SentMarker = struct {
@@ -376,7 +377,7 @@ pub fn draw_chip(
     ymui.box_end(ctx);
     if (look.remove == null) _ = try ymui.label(ctx, @src(), ymui.command.Icon.file.glyph(), .{
         .icon = .file,
-        .file_icon = .image,
+        .file_icon = look.file_icon,
         .color = .accent,
         .wrap = .none,
     });
