@@ -54,6 +54,7 @@ pub const mention_chips = @import("mention_chips.zig");
 pub const ctx_menu = @import("ctx_menu.zig");
 pub const timeline_layout = @import("timeline_layout.zig");
 pub const turn_fold = @import("turn_fold.zig");
+pub const turn_fold_replies = @import("turn_fold_replies.zig");
 
 pub const App = app.App;
 pub const dock = @import("dock.zig");
