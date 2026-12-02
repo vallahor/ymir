@@ -99,8 +99,15 @@ test "dock: closing an empty leaf merges its split, and the last leaf stays" {
 // in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
 test "dock: limits of the operations" {
     var tree: Tree = .default;
-    // Every item in its own leaf fills the node array.
-    try testing.expectEqual(dock.NODES_MAX, tree.used());
+    // Default tree has 3 panels (5 nodes); putting every panel in its own leaf fills NODES_MAX.
+    try testing.expectEqual(@as(u32, 5), tree.used());
+    var full = tree;
+    for (std.enums.values(dock.Item)) |item| {
+        if (!item.optional()) continue;
+        try full.open(item, full.find(.views).leaf);
+        try full.split(item, full.find(.views).leaf, .right);
+    }
+    try testing.expectEqual(dock.NODES_MAX, full.used());
     const chat = tree.find(.chat).leaf;
     try testing.expectError(error.Unchanged, tree.split(.chat, chat, .left));
     const split = tree.parents[@backingInt(chat)];
@@ -112,7 +119,7 @@ test "dock: limits of the operations" {
     try tree.move(.views, chat, 1);
     try tree.split(.views, chat, .right);
     try testing.expect(tree.valid());
-    try testing.expectEqual(dock.NODES_MAX, tree.used());
+    try testing.expectEqual(@as(u32, 5), tree.used());
 }
 
 /// The tree under `node` as text: "h0.20(sidebar,v0.50(chat,views))", a stack "[chat|views]".
@@ -400,4 +407,41 @@ test "dock layouts: an unknown version or a broken tree loads no tree and keeps 
     const tree = state.docks.last orelse return error.NoTree;
     const items = tree.nodes[0].leaf.slice();
     try std.testing.expectEqualSlices(dock.Item, &.{ .sidebar, .chat, .views }, items);
+}
+
+// no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
+test "dock panels: every tab kind opens, moves, splits, floats, closes, reopens and persists" {
+    const kinds = [_]dock.Item{ .files, .file, .terminal, .nets, .plan, .worker, .settings };
+    for (kinds) |kind| {
+        var tree: Tree = .default;
+        try testing.expect(!tree.contains(kind));
+        try tree.open(kind, tree.find(.views).leaf);
+        try testing.expect(tree.contains(kind));
+        try testing.expect(tree.valid());
+        try tree.move(kind, tree.find(.chat).leaf, 0);
+        try testing.expectEqual(tree.find(.chat).leaf, tree.find(kind).leaf);
+        try tree.split(kind, tree.find(.chat).leaf, .bottom);
+        try testing.expect(tree.valid());
+        const slot = try tree.float(kind, RECT);
+        try testing.expectEqual(slot, tree.float_of(tree.find(kind).leaf));
+        try testing.expect(tree.valid());
+        var state = state_file.defaults(.{});
+        defer state.deinit(gpa);
+        state.docks.last = tree;
+        const json = try state_file.marshal(gpa, &state);
+        defer gpa.free(json);
+        var loaded = try state_file.parse(gpa, json, .{});
+        defer loaded.deinit(gpa);
+        try expect_same(&tree, &(loaded.docks.last orelse return error.NoTree));
+        tree.unfloat(slot);
+        try testing.expectEqual(null, tree.float_of(tree.find(kind).leaf));
+        try testing.expect(tree.valid());
+        try tree.close_item(kind);
+        try testing.expect(!tree.contains(kind));
+        try testing.expect(tree.valid());
+        try tree.open(kind, tree.find(.views).leaf);
+        try testing.expect(tree.contains(kind));
+        try testing.expect(tree.valid());
+    }
 }

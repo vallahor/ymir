@@ -3839,6 +3839,155 @@ pub const App = struct {
                 try app.draw_center(ctx, center);
             },
             .views => try app.draw_views_card(ctx, rect.width),
+            .files, .file, .terminal, .nets, .plan, .worker, .settings => try app.draw_dock_panel(
+                ctx,
+                item,
+                rect,
+                args.center.?,
+                !tabs_shown,
+            ),
+        }
+    }
+
+    /// Opens optional panel `item` in `target` (or activates it) and saves the dock tree.
+    pub fn dock_open(app: *App, item: dock_file.Item, target: dock_file.Index) void {
+        app.dock.open(item, target) catch |err| {
+            std.log.warn("The panel did not open: {t}", .{err});
+            return;
+        };
+        app.ui_state.docks.last = app.dock;
+        app.dock_redraw = true;
+    }
+
+    /// Closes optional panel `item` and saves the dock tree.
+    pub fn dock_close(app: *App, item: dock_file.Item) void {
+        app.dock.close_item(item) catch |err| switch (err) {
+            error.Unchanged => return,
+            error.NotLeaf, error.NotEmpty, error.Last, error.Pinned => {
+                std.log.warn("The panel did not close: {t}", .{err});
+                return;
+            },
+        };
+        app.ui_state.docks.last = app.dock;
+        app.dock_redraw = true;
+    }
+
+    /// Draws an optional dockable panel (`files`, `file`, `terminal`, `nets`, `plan`, `worker`,
+    /// `settings`) with its own draggable tab bar when alone in its leaf.
+    fn draw_dock_panel(
+        app: *App,
+        ctx: *Context,
+        item: dock_file.Item,
+        rect: ymui.metrics.Rect,
+        center: Center,
+        single_tab: bool,
+    ) Error!void {
+        const zone = ctx.zone_begin(@src());
+        defer ctx.zone_end(zone);
+        try frame_layout.card_begin(ctx, @src(), .right, rect.width);
+        defer frame_layout.card_end(ctx);
+        if (single_tab) {
+            const height = diff_view.Sizes.of(&ctx.metrics).strip;
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .tag = "dock_panel_strip",
+                .width = .grow,
+                .height = .{ .fixed = height },
+                .align_y = .center,
+                .gap = .xs,
+                .padding_x = .xs,
+            });
+            const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
+            app.dock_handles.set(item, id);
+            try ymui.element.box_open(ctx, id, .{
+                .tag = switch (item) {
+                    inline else => |each| "dock_tab_" ++ @tagName(each),
+                },
+                .padding_x = .sm,
+                .height = .grow,
+                .align_y = .center,
+                .fill = .surface,
+                .radius = .round,
+            });
+            _ = try ymui.label(ctx, @src(), item.label(), .{
+                .role = .small,
+                .color = .text,
+                .wrap = .none,
+            });
+            ymui.box_end(ctx);
+            if (ctx.target_of(id)) |target| {
+                _ = ymui.drag.source(ctx, @src(), target, .tab, .both);
+            }
+            const closed = try ymui.button(ctx, @src(), "×", .{
+                .key = .{ .number = @backingInt(item) + 100 },
+                .tag = switch (item) {
+                    inline else => |each| "dock_close_" ++ @tagName(each),
+                },
+            });
+            ymui.row_end(ctx);
+            if (closed) {
+                app.dock_close(item);
+                ctx.refresh(@src());
+                return;
+            }
+        }
+        switch (item) {
+            .files, .file => {
+                try app.files.draw(ctx, rect.width, .{
+                    .font = app.code_font,
+                    .focused = app.focus == .diff_view,
+                    .composer = ctx.find_tag("prompt_card") orelse .none,
+                });
+                if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
+                if (app.files.wanted_path() != null) {
+                    app.ask(.read_path);
+                } else if (app.files.result == .loading and app.files.open_len == 0) {
+                    app.ask(.list_paths);
+                }
+            },
+            .terminal => {
+                if (app.terminals.selected != null) {
+                    _ = try app.draw_terminal(ctx);
+                } else {
+                    _ = try ymui.label(ctx, @src(), "No active terminal", .{
+                        .role = .small,
+                        .color = .muted,
+                    });
+                }
+            },
+            .nets => _ = try app.draw_nets(ctx, rect.width),
+            .plan => _ = try app.draw_plan(ctx, rect.width),
+            .worker => {
+                if (app.active_worker_tab() orelse
+                    (if (app.workers.count > 0) @as(?u32, 0) else null)) |tab|
+                {
+                    var pane = center;
+                    pane.width = rect.width;
+                    try app.draw_worker(ctx, tab, pane);
+                } else {
+                    _ = try ymui.label(ctx, @src(), "No worker open", .{
+                        .role = .small,
+                        .color = .muted,
+                    });
+                }
+            },
+            .settings => {
+                _ = try ymui.column_begin(ctx, @src(), .{
+                    .width = .grow,
+                    .height = .grow,
+                    .padding = .md,
+                    .gap = .sm,
+                });
+                defer ymui.column_end(ctx);
+                _ = try ymui.label(ctx, @src(), "Settings", .{
+                    .role = .bold,
+                    .color = .text,
+                });
+                _ = try ymui.label(ctx, @src(), "Press ⌘, for full settings", .{
+                    .role = .small,
+                    .color = .muted,
+                });
+            },
+            .sidebar, .chat, .views => unreachable,
         }
     }
 
@@ -3869,19 +4018,27 @@ pub const App = struct {
                 .fill = if (active) .surface else .none,
                 .radius = .round,
             });
-            const label = switch (item) {
-                .sidebar => "Sidebar",
-                .chat => "Chat",
-                .views => "Views",
-            };
-            _ = try ymui.label(ctx, @src(), label, .{
+            _ = try ymui.label(ctx, @src(), item.label(), .{
                 .role = .small,
                 .color = if (active) .text else .muted,
                 .wrap = .none,
             });
             ymui.box_end(ctx);
-            const target = ctx.target_of(id) orelse continue;
-            if (ymui.drag.source(ctx, @src(), target, .tab, .both)) picked = @intCast(slot);
+            if (ctx.target_of(id)) |target| {
+                if (ymui.drag.source(ctx, @src(), target, .tab, .both)) picked = @intCast(slot);
+            }
+            if (item.optional()) {
+                if (try ymui.button(ctx, @src(), "×", .{
+                    .key = .{ .number = @backingInt(item) + 200 },
+                    .tag = switch (item) {
+                        inline else => |each| "dock_close_" ++ @tagName(each),
+                    },
+                })) {
+                    app.dock_close(item);
+                    ctx.refresh(@src());
+                    return;
+                }
+            }
         }
         if (picked) |slot| {
             stack.active = slot;
@@ -4285,6 +4442,13 @@ pub const App = struct {
             .sidebar => "ymir: Sidebar",
             .chat => "ymir: Chat",
             .views => "ymir: Views",
+            .files => "ymir: Files",
+            .file => "ymir: File",
+            .terminal => "ymir: Terminal",
+            .nets => "ymir: Nets",
+            .plan => "ymir: Plan",
+            .worker => "ymir: Worker",
+            .settings => "ymir: Settings",
         });
         const sizes = app.panels.sizes_for(&ctx.metrics);
         var placed = frame_layout.place_float(&app.dock, window.root, sizes, ctx.metrics.size);
