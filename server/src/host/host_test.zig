@@ -5232,7 +5232,14 @@ test "host net drive: bash sleep 30 does not block prompts and Stop ends the op"
     const db_path = try session_module.db_path(arena, root, SESSION);
     var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
     writer.close();
-    try seed_net_bash_run(gpa, arena, root, "nr_sleep_1", "sup:s_1", "touch net_started && sleep 30");
+    try seed_net_bash_run(
+        gpa,
+        arena,
+        root,
+        "nr_sleep_1",
+        "sup:s_1",
+        "sleep 30 & echo $! > net_started; wait",
+    );
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
 
@@ -5309,16 +5316,9 @@ test "host net drive: bash sleep 30 does not block prompts and Stop ends the op"
         "session/read",
         "{\"session\":\"s_1\"}",
     ));
-    // Wait until the background bash op has actually started `sleep 30`.
+    // Wait until the background bash op has written its PID and exec'd `sleep 30`.
     const marker = try arena.print("{s}/net_started", .{root});
-    var started_ok = false;
-    for (0..500) |_| {
-        if (cwd.access(io, marker, .{})) |_| {
-            started_ok = true;
-            break;
-        } else |_| sleep_ms(10);
-    }
-    try testing.expect(started_ok);
+    const sleep_pid = try wait_pid_file(io, cwd, marker);
 
     // Prompt must be served at once even while `sleep 30` is running.
     const prompt_start = clock.clock().monotonic_ns();
@@ -5333,7 +5333,7 @@ test "host net drive: bash sleep 30 does not block prompts and Stop ends the op"
     const prompt_ms = (clock.clock().monotonic_ns() - prompt_start) / std.time.ns_per_ms;
     try testing.expect(prompt_ms < 5_000);
 
-    // Net Stop must be served at once and stop the running op.
+    // Net Stop must be served at once and kill the running `sleep 30` child.
     const stop_start = clock.clock().monotonic_ns();
     const stop_reply = try result_of(try send_request(
         &client,
@@ -5345,6 +5345,147 @@ test "host net drive: bash sleep 30 does not block prompts and Stop ends the op"
     try testing.expect(std.mem.find(u8, stop_reply, "\"state\":\"stopped\"") != null);
     const stop_ms = (clock.clock().monotonic_ns() - stop_start) / std.time.ns_per_ms;
     try testing.expect(stop_ms < 5_000);
+    try expect_pid_gone(sleep_pid);
+}
+
+fn wait_pid_file(io: std.Io, cwd: std.Io.Dir, path: []const u8) !c.pid_t {
+    var buf: [64]u8 = undefined;
+    for (0..500) |_| {
+        if (cwd.readFile(io, path, &buf)) |raw| {
+            if (std.mem.findScalar(u8, raw, '\n') != null) {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len > 0) {
+                    const pid = try std.fmt.parseInt(c.pid_t, trimmed, 10);
+                    if (pid > 0) return pid;
+                }
+            }
+        } else |_| {}
+        sleep_ms(10);
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn expect_pid_gone(pid: c.pid_t) !void {
+    for (0..300) |_| {
+        if (c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return;
+        sleep_ms(10);
+    }
+    return error.TestUnexpectedResult;
+}
+
+// no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
+test "host net drive: session/close stops running bash job and kills child" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const cwd = std.Io.Dir.cwd();
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("net drive close test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const home = try arena.print("{s}/h", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    const temp = try arena.print("{s}/t", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, home, state, temp,
+    } });
+    for ([_][]const u8{ home, state, temp }) |dir_path| try cwd.createDirPath(io, dir_path);
+    const db_path = try session_module.db_path(arena, root, SESSION);
+    var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
+    writer.close();
+    try seed_net_bash_run(
+        gpa,
+        arena,
+        root,
+        "nr_close_1",
+        "sup:s_1",
+        "sleep 30 & echo $! > net_started; wait",
+    );
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var starter: @import("runners.zig").ProcessStarter = .{
+        .exe = try cwd.realPathFileAlloc(io, exe, arena),
+        .log_dir = root,
+        .state = state,
+        .env = &.{
+            try arena.print("HOME={s}", .{home}),
+            try arena.print("TMPDIR={s}", .{temp}),
+            try arena.print("YMIR_STATE_DIR={s}", .{state}),
+            try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
+            try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
+            "YMIR_MODEL=fake/m",
+            "YMIR_SECURITY=full",
+            "YMIR_KEEPWARM=0",
+            "PATH=/usr/bin:/bin",
+        },
+    };
+
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = starter.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+        testing.expectEqual(0, code) catch |err| std.log.err("net drive close host: {t}", .{err});
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [512]u8 = undefined;
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        1,
+        "initialize",
+        "{\"protocol_version\":1}",
+    ));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/read",
+        "{\"session\":\"s_1\"}",
+    ));
+
+    const marker = try arena.print("{s}/net_started", .{root});
+    const sleep_pid = try wait_pid_file(io, cwd, marker);
+
+    const close_start = clock.clock().monotonic_ns();
+    _ = try result_of(try send_request(
+        &client,
+        &buffer,
+        3,
+        "session/close",
+        "{\"session\":\"s_1\"}",
+    ));
+    const close_ms = (clock.clock().monotonic_ns() - close_start) / std.time.ns_per_ms;
+    try testing.expect(close_ms < 5_000);
+    try expect_pid_gone(sleep_pid);
 }
 
 // no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)

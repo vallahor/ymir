@@ -518,9 +518,11 @@ server emits `x-ymir/net.updated` (with `kind` set to the event kind: `started`,
 completions, `wait`, and `msg` on the host loop, broadcasts `x-ymir/net.updated` (once per
 subscription) to subscribed clients of the project, and dispatches open `bash` and `check`
 operations to the owning idle session runner via `host/net.drive` so every effect runs through
-that session's policy, sandbox, and tool catalog without blocking the runner loop. When driving a
-run, the runner also starts open `worker` operations that have not started yet. In a background
-drive, a policy `ask` decision currently settles the operation as `refused`.
+that session's policy, sandbox, and tool catalog without blocking the runner loop. The background
+job drives only `bash` and `check` operations; `worker` (and `ask_user`) operations stay on the
+runner loop thread (driven between turns or by the next script drive) so they never race with a
+running turn. In a background drive, a policy `ask` decision currently settles the operation as
+`refused`.
 
 ### Recovery
 

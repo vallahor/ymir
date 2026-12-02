@@ -510,9 +510,20 @@ fn op_step(
     return ret1(ev, value.table_value(out));
 }
 
+/// Which effect handlers `drive_run` may execute.
+/// - `all`: every runner- and session-scoped handler (in-script `net{drive = ...}`).
+/// - `background`: only `bash` and `check` (safe off the runner loop while a turn runs).
+/// - `loop_only`: only `worker` (uses the session `Coordinator`, so it stays on the loop thread).
+pub const DriveScope = enum {
+    all,
+    background,
+    loop_only,
+};
+
 pub const DriveRunOutcome = struct {
     advanced: bool = false,
     settled: u32 = 0,
+    left_open_worker: bool = false,
     run_id: []const u8 = "",
     name: []const u8 = "",
     state: net_store.RunState = .running,
@@ -532,12 +543,14 @@ pub fn drive_run(
     coordination: ?helpers.Coordination,
     stop: *const std.atomic.Value(bool),
     run_id: []const u8,
+    scope: DriveScope,
 ) engine.Error!DriveRunOutcome {
     var run = try engine.recover(gpa, db, run_id);
     defer run.deinit(gpa);
     const initial_seq = run.seq;
 
     var settled_total: u32 = 0;
+    var left_open_worker = false;
     var attempted: std.ArrayList(u32) = .empty;
     defer attempted.deinit(gpa);
     var began: std.ArrayList(u32) = .empty;
@@ -580,6 +593,7 @@ pub fn drive_run(
                 stop,
                 op,
                 now_ms,
+                scope,
             );
             switch (driven) {
                 .settled => {
@@ -587,6 +601,11 @@ pub fn drive_run(
                     settled_total += 1;
                 },
                 .left_open => {
+                    try attempted.append(gpa, op.number);
+                    op_pos += 1;
+                },
+                .left_open_worker => {
+                    left_open_worker = true;
                     try attempted.append(gpa, op.number);
                     op_pos += 1;
                 },
@@ -602,6 +621,7 @@ pub fn drive_run(
     return .{
         .advanced = run.seq > initial_seq,
         .settled = settled_total,
+        .left_open_worker = left_open_worker,
         .run_id = try arena.dupe(u8, run.id),
         .name = try arena.dupe(u8, run.net.name),
         .state = run.state,
@@ -673,6 +693,7 @@ fn op_drive(
                 stop,
                 op,
                 now_ms,
+                .all,
             );
             switch (driven) {
                 .settled => {
@@ -680,7 +701,7 @@ fn op_drive(
                     settled_total += 1;
                     // `engine.settle` removed `op_pos`, so keep `op_pos` at the next op.
                 },
-                .left_open => {
+                .left_open, .left_open_worker => {
                     try attempted.append(gpa, op.number);
                     op_pos += 1;
                 },
@@ -761,7 +782,7 @@ fn op_list(
 
 // ---- Effect driving
 
-const DriveResult = enum { settled, left_open, failed_settle };
+const DriveResult = enum { settled, left_open, left_open_worker, failed_settle };
 
 fn drive_one_op(
     run: *engine.Run,
@@ -772,12 +793,25 @@ fn drive_one_op(
     stop: *const std.atomic.Value(bool),
     op: engine.Op,
     now_ms: i64,
+    scope: DriveScope,
 ) Allocator.Error!DriveResult {
     const handler = run.handler_of(op);
     assert(handler != .lua);
     assert(op.number >= 1);
     // Timers settle through `engine.tick` once their deadline passes.
     if (handler == .timer) return .left_open;
+    switch (scope) {
+        .all => {},
+        .background => switch (handler) {
+            .bash, .check => {},
+            .worker => return .left_open_worker,
+            else => return .left_open,
+        },
+        .loop_only => switch (handler) {
+            .worker => {},
+            else => return .left_open,
+        },
+    }
 
     var scratch_state: std.heap.ArenaAllocator = .init(gpa);
     defer scratch_state.deinit();
