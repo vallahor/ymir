@@ -2923,8 +2923,7 @@ fn draw_child(
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
     // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
     var extra_indent: f32 = 0;
-    if (role == .supervisor or role == .oracle) {
-        const role_ic = worker_activity.worker_role_icon(role);
+    if (worker_activity.worker_role_icon(role)) |role_ic| {
         try side_icon(ctx, @src(), sizes.icon_tile, role_ic, col, null);
         extra_indent += sizes.icon_tile;
     }

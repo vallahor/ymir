@@ -210,6 +210,22 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     try testing.expectEqual(run_module.State.running, run.state);
 }
 
+// reference: src/worker_host/start_metadata.odin:68 (a named supervisor agent keeps its role
+//   with no metadata object)
+test "workers tools: worker_start with agent supervisor and no metadata declares a supervisor" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const ok = try rig.go("local id = worker_start{task='lead it', name='lead', " ++
+        "agent='supervisor', scout_skip='no files'}; return id");
+    try testing.expect(!ok.failed);
+    try testing.expectEqual(run_module.Role.supervisor, rig.scheduler.actor.get(0).role);
+    const plain = try rig.go("local id = worker_start{task='do it', name='plain', " ++
+        "agent='worker', scout_skip='no files'}; return id");
+    try testing.expect(!plain.failed);
+    try testing.expectEqual(run_module.Role.worker, rig.scheduler.actor.get(1).role);
+}
+
 // no reference test: git grep -n -i 'request_id\|idempot' a0301b53d -- src/worker_host
 test "workers tools: a start with a request id starts once and returns the first result" {
     var rig: Rig = undefined;

@@ -599,7 +599,8 @@ test "dismiss workers: running and ambiguous failures stay hidden until a known 
     try T.expect(!s.shown("child_0_0"));
     try s.worker_update("{\"session\":\"work\",\"state\":\"running\"}");
     try T.expect(s.shown("child_0_0"));
-    try T.expect(s.shown("worker_tab_0"));
+    // A worker tab opens only when the user selects it (user decision 2026-12-02).
+    try T.expect(!s.shown("worker_tab_0"));
     try T.expectEqual(null, s.app.active_worker_tab());
     try T.expectEqual(.none, s.app.take_intent());
 }
@@ -634,6 +635,8 @@ test "dismiss workers: cleanup waits for the transcript to close and skips live 
     try s.click("child_0_0");
     s.app.toggle_worker_tab_pin(0);
     try s.click("child_0_1");
+    // A pinned tab stays when the user leaves it, so the sweep is what closes it.
+    s.app.toggle_worker_tab_pin(1);
     s.t.clock_ms += 2000;
     try s.frame();
     try T.expect(s.shown("child_0_1"));
@@ -651,7 +654,7 @@ test "dismiss workers: cleanup waits for the transcript to close and skips live 
 
     try s.worker_update("{\"session\":\"review\",\"state\":\"running\"}");
     try T.expect(s.shown("child_0_1"));
-    try T.expect(s.shown("worker_tab_1"));
+    try T.expect(!s.shown("worker_tab_1"));
     try T.expectEqual(null, s.app.active_worker_tab());
 }
 
@@ -773,14 +776,14 @@ test "sidebar worker rows: a background session's worker and nested children sho
     try expect_row_times(&s, 1);
 }
 
-test "worker tabs: the running roster adds tabs without taking focus or replacing a preview" {
+// no reference test: the user asked on 2026-12-02 that a worker tab opens only on selection;
+//   the reference opens running workers by themselves (src/gui/app_workers.odin, wtab_adopt).
+test "worker tabs: the running roster adds no tab and keeps the selected tab's focus" {
     var s = try Screen.init();
     defer s.deinit();
     try dismiss_owner(&s);
     try s.load_workers(&.{ RUNNING, DONE });
-    try T.expectEqual(1, s.app.worker_tab_count());
-    try T.expectEqualStrings("work", s.app.worker_tab_id(0));
-    try T.expect(!s.app.worker_tab_pinned(0));
+    try T.expectEqual(0, s.app.worker_tab_count());
     try T.expectEqual(null, s.app.active_worker_tab());
     try T.expectEqual(.none, s.app.take_intent());
 
@@ -788,19 +791,18 @@ test "worker tabs: the running roster adds tabs without taking focus or replacin
     try T.expectEqualStrings("review", s.app.worker_tab_id(s.app.active_worker_tab().?));
     try T.expectEqual(.worker_read, s.app.take_intent());
     try s.worker_update("{\"session\":\"second\",\"state\":\"running\"}");
-    try T.expectEqual(3, s.app.worker_tab_count());
-    try T.expectEqualStrings("second", s.app.worker_tab_id(1));
+    try T.expectEqual(1, s.app.worker_tab_count());
     try T.expectEqualStrings("review", s.app.worker_tab_id(s.app.active_worker_tab().?));
     try T.expectEqual(.none, s.app.take_intent());
 
     s.app.close_worker_tab(0);
     try s.worker_update("{\"session\":\"work\",\"state\":\"running\"}");
-    try T.expectEqual(2, s.app.worker_tab_count());
+    try T.expectEqual(0, s.app.worker_tab_count());
     try T.expect(s.shown("child_0_0"));
     try s.app.set_current("other");
     try s.app.set_current("root");
     try s.load_workers(&.{ DONE, RUNNING, .{ .session = "second", .state = "running" } });
-    try T.expectEqual(2, s.app.worker_tab_count());
+    try T.expectEqual(0, s.app.worker_tab_count());
     try T.expect(s.shown("child_0_1"));
     try s.click("child_0_1");
     try T.expectEqualStrings("work", s.app.worker_tab_id(s.app.active_worker_tab().?));
@@ -844,6 +846,11 @@ test "ellipsis: long worker row, worker tab, and session crumb truncate with ell
         .state = "running",
         .name = long_worker,
     }});
+    // The user opens and pins the worker's tab, then goes back to Main: a running worker
+    // opens no tab by itself, and Main closes an unpinned one.
+    s.app.open_worker(0);
+    s.app.toggle_worker_tab_pin(0);
+    s.app.activate_worker_tab(null);
     try s.frame();
     const recorded = s.t.recorded();
     // None of the three clipped labels draws the full raw string without an ellipsis.
