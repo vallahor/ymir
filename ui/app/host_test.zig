@@ -125,6 +125,7 @@ test "app: a real host: a global settings write through a session lands in setti
     try testing.expectEqualStrings("{\n  \"thinking\": \"high\"\n}\n", text);
 }
 
+// no reference test: `git grep -i 'real host' a0301b53d -- '*.odin'` finds no GUI frame test
 test "app: a real host: n makes a session, a turn shows in the timeline" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

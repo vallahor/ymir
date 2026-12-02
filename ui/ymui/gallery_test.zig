@@ -183,6 +183,7 @@ test "ymui gallery: resolved control paint in normal, hot and keyboard focus sta
 const ChatGallery = @import("gallery_kit.zig");
 const buttons = @import("buttons.zig");
 
+// no reference test: `git grep -i 'add message' a0301b53d -- '*_test.odin'` finds none
 test "ymui gallery chat: Add message uses standard button insets" {
     const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
     for ([_]f32{ 1, 2 }) |density| {
