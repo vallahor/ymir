@@ -505,8 +505,8 @@ product_name: []u8 = &.{},
 session_folder: SessionFolder = .{ .folder = &.{}, .tmp_dir = &.{} },
 inner: Child = undefined,
 inner_started: bool = false,
-io_fd: Fd = -1,
-err_fd: Fd = -1,
+io_fd: Fd = fd_module.FD_NONE,
+err_fd: Fd = fd_module.FD_NONE,
 io_open: bool = false,
 err_open: bool = false,
 stdin_closed: bool = false,
@@ -720,7 +720,7 @@ pub fn stop(self: *BackendChild) void {
     // Drop any unsent stdin bytes and half-close write direction so child sees stdin EOF while
     // stdout remains readable until the child finishes or grace expires.
     self.clear_stdin_queue();
-    if (self.io_open and !self.stdin_closed) {
+    if (!IS_WINDOWS and self.io_open and !self.stdin_closed) {
         _ = c.shutdown(self.io_fd, c.SHUT.WR);
         self.stdin_closed = true;
     }
@@ -852,6 +852,8 @@ fn clear_stdin_queue(self: *BackendChild) void {
 const WatchError = error{ WrongThread, SystemResources };
 
 fn set_write_watch(self: *BackendChild, want_write: bool) WatchError!void {
+    // `start` refuses on Windows, so no stream is open; the loop has no fd readiness there.
+    if (IS_WINDOWS) return;
     if (!self.io_open or self.write_watched == want_write) return;
     try self.loop.watch_fd(
         self.io_fd,
@@ -862,6 +864,8 @@ fn set_write_watch(self: *BackendChild, want_write: bool) WatchError!void {
 }
 
 fn flush_stdin(self: *BackendChild) WriteError!void {
+    // `start` refuses on Windows, so no stdin stream is open there.
+    if (IS_WINDOWS) return;
     if (!self.io_open or self.stdin_closed) return;
     var progressed = false;
     while (self.stdin_head < self.stdin_queue.items.len) {
@@ -1102,21 +1106,23 @@ fn maybe_emit_exit(self: *BackendChild) void {
 }
 
 fn close_io(self: *BackendChild) void {
+    if (IS_WINDOWS) return;
     if (!self.io_open) return;
     self.io_open = false;
     self.write_watched = false;
     self.stdin_closed = true;
     self.loop.unwatch_fd(self.io_fd) catch {};
     fd_module.close(self.io_fd);
-    self.io_fd = -1;
+    self.io_fd = fd_module.FD_NONE;
 }
 
 fn close_err(self: *BackendChild) void {
+    if (IS_WINDOWS) return;
     if (!self.err_open) return;
     self.err_open = false;
     self.loop.unwatch_fd(self.err_fd) catch {};
     fd_module.close(self.err_fd);
-    self.err_fd = -1;
+    self.err_fd = fd_module.FD_NONE;
 }
 
 fn cancel_stdin_timer(self: *BackendChild) void {

@@ -743,7 +743,7 @@ fn add_gui(
     pty: *std.Build.Module,
     fff_install: ?*std.Build.Step,
 ) void {
-    const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target only for now)";
+    const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target or Windows";
     const gui_step = b.step("gui", gui_text);
     const run_step = b.step("run_gui", "Run ymir, the GUI (with -Dgui; arguments after --)");
     const headless_text = "Run the GUI's headless scripts " ++
@@ -889,12 +889,21 @@ fn add_gui(
     );
 
     if (!target.query.isNative()) {
-        const fail = b.addFail("ymir (the GUI) builds for the native target only for now: " ++
-            "drop -Dtarget, or use `zig build check` for a type check");
-        gui_step.dependOn(&fail.step);
+        const fail = b.addFail("ymir (the GUI) builds for the native target or Windows only " ++
+            "for now: drop -Dtarget, or use `zig build check` for a type check");
         run_step.dependOn(&fail.step);
         headless_step.dependOn(&fail.step);
         cache_step.dependOn(&fail.step);
+        if (target.result.os.tag != .windows) {
+            gui_step.dependOn(&fail.step);
+            return;
+        }
+        // The SDL package builds for Windows on any host with Zig's MinGW headers, so `gui`
+        // cross builds there. The probes and the tests stay native: they run on the host.
+        const sdl_options_windows = .{ .target = target, .optimize = optimize };
+        const sdl_windows = b.lazyDependency("sdl", sdl_options_windows) orelse return;
+        const windows_gui = GuiInstall{ .main_options = main_options, .sdl = sdl_windows };
+        _ = install_gui(b, gui_step, windows_gui, sdl_host, stb, server_exe, fff_install);
         return;
     }
     var cache_options = main_options;
@@ -964,8 +973,51 @@ fn add_gui(
     b.step("visual_scene", "Capture the real GUI scene (-Dgui -- OUTPUT_DIR)")
         .dependOn(&scene_run.step);
 
-    const main = b.createModule(main_options);
-    main.linkLibrary(sdl_host.artifact("SDL3"));
+    const native_gui = GuiInstall{ .main_options = main_options, .sdl = sdl_host };
+    const exe = install_gui(b, gui_step, native_gui, sdl_host, stb, server_exe, fff_install);
+    const run = b.addRunArtifact(exe);
+    run.addPassthruArgs();
+    // ymir starts the ymir-server next to it.
+    run.step.dependOn(b.getInstallStep());
+    run.step.dependOn(gui_step);
+    run_step.dependOn(&run.step);
+    // The headless check runs the scripts on the installed ymir, with the ymir-server next to it
+    // for the real-host scripts.
+    const headless = b.addRunArtifact(server_exe);
+    // Keep the direct script and this step on the same guard. Do not replace an unsafe
+    // override with a default. Show the resolved project paths or refusal to the caller.
+    for ([_][]const u8{ "YMIR_HEADLESS_ROOT", "YMIR_HEADLESS_REAL", "YMIR_SCRATCH" }) |key| {
+        if (b.graph.environ_map.get(key)) |value| headless.setEnvironmentVariable(key, value);
+    }
+    headless.stdio = .inherit;
+    headless.setCwd(b.path("."));
+    headless.addArgs(&.{ "script", "tools/headless_check.lua" });
+    headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
+    headless.addPassthruArgs();
+    headless.step.dependOn(b.getInstallStep());
+    headless.step.dependOn(gui_step);
+    headless.has_side_effects = true;
+    headless_step.dependOn(&headless.step);
+}
+
+/// The ymir module options and the SDL package (built for the target) that it links.
+const GuiInstall = struct {
+    main_options: std.Build.Module.CreateOptions,
+    sdl: *std.Build.Dependency,
+};
+
+/// Installs ymir with the ymir-server and the fff library beside it, and the licences.
+fn install_gui(
+    b: *std.Build,
+    gui_step: *std.Build.Step,
+    gui_install: GuiInstall,
+    sdl_host: *std.Build.Dependency,
+    stb: *std.Build.Dependency,
+    server_exe: *std.Build.Step.Compile,
+    fff_install: ?*std.Build.Step,
+) *std.Build.Step.Compile {
+    const main = b.createModule(gui_install.main_options);
+    main.linkLibrary(gui_install.sdl.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
     gui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     // ymir starts the ymir-server beside it, and that server loads fff beside it.
@@ -992,29 +1044,7 @@ fn add_gui(
         const licence = b.addInstallFile(b.path(b.fmt("licenses/{s}", .{name})), installed);
         gui_step.dependOn(&licence.step);
     }
-    const run = b.addRunArtifact(exe);
-    run.addPassthruArgs();
-    // ymir starts the ymir-server next to it.
-    run.step.dependOn(b.getInstallStep());
-    run.step.dependOn(gui_step);
-    run_step.dependOn(&run.step);
-    // The headless check runs the scripts on the installed ymir, with the ymir-server next to it
-    // for the real-host scripts.
-    const headless = b.addRunArtifact(server_exe);
-    // Keep the direct script and this step on the same guard. Do not replace an unsafe
-    // override with a default. Show the resolved project paths or refusal to the caller.
-    for ([_][]const u8{ "YMIR_HEADLESS_ROOT", "YMIR_HEADLESS_REAL", "YMIR_SCRATCH" }) |key| {
-        if (b.graph.environ_map.get(key)) |value| headless.setEnvironmentVariable(key, value);
-    }
-    headless.stdio = .inherit;
-    headless.setCwd(b.path("."));
-    headless.addArgs(&.{ "script", "tools/headless_check.lua" });
-    headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
-    headless.addPassthruArgs();
-    headless.step.dependOn(b.getInstallStep());
-    headless.step.dependOn(gui_step);
-    headless.has_side_effects = true;
-    headless_step.dependOn(&headless.step);
+    return exe;
 }
 
 /// The GUI's fonts, from their packages (build.zig.zon), as a module of embedded files:

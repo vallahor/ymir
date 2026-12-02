@@ -9,6 +9,8 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const usage = @import("provider_usage.zig");
+const host_pipe = @import("host_pipe.zig");
+const builtin = @import("builtin");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -65,7 +67,7 @@ pub const Error = error{
     OutOfMemory,
 };
 
-pub const ConnectError = std.Io.net.UnixAddress.ConnectError || error{SocketPathTooLong};
+pub const ConnectError = std.Io.net.UnixAddress.ConnectError || host_pipe.ConnectError;
 
 /// The error reply of the last call that failed with `error.Remote`.
 pub const RemoteError = struct {
@@ -168,6 +170,8 @@ pub const Client = struct {
     io: Io,
     config: Config,
     stream: ?std.Io.net.Stream = null,
+    /// Windows: the link is the host's named pipe, not a socket.
+    pipe: ?Io.File = null,
     /// Why the link closed, when a read or a write failed.
     link_error: ?anyerror = null,
     socket_path_buffer: [SOCKET_PATH_BYTES_MAX]u8 = undefined,
@@ -220,11 +224,18 @@ pub const Client = struct {
     /// Connects to the host socket at `socket_path`; `handshake` follows.
     pub fn connect(client: *Client, path: []const u8) ConnectError!void {
         if (path.len > SOCKET_PATH_BYTES_MAX) return error.SocketPathTooLong;
-        const address = std.Io.net.UnixAddress.init(path) catch |err| switch (err) {
-            error.NameTooLong => return error.SocketPathTooLong,
-        };
-        client.close_link();
-        client.stream = try address.connect(client.io);
+        if (builtin.os.tag == .windows) {
+            var name_buffer: [host_pipe.NAME_BYTES_MAX]u8 = undefined;
+            const name = try host_pipe.name_for(client.io, &name_buffer, path);
+            client.close_link();
+            client.pipe = try host_pipe.connect(name);
+        } else {
+            const address = std.Io.net.UnixAddress.init(path) catch |err| switch (err) {
+                error.NameTooLong => return error.SocketPathTooLong,
+            };
+            client.close_link();
+            client.stream = try address.connect(client.io);
+        }
         @memcpy(client.socket_path_buffer[0..path.len], path);
         client.socket_path_len = @intCast(path.len);
         client.link_error = null;
@@ -250,6 +261,10 @@ pub const Client = struct {
     /// Ends the link; the subscriptions stay for `reconnect`.
     pub fn close_link(client: *Client) void {
         client.provider_usage = .{};
+        if (client.pipe) |pipe| {
+            pipe.close(client.io);
+            client.pipe = null;
+        }
         const stream = client.stream orelse return;
         stream.close(client.io);
         client.stream = null;
@@ -504,6 +519,15 @@ pub const Client = struct {
 
     fn send_line(client: *Client, line: []const u8) Error!void {
         assert(line.len > 0 and line[line.len - 1] == '\n');
+        if (client.pipe) |pipe| {
+            var pipe_writer = pipe.writerStreaming(client.io, &.{});
+            pipe_writer.interface.writeAll(line) catch {
+                client.link_error = pipe_writer.err orelse error.WriteFailed;
+                client.close_link();
+                return error.Closed;
+            };
+            return;
+        }
         const stream = client.stream orelse return error.NotConnected;
         var writer = stream.writer(client.io, &.{});
         writer.interface.writeAll(line) catch {
@@ -557,6 +581,9 @@ pub const Client = struct {
     }
 
     fn fill(client: *Client, deadline_at: Io.Timeout) Error!void {
+        if (builtin.os.tag == .windows) {
+            if (client.pipe) |pipe| return client.fill_pipe(pipe, deadline_at);
+        }
         const stream = client.stream orelse return error.NotConnected;
         var vectors = [1][]u8{client.read_buffer[client.read_end..]};
         assert(vectors[0].len > 0);
@@ -579,6 +606,40 @@ pub const Client = struct {
             return error.Closed;
         }
         client.read_end += @intCast(read.data_len);
+    }
+
+    /// Waits for bytes with `PeekNamedPipe`, then reads what came: a read that starts only
+    /// when bytes wait never stays pending after a timeout. `.none` waits with no end.
+    fn fill_pipe(client: *Client, pipe: Io.File, deadline_at: Io.Timeout) Error!void {
+        while (true) {
+            const ready = host_pipe.available(pipe) catch |err| {
+                client.link_error = err;
+                client.close_link();
+                return error.Closed;
+            };
+            if (ready > 0) break;
+            if (deadline_at.toDurationFromNow(client.io)) |left| {
+                if (left.raw.nanoseconds <= 0) return error.Timeout;
+            }
+            try client.io.sleep(.fromMilliseconds(host_pipe.POLL_MS), .awake);
+        }
+        var vectors = [1][]u8{client.read_buffer[client.read_end..]};
+        assert(vectors[0].len > 0);
+        const operation: Io.Operation = .{ .file_read_streaming = .{
+            .file = pipe,
+            .data = &vectors,
+        } };
+        const result = try client.io.operate(operation);
+        const count = result.file_read_streaming catch |err| {
+            client.link_error = err;
+            client.close_link();
+            return error.Closed;
+        };
+        if (count == 0) {
+            client.close_link();
+            return error.Closed;
+        }
+        client.read_end += @intCast(count);
     }
 
     fn decode_head(client: *Client, line: []const u8) !Head {
