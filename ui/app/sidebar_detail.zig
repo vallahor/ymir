@@ -177,9 +177,22 @@ pub fn draw(
     base_color: ColorToken,
     status_indent: f32,
     gap_run: f32,
+    col_width: f32,
 ) ymui.context.Error!void {
     var bufs: DetailBuffers = .{};
     const detail = format_detail(snapshot, diff, base_color, &bufs);
+    const counts_w = (if (detail.added.len > 0) ctx.text_size(.mono, detail.added).width else 0) +
+        (if (detail.added.len > 0 and detail.deleted.len > 0) gap_run else 0) +
+        (if (detail.deleted.len > 0) ctx.text_size(.mono, detail.deleted).width else 0);
+    const status_room = @max(0, col_width - status_indent - counts_w);
+    var status_fit_buf: [worker_activity.STATUS_BYTES_MAX + 4]u8 = undefined;
+    const shown_status = @import("sidebar.zig").fit_text(
+        ctx,
+        .mono,
+        detail.status,
+        status_room,
+        &status_fit_buf,
+    );
 
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
     if (status_indent > 0) {
@@ -188,7 +201,7 @@ pub fn draw(
     }
 
     const status_id = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), detail.status, .{
+    _ = try ymui.label(ctx, @src(), shown_status, .{
         .role = .mono,
         .type_style = .stat,
         .color = detail.color,
