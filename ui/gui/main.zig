@@ -70,8 +70,6 @@ const USAGE =
 ;
 /// The project folder and the server binary's path.
 const PATH_BYTES_MAX = 4096;
-/// The host watch needs a socket that `poll` takes: not on Windows yet.
-const WATCH_HOST = builtin.os.tag != .windows;
 /// The largest fixture file.
 const FIXTURE_BYTES_MAX = 4 << 20;
 /// The smallest capture side in logical pixels; the largest is `gui.png.SIDE_MAX` physical.
@@ -1118,9 +1116,9 @@ fn app_loop(
         const clock = ymir_app.ProviderUsage.Clock.read(renderer.io);
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
-        if (HostConnection.online(app) and WATCH_HOST) {
-            if (connection.client.socket_handle()) |handle| {
-                handles[0] = @intCast(handle);
+        if (HostConnection.online(app)) {
+            if (connection.client.wait_handle()) |handle| {
+                handles[0] = handle;
                 handle_count = 1;
             }
         }

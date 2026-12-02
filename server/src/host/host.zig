@@ -1653,8 +1653,9 @@ test "host: the initialize reply lists the built-in grammars with their licences
     try std.testing.expectEqual(std.enums.values(grammars_table.Builtin).len + 1, grammars.len);
 }
 
+/// The client checks this pid against the link's server before it stops a stale host.
 fn process_id() i64 {
-    if (builtin.os.tag == .windows) return 0;
+    if (builtin.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
     return c.getpid();
 }
 

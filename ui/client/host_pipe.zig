@@ -18,9 +18,6 @@ pub const NAME_BYTES_MAX = 256;
 const SID_TEXT_MAX = 184;
 /// Room for a TOKEN_USER and the largest SID (68 bytes).
 const TOKEN_USER_BYTES = 128;
-/// The wait between two checks of the pipe for bytes: the pipe has no handle that the client's
-/// timed read can wait on (std leaves an overlapped read pending after its timeout).
-pub const POLL_MS = 2;
 
 pub const ConnectError = error{
     FileNotFound,
@@ -130,12 +127,94 @@ pub fn connect(name: []const u8) ConnectError!Io.File {
     return .{ .handle = handle, .flags = .{ .nonblocking = true } };
 }
 
-/// The bytes the pipe holds now; error.Closed when the host closed its end.
-pub fn available(file: Io.File) error{Closed}!u32 {
+pub const WaitError = error{ Closed, SystemResources };
+
+/// Waits until the pipe `handle` (from `connect`) holds bytes or its host closed it, at most
+/// `timeout_ms` (null: no end); false at the timeout. It starts a zero-byte overlapped read:
+/// that read ends when bytes arrive and takes none of them, so the caller's own read finds
+/// them. libuv waits on its overlapped pipes the same way (src/win/pipe.c, its "zero read").
+/// At the timeout it cancels the read and waits for its end, so no read stays pending with
+/// the OVERLAPPED of this frame.
+pub fn wait_readable(handle: windows.HANDLE, timeout_ms: ?u32) WaitError!bool {
     comptime std.debug.assert(is_windows);
     var count: u32 = 0;
-    if (PeekNamedPipe(file.handle, null, 0, null, &count, null) == 0) return error.Closed;
-    return count;
+    if (PeekNamedPipe(handle, null, 0, null, &count, null) == 0) return error.Closed;
+    if (count > 0) return true;
+    const event = CreateEventW(null, 1, 0, null) orelse return error.SystemResources;
+    defer _ = CloseHandle(event);
+    var overlapped: Overlapped = .{ .hEvent = event };
+    var empty: [1]u8 = undefined;
+    if (ReadFile(handle, &empty, 0, null, &overlapped) != 0) return true;
+    if (GetLastError() != ERROR_IO_PENDING) return error.Closed;
+    if (WaitForSingleObject(event, timeout_ms orelse INFINITE) != WAIT_OBJECT_0) {
+        _ = CancelIoEx(handle, &overlapped);
+    }
+    var moved: u32 = 0;
+    if (GetOverlappedResult(handle, &overlapped, &moved, 1) != 0) return true;
+    return switch (GetLastError()) {
+        ERROR_OPERATION_ABORTED => false,
+        else => error.Closed,
+    };
+}
+
+/// The process that serves the pipe `file`, as the kernel names it; null when it does not read.
+pub fn server_pid(file: Io.File) ?u32 {
+    comptime std.debug.assert(is_windows);
+    var pid: u32 = 0;
+    if (GetNamedPipeServerProcessId(file.handle, &pid) == 0) return null;
+    return pid;
+}
+
+/// A process handle that may wait for, interrupt and end the process. While it is open, the
+/// process id names no other process.
+pub const Process = struct {
+    handle: windows.HANDLE,
+    pid: u32,
+
+    pub fn open(pid: u32) ?Process {
+        comptime std.debug.assert(is_windows);
+        const access = SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+        const handle = OpenProcess(access, 0, pid) orelse return null;
+        return .{ .handle = handle, .pid = pid };
+    }
+
+    pub fn close(process: *Process) void {
+        _ = CloseHandle(process.handle);
+        process.* = undefined;
+    }
+
+    /// Stops the process and waits at most `timeout_ms` for its end; true when it ended.
+    /// First CTRL+C on its console, when that console holds only it: the host then stops its
+    /// runners and commits, as on SIGTERM. Else, or when it does not end in time, the process
+    /// ends with TerminateProcess, and the next host recovers its runs.
+    pub fn stop(process: *const Process, timeout_ms: u32) bool {
+        comptime std.debug.assert(is_windows);
+        const interrupted = console_interrupt(process.pid);
+        // This process ignored CTRL+C for the event; its later children inherit the flag.
+        defer if (interrupted) {
+            _ = SetConsoleCtrlHandler(null, 0);
+        };
+        if (interrupted) {
+            if (WaitForSingleObject(process.handle, timeout_ms) == WAIT_OBJECT_0) return true;
+        }
+        if (TerminateProcess(process.handle, 1) == 0) return false;
+        return WaitForSingleObject(process.handle, timeout_ms) == WAIT_OBJECT_0;
+    }
+};
+
+/// Sends CTRL+C to the console of `pid` when that console holds only `pid`: the event reaches
+/// every process on the console. This process must have no console of its own (the GUI has
+/// none). True when the event went; then this process ignores CTRL+C until the caller resets.
+fn console_interrupt(pid: u32) bool {
+    if (AttachConsole(pid) == 0) return false;
+    defer _ = FreeConsole();
+    var list: [3]u32 = undefined;
+    // This process and the host only.
+    if (GetConsoleProcessList(&list, list.len) != 2) return false;
+    if (SetConsoleCtrlHandler(null, 1) == 0) return false;
+    if (GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0) return true;
+    _ = SetConsoleCtrlHandler(null, 0);
+    return false;
 }
 
 const TokenUser = struct {
@@ -181,7 +260,22 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const PROCESS_TERMINATE: u32 = 0x0001;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 const TOKEN_QUERY: u32 = 0x0008;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const ERROR_IO_PENDING: u32 = 997;
+const INFINITE: u32 = 0xFFFF_FFFF;
+const WAIT_OBJECT_0: u32 = 0;
+const CTRL_C_EVENT: u32 = 0;
+
+const Overlapped = extern struct {
+    Internal: usize = 0,
+    InternalHigh: usize = 0,
+    Offset: u32 = 0,
+    OffsetHigh: u32 = 0,
+    hEvent: ?windows.HANDLE = null,
+};
 
 const SID_AND_ATTRIBUTES = extern struct {
     Sid: ?*anyopaque,
@@ -212,6 +306,51 @@ extern "kernel32" fn PeekNamedPipe(
     lpBytesRead: ?*u32,
     lpTotalBytesAvail: ?*u32,
     lpBytesLeftThisMessage: ?*u32,
+) callconv(.winapi) c_int;
+extern "kernel32" fn CreateEventW(
+    lpEventAttributes: ?*anyopaque,
+    bManualReset: c_int,
+    bInitialState: c_int,
+    lpName: ?[*:0]const u16,
+) callconv(.winapi) ?windows.HANDLE;
+extern "kernel32" fn ReadFile(
+    hFile: windows.HANDLE,
+    lpBuffer: ?*anyopaque,
+    nNumberOfBytesToRead: u32,
+    lpNumberOfBytesRead: ?*u32,
+    lpOverlapped: ?*Overlapped,
+) callconv(.winapi) c_int;
+extern "kernel32" fn WaitForSingleObject(
+    hHandle: windows.HANDLE,
+    dwMilliseconds: u32,
+) callconv(.winapi) u32;
+extern "kernel32" fn CancelIoEx(
+    hFile: windows.HANDLE,
+    lpOverlapped: ?*Overlapped,
+) callconv(.winapi) c_int;
+extern "kernel32" fn GetOverlappedResult(
+    hFile: windows.HANDLE,
+    lpOverlapped: *Overlapped,
+    lpNumberOfBytesTransferred: *u32,
+    bWait: c_int,
+) callconv(.winapi) c_int;
+extern "kernel32" fn TerminateProcess(
+    hProcess: windows.HANDLE,
+    uExitCode: u32,
+) callconv(.winapi) c_int;
+extern "kernel32" fn AttachConsole(dwProcessId: u32) callconv(.winapi) c_int;
+extern "kernel32" fn FreeConsole() callconv(.winapi) c_int;
+extern "kernel32" fn GetConsoleProcessList(
+    lpdwProcessList: [*]u32,
+    dwProcessCount: u32,
+) callconv(.winapi) u32;
+extern "kernel32" fn SetConsoleCtrlHandler(
+    HandlerRoutine: ?*const anyopaque,
+    Add: c_int,
+) callconv(.winapi) c_int;
+extern "kernel32" fn GenerateConsoleCtrlEvent(
+    dwCtrlEvent: u32,
+    dwProcessGroupId: u32,
 ) callconv(.winapi) c_int;
 extern "kernel32" fn OpenProcess(
     dwDesiredAccess: u32,

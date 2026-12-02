@@ -210,6 +210,12 @@ pub fn accept_start(handle: HANDLE, overlapped: *win32.OVERLAPPED) Error!AcceptS
 }
 
 /// The server's check of a connected client: false means close the instance with no reply.
+/// A client of the same user in another logon session (an ssh logon, with the host in the
+/// console session) fails it: that logon's process object grants this logon no query access
+/// (OpenProcess gives ERROR_ACCESS_DENIED), so its user does not read and the check fails
+/// closed; the client sees "initialize: Closed". This stays: the host serves only a user that
+/// it can prove. Reading the client's token instead needs ImpersonateNamedPipeClient, which
+/// works only after the first read from the pipe.
 pub fn client_is_same_user(handle: HANDLE) Error!bool {
     var pid: win32.ULONG = 0;
     if (win32.GetNamedPipeClientProcessId(handle, &pid) == 0) return error.SystemResources;
