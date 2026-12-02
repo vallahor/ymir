@@ -432,6 +432,50 @@ test "runner: turn/interrupt with no turn running answers the seq" {
     try testing.expectEqual(1, count(fixture.out.written(), "\"id\":1,\"result\":{\"seq\":0}}"));
 }
 
+// reference: src/agent/adapter.odin:132 (run_settled: an aborted run gets the marker
+// i18n.T.interrupted, "Interrupted" at src/i18n/i18n.odin:892) and :498 (stopReason aborted)
+test "runner: turn/interrupt keeps the streamed text and marks the message Interrupted" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = [_]agent_seam.Output{ .message_start, .{ .delta = "word word " } };
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var options = fixture.options(fixture.root, null);
+    options.agent = script_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    var steps: u32 = 0;
+    while (script_agent.given < outputs.len) : (steps += 1) {
+        if (steps >= STEPS_MAX) return error.TestUnexpectedResult;
+        try runner.step();
+    }
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\",\"params" ++
+        "\":{\"session\":\"s_1\"}}");
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(1, count(lines, "\"status\":\"interrupted\""));
+    const marked = "\"text\":\"word word \",\"x-ymir/error\":\"Interrupted\"";
+    try testing.expectEqual(1, count(lines, marked));
+    try testing.expect(!runner.busy());
+}
+
+// reference: src/agent/adapter.odin:132 (the marker also when no text came before the stop)
+test "runner: turn/interrupt before any text still marks the turn Interrupted" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\",\"params" ++
+        "\":{\"session\":\"s_1\"}}");
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(1, count(lines, "\"status\":\"interrupted\""));
+    try testing.expectEqual(1, count(lines, "\"text\":\"\",\"x-ymir/error\":\"Interrupted\""));
+}
+
 test "runner: queue/clear publishes queue.updated twice and answers the second seq" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

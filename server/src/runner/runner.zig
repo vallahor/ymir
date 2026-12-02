@@ -728,6 +728,8 @@ pub const COMMAND_DENIED = "the user denied it";
 const OPEN_TOOLS_MAX = 64;
 /// The error of a tool call that the end of its turn stopped.
 pub const TOOL_INTERRUPTED = "interrupted";
+/// The error of an agent message that a stop ended (src/i18n/i18n.odin:892).
+const INTERRUPTED_MARK = "Interrupted";
 
 /// Opens the session. `out` takes every line the runner writes.
 pub fn open(
@@ -1983,6 +1985,16 @@ fn open_agent_message(runner: *Runner) !void {
 fn close_agent_message(runner: *Runner, status: protocol.ItemStatus) !void {
     assert(runner.message_id.items.len > 0);
     try runner.publish_agent_item(.@"item.completed", status);
+    runner.message_id.clearRetainingCapacity();
+    runner.message_text.clearRetainingCapacity();
+}
+
+/// A stop ends the agent message with the streamed text kept and the error "Interrupted", so
+/// the last text does not read like a finished answer. With no message open, an empty one
+/// carries the mark (src/agent/adapter.odin:132, run_settled: the marker of an aborted run).
+fn mark_interrupted(runner: *Runner) !void {
+    if (runner.message_id.items.len == 0) try runner.open_agent_message();
+    try runner.publish_agent_item_error(.@"item.completed", .failed, INTERRUPTED_MARK);
     runner.message_id.clearRetainingCapacity();
     runner.message_text.clearRetainingCapacity();
 }
@@ -6179,6 +6191,7 @@ fn turn_interrupt(
         return runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
     }
     try runner.cancel_approval();
+    try runner.mark_interrupted();
     try runner.end_turn(.interrupted, !has_then);
     if (has_then) {
         var id_buffer: [ID_BYTES]u8 = undefined;

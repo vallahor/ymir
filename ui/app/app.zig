@@ -5498,6 +5498,7 @@ pub const App = struct {
             }
             if (!app.turn_running() and !app.command_running()) continue;
             ctx.handle(event, @src());
+            if (app.turn_running()) app.stopping_ms = @max(ctx.now_ms, 1);
             app.ask(.interrupt);
         }
     }
