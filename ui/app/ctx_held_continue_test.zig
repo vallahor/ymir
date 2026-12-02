@@ -33,7 +33,11 @@ test "ctx meter: Esc closes the popup and keeps the draft" {
     defer app.deinit();
     try app.set_sessions(&.{.{ .id = "s_ctx", .title = "Ctx", .status = .idle }});
     try app.set_current("s_ctx");
-    app.status.set_stats(.{ .tokens = 42_000, .context_tokens = 42_000, .context_window = 100_000 });
+    app.status.set_stats(.{
+        .tokens = 42_000,
+        .context_tokens = 42_000,
+        .context_window = 100_000,
+    });
     app.composer.set_text("keep my draft");
 
     const ctx = try ymui.Context.create(gpa, .{});
