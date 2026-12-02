@@ -592,6 +592,7 @@ test "plugin package: a Lua package loads" {
     try testing.expectEqual(@as(?[]const u8, null), try load_test(arena.allocator(), tmp.dir));
 }
 
+// no reference test: `git grep -F 'registers its descriptors' a0301b53d -- '*_test.odin'`: none
 test "plugin package: a Lua package registers its descriptors" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -678,6 +679,7 @@ test "plugin package: a Lua entry that uses io refuses the package" {
     try testing.expect(std.mem.startsWith(u8, why, "lib/plugin.lua:1: io.open is not available"));
 }
 
+// no reference test: `git grep -F 'harness call during' a0301b53d -- '*_test.odin'`: none
 test "plugin package: a harness call during registration fails the registration" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

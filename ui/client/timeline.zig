@@ -1884,6 +1884,7 @@ fn spans_text(arena: Allocator, text: []const u8, spans: []const CodeSpan) ![]co
     return out.written();
 }
 
+// no reference test: `git grep -F 'x-ymir/highlight' a0301b53d -- '*_test.odin'`: none
 test "timeline: code spans of a script and an edit's patch; bad spans are skipped and the last is cut" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

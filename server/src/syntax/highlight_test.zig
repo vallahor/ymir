@@ -306,6 +306,7 @@ test "highlight markdown: a fenced gitignore block gets spans" {
     try testing.expectEqual(Role.plain, role_at(found, text, "Ignore"));
 }
 
+// reference: src/syntax_tree/syntax_tree_test.odin:54 (keyword.conditional maps to Keyword_Control)
 test "highlight capture names: the table, a shorter name, and plain for the rest" {
     try testing.expectEqual(Role.keyword_control, highlight.role_of_capture("keyword.conditional"));
     try testing.expectEqual(Role.keyword_control, highlight.role_of_capture("repeat"));
@@ -591,7 +592,8 @@ test "highlight: enrich_item_json adds x-ymir/highlight to stored edit items mis
     try testing.expectEqualStrings(enriched, try highlight.enrich_item_json(&highlighter, arena, enriched));
 }
 
-// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:200
+// no reference test: user decision (lesson 164) docs/lessons/decisions/
+// targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:200)
 test "syntax highlight: role_of_capture resolves longest dotted prefix and default" {
     // Exact captures from targino.nvim.
     try testing.expectEqual(Role.operator, highlight.role_of_capture("operator"));
@@ -640,7 +642,8 @@ test "syntax highlight: role_of_capture resolves longest dotted prefix and defau
     try testing.expectEqual(Role.plain, highlight.role_of_capture("unknown.capture.name"));
 }
 
-// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:212
+// no reference test: user decision (lesson 164) docs/lessons/decisions/
+// targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:212)
 test "syntax highlight: lua operators, keyword.operator and delimiter resolve to exact roles" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -659,7 +662,8 @@ test "syntax highlight: lua operators, keyword.operator and delimiter resolve to
     try testing.expectEqual(Role.keyword_operator, role_at(found, lua_src, "not"));
 }
 
-// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:249
+// no reference test: user decision (lesson 164) docs/lessons/decisions/
+// targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:249)
 test "syntax highlight: zig operator, keyword.operator and delimiter resolve to exact roles" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

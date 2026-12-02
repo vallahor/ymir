@@ -447,10 +447,10 @@ test "host connection: a lost link attaches again to the running host" {
     try std.testing.expectEqual(0, connection.diagnostics.len);
 }
 
-// reference: src/gui/main.odin:526 (a picked folder becomes dir_action) and
-// src/gui/app_palette.odin:176-181 (dir_action lists the folder through unhide_project; no host
-// call decides it). The GUI drops the pick while the link is down; the link test calls
-// link.open_folder and misses that guard.
+// The GUI drops the pick while the link is down; the link test calls link.open_folder and
+// misses that guard. src/gui/app_palette.odin:176-181: dir_action lists the folder through
+// unhide_project; no host call decides it.
+// reference: src/gui/main.odin:526 (a picked folder becomes dir_action)
 test "host connection: a folder picked while the link is down joins the sidebar" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;

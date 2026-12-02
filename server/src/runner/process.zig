@@ -7099,6 +7099,7 @@ test "runner process: a provider plugin's model runs on the native agent from th
     try testing.expectEqual(descriptor_module.Wire.chat, models.descriptors[models.slot].wire);
 }
 
+// reference: examples/plugins/conformance/conformance_test.odin:57 (claude-subscription provider)
 test "runner process: claude-subscription/<model> takes its provider plugin with the Claude token" {
     const testing = std.testing;
     var env: std.process.Environ.Map = .init(testing.allocator);

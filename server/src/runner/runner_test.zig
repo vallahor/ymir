@@ -3637,6 +3637,7 @@ test "runner: the script's retained patches are in its result" {
     try testing.expectEqual(0, count(lines, "\"x-ymir/nested\":"));
 }
 
+// no reference test: `git grep -F 'x-ymir/highlight' a0301b53d -- '*_test.odin'`: none
 test "runner: highlight: a streaming message gets item.updated spans at most every 100 ms; the items get x-ymir/highlight" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

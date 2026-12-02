@@ -648,6 +648,7 @@ test "runner claude: route child always: claude-code/sonnet runs the child next 
     try testing.expectEqualStrings("", fake.model.items);
 }
 
+// reference: src/agent/claude_test.odin:24 (get_state names provider claude-code)
 test "runner claude: route provider: the child route's session provider is claude-code" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
