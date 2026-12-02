@@ -48,6 +48,10 @@ pub const ASCIINEMA: themes.Preset = .{
         .off = hex("#2a2a2a"), // scrollbar.thumb.background
         .splitter = hex("#303030"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

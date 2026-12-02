@@ -39,6 +39,10 @@ pub fn classic() Theme {
             .off = rgb(122, 128, 122),
             .splitter = rgb(74, 79, 76),
             .pane_border = .{},
+            .title_bar = rgb(22, 28, 29),
+            .tab_bar = rgb(6, 7, 6),
+            .tab_active = rgb(15, 21, 22),
+            .border_variant = rgb(36, 41, 42),
             .clear = .{},
         }),
         .code = .init(.{

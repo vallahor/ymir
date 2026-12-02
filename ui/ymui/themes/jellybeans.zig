@@ -48,6 +48,10 @@ pub const JELLYBEANS: themes.Preset = .{
         .off = hex("#6e6e6e"), // scrollbar.thumb.background
         .splitter = hex("#2e2e2e"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

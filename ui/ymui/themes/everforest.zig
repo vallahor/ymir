@@ -48,6 +48,10 @@ pub const EVERFOREST_LIGHT: themes.Preset = .{
         .off = hex("#d7d5c4"), // scrollbar.thumb.background
         .splitter = hex("#e7e5d4"), // border
         .pane_border = .{}, // No pane outline.
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{}, // Transparent override.
     }),
     .code = .init(.{

@@ -72,6 +72,10 @@ fn colors(palette: *const Palette) themes.Colors {
         .off = mix(palette.surface, palette.thumb, 30),
         .splitter = palette.border,
         .pane_border = .{},
+        .title_bar = .{},
+        .tab_bar = .{},
+        .tab_active = .{},
+        .border_variant = .{},
         .clear = .{},
     });
 }

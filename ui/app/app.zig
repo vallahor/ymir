@@ -3763,7 +3763,7 @@ pub const App = struct {
             } }, .tab, .both);
             _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.gap } });
             ymui.box_end(ctx);
-            try frame_layout.body_begin(ctx, @src());
+            try frame_layout.sidebar_body_begin(ctx, @src());
         }
         try sidebar.draw(app, ctx, .{
             .width = rect.width,
@@ -3893,7 +3893,7 @@ pub const App = struct {
                 .padding_x = .sm,
                 .height = .grow,
                 .align_y = .center,
-                .fill = if (active) .surface else .none,
+                .fill = if (active) .tab_active else .none,
                 .radius = .round,
             });
             const label = switch (item) {
