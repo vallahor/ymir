@@ -445,3 +445,29 @@ test "dock panels: every tab kind opens, moves, splits, floats, closes, reopens 
         try testing.expect(tree.valid());
     }
 }
+
+// no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no saved dock layouts.
+test "dock layouts: custom named layouts save, load and preserve their names" {
+    var state = state_file.defaults(.{});
+    defer state.deinit(gpa);
+    var coding: dock.Tree = .default;
+    try coding.open(.terminal, coding.find(.views).leaf);
+    try coding.split(.terminal, coding.find(.chat).leaf, .bottom);
+    state.docks.saved[0] = coding;
+    state.docks.names[0] = .from("Coding");
+    const json = try state_file.marshal(gpa, &state);
+    defer gpa.free(json);
+    try testing.expect(std.mem.find(u8, json, "\"Coding\"") != null);
+    var loaded = try state_file.parse(gpa, json, .{});
+    defer loaded.deinit(gpa);
+    var found = false;
+    for (loaded.docks.saved, 0..) |saved, slot| {
+        const tree = saved orelse continue;
+        if (std.mem.eql(u8, loaded.docks.name_of(slot), "Coding")) {
+            try expect_same(&coding, &tree);
+            found = true;
+        }
+    }
+    try testing.expect(found);
+}

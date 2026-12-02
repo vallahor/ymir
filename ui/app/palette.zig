@@ -225,12 +225,12 @@ fn layout_rows(palette: *const Palette, buffer: *[ROWS_MAX]Row, count: usize) us
         const number: u8 = @intCast(slot);
         for ([_]Row{
             .{
-                .label = LOAD_LAYOUT_LABELS[slot],
+                .label = palette.load_layout_label(slot),
                 .action = .settings,
                 .command_hook = .{ .load_layout = number },
             },
             .{
-                .label = DELETE_LAYOUT_LABELS[slot],
+                .label = palette.delete_layout_label(slot),
                 .action = .settings,
                 .command_hook = .{ .delete_layout = number },
             },
@@ -286,8 +286,12 @@ pub const Palette = struct {
     can_copy_session_path: bool = false,
     can_install_skills: bool = false,
     pending_command: CommandHook = .none,
-    /// The slots of `dock.LAYOUT_NAMES` that hold a saved layout: each has a Load and a Delete row.
+    /// The slots that hold a saved layout: each has a Load and a Delete row.
     layouts_saved: std.bit_set.Static(dock.LAYOUTS_MAX) = .empty,
+    layout_load_buf: [dock.LAYOUTS_MAX][13 + dock.LAYOUT_NAME_BYTES_MAX]u8 = @splat(@splat(0)),
+    layout_load_len: [dock.LAYOUTS_MAX]u8 = @splat(0),
+    layout_delete_buf: [dock.LAYOUTS_MAX][15 + dock.LAYOUT_NAME_BYTES_MAX]u8 = @splat(@splat(0)),
+    layout_delete_len: [dock.LAYOUTS_MAX]u8 = @splat(0),
     pending_plugin: PluginCommandHook = .none,
     plugin_commands: client_plugins.PaletteCatalog = .{},
     /// The index in `schema` of the setting whose level shows.
@@ -337,6 +341,30 @@ pub const Palette = struct {
     /// The Providers page of Settings.
     providers: providers_file.Providers = .{},
     model_tools: model_tools.Settings = .{},
+
+    pub fn set_layout_name(palette: *Palette, slot: usize, name: []const u8) void {
+        const load_prefix = "Load layout: ";
+        const delete_prefix = "Delete layout: ";
+        const n = @min(name.len, dock.LAYOUT_NAME_BYTES_MAX);
+        @memcpy(palette.layout_load_buf[slot][0..load_prefix.len], load_prefix);
+        @memcpy(palette.layout_load_buf[slot][load_prefix.len..][0..n], name[0..n]);
+        palette.layout_load_len[slot] = @intCast(load_prefix.len + n);
+        @memcpy(palette.layout_delete_buf[slot][0..delete_prefix.len], delete_prefix);
+        @memcpy(palette.layout_delete_buf[slot][delete_prefix.len..][0..n], name[0..n]);
+        palette.layout_delete_len[slot] = @intCast(delete_prefix.len + n);
+    }
+
+    pub fn load_layout_label(palette: *const Palette, slot: usize) []const u8 {
+        const len = palette.layout_load_len[slot];
+        if (len > 0) return palette.layout_load_buf[slot][0..len];
+        return LOAD_LAYOUT_LABELS[slot];
+    }
+
+    pub fn delete_layout_label(palette: *const Palette, slot: usize) []const u8 {
+        const len = palette.layout_delete_len[slot];
+        if (len > 0) return palette.layout_delete_buf[slot][0..len];
+        return DELETE_LAYOUT_LABELS[slot];
+    }
 
     pub fn deinit(palette: *Palette, gpa: Allocator) void {
         palette.entries.deinit(gpa);

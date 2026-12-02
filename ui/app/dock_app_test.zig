@@ -515,3 +515,23 @@ test "dock panels: every tab kind draws, drags to another strip, splits, floats 
         try std.testing.expect(f.app.dock.valid());
     }
 }
+
+// no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no saved dock layouts.
+test "dock layouts: dock_save_named saves under a custom name and lists it in the palette" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.dock.split(.views, app.dock.find(.chat).leaf, .bottom);
+    app.dock_save_named("Review");
+    try std.testing.expectEqualStrings("Review", app.ui_state.docks.name_of(0));
+    try std.testing.expect(app.palette.layouts_saved.isSet(0));
+    try std.testing.expectEqualStrings("Load layout: Review", app.palette.load_layout_label(0));
+    try std.testing.expectEqualStrings("Delete layout: Review", app.palette.delete_layout_label(0));
+    app.dock_command(.reset_layout);
+    app.dock_command(.{ .load_layout = 0 });
+    const joint = try parent_split(&app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    app.dock_command(.{ .delete_layout = 0 });
+    try std.testing.expectEqual(null, app.ui_state.docks.saved[0]);
+    try std.testing.expectEqualStrings("Layout 1", app.ui_state.docks.name_of(0));
+}

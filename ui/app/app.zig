@@ -4060,12 +4060,42 @@ pub const App = struct {
                     }
                 }
                 docks.saved[free] = app.dock;
+                docks.names[free] = .{};
             },
             .reset_layout => app.dock_set(.default),
             .load_layout => |slot| if (docks.saved[slot]) |tree| app.dock_set(tree),
-            .delete_layout => |slot| docks.saved[slot] = null,
+            .delete_layout => |slot| {
+                docks.saved[slot] = null;
+                docks.names[slot] = .{};
+            },
             .none, .new_session, .new_session_in, .toggle_left => unreachable,
         }
+        app.dock_layouts_list();
+    }
+
+    /// Saves the current dock tree under a user-chosen name (updating a matching slot or taking
+    /// the first free slot). Empty names fall back to the default numbered slot.
+    pub fn dock_save_named(app: *App, raw_name: []const u8) void {
+        const trimmed = std.mem.trim(u8, raw_name, " \t\r\n");
+        if (trimmed.len == 0) {
+            app.dock_command(.save_layout);
+            return;
+        }
+        const docks = &app.ui_state.docks;
+        var target: u32 = dock_file.LAYOUTS_MAX - 1;
+        var found_free = false;
+        for (docks.saved, 0..) |saved, slot| {
+            if (saved != null and std.mem.eql(u8, docks.name_of(slot), trimmed)) {
+                target = @intCast(slot);
+                break;
+            }
+            if (saved == null and !found_free) {
+                target = @intCast(slot);
+                found_free = true;
+            }
+        }
+        docks.saved[target] = app.dock;
+        docks.names[target] = .from(trimmed);
         app.dock_layouts_list();
     }
 
@@ -4080,7 +4110,10 @@ pub const App = struct {
     fn dock_layouts_list(app: *App) void {
         app.palette.layouts_saved = .empty;
         for (app.ui_state.docks.saved, 0..) |saved, slot| {
-            if (saved != null) app.palette.layouts_saved.set(slot);
+            if (saved != null) {
+                app.palette.layouts_saved.set(slot);
+                app.palette.set_layout_name(slot, app.ui_state.docks.name_of(slot));
+            }
         }
     }
 
