@@ -3504,6 +3504,8 @@ pub const App = struct {
     /// with no rows, names why (src/gui/app_layout.odin:960-963).
     fn draw_worker(app: *App, ctx: *Context, tab: u32, center: Center) Error!void {
         if (!app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
+        // Back closes an unpinned tab: the rest of this frame must not read its index.
+        if (app.workers.active != tab) return;
         if (center.timeline_lines > 0) {
             var buffer: [worker_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
             const shown = app.worker_shown(tab);
@@ -3530,6 +3532,7 @@ pub const App = struct {
             );
         }
         if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
+        if (app.workers.active != tab) return;
         try app.draw_worker_plan_popup(ctx, tab);
     }
 
