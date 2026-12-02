@@ -155,6 +155,13 @@ local LICENSES = {
   { name = "molokai", repo = "licenses/molokai-LICENSE", into = { TUI, GUI } },
   { name = "spaceduck", repo = "licenses/spaceduck-LICENSE", into = { TUI, GUI } },
   { name = "twilight", repo = "licenses/twilight-LICENSE", into = { TUI, GUI } },
+  -- fff, the file search library beside ymir-server (build.zig fff_library): MIT. The npm
+  -- package of each target holds only the library and package.json ("license": "MIT"); the
+  -- copy is the fff repository's LICENSE. `beside`: the release ships it as libfff_c-LICENSE
+  -- next to the library (with --no-fff, not at all), not in licenses/.
+  { name = "fff", repo = "licenses/fff-LICENSE", into = { SERVER }, beside = true,
+    covers = { "fff_darwin_arm64", "fff_darwin_x64", "fff_linux_x64_gnu", "fff_linux_arm64_gnu",
+      "fff_linux_x64_musl", "fff_linux_arm64_musl", "fff_win32_x64", "fff_win32_arm64" } },
 }
 
 -- The dependencies that no binary links, each with the reason. Every dependency of build.zig.zon,
@@ -424,7 +431,9 @@ if not windows or opts.gui then
 end
 if not opts["no-fff"] then
   add(fff_name, opts.fff or env.get("YMIR_FFF_LIB"), "needs")
-  add("libfff_c-LICENSE", path.join("licenses", "fff-LICENSE"), "repo")
+  for _, licence in ipairs(LICENSES) do
+    if licence.beside then add("libfff_c-LICENSE", licence.repo, "repo") end
+  end
 end
 add("LICENSE", "LICENSE", "repo")
 add("THIRD_PARTY.md", "THIRD_PARTY.md", "repo")
@@ -447,7 +456,7 @@ for _, licence in ipairs(LICENSES) do
       fail(licence.name .. ": " .. missing)
     end
   end
-  if src and shipped(licence) then
+  if src and shipped(licence) and not licence.beside then
     add(path.join("licenses", licence.name .. "-LICENSE" .. path.ext(src)), src, "repo")
   elseif licence.repo and not fs.exists(licence.repo) then
     fail(licence.name .. ": " .. licence.repo .. " is missing")
