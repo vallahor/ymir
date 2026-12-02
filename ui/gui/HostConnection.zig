@@ -518,10 +518,10 @@ fn answer_late(io: Io, peer: Io.net.Stream, delay_ms: u32) !void {
     try writer.interface.writeAll(reply);
 }
 
-// no reference test: `git grep -n -i 'REPLY_DEADLINE' a0301b53d -- 'src/*_test.odin'` finds
-// none. The reference waits up to REPLY_DEADLINE (30 s) for each reply of its first attach
+// The reference waits up to REPLY_DEADLINE (30 s) for each reply of its first attach
 // (src/host_conn/host_conn_unix.odin:23 and :203); the Windows host answers settings/read in
 // 180 to 370 ms, because its trust check starts `git rev-parse`.
+// no reference test: `git grep -n -i 'REPLY_DEADLINE' a0301b53d -- 'src/*_test.odin'` (none).
 test "host connection: the first attach waits for a project settings reply of 400 ms" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
