@@ -5488,6 +5488,14 @@ pub const App = struct {
                 ctx.refresh(@src());
                 continue;
             }
+            // The context popover closes before a queue edit or a stop: one Esc, one thing
+            // (src/gui/app_center.odin:279).
+            if (app.status.context_open) {
+                ctx.handle(event, @src());
+                app.status.context_open = false;
+                ctx.refresh(@src());
+                continue;
+            }
             // A queue edit ends first, whatever has the focus: a click in the timeline during the
             // edit must not make Esc stop the run (src/gui/app_center.odin:272).
             if (app.composer.editing != .none) {
