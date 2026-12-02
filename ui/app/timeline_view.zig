@@ -128,6 +128,8 @@ fn notice_indent(pixel_scale: f32) f32 {
 /// Logical px of the sideways bar's track and of its thumb (src/gui/app_hscroll.odin:9-10).
 const HBAR_H: f32 = 12;
 const HBAR_THUMB: f32 = 6;
+/// Logical px that one notch of the sideways wheel moves a block (src/gui/app_input.odin:10).
+const WHEEL_PX: f32 = 40;
 
 /// How far the user scrolled a tall output up from its end, in lines; `hidden`: the lines
 /// above the shown ones at the end.
@@ -235,6 +237,9 @@ pub const Line = struct {
     cell_width: f32 = 0,
     /// Source offset of the opening fence or the table header.
     block_start: u32 = 0,
+    /// The last line of an unwrapped code block or output wider than its view: the block
+    /// keeps room for its sideways bar under it (`mark_sideways_room`).
+    hbar: bool = false,
     rich: union(enum) {
         none,
         block: struct { info: rich_block.Info, index: u8 },
@@ -429,6 +434,8 @@ pub const View = struct {
     shift: u32 = 0,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
     shift_remainder: f32 = 0,
+    /// The x of the pointer in a held sideways bar thumb, from the thumb's left edge.
+    hbar_grab: f32 = 0,
     /// The folds of the turn cards that the user changed, by `turn_card.key`.
     card_folds: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     open_diff_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
@@ -1354,6 +1361,7 @@ pub const View = struct {
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
+        if (layout.pixel_scale > 0) view.mark_sideways_room(timeline, start, layout);
         var entry = fresh_key;
         entry.rich_hash = view.rows.items[index].rich_hash;
         entry.user_cut = view.rows.items[index].user_cut;
@@ -1642,6 +1650,49 @@ pub const View = struct {
             return;
         }
         try view.add_output(gpa, row, layout);
+    }
+
+    /// Marks the last line of each unwrapped code block and output from line `first` that is
+    /// wider than its view, as the draw measures them (`draw_fence`, `output_sideways`).
+    /// reference: src/gui/app_markdown.odin:567 and src/gui/app_tools.odin:715
+    fn mark_sideways_room(
+        view: *View,
+        timeline: *const Timeline,
+        first: u32,
+        layout: Layout,
+    ) void {
+        const view_w = layout.width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
+        const measure = layout.measure;
+        const cell_w = measure.function(measure.renderer, .mono, " ").width;
+        const lines = view.cached.items[first..];
+        var i: usize = 0;
+        while (i < lines.len) {
+            const head = lines[i];
+            if (head.kind != .code and head.kind != .output) {
+                i += 1;
+                continue;
+            }
+            const row = timeline.row(head.row);
+            const wraps = if (head.kind == .code)
+                view.fence_wraps(.{ .row = head.row, .start = head.block_start }, layout.wrap_lines)
+            else
+                view.out_wraps(head.row, layout.wrap_lines);
+            var widest: f32 = 0;
+            var j = i;
+            while (j < lines.len) : (j += 1) {
+                const line = lines[j];
+                if (line.kind != head.kind or line.row != head.row) break;
+                if (line.block_start != head.block_start or line.input != head.input) break;
+                const part = clip(view_part_of(view, line, row));
+                const width = if (line.kind == .code)
+                    @as(f32, @floatFromInt(markdown.tab_fwd(part, part.len))) * cell_w
+                else
+                    mono_width(measure, part);
+                widest = @max(widest, width);
+            }
+            if (!wraps and widest > view_w) lines[j - 1].hbar = true;
+            i = j;
+        }
     }
 
     /// The 'Output' section of script `row`: its title, and while it is open its output
@@ -2890,7 +2941,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
                     4 * scale;
                 b.body += rich.FENCE_PAD_Y * scale;
             }
-            if (last_out) b.after += rich.FENCE_PAD_Y * scale;
+            if (last_out) b.after += rich.FENCE_PAD_Y * scale + hbar_room(line, scale);
         },
         .output_bar => {
             b.before = 4 * scale;
@@ -2927,7 +2978,10 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             }
         }
         if ((line.kind == .code or line.kind == .language) and
-            (last or next.?.kind != .code)) b.after += rich.FENCE_PAD_Y * scale;
+            (last or next.?.kind != .code))
+        {
+            b.after += rich.FENCE_PAD_Y * scale + hbar_room(line, scale);
+        }
         // An input fence ends a tool row, not a message: no message footer under it.
         if (last and !line.input) {
             b.after += s.reply;
@@ -4021,7 +4075,9 @@ fn draw_fence(
         .width = .{ .fixed = width },
         .clip_x = true,
     });
-    const hovered = if (ctx.target_of(card)) |target| ctx.hovered(target) else false;
+    const card_target = ctx.target_of(card);
+    const hovered = if (card_target) |target| ctx.hovered(target) else false;
+    const bar_id = try ctx.make_id(@src(), .none);
     var scroll: markdown.CodeScroll = .{ .view_width = view_w };
     if (!wrapped) {
         var widest: f32 = 0;
@@ -4040,10 +4096,10 @@ fn draw_fence(
         gop.value_ptr.content_width = widest;
         gop.value_ptr.clamp_offset(gop.value_ptr.offset);
         if (hovered and sideways.* != 0) {
-            const step_px = sideways.* * cell_w * @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS));
-            if (gop.value_ptr.wheel(step_px)) ctx.refresh(@src());
+            if (gop.value_ptr.wheel(sideways.* * WHEEL_PX * scale)) ctx.refresh(@src());
             sideways.* = 0;
         }
+        if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, gop.value_ptr);
         scroll = gop.value_ptr.*;
     }
     var i = first;
@@ -4190,12 +4246,25 @@ fn draw_fence(
         ymui.row_end(ctx);
     }
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
+    if (card_target) |target| {
+        if (!wrapped) try draw_sideways_bar(ctx, bar_id, "code_hbar", target.box, hovered, scroll);
+    }
     ymui.column_end(ctx);
     return i - 1;
 }
 
+/// The gap under the last line of a code block or output, inside its card: the pad, and
+/// the room for its sideways bar.
 fn fence_bottom(view: *const View, ctx: *const Context, index: u32) f32 {
-    return @min(band(view, ctx, index).after, rich.FENCE_PAD_Y * rich_scale(ctx));
+    const scale = rich_scale(ctx);
+    const room = hbar_room(view.line_at(index), scale);
+    return @min(band(view, ctx, index).after, rich.FENCE_PAD_Y * scale + room);
+}
+
+/// The room under `line` for its block's sideways bar.
+/// reference: src/gui/app_markdown.odin:567 and src/gui/app_tools.odin:715
+fn hbar_room(line: Line, scale: f32) f32 {
+    return if (line.hbar) HBAR_H * scale else 0;
 }
 
 /// Draw a tool's output lines inside one rounded card with inner padding matching the code block
@@ -4231,10 +4300,12 @@ fn draw_output_box(
     });
     if (first_out) try vertical_gap(ctx, @src(), first, pad_y);
     const revision = timeline.row_revision(row.index);
-    const card_box: ?ymui.metrics.Rect = if (ctx.target_of(card)) |target|
+    const card_target = ctx.target_of(card);
+    const card_box: ?ymui.metrics.Rect = if (card_target) |target|
         (if (ctx.hovered(target)) target.box else null)
     else
         null;
+    const bar_id = try ctx.make_id(@src(), .none);
     const vertical: ?OutputScroll = if (view.tool_out_full(row.index))
         null
     else if (view.output_scrolls.get(row.index)) |scroll|
@@ -4250,11 +4321,10 @@ fn draw_output_box(
     }, draw_options.wrap_lines);
     if (sideways_scroll) |scroll| {
         if (card_box != null and sideways.* != 0) {
-            const cell_w = ctx.text_advance(.mono, " ");
-            const step_px = sideways.* * cell_w * @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS));
-            if (scroll.wheel(step_px)) ctx.refresh(@src());
+            if (scroll.wheel(sideways.* * WHEEL_PX * scale)) ctx.refresh(@src());
             sideways.* = 0;
         }
+        if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, scroll);
     }
     const offset: f32 = if (sideways_scroll) |scroll| scroll.offset else 0;
     var i = first;
@@ -4294,8 +4364,11 @@ fn draw_output_box(
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_box) |box| {
         if (vertical) |scroll| try output_vertical_bar(ctx, box, scroll, scale);
+    }
+    if (card_target) |target| {
         if (sideways_scroll) |scroll| {
-            if (scroll.needs_scrollbar()) try output_sideways_bar(ctx, box, scroll.*, scale);
+            const shown = card_box != null;
+            try draw_sideways_bar(ctx, bar_id, "output_hbar", target.box, shown, scroll.*);
         }
     }
     ymui.column_end(ctx);
@@ -4351,36 +4424,128 @@ fn output_vertical_bar(
         .y = 4 * scale + (track - thumb) * ratio,
         .width = 4 * scale,
         .height = thumb,
-    });
+    }, .focus);
 }
 
-/// The thin bar at the bottom of a hovered output `box` wider than its view.
-/// reference: src/gui/app_hscroll.odin:16-43 (`hscroll_bar`), app_tools.odin:824-828
-fn output_sideways_bar(
+/// The track and the thumb of the sideways bar at the bottom of a block `box`, in the box.
+/// reference: src/gui/app_hscroll.odin:20-24
+const SidewaysTrack = struct {
+    x: f32,
+    width: f32,
+    thumb: f32,
+
+    fn of(ctx: *const Context, box: ymui.metrics.Rect, scroll: markdown.CodeScroll) SidewaysTrack {
+        const scale = rich_scale(ctx);
+        const width = box.width - 16 * scale;
+        return .{
+            .x = 4 * scale,
+            .width = width,
+            .thumb = @max(width * scroll.view_width / scroll.content_width, 32 * scale),
+        };
+    }
+
+    /// The x of the thumb's left edge for `scroll`'s offset.
+    fn thumb_x(track: SidewaysTrack, scroll: markdown.CodeScroll) f32 {
+        const ratio = std.math.clamp(scroll.offset / scroll.max_offset(), 0, 1);
+        return track.x + (track.width - track.thumb) * ratio;
+    }
+};
+
+/// A press on the thumb `id` of a block's sideways bar takes it; a drag then moves `scroll`
+/// in 0 ..= its room until the release. `box`: the block's card in the last layout.
+/// reference: src/gui/app_hscroll.odin:25-37 (`hscroll_bar`)
+fn drag_sideways_bar(
+    view: *View,
     ctx: *Context,
+    id: ymui.Id,
     box: ymui.metrics.Rect,
-    scroll: markdown.CodeScroll,
-    scale: f32,
-) Error!void {
-    assert(scroll.needs_scrollbar());
-    const track_x = 4 * scale;
-    const track_w = box.width - 16 * scale;
-    const thumb = @max(track_w * scroll.view_width / scroll.content_width, 32 * scale);
-    const ratio = std.math.clamp(scroll.offset / scroll.max_offset(), 0, 1);
-    try output_bar_thumb(ctx, "output_hbar", .{
-        .x = track_x + (track_w - thumb) * ratio,
-        .y = box.height - HBAR_H * scale + (HBAR_H - HBAR_THUMB) / 2 * scale,
-        .width = thumb,
-        .height = HBAR_THUMB * scale,
-    });
+    scroll: *markdown.CodeScroll,
+) void {
+    // A press on the bar starts no selection.
+    view.selection.add_skip(id);
+    if (!scroll.needs_scrollbar()) return;
+    const target = ctx.target_of(id) orelse return;
+    const track = SidewaysTrack.of(ctx, box, scroll.*);
+    const events = ctx.frame_events();
+    assert(events.len <= ctx.options.events_max);
+    for (events) |*event| {
+        if (ctx.match(event, target, @src()) != .yes) continue;
+        const x = switch (event.data) {
+            .mouse => |mouse| mouse: {
+                if (mouse.button != .left) continue;
+                switch (mouse.action) {
+                    .press => {
+                        ctx.capture_set(id);
+                        view.hbar_grab = mouse.position.x - target.box.x;
+                    },
+                    .release => {
+                        if (ctx.capture != id) continue;
+                        ctx.capture_release(id);
+                    },
+                }
+                break :mouse mouse.position.x;
+            },
+            .motion => |motion| if (ctx.capture == id) motion.position.x else continue,
+            else => continue,
+        };
+        ctx.handle(event, @src());
+        const thumb_x = x - view.hbar_grab - box.x;
+        const travel = @max(track.width - track.thumb, 1);
+        scroll.clamp_offset((thumb_x - track.x) / travel * scroll.max_offset());
+        ctx.refresh(@src());
+    }
 }
 
-/// A thumb in `THEME.border_focus` at `place` inside the output box, over its lines.
-fn output_bar_thumb(ctx: *Context, tag: []const u8, place: ymui.metrics.Rect) Error!void {
+/// The sideways bar of a block `box` wider than its view, shown while the block is hovered
+/// (`shown`) or its thumb held: the thumb `id` takes the presses on the bar's height, and
+/// is lit while held or hovered.
+/// reference: src/gui/app_hscroll.odin:16-43 (`hscroll_bar`), app_markdown.odin:1048-1054,
+/// app_tools.odin:824-828
+fn draw_sideways_bar(
+    ctx: *Context,
+    id: ymui.Id,
+    tag: []const u8,
+    box: ymui.metrics.Rect,
+    shown: bool,
+    scroll: markdown.CodeScroll,
+) Error!void {
+    if (!scroll.needs_scrollbar()) return;
+    const held = ctx.capture == id;
+    if (!held and !shown) return;
+    const scale = rich_scale(ctx);
+    const track = SidewaysTrack.of(ctx, box, scroll);
+    const x = track.thumb_x(scroll);
+    const lit = held or if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
+    var grab = ymui.element.box_declaration(ctx, .{
+        .width = .{ .fixed = track.thumb },
+        .height = .{ .fixed = HBAR_H * scale },
+    });
+    grab.floating = .{
+        .attach_to = .parent,
+        .clip_to = .attached_parent,
+        .offset = .{ .x = x, .y = box.height - HBAR_H * scale },
+    };
+    try ctx.open(id, grab, .{ .tag = try ctx.add_tag(id, tag) });
+    ctx.close();
+    try output_bar_thumb(ctx, "hbar_thumb", .{
+        .x = x,
+        .y = box.height - HBAR_H * scale + (HBAR_H - HBAR_THUMB) / 2 * scale,
+        .width = track.thumb,
+        .height = HBAR_THUMB * scale,
+    }, if (lit) .text else .focus);
+}
+
+/// A thumb in `color` at `place` inside the output box, over its lines.
+fn output_bar_thumb(
+    ctx: *Context,
+    tag: []const u8,
+    place: ymui.metrics.Rect,
+    color: ColorToken,
+) Error!void {
     var declaration = ymui.element.box_declaration(ctx, .{
         .width = .{ .fixed = place.width },
         .height = .{ .fixed = place.height },
-        .fill = .focus,
+        .fill = color,
         .radius = .pill,
     });
     declaration.floating = .{
@@ -4390,7 +4555,7 @@ fn output_bar_thumb(ctx: *Context, tag: []const u8, place: ymui.metrics.Rect) Er
         .pointer_capture_mode = .passthrough,
     };
     const id = try ctx.make_id(@src(), .{ .number = tag.len });
-    try ctx.open(id, declaration, .{ .color = .focus, .tag = try ctx.add_tag(id, tag) });
+    try ctx.open(id, declaration, .{ .color = color, .tag = try ctx.add_tag(id, tag) });
     ctx.close();
 }
 
@@ -7006,6 +7171,17 @@ fn output_link(
 }
 
 /// The advance of a code label's text: a tab is `TAB_COLUMNS` spaces (`code_label`).
+/// `mono_x` with the layout's measure.
+fn mono_width(measure: MeasureText, text: []const u8) f32 {
+    var x: f32 = 0;
+    var parts = std.mem.splitScalar(u8, text, '\t');
+    while (parts.next()) |run| {
+        if (run.len > 0) x += measure.function(measure.renderer, .mono, run).width;
+    }
+    const tabs: f32 = @floatFromInt(std.mem.count(u8, text, "\t") * rich.TAB_COLUMNS);
+    return x + tabs * measure.function(measure.renderer, .mono, " ").width;
+}
+
 fn mono_x(ctx: *Context, text: []const u8) f32 {
     var x: f32 = 0;
     var parts = std.mem.splitScalar(u8, text, '\t');
