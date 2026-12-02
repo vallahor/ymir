@@ -459,6 +459,9 @@ pub const DiffView = struct {
     jump: ?u32 = null,
     launcher: Launcher = .closed,
     worker_menu_owner: ymui.Id = .none,
+    /// The tabs that drag a panel to another dock place: Main (the chat) and the panel tab.
+    dock_main: ymui.Id = .none,
+    dock_views: ymui.Id = .none,
     files: [FILES_MAX]File = undefined,
     count: u32 = 0,
     paths: [PATH_BYTES_MAX]u8 = undefined,
@@ -1034,11 +1037,9 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
     // Dispatch the close first so its events do not also select the tab.
     if (closed) return .close;
     if (hit.target) |target| {
-        const selected = if (tab.worker)
-            ymui.drag.source(ctx, @src(), target, .tab, .horizontal)
-        else
-            ymui.element.clicked(ctx, @src(), target);
-        if (selected) return .select;
+        // Main drags the chat panel anywhere; a worker tab moves along its strip.
+        const axis: ymui.drag.Axis = if (tab.worker) .horizontal else .both;
+        if (ymui.drag.source(ctx, @src(), target, .tab, axis)) return .select;
     }
     return .none;
 }
@@ -1088,8 +1089,9 @@ pub fn main_strip(
 ) Error!bool {
     try strip_begin(ctx, sizes, "center_tabs");
     const active = app.active_worker_tab();
+    view.dock_main = try ctx.make_id(@src(), .none);
     const main = try center_tab(view, ctx, sizes, .{
-        .id = try ctx.make_id(@src(), .none),
+        .id = view.dock_main,
         .tag = "main_tab",
         .label = "Main",
         .active = active == null,
@@ -1253,15 +1255,17 @@ pub fn panel_strip(
         try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
         ymui.row_end(ctx);
     }
-    if (terminals) |tabs| {
-        if (tabs.selected != null and action != .close) {
-            if (ctx.target_of(base)) |target| {
-                if (ymui.element.clicked(ctx, @src(), target)) {
-                    tabs.selected = null;
-                    ctx.refresh(@src());
-                }
-            }
+    // The panel tab drags the views panel; a click on it leaves a terminal for the surface.
+    view.dock_views = base;
+    if (ctx.target_of(base)) |target| {
+        if (ymui.drag.source(ctx, @src(), target, .tab, .both) and action != .close) {
+            if (terminals) |tabs| if (tabs.selected != null) {
+                tabs.selected = null;
+                ctx.refresh(@src());
+            };
         }
+    }
+    if (terminals) |tabs| {
         const tab_action = try terminal_tabs(ctx, sizes, tabs);
         if (action == .none) action = tab_action;
     }
