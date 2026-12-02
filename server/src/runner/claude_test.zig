@@ -18,6 +18,7 @@ const Host = @import("../plugin/host.zig");
 const PolicyGate = @import("../policy/gate.zig");
 const policy_layers = @import("../policy/layers.zig");
 const workers_db = @import("../workers/db.zig");
+const BackendDriver = @import("backend_driver.zig");
 
 const SKIP = builtin.os.tag == .windows;
 const STEPS_MAX = 4000;
@@ -1099,6 +1100,39 @@ test "runner claude: crash warnings: each steer the ended child did not answer g
         "\"status_line\":\"Claude Code ended before it read",
     ));
     try testing.expectEqual(@as(usize, 1), count(lines, "{\"status\":\"interrupted\""));
+}
+
+// reference: src/agent/claude.odin:204 (a0301b53d): the init line only sets the session id and
+// the model; Claude Code prints it after the first user line, so the prompt cannot wait for it.
+test "runner claude: driver sends the first prompt before the init line" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var driver = BackendDriver.init(testing.allocator, testing.io, fixture.clock.clock(), .{
+        .product = .@"claude-code",
+        .cwd = fixture.root,
+        .home = fixture.root,
+        .ymir_home = fixture.root,
+        .runner_env = &fixture.env,
+        .path_override = fixture.exe,
+    });
+    defer driver.deinit();
+    try driver.open();
+    const agent = driver.agent();
+    try agent.prompt(.{ .text = "hi" });
+    try testing.expectEqualStrings(
+        "fake claude: hi",
+        try agent_rest(agent, arena_state.allocator()),
+    );
+    // The second turn gets a second init line: it changes no state.
+    try agent.prompt(.{ .text = "again" });
+    try testing.expectEqualStrings(
+        "fake claude: again",
+        try agent_rest(agent, arena_state.allocator()),
+    );
 }
 
 test "runner claude: answered steers: a steer whose result came keeps no warning" {
