@@ -1316,6 +1316,8 @@ test "prompt footer: an unset model opens the picker" {
     }
 }
 
+// no reference test: git grep -n 'proc(t' a0301b53d -- 'src/gui/*statusrow*test*'
+// 'src/gui/*attach*test*' 'src/gui/*composer*test*' finds no footer chip test
 test "status row and prompt footer: chips open their lists; send and stop use the session" {
     var screen: Screen = .{};
     try screen.init(cells);

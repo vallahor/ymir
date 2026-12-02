@@ -138,6 +138,7 @@ const Screen = struct {
     }
 };
 
+// reference: src/gui/app_layout.odin:176 (settings_open: settings_layout replaces center_layout)
 test "settings window: gear replaces the center column and keeps each region inside the window" {
     var s: Screen = undefined;
     try s.init();
@@ -356,6 +357,7 @@ test "settings window: a select pads its value 8 px and ends with a chevron 6 px
     try testing.expect(outlined);
 }
 
+// reference: src/gui/app_settings_test.odin:17 (test_settings_index_rows_exist)
 test "settings window: search lands on security and worker fields in their actual pages" {
     var s: Screen = undefined;
     try s.init();
@@ -567,6 +569,7 @@ test "settings window: Tab visits search then the first page and Shift Tab retur
     try testing.expectEqual(s.ctx.find_tag("settings_search_input").?, s.ctx.focus);
 }
 
+// reference: src/gui/app_settings_nav.odin:222 (settings_search over pages, sections and rows)
 test "settings window: search matches page section and field titles without opening the editor" {
     var s: Screen = undefined;
     try s.init();

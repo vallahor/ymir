@@ -662,6 +662,7 @@ test "slash menu: empty query lists builtins once in command order then session 
     }
 }
 
+// reference: src/trigger/trigger_test.odin:55 (test_detect_commands)
 test "slash menu: the word after / at the start of the text, with no space" {
     try testing.expectEqualStrings("", slash_word("/", TRIGGERS_DEFAULT).?);
     try testing.expectEqualStrings("comp", slash_word("/comp", TRIGGERS_DEFAULT).?);
@@ -733,6 +734,7 @@ test "slash menu: accepting a $ skill puts it first and drops the token" {
     }
 }
 
+// reference: src/trigger/trigger_test.odin:235 (test_menu_state_helpers: same_token)
 test "slash menu: a query change resets selection but keeps dismissal until the token ends" {
     var menu: SlashMenu = .{};
     try testing.expect(menu.follow("/co", 3));

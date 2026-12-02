@@ -1959,6 +1959,7 @@ test "app Diff gap shows its unmodified line count at the code column" {
 
 // The fixture is two recorded parts: a hunk gap now shows its line count
 // (src/gui/app_diff.odin:1073), and only the border between two parts keeps gap 0.
+// reference: src/gui/app_diff.odin:1072 (the gap row's label)
 test "app Diff gap centers three dots above the bottom border in each theme" {
     var app: App = undefined;
     try frame_app(&app);
