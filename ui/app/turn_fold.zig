@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
+const replies = @import("turn_fold_replies.zig");
 
 const timeline_file = ymir_client.timeline;
 const Timeline = timeline_file.Timeline;
@@ -14,6 +15,8 @@ const assert = std.debug.assert;
 pub const ROWS_MAX: u32 = timeline_file.ROWS_MAX;
 /// Maximum formatted bytes for `format_duration`.
 pub const DURATION_BYTES_MAX: usize = 32;
+/// Maximum entries inspected by the reply retention selector per turn segment.
+pub const SEGMENT_ENTRIES_MAX: usize = 1024;
 
 /// First and last message timestamp (ms since epoch) of a turn; 0 means unknown.
 pub const TurnTime = struct {
@@ -29,6 +32,8 @@ pub const Fold = struct {
     head: bool = false,
     /// On a head row: true when the fold is closed.
     folded: bool = false,
+    /// True on the last settled blank assistant message when a turn has no real reply.
+    empty_response: bool = false,
     /// 1-based turn index; 0 means before the first prompt.
     turn: u32 = 0,
     /// On a head row: turn duration in milliseconds (0 when unknown).
@@ -206,6 +211,78 @@ fn trim_ws(text: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \t\r\n");
 }
 
+fn is_answered_ask_tool(row: RowView) bool {
+    return row.kind == .tool_call and row.detail == .tool and
+        row.detail.tool.verb == .ask_user and row.state == .completed;
+}
+
+fn is_settled_blank_reply(row: RowView) bool {
+    return row.kind == .agent_message and row.state == .completed and
+        trim_ws(row.body).len == 0 and row.extra.len == 0;
+}
+
+fn collect_entries(
+    timeline: *const Timeline,
+    first: u32,
+    end: u32,
+    buf: *[SEGMENT_ENTRIES_MAX]replies.Entry,
+) []const replies.Entry {
+    var len: usize = 0;
+    // Keep the tail of a very long segment so recent anchors and the sign-off stay in range.
+    const span = end - (first + 1);
+    const start: u32 = if (span > SEGMENT_ENTRIES_MAX / 2)
+        end - @as(u32, SEGMENT_ENTRIES_MAX / 2)
+    else
+        first + 1;
+    var i: u32 = start;
+    while (i < end and len < SEGMENT_ENTRIES_MAX) : (i += 1) {
+        const row = timeline.row(i);
+        switch (row.kind) {
+            .agent_message => {
+                if (trim_ws(row.body).len == 0) continue;
+                buf[len] = .{ .assistant = .{ .id = i, .text = row.body, .phase = .none } };
+                len += 1;
+            },
+            .user_message => {
+                buf[len] = if (row.steer) .steer else .other;
+                len += 1;
+            },
+            .request => {
+                if (row.detail == .request and row.detail.request.answer != .open) {
+                    buf[len] = switch (row.detail.request.kind) {
+                        .select, .confirm, .input, .editor => .question_answer,
+                        .tool, .command, .file_change => .interactive_pause,
+                    };
+                } else {
+                    buf[len] = .other;
+                }
+                len += 1;
+            },
+            .tool_call => {
+                buf[len] = .{ .tool = .{ .name = row.title } };
+                len += 1;
+                if (is_answered_ask_tool(row) and len < SEGMENT_ENTRIES_MAX) {
+                    buf[len] = .question_answer;
+                    len += 1;
+                }
+            },
+            .command, .file_change, .worker => {
+                buf[len] = .{ .tool = .{ .name = row.title } };
+                len += 1;
+            },
+            .reasoning => {
+                buf[len] = .reasoning;
+                len += 1;
+            },
+            .notice, .mail, .compaction, .reference, .@"x-ymir/custom" => {
+                buf[len] = .other;
+                len += 1;
+            },
+        }
+    }
+    return buf[0..len];
+}
+
 fn fold_segment(
     timeline: *const Timeline,
     out: []Fold,
@@ -224,7 +301,30 @@ fn fold_segment(
             break;
         }
     }
-    const final = final_idx orelse return;
+    const final = final_idx orelse {
+        var last_blank: ?u32 = null;
+        var j: u32 = first + 1;
+        while (j < end) : (j += 1) {
+            if (is_settled_blank_reply(timeline.row(j))) last_blank = j;
+        }
+        if (last_blank) |blank_idx| {
+            j = first + 1;
+            while (j < blank_idx) : (j += 1) {
+                if (is_settled_blank_reply(timeline.row(j))) out[j].hidden = true;
+            }
+            out[blank_idx].empty_response = true;
+        }
+        return;
+    };
+
+    // Drop any settled blank assistant replies after the real final reply.
+    var trailing: u32 = final + 1;
+    while (trailing < end) : (trailing += 1) {
+        if (is_settled_blank_reply(timeline.row(trailing))) {
+            out[trailing].hidden = true;
+        }
+    }
+
     var has_work = false;
     var failed: u32 = 0;
     var i: u32 = first + 1;
@@ -246,10 +346,16 @@ fn fold_segment(
     out[final].failed = failed;
     if (open) return;
 
+    var entries_buf: [SEGMENT_ENTRIES_MAX]replies.Entry = undefined;
+    const entries = collect_entries(timeline, first, final + 1, &entries_buf);
+    const retained = replies.select_retained(entries);
+
     i = first + 1;
     while (i < final) : (i += 1) {
         const row = timeline.row(i);
-        if (is_work_item(row) or row.kind == .agent_message) {
+        if (row.kind == .agent_message) {
+            if (!retained.isSet(i)) out[i].hidden = true;
+        } else if (is_work_item(row) and !is_answered_ask_tool(row)) {
             out[i].hidden = true;
         }
     }
@@ -449,3 +555,153 @@ test "turn_fold: status marker with no following assistant is not a boundary" {
     try testing.expectEqual(@as(u32, 0), f[4].first);
     try testing.expect(!f[5].hidden and !f[5].head);
 }
+
+// reference: turn fold rule apps/web/src/components/chat/MessagesTimeline.logic.test.ts:3146
+// no reference test: user-approved difference from a0301b53d (turn fold rule)
+test "turn_fold: drops settled blank reply when turn has real reply, keeps empty-only" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tl: Timeline = .init(testing.allocator);
+    defer tl.deinit();
+    try load_snapshot(
+        &tl,
+        arena,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Audit PRs"}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"bash"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Found two duplicate PRs."}},
+        \\{"id":"a2","kind":"agent_message","status":"completed","data":{"text":"   "}}
+        ,
+    );
+    var open: OpenSet = .empty;
+    var f: [4]Fold = undefined;
+    compute(&tl, false, true, &open, &f);
+    try testing.expect(!f[0].hidden);
+    try testing.expect(f[1].hidden);
+    try testing.expect(f[2].head and !f[2].hidden);
+    try testing.expect(f[3].hidden and !f[3].empty_response);
+
+    try load_snapshot(
+        &tl,
+        arena,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Audit PRs"}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"bash"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":""}}
+        ,
+    );
+    var f2: [3]Fold = undefined;
+    compute(&tl, false, true, &open, &f2);
+    try testing.expect(!f2[2].hidden and f2[2].empty_response);
+}
+
+// reference: turn fold rule apps/web/src/components/chat/MessagesTimeline.logic.test.ts:3164
+// no reference test: user-approved difference from a0301b53d (turn fold rule)
+test "turn_fold: keeps answer before sign-off separated only by housekeeping tools" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tl: Timeline = .init(testing.allocator);
+    defer tl.deinit();
+    try load_snapshot(
+        &tl,
+        arena,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Ship the PR"}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"edit"}},
+        ++ "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\",\"data\":{\"text\":\"" ++
+        "Closed #25391, #24213, and #16016 as fixed, plus #16252 since it no longer occurs, " ++
+        "each with a reason comment; #25623 was already closed, and #25632 is now updated " ++
+        "with main merged in at 0a511f7.\"}}," ++
+        \\{"id":"w2","kind":"tool_call","status":"completed","data":{"tool":"ymir_wait"}},
+        \\{"id":"a2","kind":"agent_message","status":"completed","data":{"text":"Watching #25632."}}
+        ,
+    );
+    var open: OpenSet = .empty;
+    var f: [5]Fold = undefined;
+    compute(&tl, false, true, &open, &f);
+    try testing.expect(f[1].hidden);
+    try testing.expect(!f[2].hidden);
+    try testing.expect(f[3].hidden);
+    try testing.expect(f[4].head and !f[4].hidden);
+}
+
+// reference: turn fold rule apps/web/src/components/chat/MessagesTimeline.logic.test.ts:3181
+// no reference test: user-approved difference from a0301b53d (turn fold rule)
+test "turn_fold: counts worker, msg, and plan tools as real work blocking sign-off retention" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plan =
+        "Round 2 scope covers the fold guard in client-runtime, the web and mobile timeline " ++
+        "mappers, and the ACP closing-segment narration filter. Both reviewers get the same " ++
+        "brief before we open the pull request.";
+    const work_items = [_][]const u8{
+        \\{"id":"w1","kind":"worker","status":"completed","data":{"text":"subagent"}}
+        ,
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"ymir_msg"}}
+        ,
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"ymir_plan"}}
+        ,
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"bash"}}
+        ,
+    };
+    var open: OpenSet = .empty;
+    for (work_items) |work| {
+        var tl: Timeline = .init(testing.allocator);
+        defer tl.deinit();
+        const json = try std.fmt.allocPrint(
+            arena,
+            \\{{"id":"u1","kind":"user_message","status":"completed","data":{{"text":"Review"}}}},
+            \\{{"id":"a1","kind":"agent_message","status":"completed","data":{{"text":"{s}"}}}},
+            \\{s},
+            \\{{"id":"a2","kind":"agent_message","status":"completed","data":{{"text":"Approved."}}}}
+        ,
+            .{ plan, work },
+        );
+        try load_snapshot(&tl, arena, json);
+        var f: [4]Fold = undefined;
+        compute(&tl, false, true, &open, &f);
+        try testing.expect(f[1].hidden);
+        try testing.expect(f[3].head and !f[3].hidden);
+    }
+}
+
+// reference: turn fold rule packages/client-runtime/src/turnFoldReplies.test.ts:6
+// no reference test: user-approved difference from a0301b53d (turn fold rule)
+test "turn_fold: keeps reply before answered ask_user and before mid-turn steer" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tl: Timeline = .init(testing.allocator);
+    defer tl.deinit();
+    try load_snapshot(
+        &tl,
+        arena,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Start"}},
+        \\{"id":"a0","kind":"agent_message","status":"completed","data":{"text":"Checking."}},
+        \\{"id":"w0","kind":"tool_call","status":"completed","data":{"tool":"read"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"The pin icon is just the hover button on the highlighted row."}},
+        \\{"id":"q1","kind":"tool_call","status":"completed","data":{"tool":"ask_user"}},
+        \\{"id":"s1","kind":"user_message","status":"completed",
+        \\"data":{"text":"Go with option A","steer":true}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"edit"}},
+        \\{"id":"a2","kind":"agent_message","status":"completed","data":{"text":"Done."}}
+        ,
+    );
+    var open: OpenSet = .empty;
+    var f: [8]Fold = undefined;
+    compute(&tl, false, true, &open, &f);
+    try testing.expect(f[1].hidden);
+    try testing.expect(f[2].hidden);
+    try testing.expect(!f[3].hidden);
+    try testing.expect(!f[4].hidden);
+    try testing.expect(!f[5].hidden);
+    try testing.expect(f[6].hidden);
+    try testing.expect(f[7].head and !f[7].hidden);
+}
+
