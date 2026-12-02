@@ -704,6 +704,75 @@ test "dismiss workers: a background row's ended workers go by wall time, with no
     try T.expectEqual(1, s.app.listed_worker_count(1));
 }
 
+const NOW_MS: i64 = 1_800_000_000_000;
+const LEAD: client.wire.WorkerInfo = .{
+    .session = "lead",
+    .state = "running",
+    .parent_id = "sup:root",
+    .started_ms = NOW_MS - (2 * 60 + 5) * 60_000,
+    .diff_add = 12,
+    .diff_del = 3,
+    .diff_ready = true,
+};
+const SUB: client.wire.WorkerInfo = .{
+    .session = "sub",
+    .state = "running",
+    .parent_id = "lead",
+    .depth = 1,
+    .started_ms = NOW_MS - 7 * 60_000,
+};
+const SUB_DONE: client.wire.WorkerInfo = .{
+    .session = "sub_done",
+    .state = "done",
+    .parent_id = "lead",
+    .depth = 1,
+    .started_ms = NOW_MS - 5 * 3600_000,
+    .ended_ms = NOW_MS - 3 * 3600_000,
+    .diff_add = 4,
+    .diff_del = 1,
+    .diff_ready = true,
+};
+
+/// The worker rows of `owner`: the lead's elapsed time and counts, its running child's elapsed
+/// time, and its ended child's age and counts.
+fn expect_row_times(s: *const Screen, owner: u32) !void {
+    var tag: [32]u8 = undefined;
+    const lead = try std.mem.print(&tag, "child_{d}_0", .{owner});
+    _ = try s.text_box(lead, "2h 5m");
+    _ = try s.text_box(lead, "+12");
+    _ = try s.text_box(lead, "-3");
+    var tag_1: [32]u8 = undefined;
+    _ = try s.text_box(try std.mem.print(&tag_1, "child_{d}_1", .{owner}), "7m");
+    var tag_2: [32]u8 = undefined;
+    const ended = try std.mem.print(&tag_2, "child_{d}_2", .{owner});
+    _ = try s.text_box(ended, "3h");
+    _ = try s.text_box(ended, "+4");
+    _ = try s.text_box(ended, "-1");
+}
+
+// reference: src/gui/app_sidebar.odin:845-853 (draw_worker: a running worker shows
+//   elapsed_short(now - started), an ended one age_short(now - ended)) and :876 (worker_detail)
+test "sidebar worker rows: the open session's worker and nested children show time and counts" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.wall_ms = NOW_MS;
+    try s.load_workers(&.{ LEAD, SUB, SUB_DONE });
+    try expect_row_times(&s, 0);
+}
+
+// reference: src/gui/app_sidebar.odin:845-853 (draw_worker draws a background session's
+//   workers the same way)
+test "sidebar worker rows: a background session's worker and nested children show time" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.wall_ms = NOW_MS;
+    try s.app.side.background.append("other", &.{ LEAD, SUB, SUB_DONE });
+    try s.frame();
+    try expect_row_times(&s, 1);
+}
+
 test "worker tabs: the running roster adds tabs without taking focus or replacing a preview" {
     var s = try Screen.init();
     defer s.deinit();
