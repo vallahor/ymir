@@ -605,6 +605,16 @@ pub fn unread(state: *const State, path: []const u8, mtime_s: i64) bool {
     return mtime_s > visited;
 }
 
+/// The widest the timeline and composer column gets, in logical pixels
+/// (src/gui/app_state.odin:326, column_width).
+pub fn column_width(width: ChatWidth) f32 {
+    return switch (width) {
+        .comfortable => 736,
+        .wide => 1152,
+        .full => 1e6,
+    };
+}
+
 pub fn next_width(width: ChatWidth) ChatWidth {
     const values = std.enums.values(ChatWidth);
     return values[(@backingInt(width) + 1) % values.len];

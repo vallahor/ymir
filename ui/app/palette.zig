@@ -736,6 +736,31 @@ pub const Palette = struct {
         return ranked(buffer, count, needle);
     }
 
+    /// The rows of the `$` menu: the session's skills by name, best match first, each
+    /// inserting its entry (src/gui/app_mention.odin:360).
+    pub fn skill_trigger_rows(
+        palette: *const Palette,
+        needle: []const u8,
+        buffer: *[ROWS_MAX]Row,
+    ) []const Row {
+        var count: usize = 0;
+        for (palette.entries.items, 0..) |entry, index| {
+            if (entry.kind != .skill) continue;
+            if (count == ROWS_MAX) break;
+            const label = palette.text(entry.name);
+            buffer[count] = .{
+                .label = if (std.mem.startsWith(u8, label, SKILL_PREFIX))
+                    label[SKILL_PREFIX.len..]
+                else
+                    label,
+                .detail = palette.text(entry.detail),
+                .action = .{ .insert = @intCast(index) },
+            };
+            count += 1;
+        }
+        return ranked(buffer, count, needle);
+    }
+
     fn level_rows(
         palette: *const Palette,
         level: Level,
