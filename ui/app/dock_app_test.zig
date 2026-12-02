@@ -272,12 +272,36 @@ test "dock float: a drop outside the main window opens a window for the panel th
     try std.testing.expect(f.ctx.find_tag("sidebar_card") == null);
     const last = f.app.ui_state.docks.last orelse return error.NoTree;
     try std.testing.expect(last.float_of(last.find(.sidebar).leaf) != null);
-    // The chat stays in the main window: its drop outside does nothing.
+    // The chat floats too when dropped outside the main window.
     try f.app.dock.move(.views, f.app.dock.find(.chat).leaf, 1);
     _ = try f.t.settle(f.ctx, &f.app);
     const tab = (try box(f.ctx, "dock_tab_chat")).center();
     try drag(&f.t, f.ctx, &f.app, tab, .{ .x = -80, .y = 300 });
-    try std.testing.expectEqual(null, f.app.dock.float_of(f.app.dock.find(.chat).leaf));
+    try std.testing.expect(f.app.dock.float_of(f.app.dock.find(.chat).leaf) != null);
+}
+
+// no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+test "dock float: chat floats in its own window, draws, and docks back" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const from = (try box(f.ctx, "main_tab")).center();
+    const to = hint(f.ctx, &f.app, .views, .window);
+    try drag(&f.t, f.ctx, &f.app, from, to);
+    const slot = f.app.dock.float_of(f.app.dock.find(.chat).leaf) orelse return error.NotFloating;
+    try std.testing.expect(f.ctx.find_tag("center_card") == null);
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 500 }, 1));
+    defer t.deinit();
+    var screen = f.app.float_screen(slot);
+    _ = try t.settle(ctx, &screen);
+    try std.testing.expect(ctx.find_tag("center_card") != null);
+    f.app.dock_float_close(slot);
+    try std.testing.expectEqual(dock.Index.none, f.app.dock.floats[slot].root);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("center_card") != null);
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
@@ -383,4 +407,460 @@ test "dock drag: dragging the Git tab to the bottom edge splits and Reset layout
     f.app.dock_command(.reset_layout);
     _ = try f.t.settle(f.ctx, &f.app);
     try std.testing.expectEqual(.horizontal, (try parent_split(&f.app, .views)).axis);
+}
+
+// no reference test: git grep -n -i "dock_split" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock split tree (fixed right panel only).
+test "dock split: dragging a vertical dock divider changes the split ratio and saves it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.dock.split(.views, f.app.dock.find(.chat).leaf, .bottom);
+    _ = try f.t.settle(f.ctx, &f.app);
+    const chat_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    const start: ui.event.Point = .{
+        .x = chat_rect.x + chat_rect.width / 2,
+        .y = chat_rect.y + chat_rect.height + 1,
+    };
+    const end: ui.event.Point = .{ .x = start.x, .y = start.y + 100 };
+    try drag(&f.t, f.ctx, &f.app, start, end);
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    try std.testing.expect(joint.ratio > 0.55);
+    const last = f.app.ui_state.docks.last orelse return error.NoTree;
+    const saved = last.split_of(last.parents[@backingInt(last.find(.views).leaf)]).?;
+    try std.testing.expectEqual(joint.ratio, saved.ratio);
+}
+
+// no reference test: git grep -n -i "dock_split" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock split tree (fixed right panel only).
+test "dock split: dragging a horizontal dock divider in a floating window changes its ratio" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const rect: dock.WindowRect = .{ .x = 100, .y = 100, .width = 600, .height = 500 };
+    const slot = try f.app.dock.float(.views, rect);
+    try f.app.dock.split(.sidebar, f.app.dock.floats[slot].root, .right);
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 600, .height = 500 }, 1));
+    defer t.deinit();
+    var screen = f.app.float_screen(slot);
+    _ = try t.settle(ctx, &screen);
+    const views_rect = f.app.dock_float_placed[slot].rects[@backingInt(f.app.dock.find(.views).leaf)];
+    const start: ui.event.Point = .{
+        .x = views_rect.x + views_rect.width + 1,
+        .y = views_rect.y + views_rect.height / 2,
+    };
+    const end: ui.event.Point = .{ .x = start.x - 100, .y = start.y };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try t.push(.{ .motion = .{ .button = .left, .position = end } });
+    _ = try ui.renderer.run_frame(ctx, &t, &screen);
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+    _ = try t.settle(ctx, &screen);
+    const joint = try parent_split(&f.app, .sidebar);
+    try std.testing.expectEqual(.horizontal, joint.axis);
+    try std.testing.expect(joint.ratio < 0.4);
+}
+
+// no reference test: git grep -n -i "dock_drop" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock drop zones (fixed right panel only).
+test "dock split: dropping on a pane outer edge splits it and dropping on its strip joins it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const chat_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    const from = (try box(f.ctx, "panel_tab")).center();
+    const bottom_edge: ui.event.Point = .{
+        .x = chat_rect.x + chat_rect.width / 2,
+        .y = chat_rect.y + chat_rect.height - 12,
+    };
+    try drag(&f.t, f.ctx, &f.app, from, bottom_edge);
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    try std.testing.expectEqual(f.app.dock.find(.views).leaf, joint.second);
+    const chat_after = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+    const from2 = (try box(f.ctx, "panel_tab")).center();
+    const strip_point: ui.event.Point = .{
+        .x = chat_after.x + chat_after.width - 24,
+        .y = chat_after.y + 12,
+    };
+    try drag(&f.t, f.ctx, &f.app, from2, strip_point);
+    try std.testing.expectEqual(f.app.dock.find(.chat).leaf, f.app.dock.find(.views).leaf);
+}
+
+// no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
+test "dock panels: every tab kind draws, drags to another strip, splits, floats and closes" {
+    const kinds = [_]dock.Item{ .files, .file, .terminal, .nets, .plan, .worker, .settings };
+    inline for (kinds) |kind| {
+        const tag = "dock_tab_" ++ @tagName(kind);
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.app.dock_open(kind, f.app.dock.find(.views).leaf);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try std.testing.expect(f.ctx.find_tag(tag) != null);
+        // Drag to chat tab strip.
+        const chat_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+        try drag(
+            &f.t,
+            f.ctx,
+            &f.app,
+            (try box(f.ctx, tag)).center(),
+            .{ .x = chat_rect.x + chat_rect.width - 24, .y = chat_rect.y + 12 },
+        );
+        try std.testing.expectEqual(f.app.dock.find(.chat).leaf, f.app.dock.find(kind).leaf);
+        // Drag to bottom edge to split.
+        const chat_after = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+        try drag(
+            &f.t,
+            f.ctx,
+            &f.app,
+            (try box(f.ctx, tag)).center(),
+            .{ .x = chat_after.x + chat_after.width / 2, .y = chat_after.y + chat_after.height - 12 },
+        );
+        const joint = try parent_split(&f.app, kind);
+        try std.testing.expectEqual(.vertical, joint.axis);
+        // Drag outside main window to float.
+        try drag(&f.t, f.ctx, &f.app, (try box(f.ctx, tag)).center(), .{ .x = -80, .y = 300 });
+        const slot = f.app.dock.float_of(f.app.dock.find(kind).leaf) orelse return error.NotFloating;
+        const ctx = try ui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 500, .height = 400 }, 1));
+        defer t.deinit();
+        var screen = f.app.float_screen(slot);
+        _ = try t.settle(ctx, &screen);
+        try std.testing.expect(ctx.find_tag(tag) != null);
+        // Close floating window -> docks back.
+        f.app.dock_float_close(slot);
+        try std.testing.expectEqual(dock.Index.none, f.app.dock.floats[slot].root);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try std.testing.expect(f.ctx.find_tag(tag) != null);
+        // Close panel -> removed from dock tree.
+        f.app.dock_close(kind);
+        try std.testing.expect(!f.app.dock.contains(kind));
+        try std.testing.expect(f.app.dock.valid());
+    }
+}
+
+// no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no saved dock layouts.
+test "dock layouts: dock_save_named saves under a custom name and lists it in the palette" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.dock.split(.views, app.dock.find(.chat).leaf, .bottom);
+    app.dock_save_named("Review");
+    try std.testing.expectEqualStrings("Review", app.ui_state.docks.name_of(0));
+    try std.testing.expect(app.palette.layouts_saved.isSet(0));
+    try std.testing.expectEqualStrings("Load layout: Review", app.palette.load_layout_label(0));
+    try std.testing.expectEqualStrings("Delete layout: Review", app.palette.delete_layout_label(0));
+    app.dock_command(.reset_layout);
+    app.dock_command(.{ .load_layout = 0 });
+    const joint = try parent_split(&app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    app.dock_command(.{ .delete_layout = 0 });
+    try std.testing.expectEqual(null, app.ui_state.docks.saved[0]);
+    try std.testing.expectEqualStrings("Layout 1", app.ui_state.docks.name_of(0));
+}
+
+// no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock panels (zig-gui-tabs-dock-freely-like-imgui).
+test "dock launcher: + menu items open their own dock panel and second click focuses" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.app.terminals.available = true;
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    const Case = struct { tag: []const u8, item: dock.Item };
+    const cases = [_]Case{
+        .{ .tag = "view_files", .item = .files },
+        .{ .tag = "view_plan", .item = .plan },
+        .{ .tag = "view_nets", .item = .nets },
+        .{ .tag = "view_terminal", .item = .terminal },
+    };
+    const chat_leaf = f.app.dock.find(.chat).leaf;
+    for (cases) |c| {
+        f.app.dock.show(.chat);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click_tag(f.ctx, "center_plus");
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click_tag(f.ctx, c.tag);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try std.testing.expect(f.app.dock.contains(c.item));
+        const place = f.app.dock.find(c.item);
+        try std.testing.expectEqual(chat_leaf, place.leaf);
+        try std.testing.expectEqual(c.item, f.app.dock.leaf(chat_leaf).?.shown());
+        const len_after_first = f.app.dock.leaf(chat_leaf).?.len;
+
+        // Switch away, click again -> focuses existing panel without duplicate.
+        f.app.dock.show(.chat);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click_tag(f.ctx, "center_plus");
+        _ = try f.t.settle(f.ctx, &f.app);
+        try f.t.click_tag(f.ctx, c.tag);
+        _ = try f.t.settle(f.ctx, &f.app);
+        try std.testing.expectEqual(c.item, f.app.dock.leaf(chat_leaf).?.shown());
+        try std.testing.expectEqual(len_after_first, f.app.dock.leaf(chat_leaf).?.len);
+    }
+
+    // Diff focuses the views panel and shows diff surface.
+    f.app.dock.show(.chat);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "center_plus");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "view_diff");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(.views, f.app.dock.leaf(f.app.dock.find(.views).leaf).?.shown());
+    try std.testing.expectEqual(.diff, f.app.diff.surface);
+}
+
+fn type_string(t: *Testing, text: []const u8) !void {
+    for (text) |byte| try t.type_char(byte);
+}
+
+// no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no saved dock layouts or layout name modal.
+test "dock layouts: palette Save layout opens modal, refuses empty/dup, saves Enter, cancels Esc" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.dock.split(.views, f.app.dock.find(.chat).leaf, .bottom);
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // Open command palette and pick "Save layout".
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Save layout");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") != null);
+    try std.testing.expect(f.ctx.find_tag("layout_name_input") != null);
+
+    // Empty name refused with visible error message.
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") != null);
+    try std.testing.expect(f.ctx.find_tag("layout_name_error") != null);
+    try std.testing.expectEqual(null, f.app.ui_state.docks.saved[0]);
+
+    // Esc cancels without saving.
+    try f.t.press_key(.escape, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") == null);
+    try std.testing.expectEqual(null, f.app.ui_state.docks.saved[0]);
+
+    // Re-open, type "Work", Enter saves.
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Save layout");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Work");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") == null);
+    try std.testing.expect(f.app.ui_state.docks.saved[0] != null);
+    try std.testing.expectEqualStrings("Work", f.app.ui_state.docks.name_of(0));
+    try std.testing.expectEqualStrings("Load layout: Work", f.app.palette.load_layout_label(0));
+    try std.testing.expectEqualStrings("Delete layout: Work", f.app.palette.delete_layout_label(0));
+
+    // Duplicate name refused with visible error message.
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Save layout");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Work");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("layout_save_dialog") != null);
+    try std.testing.expect(f.ctx.find_tag("layout_name_error") != null);
+    try std.testing.expectEqual(null, f.app.ui_state.docks.saved[1]);
+    try f.t.press_key(.escape, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // Reset, then Load "Work" via command palette, then Delete "Work" via command palette.
+    f.app.dock_command(.reset_layout);
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Load layout: Work");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    const joint = try parent_split(&f.app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+
+    f.app.palette.open_command();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try type_string(&f.t, "Delete layout: Work");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.press_key(.enter, .{});
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(null, f.app.ui_state.docks.saved[0]);
+}
+
+/// The box of the first drawn command of `kind` ("rectangle", "text") that holds `part`, inside
+/// `within` when given.
+fn drawn(
+    recorded: []const u8,
+    kind: []const u8,
+    part: []const u8,
+    within: ?ui.metrics.Rect,
+) !ui.metrics.Rect {
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        if (!std.mem.eql(u8, fields.next() orelse continue, kind)) continue;
+        if (std.mem.find(u8, line, part) == null) continue;
+        const at = fields.next() orelse continue;
+        const size = fields.next() orelse continue;
+        const x, const y = std.mem.cutScalar(u8, at, ',') orelse continue;
+        const w, const h = std.mem.cutScalar(u8, size, 'x') orelse continue;
+        const rect: ui.metrics.Rect = .{
+            .x = try std.fmt.parseFloat(f32, x),
+            .y = try std.fmt.parseFloat(f32, y),
+            .width = try std.fmt.parseFloat(f32, w),
+            .height = try std.fmt.parseFloat(f32, h),
+        };
+        if (within) |area| {
+            if (rect.x < area.x or rect.x + rect.width > area.x + area.width) continue;
+            if (rect.y < area.y or rect.y + rect.height > area.y + area.height) continue;
+        }
+        return rect;
+    }
+    return error.NotDrawn;
+}
+
+/// The chat's stack holds Nets and Terminal; Plan is split to the chat's right.
+fn split_stacks(app: *App) !void {
+    const chat = app.dock.find(.chat).leaf;
+    app.dock_open(.nets, chat);
+    app.dock_open(.terminal, chat);
+    app.dock.show(.chat);
+    app.dock_open(.plan, app.dock.find(.views).leaf);
+    try app.dock.split(.plan, chat, .right);
+}
+
+/// Checks the drawn tab `tag`: its icon at the tab padding, its label one tab gap after it, and
+/// (closable) its × one tab gap after the label with half a padding after it.
+fn expect_tab(
+    recorded: []const u8,
+    ctx: *ui.Context,
+    tag: []const u8,
+    icon: []const u8,
+    close: ?[]const u8,
+) !void {
+    const sizes = @import("diff_view.zig").Sizes.of(&ctx.metrics);
+    const tab = try box(ctx, tag);
+    try std.testing.expectEqual(sizes.tab_height, tab.height);
+    const glyph = try drawn(recorded, "text", icon, tab);
+    try std.testing.expectEqual(tab.x + sizes.tab_pad, glyph.x);
+    const label = try drawn(recorded, "text", "role=small", tab);
+    try std.testing.expectEqual(glyph.x + glyph.width + sizes.tab_gap, label.x);
+    const close_tag = close orelse return;
+    const square = try box(ctx, close_tag);
+    try std.testing.expectEqual(sizes.tab_close, square.width);
+    try std.testing.expectEqual(label.x + label.width + sizes.tab_gap, square.x);
+    try std.testing.expectEqual(tab.x + tab.width, square.x + square.width + sizes.tab_pad / 2);
+    _ = try drawn(recorded, "text", "icon=close", square);
+}
+
+// no reference test: git grep -n -i 'dock' a0301b53d -- src/gui (odin/ymir) shows no dock
+// strip; the tab geometry is tab_strip_tab (src/gui/app_tabs.odin:262-330).
+test "dock strip: each panel draws as the Diff tab does: icon, label and × at the insets" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1637, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try split_stacks(&app);
+    _ = try t.settle(ctx, &app);
+    const recorded = t.recorded();
+    const sizes = @import("diff_view.zig").Sizes.of(&ctx.metrics);
+    // The strip is the session strip: the same height and fill, the tabs on its bottom edge.
+    const strip = try drawn(recorded, "rectangle", "tag=dock_tabs", null);
+    const session = try drawn(recorded, "rectangle", "tag=center_tabs", null);
+    try std.testing.expectEqual(session.height, strip.height);
+    const fill = "color=background radius=none tag=";
+    _ = try drawn(recorded, "rectangle", fill ++ "dock_tabs", null);
+    const active = try drawn(recorded, "rectangle", "tag=dock_tab_chat", null);
+    const main = try drawn(recorded, "rectangle", "tag=main_tab", null);
+    try std.testing.expectEqual(main.height, active.height);
+    try std.testing.expectEqual(strip.y + strip.height, active.y + active.height);
+    try expect_tab(recorded, ctx, "dock_tab_chat", "icon=message_square", null);
+    try expect_tab(recorded, ctx, "dock_tab_nets", "icon=layers", "dock_close_nets");
+    try expect_tab(recorded, ctx, "dock_tab_terminal", "icon=terminal", "dock_close_terminal");
+    // A label with room stays whole.
+    _ = try drawn(recorded, "text", "\"Terminal\"", try box(ctx, "dock_tab_terminal"));
+    // The one panel of a pane draws the same tab, with no "+" before it.
+    try expect_tab(recorded, ctx, "dock_tab_plan", "icon=list_todo", "dock_close_plan");
+    const plan = try box(ctx, "dock_tab_plan");
+    const before: ui.metrics.Rect = .{ .x = plan.x - 40, .y = plan.y, .width = 40, .height = 30 };
+    try std.testing.expectError(error.NotDrawn, drawn(recorded, "text", "icon=plus", before));
+    // The × is the close icon of the tab, as on the Diff tab, never a loose "×" text.
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "\"×\"") == null) continue;
+        try std.testing.expect(std.mem.find(u8, line, "icon=close") != null);
+    }
+    // Same insets as the Diff tab.
+    const diff_tab = try box(ctx, "panel_tab");
+    const diff_icon = try drawn(recorded, "text", "icon=file_diff", diff_tab);
+    const nets = try box(ctx, "dock_tab_nets");
+    const nets_icon = try drawn(recorded, "text", "icon=layers", nets);
+    try std.testing.expectEqual(diff_icon.x - diff_tab.x, nets_icon.x - nets.x);
+    try std.testing.expectEqual(diff_tab.height, nets.height);
+    try std.testing.expectEqual(sizes.tab_height, diff_tab.height);
+}
+
+// no reference test: git grep -n -i 'dock' a0301b53d -- src/gui (odin/ymir) shows no dock
+// strip; a cut tab label ends in "…" (src/gui/app_tabs.odin:313-330 keeps the ×).
+test "dock strip: a narrow pane cuts the labels with … and keeps each × in its tab" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 900, .height = 700 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try split_stacks(&app);
+    const chat = app.dock.find(.chat).leaf;
+    app.dock_open(.settings, chat);
+    app.dock.show(.chat);
+    _ = try t.settle(ctx, &app);
+    const recorded = t.recorded();
+    const pane = app.dock_placed.rects[@backingInt(chat)];
+    const tab = try box(ctx, "dock_tab_settings");
+    _ = try drawn(recorded, "text", "…", tab);
+    const square = try box(ctx, "dock_close_settings");
+    try std.testing.expect(square.x + square.width <= tab.x + tab.width);
+    try std.testing.expect(square.x + square.width <= pane.x + pane.width);
+    try std.testing.expect(tab.x + tab.width <= pane.x + pane.width);
+}
+
+// no reference test: the reference has no dock panels; user decision 12-02 (supervisor mail
+// 8690): the sidebar's dock panel is named "Explorer".
+test "dock strip: the sidebar's tab reads Explorer" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try app.dock.move(.views, app.dock.find(.sidebar).leaf, 1);
+    app.dock.show(.sidebar);
+    _ = try t.settle(ctx, &app);
+    const tab = try box(ctx, "dock_tab_sidebar");
+    _ = try drawn(t.recorded(), "text", "\"Explorer\"", tab);
+    try std.testing.expectEqualStrings("Explorer", dock.Item.sidebar.label());
 }

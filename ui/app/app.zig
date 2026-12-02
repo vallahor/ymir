@@ -45,6 +45,7 @@ const toasts_file = @import("toasts.zig");
 const dialogs_file = @import("dialogs.zig");
 const EndSession = @import("EndSession.zig");
 const QuitDialog = @import("QuitDialog.zig");
+const LayoutDialog = @import("LayoutDialog.zig");
 const ProviderUsage = @import("ProviderUsage.zig");
 const spend_watch = @import("spend_watch.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
@@ -342,6 +343,8 @@ pub const App = struct {
     dock: dock_file.Tree = .default,
     /// The areas of the tree's nodes in the last frame: the drop targets of a dragged tab.
     dock_placed: frame_layout.Placed = .{},
+    /// The split ratio at the start of a dock divider drag.
+    dock_grab_ratio: f32 = 0.5,
     /// The handle that drags each panel (a tab, or the sidebar's top edge), by its id.
     dock_handles: std.EnumArray(dock_file.Item, ymui.Id) = .initFill(.none),
     /// The sidebar card's top edge, which drags the sidebar panel.
@@ -502,6 +505,8 @@ pub const App = struct {
     end_taken: ?EndSession.Taken = null,
     /// Quit guard modal when workers are running (src/gui/app_quit.odin).
     quit_dialog: QuitDialog = .{},
+    layout_dialog: LayoutDialog = .{},
+    pending_dock_command: palette_file.CommandHook = .none,
     quit_workers_changed: bool = false,
     /// True when attached to a remote server: quit forces Keep (src/gui/app_quit.odin:34).
     remote_host: bool = false,
@@ -2726,6 +2731,7 @@ pub const App = struct {
             app.diff.terminal_requested = false;
             app.show_terminal(ctx, .new);
         }
+        app.take_launcher_request(ctx);
         app.files.dismiss_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         const worker_view = app.active_worker_tab() != null;
@@ -2757,7 +2763,7 @@ pub const App = struct {
         }
         const had_card = app.card.request().len > 0 and !app.card.answered;
         const composer_typing_allowed = app.focus == .composer and !worker_view and
-            !app.quit_dialog.open and !app.cleanup.open;
+            !app.quit_dialog.open and !app.cleanup.open and !app.layout_dialog.open;
         if (composer_typing_allowed and !had_card) {
             app.card.note_typing(ctx, true);
         }
@@ -2999,7 +3005,8 @@ pub const App = struct {
                 try app.terminals.input(ctx, app.gpa);
             }
         }
-        const blocking_modal = app.quit_dialog.open or app.cleanup.open or app.end_session.open;
+        const blocking_modal = app.quit_dialog.open or app.cleanup.open or
+            app.end_session.open or app.layout_dialog.open;
         if (blocking_modal) {
             // Modal dialogs own keyboard and paste events when open.
         } else if (worker_view) {
@@ -3108,13 +3115,31 @@ pub const App = struct {
         app.modal_shown = modal;
         if (app.panel_maxed and !app.panels.shown(.right)) app.panel_maxed = false;
         try app.panels.splitters(ctx, &sizes, !app.panel_maxed and !modal);
-        const placed = frame_layout.place(
+        var placed = frame_layout.place(
             &app.dock,
             sizes,
             &app.panels,
             frame_metrics.size,
             app.panel_maxed,
         );
+        if (try frame_layout.dock_splitters(
+            &app.dock,
+            &placed,
+            ctx,
+            sizes,
+            &app.dock_grab_ratio,
+            !app.panel_maxed and !modal,
+        )) {
+            app.ui_state.docks.last = app.dock;
+            placed = frame_layout.place(
+                &app.dock,
+                sizes,
+                &app.panels,
+                frame_metrics.size,
+                app.panel_maxed,
+            );
+            ctx.refresh(@src());
+        }
         app.dock_placed = placed;
         const chat = placed.item_rect(&app.dock, .chat, diff_view.Sizes.of(frame_metrics).strip);
         const cards_height = chat.height;
@@ -3218,6 +3243,13 @@ pub const App = struct {
         } });
         try app.dock_drop(ctx, .main);
         frame_layout.cards_end(ctx);
+        app.take_launcher_request(ctx);
+        if (app.pending_dock_command != .none) {
+            const cmd = app.pending_dock_command;
+            app.pending_dock_command = .none;
+            app.dock_command(cmd);
+            ctx.refresh(@src());
+        }
         // Typing changed the composer's lines after its height was chosen: this frame has the
         // old height. reference: src/gui/app_center.odin:343-348
         if (app.composer.extent(ctx, pane_height, width).height != prompt.height) {
@@ -3230,6 +3262,12 @@ pub const App = struct {
         if (app.end_session.take()) |taken| {
             app.end_taken = taken;
             app.ask(.end_session);
+        }
+        try app.layout_dialog.draw(ctx, &app.ui_state.docks);
+        if (app.layout_dialog.take_saved()) |name| {
+            app.dock_save_named(name);
+            app.toasts.push(.info, "Saved layout", ctx.now_ms +| toasts_file.ERROR_MS);
+            ctx.refresh(@src());
         }
         var quit_live_buf: [QuitDialog.LIVE_MAX]QuitDialog.WorkerSnap = undefined;
         const quit_live_list = app.collect_quit_workers(&quit_live_buf);
@@ -3657,7 +3695,7 @@ pub const App = struct {
         const pane_action: diff_view.Action = if (app.composer.image_preview.shown) image: {
             try app.composer.image_preview.draw(app.gpa, &app.images, ctx, width);
             break :image .none;
-        } else if (app.terminals.selected != null)
+        } else if (app.terminals.selected != null and app.dock.find_opt(.terminal) == null)
             try app.draw_terminal(ctx)
         else switch (app.diff.surface) {
             .diff => diff: {
@@ -3844,7 +3882,7 @@ pub const App = struct {
         node: dock_file.Index,
         args: DockDraw,
     ) Error!void {
-        const stack = app.dock.leaf(node).?;
+        const stack = app.dock.leaf(node) orelse return;
         const item = stack.shown();
         const strip = diff_view.Sizes.of(&ctx.metrics).strip;
         const rect = placed.item_rect(&app.dock, item, strip);
@@ -3855,7 +3893,8 @@ pub const App = struct {
                 .width = .{ .fixed = area.width },
                 .height = .{ .fixed = area.height },
             });
-            try app.draw_dock_strip(ctx, node, strip);
+            // A closed panel goes from the tree; this frame still draws the body, as before.
+            _ = try app.draw_dock_strip(ctx, node, area.width);
         }
         defer if (tabs_shown) ymui.column_end(ctx);
         switch (item) {
@@ -3866,54 +3905,195 @@ pub const App = struct {
                 try app.draw_center(ctx, center);
             },
             .views => try app.draw_views_card(ctx, rect.width),
+            .files, .file, .terminal, .nets, .plan, .worker, .settings => try app.draw_dock_panel(
+                ctx,
+                item,
+                rect,
+                args.center.?,
+                !tabs_shown,
+            ),
+        }
+    }
+
+    /// Opens optional panel `item` in `target` (or activates it) and saves the dock tree.
+    pub fn dock_open(app: *App, item: dock_file.Item, target: dock_file.Index) void {
+        app.dock.open(item, target) catch |err| {
+            std.log.warn("The panel did not open: {t}", .{err});
+            return;
+        };
+        app.ui_state.docks.last = app.dock;
+        app.dock_redraw = true;
+    }
+
+    /// Closes optional panel `item` and saves the dock tree.
+    pub fn dock_close(app: *App, item: dock_file.Item) void {
+        app.dock.close_item(item) catch |err| switch (err) {
+            error.Unchanged => return,
+            error.NotLeaf, error.NotEmpty, error.Last, error.Pinned => {
+                std.log.warn("The panel did not close: {t}", .{err});
+                return;
+            },
+        };
+        app.ui_state.docks.last = app.dock;
+        app.dock_redraw = true;
+    }
+
+    /// Draws an optional dockable panel (`files`, `file`, `terminal`, `nets`, `plan`, `worker`,
+    /// `settings`) with its own draggable tab bar when alone in its leaf.
+    fn draw_dock_panel(
+        app: *App,
+        ctx: *Context,
+        item: dock_file.Item,
+        rect: ymui.metrics.Rect,
+        center: Center,
+        single_tab: bool,
+    ) Error!void {
+        const zone = ctx.zone_begin(@src());
+        defer ctx.zone_end(zone);
+        try frame_layout.card_begin(ctx, @src(), .right, rect.width);
+        defer frame_layout.card_end(ctx);
+        if (single_tab) {
+            // The one panel of a pane draws the same tab as a stack's strip.
+            if (!try app.draw_dock_strip(ctx, app.dock.find(item).leaf, rect.width)) return;
+        }
+        switch (item) {
+            .files, .file => {
+                if (app.files.open_path() != null) {
+                    if (try ymui.button(ctx, @src(), "Files", .{
+                        .style = .subtle,
+                        .tag = "files_back",
+                        .role = .small,
+                    })) {
+                        app.files.open_len = 0;
+                        ctx.refresh(@src());
+                    }
+                }
+                try app.files.draw(ctx, rect.width, .{
+                    .font = app.code_font,
+                    .focused = app.focus == .diff_view,
+                    .composer = ctx.find_tag("prompt_card") orelse .none,
+                });
+                if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
+                if (app.files.wanted_path() != null) {
+                    app.ask(.read_path);
+                } else if (app.files.result == .loading and app.files.open_len == 0) {
+                    app.ask(.list_paths);
+                }
+            },
+            .terminal => {
+                if (app.terminals.selected != null) {
+                    try app.draw_terminal_body(ctx);
+                } else {
+                    _ = try ymui.label(ctx, @src(), "No active terminal", .{
+                        .role = .small,
+                        .color = .muted,
+                    });
+                }
+            },
+            .nets => try app.draw_nets_body(ctx, rect.width),
+            .plan => try app.draw_plan_body(ctx, rect.width),
+            .worker => {
+                if (app.active_worker_tab() orelse
+                    (if (app.workers.count > 0) @as(?u32, 0) else null)) |tab|
+                {
+                    var pane = center;
+                    pane.width = rect.width;
+                    try app.draw_worker(ctx, tab, pane);
+                } else {
+                    _ = try ymui.label(ctx, @src(), "No worker open", .{
+                        .role = .small,
+                        .color = .muted,
+                    });
+                }
+            },
+            .settings => {
+                _ = try ymui.column_begin(ctx, @src(), .{
+                    .width = .grow,
+                    .height = .grow,
+                    .padding = .md,
+                    .gap = .sm,
+                });
+                defer ymui.column_end(ctx);
+                _ = try ymui.label(ctx, @src(), "Settings", .{
+                    .role = .bold,
+                    .color = .text,
+                });
+                _ = try ymui.label(ctx, @src(), "Press ⌘, for full settings", .{
+                    .role = .small,
+                    .color = .muted,
+                });
+            },
+            .sidebar, .chat, .views => unreachable,
         }
     }
 
     /// The tabs of a stack of more than one panel: a click shows one, a drag moves it.
-    fn draw_dock_strip(app: *App, ctx: *Context, node: dock_file.Index, height: f32) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "dock_tabs",
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .align_y = .center,
-            .gap = .xs,
-            .padding_x = .xs,
-        });
-        defer ymui.row_end(ctx);
+    /// The tab strip of leaf `node`, `width` wide: each panel is a tab like the Diff tab (icon,
+    /// label cut with "…" to its share of the width, × of an optional panel). False when a ×
+    /// closed a panel: the leaf may be gone.
+    fn draw_dock_strip(
+        app: *App,
+        ctx: *Context,
+        node: dock_file.Index,
+        width: f32,
+    ) Error!bool {
+        const sizes = diff_view.Sizes.of(&ctx.metrics);
+        try diff_view.strip_begin(ctx, sizes, "dock_tabs");
+        defer diff_view.strip_end(ctx);
         const stack = app.dock.leaf(node).?;
+        assert(stack.len > 0);
+        const share = width / @as(f32, @floatFromInt(stack.len));
+        // A label keeps at least its "…".
+        const room = @max(ctx.text_size(.small, "…").width, share - diff_view.tab_chrome(sizes));
         var picked: ?u8 = null;
         for (stack.slice(), 0..) |item, slot| {
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
             app.dock_handles.set(item, id);
-            const active = slot == stack.active;
-            try ymui.element.box_open(ctx, id, .{
+            var label_buffer: [64]u8 = undefined;
+            const action = try diff_view.center_tab(&app.diff, ctx, sizes, .{
+                .id = id,
                 .tag = switch (item) {
                     inline else => |each| "dock_tab_" ++ @tagName(each),
                 },
-                .padding_x = .sm,
-                .height = .grow,
-                .align_y = .center,
-                .fill = if (active) .tab_active else .none,
-                .radius = .round,
+                .label = sidebar.fit_text(ctx, .small, item.label(), room, &label_buffer),
+                .icon = dock_icon(item),
+                .close_tag = if (!item.optional()) "" else switch (item) {
+                    inline else => |each| "dock_close_" ++ @tagName(each),
+                },
+                .active = slot == stack.active,
+                .first = slot == 0,
             });
-            const label = switch (item) {
-                .sidebar => "Sidebar",
-                .chat => "Chat",
-                .views => "Views",
-            };
-            _ = try ymui.label(ctx, @src(), label, .{
-                .role = .small,
-                .color = if (active) .text else .muted,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
-            const target = ctx.target_of(id) orelse continue;
-            if (ymui.drag.source(ctx, @src(), target, .tab, .both)) picked = @intCast(slot);
+            switch (action) {
+                .none, .pin => {},
+                .select => picked = @intCast(slot),
+                .close => {
+                    app.dock_close(item);
+                    ctx.refresh(@src());
+                    return false;
+                },
+            }
         }
         if (picked) |slot| {
             stack.active = slot;
             ctx.refresh(@src());
         }
+        return true;
+    }
+
+    /// The icon of a dock panel's tab, the one its view shows elsewhere.
+    fn dock_icon(item: dock_file.Item) ymui.command.Icon {
+        return switch (item) {
+            .sidebar => .panel_left,
+            .chat => .message_square,
+            .views => .file_diff,
+            .files => .folder,
+            .file => .file,
+            .terminal => .terminal,
+            .nets => .layers,
+            .plan => .list_todo,
+            .worker => .bot,
+            .settings => .settings,
+        };
     }
 
     /// A layout command of the palette: Save layout keeps the tree in the first free slot (all
@@ -3930,12 +4110,42 @@ pub const App = struct {
                     }
                 }
                 docks.saved[free] = app.dock;
+                docks.names[free] = .{};
             },
             .reset_layout => app.dock_set(.default),
             .load_layout => |slot| if (docks.saved[slot]) |tree| app.dock_set(tree),
-            .delete_layout => |slot| docks.saved[slot] = null,
+            .delete_layout => |slot| {
+                docks.saved[slot] = null;
+                docks.names[slot] = .{};
+            },
             .none, .new_session, .new_session_in, .toggle_left => unreachable,
         }
+        app.dock_layouts_list();
+    }
+
+    /// Saves the current dock tree under a user-chosen name (updating a matching slot or taking
+    /// the first free slot). Empty names fall back to the default numbered slot.
+    pub fn dock_save_named(app: *App, raw_name: []const u8) void {
+        const trimmed = std.mem.trim(u8, raw_name, " \t\r\n");
+        if (trimmed.len == 0) {
+            app.dock_command(.save_layout);
+            return;
+        }
+        const docks = &app.ui_state.docks;
+        var target: u32 = dock_file.LAYOUTS_MAX - 1;
+        var found_free = false;
+        for (docks.saved, 0..) |saved, slot| {
+            if (saved != null and std.mem.eql(u8, docks.name_of(slot), trimmed)) {
+                target = @intCast(slot);
+                break;
+            }
+            if (saved == null and !found_free) {
+                target = @intCast(slot);
+                found_free = true;
+            }
+        }
+        docks.saved[target] = app.dock;
+        docks.names[target] = .from(trimmed);
         app.dock_layouts_list();
     }
 
@@ -3950,7 +4160,10 @@ pub const App = struct {
     fn dock_layouts_list(app: *App) void {
         app.palette.layouts_saved = .empty;
         for (app.ui_state.docks.saved, 0..) |saved, slot| {
-            if (saved != null) app.palette.layouts_saved.set(slot);
+            if (saved != null) {
+                app.palette.layouts_saved.set(slot);
+                app.palette.set_layout_name(slot, app.ui_state.docks.name_of(slot));
+            }
         }
     }
 
@@ -4005,12 +4218,15 @@ pub const App = struct {
             if (!placed.shown[number] or !area.contains(point)) continue;
             if (stack.len == 1 and stack.items[0] == item) return null;
             var hover: DockHover = .{ .leaf = index };
-            if (stack.len > 1 and point.y < area.y + strip) {
-                var slot: u32 = 0;
-                for (stack.slice()) |each| {
-                    const tab = ctx.box_of(app.dock_handles.get(each)) orelse break;
-                    if (point.x < tab.center().x) break;
-                    slot += 1;
+            if (point.y < area.y + strip) {
+                var slot: u32 = stack.len;
+                if (stack.len > 1) {
+                    slot = 0;
+                    for (stack.slice()) |each| {
+                        const tab = ctx.box_of(app.dock_handles.get(each)) orelse break;
+                        if (point.x < tab.center().x) break;
+                        slot += 1;
+                    }
                 }
                 var row = area;
                 row.height = strip;
@@ -4041,9 +4257,11 @@ pub const App = struct {
         return null;
     }
 
-    /// The chat stays in the main window: its drag shows no New window hint.
+    /// Every panel can float into its own window, including the chat.
     fn dock_hint_shown(item: dock_file.Item, drop: frame_layout.Drop) bool {
-        return !(drop == .window and item == .chat);
+        _ = item;
+        _ = drop;
+        return true;
     }
 
     /// The window a frame draws: the main window or the floating window of a slot.
@@ -4293,17 +4511,81 @@ pub const App = struct {
         // The window closed since the last frame: it draws nothing until it goes.
         if (window.root == .none) return;
         try ctx.set_title(switch (window.panel) {
-            .sidebar => "ymir: Sidebar",
+            .sidebar => "ymir: Explorer",
             .chat => "ymir: Chat",
             .views => "ymir: Views",
+            .files => "ymir: Files",
+            .file => "ymir: File",
+            .terminal => "ymir: Terminal",
+            .nets => "ymir: Nets",
+            .plan => "ymir: Plan",
+            .worker => "ymir: Worker",
+            .settings => "ymir: Settings",
         });
         const sizes = app.panels.sizes_for(&ctx.metrics);
-        const placed = frame_layout.place_float(&app.dock, window.root, sizes, ctx.metrics.size);
+        var placed = frame_layout.place_float(&app.dock, window.root, sizes, ctx.metrics.size);
+        if (try frame_layout.dock_splitters(
+            &app.dock,
+            &placed,
+            ctx,
+            sizes,
+            &app.dock_grab_ratio,
+            true,
+        )) {
+            app.ui_state.docks.last = app.dock;
+            placed = frame_layout.place_float(&app.dock, window.root, sizes, ctx.metrics.size);
+            ctx.refresh(@src());
+        }
         app.dock_float_placed[slot] = placed;
         try frame_layout.cards_begin(ctx, @src());
         defer frame_layout.cards_end(ctx);
-        try app.draw_dock(ctx, &placed, .{ .center = null, .sizes = sizes });
+        const center = app.float_center(ctx, &placed, sizes);
+        try app.draw_dock(ctx, &placed, .{ .center = center, .sizes = sizes });
         try app.dock_drop(ctx, .{ .float = slot });
+    }
+
+    /// Computes the chat pane geometry when the chat panel renders inside a floating window.
+    fn float_center(
+        app: *App,
+        ctx: *Context,
+        placed: *const frame_layout.Placed,
+        sizes: frame_layout.Sizes,
+    ) Center {
+        const frame_metrics = &ctx.metrics;
+        const strip = diff_view.Sizes.of(frame_metrics).strip;
+        const chat = placed.item_rect(&app.dock, .chat, strip);
+        const pixels = frame_metrics.unit == .pixel;
+        const cell_tab = !pixels and chat.height > 1;
+        const tab_height: f32 = if (pixels) strip else @floatFromInt(@intFromBool(cell_tab));
+        const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
+        const pane_height = @max(0, chat.height - tab_height);
+        const strips = app.host_status.height(ctx) + app.exited_strip_height(ctx);
+        const available = @max(0, pane_height - bottom - strips);
+        const lines_total = frame_metrics.lines_in(available);
+        const status_lines: u16 = @min(1, lines_total);
+        const notice_row = pixels and status_lines > 0 and app.composer.notice_len > 0;
+        const status_height = @as(f32, @floatFromInt(status_lines + @intFromBool(notice_row))) *
+            frame_metrics.line;
+        const column = app.column_width();
+        const width = composer_file.Composer.card_width(frame_metrics, chat.width, column);
+        const prompt = app.composer.extent(ctx, pane_height, width);
+        const prompt_height = @min(prompt.height, available - status_height);
+        const timeline_height = @max(0, available - prompt_height - status_height);
+        _ = sizes;
+        return .{
+            .width = chat.width,
+            .cell_tab = cell_tab,
+            .timeline_lines = frame_metrics.lines_in(timeline_height),
+            .timeline_height = timeline_height,
+            .prompt_height = prompt_height,
+            .visible_lines = prompt.visible_lines,
+            .status_lines = status_lines,
+            .notice = notice_row,
+            .flow_lines = 0,
+            .popup = .none,
+            .above = false,
+            .card_row = null,
+        };
     }
 
     /// The `build` of a floating window's frame for `ymui.renderer.run_frame`.
@@ -4702,7 +4984,7 @@ pub const App = struct {
             .can_find_files = app.current() != null,
             .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
-                app.focus == .composer and
+                app.focus == .composer and !app.layout_dialog.open and
                 !app.diff.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette) or
@@ -5103,10 +5385,13 @@ pub const App = struct {
                         app.toggle_side(.left);
                         ctx.refresh(@src());
                     },
-                    .save_layout, .reset_layout, .load_layout, .delete_layout => {
-                        app.dock_command(hook);
+                    .save_layout => {
+                        app.layout_dialog.begin();
+                        ctx.refresh(@src());
+                    },
+                    .reset_layout, .load_layout, .delete_layout => {
+                        app.pending_dock_command = hook;
                         const label: []const u8 = switch (hook) {
-                            .save_layout => "Saved layout",
                             .reset_layout => "Reset layout",
                             .load_layout => "Loaded layout",
                             .delete_layout => "Deleted layout",
@@ -5418,20 +5703,9 @@ pub const App = struct {
                     ctx.handle(event, @src());
                     if (key.action != .press) continue;
                     if (key.code != .escape) {
+                        const owner = app.diff.launcher;
                         const choice = app.launcher_key(ctx, key) orelse continue;
-                        if (choice != .terminal) app.terminals.selected = null;
-                        switch (choice) {
-                            .terminal => app.show_terminal(ctx, .new),
-                            .diff => app.diff.surface = .diff,
-                            .files => app.show_files(),
-                            .plan => {
-                                app.diff.surface = .plan;
-                                app.composer.image_preview.shown = false;
-                                app.ask(.read_plan);
-                            },
-                            .nets => app.show_nets(),
-                        }
-                        if (!app.panels.shown(.right)) app.toggle_side(.right);
+                        app.open_launcher_choice(ctx, choice, owner);
                     }
                 },
                 .mouse => |mouse| {
@@ -5502,8 +5776,74 @@ pub const App = struct {
         };
         app.composer.image_preview.shown = false;
         app.images.panel_on = false;
-        if (!app.panels.shown(.right)) app.toggle_side(.right);
+        if (app.dock.find_opt(.terminal) == null and !app.panels.shown(.right)) {
+            app.toggle_side(.right);
+        }
         app.focus_terminal(ctx);
+    }
+
+    fn take_launcher_request(app: *App, ctx: *Context) void {
+        const req = app.diff.launcher_request orelse return;
+        app.diff.launcher_request = null;
+        app.open_launcher_choice(ctx, req.choice, req.owner);
+    }
+
+    fn ensure_dock_leaf_shown(app: *App, leaf: dock_file.Index) void {
+        const sides = app.dock.sides();
+        if (leaf == sides.right and !app.panels.shown(.right)) app.toggle_side(.right);
+        if (leaf == sides.left and !app.panels.shown(.left)) app.toggle_side(.left);
+    }
+
+    fn open_launcher_choice(
+        app: *App,
+        ctx: *Context,
+        choice: diff_view.LauncherChoice,
+        owner: diff_view.Launcher,
+    ) void {
+        const target = switch (owner) {
+            .center => if (app.dock.find_opt(.chat)) |place|
+                place.leaf
+            else
+                app.dock.first_leaf(),
+            else => if (app.dock.find_opt(.views)) |place|
+                place.leaf
+            else
+                app.dock.first_leaf(),
+        };
+        switch (choice) {
+            .diff => {
+                app.diff.surface = .diff;
+                app.terminals.selected = null;
+                app.composer.image_preview.shown = false;
+                app.images.panel_on = false;
+                app.dock_open(.views, target);
+                if (app.dock.find_opt(.views)) |place| app.ensure_dock_leaf_shown(place.leaf);
+                app.focus = .diff_view;
+            },
+            .files => {
+                app.dock_open(.files, target);
+                if (app.dock.find_opt(.files)) |place| app.ensure_dock_leaf_shown(place.leaf);
+                app.focus = .diff_view;
+            },
+            .plan => {
+                app.dock_open(.plan, target);
+                if (app.dock.find_opt(.plan)) |place| app.ensure_dock_leaf_shown(place.leaf);
+                app.ask(.read_plan);
+                app.focus = .diff_view;
+            },
+            .nets => {
+                app.dock_open(.nets, target);
+                if (app.dock.find_opt(.nets)) |place| app.ensure_dock_leaf_shown(place.leaf);
+                app.nets.request_refresh();
+                app.focus = .diff_view;
+            },
+            .terminal => {
+                app.dock_open(.terminal, target);
+                if (app.dock.find_opt(.terminal)) |place| app.ensure_dock_leaf_shown(place.leaf);
+                app.show_terminal(ctx, .new);
+            },
+        }
+        ctx.refresh(@src());
     }
 
     /// A code block's Run: the command in the last terminal whose shell still runs, else in a
@@ -5552,10 +5892,14 @@ pub const App = struct {
             null,
             &app.terminals,
         );
+        try app.draw_terminal_body(ctx);
+        return strip;
+    }
+
+    fn draw_terminal_body(app: *App, ctx: *Context) Error!void {
         try frame_layout.body_begin(ctx, @src());
         defer ymui.column_end(ctx);
         try app.terminals.draw(ctx, app.focus == .diff_view and !app.modal_shown);
-        return strip;
     }
 
     fn draw_plan(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
@@ -5574,6 +5918,11 @@ pub const App = struct {
             &app.terminals,
         );
         if (app.diff.surface != .plan) return strip;
+        try app.draw_plan_body(ctx, width);
+        return strip;
+    }
+
+    fn draw_plan_body(app: *App, ctx: *Context, width: f32) Error!void {
         const act = try plan_view_file.draw(
             &app.plan,
             app.gpa,
@@ -5598,7 +5947,6 @@ pub const App = struct {
             },
         }
         if (app.plan.read_pending) app.ask(.read_plan);
-        return strip;
     }
 
     fn draw_git(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
@@ -5745,8 +6093,12 @@ pub const App = struct {
             &app.terminals,
         );
         if (app.diff.surface != .nets) return action;
-        try app.nets.draw(ctx, width, app.current() != null);
+        try app.draw_nets_body(ctx, width);
         return action;
+    }
+
+    fn draw_nets_body(app: *App, ctx: *Context, width: f32) Error!void {
+        try app.nets.draw(ctx, width, app.current() != null);
     }
 
     fn open_source(app: *App, ctx: *Context, target: @import("markdown.zig").SourceTarget) void {
