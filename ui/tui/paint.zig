@@ -94,6 +94,7 @@ fn terminal_fill_mods(token: command.ColorToken) cells.Mods {
         .hover => .{ .underline = .single },
         .none, .background, .surface, .raised, .border, .text, .muted, .accent => .{},
         .danger, .success, .warning, .diff_add, .diff_remove, .strong, .faint, .scrim => .{},
+        .danger_text => .{},
     };
 }
 

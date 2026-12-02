@@ -58,6 +58,7 @@ pub const HARPER: themes.Preset = .{
         .line_number = hex("#837f7b"),
         .line_number_active = hex("#b196c6"),
         .line_active_bg = hex("#184669"),
+        .danger_text = .{}, // themes.theme mixes it from muted and danger.
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

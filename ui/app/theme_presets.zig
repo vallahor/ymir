@@ -48,6 +48,7 @@ pub fn classic() Theme {
             .line_number = rgb(146, 154, 146),
             .line_number_active = rgb(108, 160, 224),
             .line_active_bg = rgb(31, 38, 38),
+            .danger_text = ymui.themes.danger_text(rgb(146, 154, 146), rgb(214, 118, 112)),
         }),
         .code = ymui.themes.code_colors(.{
             .none = .{},
@@ -73,7 +74,6 @@ pub fn classic() Theme {
         .panel_fill = .background,
         .diff_add_gutter = rgb(24, 45, 35),
         .diff_remove_gutter = rgb(44, 31, 31),
-        .diff_selection_gutter = rgb(30, 46, 66),
     };
 }
 
@@ -128,8 +128,9 @@ pub const UiRole = enum {
                 theme.diff_remove_gutter = color;
                 return;
             },
+            // A selected line has one color, its numbers too (user decision 12-02).
             .diff_select_gut => {
-                theme.diff_selection_gutter = color;
+                theme.diff_selection_bg = color;
                 return;
             },
             .canvas => .background,

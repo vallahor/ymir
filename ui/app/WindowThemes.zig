@@ -384,6 +384,12 @@ fn parse(
             entry.parts.insert(part);
         }
     }
+    // The file's own muted and danger colors make its danger_text, as a preset's do.
+    if (entry.palette.source == .rgb) {
+        const muted = entry.palette.rgba(.muted);
+        const danger = entry.palette.rgba(.danger);
+        entry.palette.colors.set(.danger_text, ymui.themes.danger_text(muted, danger));
+    }
     if (value.object.get("styles")) |styles| {
         if (version.integer != 2) return error.UnsupportedVersion;
         try patch_styles(&entry.palette, styles, diag);

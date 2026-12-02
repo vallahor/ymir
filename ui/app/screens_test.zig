@@ -2452,17 +2452,68 @@ test "app right pane: mono geometry, semantic colors and stable disclosure" {
     const selection = comptime ymui.themes.hex("#2d1524");
     try testing.expectEqual(selection, try surface_color(ctx, &frame, "diff_line_1"));
     try testing.expectEqual(selection, try surface_color(ctx, &frame, "diff_line_2"));
-    const gutter = comptime ymui.themes.hex("#3c2e3c");
-    var gutters: u32 = 0;
+    // The numbers take the line's fill: no second box with its own color under them.
+    const old_gutter = comptime ymui.themes.hex("#3c2e3c");
+    const selected_top = row.y + row.height;
+    const selected_bottom = row.y + 3 * row.height;
+    var fills: u32 = 0;
     for (frame.commands) |command| {
         if (command.kind != .rectangle) continue;
-        if (!std.meta.eql(gutter, command.kind.rectangle.color)) continue;
-        try testing.expectEqual(row.x, command.box.x);
-        try testing.expectEqual(app.diff.body.hits[0].text_x - 10, command.box.width);
-        try testing.expectEqual(row.height, command.box.height);
-        gutters += 1;
+        try testing.expect(!std.meta.eql(old_gutter, command.kind.rectangle.color));
+        const box = command.box;
+        if (box.x != row.x or box.height != row.height or box.width <= 2) continue;
+        if (box.y < selected_top or box.y >= selected_bottom) continue;
+        try testing.expectEqual(selection, command.kind.rectangle.color);
+        fills += 1;
     }
-    try testing.expectEqual(2, gutters);
+    try testing.expectEqual(2, fills);
+}
+
+// no reference test: user decision 12-02 (lane DG). A selected line has one fill under its
+// numbers and its code; Targino drew #3c2e3c under the numbers and #2d1524 under the code.
+test "app Diff pixels: a selected line has one fill under the numbers and the code in each theme" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const first = try box_of(ctx, "diff_line_0");
+    const from = ymui.event.Point{ .x = first.x + 3, .y = first.y + 20 };
+    const to = ymui.event.Point{ .x = from.x, .y = from.y + 19.5 };
+    try t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = from } });
+    try t.push(.{ .motion = .{ .position = to, .button = .left } });
+    try t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = to } });
+    _ = try t.settle(ctx, &app);
+    const selected = app.diff.body.selection orelse return error.MissingSelection;
+    try testing.expect(selected.lines);
+    var themes_seen: u32 = 0;
+    for (std.enums.values(ymui.themes.ThemeId)) |id| {
+        if (!ymui.themes.listed(id, .window)) continue;
+        errdefer std.debug.print("theme {t}\n", .{id});
+        app.take_setting(.{ .key = "theme", .value = .{ .string = ymui.themes.id_name(id) } });
+        _ = try t.settle(ctx, &app);
+        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const theme = &ctx.options.theme;
+        const expected = theme.diff_selection_bg orelse theme.rgba(.selection);
+        const row = try box_of(ctx, "diff_line_1");
+        // The row box and any box under the numbers; the 2 px sign bar is the accent.
+        var fills: u32 = 0;
+        for (frame.commands) |command| {
+            if (command.kind != .rectangle) continue;
+            const box = command.box;
+            if (box.x != row.x or box.y != row.y or box.height != row.height) continue;
+            if (box.width <= 2) continue;
+            try testing.expectEqual(expected, command.kind.rectangle.color);
+            fills += 1;
+        }
+        try testing.expect(fills > 0);
+        themes_seen += 1;
+    }
+    try testing.expect(themes_seen > 2);
 }
 
 // reference: src/gui/app_diff_sel.odin:125
