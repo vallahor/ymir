@@ -6,36 +6,64 @@ scissor_end 0,0 0x0
 text 66,0 1x1 role=ui color=muted "⋯" icon=more
 rectangle 117,0 2x1 color=surface radius=round tag=panel_pair
 text 117,0 1x1 role=ui color=muted "◧" icon=panel_left
-text 118,0 1x1 role=ui color=muted "◨" icon=panel_right
-scissor_start 0,1 120x9
-rectangle 0,1 120x1 color=tab_bar radius=none tag=center_tabs
+rectangle 118,0 1x1 color=selection radius=round tag=toggle_diff
+text 118,0 1x1 role=ui color=strong "◨" icon=panel_right
+scissor_start 0,1 75x9
+rectangle 0,1 75x1 color=tab_bar radius=none tag=center_tabs
 rectangle 0,1 6x1 color=tab_active radius=round tag=main_tab
 text 1,1 4x1 role=small color=text "Main"
 text 7,1 1x1 role=ui color=muted "+" icon=plus
-text 49,2 22x1 role=ui color=muted "Send a prompt to start"
-scissor_start 1,5 118x4
-rectangle 1,5 118x4 color=background radius=pill tag=prompt_card
-scissor_start 2,6 116x1
+text 26.5,2 22x1 role=ui color=muted "Send a prompt to start"
+scissor_start 1,5 73x4
+rectangle 1,5 73x4 color=background radius=pill tag=prompt_card
+scissor_start 2,6 71x1
 scissor_end 0,0 0x0
-scissor_start 2,7 116x1
+scissor_start 2,7 71x1
 scissor_start 2,7 1x1
 text 2,7 1x1 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 104,7 10x1
-text 105,7 8x1 role=small color=muted "Access ▾"
+scissor_start 59,7 10x1
+text 60,7 8x1 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 115,7 1x1
-text 115,7 1x1 role=ui color=muted "♪" icon=mic
+scissor_start 70,7 1x1
+text 70,7 1x1 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
-scissor_start 117,7 1x1
-rectangle 117,7 1x1 color=border radius=pill tag=send
-text 117,7 1x1 role=ui color=surface "↑" icon=arrow_up
+scissor_start 72,7 1x1
+rectangle 72,7 1x1 color=border radius=pill tag=send
+text 72,7 1x1 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 1,5 118x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
+border 1,5 73x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
-scissor_start 0,9 120x1
+scissor_start 0,9 75x1
 text 0,9 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+scissor_start 75,1 45x9
+rectangle 75,1 45x9 color=surface radius=none tag=right_card
+rectangle 76,1 10x1 color=raised radius=round tag=panel_tab
+text 77,1 1x1 role=ui color=strong "±" icon=file_diff
+text 79,1 4x1 role=small color=text "Diff"
+text 84,1 1x1 role=ui color=muted "×" icon=close
+text 116,1 1x1 role=ui color=muted "+" icon=plus
+text 118,1 1x1 role=ui color=muted "⤢" icon=expand
+scissor_start 76,2 44x1
+text 78,2 7x1 role=ui color=text "Changes"
+text 85,2 1x1 role=small color=faint "▾" icon=chevron_down
+text 107,2 1x1 role=ui color=muted "↻" icon=refresh
+rectangle 109,2 4x1 color=background radius=card tag=views
+rectangle 109,2 2x1 color=selection radius=round tag=stacked
+text 109,2 1x1 role=ui color=strong "☰" icon=stacked
+text 111,2 1x1 role=ui color=muted "◫" icon=split
+rectangle 113,2 2x1 color=selection radius=round tag=wrap
+text 113,2 1x1 role=ui color=strong "↩" icon=wrap
+rectangle 115,2 2x1 color=selection radius=round tag=ws
+text 115,2 1x1 role=ui color=strong "¶" icon=whitespace
+text 117,2 1x1 role=ui color=muted "⊢" icon=tree
+border 76,2 44x1 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
+scissor_end 0,0 0x0
+scissor_start 76,3 44x7
+scissor_end 0,0 0x0
+border 75,1 45x9 color=border kind=thin radius=none width=1,0,0,0 tag=right_card
 scissor_end 0,0 0x0
 caret 2,6 1x1 shape=bar
