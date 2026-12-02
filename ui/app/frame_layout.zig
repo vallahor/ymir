@@ -316,7 +316,7 @@ pub const Placed = struct {
         item: dock.Item,
         strip: f32,
     ) Rect {
-        const found = tree.find(item);
+        const found = tree.find_opt(item) orelse return .{};
         const number = @backingInt(found.leaf);
         if (!placed.shown[number]) return .{};
         const leaf = &tree.nodes[number].leaf;

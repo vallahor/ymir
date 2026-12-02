@@ -8,8 +8,41 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-/// The panels of the frame. The sidebar is a panel like the others.
-pub const Item = enum(u8) { sidebar, chat, views };
+/// The panels of the frame. The sidebar and every tab kind are dockable panels.
+pub const Item = enum(u8) {
+    sidebar,
+    chat,
+    views,
+    files,
+    file,
+    terminal,
+    nets,
+    plan,
+    worker,
+    settings,
+
+    pub fn optional(item: Item) bool {
+        return switch (item) {
+            .sidebar, .chat, .views => false,
+            .files, .file, .terminal, .nets, .plan, .worker, .settings => true,
+        };
+    }
+
+    pub fn label(item: Item) []const u8 {
+        return switch (item) {
+            .sidebar => "Sidebar",
+            .chat => "Chat",
+            .views => "Views",
+            .files => "Files",
+            .file => "File",
+            .terminal => "Terminal",
+            .nets => "Nets",
+            .plan => "Plan",
+            .worker => "Worker",
+            .settings => "Settings",
+        };
+    }
+};
 pub const ITEMS_MAX: u32 = std.enums.values(Item).len;
 /// A full binary tree with one panel per leaf: no operation needs more nodes.
 pub const NODES_MAX: u32 = 2 * ITEMS_MAX - 1;
@@ -162,14 +195,42 @@ pub const Tree = struct {
         return count;
     }
 
-    /// The stack that holds `item`; a valid tree holds each item once.
-    pub fn find(tree: *const Tree, item: Item) Place {
+    /// The stack that holds `item`, or null when an optional panel is closed.
+    pub fn find_opt(tree: *const Tree, item: Item) ?Place {
         for (tree.nodes, 0..) |node, number| {
             if (node != .leaf) continue;
             const slot = std.mem.findScalar(Item, node.leaf.slice(), item) orelse continue;
             return .{ .leaf = .at(@intCast(number)), .slot = @intCast(slot) };
         }
-        unreachable; // Every operation keeps each item in one stack; `valid` admits a load.
+        return null;
+    }
+
+    /// True when `item` is currently docked or floating in `tree`.
+    pub fn contains(tree: *const Tree, item: Item) bool {
+        return tree.find_opt(item) != null;
+    }
+
+    /// The stack that holds `item`; asserts that `item` is in `tree`.
+    pub fn find(tree: *const Tree, item: Item) Place {
+        return tree.find_opt(item) orelse unreachable;
+    }
+
+    /// Opens `item` into leaf `target` (or activates it when already present).
+    pub fn open(tree: *Tree, item: Item, target: Index) Error!void {
+        if (tree.find_opt(item) != null) {
+            tree.show(item);
+            return;
+        }
+        const stack = tree.leaf(target) orelse return error.NotLeaf;
+        stack.insert(stack.len, item);
+    }
+
+    /// Closes optional panel `item`, removing it from its stack and collapsing empty leaves.
+    pub fn close_item(tree: *Tree, item: Item) Error!void {
+        if (!item.optional()) return error.Pinned;
+        const from = tree.find_opt(item) orelse return error.Unchanged;
+        if (tree.is_last_in_main(from)) return error.Last;
+        tree.take(from);
     }
 
     pub fn leaf(tree: *Tree, index: Index) ?*Leaf {
@@ -342,16 +403,14 @@ pub const Tree = struct {
     fn dock_home(tree: *Tree, item: Item, home: Home) void {
         switch (home) {
             .default => {},
-            .join => |at| {
-                const place = tree.find(at.anchor);
+            .join => |at| if (tree.find_opt(at.anchor)) |place| {
                 if (tree.float_of(place.leaf) == null) {
                     const stack = tree.leaf(place.leaf).?;
                     stack.insert(@min(at.slot, stack.len), item);
                     return;
                 }
             },
-            .split => |at| {
-                const place = tree.find(at.anchor);
+            .split => |at| if (tree.find_opt(at.anchor)) |place| {
                 if (tree.float_of(place.leaf) == null) {
                     var node = place.leaf;
                     for (0..at.levels) |_| {
@@ -522,8 +581,13 @@ pub const Tree = struct {
                 },
             }
         }
-        for (counts) |count| {
-            if (count != 1) return false;
+        for (std.enums.values(Item)) |item| {
+            const count = counts[@backingInt(item)];
+            if (item.optional()) {
+                if (count > 1) return false;
+            } else {
+                if (count != 1) return false;
+            }
         }
         for (tree.nodes, seen) |node, reached| {
             if (!reached and node != .free) return false;
