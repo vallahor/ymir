@@ -2427,7 +2427,8 @@ test "plugin host: a trusted Lua plugin whose entry changed after the check does
 // no reference test: git grep -n snapshot a0301b53d -- src/plugin_host (host.odin:517-525
 // writes the copy in a 0700 folder; host.odin:145 removes it on destroy)
 test "plugin host: a native library loads from a private copy of the hashed bytes" {
-    try skip_on_windows();
+    // A comptime skip: Windows file permissions have no toMode, so the body must not compile there.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
