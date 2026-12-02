@@ -580,14 +580,38 @@ fn measure_button_insets(
     image: Image,
     rect: Rect,
     density: u8,
+    bg: Color,
     fill: Color,
     border: ?Color,
 ) !ButtonInsets {
     const d: f32 = @floatFromInt(density);
-    const outer_left: u32 = @intFromFloat(@round(rect.x * d));
-    const outer_top: u32 = @intFromFloat(@round(rect.y * d));
-    const outer_right: u32 = @intFromFloat(@round((rect.x + rect.width) * d));
-    const outer_bottom: u32 = @intFromFloat(@round((rect.y + rect.height) * d));
+    const est_left: u32 = @intFromFloat(@round(rect.x * d));
+    const est_top: u32 = @intFromFloat(@round(rect.y * d));
+    const est_right: u32 = @intFromFloat(@round((rect.x + rect.width) * d));
+    const est_bottom: u32 = @intFromFloat(@round((rect.y + rect.height) * d));
+    const margin: u32 = 4 * @as(u32, density);
+    const scan_l = est_left -| margin;
+    const scan_r = @min(image.width, est_right + margin);
+    const scan_t = est_top -| margin;
+    const scan_b = @min(image.height, est_bottom + margin);
+    const scan_mid_y = (est_top + est_bottom) / 2;
+    const scan_mid_x = (est_left + est_right) / 2;
+    var outer_left = scan_l;
+    while (outer_left < scan_r and std.meta.eql(image.pixel(outer_left, scan_mid_y).*, bg)) {
+        outer_left += 1;
+    }
+    var outer_right = scan_r;
+    while (outer_right > outer_left and std.meta.eql(image.pixel(outer_right - 1, scan_mid_y).*, bg)) {
+        outer_right -= 1;
+    }
+    var outer_top = scan_t;
+    while (outer_top < scan_b and std.meta.eql(image.pixel(scan_mid_x, outer_top).*, bg)) {
+        outer_top += 1;
+    }
+    var outer_bottom = scan_b;
+    while (outer_bottom > outer_top and std.meta.eql(image.pixel(scan_mid_x, outer_bottom - 1).*, bg)) {
+        outer_bottom -= 1;
+    }
     try expect(outer_right > outer_left and outer_bottom > outer_top);
 
     const mid_y = (outer_top + outer_bottom) / 2;
@@ -675,8 +699,8 @@ test "start view paint: Start chat and Start worktree share height and inner pad
         app.set_project("ymir");
         var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
         try driver.inner.init(gpa, std.testing.io, .{
-            .width = 1400,
-            .height = 900,
+            .width = 1086,
+            .height = 781,
             .density = density,
             .target = .offscreen,
         });
@@ -702,12 +726,77 @@ test "start view paint: Start chat and Start worktree share height and inner pad
         const accent = rgba_bytes(theme.rgba(.accent));
         const input_fill = rgba_bytes(theme.rgba(.input));
         const border_col = rgba_bytes(theme.rgba(.border));
-
-        const chat_label = try caption(ctx, chat, "Start chat");
-        const wt_label = try caption(ctx, worktree, "Start worktree");
-        const chat_m = try measure_button_insets(image, chat, density, accent, null);
-        const wt_m = try measure_button_insets(image, worktree, density, input_fill, border_col);
         const d: f32 = @floatFromInt(density);
+        const bg = image.pixel(
+            @intFromFloat(@round(chat.x * d)),
+            @as(u32, @intFromFloat(@round(chat.y * d))) - 4 * @as(u32, density),
+        ).*;
+
+        var chat_rect_cmd: ?ymui.command.Command = null;
+        var wt_rect_cmd: ?ymui.command.Command = null;
+        var chat_text_cmd: ?ymui.command.Command = null;
+        var wt_text_cmd: ?ymui.command.Command = null;
+        for (ctx.commands.items) |c| {
+            switch (c.kind) {
+                .rectangle => {
+                    if (std.meta.eql(c.box, chat)) chat_rect_cmd = c;
+                    if (std.meta.eql(c.box, worktree)) wt_rect_cmd = c;
+                },
+                .text => |t| {
+                    if (chat.contains(c.box.center()) and
+                        std.mem.eql(u8, ctx.event_text(t.text), "Start chat"))
+                    {
+                        chat_text_cmd = c;
+                    }
+                    if (worktree.contains(c.box.center()) and
+                        std.mem.eql(u8, ctx.event_text(t.text), "Start worktree"))
+                    {
+                        wt_text_cmd = c;
+                    }
+                },
+                else => {},
+            }
+        }
+        const chat_r = chat_rect_cmd orelse return error.MissingBox;
+        const wt_r = wt_rect_cmd orelse return error.MissingBox;
+        const chat_t = chat_text_cmd orelse return error.MissingTabCaption;
+        const wt_t = wt_text_cmd orelse return error.MissingTabCaption;
+        // Same corner radius and font role; only fill differs (accent vs secondary input).
+        try std.testing.expectEqual(chat_r.kind.rectangle.radius, wt_r.kind.rectangle.radius);
+        try std.testing.expectEqual(theme.rgba(.accent), chat_r.kind.rectangle.color);
+        try std.testing.expectEqual(theme.rgba(.input), wt_r.kind.rectangle.color);
+        try std.testing.expectEqual(chat_t.box.height, wt_t.box.height);
+        try std.testing.expectEqual(
+            ctx.data.items[@backingInt(chat_t.data)].role,
+            ctx.data.items[@backingInt(wt_t.data)].role,
+        );
+
+        const chat_label = chat_t.box;
+        const wt_label = wt_t.box;
+        const chat_m = try measure_button_insets(image, chat, density, bg, accent, null);
+        const wt_m = try measure_button_insets(image, worktree, density, bg, input_fill, border_col);
+        // Drawn outer vertical bounds and ink vertical bounds match exactly.
+        try std.testing.expectEqual(chat_m.outer_top, wt_m.outer_top);
+        try std.testing.expectEqual(chat_m.outer_bottom, wt_m.outer_bottom);
+        try std.testing.expectEqual(chat_m.ink_top, wt_m.ink_top);
+        try std.testing.expectEqual(chat_m.ink_bottom, wt_m.ink_bottom);
+        // Rendered top-left corner silhouette matches pixel-for-pixel across the corner radius.
+        const corner_rows: u32 = @intFromFloat(@ceil(chat_r.kind.rectangle.radius * d));
+        for (0..corner_rows) |dy| {
+            var chat_dx: u32 = 0;
+            while (chat_dx < corner_rows and
+                std.meta.eql(image.pixel(chat_m.outer_left + chat_dx, chat_m.outer_top + @as(u32, @intCast(dy))).*, bg))
+            {
+                chat_dx += 1;
+            }
+            var wt_dx: u32 = 0;
+            while (wt_dx < corner_rows and
+                std.meta.eql(image.pixel(wt_m.outer_left + wt_dx, wt_m.outer_top + @as(u32, @intCast(dy))).*, bg))
+            {
+                wt_dx += 1;
+            }
+            try std.testing.expectEqual(chat_dx, wt_dx);
+        }
         // Layout label insets from the drawn inner edge match symmetrically within 1 physical px.
         const chat_box_l = chat_label.x * d - @as(f32, @floatFromInt(chat_m.inner_left));
         const chat_box_r = @as(f32, @floatFromInt(chat_m.inner_right)) -
