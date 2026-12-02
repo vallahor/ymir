@@ -2449,3 +2449,57 @@ test "palette Skills action opens Skills popover even with zero skills" {
     try testing.expect(screen.ctx.find_tag("skills") != null);
     try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
 }
+
+fn run_palette_action(screen: *Screen, query: []const u8) !void {
+    screen.app.palette.open_command();
+    try screen.settle();
+    try screen.t.write_text(query);
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+}
+
+// reference: src/gui/app_plugin_runtime.odin:189 (Plugins: Reload / Inspect),
+// src/gui/app_palette.odin:109 (Compact context).
+test "palette actions: folder picker, plugins, copy path, layout and compact emit visible results" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &.{});
+    defer screen.deinit();
+    const app = &screen.app;
+
+    try run_palette_action(&screen, "New session in");
+    try testing.expect(app.take_folder_picker());
+
+    try run_palette_action(&screen, "Plugins: Reload");
+    try testing.expect(std.mem.find(
+        u8,
+        screen.t.recorded(),
+        "Plugins: client runtime reloaded",
+    ) != null);
+
+    try run_palette_action(&screen, "Plugins: Inspect");
+    try testing.expect(std.mem.find(u8, screen.t.clipboard_text(), "\"role\":\"client\"") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        screen.t.recorded(),
+        "Plugins: diagnostics copied",
+    ) != null);
+
+    app.palette.can_copy_session_path = true;
+    const sample_path = "/tmp/demo/.ymir/local/sessions/s_1/session.db";
+    @memcpy(app.session_path[0..sample_path.len], sample_path);
+    app.session_path_len = sample_path.len;
+    try run_palette_action(&screen, "Copy session path");
+    try testing.expectEqualStrings(sample_path, screen.t.clipboard_text());
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Copied session path") != null);
+
+    try run_palette_action(&screen, "Save layout");
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Saved layout") != null);
+
+    try run_palette_action(&screen, "Reset layout");
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Reset layout") != null);
+
+    try run_palette_action(&screen, "Compact context");
+    try testing.expectEqual(Intent.compact, app.take_intent());
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Compacting context") != null);
+}
