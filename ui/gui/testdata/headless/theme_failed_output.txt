@@ -1,0 +1,34 @@
+# Lane DG, user decision 12-02: a failed tool's output body is danger_text (muted text with some
+# danger), softer than danger; its X and "exit 2" stay danger. Shots in Targino (the default) and
+# Catppuccin Latte, at scale 1 and 2.
+size 1400 900
+wait "Send a prompt to start"
+type "build"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "build"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "build"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "bash", "arguments": {"command": "zig build"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "bash", "args": {"command": "zig build"}}
+agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "src/a.zig:3:1: error: expected ';'\nbuild failed\nCommand exited with code 2"}]}, "isError": true}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+wait "zig build" 5000
+click "zig build"
+wait "build failed"
+expect "exit 2"
+shot build/headless-shots/failed_output-targino-s1.png 260 80 620 620 scale 1
+shot build/headless-shots/failed_output-targino-s2.png 260 80 620 620 scale 2
+click "<Oct_Gear>"
+click "=Appearance"
+wait "=Targino (server)"
+click "=Targino (server)"
+wait "=Catppuccin Latte"
+click "=Catppuccin Latte"
+click "<Oct_Gear>"
+wait "build failed"
+shot build/headless-shots/failed_output-catppuccin_latte-s1.png 260 80 620 620 scale 1
+shot build/headless-shots/failed_output-catppuccin_latte-s2.png 260 80 620 620 scale 2
+quit
