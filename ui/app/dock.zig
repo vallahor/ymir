@@ -47,12 +47,30 @@ pub const ITEMS_MAX: u32 = std.enums.values(Item).len;
 /// A full binary tree with one panel per leaf: no operation needs more nodes.
 pub const NODES_MAX: u32 = 2 * ITEMS_MAX - 1;
 
-/// The saved layouts a user keeps, by name: "Layout 1" to "Layout 9".
+/// The saved layouts a user keeps, with default names "Layout 1" to "Layout 9" or custom names.
 pub const LAYOUTS_MAX: u32 = 9;
+pub const LAYOUT_NAME_BYTES_MAX: usize = 32;
 pub const LAYOUT_NAMES: [LAYOUTS_MAX][]const u8 = names: {
     var names: [LAYOUTS_MAX][]const u8 = undefined;
     for (&names, 1..) |*name, number| name.* = std.fmt.comptimePrint("Layout {d}", .{number});
     break :names names;
+};
+
+pub const LayoutName = struct {
+    bytes: [LAYOUT_NAME_BYTES_MAX]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn slice(name: *const LayoutName) []const u8 {
+        return name.bytes[0..name.len];
+    }
+
+    pub fn from(text: []const u8) LayoutName {
+        var out: LayoutName = .{};
+        const n: u8 = @intCast(@min(text.len, LAYOUT_NAME_BYTES_MAX));
+        @memcpy(out.bytes[0..n], text[0..n]);
+        out.len = n;
+        return out;
+    }
 };
 
 pub const Index = enum(u32) {
