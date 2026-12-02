@@ -860,3 +860,83 @@ test "files view: pixel mode draws Refresh and Copy path icon buttons" {
     try testing.expect(ctx.find_tag("copy_path") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Binary file, 3 KB") != null);
 }
+
+// reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:249
+test "files view: drawn colours of lua and zig operators, keyword.operator and delimiters" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    defer t.deinit();
+
+    const Role = ymir_client.wire.HighlightRole;
+    const op_color = comptime ymui.themes.hex("#794966");
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.files.draw(c, 500, .{ .font = 0, .focused = true, .composer = .none });
+        }
+    };
+
+    // Lua snippet: =, ==, not, ~=, ;
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{ "init.lua", "roles.zig" });
+    try testing.expect(files.open(.{ .path = "init.lua" }));
+    const lua = "a = not b ~= c == d;";
+    const lua_spans = [_]HighlightSpan{
+        .{ 2, 1, @backingInt(Role.operator) },
+        .{ 4, 3, @backingInt(Role.keyword_operator) },
+        .{ 10, 2, @backingInt(Role.operator) },
+        .{ 15, 2, @backingInt(Role.operator) },
+        .{ 19, 1, @backingInt(Role.punct_delimiter) },
+    };
+    try files.receive_source(gpa, lua, lua.len, &lua_spans);
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+    const lua_frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    for ([_][]const u8{ "=", "not", "~=", "==", ";" }) |tok| {
+        var matched = false;
+        for (lua_frame.commands) |cmd| {
+            if (cmd.kind != .text) continue;
+            const bytes = std.mem.trim(
+                u8,
+                lua_frame.text[cmd.kind.text.text.start..][0..cmd.kind.text.text.len],
+                " ",
+            );
+            if (std.mem.eql(u8, bytes, tok)) {
+                matched = true;
+                try testing.expectEqual(op_color, cmd.kind.text.color);
+            }
+        }
+        try testing.expect(matched);
+    }
+
+    // Zig snippet: = and ;
+    try testing.expect(files.open(.{ .path = "roles.zig" }));
+    const zig = "const x = 1;";
+    const zig_spans = [_]HighlightSpan{
+        .{ 8, 1, @backingInt(Role.operator) },
+        .{ 11, 1, @backingInt(Role.punct_delimiter) },
+    };
+    try files.receive_source(gpa, zig, zig.len, &zig_spans);
+    _ = try t.settle(ctx, &screen);
+    const zig_frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    for ([_][]const u8{ "=", ";" }) |tok| {
+        var matched = false;
+        for (zig_frame.commands) |cmd| {
+            if (cmd.kind != .text) continue;
+            const bytes = std.mem.trim(
+                u8,
+                zig_frame.text[cmd.kind.text.text.start..][0..cmd.kind.text.text.len],
+                " ",
+            );
+            if (std.mem.eql(u8, bytes, tok)) {
+                matched = true;
+                try testing.expectEqual(op_color, cmd.kind.text.color);
+            }
+        }
+        try testing.expect(matched);
+    }
+}

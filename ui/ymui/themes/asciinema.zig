@@ -50,7 +50,7 @@ pub const ASCIINEMA: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#cccccc"), // embedded
         .keyword = hex("#dd3c69"), // keyword

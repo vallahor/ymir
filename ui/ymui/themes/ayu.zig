@@ -95,7 +95,7 @@ const Syntax = struct {
 };
 
 fn code(syntax: *const Syntax) themes.Code {
-    return .init(.{
+    return themes.code_colors(.{
         .none = .{},
         .plain = syntax.primary,
         .keyword = syntax.keyword,

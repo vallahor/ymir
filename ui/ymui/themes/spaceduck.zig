@@ -50,7 +50,7 @@ pub const SPACEDUCK: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#ecf0c1"), // embedded
         .keyword = hex("#c86d8c"), // keyword

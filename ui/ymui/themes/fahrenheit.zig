@@ -51,7 +51,7 @@ pub const FAHRENHEIT: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#dcdcdc"), // embedded
         .keyword = hex("#cb4a05"), // keyword

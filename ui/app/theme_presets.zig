@@ -41,7 +41,7 @@ pub fn classic() Theme {
             .pane_border = .{},
             .clear = .{},
         }),
-        .code = .init(.{
+        .code = ymui.themes.code_colors(.{
             .none = .{},
             .plain = .{},
             .keyword = rgb(198, 146, 230),
@@ -153,6 +153,28 @@ pub const CODE_ROLE = std.StaticStringMap(ymui.command.CodeRole).initComptime(.{
     .{ "variable_builtin", .variable_builtin },
     .{ "property", .property },
     .{ "attr", .attribute },
+    .{ "operator", .operator },
+    .{ "keyword_operator", .keyword_operator },
+    .{ "keyword_directive", .keyword_directive },
+    .{ "punct_delimiter", .punct_delimiter },
+    .{ "punct_special", .punct_special },
+    .{ "string_special", .string_special },
+    .{ "function_macro", .function_macro },
+    .{ "namespace", .namespace },
+    .{ "module", .module },
+    .{ "label", .label },
+    .{ "macro", .macro },
+    .{ "todo", .todo },
+    .{ "debug", .debug },
+    .{ "lifetime", .lifetime },
+    .{ "text_literal", .text_literal },
+    .{ "text_uri", .text_uri },
+    .{ "parameter", .parameter },
+    .{ "parameter_reference", .parameter_reference },
+    .{ "tag", .tag },
+    .{ "tag_delimiter", .tag_delimiter },
+    .{ "tag_attribute", .tag_attribute },
+    .{ "tag_tsx", .tag_tsx },
 });
 
 fn rgb(r: u8, g: u8, b: u8) Rgba {

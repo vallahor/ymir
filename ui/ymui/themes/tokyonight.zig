@@ -50,7 +50,7 @@ pub const TOKYO_MOON: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#c0caf5"), // embedded
         .keyword = hex("#ed8796"), // keyword

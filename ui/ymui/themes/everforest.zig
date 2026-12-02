@@ -50,7 +50,7 @@ pub const EVERFOREST_LIGHT: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#5f6d75"), // embedded
         .keyword = hex("#e67e80"), // keyword

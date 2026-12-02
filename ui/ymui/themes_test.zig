@@ -85,26 +85,49 @@ test "themes: Targino has the values of its source table" {
         errdefer std.debug.print("{t}\n", .{row[0]});
         try testing.expectEqual(try parse_hex(row[1]), targino.colors.get(row[0]));
     }
+    // reference: ~/.local/share/nvim/site/pack/core/opt/targino.nvim/lua/targino/init.lua:200
     // The tree-sitter groups of targino.nvim: a row for each role.
     const code_rows = [_]struct { CodeRole, []const u8 }{
-        .{ .plain, "#a98d92" }, // Normal, @variable
-        .{ .keyword, "#a1495c" }, // @keyword
-        .{ .keyword_control, "#794966" }, // @keyword.return, .conditional, .repeat
-        .{ .keyword_import, "#96674e" }, // @keyword.import
-        .{ .type, "#806292" }, // @type
-        .{ .function, "#c58d5d" }, // @function, @function.call, @function.builtin
-        .{ .constant, "#a8899c" }, // @constant
-        .{ .constant_builtin, "#9b668f" }, // @constant.builtin
-        .{ .string, "#b16d8a" }, // @string
-        .{ .string_escape, "#794966" }, // @string.escape
-        .{ .number, "#d16d8a" }, // @number
-        .{ .boolean, "#d16d8a" }, // @boolean
-        .{ .comment, "#445544" }, // @comment
-        .{ .punctuation, "#794966" }, // @punctuation.delimiter, @operator
-        .{ .punct_bracket, "#95667c" }, // @punctuation.bracket
-        .{ .variable_builtin, "#806292" }, // @variable.builtin
-        .{ .property, "#926c83" }, // @property, @variable.member
-        .{ .attribute, "#a8899c" }, // @attribute
+        .{ .plain, "#a98d92" }, // Normal, @variable (init.lua:14,214)
+        .{ .keyword, "#a1495c" }, // @keyword (init.lua:208)
+        .{ .keyword_control, "#794966" }, // @keyword.return, .conditional, .repeat (210,250-253)
+        .{ .keyword_import, "#96674e" }, // @keyword.import (init.lua:201)
+        .{ .type, "#806292" }, // @type (init.lua:225)
+        .{ .function, "#c58d5d" }, // @function, @function.call, @function.builtin (230,264-265)
+        .{ .constant, "#a8899c" }, // @constant (init.lua:243)
+        .{ .constant_builtin, "#9b668f" }, // @constant.builtin (init.lua:244)
+        .{ .string, "#b16d8a" }, // @string (init.lua:204)
+        .{ .string_escape, "#794966" }, // @string.escape (init.lua:206)
+        .{ .number, "#d16d8a" }, // @number (init.lua:240)
+        .{ .boolean, "#d16d8a" }, // @boolean (init.lua:242)
+        .{ .comment, "#445544" }, // @comment (init.lua:263)
+        .{ .punctuation, "#794966" }, // @punctuation.delimiter, .special (init.lua:246,248)
+        .{ .punct_bracket, "#95667c" }, // @punctuation.bracket (init.lua:247)
+        .{ .variable_builtin, "#806292" }, // @variable.builtin (init.lua:215)
+        .{ .property, "#926c83" }, // @property, @variable.member (init.lua:236-237)
+        .{ .attribute, "#a8899c" }, // @attribute (init.lua:219)
+        .{ .operator, "#794966" }, // @operator (init.lua:249)
+        .{ .keyword_operator, "#794966" }, // @keyword.operator (init.lua:212)
+        .{ .keyword_directive, "#95667c" }, // @keyword.directive (init.lua:213)
+        .{ .punct_delimiter, "#794966" }, // @punctuation.delimiter (init.lua:246)
+        .{ .punct_special, "#794966" }, // @punctuation.special (init.lua:248)
+        .{ .string_special, "#95667c" }, // @string.special (init.lua:207)
+        .{ .function_macro, "#9b668f" }, // @function.macro (init.lua:231)
+        .{ .namespace, "#8f5e7b" }, // @namespace (init.lua:224)
+        .{ .module, "#806292" }, // @module (init.lua:226)
+        .{ .label, "#96516e" }, // @label (init.lua:256)
+        .{ .macro, "#926c83" }, // @macro (init.lua:257)
+        .{ .todo, "#af655a" }, // @todo (init.lua:258)
+        .{ .debug, "#794966" }, // @debug (init.lua:260)
+        .{ .lifetime, "#9b668f" }, // @storageclass.lifetime (init.lua:262)
+        .{ .text_literal, "#9f8d8c" }, // @text.literal (init.lua:267)
+        .{ .text_uri, "#b16d8a" }, // @text.uri (init.lua:223)
+        .{ .parameter, "#a98d92" }, // @variable.parameter (init.lua:238)
+        .{ .parameter_reference, "#9f8d8c" }, // @variable.parameter.reference (init.lua:239)
+        .{ .tag, "#a1495c" }, // @tag, @tag.builtin (init.lua:270-271)
+        .{ .tag_delimiter, "#95667c" }, // @tag.delimiter (init.lua:217)
+        .{ .tag_attribute, "#926c83" }, // @tag.attribute (init.lua:273)
+        .{ .tag_tsx, "#c58d5d" }, // @tag.tsx (init.lua:272)
     };
     try testing.expectEqual(@typeInfo(CodeRole).@"enum".field_names.len - 1, code_rows.len);
     for (code_rows) |row| {

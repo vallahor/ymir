@@ -51,7 +51,7 @@ pub const HARPER: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#a8a49d"), // embedded
         .keyword = hex("#ff5874"), // keyword

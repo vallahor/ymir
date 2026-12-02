@@ -51,7 +51,7 @@ pub const AURORA_LIGHT: themes.Preset = .{
         .pane_border = .{}, // No pane outline.
         .clear = .{}, // Transparent override.
     }),
-    .code = .init(.{
+    .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
         .plain = hex("#333333"), // variable
         .keyword = hex("#0433ff"), // keyword
