@@ -612,9 +612,12 @@ The server colours code; a client only draws. `x-ymir/highlight` is a list of en
 start, with no overlap. `role` is the index of one of these roles, in this order: `plain` 0, `keyword` 1,
 `keyword_control` 2, `keyword_import` 3, `type` 4, `function` 5, `constant` 6, `constant_builtin` 7, `string` 8,
 `string_escape` 9, `number` 10, `boolean` 11, `comment` 12, `punctuation` 13, `punct_bracket` 14,
-`variable_builtin` 15, `property` 16, `attribute` 17. A client maps each role to a colour of its theme; it skips a
-span with an unknown role, a span before the end of the span before it, and the part of a span past the end of
-its text.
+`variable_builtin` 15, `property` 16, `attribute` 17, `operator` 18, `keyword_operator` 19,
+`keyword_directive` 20, `punct_delimiter` 21, `punct_special` 22, `string_special` 23, `function_macro` 24,
+`namespace` 25, `module` 26, `label` 27, `macro` 28, `todo` 29, `debug` 30, `lifetime` 31, `text_literal` 32,
+`text_uri` 33, `parameter` 34, `parameter_reference` 35, `tag` 36, `tag_delimiter` 37, `tag_attribute` 38,
+`tag_tsx` 39. A client maps each role to a colour of its theme; it skips a span with an unknown role, a span
+before the end of the span before it, and the part of a span past the end of its text.
 
 - Spans come only from a tree-sitter grammar and its `highlights.scm`. A text with no grammar, or a grammar with
   no highlight query, has no spans and shows plain. Built-in grammars embed their query; installed grammars read
