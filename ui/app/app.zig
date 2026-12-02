@@ -136,6 +136,8 @@ pub const Intent = union(enum) {
     palette_load,
     /// The palette's choice: `settings/write` at the scope of its key.
     write_setting: palette_file.Chosen,
+    /// The models level's choice for a worker: `workers/set_model`.
+    set_worker_model: palette_file.WorkerPick,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
     load_diff,
@@ -4443,7 +4445,10 @@ pub const App = struct {
     fn palette_action(app: *App, ctx: *Context, action: palette_file.Action) Error!void {
         switch (action) {
             .session => |index| app.ask(.{ .open = index }),
-            .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
+            .chosen => |chosen| if (app.palette.worker_pick(chosen)) |pick|
+                app.ask(.{ .set_worker_model = pick })
+            else
+                app.ask(.{ .write_setting = chosen }),
             .page => |page| app.show_settings_window(ctx, page),
             .manage_skills => app.show_settings_window(ctx, .skills),
             .skills_menu => {
