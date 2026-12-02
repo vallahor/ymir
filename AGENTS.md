@@ -4,7 +4,8 @@
 
 - `server/`: `ymir-server`, the server (host and runners). The one external contract is the wire.
 - `ui/gui/` and `ui/tui/`: clients (not started yet). They talk to the server only through the wire.
-- `tools/`: project scripts (`tools/*.lua`).
+- `tools/`: project programs in Zig that `build.zig` builds and runs. The `tools/*.lua` files there are old scripts
+  that move to Zig; do not add new ones.
 
 ## Rules
 
@@ -23,15 +24,18 @@
 - Write what the code does and why, in its own terms. Do not call code a port, a translation or a copy of another
   project. A needed outside reference (licence, algorithm, specification) goes in a comment that says where it comes
   from and why.
-- Scripts are Lua, never sh: every project script (checks, smoke runs, bench, release, conformance) is a `tools/*.lua`
-  file run by `ymir-server script FILE`, the same native evaluator as codemode, so it runs on macOS, Linux and Windows.
-- Lua in this repo is only for auxiliary scripts: project scripts (`tools/*.lua`: checks, benches, worktree chores) and
-  test or bench data. Everything else is Zig: server behavior, codemode helpers, preludes, built-in tools and built-in
-  plugins are native Zig, never embedded Lua (no `@embedFile` of a Lua prelude). Lua plugins are written by users; the
+- All project code is Zig, never Lua or sh. Zig has a build system: build, release, packaging, checks, smoke runs,
+  benches and conformance are `build.zig` steps, or small Zig programs in `tools/` that `build.zig` builds for the
+  host and runs (`b.addExecutable` + `b.addRunArtifact`). A fresh machine with Zig and no installed ymir runs every
+  step with `zig build <step>` on macOS, Linux and Windows. Do not run a Lua script from a build step. When you touch
+  an old `tools/*.lua`, move it to Zig (user decision 2026-12-02, lesson 168).
+- Lua in this repo is only test or bench data (inputs of codemode tests) and the user extension path below.
+  Server behavior, codemode helpers, preludes, built-in tools and built-in plugins are native Zig, never embedded
+  Lua (no `@embedFile` of a Lua prelude). Lua plugins are written by users; the
   server loads them on the one evaluator. Plugins call the harness, codemode and other features through Zig functions
   bound into the evaluator; a Lua connector file is allowed only when a plugin need has no other way, and it stays
   small.
-- Lua is the main extension path. One evaluator: codemode, scripts and Lua plugins. Never add a C Lua VM, or `io`,
+- Lua is the main extension path. One evaluator: codemode, user scripts and Lua plugins. Never add a C Lua VM, or `io`,
   `os`, `require` or FFI for plugins: a plugin's only effects are harness API calls through the policy check.
 - Closed sets are enums: a string with a closed set of values (kinds, states, modes, decisions, method names, error
   kinds, tool names, setting keys) is an enum inside the server. Pass and store the enum; compare with `switch`, not
