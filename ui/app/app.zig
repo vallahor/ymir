@@ -21,6 +21,7 @@ const markdown = @import("markdown.zig");
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
+const client_plugins = @import("client_plugins.zig");
 const settings_file = @import("settings_window.zig");
 const SettingsWindow = settings_file.Window;
 const mention_file = @import("mention.zig");
@@ -3300,12 +3301,8 @@ pub const App = struct {
         }
     }
 
-    /// The skills menu shows while the session's lists hold a skill (or have not come yet).
+    /// The skills menu stays open when requested, including with zero skills installed.
     fn skills_shown(app: *App) bool {
-        if (!app.skills.shown) return false;
-        const total = skills_menu_file.skill_count(&app.palette, true) +
-            skills_menu_file.skill_count(&app.palette, false);
-        if (app.palette.loaded and total == 0) app.skills.close();
         return app.skills.shown;
     }
 
@@ -4028,6 +4025,15 @@ pub const App = struct {
                     .slot = stack.len,
                     .area = frame_layout.drop_area(area, drop),
                 };
+            }
+            if (hover.drop == null) {
+                if (frame_layout.edge_drop(area, point)) |drop| {
+                    hover.drop = .{
+                        .drop = drop,
+                        .slot = stack.len,
+                        .area = frame_layout.drop_area(area, drop),
+                    };
+                }
             }
             return hover;
         }
@@ -4998,7 +5004,7 @@ pub const App = struct {
             }
         }
         if (popup == .skills and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
-            const id = ctx.find_tag("status_skills") orelse {
+            const id = ctx.find_tag("status_skills") orelse ctx.find_tag("status_more") orelse {
                 app.skills.close();
                 return;
             };
@@ -5097,6 +5103,43 @@ pub const App = struct {
                     },
                     .save_layout, .reset_layout, .load_layout, .delete_layout => {
                         app.dock_command(hook);
+                        const label: []const u8 = switch (hook) {
+                            .save_layout => "Saved layout",
+                            .reset_layout => "Reset layout",
+                            .load_layout => "Loaded layout",
+                            .delete_layout => "Deleted layout",
+                            else => unreachable,
+                        };
+                        app.toasts.push(.info, label, ctx.now_ms +| toasts_file.ERROR_MS);
+                        ctx.refresh(@src());
+                    },
+                }
+                switch (app.palette.take_plugin_command()) {
+                    .none => {},
+                    .reload => {
+                        app.toasts.push(
+                            .info,
+                            client_plugins.TOAST_RELOADED,
+                            ctx.now_ms +| toasts_file.ERROR_MS,
+                        );
+                        ctx.refresh(@src());
+                    },
+                    .inspect => {
+                        const diag = try client_plugins.format_inspect_json(
+                            app.gpa,
+                            &app.palette.plugin_commands,
+                        );
+                        defer app.gpa.free(diag);
+                        try ctx.copy(diag);
+                        app.toasts.push(
+                            .info,
+                            client_plugins.TOAST_INSPECT_COPIED,
+                            ctx.now_ms +| toasts_file.ERROR_MS,
+                        );
+                        ctx.refresh(@src());
+                    },
+                    .invoke => {
+                        app.toasts.push_error("Client plugin runtime is not attached", ctx.now_ms);
                         ctx.refresh(@src());
                     },
                 }
@@ -5288,6 +5331,9 @@ pub const App = struct {
             .toggle_changes => app.toggle_changes(ctx),
             .copy_session_path => if (app.session_path_len > 0) {
                 try ctx.copy(app.session_path[0..app.session_path_len]);
+                app.toasts.push(.info, "Copied session path", ctx.now_ms +| toasts_file.ERROR_MS);
+            } else {
+                app.toasts.push_error("Session has no file yet", ctx.now_ms);
             },
             .compact => _ = app.compact_now(ctx.now_ms),
             // The navigation opens its own levels; the top rows are the menu's.
@@ -5303,8 +5349,12 @@ pub const App = struct {
             app.toasts.push_error("Wait until the run has finished", now_ms);
             return false;
         }
-        if (app.current() == null) return false;
+        if (app.current() == null) {
+            app.toasts.push_error("No active session to compact", now_ms);
+            return false;
+        }
         app.ask(.compact);
+        app.toasts.push(.info, "Compacting context…", now_ms +| toasts_file.ERROR_MS);
         return true;
     }
 

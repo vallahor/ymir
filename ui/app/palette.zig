@@ -989,12 +989,10 @@ pub const Palette = struct {
                     };
                     count += 1;
                 }
-                if (!palette.skill_rows) for (palette.entries.items) |entry| {
-                    if (entry.kind != .skill) continue;
+                if (!palette.skill_rows and count < buffer.len) {
                     buffer[count] = .{ .label = "Skills…", .action = .skills_menu };
                     count += 1;
-                    break;
-                };
+                }
                 if (palette.can_install_skills) {
                     buffer[count] = .{ .label = "Manage skills…", .action = .manage_skills };
                     count += 1;
