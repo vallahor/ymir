@@ -3963,7 +3963,18 @@ const Models = struct {
                 models.backend_overrides,
                 entries,
             );
-            try list.appendSlice(arena, backend_rows);
+            var claude_ok: ?bool = null;
+            for (backend_rows) |row| {
+                if (std.mem.eql(u8, row.provider, @import("claude.zig").PROVIDER)) {
+                    const ready = claude_ok orelse blk: {
+                        const checked = try claude_backend_ready(arena, models.io, models.env);
+                        claude_ok = checked;
+                        break :blk checked;
+                    };
+                    if (!ready) continue;
+                }
+                try list.append(arena, row);
+            }
         }
         return list.items;
     }
@@ -6611,6 +6622,32 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqual(descriptor_module.Auth.none, open.descriptor.auth);
     try testing.expectEqualStrings("", open.secret);
     try testing.expect(try model_of(arena, "gone/x", &env, &.{}) == null);
+}
+
+fn claude_backend_ready(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+) error{OutOfMemory}!bool {
+    if (env.get(CLAUDE_TOKEN_ENV)) |tok| {
+        if (tok.len > 0) return true;
+    }
+    const status = try provider_check.claude_status(arena, io, env);
+    return status.logged_in;
+}
+
+// reference: src/gui/app_providers.odin:330,577 (claude_ready gates Claude Code models on login or
+// CLAUDE_CODE_OAUTH_TOKEN)
+test "runner process: claude_backend_ready requires OAuth token or Claude login" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expect(!try claude_backend_ready(arena, testing.io, &env));
+    try env.put(CLAUDE_TOKEN_ENV, "tok");
+    try testing.expect(try claude_backend_ready(arena, testing.io, &env));
 }
 
 // no reference test: git grep -nE 'YMIR_PROVIDER_(OPENAI|ANTHROPIC)[A-Z_]*_URL' a0301b53d
