@@ -711,8 +711,8 @@ pub fn thinking_level(
     stack: *const Stack,
 ) std.mem.Allocator.Error!ThinkingLevel {
     const merged = try merge(gpa, stack, "thinking");
-    // merge gives only one of the table's choices, and they are the level's tags.
-    return std.meta.stringToEnum(ThinkingLevel, plain_string(merged.value.?).?).?;
+    // merge gives only one of the table's choices: a level's tag or an older name of one.
+    return ThinkingLevel.parse(plain_string(merged.value.?).?).?;
 }
 
 /// Where the thinking level in force came from: `thinkingSource` of the session's
@@ -1748,13 +1748,21 @@ test "settings merge: context at merges field by field; a bad value gives nothin
     try testing.expectEqual(@as(u64, 90_000), try context_at(gpa, &stack));
 }
 
+// The thinking key: its values (and the older names minimal and max).
+// reference: src/settings_layers/settings_layers_test.odin:123
 test "settings merge: thinking" {
     const gpa = testing.allocator;
-    for (table.THINKING_VALUES) |value| {
-        const text = try gpa.print("\"{s}\"", .{value});
-        defer gpa.free(text);
+    const values = [_][]const u8{
+        "\"adaptive\"", "\"off\"",   "\"low\"",     "\"medium\"",
+        "\"high\"",     "\"xhigh\"", "\"minimal\"", "\"max\"",
+    };
+    for (values) |text| {
         try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .project, "thinking", text));
     }
+    try testing.expectEqual(
+        WriteCheck.ok,
+        try write_check(gpa, .session, "thinking", "\"high\""),
+    );
     try testing.expectEqual(
         WriteCheck.bad_value,
         try write_check(gpa, .global, "thinking", "\"turbo\""),

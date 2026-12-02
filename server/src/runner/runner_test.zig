@@ -2399,9 +2399,8 @@ fn expect_thinking(
     try testing.expectEqual(@as(usize, 1), count(state, want));
 }
 
+// Not ported: the unknown parent value ("bogus") has no form in the parent's enum.
 // reference: src/agent_core/prefix_pin_test.odin:306
-// Not ported: the unknown parent value ("bogus") has no form in the parent's enum, and the
-// settings check refuses the older name "max" of the session's pick.
 test "runner: session/read names the thinking level in force and its source" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -2428,9 +2427,9 @@ test "runner: session/read names the thinking level in force and its source" {
     try expect_thinking(fixture, &runner, "high", "workers");
     runner.run_thinking = .{ .level = .xhigh, .from = .worker_start };
     try expect_thinking(fixture, &runner, "xhigh", "worker_start");
-    // The session's pick wins over the parent's level.
+    // A pick stored with an older name.
     runner.run_thinking = .{ .level = .high, .from = .workers };
-    try put(fixture, "session.json", "{\"thinking\":\"xhigh\"}");
+    try put(fixture, "session.json", "{\"thinking\":\"max\"}");
     try expect_thinking(fixture, &runner, "xhigh", "session");
 }
 
