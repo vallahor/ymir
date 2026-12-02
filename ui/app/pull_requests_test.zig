@@ -118,8 +118,8 @@ const Screen = struct {
     }
 };
 
-// reference: docs/gui-parity.md:23 (user decision: no Git panel, no pull requests); the row
-// is docs/gui-parity.md:62 (F10: the + menu has no Git and no pull requests).
+// no reference test: the reference launcher has Git and Pull requests; user decision
+// docs/gui-parity.md:23 removes them (row docs/gui-parity.md:62, F10).
 test "Pull requests: the + launcher lists neither Git nor Pull requests; G and L pick nothing" {
     var s: Screen = undefined;
     try s.init(false);
@@ -142,6 +142,8 @@ test "Pull requests: the + launcher lists neither Git nor Pull requests; G and L
     try testing.expect(s.app.diff.surface != .git);
 }
 
+// no reference test: git grep -n -i -e 'pull request\|pulls' a0301b53d -- 'src/gui/*_test.odin'
+// (none); the view stays for a later return, reached here through `Screen.open_pulls`.
 test "Pull requests: fake replies, loading, filters, empty, error, retry and refresh" {
     var s: Screen = undefined;
     try s.init(true);
@@ -170,6 +172,8 @@ test "Pull requests: fake replies, loading, filters, empty, error, retry and ref
     try testing.expect(try s.answer());
 }
 
+// no reference test: git grep -n -i -e 'pull request\|pulls' a0301b53d -- 'src/gui/*_test.odin'
+// (none); the view stays for a later return, reached here through `Screen.open_pulls`.
 test "Pull requests: Tab reveals a clipped row; Enter and Space open the numbered detail" {
     var s: Screen = undefined;
     try s.init(true);
@@ -191,6 +195,8 @@ test "Pull requests: Tab reveals a clipped row; Enter and Space open the numbere
     try testing.expectEqual(@as(gh.Number, @fromBackingInt(@intCast(8))), s.app.pulls.selected.?);
 }
 
+// no reference test: git grep -n -i -e 'pull request\|pulls' a0301b53d -- 'src/gui/*_test.odin'
+// (none); the view stays for a later return, reached here through `Screen.open_pulls`.
 test "Pull requests: shrinking keeps the list end; reverse Tabs reveal the first row" {
     var s: Screen = undefined;
     try s.init(true);
