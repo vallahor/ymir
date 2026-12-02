@@ -53,6 +53,7 @@ pub const ctx_menu = @import("ctx_menu.zig");
 pub const timeline_layout = @import("timeline_layout.zig");
 
 pub const App = app.App;
+pub const dock = @import("dock.zig");
 pub const frame = app.frame;
 
 test {

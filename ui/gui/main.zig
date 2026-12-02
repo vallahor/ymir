@@ -876,6 +876,11 @@ fn app_loop(
     var frames: u32 = 0;
     // The open folder chooser is for Settings > Plugins, not for a project.
     var picking_plugin = false;
+    var floats: @import("float_windows.zig") = .{
+        .display = renderer.display,
+        .paint_mode = renderer.paint_mode,
+    };
+    defer floats.deinit(app.gpa);
     // The program's loop: it ends when the quit guard approves or after `frames_max`.
     while (!app.quit_dialog.go) {
         if (renderer.quit_requested) {
@@ -908,7 +913,12 @@ fn app_loop(
             pending = .intent;
         }
         const folder = app.project_root();
-        if (renderer.frame_delay(schedule, pending != null) == 0) {
+        floats.update(app);
+        const origin = renderer.place();
+        app.window_origin = .{ .x = @floatFromInt(origin.x), .y = @floatFromInt(origin.y) };
+        if (app.take_dock_redraw()) pending = pending orelse .intent;
+        const main_drew = renderer.frame_delay(schedule, pending != null) == 0;
+        if (main_drew) {
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
             @import("session_path.zig").find(app, renderer.io, .{ .project = folder });
@@ -1019,6 +1029,12 @@ fn app_loop(
                 if (frames >= limit) return;
             }
         }
+        // A floating window opens or closes after the frame that changed the tree, and it
+        // draws when the main window drew (the app changed) or its own frame is due.
+        try floats.sync(app.gpa, renderer.io, app);
+        const floats_changed = main_drew or app.take_dock_redraw();
+        if (try floats.draw(app, ctx, floats_changed)) pending = pending orelse .intent;
+        try floats.sync(app.gpa, renderer.io, app);
         app.toasts.live_ms = renderer.now_ms();
         if (connection.pump(app, arena, renderer.now_ms())) pending = .host;
         if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
@@ -1048,8 +1064,10 @@ fn app_loop(
         if (connection.wait_ms(app, renderer.now_ms())) |delay| {
             timeout_ms = @min(timeout_ms orelse delay, delay);
         }
+        if (floats.delay()) |delay| timeout_ms = @min(timeout_ms orelse delay, delay);
         if (loop.report) |report| try report.wait(timeout_ms);
-        const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
+        const others = floats.renderers();
+        const wake = try renderer.wait_with(timeout_ms, handles[0..handle_count], &others);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
         if (wake == .input) schedule.input = true;
     }

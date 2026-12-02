@@ -4062,6 +4062,14 @@ pub const App = struct {
         app.dock_redraw = true;
     }
 
+    /// The floating window `slot` moved or took a new size on the desktop.
+    pub fn dock_float_place(app: *App, slot: u32, rect: dock_file.WindowRect) void {
+        if (app.dock.floats[slot].root == .none) return;
+        if (rect.width <= 0 or rect.height <= 0) return;
+        app.dock.floats[slot].rect = rect;
+        app.ui_state.docks.last = app.dock;
+    }
+
     /// True once after a frame changed what another window shows.
     pub fn take_dock_redraw(app: *App) bool {
         const redraw = app.dock_redraw;
