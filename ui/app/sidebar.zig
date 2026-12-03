@@ -18,6 +18,7 @@ const sidebar_detail = @import("sidebar_detail.zig");
 const sidebar_actions = @import("sidebar_actions.zig");
 const sidebar_plan = @import("sidebar_plan.zig");
 const ctx_menu_file = @import("ctx_menu.zig");
+const CleanupDialog = @import("CleanupDialog.zig");
 const state_file = @import("state.zig");
 const toasts_file = @import("toasts.zig");
 
@@ -3124,10 +3125,18 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                     hidden_count += 1;
                 }
             }
+            var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+            var distinct_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+            const waiting = CleanupDialog.waiting_in(
+                cleanup_waiting_in(app, p_idx, &waiting_buf),
+                "",
+                &distinct_buf,
+            );
             break :blk ctx_menu_file.CtxMenu.project_rows(.{
                 .pinned = pinned,
                 .is_current_dir = p_idx == 0,
                 .hidden_count = hidden_count,
+                .cleanup_waiting = @intCast(waiting.len),
             }, &items_buf, &hidden_buf, &cleanup_buf);
         },
         else => {
@@ -3271,8 +3280,57 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                 ctx.refresh(@src());
             }
         },
+        .worker_cleanup => {
+            // wcu_open_project (src/gui/app_ctxmenu.odin:277, src/gui/app_cleanup.odin:155).
+            if (find_project_by_key(app, target_path)) |p_idx| {
+                var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+                app.cleanup.open_project(cleanup_waiting_in(app, p_idx, &waiting_buf), "");
+                ctx.refresh(@src());
+            }
+        },
         else => {},
     }
+}
+
+/// The workers of project `project` whose cleanup waits for the user, over the sessions the
+/// sidebar lists: the open one's roster and the others' (wcu_waiting_in,
+/// src/gui/app_cleanup.odin:140). It may repeat a run; `CleanupDialog.waiting_in` drops repeats.
+fn cleanup_waiting_in(
+    app: *const App,
+    project: u8,
+    out: *[CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput,
+) []const CleanupDialog.WorkerInput {
+    var count: usize = 0;
+    for (app.sessions.items, 0..) |entry, session_index| {
+        if (entry.project != project) continue;
+        const owner: u32 = @intCast(session_index);
+        const current = app.is_current(owner);
+        const range = app.worker_rows(owner);
+        for (range.start..range.start + range.count) |row| {
+            if (count == out.len) return out[0..count];
+            const index: u32 = @intCast(row);
+            if (current) {
+                const meta = &app.workers.meta[index];
+                if (!meta.needs_you) continue;
+                out[count] = .{
+                    .id = app.workers.session_id(index),
+                    .label = app.worker_label(index),
+                    .result = meta.result.get(),
+                    .needs_you = true,
+                };
+            } else {
+                const background = &app.side.background;
+                if (!background.meta[index].needs_you) continue;
+                out[count] = .{
+                    .id = background.ids[index].get(),
+                    .label = background.meta[index].name.get(),
+                    .needs_you = true,
+                };
+            }
+            count += 1;
+        }
+    }
+    return out[0..count];
 }
 
 pub fn draw_session_menu_card(

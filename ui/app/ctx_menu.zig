@@ -423,12 +423,13 @@ pub const CtxMenu = struct {
             append_item(out, &n, .{ .label = lbl, .action = .show_hidden_sessions });
         }
         if (p.cleanup_waiting > 0) {
+            // wcu_menu_one, wcu_menu (src/i18n/i18n.odin:956-957): the buffer holds any u32.
             const lbl = if (p.cleanup_waiting == 1)
-                "1 worker awaits cleanup…"
+                "Clean up 1 worker…"
             else
-                std.mem.print(cleanup_buf, "{d} workers await cleanup…", .{
+                std.mem.print(cleanup_buf, "Clean up {d} workers…", .{
                     p.cleanup_waiting,
-                }) catch "Workers await cleanup…";
+                }) catch unreachable;
             append_item(out, &n, .{ .label = lbl, .action = .worker_cleanup });
         }
         return out[0..n];
@@ -844,4 +845,20 @@ test "ctx menu: session and project rows carry expected labels and tags" {
         &cbuf,
     );
     try testing.expectEqualStrings("Unpin project", prows_pinned[2].label);
+}
+
+// no reference test: git grep -n wcu_menu a0301b53d -- 'src/*_test.odin' finds none; the row is
+// src/gui/app_ctxmenu.odin:191 and its texts src/i18n/i18n.odin:956-957
+test "ctx menu: the project row of waiting workers says Clean up N workers…" {
+    var pbuf: [ROWS_MAX]MenuItem = undefined;
+    var hbuf: [64]u8 = undefined;
+    var cbuf: [64]u8 = undefined;
+    const none = CtxMenu.project_rows(.{}, &pbuf, &hbuf, &cbuf);
+    for (none) |row| try testing.expect(row.action != .worker_cleanup);
+    const one = CtxMenu.project_rows(.{ .cleanup_waiting = 1 }, &pbuf, &hbuf, &cbuf);
+    try testing.expectEqual(Action.worker_cleanup, one[one.len - 1].action);
+    try testing.expectEqualStrings("Clean up 1 worker…", one[one.len - 1].label);
+    const three = CtxMenu.project_rows(.{ .cleanup_waiting = 3 }, &pbuf, &hbuf, &cbuf);
+    try testing.expectEqual(Action.worker_cleanup, three[three.len - 1].action);
+    try testing.expectEqualStrings("Clean up 3 workers…", three[three.len - 1].label);
 }
