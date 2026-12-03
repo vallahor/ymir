@@ -968,8 +968,8 @@ test "sidebar worker rows: a running worker shows its transcript counts; no coun
     const key: WorkerDiff.Key = .of(s.app.workers.states[0], &s.app.workers.meta[0]);
     s.app.worker_diff.finish(.{ .id = "edits", .key = key }, .{ .added = 377, .deleted = 8 });
     try s.frame();
-    try T.expectEqual(.diff_add, try text_color(&s, "child_0_0", "+377"));
-    try T.expectEqual(.diff_remove, try text_color(&s, "child_0_0", "-8"));
+    try T.expectEqual(.success, try text_color(&s, "child_0_0", "+377"));
+    try T.expectEqual(.danger, try text_color(&s, "child_0_0", "-8"));
     try T.expectError(error.TextNotFound, s.text_box("child_0_0", "—"));
     _ = try s.text_box("child_0_1", "—");
 }
