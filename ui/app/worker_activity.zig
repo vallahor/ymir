@@ -4,6 +4,8 @@ const std = @import("std");
 const ymui = @import("ymui");
 const client = @import("ymir_client");
 const worker_tabs = @import("worker_tabs.zig");
+const status_file = @import("status.zig");
+const DrawError = @import("usage_view.zig").Error;
 
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
@@ -173,6 +175,11 @@ pub const Snapshot = struct {
     output: i64 = 0,
     cost: f64 = 0,
     cost_kind: CostKind = .unknown,
+    /// The cost's split; all zero when it is not known.
+    input_usd: f64 = 0,
+    output_usd: f64 = 0,
+    cache_read_usd: f64 = 0,
+    cache_write_usd: f64 = 0,
     ctx_tokens: i64 = 0,
     ctx_window: i64 = 0,
 
@@ -205,6 +212,8 @@ pub const STATUS_BYTES_MAX = 128;
 pub const STATS_BYTES_MAX = 256;
 pub const METADATA_BYTES_MAX = 128;
 pub const TOKEN_BYTES_MAX = 32;
+pub const TIP_BYTES_MAX = 512;
+pub const MODEL_LABEL_BYTES_MAX = 192;
 
 /// Name the reason a worker needs attention, or "" for none.
 pub fn worker_reason_text(reason: Reason) []const u8 {
@@ -314,6 +323,147 @@ pub fn worker_footer_slots(row: Rect, activity_width: f32, scale: f32) FooterSlo
     model.x = activity.x + activity.width + separation;
     model.width = @max(0, row.x + row.width - model.x);
     return .{ .usage = usage, .activity = activity, .model = model };
+}
+
+/// Logical px between the worker status row's ink and the edge below it, and between its ink
+/// and the end of the timeline above it (src/gui/app_statusrow.odin:141).
+pub const WSTATUS_GAP_PX = 10;
+
+/// The worker status row's vertical band: the space above its line, the line, the space below.
+pub const StatusBand = struct {
+    above: f32 = 0,
+    line: f32 = 0,
+    below: f32 = 0,
+
+    pub fn height(band: StatusBand) f32 {
+        return band.above + band.line + band.below;
+    }
+};
+
+/// One gap from the edge below to the row's ink, and one from its ink up to the timeline; a
+/// renderer with no ink band uses the line box (src/gui/app_statusrow.odin:95-99, 128).
+pub fn worker_status_band(ctx: *const Context, width: f32) StatusBand {
+    const line = ctx.metrics.line;
+    const gap = WSTATUS_GAP_PX * line / 20;
+    const ink = ctx.cap_ink(.small, .{ .width = width, .height = line }) orelse
+        ymui.context.InkBand{ .top = 0, .bottom = line };
+    return .{
+        .above = @max(0, gap - ink.top),
+        .line = line,
+        .below = @max(0, gap - (line - ink.bottom)),
+    };
+}
+
+/// The worker view's status row, read-only, where a session's composer sits: the usage
+/// ({ctx} {tokens} {cost}) on the left with its hover, the live activity centered, the model
+/// and thinking level on the right, its ellipsis anchored right, with its hover
+/// (src/gui/app_statusrow.odin:86-129).
+pub fn draw_worker_status_row(
+    ctx: *Context,
+    snapshot: Snapshot,
+    width: f32,
+) DrawError!void {
+    const line = ctx.metrics.line;
+    var activity_buf: [STATUS_BYTES_MAX]u8 = undefined;
+    const activity = worker_footer_activity(snapshot, &activity_buf);
+    const activity_width = if (activity.len > 0) ctx.text_size(.small, activity).width else 0;
+    const slots = worker_footer_slots(
+        .{ .width = width, .height = line },
+        activity_width,
+        line / 20,
+    );
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .tag = "worker_status",
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = line },
+        .align_y = .center,
+    });
+    defer ymui.row_end(ctx);
+    const usage_id = try ymui.row_begin(ctx, @src(), .{
+        .tag = "worker_status_usage",
+        .width = .{ .fixed = slots.usage.width },
+        .height = .{ .fixed = line },
+        .gap = .sm,
+        .align_y = .center,
+        .clip_x = true,
+    });
+    try draw_worker_usage(ctx, snapshot);
+    ymui.row_end(ctx);
+    if (slots.usage.width > 0) {
+        var tip_buf: [TIP_BYTES_MAX]u8 = undefined;
+        try ymui.tooltip(ctx, usage_id, worker_status_tip(snapshot, &tip_buf), .above);
+    }
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = @max(0, slots.activity.x - slots.usage.width) },
+    });
+    ymui.box_end(ctx);
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .tag = "worker_status_activity",
+        .width = .{ .fixed = slots.activity.width },
+        .height = .{ .fixed = line },
+    });
+    const activity_slot: Rect = .{ .width = slots.activity.width, .height = line };
+    try worker_center_label(ctx, activity_slot, activity, .small, .muted);
+    ymui.box_end(ctx);
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = @max(0, slots.model.x - slots.activity.x - slots.activity.width) },
+    });
+    ymui.box_end(ctx);
+    var label_buf: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
+    const label = worker_model_label(snapshot, &label_buf);
+    var fit_buf: [MODEL_LABEL_BYTES_MAX + 8]u8 = undefined;
+    const fitted = worker_chrome_fit(ctx, label, .small, slots.model.width, &fit_buf);
+    const model_id = try ymui.row_begin(ctx, @src(), .{
+        .tag = "worker_status_model",
+        .width = .{ .fixed = slots.model.width },
+        .height = .{ .fixed = line },
+        .align_x = .end,
+        .align_y = .center,
+        .clip_x = true,
+    });
+    if (fitted.len > 0) {
+        _ = try ymui.label(ctx, @src(), fitted, .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+    }
+    ymui.row_end(ctx);
+    if (slots.model.width > 0 and label.len > 0) try ymui.tooltip(ctx, model_id, label, .above);
+}
+
+/// The usage fields of a worker: the context ring and "42% · 84k/200k" when both counts are
+/// known, "↑12k" "↓1.1k", then the known cost (src/gui/app_statusrow.odin:178-198).
+fn draw_worker_usage(ctx: *Context, snapshot: Snapshot) DrawError!void {
+    const small: ymui.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
+    if (snapshot.ctx_window > 0 and snapshot.ctx_tokens > 0) {
+        const tokens: f64 = @floatFromInt(snapshot.ctx_tokens);
+        const window: f64 = @floatFromInt(snapshot.ctx_window);
+        const percent: i128 = @intFromFloat(@round(100 * tokens / window));
+        var used_buf: [TOKEN_BYTES_MAX]u8 = undefined;
+        var window_buf: [TOKEN_BYTES_MAX]u8 = undefined;
+        var text_buf: [3 * TOKEN_BYTES_MAX]u8 = undefined;
+        const text = std.mem.print(&text_buf, "{d}% · {s}/{s}", .{
+            percent,
+            fmt_tokens(snapshot.ctx_tokens, &used_buf),
+            fmt_tokens(snapshot.ctx_window, &window_buf),
+        }) catch unreachable;
+        try status_file.draw_context_ring(ctx, percent, text);
+    }
+    var count_buf: [TOKEN_BYTES_MAX]u8 = undefined;
+    var text_buf: [TOKEN_BYTES_MAX + 4]u8 = undefined;
+    if (snapshot.input > 0) {
+        const count = fmt_tokens(snapshot.input, &count_buf);
+        const text = std.mem.print(&text_buf, "↑{s}", .{count}) catch unreachable;
+        _ = try ymui.label(ctx, @src(), text, small);
+    }
+    if (snapshot.output > 0) {
+        const count = fmt_tokens(snapshot.output, &count_buf);
+        const text = std.mem.print(&text_buf, "↓{s}", .{count}) catch unreachable;
+        _ = try ymui.label(ctx, @src(), text, small);
+    }
+    const cost = cost_amount(snapshot.cost_kind, snapshot.cost, &count_buf);
+    if (cost.len > 0) _ = try ymui.label(ctx, @src(), cost, small);
 }
 
 /// Fit text inside a bounded width using the shared sidebar ellipsizer.
@@ -433,6 +583,88 @@ pub fn cost_text(kind: CostKind, amount: f64, buffer: *[TOKEN_BYTES_MAX]u8) []co
         return std.mem.print(buffer, "{s}<$0.01", .{prefix}) catch "cost unknown";
     }
     return std.mem.print(buffer, "{s}${d:.2}", .{ prefix, amount }) catch "cost unknown";
+}
+
+/// The status row's short cost: the known total alone, "$1.37"; "" when nothing is known
+/// (src/spend/cost.odin:54).
+pub fn cost_amount(kind: CostKind, amount: f64, buffer: *[TOKEN_BYTES_MAX]u8) []const u8 {
+    if (kind == .unknown) return "";
+    return usd_text(amount, buffer);
+}
+
+fn usd_text(amount: f64, buffer: *[TOKEN_BYTES_MAX]u8) []const u8 {
+    if (amount > 0 and amount < 0.005) return "<$0.01";
+    return std.mem.print(buffer, "${d:.2}", .{amount}) catch "$?";
+}
+
+/// "input $0.01 · output $1.20 · cache read $1.50 · cache write $0.50", the cache parts only
+/// when nonzero; "" when the split does not make the whole total (src/spend/cost.odin:62).
+fn cost_split_text(snapshot: Snapshot, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const split = snapshot.input_usd + snapshot.output_usd + snapshot.cache_read_usd +
+        snapshot.cache_write_usd;
+    const total = snapshot.cost;
+    if (split <= 0 or @abs(split - total) > 1e-6 * @max(total, 1)) return;
+    var a: [TOKEN_BYTES_MAX]u8 = undefined;
+    var b: [TOKEN_BYTES_MAX]u8 = undefined;
+    try w.print("\ninput {s} · output {s}", .{
+        usd_text(snapshot.input_usd, &a),
+        usd_text(snapshot.output_usd, &b),
+    });
+    if (snapshot.cache_read_usd > 0) {
+        try w.print(" · cache read {s}", .{usd_text(snapshot.cache_read_usd, &a)});
+    }
+    if (snapshot.cache_write_usd > 0) {
+        try w.print(" · cache write {s}", .{usd_text(snapshot.cache_write_usd, &a)});
+    }
+}
+
+/// The worker status row's hover, in the row's order: context, tokens, then the cost's total
+/// and its split when known (src/gui/app_statusrow.odin:132-139).
+pub fn worker_status_tip(snapshot: Snapshot, buffer: *[TIP_BYTES_MAX]u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    write_tip(snapshot, &w) catch {};
+    return w.buffered();
+}
+
+fn write_tip(snapshot: Snapshot, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.writeAll("Context: ");
+    if (snapshot.ctx_tokens > 0) {
+        try w.print("{d}", .{snapshot.ctx_tokens});
+    } else try w.writeAll("Unknown");
+    try w.writeAll(" / ");
+    if (snapshot.ctx_window > 0) {
+        try w.print("{d}", .{snapshot.ctx_window});
+    } else try w.writeAll("Unknown");
+    var cost_buf: [TOKEN_BYTES_MAX]u8 = undefined;
+    try w.print("\nTokens: {d}\nInput: {d} · Output: {d}\nAnswer cost: {s} " ++
+        "(excludes summaries and keepwarm)", .{
+        snapshot.input + snapshot.output,
+        snapshot.input,
+        snapshot.output,
+        cost_text(snapshot.cost_kind, snapshot.cost, &cost_buf),
+    });
+    try cost_split_text(snapshot, w);
+}
+
+/// What a worker's model is called: its id without the provider; a Ymir run without one runs
+/// its agent's default. "" = not known (src/agent/worker_stats.odin:268).
+pub fn worker_model_text(snapshot: Snapshot) []const u8 {
+    if (snapshot.model.len > 0) return short_model_name(snapshot.model);
+    return if (snapshot.kind == .ymir) "default" else "";
+}
+
+/// Its thinking value when it is not adaptive, "" else (src/agent/worker_stats.odin:274).
+pub fn worker_thinking_text(snapshot: Snapshot) []const u8 {
+    return if (std.mem.eql(u8, snapshot.thinking, "adaptive")) "" else snapshot.thinking;
+}
+
+/// "model · thinking", or the part that is known (src/gui/app_statusrow.odin:107-108).
+pub fn worker_model_label(snapshot: Snapshot, buffer: *[MODEL_LABEL_BYTES_MAX]u8) []const u8 {
+    const model = worker_model_text(snapshot);
+    const thinking = worker_thinking_text(snapshot);
+    if (thinking.len == 0) return model;
+    if (model.len == 0) return thinking;
+    return std.mem.print(buffer, "{s} · {s}", .{ model, thinking }) catch model;
 }
 
 /// Strip the provider prefix from "provider/model-id" for compact display.
@@ -787,4 +1019,26 @@ test "worker_stats_line: formats model, cost, context percentage and tokens" {
     );
     // reference: src/agent/worker_stats_test.odin:301-303 (another kind, no usage).
     try testing.expectEqualStrings("cost unknown", worker_stats_line(.{ .kind = .subagent }, &buf));
+}
+
+// reference: src/gui/app_statusrow_cost_test.odin:40
+test "worker status tip: context, tokens, then the cost's total and its split" {
+    var buf: [TIP_BYTES_MAX]u8 = undefined;
+    var snapshot: Snapshot = .{
+        .input = 1000,
+        .output = 50,
+        .ctx_tokens = 500,
+        .ctx_window = 2000,
+        .cost = 0.3,
+        .cost_kind = .estimated,
+        .input_usd = 0.1,
+        .output_usd = 0.2,
+    };
+    try testing.expectEqualStrings("Context: 500 / 2000\nTokens: 1050\n" ++
+        "Input: 1000 · Output: 50\n" ++
+        "Answer cost: estimated $0.30 (excludes summaries and keepwarm)\n" ++
+        "input $0.10 · output $0.20", worker_status_tip(snapshot, &buf));
+    // No split saved (older answers): the total only.
+    snapshot.output_usd = 0;
+    try testing.expect(std.mem.find(u8, worker_status_tip(snapshot, &buf), "input $") == null);
 }
