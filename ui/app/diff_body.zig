@@ -657,12 +657,7 @@ fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
         .wrap = .none,
     });
     ymui.row_end(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .{ .fixed = @floatFromInt(ctx.metrics.border(.thin)) },
-        .fill = .border,
-    });
-    ymui.box_end(ctx);
+    try ymui.components.Rule.put_h(ctx, @src(), @floatFromInt(ctx.metrics.border(.thin)));
     ymui.column_end(ctx);
 }
 
