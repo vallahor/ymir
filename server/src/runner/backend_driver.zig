@@ -14,7 +14,8 @@
 //!   emits ONE `Output.approval` to `Runner` and blocks until `answer`/`deny`/`abort`.
 //! - Rate limits & subscription cost: `limit` rejected events and turn errors stop the turn
 //!   with the product text (no retry, no account switch). Usage records subscription cost as
-//!   included (`cost = 0`, `unknown = 0`); `reported` counts the updates that carry tokens.
+//!   included (`cost = 0`, `unknown = 0`); `reported` counts updates that carry new tokens,
+//!   or 1 call per settled prompt when the backend gives no token counts.
 
 const BackendDriver = @This();
 
@@ -365,6 +366,8 @@ next_approval_nonce: u64 = 1,
 pending_approval: ?PendingApproval = null,
 /// Count of backend turns/calls with subscription usage reported (keeps cost accounting known $0).
 usage_reports: i64 = 0,
+/// True once the active prompt has counted a token-bearing usage update.
+turn_usage_reported: bool = false,
 
 /// FIFO outputs for `Runner.step()`, plus the most recent output kept alive until next call.
 outputs: std.ArrayList(OwnedOutput) = .empty,
@@ -438,6 +441,10 @@ pub fn prepare(self: *BackendDriver) Allocator.Error!void {
     });
     if (self.config.default_model.len > 0) {
         try self.selected_model.appendSlice(self.gpa, self.config.default_model);
+    }
+    if (initial_model.len > 0 and self.stats_model_buf.items.len == 0) {
+        try self.stats_model_buf.appendSlice(self.gpa, initial_model);
+        self.stats_snapshot.model = self.stats_model_buf.items;
     }
     if (self.desc.mcp_max_response_bytes > 0 and self.config.cwd.len > 0) {
         try self.spill_dir_buf.appendSlice(self.gpa, self.config.cwd);
@@ -756,6 +763,7 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
     try self.record_user_log_locked(input);
     self.turn_active = true;
     self.turn_terminal_emitted = false;
+    self.turn_usage_reported = false;
     self.prompt_seq += 1;
     var id_buf: [32]u8 = undefined;
     const pid = std.fmt.bufPrint(&id_buf, "p-{d}", .{self.prompt_seq}) catch "p";
@@ -922,7 +930,15 @@ fn vt_compact(
 // L4 SessionEvent -> Runner Output translation (under `mu`)
 // ---------------------------------------------------------------------------
 
+fn sync_stats_model_locked(self: *BackendDriver) Allocator.Error!void {
+    if (self.stats_model_buf.items.len == 0 and self.session.model.len > 0) {
+        try self.stats_model_buf.appendSlice(self.gpa, self.session.model);
+        self.stats_snapshot.model = self.stats_model_buf.items;
+    }
+}
+
 fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
+    try self.sync_stats_model_locked();
     const events = try self.session.take_events();
     defer self.gpa.free(events);
     if (events.len == 0) return false;
@@ -934,6 +950,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
             .agent_start => {
                 self.turn_active = true;
                 self.turn_terminal_emitted = false;
+                self.turn_usage_reported = false;
                 self.runner_message_open = false;
             },
             .message_start => {
@@ -1041,12 +1058,21 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 }
             },
             .stats_updated => |s| {
-                self.stats_model_buf.clearRetainingCapacity();
                 if (s.model.len > 0) {
+                    self.stats_model_buf.clearRetainingCapacity();
                     try self.stats_model_buf.appendSlice(self.gpa, s.model);
                 }
-                if (s.input > 0 or s.output > 0 or s.cache_read > 0 or s.cache_write > 0) {
+                const input: i64 = @intCast(s.input);
+                const output: i64 = @intCast(s.output);
+                const cache_read: i64 = @intCast(s.cache_read);
+                const cache_write: i64 = @intCast(s.cache_write);
+                const has_new_tokens = input > self.stats_snapshot.input or
+                    output > self.stats_snapshot.output or
+                    cache_read > self.stats_snapshot.cache_read or
+                    cache_write > self.stats_snapshot.cache_write;
+                if (has_new_tokens) {
                     self.usage_reports += 1;
+                    self.turn_usage_reported = true;
                 }
                 // Subscription backend: cost is included ($0 known, never reported as unknown).
                 // A context-only update is no model call: counting it as one hides the tokens
@@ -1060,10 +1086,10 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                         self.desc.window_default),
                     .streaming = self.turn_active,
                     .context_tokens = if (s.context_used > 0) @intCast(s.context_used) else null,
-                    .input = @intCast(s.input),
-                    .output = @intCast(s.output),
-                    .cache_read = @intCast(s.cache_read),
-                    .cache_write = @intCast(s.cache_write),
+                    .input = input,
+                    .output = output,
+                    .cache_read = cache_read,
+                    .cache_write = cache_write,
                     .cost = 0,
                     .estimated = 0,
                     .reported = self.usage_reports,
@@ -1143,6 +1169,11 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 self.stats_snapshot.streaming = false;
                 if (!self.turn_terminal_emitted) {
                     self.turn_terminal_emitted = true;
+                    if (!s.aborted and !self.turn_usage_reported) {
+                        self.usage_reports += 1;
+                        self.turn_usage_reported = true;
+                        self.stats_snapshot.reported = self.usage_reports;
+                    }
                     if (s.aborted) {
                         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                         errdefer arena_state.deinit();

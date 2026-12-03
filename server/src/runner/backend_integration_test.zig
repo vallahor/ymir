@@ -1761,3 +1761,158 @@ test "backend_integration: acp thinking before tool call places final reply afte
     try testing.expect(preamble_pos < tool2_pos);
     try testing.expect(tool2_pos < reply2_pos);
 }
+
+// reference: src/agent_core/agent_core.odin:1858 (every answer counts in usage accounting)
+// reference: src/spend/cost.odin:7 (an explicit provider zero has known=1)
+test "backend_integration: no-usage prompts count 1 call on claude-code and after usage" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock_state: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = clock_state.clock();
+
+    // Part A: stream-json (claude-code) with no usage across 2 prompts and a 3-tool-round prompt.
+    {
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+        var driver = BackendDriver.init(gpa, io, clock, .{
+            .product = .@"claude-code",
+            .cwd = "/tmp",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+        try driver.open();
+        try driver.feed_line(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cc-no-usage\"," ++
+                "\"model\":\"claude-haiku-4-5\",\"tools\":[\"mcp__ymir__codemode\"]," ++
+                "\"mcp_servers\":[{\"name\":\"ymir\",\"status\":\"connected\"}]}",
+        );
+
+        const Drain = struct {
+            fn all(d: *BackendDriver) void {
+                var n: u32 = 0;
+                while (n < 64) : (n += 1) {
+                    const ev = d.agent().next() orelse break;
+                    if (ev == .pending) break;
+                }
+            }
+        };
+
+        // Prompt 1: no usage.
+        try driver.agent().prompt(.{ .text = "first" });
+        try driver.feed_line(
+            "{\"type\":\"assistant\",\"message\":{\"content\":" ++
+                "[{\"type\":\"text\",\"text\":\"one\"}]}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false," ++
+                "\"result\":\"one\",\"session_id\":\"cc-no-usage\"}",
+        );
+        Drain.all(&driver);
+        try testing.expectEqual(@as(i64, 1), driver.agent().stats().reported);
+        try testing.expectEqual(@as(i64, 0), driver.agent().stats().unknown);
+
+        // Prompt 2: no usage.
+        try driver.agent().prompt(.{ .text = "second" });
+        try driver.feed_line(
+            "{\"type\":\"assistant\",\"message\":{\"content\":" ++
+                "[{\"type\":\"text\",\"text\":\"two\"}]}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false," ++
+                "\"result\":\"two\",\"session_id\":\"cc-no-usage\"}",
+        );
+        Drain.all(&driver);
+        try testing.expectEqual(@as(i64, 2), driver.agent().stats().reported);
+        try testing.expectEqual(@as(i64, 0), driver.agent().stats().unknown);
+
+        // Prompt 3: 3 tool rounds, no usage anywhere -> counts +1 call (total 3).
+        try driver.agent().prompt(.{ .text = "third" });
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        for (1..4) |round| {
+            const tool_msg = try std.fmt.allocPrint(
+                arena,
+                "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\"," ++
+                    "\"id\":\"tu_{d}\",\"name\":\"mcp__ymir__codemode\"," ++
+                    "\"input\":{{\"code\":\"return {d}\"}}}}]}}}}",
+                .{ round, round },
+            );
+            try driver.feed_line(tool_msg);
+            const res_msg = try std.fmt.allocPrint(
+                arena,
+                "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\"," ++
+                    "\"tool_use_id\":\"tu_{d}\",\"content\":\"ok\"}}]}}}}",
+                .{round},
+            );
+            try driver.feed_line(res_msg);
+            Drain.all(&driver);
+            try testing.expectEqual(@as(i64, 2), driver.agent().stats().reported);
+        }
+        try driver.feed_line(
+            "{\"type\":\"assistant\",\"message\":{\"content\":" ++
+                "[{\"type\":\"text\",\"text\":\"three\"}]}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false," ++
+                "\"result\":\"three\",\"session_id\":\"cc-no-usage\"}",
+        );
+        Drain.all(&driver);
+        try testing.expectEqual(@as(i64, 3), driver.agent().stats().reported);
+        try testing.expectEqual(@as(i64, 0), driver.agent().stats().unknown);
+    }
+
+    // Part B: ACP context-only update on prompt 2 after prompt 1 had tokens does not bump calls.
+    {
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+        var driver = BackendDriver.init(gpa, io, clock, .{
+            .product = .antigravity,
+            .cwd = "/tmp",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+        try driver.open();
+        try driver.feed_line(
+            \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+        );
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":" ++
+            "\"agy-mixed\",\"models\":{\"currentModelId\":\"gemini-4-neon\"}}}");
+
+        const head = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-mixed\",\"update\":{";
+        const Drain = struct {
+            fn all(d: *BackendDriver) void {
+                var n: u32 = 0;
+                while (n < 64) : (n += 1) {
+                    const ev = d.agent().next() orelse break;
+                    if (ev == .pending) break;
+                }
+            }
+        };
+
+        try driver.agent().prompt(.{ .text = "with usage" });
+        try driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"ok\"}}}}");
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":" ++
+            "\"end_turn\",\"usage\":{\"inputTokens\":100,\"outputTokens\":20}}}");
+        Drain.all(&driver);
+        try testing.expectEqual(@as(i64, 1), driver.agent().stats().reported);
+
+        // Prompt 2: context-only update mid-turn must leave reported at 1 until tokens arrive.
+        try driver.agent().prompt(.{ .text = "second with ctx then usage" });
+        try driver.feed_line(head ++
+            "\"sessionUpdate\":\"usage_update\",\"used\":5000,\"size\":1048576}}}");
+        Drain.all(&driver);
+        try testing.expectEqual(@as(i64, 1), driver.agent().stats().reported);
+        try driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"ok2\"}}}}");
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":" ++
+            "\"end_turn\",\"usage\":{\"inputTokens\":200,\"outputTokens\":30}}}");
+        Drain.all(&driver);
+        const st = driver.agent().stats();
+        try testing.expectEqual(@as(i64, 2), st.reported);
+        try testing.expectEqual(@as(i64, 300), st.input);
+        try testing.expectEqual(@as(i64, 50), st.output);
+    }
+}

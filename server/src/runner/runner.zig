@@ -4559,17 +4559,18 @@ fn stats(runner: *const Runner) protocol.SessionStats {
         .cache_read = cache_read,
         .cache_write = cache_write,
     };
-    if (of.model.len > 0 or saved.has_answers) out.cost_accounting = accounting_read(.{
-        .reported = of.cost + saved.cost.reported,
-        .estimated = of.estimated + saved.cost.estimated,
-        .known = of.reported +| saved.cost.known,
-        .estimates = of.estimates +| saved.cost.estimates,
-        .unknown = of.unknown +| saved.cost.unknown,
-        .input_usd = 0,
-        .output_usd = 0,
-        .cache_read_usd = 0,
-        .cache_write_usd = 0,
-    });
+    if (of.model.len > 0 or saved.has_answers or calls_of(of) > 0)
+        out.cost_accounting = accounting_read(.{
+            .reported = of.cost + saved.cost.reported,
+            .estimated = of.estimated + saved.cost.estimated,
+            .known = of.reported +| saved.cost.known,
+            .estimates = of.estimates +| saved.cost.estimates,
+            .unknown = of.unknown +| saved.cost.unknown,
+            .input_usd = 0,
+            .output_usd = 0,
+            .cache_read_usd = 0,
+            .cache_write_usd = 0,
+        });
     return out;
 }
 

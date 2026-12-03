@@ -15727,6 +15727,238 @@ test "runner process: an acp worker turn sends its tool and its usage to the hos
     try testing.expectEqual(1, total.calls);
 }
 
+// reference: src/agent_core/agent_core.odin:1858 (every answer counts in usage accounting)
+// reference: src/spend/cost.odin:7 (an explicit provider zero has known=1)
+// reference: src/runner/runner.odin:1526 (session/stats carries cost_accounting)
+test "runner process: a backend with no usage counts 1 call per prompt" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var fake_clock: @import("../clock.zig").FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    const session_module = @import("../backend/root.zig").session;
+    const ChildStub = struct {
+        fn start_fn(
+            _: *anyopaque,
+            _: session_module.ChildStartOptions,
+        ) session_module.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+    var stub_ctx: u8 = 0;
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .test_child_ops = .{
+            .ctx = &stub_ctx,
+            .start_fn = ChildStub.start_fn,
+            .write_line_fn = ChildStub.write_fn,
+            .stop_fn = ChildStub.stop_fn,
+        },
+    });
+    defer agy_driver.deinit();
+    try agy_driver.open();
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    );
+    try agy_driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":" ++
+        "\"agy-no-usage\",\"models\":{\"currentModelId\":\"gemini-4-neon\"}}}");
+
+    var runner_out: std.Io.Writer.Allocating = .init(gpa);
+    defer runner_out.deinit();
+    var runner = try Runner.open(gpa, io, &runner_out.writer, .{
+        .root = root,
+        .session = "yw_agy_no_usage",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .worker = true,
+        .worker_model = "antigravity/gemini-4-neon",
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    var wire_out: std.Io.Writer.Allocating = .init(gpa);
+    defer wire_out.deinit();
+    var sent: u32 = 0;
+    var tool_snapshot: ToolSnapshot = .{};
+    const Helpers = struct {
+        fn pass(r: *Runner, s: *u32, snapshot: *ToolSnapshot, out: *std.Io.Writer) !void {
+            r.agent_woke();
+            var steps: u32 = 0;
+            while (steps < 32 and r.wants_step()) : (steps += 1) try r.step();
+            try send_calls(r, s, out);
+            if (r.busy()) try snapshot.send(r, out);
+        }
+
+        fn drain(r: *Runner, s: *u32, snapshot: *ToolSnapshot, out: *std.Io.Writer) !void {
+            var passes: u32 = 0;
+            while (passes < 32 and r.busy()) : (passes += 1) {
+                try pass(r, s, snapshot, out);
+            }
+            try testing.expect(!r.busy());
+            try r.report_calls();
+            try send_calls(r, s, out);
+        }
+
+        fn total_usage(raw: []const u8) worker_run_module.Usage {
+            var total: worker_run_module.Usage = .{};
+            var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+            while (lines.next()) |line| {
+                if (worker_wire.parse_usage(line)) |reported| total.add(reported);
+            }
+            return total;
+        }
+
+        fn stats_wire(
+            alloc: std.mem.Allocator,
+            r: *Runner,
+            out: *std.Io.Writer.Allocating,
+            id: u32,
+        ) !protocol.SessionStats {
+            const mark = out.written().len;
+            const req = try std.fmt.allocPrint(
+                alloc,
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/stats\"," ++
+                    "\"params\":{{\"session\":\"yw_agy_no_usage\"}}}}",
+                .{id},
+            );
+            try r.handle_line(req);
+            const slice = out.written()[mark..];
+            var lines = std.mem.tokenizeScalar(u8, slice, '\n');
+            var last_line: ?[]const u8 = null;
+            while (lines.next()) |line| last_line = line;
+            const reply = last_line orelse return error.MissingStatsReply;
+            const Envelope = struct { result: protocol.SessionStats };
+            const parsed = try std.json.parseFromSliceLeaky(
+                Envelope,
+                alloc,
+                reply,
+                .{ .ignore_unknown_fields = true },
+            );
+            return parsed.result;
+        }
+    };
+
+    // Before any prompt or model selection: no accounting yet (status row shows no $0.00).
+    const before = try Helpers.stats_wire(arena, &runner, &runner_out, 10);
+    try testing.expectEqual(@as(?protocol.CostAccounting, null), before.cost_accounting);
+
+    const head = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+        "\"sessionId\":\"agy-no-usage\",\"update\":{";
+
+    // Prompt 1: no usage in reply at all. Worker model set id=3; prompt 1 is id=4.
+    try start_worker_turn(gpa, &runner, "yw_agy_no_usage", "prompt one");
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":3,"result":{}}
+    );
+    try agy_driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+        "\"content\":{\"type\":\"text\",\"text\":\"one\"}}}}");
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}
+    );
+    try Helpers.drain(&runner, &sent, &tool_snapshot, &wire_out.writer);
+
+    const usage1 = Helpers.total_usage(wire_out.written());
+    try testing.expectEqual(@as(u32, 1), usage1.calls);
+    try testing.expectEqual(@as(i64, 0), usage1.input);
+    try testing.expectEqual(@as(i64, 0), usage1.output);
+    const s1 = try Helpers.stats_wire(arena, &runner, &runner_out, 11);
+    try testing.expectEqual(@as(i64, 0), s1.tokens);
+    try testing.expectEqual(@as(f64, 0), s1.cost);
+    const acc1 = s1.cost_accounting orelse return error.MissingCostAccounting;
+    try testing.expectEqual(@as(i64, 1), acc1.known);
+    try testing.expectEqual(@as(i64, 0), acc1.unknown);
+
+    // Prompt 2: context-only usage_update and no token counts in reply. Prompt 2 is id=5.
+    try start_worker_turn(gpa, &runner, "yw_agy_no_usage", "prompt two");
+    try agy_driver.feed_line(head ++
+        "\"sessionUpdate\":\"usage_update\",\"used\":4096,\"size\":1048576}}}");
+    try Helpers.pass(&runner, &sent, &tool_snapshot, &wire_out.writer);
+    // Mid-turn context-only update must not count a call yet.
+    try testing.expectEqual(@as(i64, 1), agy_driver.agent().stats().reported);
+    try agy_driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+        "\"content\":{\"type\":\"text\",\"text\":\"two\"}}}}");
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}
+    );
+    try Helpers.drain(&runner, &sent, &tool_snapshot, &wire_out.writer);
+
+    const usage2 = Helpers.total_usage(wire_out.written());
+    try testing.expectEqual(@as(u32, 2), usage2.calls);
+    const s2 = try Helpers.stats_wire(arena, &runner, &runner_out, 12);
+    try testing.expectEqual(@as(i64, 0), s2.tokens);
+    try testing.expectEqual(@as(?i64, 4096), s2.context_tokens);
+    try testing.expectEqual(@as(i64, 1048576), s2.context_window);
+    const acc2 = s2.cost_accounting orelse return error.MissingCostAccounting;
+    try testing.expectEqual(@as(i64, 2), acc2.known);
+    try testing.expectEqual(@as(i64, 0), acc2.unknown);
+
+    // Prompt 3: 3 tool rounds with context updates and no token usage. Prompt 3 is id=6.
+    try start_worker_turn(gpa, &runner, "yw_agy_no_usage", "prompt three");
+    for (1..4) |round| {
+        const used: u64 = 4096 + @as(u64, @intCast(round)) * 512;
+        const ctx_line = try std.fmt.allocPrint(
+            arena,
+            "{s}\"sessionUpdate\":\"usage_update\",\"used\":{d},\"size\":1048576}}}}}}",
+            .{ head, used },
+        );
+        try agy_driver.feed_line(ctx_line);
+        const start_line = try std.fmt.allocPrint(
+            arena,
+            "{s}\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c_{d}\"," ++
+                "\"name\":\"mcp_ymir_codemode\",\"args\":{{\"code\":\"return {d}\"}}," ++
+                "\"status\":\"in_progress\",\"kind\":\"other\"}}}}}}",
+            .{ head, round, round },
+        );
+        try agy_driver.feed_line(start_line);
+        try Helpers.pass(&runner, &sent, &tool_snapshot, &wire_out.writer);
+        const end_line = try std.fmt.allocPrint(
+            arena,
+            "{s}\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c_{d}\"," ++
+                "\"status\":\"completed\",\"rawOutput\":\"ok\"}}}}}}",
+            .{ head, round },
+        );
+        try agy_driver.feed_line(end_line);
+        try Helpers.pass(&runner, &sent, &tool_snapshot, &wire_out.writer);
+        // Tool rounds without token usage must not count mid-turn.
+        try testing.expectEqual(@as(i64, 2), agy_driver.agent().stats().reported);
+    }
+    try agy_driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+        "\"content\":{\"type\":\"text\",\"text\":\"three\"}}}}");
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}
+    );
+    try Helpers.drain(&runner, &sent, &tool_snapshot, &wire_out.writer);
+
+    // Three prompts total (including the 3-tool-round prompt) -> 3 calls, 1 per prompt.
+    const usage3 = Helpers.total_usage(wire_out.written());
+    try testing.expectEqual(@as(u32, 3), usage3.calls);
+    try testing.expectEqual(@as(i64, 0), usage3.input);
+    try testing.expectEqual(@as(i64, 0), usage3.output);
+    const s3 = try Helpers.stats_wire(arena, &runner, &runner_out, 13);
+    try testing.expectEqual(@as(i64, 0), s3.tokens);
+    try testing.expectEqual(@as(f64, 0), s3.cost);
+    try testing.expectEqual(@as(?i64, 5632), s3.context_tokens);
+    const acc3 = s3.cost_accounting orelse return error.MissingCostAccounting;
+    try testing.expectEqual(@as(i64, 3), acc3.known);
+    try testing.expectEqual(@as(i64, 0), acc3.estimates);
+    try testing.expectEqual(@as(i64, 0), acc3.unknown);
+}
+
 // no reference test: the reference's Claude Code route (src/agent/claude.odin:471 at a0301b53d)
 // runs Claude's own tools with no MCP bridge and no system text; the bridge is Zig only.
 test "runner process: a bridged backend gets the native codemode description and system text" {
