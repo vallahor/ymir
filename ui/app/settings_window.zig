@@ -921,19 +921,14 @@ pub const Window = struct {
         for (lines.items[list.first..list.end]) |line| {
             if (line == .group) {
                 // The heading starts where a page's icon starts.
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = @backingInt(line.group) },
-                    .width = .grow,
-                    .height = .{ .fixed = sizes.nav_row },
-                    .align_y = .end,
-                    .padding_x = if (m.unit == .pixel) .md else .sm,
-                });
-                if (line.group.heading()) |heading| _ = try ymui.label(ctx, @src(), heading, .{
-                    .role = .small,
-                    .color = .muted,
-                    .wrap = .none,
-                });
-                ymui.row_end(ctx);
+                var tree = elements.open(ctx);
+                defer tree.close();
+                const row = div().key(@backingInt(line.group)).w(.grow)
+                    .h(.{ .fixed = sizes.nav_row }).items_end()
+                    .px(if (m.unit == .pixel) .md else .sm);
+                if (line.group.heading()) |heading| _ = row.child(elements.text(heading)
+                    .text_role(.small).text_color(.muted).whitespace_nowrap());
+                try tree.lower(ctx, row);
                 continue;
             }
             var row: NavRow = .{
