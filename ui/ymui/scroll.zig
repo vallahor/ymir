@@ -78,6 +78,11 @@ pub const ScrollListOptions = struct {
     /// For unequal row heights the caller measures the visible span. These are the first
     /// rows of windows that end at the last row and at the reveal row, respectively.
     measured: ?struct { last_first: u32, reveal_first: u32 } = null,
+    /// The element whose box takes the wheel for the list, when the list sits in a wider pane
+    /// (side margins, a top pad); none: the list's own box.
+    wheel_area: Id = .none,
+    /// Rows to move this frame beside the wheel (a selection dragged past an edge).
+    nudge: f32 = 0,
 };
 
 /// The rows to draw: `first` up to `end` (not included).
@@ -120,7 +125,8 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
     scroll.revealed = options.reveal;
     scroll.rows = options.rows;
     var sideways: f32 = 0;
-    if (ctx.target_of(id)) |target| {
+    const wheel_id = if (options.wheel_area == .none) id else options.wheel_area;
+    if (ctx.target_of(wheel_id)) |target| {
         const events = ctx.frame_events();
         assert(events.len <= ctx.options.events_max);
         for (events) |*event| {
@@ -138,6 +144,10 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
             moved += wheel_rows(&scroll.remainder, down);
             scroll.wheeled = true;
         }
+    }
+    if (options.nudge != 0) {
+        moved += wheel_rows(&scroll.remainder, options.nudge);
+        scroll.wheeled = true;
     }
     const reveal = if (scroll.wheeled) null else options.reveal;
     if (options.measured) |bounds| {
