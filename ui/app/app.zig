@@ -535,6 +535,8 @@ pub const App = struct {
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
     worker_bar_bottom: bool = false,
+    /// The worker bar's height in the last layout (pixels).
+    worker_bar_height: f32 = 0,
 
     pub const SESSION_PANEL_KEEPS_MAX = 64;
     const SessionPanelKeep = struct {
@@ -3244,6 +3246,7 @@ pub const App = struct {
             .popup = popup,
             .above = above,
             .card_row = card_row,
+            .body_height = pane_height,
         } });
         try app.dock_drop(ctx, .main);
         frame_layout.cards_end(ctx);
@@ -3500,6 +3503,8 @@ pub const App = struct {
         popup: Popup,
         above: bool,
         card_row: ?u32,
+        /// The height under the tab strip: a worker's view fills it, with no composer.
+        body_height: f32,
     };
 
     /// A worker's view: its bar and its own timeline, read only. A worker not read yet, or one
@@ -3509,7 +3514,21 @@ pub const App = struct {
         const active = app.workers.active;
         if (!app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
         if (app.workers.active != active) return;
-        if (center.timeline_lines > 0) {
+        // In the window the status row takes the composer's place: the timeline fills the rest
+        // (src/gui/app_center.odin:124-126).
+        const pixels = ctx.metrics.unit == .pixel;
+        const row_width = app.status_width(ctx, center.width);
+        const band: worker_activity.StatusBand = if (pixels)
+            worker_activity.worker_status_band(ctx, row_width)
+        else
+            .{};
+        var timeline_lines = center.timeline_lines;
+        var timeline_height = center.timeline_height;
+        if (pixels) {
+            timeline_height = @max(0, center.body_height - app.worker_bar_height - band.height());
+            timeline_lines = ctx.metrics.lines_in(timeline_height);
+        }
+        if (timeline_lines > 0) {
             var buffer: [worker_tabs.EMPTY_TEXT_BYTES_MAX]u8 = undefined;
             const shown = app.worker_shown(tab);
             const ready = shown and app.worker_load.state == .ready;
@@ -3521,8 +3540,8 @@ pub const App = struct {
                 if (shown) &app.worker_timeline else &none,
                 ctx,
                 .{
-                    .lines = center.timeline_lines,
-                    .height = if (ctx.metrics.unit == .pixel) center.timeline_height else null,
+                    .lines = timeline_lines,
+                    .height = if (pixels) timeline_height else null,
                     .focused = false,
                     .open = true,
                     .spacing = app.spacing,
@@ -3534,6 +3553,20 @@ pub const App = struct {
                     .empty = if (ready) "" else app.worker_empty_text(&buffer),
                 },
             );
+        }
+        if (pixels or app.worker_bar_bottom) {
+            _ = try ymui.box_begin(ctx, @src(), .{ .height = .grow });
+            ymui.box_end(ctx);
+        }
+        if (pixels) {
+            _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = band.above } });
+            ymui.box_end(ctx);
+            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+            const snapshot = app.workers.snapshot(app.workers.index_at(tab));
+            try worker_activity.draw_worker_status_row(ctx, snapshot, row_width);
+            ymui.row_end(ctx);
+            _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = band.below } });
+            ymui.box_end(ctx);
         }
         if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
         if (app.workers.active != active) return;
@@ -3588,12 +3621,19 @@ pub const App = struct {
     }
 
     fn draw_worker_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
-        if (app.worker_bar_bottom) {
-            _ = try ymui.box_begin(ctx, @src(), .{ .height = .grow });
-            ymui.box_end(ctx);
-        }
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding = .toolbar_pad });
+        const bar_id = try ymui.column_begin(ctx, @src(), .{
+            .tag = "worker_bar",
+            .width = .grow,
+            .padding = .toolbar_pad,
+        });
         defer ymui.column_end(ctx);
+        // The timeline above or below takes the bar's height of the last layout.
+        if (ctx.box_of(bar_id)) |bar| {
+            if (@abs(bar.height - app.worker_bar_height) > 0.01) {
+                app.worker_bar_height = bar.height;
+                ctx.redo_frame(@src());
+            }
+        }
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .grow,
             .align_y = .center,
@@ -4590,6 +4630,7 @@ pub const App = struct {
             .popup = .none,
             .above = false,
             .card_row = null,
+            .body_height = pane_height,
         };
     }
 
