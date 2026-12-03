@@ -1,0 +1,53 @@
+# Make a release
+
+`zig build` makes the release files. A fresh machine with Zig 0.17.1 and git needs nothing else: no installed ymir and
+no script. Run each command from the repository root.
+
+## The commands
+
+| Command | What it does |
+|---|---|
+| `zig build release_dry` | prints the plan of the release for this machine (or `-Dtarget`) and checks its inputs: the licence files, the packages, and a licence entry or a reason for each dependency (`tools/release/plan.zig`). It builds and writes nothing. |
+| `zig build release` | builds ymir with ReleaseFast for this machine (or `-Dtarget`) and makes one release |
+| `zig build release_all` | makes the releases of every system from this machine, each with and without fff |
+
+Options of the three steps:
+
+| Option | Effect |
+|---|---|
+| `-Dtarget=T` | the system of the release: `aarch64-macos`, `x86_64-macos`, `x86_64-linux-gnu.2.29`, `aarch64-linux-gnu.2.29`, `x86_64-windows` or `aarch64-windows`. A Linux release always links glibc 2.29 ([install.md](install.md#systems)). |
+| `-Dgui` | ymir is the GUI, and the GUI licences go into `licenses/`. A Windows release needs it: ymir is its only client. `release_all` adds it for Windows. |
+| `-Dversion=V` | the version `YEAR.wWEEK.dDAY.LN-CHANNEL` ([install.md](install.md#versions)). Default: the tag `v<version>` of the channel at HEAD, else today's UTC date with the next free build counter of the day and channel among the git tags; `+dirty` when the tree has changes. |
+| `-Drelease_channel=stable` | the channel of the default version (default `nightly`) |
+| `-Drelease_fff=FILE` | the fff library to ship. Default: `YMIR_FFF_LIB` for a release of this machine, else the npm package of the system (`build.zig.zon`) |
+| `-Drelease_no_fff` | the variant without the fff library |
+| `-Drelease_repo=OWNER/REPO` | the repository of `ymir-server update --check` (default `vallahor/ymir`) |
+| `-Drelease_out=DIR` | the output folder (default `zig-out/release`) |
+| `-Drelease_jobs=N` | `-jN` for the nested build |
+| `-Drelease_gui_debug` | a tester release with a Debug GUI; the name ends in `-debug` |
+| `-Drelease_debug` | builds Debug: a check of the steps, never a release |
+
+## The files
+
+Each release is the folder `OUT/NAME` ([install.md](install.md#the-release-folder)), its zip `OUT/NAME.zip` and the
+zip's line in `OUT/SHA256SUMS`. The lines of the other zips in `OUT/SHA256SUMS` stay, so the runs of all systems can
+share one OUT. NAME is:
+
+| Variant | NAME |
+|---|---|
+| with the fff library | `ymir-VERSION-OS-ARCH` |
+| without the fff library | `ymir-VERSION-OS-ARCH-nofff` |
+
+`ymir-server update --install` takes `ymir-VERSION-OS-ARCH.zip` of its system, the variant with fff. OS is `macos`,
+`linux` or `windows`; ARCH is `aarch64` or `x86_64`. The binaries are unsigned.
+
+## Publish
+
+1. Check that the tree has no changes (`git status`), else the version gets `+dirty`.
+2. Pick the version: `zig build release_dry` prints it. Tag the commit with `v` and that version
+   (`git tag v2026.w49.d4.a1-nightly`), so that every system takes the same version.
+3. Make the releases: `zig build release_all -Doptimize=ReleaseFast`, or on each system
+   `zig build release -Doptimize=ReleaseFast` and `zig build release -Doptimize=ReleaseFast -Drelease_no_fff`
+   with the same `-Drelease_out`.
+4. Check the sums: `cd zig-out/release && shasum -a 256 -c SHA256SUMS`.
+5. Push the tag, make the GitHub release of that tag, and upload every `.zip` and the one `SHA256SUMS` of OUT.

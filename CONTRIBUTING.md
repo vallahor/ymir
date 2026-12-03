@@ -42,7 +42,7 @@ The tests have zero leaks. A speed claim needs a measurement with `-Doptimize=Re
   sentence.
 - One topic per pull request. Say what changed, why, and which checks you ran.
 - A new package needs its licence in [THIRD_PARTY.md](THIRD_PARTY.md) and in the `LICENSES` table of
-  `tools/release.lua`.
+  `tools/release/plan.zig`.
 
 ## Security problems
 

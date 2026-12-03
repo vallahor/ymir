@@ -22,6 +22,11 @@ const Screen = struct {
     peer: std.Io.net.Stream,
 
     fn init(s: *Screen) !void {
+        return s.init_at(1);
+    }
+
+    /// `density`: physical pixels per point (s1, s2).
+    fn init_at(s: *Screen, density: f32) !void {
         if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
         s.host = try .init(io);
         errdefer s.host.deinit(io);
@@ -39,7 +44,7 @@ const Screen = struct {
         errdefer s.ctx.destroy(gpa);
         s.arena = .init(gpa);
         errdefer s.arena.deinit();
-        s.view = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+        s.view = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, density));
         errdefer s.view.deinit();
         try s.frame();
     }
@@ -323,6 +328,111 @@ test "queue controls: a queued image shows its chip in a dashed bubble" {
     }
     try t.expect(dashed);
     try t.expect(!filled);
+}
+
+// reference: src/gui/app_queue.odin:470-477 (bubble_x: right-aligned, at most 80% of the pane
+// wide) and src/gui/app_queue.odin:534 (the dashed edge on the bubble's four sides)
+test "queue controls: a long queued line keeps the dashed bubble inside the pane" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init_at(density);
+        defer s.deinit();
+        var body: [600]u8 = undefined;
+        for (0..body.len / 6) |k| @memcpy(body[k * 6 ..][0..6], "words ");
+        try s.enqueue(body[0 .. body.len - 1]);
+        const list = try bubble_box(&s, "queue_list");
+        const edge = try recorded_box(&s, "border ", "tag=queue_bubble") orelse
+            return error.NoBubbleBorder;
+        // The recorded frame is in physical pixels: the edge is max(S, 1) wide, dashes 4 * S.
+        var sides: [32]u8 = undefined;
+        const widths = try std.mem.print(&sides, "width={d},{d},{d},{d}", .{
+            density, density, density, density,
+        });
+        try t.expect(std.mem.find(u8, edge.line, widths) != null);
+        try t.expect(std.mem.find(u8, edge.line, try std.mem.print(&sides, " dash={d},{d}", .{
+            4 * density, 4 * density,
+        })) != null);
+        // The list clips its rows: the whole edge, its right side too, is inside it.
+        try t.expect(edge.box.x >= list.x);
+        try t.expect(edge.box.x + edge.box.width <= list.x + list.width);
+        try t.expect(edge.box.width <= list.width * 0.8 + 0.5);
+        try t.expectEqual(list.x + list.width, edge.box.x + edge.box.width);
+    }
+}
+
+// reference: src/gui/app_queue.odin:457-466 (queue_bubble: the images of a queued message go
+// right-aligned under its bubble, img_row with QUEUE_THUMB_H)
+test "queue controls: a queued image draws its thumbnail under the bubble" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init_at(density);
+        defer s.deinit();
+        var buffer: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+        const token = try s.app.composer.images.insert(gpa, &buffer, .{
+            .source = "dot.png",
+            .data = PNG_1X1,
+            .text = "",
+            .caret = 0,
+        });
+        var body: [256]u8 = undefined;
+        try s.enqueue(try std.mem.print(&body, "look at {s}please", .{token}));
+        // The window thread decodes the bytes; here the load completes at once.
+        var src_buffer: [24]u8 = undefined;
+        const src = try std.mem.print(&src_buffer, "mem:{x}", .{std.hash.Fnv1a_64.hash(PNG_1X1)});
+        if (s.app.images.take_load_request()) |request| gpa.free(request);
+        try s.app.images.complete_load(gpa, src, .{ .ready = .{
+            .source = @fromBackingInt(@as(u32, 1)),
+            .width = 40,
+            .height = 30,
+        } }, 0);
+        try s.frame();
+        const bubble = (try recorded_box(&s, "border ", "tag=queue_bubble") orelse
+            return error.NoBubbleBorder).box;
+        const thumb = (try recorded_box(&s, "rectangle ", "tag=img_thumb_box") orelse
+            return error.NoThumb).box;
+        const image = (try recorded_box(&s, "image ", "") orelse return error.NoImage).box;
+        try t.expect(thumb.y >= bubble.y + bubble.height);
+        try t.expectEqual(bubble.x + bubble.width, thumb.x + thumb.width);
+        try t.expectEqual(30 * density, thumb.height);
+        try t.expectEqual(thumb.y, image.y);
+        try t.expectEqual(thumb.height, image.height);
+        const send = try bubble_box(&s, "queue_send");
+        try t.expect(thumb.y + thumb.height <= send.y);
+    }
+}
+
+const PNG_1X1 = "\x89PNG\r\n\x1a\n" ++
+    "\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde" ++
+    "\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef" ++
+    "\x00\x00\x00\x00IEND\xaeB`\x82";
+
+const Recorded = struct { box: ymui.metrics.Rect, line: []const u8 };
+
+/// The last recorded command that starts with `head` and has `part`.
+fn recorded_box(s: *Screen, head: []const u8, part: []const u8) !?Recorded {
+    var lines = std.mem.splitScalar(u8, s.view.recorded(), '\n');
+    var found: ?Recorded = null;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, head)) continue;
+        if (std.mem.find(u8, line, part) == null) continue;
+        found = .{ .box = try parse_box(line[head.len..]), .line = line };
+    }
+    return found;
+}
+
+/// "X,Y WxH ..." of a recorded command.
+fn parse_box(text: []const u8) !ymui.metrics.Rect {
+    var words = std.mem.splitScalar(u8, text, ' ');
+    const at = words.next() orelse return error.BadRecord;
+    const size = words.next() orelse return error.BadRecord;
+    const x, const y = std.mem.cutScalar(u8, at, ',') orelse return error.BadRecord;
+    const w, const h = std.mem.cutScalar(u8, size, 'x') orelse return error.BadRecord;
+    return .{
+        .x = try std.fmt.parseFloat(f32, x),
+        .y = try std.fmt.parseFloat(f32, y),
+        .width = try std.fmt.parseFloat(f32, w),
+        .height = try std.fmt.parseFloat(f32, h),
+    };
 }
 
 fn bubble_box(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {

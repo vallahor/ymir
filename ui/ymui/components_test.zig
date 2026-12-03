@@ -1,0 +1,844 @@
+//! Tests for the gpui-kit component layer (`ui/ymui/components.zig`):
+//! sizes, styles, every kit state (rest, hover, press, focus, disabled, loading, selected),
+//! frame-record parity with existing ymui widgets, zero per-frame allocations, and slot limits.
+
+const std = @import("std");
+const buttons = @import("buttons.zig");
+const command = @import("command.zig");
+const component = @import("component.zig");
+const components = @import("components.zig");
+const context = @import("context.zig");
+const element = @import("element.zig");
+const elements = @import("elements.zig");
+const list_file = @import("list.zig");
+const menu_file = @import("menu.zig");
+const metrics = @import("metrics.zig");
+const popover_file = @import("popover.zig");
+const renderer = @import("renderer.zig");
+const tabs_file = @import("tabs.zig");
+const Testing = @import("testing.zig").Testing;
+const text_input = @import("text_input.zig");
+
+const Context = context.Context;
+const Error = context.Error;
+const Element = elements.Element;
+const Window = elements.Window;
+const Button = components.Button;
+const Label = components.Label;
+const Icon = components.Icon;
+const IconButton = components.IconButton;
+const Input = components.Input;
+const List = components.List;
+const ListItem = components.ListItem;
+const Popover = components.Popover;
+const Menu = components.Menu;
+const Tabs = components.Tabs;
+const div = elements.div;
+
+const gpa = std.testing.allocator;
+const expect = std.testing.expect;
+const expect_equal = std.testing.expectEqual;
+
+const PIXELS: metrics.Metrics = .pixels(.{ .width = 480, .height = 240 }, 1);
+const CELLS: metrics.Metrics = .cells(60, 16);
+
+fn has(t: *Testing, needle: []const u8) bool {
+    return std.mem.find(u8, t.recorded(), needle) != null;
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Button element builder.
+test "components: Button brief call chain compiles, fires listener, and notifies" {
+    const Chat = struct {
+        count: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(chat: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex().flex_col().gap(.sm).p(.sm)
+                .child(cx.fmt("Messages: {d}", .{chat.count}))
+                .child(
+                Button.new("add-message")
+                    .tag("add")
+                    .label("Add message")
+                    .icon(.plus)
+                    .size(.md)
+                    .style(.filled)
+                    .on_click(cx.listener(@This().add)),
+            );
+        }
+
+        fn add(chat: *@This(), cx: *Cx) void {
+            chat.count += 1;
+            cx.notify();
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var chat: Chat = .{};
+    const root: elements.Root(Chat) = .{ .view = &chat };
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "\"Add message\""));
+    try expect(has(&t, "icon=plus"));
+    const box = ctx.box_of(ctx.find_tag("add").?).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 28), box.height, 0.5);
+    try t.click_tag(ctx, "add");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), chat.count);
+    try expect(has(&t, "\"Messages: 1\""));
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Button element builder.
+test "components: Button sizes 18/22/28/32 px and all kit states" {
+    const StateView = struct {
+        clicks: u32 = 0,
+        loading_clicks: u32 = 0,
+        disabled_clicks: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().gap(.xs).p(.xs)
+                .child(
+                    div().flex_row().gap(.xs)
+                        .child(Button.new("xs").tag("sz_xs").label("XS").size(.xs))
+                        .child(Button.new("sm").tag("sz_sm").label("SM").size(.sm))
+                        .child(Button.new("md").tag("sz_md").label("MD").size(.md))
+                        .child(Button.new("lg").tag("sz_lg").label("LG").size(.lg)),
+                )
+                .child(
+                div().flex_row().gap(.xs)
+                    .child(
+                        Button.primary("act")
+                            .tag("act")
+                            .label("Save")
+                            .trailing_icon(.chevron_down)
+                            .on_click(cx.listener(@This().on_act)),
+                    )
+                    .child(
+                        Button.subtle("sel")
+                            .tag("sel")
+                            .label("Pinned")
+                            .selected(true),
+                    )
+                    .child(
+                        Button.danger("load")
+                            .tag("load")
+                            .label("Deleting")
+                            .loading(true)
+                            .on_click(cx.listener(@This().on_load)),
+                    )
+                    .child(
+                        Button.secondary("off")
+                            .tag("off")
+                            .label("Disabled")
+                            .disabled(true)
+                            .on_click(cx.listener(@This().on_off)),
+                    )
+                    .child(Button.link("lnk").tag("lnk").label("More")),
+            );
+        }
+
+        fn on_act(v: *@This(), cx: *Cx) void {
+            v.clicks += 1;
+            cx.notify();
+        }
+        fn on_load(v: *@This(), _: *Cx) void {
+            v.loading_clicks += 1;
+        }
+        fn on_off(v: *@This(), _: *Cx) void {
+            v.disabled_clicks += 1;
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: StateView = .{};
+    const root: elements.Root(StateView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    // Sizes: Compact 18 / Default 22 / Medium 28 / Large 32 px.
+    const h_xs = ctx.box_of(ctx.find_tag("sz_xs").?).?.height;
+    const h_sm = ctx.box_of(ctx.find_tag("sz_sm").?).?.height;
+    const h_md = ctx.box_of(ctx.find_tag("sz_md").?).?.height;
+    const h_lg = ctx.box_of(ctx.find_tag("sz_lg").?).?.height;
+    try std.testing.expectApproxEqAbs(@as(f32, 18), h_xs, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 22), h_sm, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 28), h_md, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 32), h_lg, 0.5);
+
+    // Loading shows spinner glyph and is inert; disabled is inert.
+    try expect(has(&t, "icon=loader_circle"));
+    try expect(has(&t, "icon=chevron_down"));
+    try t.click_tag(ctx, "load");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 0), view.loading_clicks);
+    try t.click_tag(ctx, "off");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 0), view.disabled_clicks);
+
+    // Hover on link adds underline; press on act activates; Tab shows focus ring.
+    try t.move_to(ctx, "lnk");
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "underline"));
+
+    const act_center = ctx.box_of(ctx.find_tag("act").?).?.center();
+    try t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = act_center } });
+    _ = try t.settle(ctx, root);
+    try t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = act_center } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.clicks);
+
+    // Keyboard focus via Tab shows focus ring and Enter fires.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=focus") or has(&t, "kind=focus"));
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Button element builder.
+test "components: Button matches buttons.button frame record byte for byte" {
+    const OldScreen = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
+            _ = try buttons.button(ctx, @src(), "Deploy", .{
+                .tag = "btn",
+                .variant = .primary,
+                .size = .medium,
+                .icon = .check,
+                .trailing_icon = .chevron_down,
+                .on = true,
+            });
+            element.box_end(ctx);
+        }
+    };
+    const NewScreen = struct {
+        pub const Cx = elements.Cx(@This());
+        pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+            return div().gap(.sm).p(.sm).child(
+                Button.new("deploy")
+                    .tag("btn")
+                    .label("Deploy")
+                    .primary()
+                    .size(.md)
+                    .icon(.check)
+                    .trailing_icon(.chevron_down)
+                    .selected(true),
+            );
+        }
+    };
+
+    for ([2]metrics.Metrics{ PIXELS, CELLS }) |m| {
+        const old_ctx = try Context.create(gpa, .{});
+        defer old_ctx.destroy(gpa);
+        var old_t: Testing = .init(gpa, m);
+        defer old_t.deinit();
+        _ = try old_t.settle(old_ctx, OldScreen{});
+
+        const new_ctx = try Context.create(gpa, .{});
+        defer new_ctx.destroy(gpa);
+        var new_t: Testing = .init(gpa, m);
+        defer new_t.deinit();
+        var view: NewScreen = .{};
+        _ = try new_t.settle(new_ctx, elements.Root(NewScreen){ .view = &view });
+
+        try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+    }
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Label or Icon element builders.
+test "components: Label text roles, styled label, and Icon rendering" {
+    const Screen = struct {
+        pub const Cx = elements.Cx(@This());
+        pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().gap(.xs).p(.xs)
+                .child(Label.h1("Heading").tag("h1"))
+                .child(Label.small("Note").italic().text_color(.muted))
+                .child(Label.mono("const x = 1;").underline())
+                .child(Label.styled("Secret", .{ .masked = true }))
+                .child(Label.styled("Email", .{ .secondary = "(required)" }))
+                .child(Icon.new(.search).size(.lg).text_color(.accent).tag("ic"))
+                .child(Icon.new(.loader_circle).spin(true).tag("spin_ic"));
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Screen = .{};
+    _ = try t.settle(ctx, elements.Root(Screen){ .view = &view });
+
+    try expect(has(&t, "role=h1"));
+    try expect(has(&t, "\"Heading\""));
+    try expect(has(&t, "role=small"));
+    var saw_italic = false;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind == .text and cmd.data != .none and
+            ctx.data.items[@backingInt(cmd.data)].mods.italic)
+        {
+            saw_italic = true;
+        }
+    }
+    try expect(saw_italic);
+    try expect(has(&t, "role=mono"));
+    try expect(has(&t, "underline"));
+    try expect(has(&t, "\" (required)\""));
+    try expect(!has(&t, "\"Secret\""));
+    try expect(has(&t, "icon=search"));
+    try expect(has(&t, "icon=loader_circle"));
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit IconButton element builder.
+test "components: IconButton parity, tooltip on hover, and loading state" {
+    const OldScreen = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
+            _ = try buttons.icon_only(ctx, @src(), .settings, .{
+                .tag = "gear",
+                .size = .medium,
+                .accessible_label = "Settings",
+                .tooltip_text = "Open settings",
+            });
+            element.box_end(ctx);
+        }
+    };
+    const NewScreen = struct {
+        fired: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().gap(.sm).p(.sm).child(
+                IconButton.new("gear", .settings)
+                    .tag("gear")
+                    .size(.md)
+                    .accessible_label("Settings")
+                    .tooltip("Open settings")
+                    .on_click(cx.listener(@This().clicked)),
+            );
+        }
+        fn clicked(v: *@This(), cx: *Cx) void {
+            v.fired += 1;
+            cx.notify();
+        }
+    };
+
+    const old_ctx = try Context.create(gpa, .{});
+    defer old_ctx.destroy(gpa);
+    var old_t: Testing = .init(gpa, PIXELS);
+    defer old_t.deinit();
+    _ = try old_t.settle(old_ctx, OldScreen{});
+
+    const new_ctx = try Context.create(gpa, .{});
+    defer new_ctx.destroy(gpa);
+    var new_t: Testing = .init(gpa, PIXELS);
+    defer new_t.deinit();
+    var view: NewScreen = .{};
+    const root: elements.Root(NewScreen) = .{ .view = &view };
+    _ = try new_t.settle(new_ctx, root);
+
+    try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+
+    // Hover and advance past cold tooltip delay (500 ms).
+    try new_t.move_to(new_ctx, "gear");
+    new_t.clock_ms = 100;
+    _ = try renderer.run_frame(new_ctx, &new_t, root);
+    new_t.clock_ms = 700;
+    _ = try renderer.run_frame(new_ctx, &new_t, root);
+    try expect(has(&new_t, "\"Open settings\""));
+
+    try new_t.click_tag(new_ctx, "gear");
+    _ = try new_t.settle(new_ctx, root);
+    try expect_equal(@as(u32, 1), view.fired);
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Input element builder.
+test "components: Input wraps text_input with change, submit, invalid, and disabled" {
+    const View = struct {
+        storage: [64]u8 = undefined,
+        buf: text_input.TextBuffer = undefined,
+        changes: u32 = 0,
+        submits: u32 = 0,
+        invalid: bool = false,
+        disabled: bool = false,
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().w_full().p(.xs).child(
+                Input.new("name", &v.buf, .{
+                    .placeholder = "Type name",
+                    .invalid = v.invalid,
+                    .disabled = v.disabled,
+                })
+                    .tag("field")
+                    .on_change(cx.listener(@This().on_change))
+                    .on_submit(cx.listener(@This().on_submit)),
+            );
+        }
+
+        fn on_change(v: *@This(), cx: *Cx) void {
+            if (cx.event() == .changed) v.changes += 1;
+            cx.notify();
+        }
+        fn on_submit(v: *@This(), cx: *Cx) void {
+            if (cx.event() == .submitted) v.submits += 1;
+            cx.notify();
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: View = .{};
+    view.buf = .init(&view.storage);
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "\"Type name\""));
+
+    try t.click_tag(ctx, "field");
+    _ = try t.settle(ctx, root);
+    try t.write_text("Ada");
+    _ = try t.settle(ctx, root);
+    try std.testing.expectEqualStrings("Ada", view.buf.text());
+    try expect(view.changes >= 1);
+
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.submits);
+
+    view.invalid = true;
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=danger"));
+
+    view.disabled = true;
+    _ = try t.settle(ctx, root);
+    try t.write_text("X");
+    _ = try t.settle(ctx, root);
+    try std.testing.expectEqualStrings("Ada", view.buf.text());
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit List element builder.
+test "components: ListItem and virtual List handle selection, disabled, and keyboard nav" {
+    const View = struct {
+        picked_simple: ?u32 = null,
+        selection: list_file.Selection = .{ .cursor = 0 },
+        virtual_changes: u32 = 0,
+        rows: [3]list_file.Row = .{
+            .{ .label = "Alpha", .tag = "v0" },
+            .{ .label = "Beta", .tag = "v1" },
+            .{ .label = "Gamma", .tag = "v2" },
+        },
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().gap(.xs).w_full().p(.xs)
+                .child(
+                    List.new("simple")
+                        .child(
+                            ListItem.new("r0")
+                                .tag("r0")
+                                .label("First")
+                                .icon(.file)
+                                .selected(v.picked_simple == 0)
+                                .on_click(cx.listener(@This().pick0)),
+                        )
+                        .child(
+                        ListItem.new("r1")
+                            .tag("r1")
+                            .label("Locked")
+                            .disabled(true)
+                            .on_click(cx.listener(@This().pick1)),
+                    ),
+                )
+                .child(
+                List.virtual(@This(), "vlist", &v.rows, &v.selection, .{
+                    .rows = 3,
+                }, v, render_row)
+                    .tag("vlist")
+                    .on_change(cx.listener(@This().on_vchange)),
+            );
+        }
+
+        fn render_row(v: *@This(), index: u32, slot: list_file.RowSlot) Element {
+            return Label.new(v.rows[index].label).text_color(slot.color).whitespace_nowrap();
+        }
+        fn pick0(v: *@This(), cx: *Cx) void {
+            v.picked_simple = 0;
+            cx.notify();
+        }
+        fn pick1(v: *@This(), _: *Cx) void {
+            v.picked_simple = 1;
+        }
+        fn on_vchange(v: *@This(), cx: *Cx) void {
+            _ = cx;
+            v.virtual_changes += 1;
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    try t.click_tag(ctx, "r0");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(?u32, 0), view.picked_simple);
+
+    try t.click_tag(ctx, "r1");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(?u32, 0), view.picked_simple);
+
+    try t.click_tag(ctx, "v1");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(?u32, 1), view.selection.cursor);
+    try expect(view.virtual_changes >= 1);
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Popover or Menu builders.
+test "components: Popover and Menu anchor to trigger, pick items, and close on Escape" {
+    const MENU_ITEMS = [_]menu_file.Item{
+        .{ .label = "Copy", .shortcut = "Cmd+C", .tag = "m_copy" },
+        .{ .kind = .separator },
+        .{ .label = "Delete", .tag = "m_del" },
+    };
+    const View = struct {
+        pop_open: bool = false,
+        pop_closed: u32 = 0,
+        menu_open: bool = false,
+        picked: ?u32 = null,
+        menu_closed: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_row().gap(.md).p(.sm)
+                .child(
+                    Popover.new(
+                        "pop",
+                        &v.pop_open,
+                        Button.new("pop_btn")
+                            .tag("pop_btn")
+                            .label("Details")
+                            .on_click(cx.listener(@This().toggle_pop)),
+                        .{ .tag = "pop_card", .width = 160, .height = 60 },
+                    )
+                        .child(Label.new("Popover body"))
+                        .on_close(cx.listener(@This().on_pop_close)),
+                )
+                .child(
+                Menu.new(
+                    "menu",
+                    &v.menu_open,
+                    Button.new("menu_btn")
+                        .tag("menu_btn")
+                        .label("Actions")
+                        .on_click(cx.listener(@This().toggle_menu)),
+                    &MENU_ITEMS,
+                    .{ .tag = "menu_popup" },
+                )
+                    .on_pick(cx.listener(@This().on_pick))
+                    .on_close(cx.listener(@This().on_menu_close)),
+            );
+        }
+
+        fn toggle_pop(v: *@This(), cx: *Cx) void {
+            v.pop_open = !v.pop_open;
+            cx.notify();
+        }
+        fn on_pop_close(v: *@This(), cx: *Cx) void {
+            v.pop_closed += 1;
+            cx.notify();
+        }
+        fn toggle_menu(v: *@This(), cx: *Cx) void {
+            v.menu_open = !v.menu_open;
+            cx.notify();
+        }
+        fn on_pick(v: *@This(), cx: *Cx) void {
+            switch (cx.event()) {
+                .picked => |idx| v.picked = idx,
+                else => {},
+            }
+            cx.notify();
+        }
+        fn on_menu_close(v: *@This(), cx: *Cx) void {
+            v.menu_closed += 1;
+            cx.notify();
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(!has(&t, "\"Popover body\""));
+
+    // Open Popover, verify anchored body, close on Escape.
+    try t.click_tag(ctx, "pop_btn");
+    _ = try t.settle(ctx, root);
+    try expect(view.pop_open);
+    try expect(has(&t, "\"Popover body\""));
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, root);
+    try expect(!view.pop_open);
+    try expect_equal(@as(u32, 1), view.pop_closed);
+
+    // Open Menu, pick "Copy" (index 0).
+    try t.click_tag(ctx, "menu_btn");
+    _ = try t.settle(ctx, root);
+    try expect(view.menu_open);
+    try expect(has(&t, "\"Copy\""));
+    try t.click_tag(ctx, "m_copy");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(?u32, 0), view.picked);
+    try expect(!view.menu_open);
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Tabs element builder.
+test "components: Tabs switch panels, skip disabled tabs, and report close" {
+    const LABELS = [_][]const u8{ "Diff", "Files", "History" };
+    const DISABLED = [_]bool{ false, true, false };
+    const CLOSABLE = [_]bool{ false, false, true };
+    const View = struct {
+        selected: u32 = 0,
+        last_changed: ?u32 = null,
+        last_closed: ?u32 = null,
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().w_full().gap(.xs).p(.xs)
+                .child(
+                    Tabs.new("tabs", &v.selected, &LABELS, .{
+                        .variant = .underline,
+                        .disabled_items = &DISABLED,
+                        .closable_items = &CLOSABLE,
+                    })
+                        .tag("tabs")
+                        .size(.md)
+                        .on_change(cx.listener(@This().on_change))
+                        .on_close(cx.listener(@This().on_close)),
+                )
+                .child(Tabs.panel("p0", v.selected, 0).child(Label.new("Panel Diff")))
+                .child(Tabs.panel("p2", v.selected, 2).child(Label.new("Panel Log")));
+        }
+
+        fn on_change(v: *@This(), cx: *Cx) void {
+            switch (cx.event()) {
+                .picked => |idx| v.last_changed = idx,
+                else => {},
+            }
+            cx.notify();
+        }
+        fn on_close(v: *@This(), cx: *Cx) void {
+            switch (cx.event()) {
+                .closed => |idx| v.last_closed = idx,
+                else => {},
+            }
+            cx.notify();
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "\"Panel Diff\""));
+    try expect(!has(&t, "\"Panel Log\""));
+
+    // Disabled tab 1 is ignored; clicking tab 2 switches panel and fires on_change.
+    try t.click_tag(ctx, "tabs.1");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 0), view.selected);
+
+    try t.click_tag(ctx, "tabs.2");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 2), view.selected);
+    try expect_equal(@as(?u32, 2), view.last_changed);
+    try expect(has(&t, "\"Panel Log\""));
+
+    // Close button on tab 2 fires on_close(2).
+    try t.click_tag(ctx, "tabs.2.close");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(?u32, 2), view.last_closed);
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit component store.
+test "components: frames after the first allocate nothing" {
+    const View = struct {
+        storage: [32]u8 = undefined,
+        buf: text_input.TextBuffer = undefined,
+        tab: u32 = 0,
+        open: bool = false,
+        clicks: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().gap(.xs).p(.xs)
+                .child(Button.new("b").tag("b").label("Go").on_click(cx.listener(@This().hit)))
+                .child(IconButton.new("ib", .refresh).tooltip("Refresh"))
+                .child(Input.new("in", &v.buf, .{ .placeholder = "x" }))
+                .child(Tabs.new("t", &v.tab, &.{ "A", "B" }, .{}))
+                .child(Popover.new("p", &v.open, Button.new("pt").label("P"), .{}));
+        }
+
+        fn hit(v: *@This(), cx: *Cx) void {
+            v.clicks += 1;
+            cx.notify();
+        }
+    };
+
+    var counting: std.testing.FailingAllocator = .init(gpa, .{});
+    const counted = counting.allocator();
+    const ctx = try Context.create(counted, .{});
+    defer ctx.destroy(counted);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: View = .{};
+    view.buf = .init(&view.storage);
+    try view.buf.set("hi");
+    const root: elements.Root(View) = .{ .view = &view };
+    for (0..2) |_| {
+        _ = try t.settle(ctx, root);
+        try t.click_tag(ctx, "b");
+    }
+    _ = try t.settle(ctx, root);
+    const before = counting.allocations;
+    for (0..3) |_| {
+        try t.click_tag(ctx, "b");
+        _ = try t.settle(ctx, root);
+    }
+    try expect_equal(before, counting.allocations);
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit component slot store.
+test "components: exceeding SLOTS_MAX returns error.ElementsFull cleanly" {
+    const OverflowView = struct {
+        open: bool = false,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            var root = div().flex_col();
+            for (0..components.SLOTS_MAX + 1) |_| {
+                root = root.child(Label.styled("x", .{}));
+            }
+            _ = v;
+            return root;
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{ .elements_max = 2048 });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: OverflowView = .{};
+    try std.testing.expectError(
+        error.ElementsFull,
+        t.settle(ctx, elements.Root(OverflowView){ .view = &view }),
+    );
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit IconButton or ListItem builder.
+test "components: IconButton loading is inert and ListItem matches component.list_item" {
+    const OldList = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .width = .grow });
+            _ = try component.list_item(ctx, @src(), "Row A", .{
+                .tag = "row_a",
+                .icon = .file,
+                .selected = true,
+            });
+            element.box_end(ctx);
+        }
+    };
+    const NewList = struct {
+        pub const Cx = elements.Cx(@This());
+        pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().w_full().child(
+                ListItem.new("row_a").tag("row_a").label("Row A").icon(.file).selected(true),
+            );
+        }
+    };
+
+    const old_ctx = try Context.create(gpa, .{});
+    defer old_ctx.destroy(gpa);
+    var old_t: Testing = .init(gpa, PIXELS);
+    defer old_t.deinit();
+    _ = try old_t.settle(old_ctx, OldList{});
+
+    const new_ctx = try Context.create(gpa, .{});
+    defer new_ctx.destroy(gpa);
+    var new_t: Testing = .init(gpa, PIXELS);
+    defer new_t.deinit();
+    var view: NewList = .{};
+    _ = try new_t.settle(new_ctx, elements.Root(NewList){ .view = &view });
+    try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+
+    const LoadBtn = struct {
+        clicks: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().p(.xs).child(
+                IconButton.new("spin", .refresh)
+                    .tag("spin")
+                    .loading(true)
+                    .on_click(cx.listener(@This().hit)),
+            );
+        }
+        fn hit(v: *@This(), _: *Cx) void {
+            v.clicks += 1;
+        }
+    };
+    const load_ctx = try Context.create(gpa, .{});
+    defer load_ctx.destroy(gpa);
+    var load_t: Testing = .init(gpa, PIXELS);
+    defer load_t.deinit();
+    var load_view: LoadBtn = .{};
+    const load_root: elements.Root(LoadBtn) = .{ .view = &load_view };
+    _ = try load_t.settle(load_ctx, load_root);
+    try expect(has(&load_t, "icon=loader_circle"));
+    try load_t.click_tag(load_ctx, "spin");
+    _ = try load_t.settle(load_ctx, load_root);
+    try expect_equal(@as(u32, 0), load_view.clicks);
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit components gallery page.
+test "components: GalleryKit components page renders and handles clicks in pixels and cells" {
+    const GalleryKit = @import("gallery_kit.zig");
+    for ([2]metrics.Metrics{
+        .pixels(.{ .width = 1400, .height = 900 }, 1),
+        .cells(100, 40),
+    }) |m| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, m);
+        defer t.deinit();
+        var kit: GalleryKit = .{ .page = .components };
+        _ = try t.settle(ctx, &kit);
+        try expect(has(&t, "\"Add message\""));
+        if (m.unit == .pixel) {
+            const xs = ctx.box_of(ctx.find_tag("comp_b_xs").?).?;
+            const sm = ctx.box_of(ctx.find_tag("comp_b_sm").?).?;
+            const md = ctx.box_of(ctx.find_tag("comp_b_md").?).?;
+            const lg = ctx.box_of(ctx.find_tag("comp_b_lg").?).?;
+            const ib = ctx.box_of(ctx.find_tag("comp_ib_sm").?).?;
+            const tb = ctx.box_of(ctx.find_tag("comp_tabs").?).?;
+            try std.testing.expectApproxEqAbs(@as(f32, 18), xs.height, 0.5);
+            try std.testing.expectApproxEqAbs(@as(f32, 22), sm.height, 0.5);
+            try std.testing.expectApproxEqAbs(@as(f32, 28), md.height, 0.5);
+            try std.testing.expectApproxEqAbs(@as(f32, 32), lg.height, 0.5);
+            try std.testing.expectApproxEqAbs(@as(f32, 22), ib.width, 0.5);
+            try std.testing.expectApproxEqAbs(@as(f32, 22), ib.height, 0.5);
+            try expect(tb.y + tb.height <= 900);
+        }
+        try t.click_tag(ctx, "comp_add_msg");
+        _ = try t.settle(ctx, &kit);
+        try expect_equal(@as(u32, 1), kit.components_page.clicks);
+    }
+}

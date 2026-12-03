@@ -425,6 +425,8 @@ test "ymui text wrap: the viewport, pointer and vertical keys use pixel rows; un
     try testing.expectEqualStrings("abcdefghi|jk", harness.buffer.text());
 }
 
+// reference: src/ui/widgets.odin:107-109 (next_line: the spaces after the cut stay on the line;
+// only trailing spaces overflowed, so the paragraph is one line).
 test "ymui text wrap: count whitespace, graphemes and empty hard lines up to the cap" {
     const harness = try Harness.create();
     defer harness.destroy();
@@ -437,7 +439,7 @@ test "ymui text wrap: count whitespace, graphemes and empty hard lines up to the
     const count = text_input.desired_line_count;
     try testing.expectEqual(1, count(ctx, "", .ui, 1, 8));
     try testing.expectEqual(0, count(ctx, "", .ui, 1, 0));
-    try testing.expectEqual(3, count(ctx, "ab   \n", .ui, 3, 8));
+    try testing.expectEqual(2, count(ctx, "ab   \n", .ui, 3, 8));
     try testing.expectEqual(2, count(ctx, "ab   \n", .ui, 3, 2));
     try testing.expectEqual(3, count(ctx, "a👩‍💻b", .ui, 0, 8));
     _ = try context.end(ctx);

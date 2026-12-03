@@ -1,0 +1,1812 @@
+//! The headless check: the GUI's headless scripts (ui/gui/testdata/headless) on the ymir
+//! binary. `zig build headless -Dgui` builds this program for the host and runs it from the
+//! repository root:
+//!
+//!   headless_check GUI [SCRIPT...]
+//!
+//! GUI is the ymir binary. With no SCRIPT the check runs every script of the folder and its
+//! subfolders but lib/ (shared defs), less the ones in SKIP; a SCRIPT is a name (`ask`,
+//! `p246_matrix/stop`) or a path, and a named script runs even when SKIP lists it. Each script
+//! runs as `GUI --headless SCRIPT` with a clean environment (`env -i`), a private HOME and state
+//! folder under a short root in /tmp, its own working folder (shots go there), a timeout and a
+//! low priority (`nice`), at most JOBS_MAX at once. The run makes its root (it must not exist
+//! yet) and deletes only its validated root. Real mode uses a fresh root in /tmp and refuses
+//! YMIR_HEADLESS_ROOT. A fixture run can name a new direct child of /tmp with that variable.
+//! A script with a fixture builder (headless_fixture.zig) starts in its BASE/launch with
+//! `--fixture BASE/fixture.jsonl`.
+//!
+//! YMIR_VIEW_COMPARE=1 compares retained views with immediate output and reports totals.
+//! YMIR_HEADLESS_OFFLINE=1 runs macOS fixtures with IP denied and UNIX sockets in the test root.
+//!
+//! SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs
+//! a reason.
+//!
+//! YMIR_HEADLESS_REAL=1: only the scripts whose first line is `# real ARGS` run, one at a time,
+//! on the real host with `ymir-server fake-provider ARGS` as model fake/m. The server is next to
+//! GUI (or YMIR_SERVER). Without it, those scripts are skipped.
+//!
+//! Prints `ok NAME`, `FAIL NAME: reason` with the last lines of the app's output,
+//! `skip NAME: reason`, and `headless: P passed, F failed, S skipped`. Exit 0 when no script
+//! failed, 1 when one failed, 2 on a usage error.
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const json = std.json;
+const common = @import("common.zig");
+const fixture = @import("headless_fixture.zig");
+const safe_root = @import("safe_root");
+
+const USAGE = "usage: headless_check GUI [SCRIPT...]\n";
+const FOLDER = "ui/gui/testdata/headless";
+const PATH = "/usr/bin:/bin";
+const PATH_PARTS_MAX = 256;
+const JOBS_MAX = 4;
+const TIMEOUT_S = 180;
+const TAIL_LINES = 8;
+const TAIL_BYTES_MAX = 400;
+const POLL_MS = 20;
+const WAIT_STEP_MS = 10;
+const READY_MS = 10_000;
+const FIXTURE_TIMEOUT_S = 120;
+const LINES_PER_POLL_MAX = 1000;
+const SCRIPT_DEPTH_MAX = 4;
+const WALK_MAX = 4096;
+const HANDLES_MAX = 4096;
+const REPLIES_MAX = 16;
+const RECV_MS = 1000;
+const LINE_BYTES_MAX = 16 << 20;
+const READ_CHUNK = 64 * 1024;
+const SPACE = " \t\r\n\x0b\x0c";
+
+const Fatal = error{ Fatal, OutOfMemory, WriteFailed };
+/// Usage: the message is on stderr; the check exits 2 without its summary.
+const BodyError = Fatal || error{Usage};
+
+/// The environment names that a clean child gets from the vars, in this order.
+const VAR_NAMES = [_][]const u8{
+    "HOME",                   "TMPDIR",                    "YMIR_STATE_DIR",
+    "YMIR_PROVIDER_FAKE_URL", "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL",
+    "YMIR_HEADLESS_REAL",     "YMIR_HEADLESS_FILES",       "YMIR_VIEW_COMPARE",
+    "YMIR_GITHUB_FAKE",
+};
+
+/// One script's private root and the variables of its clean children (VAR_NAMES).
+const Vars = struct {
+    root: []const u8 = "",
+    values: [VAR_NAMES.len]?[]const u8 = @splat(null),
+
+    fn set(vars: *Vars, comptime name: []const u8, value: []const u8) void {
+        vars.values[comptime index_of(name)] = value;
+    }
+
+    fn get(vars: Vars, comptime name: []const u8) ?[]const u8 {
+        return vars.values[comptime index_of(name)];
+    }
+
+    fn index_of(comptime name: []const u8) usize {
+        for (VAR_NAMES, 0..) |known, i| {
+            if (std.mem.eql(u8, known, name)) return i;
+        }
+        @compileError("unknown variable " ++ name);
+    }
+};
+
+const System = enum { darwin, other };
+
+/// A process in its own group whose stdout and stderr go to files in the root.
+const Spawned = struct {
+    child: std.process.Child,
+    stdout: []const u8,
+    stderr: []const u8,
+    /// The bytes of stdout already taken as lines.
+    taken: u64 = 0,
+    ended: bool = false,
+
+    fn kill(spawned: *Spawned, io: Io) void {
+        if (spawned.ended) return;
+        spawned.ended = true;
+        if (spawned.child.id) |pid| kill_group(pid);
+        spawned.child.kill(io);
+    }
+};
+
+/// The index of a process in Ctx.handles.
+const Handle = u32;
+
+/// One script of the run.
+const Job = struct {
+    name: []const u8,
+    file: []const u8,
+    /// The fake provider's arguments of a `# real ARGS` script.
+    real: ?[]const []const u8,
+    has_fixture: bool,
+    fixture: ?[]const u8 = null,
+    fixture_args: []const []const u8 = &.{},
+    project: ?[]const u8 = null,
+    socket: []const u8 = "",
+    handle: Handle = 0,
+    lines: std.ArrayList([]const u8) = .empty,
+    started_ms: i64 = 0,
+    extra: []const Handle = &.{},
+};
+
+const Ctx = struct {
+    arena: Allocator,
+    gpa: Allocator,
+    io: Io,
+    out: common.Output,
+    environ: *const std.process.Environ.Map,
+    cwd: []const u8,
+    clock: Io.Timestamp,
+    gui: []const u8 = "",
+    server: []const u8 = "",
+    folder: []const u8 = "",
+    harness: []const u8 = "",
+    real: bool = false,
+    offline: bool = false,
+    view_compare: bool = false,
+    view_totals: [4]u64 = @splat(0),
+    message: []const u8 = "",
+    passed: u32 = 0,
+    failed: u32 = 0,
+    skipped: u32 = 0,
+    /// Set only after exclusive creation and the first ownership check.
+    root: ?[]const u8 = null,
+    root_id: []const u8 = "",
+    temp: []const u8 = "",
+    uid: []const u8 = "",
+    system: System = .other,
+    offline_profile: ?[]const u8 = null,
+    handles: std.ArrayList(Spawned) = .empty,
+    logs: u32 = 0,
+
+    fn die(ctx: *Ctx, comptime format: []const u8, args: anytype) Fatal {
+        ctx.message = try ctx.arena.print(format, args);
+        return error.Fatal;
+    }
+
+    fn expect(ctx: *Ctx, ok: bool, comptime format: []const u8, args: anytype) Fatal!void {
+        if (!ok) return ctx.die(format, args);
+    }
+
+    fn join(ctx: *Ctx, parts: []const []const u8) Fatal![]const u8 {
+        return common.join(ctx.arena, parts);
+    }
+
+    fn skip(ctx: *Ctx, name: []const u8, why: []const u8) Fatal!void {
+        ctx.skipped += 1;
+        try ctx.out.print("skip {s}: {s}\n", .{ name, why });
+    }
+
+    fn fail(ctx: *Ctx, name: []const u8, why: []const u8) Fatal!void {
+        ctx.failed += 1;
+        try ctx.out.print("FAIL {s}: {s}\n", .{ name, why });
+    }
+
+    fn now_ms(ctx: *Ctx) i64 {
+        return ctx.clock.untilNow(ctx.io, .awake).toMilliseconds();
+    }
+
+    fn env_is(ctx: *Ctx, name: []const u8, value: []const u8) bool {
+        const set = ctx.environ.get(name) orelse return false;
+        return std.mem.eql(u8, set, value);
+    }
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    var out_buffer: [4096]u8 = undefined;
+    var err_buffer: [4096]u8 = undefined;
+    var out_file = Io.File.stdout().writer(io, &out_buffer);
+    var err_file = Io.File.stderr().writer(io, &err_buffer);
+    const out: common.Output = .{ .out = &out_file.interface, .err = &err_file.interface };
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len < 2) {
+        try out.print_err("{s}", .{USAGE});
+        return 2;
+    }
+    if (builtin.os.tag == .windows) {
+        try out.print_err("headless: the check needs a POSIX host\n", .{});
+        return 2;
+    }
+    ignore_sigpipe();
+    var ctx: Ctx = .{
+        .arena = arena,
+        .gpa = init.gpa,
+        .io = io,
+        .out = out,
+        .environ = init.environ_map,
+        .cwd = try std.process.currentPathAlloc(io, arena),
+        .clock = .now(io, .awake),
+    };
+    return check(&ctx, args[1], args[2..]) catch |err| switch (err) {
+        error.Fatal => {
+            try out.print_err("error: {s}\n", .{ctx.message});
+            return 1;
+        },
+        else => |rest| return rest,
+    };
+}
+
+/// A write to a closed pipe or socket gives an error instead of ending the program.
+fn ignore_sigpipe() void {
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.PIPE, &action, null);
+}
+
+/// The whole run; the exit code.
+fn check(ctx: *Ctx, gui: []const u8, scripts: []const []const u8) Fatal!u8 {
+    ctx.gui = try absolute(ctx, gui);
+    if (!exists(ctx, ctx.gui)) {
+        try ctx.out.print_err("headless: no ymir at {s}\n", .{ctx.gui});
+        return 2;
+    }
+    ctx.folder = try absolute(ctx, FOLDER);
+    ctx.view_compare = ctx.env_is("YMIR_VIEW_COMPARE", "1");
+    ctx.real = ctx.env_is("YMIR_HEADLESS_REAL", "1");
+    ctx.offline = ctx.env_is("YMIR_HEADLESS_OFFLINE", "1");
+    const server = ctx.environ.get("YMIR_SERVER") orelse
+        try ctx.join(&.{ common.dir_name(ctx.gui), "ymir-server" });
+    ctx.server = try absolute(ctx, server);
+    ctx.harness = try ctx.arena.print("{d}", .{std.c.getpid()});
+
+    var usage = false;
+    body(ctx, scripts) catch |err| switch (err) {
+        error.Fatal => try ctx.fail("setup", ctx.message),
+        error.Usage => usage = true,
+        else => |rest| return rest,
+    };
+    for (ctx.handles.items) |*h| h.kill(ctx.io);
+    if (ctx.root) |root| {
+        // Refuse a replacement even at the same physical path.
+        try check_root(ctx);
+        Io.Dir.cwd().deleteTree(ctx.io, root) catch |err| return ctx.die(
+            "{s}: {t}",
+            .{ root, err },
+        );
+    }
+    if (usage) return 2;
+    if (ctx.view_compare) {
+        const t = ctx.view_totals;
+        try ctx.out.print("views: {d} builds, {d} replays, {d} compares, {d} mismatches\n", .{
+            t[0], t[1], t[2], t[3],
+        });
+    }
+    try ctx.out.print("headless: {d} passed, {d} failed, {d} skipped\n", .{
+        ctx.passed, ctx.failed, ctx.skipped,
+    });
+    return if (ctx.failed == 0) 0 else 1;
+}
+
+/// An absolute path with no `.` or `..` parts.
+fn absolute(ctx: *Ctx, path: []const u8) Fatal![]const u8 {
+    const drive = path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':';
+    const full = if ((path.len > 0 and path[0] == '/') or drive)
+        path
+    else
+        try ctx.join(&.{ ctx.cwd, path });
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, full, '/');
+    while (it.next()) |part| {
+        if (parts.items.len >= PATH_PARTS_MAX) {
+            return ctx.die("headless: a path has too many parts: {s}", .{full});
+        }
+        if (std.mem.eql(u8, part, "..")) {
+            _ = parts.pop();
+        } else if (!std.mem.eql(u8, part, ".")) {
+            try parts.append(ctx.arena, part);
+        }
+    }
+    const joined = try std.mem.join(ctx.arena, "/", parts.items);
+    if (full.len > 0 and full[0] == '/') return std.mem.concat(ctx.arena, u8, &.{ "/", joined });
+    return joined;
+}
+
+// ---- files and processes ----
+
+fn kill_group(pid: std.process.Child.Id) void {
+    std.posix.kill(-pid, .KILL) catch |err| switch (err) {
+        error.ProcessNotFound => {},
+        else => std.log.warn("kill {d}: {t}", .{ pid, err }),
+    };
+}
+
+fn exists(ctx: *Ctx, path: []const u8) bool {
+    return common.exists(ctx.io, .cwd(), path);
+}
+
+fn is_dir(ctx: *Ctx, path: []const u8) bool {
+    const stat = Io.Dir.cwd().statFile(ctx.io, path, .{}) catch return false;
+    return stat.kind == .directory;
+}
+
+fn read_or_empty(ctx: *Ctx, path: []const u8) Fatal![]const u8 {
+    return try common.read_or_null(ctx.arena, ctx.io, .cwd(), path) orelse "";
+}
+
+fn write_file(ctx: *Ctx, path: []const u8, data: []const u8) Fatal!void {
+    Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = data }) catch |err|
+        return ctx.die("{s}: {t}", .{ path, err });
+}
+
+fn list(ctx: *Ctx, dir: []const u8) Fatal![]const []const u8 {
+    const listed = common.list_sorted(ctx.arena, ctx.io, .cwd(), dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooManyEntries => return ctx.die("{s}: too many entries", .{dir}),
+    };
+    return switch (listed) {
+        .ok => |names| names,
+        .failed => |why| ctx.die("{s}", .{why}),
+    };
+}
+
+fn safe_check(
+    ctx: *Ctx,
+    root: []const u8,
+    project: ?[]const u8,
+    paths: []const []const u8,
+) Fatal!void {
+    var failure: safe_root.Failure = .{ .path = root };
+    safe_root.check(ctx.gpa, ctx.io, .{
+        .root = root,
+        .project = project,
+        .paths = paths,
+    }, &failure) catch |err| return ctx.die("safe-root: {s}{s}: {s}", .{
+        failure.path, failure.suffix, safe_root.describe(err),
+    });
+}
+
+fn run(ctx: *Ctx, argv: []const []const u8, cwd: ?[]const u8, seconds: u32) Fatal!common.RunResult {
+    return common.run(ctx.arena, ctx.io, argv, .{ .cwd = cwd, .timeout_seconds = seconds });
+}
+
+/// The stderr of a run, or "nil" when the program did not start.
+fn stderr_of(r: common.RunResult) []const u8 {
+    return if (r.started) r.stderr else "nil";
+}
+
+/// The one output line of a run that succeeded.
+fn line_of(ctx: *Ctx, r: common.RunResult) Fatal![]const u8 {
+    try ctx.expect(r.ok(), "missing or incomplete output: {s}", .{stderr_of(r)});
+    const text = r.stdout;
+    const one = text.len >= 2 and text[text.len - 1] == '\n' and
+        std.mem.findAny(u8, text[0 .. text.len - 1], "\r\n") == null;
+    try ctx.expect(one, "expected one output line", .{});
+    return text[0 .. text.len - 1];
+}
+
+fn physical(ctx: *Ctx, dir: []const u8) Fatal![]const u8 {
+    return line_of(ctx, try run(ctx, &.{ "/bin/pwd", "-P" }, dir, 10));
+}
+
+fn system_line(ctx: *Ctx, argv: []const []const u8) Fatal![]const u8 {
+    const prefix = [_][]const u8{ "/usr/bin/env", "-i", "PATH=" ++ PATH };
+    const full = try std.mem.concat(ctx.arena, []const u8, &.{ &prefix, argv });
+    return line_of(ctx, try run(ctx, full, null, 10));
+}
+
+fn outside_checkout(ctx: *Ctx, start: []const u8) Fatal!void {
+    var dir = start;
+    for (0..PATH_PARTS_MAX) |_| {
+        const lower = try std.ascii.allocLowerString(ctx.arena, dir);
+        try ctx.expect(
+            !std.mem.eql(u8, lower, "/users/vallahor/projects"),
+            "refuse project subtree: {s}",
+            .{dir},
+        );
+        // Listing must succeed; a stat error is not evidence that no .git entry exists.
+        for (try list(ctx, dir)) |name| {
+            try ctx.expect(
+                !std.ascii.eqlIgnoreCase(name, ".git"),
+                "refuse checkout ancestor: {s}",
+                .{dir},
+            );
+        }
+        if (std.mem.eql(u8, dir, "/")) return;
+        dir = common.dir_name(dir);
+    }
+    return ctx.die("too many root ancestors", .{});
+}
+
+/// The device, inode, owner and mode of a private directory right under the temp folder.
+fn private_id(ctx: *Ctx, dir: []const u8) Fatal![]const u8 {
+    const placed = std.mem.eql(u8, common.dir_name(dir), ctx.temp) and
+        std.mem.eql(u8, try physical(ctx, dir), dir);
+    try ctx.expect(placed, "refuse root escape: {s}", .{dir});
+    try outside_checkout(ctx, dir);
+    const stat: []const []const u8 = switch (ctx.system) {
+        .darwin => &.{ "/usr/bin/stat", "-f", "%d:%i:%u:%Lp", dir },
+        .other => &.{ "/usr/bin/stat", "-c", "%d:%i:%u:%a", dir },
+    };
+    const id = try system_line(ctx, stat);
+    var fields = std.mem.splitScalar(u8, id, ':');
+    var parts: [4][]const u8 = @splat("");
+    var count: usize = 0;
+    while (fields.next()) |part| : (count += 1) {
+        if (count >= parts.len) break;
+        parts[count] = part;
+    }
+    var digits = count == 4 and fields.next() == null;
+    for (parts) |part| digits = digits and part.len > 0 and all_digits(part);
+    const private = digits and std.mem.eql(u8, parts[2], ctx.uid) and
+        std.mem.eql(u8, parts[3], "700");
+    try ctx.expect(private, "refuse non-private headless root: {s}", .{dir});
+    return id;
+}
+
+fn all_digits(text: []const u8) bool {
+    for (text) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+fn check_root(ctx: *Ctx) Fatal!void {
+    const root = ctx.root.?;
+    try safe_check(ctx, root, null, &.{});
+    const same = std.mem.eql(u8, try private_id(ctx, root), ctx.root_id);
+    try ctx.expect(same, "refuse changed headless root: {s}", .{root});
+}
+
+fn identify(ctx: *Ctx, made: []const u8) Fatal!void {
+    ctx.uid = try system_line(ctx, &.{ "/usr/bin/id", "-u" });
+    const system = try system_line(ctx, &.{ "/usr/bin/uname", "-s" });
+    ctx.system = if (std.mem.eql(u8, system, "Darwin")) .darwin else .other;
+    ctx.root_id = try private_id(ctx, made);
+    ctx.root = made;
+    if (ctx.real) try ctx.out.print("private root: {s}\n", .{made});
+}
+
+fn real_tmp(ctx: *Ctx) Fatal![]const u8 {
+    const temp = try physical(ctx, "/tmp");
+    const real = std.mem.eql(u8, temp, "/tmp") or std.mem.eql(u8, temp, "/private/tmp");
+    try ctx.expect(real, "refuse redirected /tmp: {s}", .{temp});
+    return temp;
+}
+
+fn make_root(ctx: *Ctx) Fatal!void {
+    const wanted = ctx.environ.get("YMIR_HEADLESS_ROOT") orelse {
+        var made: []const u8 = undefined;
+        if (ctx.real) {
+            ctx.temp = try real_tmp(ctx);
+            const created = try system_line(ctx, &.{ "/usr/bin/mktemp", "-d", "/tmp/yh.XXXXXXXX" });
+            const name = mktemp_name(created) orelse return ctx.die("assertion failed!", .{});
+            made = try ctx.join(&.{ ctx.temp, name });
+            try safe_check(ctx, made, null, &.{});
+        } else {
+            var failure: safe_root.Failure = .{};
+            made = safe_root.create(ctx.arena, ctx.io, &failure) catch |err|
+                return ctx.die("safe-root: {s}{s}: {s}", .{
+                    failure.path, failure.suffix, safe_root.describe(err),
+                });
+            ctx.temp = common.dir_name(made);
+        }
+        return identify(ctx, made);
+    };
+    if (ctx.real) return ctx.die(
+        "refuse YMIR_HEADLESS_ROOT in real mode: {s}; unset it to use a fresh root",
+        .{wanted},
+    );
+    ctx.temp = try real_tmp(ctx);
+    // A fixture override must name a new direct child, never an existing tree.
+    const name = override_name(wanted);
+    const placed = name != null and
+        std.mem.eql(u8, try physical(ctx, common.dir_name(wanted)), ctx.temp);
+    try ctx.expect(placed, "refuse YMIR_HEADLESS_ROOT: {s}", .{wanted});
+    const made = try ctx.join(&.{ ctx.temp, name.? });
+    try safe_check(ctx, made, null, &.{});
+    const r = try run(ctx, &.{ "/bin/mkdir", "-m", "700", made }, null, 10);
+    try ctx.expect(r.ok(), "refuse existing or unavailable root: {s}", .{wanted});
+    try safe_check(ctx, made, null, &.{});
+    return identify(ctx, made);
+}
+
+/// The yh.NAME of a mktemp line `/tmp/yh.NAME`, or null.
+fn mktemp_name(line: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, line, "/tmp/yh.")) return null;
+    const name = line["/tmp/".len..];
+    if (name.len == "yh.".len) return null;
+    for (name["yh.".len..]) |c| {
+        if (!common.is_alnum(c)) return null;
+    }
+    return name;
+}
+
+/// The NAME of `/tmp/NAME` or `/private/tmp/NAME` ([%w_.-]+, not `.` or `..`), or null.
+fn override_name(wanted: []const u8) ?[]const u8 {
+    const name = if (std.mem.startsWith(u8, wanted, "/tmp/"))
+        wanted["/tmp/".len..]
+    else if (std.mem.startsWith(u8, wanted, "/private/tmp/"))
+        wanted["/private/tmp/".len..]
+    else
+        return null;
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return null;
+    for (name) |c| {
+        const ok = common.is_word(c) or c == '.' or c == '-';
+        if (!ok) return null;
+    }
+    return name;
+}
+
+/// A symlink under a lexical prefix is not containment. Require the exact physical directory.
+fn checked_dir(ctx: *Ctx, dir: []const u8) Fatal![]const u8 {
+    const root = ctx.root.?;
+    const inside = dir.len > root.len and std.mem.startsWith(u8, dir, root) and
+        dir[root.len] == '/' and std.mem.eql(u8, try physical(ctx, dir), dir);
+    try ctx.expect(inside, "refuse path escape: {s}", .{dir});
+    return dir;
+}
+
+fn child_dir(ctx: *Ctx, parent: []const u8, name: []const u8) Fatal![]const u8 {
+    var valid = name.len > 0;
+    for (name) |c| valid = valid and (common.is_word(c) or c == '-');
+    try ctx.expect(valid, "invalid directory name", .{});
+    const root = ctx.root.?;
+    const dir = try ctx.join(&.{ parent, name });
+    try safe_check(ctx, root, null, &.{dir});
+    if (std.mem.eql(u8, parent, root)) try check_root(ctx) else _ = try checked_dir(ctx, parent);
+    const r = try run(ctx, &.{ "/bin/mkdir", "-m", "700", dir }, null, 10);
+    try ctx.expect(r.ok(), "refuse existing or unavailable directory: {s}", .{dir});
+    return checked_dir(ctx, dir);
+}
+
+/// A clean environment: only these variables.
+fn clean(ctx: *Ctx, argv: []const []const u8, vars: Vars) Fatal![]const []const u8 {
+    var cmd: std.ArrayList([]const u8) = .empty;
+    try cmd.appendSlice(ctx.arena, &.{
+        "/usr/bin/env",
+        "-i",
+        "PATH=" ++ PATH,
+        "GIT_CONFIG_NOSYSTEM=1",
+        try ctx.arena.print("{s}={s}", .{ safe_root.HARNESS_ENV, ctx.harness }),
+    });
+    for (VAR_NAMES, vars.values) |name, value| {
+        const v = value orelse continue;
+        try cmd.append(ctx.arena, try ctx.arena.print("{s}={s}", .{ name, v }));
+    }
+    if (ctx.offline_profile) |profile| {
+        try cmd.appendSlice(ctx.arena, &.{ "/usr/bin/sandbox-exec", "-p", profile });
+    }
+    try cmd.appendSlice(ctx.arena, argv);
+    return cmd.items;
+}
+
+/// Starts argv in `cwd` in its own process group, its output in two new log files in the root.
+const Spawn = union(enum) { started: Handle, failed: []const u8 };
+
+fn spawn(ctx: *Ctx, argv: []const []const u8, cwd: []const u8) Fatal!Spawn {
+    const io = ctx.io;
+    if (ctx.handles.items.len >= HANDLES_MAX) return ctx.die("too many processes", .{});
+    const root = ctx.root.?;
+    ctx.logs += 1;
+    const stdout = try ctx.join(&.{ root, try ctx.arena.print("spawn{d}.stdout", .{ctx.logs}) });
+    const stderr = try ctx.join(&.{ root, try ctx.arena.print("spawn{d}.stderr", .{ctx.logs}) });
+    const out_file = Io.Dir.cwd().createFile(io, stdout, .{}) catch |err|
+        return ctx.die("{s}: {t}", .{ stdout, err });
+    defer out_file.close(io);
+    const err_file = Io.Dir.cwd().createFile(io, stderr, .{}) catch |err|
+        return ctx.die("{s}: {t}", .{ stderr, err });
+    defer err_file.close(io);
+    const child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+        .stdin = .ignore,
+        .stdout = .{ .file = out_file },
+        .stderr = .{ .file = err_file },
+        .pgid = 0,
+    }) catch |err| return .{ .failed = try ctx.arena.print("{s}: {t}", .{ argv[0], err }) };
+    try ctx.handles.append(ctx.arena, .{ .child = child, .stdout = stdout, .stderr = stderr });
+    return .{ .started = @intCast(ctx.handles.items.len - 1) };
+}
+
+/// Up to max_lines new lines of a process's stdout without their newlines. After the end, a
+/// last line without a newline counts too.
+fn take_lines(
+    ctx: *Ctx,
+    handle: Handle,
+    max_lines: u32,
+    ended: bool,
+    lines: *std.ArrayList([]const u8),
+    keep_max: ?usize,
+) Fatal!void {
+    const h = &ctx.handles.items[handle];
+    const file = Io.Dir.cwd().openFile(ctx.io, h.stdout, .{}) catch |err|
+        return ctx.die("{s}: {t}", .{ h.stdout, err });
+    defer file.close(ctx.io);
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(ctx.gpa);
+    var taken_lines: u32 = 0;
+    var offset = h.taken;
+    var buffer: [READ_CHUNK]u8 = undefined;
+    while (taken_lines < max_lines) {
+        const n = file.readPositionalAll(ctx.io, &buffer, offset) catch |err|
+            return ctx.die("{s}: {t}", .{ h.stdout, err });
+        if (n == 0) break;
+        if (pending.items.len + n > LINE_BYTES_MAX) return ctx.die("{s}: a line is too long", .{
+            h.stdout,
+        });
+        try pending.appendSlice(ctx.gpa, buffer[0..n]);
+        offset += n;
+        var start: usize = 0;
+        while (taken_lines < max_lines) {
+            const end = std.mem.findScalarPos(u8, pending.items, start, '\n') orelse break;
+            const line = std.mem.trimEnd(u8, pending.items[start..end], "\r");
+            try lines.append(ctx.arena, try ctx.arena.dupe(u8, line));
+            if (keep_max) |keep| {
+                if (lines.items.len > keep) _ = lines.orderedRemove(0);
+            }
+            h.taken += end + 1 - start;
+            start = end + 1;
+            taken_lines += 1;
+        }
+        const rest = pending.items.len - start;
+        @memmove(pending.items[0..rest], pending.items[start..]);
+        pending.shrinkRetainingCapacity(rest);
+    }
+    if (ended and taken_lines < max_lines and pending.items.len > 0) {
+        const line = std.mem.trimEnd(u8, pending.items, "\r");
+        try lines.append(ctx.arena, try ctx.arena.dupe(u8, line));
+        h.taken += pending.items.len;
+    }
+}
+
+/// The next line of a process's stdout; null after timeout_ms.
+fn read_line(ctx: *Ctx, handle: Handle, timeout_ms: i64) Fatal!?[]const u8 {
+    const start = ctx.now_ms();
+    var lines: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        try take_lines(ctx, handle, 1, false, &lines, null);
+        if (lines.items.len > 0) return lines.items[0];
+        if (ctx.now_ms() - start >= timeout_ms) return null;
+        ctx.io.sleep(.fromMilliseconds(WAIT_STEP_MS), .awake) catch return null;
+    }
+}
+
+/// A process's end within timeout_ms: its exit code, or why there is none ("timeout").
+const WaitEnd = union(enum) { exited: u8, other: []const u8 };
+
+fn wait_spawned(ctx: *Ctx, handle: Handle, timeout_ms: i64) Fatal!WaitEnd {
+    const h = &ctx.handles.items[handle];
+    const pid = h.child.id orelse return .{ .other = "killed" };
+    const start = ctx.now_ms();
+    while (true) {
+        var status: c_int = 0;
+        const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (rc == pid) {
+            h.ended = true;
+            h.child.id = null;
+            const code: u32 = @bitCast(status);
+            if (std.c.W.IFEXITED(code)) return .{ .exited = std.c.W.EXITSTATUS(code) };
+            const why = try ctx.arena.print("ended by signal {d}", .{std.c.W.TERMSIG(code)});
+            return .{ .other = why };
+        }
+        if (rc < 0 and std.posix.errno(rc) != .INTR) return .{ .other = "wait failed" };
+        if (ctx.now_ms() - start >= timeout_ms) return .{ .other = "timeout" };
+        ctx.io.sleep(.fromMilliseconds(WAIT_STEP_MS), .awake) catch return .{ .other = "timeout" };
+    }
+}
+
+fn kill_all(ctx: *Ctx, handles: []const Handle) void {
+    for (handles) |h| ctx.handles.items[h].kill(ctx.io);
+}
+
+/// The rest of line after prefix when it is one nonempty word (the Lua pattern `^prefix(%S+)$`).
+fn match_word(line: []const u8, prefix: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const rest = line[prefix.len..];
+    if (rest.len == 0 or std.mem.findAny(u8, rest, SPACE) != null) return null;
+    return rest;
+}
+
+fn spawn_ready(
+    ctx: *Ctx,
+    argv: []const []const u8,
+    cwd: []const u8,
+    prefix: []const u8,
+    what: []const u8,
+) Fatal!struct { Handle, []const u8 } {
+    const h = switch (try spawn(ctx, argv, cwd)) {
+        .started => |h| h,
+        .failed => |why| return ctx.die("{s}", .{why}),
+    };
+    const line = try read_line(ctx, h, READY_MS);
+    const value: ?[]const u8 = if (line) |l| match_word(l, prefix) else null;
+    if (value) |v| return .{ h, v };
+    return ctx.die("{s} did not start: {s} {s}", .{
+        what, line orelse "nil", try read_or_empty(ctx, ctx.handles.items[h].stderr),
+    });
+}
+
+// ---- the scripts ----
+
+/// The skip list: NAME -> reason.
+const Skips = std.StringHashMapUnmanaged([]const u8);
+
+fn read_skips(ctx: *Ctx) BodyError!Skips {
+    var skips: Skips = .empty;
+    const text = try read_or_empty(ctx, try ctx.join(&.{ ctx.folder, "SKIP" }));
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var number: u32 = 0;
+    while (lines.next()) |line| {
+        number += 1;
+        const lead = std.mem.trimStart(u8, line, SPACE);
+        if (line.len == 0 or (lead.len > 0 and lead[0] == '#')) continue;
+        const entry = skip_entry(line) orelse {
+            try ctx.out.print_err("headless: SKIP line {d} has no `NAME: reason`: {s}\n", .{
+                number, line,
+            });
+            return error.Usage;
+        };
+        try skips.put(ctx.arena, entry[0], entry[1]);
+    }
+    return skips;
+}
+
+/// The name and reason of a SKIP line `NAME: reason`, or null.
+fn skip_entry(line: []const u8) ?struct { []const u8, []const u8 } {
+    const lead = std.mem.trimStart(u8, line, SPACE);
+    var end: usize = 0;
+    while (end < lead.len and lead[end] != ':' and !common.is_space(lead[end])) end += 1;
+    if (end == 0) return null;
+    const rest = std.mem.trimStart(u8, lead[end..], SPACE);
+    if (rest.len == 0 or rest[0] != ':') return null;
+    const why = std.mem.trim(u8, rest[1..], SPACE);
+    if (why.len == 0) return null;
+    return .{ lead[0..end], why };
+}
+
+/// The scripts of the folder: names without .txt, sorted, lib/ left out.
+fn all_scripts(ctx: *Ctx) Fatal![]const []const u8 {
+    const Dir = struct { path: []const u8, prefix: []const u8, depth: u32 };
+    var names: std.ArrayList([]const u8) = .empty;
+    var stack: std.ArrayList(Dir) = .empty;
+    try stack.append(ctx.arena, .{ .path = ctx.folder, .prefix = "", .depth = 0 });
+    var walked: u32 = 0;
+    while (stack.pop()) |dir| {
+        walked += 1;
+        if (walked > WALK_MAX) return ctx.die("{s}: too many folders", .{ctx.folder});
+        for (try list(ctx, dir.path)) |entry| {
+            const full = try ctx.join(&.{ dir.path, entry });
+            if (is_dir(ctx, full)) {
+                const lib = dir.prefix.len == 0 and std.mem.eql(u8, entry, "lib");
+                if (!lib and dir.depth < SCRIPT_DEPTH_MAX) try stack.append(ctx.arena, .{
+                    .path = full,
+                    .prefix = try std.mem.concat(ctx.arena, u8, &.{ dir.prefix, entry, "/" }),
+                    .depth = dir.depth + 1,
+                });
+            } else if (std.mem.endsWith(u8, entry, ".txt")) {
+                const name = entry[0 .. entry.len - ".txt".len];
+                try names.append(ctx.arena, try std.mem.concat(ctx.arena, u8, &.{
+                    dir.prefix, name,
+                }));
+            }
+        }
+    }
+    std.mem.sort([]const u8, names.items, {}, common.less);
+    return names.items;
+}
+
+/// The fake provider's arguments of a `# real ARGS` first line, or null.
+fn real_args(ctx: *Ctx, file: []const u8) Fatal!?[]const []const u8 {
+    const text = try read_or_empty(ctx, file);
+    const first = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    if (first.len == 0 or first[0] != '#') return null;
+    const after = std.mem.trimStart(u8, first[1..], SPACE);
+    if (!std.mem.startsWith(u8, after, "real")) return null;
+    var words: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, after["real".len..], SPACE);
+    while (it.next()) |word| try words.append(ctx.arena, word);
+    return words.items;
+}
+
+/// The suite name of a script given by name or path: its path under the folder without `.txt`
+/// (`ask`, `p246_matrix/stop`), so SKIP and the fixture builders know it in both forms. A file
+/// outside the suite keeps its own path as its name. Null: no such script.
+fn suite_name(ctx: *Ctx, name: []const u8) Fatal!?struct { []const u8, []const u8 } {
+    var file = name;
+    if (!(exists(ctx, file) and !is_dir(ctx, file))) {
+        file = try ctx.join(&.{ ctx.folder, try ctx.arena.print("{s}.txt", .{name}) });
+    }
+    if (!exists(ctx, file)) return null;
+    file = try absolute(ctx, file);
+    const prefix = try ctx.arena.print("{s}/", .{ctx.folder});
+    if (std.mem.startsWith(u8, file, prefix)) return .{ without_txt(file[prefix.len..]), file };
+    return .{ without_txt(name), file };
+}
+
+fn without_txt(name: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, name, ".txt")) return name[0 .. name.len - ".txt".len];
+    return name;
+}
+
+/// Use the physical path of the private root. Seatbelt matches the UNIX socket path, not IP.
+fn check_offline(ctx: *Ctx) Fatal!void {
+    const root = ctx.root.?;
+    try ctx.expect(ctx.system == .darwin and !ctx.real, "offline mode needs macOS fixtures", .{});
+    const name = if (std.mem.startsWith(u8, root, "/private/tmp/"))
+        override_name(root)
+    else
+        null;
+    try ctx.expect(name != null, "refuse unsafe offline root: {s}", .{root});
+    const profile = try ctx.arena.print("(version 1) (allow default) (deny network*)\n" ++
+        "(allow network-bind network-inbound (local unix-socket (subpath \"{s}\")))\n" ++
+        "(allow network-outbound (remote unix-socket (subpath \"{s}\")))", .{ root, root });
+    ctx.offline_profile = profile;
+    const probe = try run(ctx, &.{
+        "/usr/bin/env", "-i", "/usr/bin/sandbox-exec", "-p", profile,     "/usr/bin/nc", "-n",
+        "-v",           "-z", "-G",                    "1",  "127.0.0.1", "9",
+    }, null, 5);
+    const denied = probe.exit != null and probe.exit.? == 1 and
+        std.mem.find(u8, probe.stderr, "Operation not permitted") != null;
+    try ctx.expect(denied, "offline mode did not deny the IP connect: {s}", .{stderr_of(probe)});
+    try ctx.out.print("IP connect denied; UNIX sockets allowed in {s}\n", .{root});
+}
+
+fn tail_of(ctx: *Ctx, lines: []const []const u8, stderr: []const u8) Fatal![]const u8 {
+    var all: std.ArrayList([]const u8) = .empty;
+    try all.appendSlice(ctx.arena, lines);
+    var it = std.mem.tokenizeScalar(u8, stderr, '\n');
+    while (it.next()) |line| try all.append(ctx.arena, line);
+    const first = all.items.len -| TAIL_LINES;
+    var out: std.ArrayList(u8) = .empty;
+    for (all.items[first..], 0..) |line, i| {
+        if (i > 0) try out.append(ctx.arena, '\n');
+        try out.appendSlice(ctx.arena, "    ");
+        try out.appendSlice(ctx.arena, line[0..@min(line.len, TAIL_BYTES_MAX)]);
+    }
+    return out.items;
+}
+
+// ---- the private host connection ----
+
+/// A line connection to the host's UNIX socket.
+const Conn = struct {
+    fd: std.posix.fd_t,
+    pending: std.ArrayList(u8) = .empty,
+    ended: bool = false,
+
+    fn send(conn: *Conn, ctx: *Ctx, line: []const u8) Fatal!void {
+        const data = try std.mem.concat(ctx.arena, u8, &.{ line, "\n" });
+        var sent: usize = 0;
+        for (0..REPLIES_MAX * 64) |_| {
+            if (sent == data.len) return;
+            const n = std.c.write(conn.fd, data[sent..].ptr, data.len - sent);
+            if (n < 0) {
+                switch (std.posix.errno(n)) {
+                    .INTR, .AGAIN => continue,
+                    else => |e| return ctx.die("send: {t}", .{e}),
+                }
+            }
+            sent += @intCast(n);
+        }
+        return ctx.die("send: the host takes no more bytes", .{});
+    }
+
+    /// The next line; it fails with "timeout" or "closed".
+    fn recv(conn: *Conn, ctx: *Ctx, timeout_ms: i64) Fatal![]const u8 {
+        const start = ctx.now_ms();
+        for (0..LINE_BYTES_MAX) |_| {
+            if (std.mem.findScalar(u8, conn.pending.items, '\n')) |end| {
+                const line = try ctx.arena.dupe(u8, conn.pending.items[0..end]);
+                const rest = conn.pending.items.len - end - 1;
+                @memmove(conn.pending.items[0..rest], conn.pending.items[end + 1 ..]);
+                conn.pending.shrinkRetainingCapacity(rest);
+                return line;
+            }
+            if (conn.ended) return ctx.die("closed", .{});
+            const left = timeout_ms - (ctx.now_ms() - start);
+            if (left <= 0) return ctx.die("timeout", .{});
+            var poll_fd = [1]std.posix.pollfd{.{
+                .fd = conn.fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const wait_ms: i32 = @intCast(@min(left, std.math.maxInt(i32)));
+            const ready = std.posix.poll(&poll_fd, wait_ms) catch |err|
+                return ctx.die("recv: {t}", .{err});
+            if (ready == 0) return ctx.die("timeout", .{});
+            var buffer: [READ_CHUNK]u8 = undefined;
+            const n = std.c.read(conn.fd, &buffer, buffer.len);
+            if (n < 0) {
+                switch (std.posix.errno(n)) {
+                    .INTR, .AGAIN => continue,
+                    .CONNRESET => conn.ended = true,
+                    else => |e| return ctx.die("recv: {t}", .{e}),
+                }
+                continue;
+            }
+            if (n == 0) {
+                conn.ended = true;
+                continue;
+            }
+            const count: usize = @intCast(n);
+            if (conn.pending.items.len + count > LINE_BYTES_MAX) {
+                return ctx.die("recv: the line is too long", .{});
+            }
+            try conn.pending.appendSlice(ctx.arena, buffer[0..count]);
+        }
+        return ctx.die("timeout", .{});
+    }
+};
+
+/// The host wire calls of the new-chat check.
+const Wire = struct {
+    ctx: *Ctx,
+    conn: Conn,
+    id: i64 = 0,
+
+    fn call(wire: *Wire, method: []const u8, params: []const u8) Fatal!json.Value {
+        const ctx = wire.ctx;
+        wire.id += 1;
+        try wire.conn.send(ctx, try ctx.arena.print(
+            "{{\"id\":{d},\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s}}}",
+            .{ wire.id, method, params },
+        ));
+        for (0..REPLIES_MAX) |_| {
+            const text = try wire.conn.recv(ctx, RECV_MS);
+            const message = json.parseFromSliceLeaky(json.Value, ctx.arena, text, .{}) catch
+                return ctx.die("{s}: not JSON: {s}", .{ method, text });
+            if (message != .object) continue;
+            const id = message.object.get("id") orelse continue;
+            if (id != .integer or id.integer != wire.id) continue;
+            if (message.object.get("result")) |result| return result;
+            const shown = message.object.get("error") orelse json.Value{ .null = {} };
+            return ctx.die("{s}: {f}", .{ method, json.fmt(shown, .{}) });
+        }
+        return ctx.die("{s}: no reply", .{method});
+    }
+
+    /// The settings of a settings/read reply by key.
+    fn settings(wire: *Wire, params: []const u8) Fatal!std.StringHashMapUnmanaged(json.Value) {
+        const ctx = wire.ctx;
+        var out: std.StringHashMapUnmanaged(json.Value) = .empty;
+        const result = try wire.call("settings/read", params);
+        const listed = field(result, "settings") orelse return out;
+        if (listed != .array) return out;
+        for (listed.array.items) |setting| {
+            const key = field(setting, "key") orelse continue;
+            if (key != .string) continue;
+            try out.put(ctx.arena, key.string, field(setting, "value") orelse .{ .null = {} });
+        }
+        return out;
+    }
+};
+
+fn field(value: json.Value, name: []const u8) ?json.Value {
+    if (value != .object) return null;
+    return value.object.get(name);
+}
+
+fn string_of(value: ?json.Value) ?[]const u8 {
+    const v = value orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn string_is(value: ?json.Value, expected: []const u8) bool {
+    const s = string_of(value) orelse return false;
+    return std.mem.eql(u8, s, expected);
+}
+
+fn same_string(a: ?json.Value, b: ?json.Value) bool {
+    const x = string_of(a);
+    const y = string_of(b);
+    if (x == null or y == null) return x == null and y == null;
+    return std.mem.eql(u8, x.?, y.?);
+}
+
+/// Verify the launch choices over the private host socket, not from a retained UI frame. Null
+/// when they hold; else why not.
+fn check_new_chat(ctx: *Ctx, job: *const Job, started: bool) Fatal!?[]const u8 {
+    const address = Io.net.UnixAddress.init(job.socket) catch
+        return try ctx.arena.print("{s}: NameTooLong", .{job.socket});
+    const stream = address.connect(ctx.io) catch |err|
+        return try ctx.arena.print("{s}: {t}", .{ job.socket, err });
+    var wire: Wire = .{ .ctx = ctx, .conn = .{ .fd = stream.socket.handle } };
+    defer _ = std.c.close(wire.conn.fd);
+    new_chat_checks(ctx, &wire, job, started) catch |err| switch (err) {
+        error.Fatal => return ctx.message,
+        else => |rest| return rest,
+    };
+    return null;
+}
+
+fn new_chat_checks(ctx: *Ctx, wire: *Wire, job: *const Job, started: bool) Fatal!void {
+    const a = ctx.arena;
+    const project = try quoted(a, job.project.?);
+    _ = try wire.call("initialize", "{\"client_info\":{\"name\":\"new chat receiver\"," ++
+        "\"version\":\"1\"},\"protocol_version\":1}");
+    try wire.conn.send(ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}");
+    const listed = try wire.call(
+        "project/sessions",
+        try a.print("{{\"limit\":2,\"root\":{s}}}", .{project}),
+    );
+    const sessions = field(listed, "sessions");
+    const count: usize = if (sessions) |s| (if (s == .array) s.array.items.len else 0) else 0;
+    try ctx.expect(count == @as(usize, if (started) 1 else 0), "wrong number of sessions", .{});
+    if (!started) return;
+    const launch = try wire.settings(try a.print("{{\"root\":{s},\"session\":\"\"}}", .{project}));
+    try ctx.expect(string_is(launch.get("mode"), "ask"), "project did not save Ask", .{});
+    try ctx.expect(string_is(launch.get("model"), "fake/m"), "project did not save the model", .{});
+    try ctx.expect(
+        string_is(launch.get("thinking"), "adaptive"),
+        "project did not save Thinking",
+        .{},
+    );
+    const session = try quoted(a, string_of(field(sessions.?.array.items[0], "id")) orelse "");
+    const effective = try wire.settings(try a.print(
+        "{{\"keys\":[\"mode\"],\"session\":{s}}}",
+        .{session},
+    ));
+    try ctx.expect(string_is(effective.get("mode"), "ask"), "new session did not receive Ask", .{});
+    const pinned = try wire.settings(try a.print(
+        "{{\"keys\":[\"model\",\"thinking\"],\"scope\":\"session\",\"session\":{s}}}",
+        .{session},
+    ));
+    try ctx.expect(
+        same_string(pinned.get("model"), launch.get("model")),
+        "new session did not pin the model",
+        .{},
+    );
+    try ctx.expect(
+        same_string(pinned.get("thinking"), launch.get("thinking")),
+        "new session did not pin Thinking",
+        .{},
+    );
+}
+
+fn quoted(arena: Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try fixture.write_string(arena, &out, text);
+    return out.items;
+}
+
+// ---- one script ----
+
+fn finish(ctx: *Ctx, job: *Job, end_code: ?u8, end_why: ?[]const u8) Fatal!void {
+    var code = end_code;
+    var why = end_why;
+    const ok = code != null and code.? == 0;
+    if (ok and std.mem.eql(u8, job.name, "real_plain_folder")) {
+        const project = job.project.?;
+        const text = try common.read_or_null(
+            ctx.arena,
+            ctx.io,
+            .cwd(),
+            try ctx.join(&.{ project, "plain-file.txt" }),
+        );
+        const expected = "First line.\nSecond line.\nEdited plain folder contents.\n";
+        if (exists(ctx, try ctx.join(&.{ project, ".git" }))) {
+            code = 1;
+            why = "the plain project gained a .git entry";
+        } else if (text == null or !std.mem.eql(u8, text.?, expected)) {
+            code = 1;
+            why = "the tool did not change the expected line on disk";
+        }
+    }
+    if (code != null and code.? == 0 and std.mem.eql(u8, job.name, "real_new_chat")) {
+        if (try check_new_chat(ctx, job, true)) |failure| {
+            code = 1;
+            why = failure;
+        }
+    }
+    if (code != null and code.? == 0 and std.mem.eql(u8, job.name, "usage_gpt_direct")) {
+        const expected = "https://chatgpt.com/settings/usage";
+        var count: u32 = 0;
+        for (job.lines.items) |line| {
+            const url = std.mem.startsWith(u8, line, "http://") or
+                std.mem.startsWith(u8, line, "https://");
+            if (!url) continue;
+            count += 1;
+            if (!std.mem.eql(u8, line, expected)) {
+                code = 1;
+                why = try ctx.arena.print("wrong usage website: {s}", .{line});
+            }
+        }
+        if (count != 1) {
+            code = 1;
+            why = try ctx.arena.print("expected one usage website, got {d}", .{count});
+        }
+        if (code.? == 0) try ctx.out.print("{s}\n", .{expected});
+    }
+    if (ctx.view_compare) {
+        var counts: ?[4]u64 = null;
+        for (job.lines.items) |line| {
+            counts = view_counts(line);
+            if (counts != null) break;
+        }
+        if (counts) |c| {
+            for (&ctx.view_totals, c) |*total, n| total.* += n;
+            if (c[3] != 0) {
+                code = 1;
+                why = "view comparison failed";
+            }
+        } else if (code != null and code.? == 0) {
+            code = 1;
+            why = "no view comparison totals";
+        }
+    }
+    if (code != null and code.? == 0) {
+        ctx.passed += 1;
+        try ctx.out.print("ok   {s}\n", .{job.name});
+        return;
+    }
+    ctx.failed += 1;
+    const stderr = try read_or_empty(ctx, ctx.handles.items[job.handle].stderr);
+    const tail = try tail_of(ctx, job.lines.items, stderr);
+    const reason = why orelse if (code) |c|
+        try ctx.arena.print("exit {d}", .{c})
+    else
+        "exit nil";
+    try ctx.out.print("FAIL {s}: {s}\n{s}\n", .{ job.name, reason, tail });
+}
+
+/// The four numbers of `views: B builds, R replays, C compares, M mismatches`, or null.
+fn view_counts(line: []const u8) ?[4]u64 {
+    const words = [_][]const u8{ " builds, ", " replays, ", " compares, ", " mismatches" };
+    if (!std.mem.startsWith(u8, line, "views: ")) return null;
+    var rest = line["views: ".len..];
+    var counts: [4]u64 = undefined;
+    for (words, &counts) |word, *count| {
+        var end: usize = 0;
+        while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+        if (end == 0 or !std.mem.startsWith(u8, rest[end..], word)) return null;
+        count.* = std.fmt.parseInt(u64, rest[0..end], 10) catch return null;
+        rest = rest[end + word.len ..];
+    }
+    if (rest.len != 0) return null;
+    return counts;
+}
+
+/// One script's private root: HOME, state, TMPDIR and the working folder.
+fn vars_of(ctx: *Ctx, index: usize) Fatal!struct { Vars, []const u8 } {
+    const base = try child_dir(ctx, ctx.root.?, try ctx.arena.print("{d}", .{index}));
+    var vars: Vars = .{ .root = base };
+    vars.set("HOME", try child_dir(ctx, base, "home"));
+    vars.set("YMIR_STATE_DIR", try child_dir(ctx, base, "state"));
+    vars.set("TMPDIR", try child_dir(ctx, base, "tmp"));
+    return .{ vars, try child_dir(ctx, base, "work") };
+}
+
+fn guard(
+    ctx: *Ctx,
+    project: ?[]const u8,
+    cwd: []const u8,
+    vars: Vars,
+    extra: []const []const u8,
+) Fatal!void {
+    const state = vars.get("YMIR_STATE_DIR").?;
+    const socket = try ctx.join(&.{ state, "run", "host", "server.sock" });
+    var paths: std.ArrayList([]const u8) = .empty;
+    try paths.appendSlice(ctx.arena, &.{
+        cwd, vars.get("HOME").?, state, vars.get("TMPDIR").?, socket,
+    });
+    try paths.appendSlice(ctx.arena, extra);
+    try safe_check(ctx, vars.root, project, paths.items);
+}
+
+fn guard_job(
+    ctx: *Ctx,
+    job: *const Job,
+    project: []const u8,
+    work: []const u8,
+    vars: Vars,
+    extra: []const []const u8,
+) Fatal!void {
+    if (std.mem.eql(u8, job.name, "real_plain_folder")) {
+        const local = try ctx.join(&.{ project, ".ymir", "local" });
+        const paths = try std.mem.concat(ctx.arena, []const u8, &.{ &.{ project, local }, extra });
+        try guard(ctx, null, work, vars, paths);
+        _ = try checked_dir(ctx, project);
+    } else {
+        try guard(ctx, project, work, vars, extra);
+    }
+}
+
+fn init_project(ctx: *Ctx, project: []const u8, vars: Vars, prepared: bool) Fatal![]const u8 {
+    if (!prepared) {
+        try guard(ctx, null, project, vars, &.{});
+        const init = try run(
+            ctx,
+            try clean(ctx, &.{ "/usr/bin/git", "init", "-q", "--template=" }, vars),
+            project,
+            10,
+        );
+        try ctx.expect(init.ok(), "git init: {s}", .{stderr_of(init)});
+    }
+    try guard(ctx, project, project, vars, &.{});
+    _ = try checked_dir(ctx, try ctx.join(&.{ project, ".git" }));
+    const top = try clean(ctx, &.{ "/usr/bin/git", "rev-parse", "--show-toplevel" }, vars);
+    const identity = try line_of(ctx, try run(ctx, top, project, 10));
+    const same = std.mem.eql(u8, identity, project);
+    try ctx.expect(same, "refuse project identity: {s} != {s}", .{ identity, project });
+    try ctx.out.print("private project: {s}\n", .{identity});
+    return project;
+}
+
+/// Checks the place of the fixture builders before any script runs.
+fn fixture_root(ctx: *Ctx) BodyError!void {
+    if (!exists(ctx, ctx.server)) {
+        try ctx.out.print_err("headless: no ymir-server at {s} (the fixture builders)\n", .{
+            ctx.server,
+        });
+        return error.Usage;
+    }
+    const vars, const work = try vars_of(ctx, 0);
+    _ = try init_project(ctx, work, vars, false);
+}
+
+/// Builds the job's fixture in its BASE: the app starts in BASE/launch with the fixture and
+/// the builder's arguments.
+const Built = union(enum) { launch: []const u8, failed: []const u8 };
+
+fn build_fixture(ctx: *Ctx, job: *Job, index: usize, vars: *Vars, work: []const u8) Fatal!Built {
+    const parent = try ctx.join(&.{ ctx.root.?, try ctx.arena.print("{d}", .{index}) });
+    const base = try child_dir(ctx, parent, "fixture");
+    try guard(ctx, work, work, vars.*, &.{base});
+    var fx: fixture.Fixture = .{
+        .arena = ctx.arena,
+        .gpa = ctx.gpa,
+        .io = ctx.io,
+        .base = base,
+        .repo = ctx.cwd,
+        .folder = ctx.folder,
+        .app_home = vars.get("HOME").?,
+    };
+    const args = fixture.build(&fx, job.name) catch |err| switch (err) {
+        error.Failed => return .{ .failed = try ctx.arena.print("fixture: {s}", .{fx.message}) },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    const file = try ctx.join(&.{ base, "fixture.jsonl" });
+    job.fixture = file;
+    job.fixture_args = args;
+    const launch = try checked_dir(ctx, try ctx.join(&.{ base, "launch" }));
+    const prepared = exists(ctx, try ctx.join(&.{ launch, ".git" }));
+    const project: ?[]const u8 = if (prepared) launch else null;
+    const replies = try ctx.join(&.{ base, "github" });
+    if (exists(ctx, replies)) {
+        try guard(ctx, project, launch, vars.*, &.{replies});
+        vars.set("YMIR_GITHUB_FAKE", try checked_dir(ctx, replies));
+    }
+    try guard(ctx, project, launch, vars.*, &.{file});
+    job.project = try init_project(ctx, launch, vars.*, prepared);
+    return .{ .launch = launch };
+}
+
+fn start_job(ctx: *Ctx, job: *Job, vars: *Vars, work: []const u8) Fatal!bool {
+    if (ctx.view_compare) vars.set("YMIR_VIEW_COMPARE", "1");
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(ctx.arena, &.{ "nice", "-n", "10", ctx.gui, "--headless", job.file });
+    if (job.fixture) |file| {
+        try argv.appendSlice(ctx.arena, &.{ "--fixture", file });
+        try argv.appendSlice(ctx.arena, job.fixture_args);
+    }
+    const resume_last = std.mem.eql(u8, job.name, "real_continue") or
+        std.mem.eql(u8, job.name, "real_new_chat");
+    if (resume_last) try argv.append(ctx.arena, "-c");
+    if (job.project) |project| try argv.append(ctx.arena, project);
+    const paths: []const []const u8 = if (job.fixture) |file| &.{file} else &.{};
+    try guard_job(ctx, job, job.project orelse work, work, vars.*, paths);
+    switch (try spawn(ctx, try clean(ctx, argv.items, vars.*), work)) {
+        .started => |h| {
+            job.handle = h;
+            job.started_ms = ctx.now_ms();
+            return true;
+        },
+        .failed => |why| {
+            try ctx.fail(job.name, try ctx.arena.print("did not start: {s}", .{why}));
+            return false;
+        },
+    }
+}
+
+/// Reads what the job wrote so far; true when it ended (and is counted).
+fn poll(ctx: *Ctx, job: *Job) Fatal!bool {
+    try take_lines(ctx, job.handle, LINES_PER_POLL_MAX, false, &job.lines, TAIL_LINES * 4);
+    switch (try wait_spawned(ctx, job.handle, POLL_MS)) {
+        .exited => |code| {
+            try take_lines(ctx, job.handle, LINES_PER_POLL_MAX, true, &job.lines, null);
+            try finish(ctx, job, code, null);
+            return true;
+        },
+        .other => |why| {
+            if (!std.mem.eql(u8, why, "timeout")) {
+                try finish(ctx, job, null, why);
+                return true;
+            }
+        },
+    }
+    if (ctx.now_ms() - job.started_ms > TIMEOUT_S * 1000) {
+        ctx.handles.items[job.handle].kill(ctx.io);
+        try finish(ctx, job, null, std.fmt.comptimePrint("timed out after {d} s", .{TIMEOUT_S}));
+        return true;
+    }
+    return false;
+}
+
+fn fixture_files_host(
+    ctx: *Ctx,
+    project: []const u8,
+    work: []const u8,
+    vars: *Vars,
+) Fatal![]const Handle {
+    const state = vars.get("YMIR_STATE_DIR").?;
+    const listen = try child_dir(ctx, try child_dir(ctx, state, "run"), "host");
+    const socket = try ctx.join(&.{ listen, "server.sock" });
+    try guard(ctx, project, work, vars.*, &.{socket});
+    const argv = &.{ ctx.server, "--host", "--state", state, "--project", project };
+    const host, const address = try spawn_ready(
+        ctx,
+        try clean(ctx, argv, vars.*),
+        work,
+        "ready unix:",
+        "the Files host",
+    );
+    const same = std.mem.eql(u8, address, socket);
+    try ctx.expect(same, "refuse unexpected Files host socket: {s}", .{address});
+    vars.set("YMIR_HEADLESS_FILES", "1");
+    return ctx.arena.dupe(Handle, &.{host});
+}
+
+/// Give the startup check three real transcripts on one host. Each second user turn has a
+/// different marker: matching a shared first turn or a sidebar title cannot pass the check.
+fn continue_setup(
+    ctx: *Ctx,
+    vars: Vars,
+    work: []const u8,
+    project: []const u8,
+    other: []const u8,
+    socket: []const u8,
+) Fatal!void {
+    const file = try ctx.join(&.{ work, "startup.txt" });
+    const Launch = struct {
+        fn run_one(
+            c: *Ctx,
+            v: Vars,
+            w: []const u8,
+            f: []const u8,
+            s: []const u8,
+            folder: []const u8,
+            flags: []const []const u8,
+            script: []const u8,
+            code: u8,
+        ) Fatal!void {
+            try guard(c, folder, w, v, &.{ s, f });
+            try write_file(c, f, script);
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(c.arena, &.{ "nice", "-n", "10", c.gui, "--headless", f });
+            try argv.appendSlice(c.arena, flags);
+            try argv.append(c.arena, folder);
+            const r = try run(c, try clean(c, argv.items, v), w, TIMEOUT_S);
+            const exit_text = if (r.exit) |e| try c.arena.print("{d}", .{e}) else "nil";
+            try c.expect(r.exit != null and r.exit.? == code, "startup {s} {s}: exit {s}, " ++
+                "expected {d}\n{s}\n{s}", .{
+                folder,   try std.mem.join(c.arena, " ", flags), exit_text, code,
+                r.stdout, r.stderr,
+            });
+        }
+    };
+    const conflicts = [_][]const []const u8{
+        &.{ "-c", "--new" },
+        &.{ "--new", "-c" },
+        &.{ "-c", "--session", "s_1" },
+        &.{ "--session", "s_1", "-c" },
+    };
+    for (conflicts) |flags| {
+        try Launch.run_one(ctx, vars, work, file, socket, project, flags, "", 2);
+    }
+    // No startup flag: real headless must still create a session, even with an existing one.
+    const seeds = [_][2][]const u8{
+        .{ project, "old copper sample" },
+        .{ project, "new cobalt sample" },
+    };
+    for (seeds) |seed| {
+        const script = try seed_script(ctx, seed[1]);
+        try Launch.run_one(ctx, vars, work, file, socket, seed[0], &.{}, script, 0);
+    }
+    try Launch.run_one(ctx, vars, work, file, socket, other, &.{"-c"}, "expect \"=Send a prompt " ++
+        "to start\"\nexpect-not \"=Recorded\"\n", 0);
+    try Launch.run_one(ctx, vars, work, file, socket, other, &.{}, try seed_script(
+        ctx,
+        "foreign zinc sample",
+    ), 0);
+    try Launch.run_one(
+        ctx,
+        vars,
+        work,
+        file,
+        socket,
+        project,
+        &.{"--continue"},
+        "expect \"=new cobalt sample\"\n",
+        0,
+    );
+}
+
+fn seed_script(ctx: *Ctx, marker: []const u8) Fatal![]const u8 {
+    return ctx.arena.print("expect \"=Send a prompt to start\"\n" ++
+        "type \"Record a sample\"\nkey enter\nwait \"=Recorded\" 20000\nidle 30000\n" ++
+        "type \"{s}\"\nkey enter\nwait \"=Recorded\" #2 20000\nidle 30000\n", .{marker});
+}
+
+/// The loopback port of a fake provider URL `http://127.0.0.1:PORT/v1`, or null.
+fn loopback_port(url: []const u8) ?u16 {
+    const head = "http://127.0.0.1:";
+    if (!std.mem.startsWith(u8, url, head) or !std.mem.endsWith(u8, url, "/v1")) return null;
+    if (url.len < head.len + "/v1".len) return null;
+    const digits = url[head.len .. url.len - "/v1".len];
+    if (digits.len == 0 or digits.len > 5 or !all_digits(digits)) return null;
+    const port = std.fmt.parseInt(u32, digits, 10) catch return null;
+    if (port < 1 or port > 65535) return null;
+    return @intCast(port);
+}
+
+/// The real host and the fake provider for one script; they stop with the script.
+const RealSetup = struct { Vars, []const u8, []const Handle };
+
+fn real_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
+    var vars, const work = try vars_of(ctx, index);
+    const base = common.dir_name(work);
+    const project = try child_dir(ctx, base, "proj");
+    const plain = std.mem.eql(u8, job.name, "real_plain_folder");
+    if (plain) {
+        try guard_job(ctx, job, project, work, vars, &.{});
+        try ctx.expect(!exists(ctx, try ctx.join(&.{ project, ".git" })), "expected a plain " ++
+            "project", .{});
+        try write_file(
+            ctx,
+            try ctx.join(&.{ project, "plain-file.txt" }),
+            "First line.\nSecond line.\nPlain-folder file contents.\n",
+        );
+    } else {
+        _ = try init_project(ctx, project, vars, false);
+    }
+    var other: ?[]const u8 = null;
+    if (std.mem.eql(u8, job.name, "real_continue")) {
+        other = try init_project(ctx, try child_dir(ctx, base, "other"), vars, false);
+    }
+    const state = vars.get("YMIR_STATE_DIR").?;
+    const listen = try child_dir(ctx, try child_dir(ctx, state, "run"), "host");
+    const expected_socket = try ctx.join(&.{ listen, "server.sock" });
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(ctx.arena, &.{ ctx.server, "fake-provider" });
+    const real = job.real.?;
+    try ctx.expect(real.len % 2 == 0, "expected fake-provider flag/value pairs", .{});
+    var rules: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < real.len) : (i += 2) {
+        const flag = real[i];
+        var value = real[i + 1];
+        if (std.mem.eql(u8, flag, "--rules") and
+            std.mem.eql(u8, value, "testdata/headless/real_approval.rules"))
+        {
+            const file = try ctx.join(&.{ work, "provider.rules" });
+            rules = file;
+            try guard(ctx, project, work, vars, &.{file});
+            const source = try ctx.join(&.{ ctx.folder, "real_approval.rules" });
+            const text = try common.read_or_null(ctx.arena, ctx.io, .cwd(), source) orelse
+                return ctx.die("{s}: No such file or directory", .{source});
+            try write_file(ctx, file, text);
+            value = file;
+        } else if (plain and std.mem.eql(u8, flag, "--tool-args") and
+            std.mem.eql(u8, value, "plain_edit.json"))
+        {
+            const source = try ctx.join(&.{ ctx.folder, value });
+            const text = try common.read_or_null(ctx.arena, ctx.io, .cwd(), source) orelse
+                return ctx.die("{s}: No such file or directory", .{source});
+            var flat: std.ArrayList(u8) = .empty;
+            for (text) |c| {
+                if (c != '\r' and c != '\n') try flat.append(ctx.arena, c);
+            }
+            value = flat.items;
+        } else {
+            const allowed = std.mem.eql(u8, flag, "--text") or (plain and
+                (std.mem.eql(u8, flag, "--tool-name") or std.mem.eql(u8, flag, "--delay")));
+            try ctx.expect(allowed, "unsupported headless fake-provider flag: {s}", .{flag});
+        }
+        try argv.appendSlice(ctx.arena, &.{ flag, value });
+    }
+    const rule_paths: []const []const u8 = if (rules) |file| &.{file} else &.{};
+    try guard_job(ctx, job, project, work, vars, rule_paths);
+    const fake, const url = try spawn_ready(
+        ctx,
+        try clean(ctx, argv.items, vars),
+        work,
+        "listening on ",
+        "the fake provider",
+    );
+    try ctx.expect(loopback_port(url) != null, "refuse invalid loopback fake provider URL", .{});
+    vars.set("YMIR_PROVIDER_FAKE_URL", url);
+    vars.set("YMIR_PROVIDER_FAKE_MODELS", "m");
+    if (!std.mem.eql(u8, job.name, "real_new_chat")) vars.set("YMIR_MODEL", "fake/m");
+    try ctx.out.print("private provider: {s} model=fake/m\n", .{url});
+    vars.set("YMIR_HEADLESS_REAL", "1");
+    var host_argv: std.ArrayList([]const u8) = .empty;
+    try host_argv.appendSlice(ctx.arena, &.{
+        ctx.server, "--host", "--state", state, "--project", project,
+    });
+    if (other) |o| try host_argv.appendSlice(ctx.arena, &.{ "--project", o });
+    try guard_job(ctx, job, project, work, vars, &.{expected_socket});
+    if (other) |o| try guard(ctx, o, work, vars, &.{expected_socket});
+    if (std.mem.eql(u8, job.name, "real_new_chat") or plain) {
+        const trust_argv = try clean(ctx, &.{ ctx.server, "--trust", project }, vars);
+        const trust = try run(ctx, trust_argv, work, 10);
+        try ctx.expect(trust.ok(), "trust the private project: {s}", .{stderr_of(trust)});
+    }
+    if (std.mem.eql(u8, job.name, "real_plugins_scope")) {
+        const package = try ctx.join(&.{ ctx.cwd, "examples/plugins/custom_wire_lua" });
+        const installed = try run(ctx, try clean(ctx, &.{
+            ctx.server, "plugin", "install", package, "--state", state,
+        }, vars), work, 30);
+        try ctx.expect(installed.ok(), "install the example plugin: {s}", .{stderr_of(installed)});
+    }
+    const host, const socket = try spawn_ready(
+        ctx,
+        try clean(ctx, host_argv.items, vars),
+        work,
+        "ready unix:",
+        "the host",
+    );
+    const same = std.mem.eql(u8, socket, expected_socket);
+    try ctx.expect(same, "refuse unexpected host socket: {s}", .{socket});
+    if (other) |o| try continue_setup(ctx, vars, work, project, o, socket);
+    job.project = project;
+    job.socket = socket;
+    if (std.mem.eql(u8, job.name, "real_new_chat")) {
+        if (try check_new_chat(ctx, job, false)) |failure| return ctx.die("{s}", .{failure});
+    }
+    return .{ vars, work, try ctx.arena.dupe(Handle, &.{ fake, host }) };
+}
+
+/// The fixtures that also need a host for the Files panel.
+const FILES_HOST = [_][]const u8{
+    "files_tree", "themes_diff", "files_chip", "files_inset", "files_view", "wave1_files_btns",
+    "md_mermaid",
+};
+
+fn needs_files_host(name: []const u8) bool {
+    for (FILES_HOST) |known| {
+        if (std.mem.eql(u8, known, name)) return true;
+    }
+    return false;
+}
+
+fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
+    try make_root(ctx); // No nested script, including a fixture builder, runs before the guard.
+    if (ctx.offline) try check_offline(ctx);
+    const skips = try read_skips(ctx);
+    const named = scripts.len > 0;
+    const names = if (named) scripts else try all_scripts(ctx);
+    if (!ctx.real) try fixture_root(ctx);
+    var queue: std.ArrayList(Job) = .empty;
+    for (names) |name| {
+        const short, const file = try suite_name(ctx, name) orelse {
+            try ctx.fail(name, "no such script");
+            continue;
+        };
+        const real = try real_args(ctx, file);
+        if (skips.get(short)) |why| {
+            if (!named) {
+                try ctx.skip(short, why);
+                continue;
+            }
+        }
+        if (real != null and !ctx.real) {
+            try ctx.skip(short, "a real-host script: YMIR_HEADLESS_REAL=1 runs it");
+        } else if (ctx.real and real == null) {
+            try ctx.skip(short, "not a real-host script (no `# real` first line)");
+        } else {
+            try queue.append(ctx.arena, .{
+                .name = short,
+                .file = file,
+                .real = real,
+                .has_fixture = !ctx.real and fixture.builder_of(short) != null,
+            });
+        }
+    }
+    const jobs_max: usize = if (ctx.real) 1 else JOBS_MAX;
+    var running: std.ArrayList(*Job) = .empty;
+    var next_index: usize = 1;
+    const rounds = queue.items.len * (TIMEOUT_S * 1000 / POLL_MS + 10);
+    for (0..rounds) |_| {
+        while (running.items.len < jobs_max and next_index <= queue.items.len) {
+            const job = &queue.items[next_index - 1];
+            var vars: Vars = .{};
+            var work: []const u8 = "";
+            var ready = true;
+            var why: []const u8 = "";
+            if (job.real != null) {
+                // A host or provider that does not start fails this script only.
+                if (real_setup(ctx, job, next_index)) |set| {
+                    vars, work, job.extra = set;
+                } else |err| switch (err) {
+                    error.Fatal => {
+                        ready = false;
+                        why = ctx.message;
+                    },
+                    else => |rest| return rest,
+                }
+            } else {
+                vars, work = try vars_of(ctx, next_index);
+                _ = try init_project(ctx, work, vars, false);
+                if (job.has_fixture) {
+                    switch (try build_fixture(ctx, job, next_index, &vars, work)) {
+                        .launch => |launch| work = launch,
+                        .failed => |failure| {
+                            ready = false;
+                            why = failure;
+                        },
+                    }
+                    if (ready and needs_files_host(job.name)) {
+                        if (fixture_files_host(ctx, work, work, &vars)) |extra| {
+                            job.extra = extra;
+                        } else |err| switch (err) {
+                            error.Fatal => {
+                                ready = false;
+                                why = ctx.message;
+                            },
+                            else => |rest| return rest,
+                        }
+                    }
+                }
+            }
+            if (!ready) {
+                try ctx.fail(job.name, why);
+            } else if (try start_job(ctx, job, &vars, work)) {
+                try running.append(ctx.arena, job);
+            }
+            next_index += 1;
+        }
+        if (running.items.len == 0) break;
+        var still: usize = 0;
+        for (running.items) |job| {
+            if (try poll(ctx, job)) {
+                kill_all(ctx, job.extra);
+            } else {
+                running.items[still] = job;
+                still += 1;
+            }
+        }
+        running.shrinkRetainingCapacity(still);
+    }
+}
+
+const testing = std.testing;
+
+fn remove_tree(dir: []const u8) void {
+    Io.Dir.cwd().deleteTree(testing.io, dir) catch |err|
+        std.log.warn("{s}: {t}", .{ dir, err });
+}
+
+/// The check with these variables and a GUI file that exists: the exit code and stdout.
+fn run_check(
+    arena: Allocator,
+    vars: []const [2][]const u8,
+    gui: []const u8,
+    scripts: []const []const u8,
+) !struct { u8, []const u8 } {
+    var environ: std.process.Environ.Map = .init(arena);
+    for (vars) |v| try environ.put(v[0], v[1]);
+    var out_writer: Io.Writer.Allocating = .init(arena);
+    var err_writer: Io.Writer.Allocating = .init(arena);
+    var ctx: Ctx = .{
+        .arena = arena,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .out = .{ .out = &out_writer.writer, .err = &err_writer.writer },
+        .environ = &environ,
+        .cwd = "/",
+        .clock = .now(testing.io, .awake),
+    };
+    const code = try check(&ctx, gui, scripts);
+    return .{ code, out_writer.written() };
+}
+
+// The cases of tools/headless_check_test.lua and the headless cases of tools/smoke_root_test.lua.
+// no reference test: build tool moved from tools/headless_check.lua;
+// proof: headless-lua.txt vs headless-zig.txt
+test "headless: refuse a real-mode root, a fixture without git init and an existing root" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try safe_root.create(arena, testing.io, null);
+    defer remove_tree(base);
+    const fixture_dir = try safe_root.create(arena, testing.io, null);
+    defer remove_tree(fixture_dir);
+    const existing = try safe_root.create(arena, testing.io, null);
+    defer remove_tree(existing);
+    const gui = try common.join(arena, &.{ base, "ymir" });
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = gui, .data = "" });
+    const missing = try common.join(arena, &.{ base, "no-server" });
+    const candidate = try common.join(arena, &.{ fixture_dir, "must-not-create-root" });
+    const marker = try common.join(arena, &.{ fixture_dir, ".git" });
+    const marker_text = "foreign Git marker\n";
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = marker, .data = marker_text });
+    const sentinel = try common.join(arena, &.{ existing, "sentinel" });
+    const sentinel_text = "a file of another owner: the check must leave it as it is\n";
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = sentinel, .data = sentinel_text });
+    const summary = "headless: 0 passed, 1 failed, 0 skipped\n";
+
+    const real_code, const real = try run_check(arena, &.{
+        .{ "YMIR_HEADLESS_REAL", "1" },
+        .{ "YMIR_HEADLESS_ROOT", candidate },
+        .{ "YMIR_SERVER", missing },
+    }, gui, &.{"real_continue"});
+    try testing.expectEqual(1, real_code);
+    try testing.expectEqualStrings(try arena.print("FAIL setup: refuse YMIR_HEADLESS_ROOT in " ++
+        "real mode: {s}; unset it to use a fresh root\n{s}", .{ candidate, summary }), real);
+    try testing.expect(!common.exists(testing.io, .cwd(), candidate));
+
+    const no_git_code, const no_git = try run_check(arena, &.{
+        .{ "YMIR_HEADLESS_ROOT", fixture_dir },
+        .{ "YMIR_SERVER", missing },
+    }, gui, &.{"real_continue"});
+    try testing.expectEqual(1, no_git_code);
+    try testing.expectEqualStrings(try arena.print(
+        "FAIL setup: safe-root: {s}: the fixture project needs its own git init\n{s}",
+        .{ fixture_dir, summary },
+    ), no_git);
+    const kept = try Io.Dir.cwd().readFileAlloc(testing.io, marker, arena, .limited(64));
+    try testing.expectEqualStrings(marker_text, kept);
+
+    const existing_code, const refused = try run_check(arena, &.{
+        .{ "YMIR_HEADLESS_ROOT", existing },
+    }, gui, &.{"fixture_sessions"});
+    try testing.expectEqual(1, existing_code);
+    try testing.expectEqualStrings(try arena.print(
+        "FAIL setup: refuse existing or unavailable root: {s}\n{s}",
+        .{ existing, summary },
+    ), refused);
+    const left = try Io.Dir.cwd().readFileAlloc(testing.io, sentinel, arena, .limited(128));
+    try testing.expectEqualStrings(sentinel_text, left);
+}
+
+// The suite_paths case of tools/headless_check_test.lua.
+// no reference test: build tool moved from tools/headless_check.lua;
+// proof: headless-lua.txt vs headless-zig.txt
+test "headless: a script by name and by a suite path with . and .. parts, and a SKIP line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    var out_writer: Io.Writer.Allocating = .init(arena);
+    var ctx: Ctx = .{
+        .arena = arena,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .out = .{ .out = &out_writer.writer, .err = &out_writer.writer },
+        .environ = &environ,
+        .cwd = try std.process.currentPathAlloc(testing.io, arena),
+        .clock = .now(testing.io, .awake),
+    };
+    ctx.folder = try absolute(&ctx, FOLDER);
+    const file = try common.join(arena, &.{ ctx.folder, "fixture_sessions.txt" });
+    const by_path = try common.join(arena, &.{
+        ctx.cwd, "./ui/gui/testdata/headless/../headless/fixture_sessions.txt",
+    });
+    for ([_][]const u8{ "fixture_sessions", by_path }) |form| {
+        const short, const found = try suite_name(&ctx, form) orelse return error.NoScript;
+        try testing.expectEqualStrings("fixture_sessions", short);
+        try testing.expectEqualStrings(file, found);
+    }
+    try testing.expectEqual(null, try suite_name(&ctx, "no_such_script"));
+    const entry = skip_entry("  btw : the mode picker \r").?;
+    try testing.expectEqualStrings("btw", entry[0]);
+    try testing.expectEqualStrings("the mode picker", entry[1]);
+    try testing.expectEqual(null, skip_entry("btw:"));
+    try testing.expectEqual(4242, loopback_port("http://127.0.0.1:4242/v1").?);
+    try testing.expectEqual(null, loopback_port("http://127.0.0.1:70000/v1"));
+    try testing.expectEqual(
+        [4]u64{ 3, 2, 1, 0 },
+        view_counts("views: 3 builds, 2 replays, 1 compares, 0 mismatches").?,
+    );
+}
+
+test {
+    _ = fixture;
+}

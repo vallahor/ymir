@@ -15,7 +15,7 @@ The binary `ymir` is in `zig-out/bin`, and the licences of SDL, stb_truetype and
 `zig-out/share/licenses/ymir/`. Only `-Dgui` fetches SDL, so the other builds do not need it. `zig build check -Dgui`
 and `zig build test -Dgui` also cover the GUI. `zig build run_gui -Dgui -- ARGS` builds and starts it.
 
-A release made with `tools/release.lua --gui` ships `ymir` beside `ymir-server` and puts the GUI licences in its
+A release made with `zig build release -Dgui` ships `ymir` beside `ymir-server` and puts the GUI licences in its
 `licenses/` folder ([install.md](install.md#the-release-folder)).
 
 ## Text faces
@@ -76,6 +76,6 @@ ymir --diff old.png new.png --out diff.png
 `ymir -p PROMPT` runs the one-shot client without opening a window.
 
 A flag that does not go with the mode, a size under 64 logical pixels or a scale out of range is a usage error:
-`ymir` writes the usage and exits 2. When `ymir` is built, `zig build smoke` (`tools/smoke.lua`) checks that
+`ymir` writes the usage and exits 2. When `ymir` is built, `zig build smoke` (`tools/gate/smoke.zig`) checks that
 exit, 3 frames of the gallery and of the app screen, the captures against their goldens in `ui/gui/testdata`, and
 the conformance at scale 1 and 2.
