@@ -2402,18 +2402,10 @@ fn draw_chip(
         null;
     const id = try ctx.make_id(@src(), .{ .number = key });
     const hot = chip.ok and if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .direction = .row,
-        .width_max = width_max,
-        .padding_x = .sm,
-        .padding_y = .xs,
-        .gap = if (file_icon != null) .file_icon_gap else .none,
-        .align_y = .center,
-        .fill = if (hot) .hover else .raised,
-        .radius = .inner,
-        .clip_x = true,
-    });
+    var chip_tree = elements.open(ctx);
+    const chip_box = try chip_tree.begin_free(ctx, div().with_id(id).tag(tag).max_w(width_max)
+        .px(.sm).py(.xs).gap(if (file_icon != null) .file_icon_gap else .none).items_center()
+        .bg(if (hot) .hover else .raised).rounded(.inner).overflow_x_hidden());
     if (file_icon) |fi| {
         _ = try ymui.label(ctx, @src(), "", .{
             .key = .{ .number = key + 10_000 },
@@ -2430,7 +2422,7 @@ fn draw_chip(
         .wrap = .none,
         .icon = icon,
     });
-    ymui.box_end(ctx);
+    chip_box.end(ctx);
     try ymui.Tooltip.new(id).text(chip.tip).side(.above).show(ctx);
     if (!chip.ok) return;
     const target = ctx.target_of(id) orelse return;
