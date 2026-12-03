@@ -20,7 +20,8 @@ agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"codemode","ar
 agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"codemode","result":{"content":[{"type":"text","text":"Started yw_menu_1."}]},"isError":false}
 # running: it has a tab
 wait "=Unnamed worker"
-click "1 tools"
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+click "Work · 1 tool"
 # Keep the complete legacy execution task visible in history, not public chrome.
 drag 640 300 480 300
 expect "Run the full test suite"
@@ -30,7 +31,8 @@ rclick 90 157
 click "=Dismiss workers"
 # its sidebar row and its tab go (the timeline keeps its Delegated row)
 wait-gone "=Unnamed worker"
-expect "1 tools"
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+expect "Work · 1 tool"
 # Explicit expansion retains the delegation history after sidebar dismissal.
 # The history group is already expanded. Verify its retained delegation after dismissal.
 drag 640 300 480 300
