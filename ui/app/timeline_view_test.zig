@@ -454,6 +454,8 @@ const MarkdownFrame = struct {
     lines: u16 = 24,
     /// The time zone offset of the drawn times; null: the local one.
     tz_offset_s: ?i64 = null,
+    /// The timeline selection takes the pointer before the draw, as in the app's frame.
+    select: bool = false,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -503,6 +505,14 @@ const MarkdownFrame = struct {
     }
 
     pub fn run(f: *MarkdownFrame, ctx: *Context) !void {
+        if (f.select) try f.view.selection.input(
+            ctx,
+            &f.timeline,
+            f.view.last_list,
+            &f.view.cursor,
+            &f.view.cursor_pointed,
+            true,
+        );
         try timeline_view.draw(&f.view, gpa, &f.timeline, ctx, .{
             .lines = f.lines,
             .diff = &f.changes,
@@ -1530,6 +1540,62 @@ test "timeline follow: the end stays at the bottom while the composer grows and 
         gap = below;
         try testing.expect(!try shows(&f, "Scroll to end"));
     }
+}
+
+/// A wheel of `dy` rows at `point`, then a frame.
+fn wheel_at(f: *MarkdownFrame, point: ymui.event.Point, dy: f32) !void {
+    try f.renderer.push(.{ .wheel = .{ .position = point, .delta = .{ .x = 0, .y = dy } } });
+    _ = try f.record();
+}
+
+// reference: src/gui/app_layout.odin:932 (the timeline's scroll region is the whole pane rect
+// `r`, its side margins and top pad too) and src/ui/ui.odin:340-349 (the wheel goes to the
+// region under the mouse), at the end and at the top of the list.
+test "timeline wheel: the pane's side margins and top pad scroll the list at both ends" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    _ = try f.record();
+    const list = try tag_box(&f, "timeline");
+    const middle = list.y + list.height / 2;
+    try testing.expect(list.x >= 8);
+    // At the end: the left margin takes the wheel up.
+    try wheel_at(&f, .{ .x = list.x - 4, .y = middle }, -10);
+    try testing.expect(!try shows(&f, "Streamed paragraph 40."));
+    try testing.expect(try shows(&f, "Scroll to end"));
+    // The top pad over the list takes it up to the top.
+    try wheel_at(&f, .{ .x = list.x + list.width / 2, .y = list.y - 4 }, -500);
+    try testing.expect(try shows(&f, "\"Streamed paragraph 1.\""));
+    // At the top: the right margin takes the wheel down.
+    try wheel_at(&f, .{ .x = list.x + list.width + 4, .y = middle }, 10);
+    try testing.expect(!try shows(&f, "\"Streamed paragraph 1.\""));
+}
+
+// reference: src/gui/app_select.odin:114-119 (while dragging, the hit test takes the pointer at
+// the timeline's edge) and 456-468 (a drag past the top or bottom scrolls that way each frame).
+test "timeline selection: a drag past the top edge scrolls the list and keeps the selection" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    f.select = true;
+    _ = try f.record();
+    _ = try f.record();
+    const list = try tag_box(&f, "timeline");
+    const from = try label_center(&try f.frame(), "Streamed paragraph 38.");
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    _ = try f.record();
+    const above: ymui.event.Point = .{ .x = from.x, .y = list.y - 30 };
+    try f.renderer.push(.{ .motion = .{ .position = above, .button = .left } });
+    for (0..40) |_| _ = try f.record();
+    try testing.expect(!try shows(&f, "Streamed paragraph 40."));
+    try testing.expect(f.view.selection.anchor != null);
+    const end = f.view.selection.end orelse return error.MissingSelectionEnd;
+    const anchor = f.view.selection.anchor.?;
+    try testing.expect(end.before(anchor));
 }
 
 // reference: src/gui/app_center.odin:216-266 (center_floats, draw_float: the arrow-down icon,
