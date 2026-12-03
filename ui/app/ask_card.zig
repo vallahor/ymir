@@ -27,6 +27,8 @@ pub const Error = ymui.context.Error || Allocator.Error;
 const Allocator = std.mem.Allocator;
 const Key = ymui.event.Key;
 const assert = std.debug.assert;
+const elements = ymui.elements;
+const div = elements.div;
 
 /// A single-choice pick shows on its row before the next question replaces it.
 const ADVANCE_MS = 200;
@@ -1035,15 +1037,13 @@ pub const AskCard = struct {
 
     /// The title (or `title · question` when collapsed), question dots, and fold chevron.
     fn draw_header(card: *AskCard, ctx: *Context, q: ask.Question) Error!void {
-        const head_id = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_head",
-            .width = .grow,
-            .gap = .xs,
-            .align_y = .center,
-        });
-        var dot_clicked = false;
+        const head_id = try ctx.make_id(@src(), .none);
         const title = if (q.header.len > 0) q.header else TEXT_QUESTION;
-        _ = try ymui.label(ctx, @src(), title, .{ .role = .medium, .wrap = .none });
+        var head_tree = elements.open(ctx);
+        const head = try head_tree.begin_free(ctx, div().with_id(head_id).tag("ask_head")
+            .w(.grow).gap(.xs).items_center()
+            .child(elements.text(title).text_role(.medium).whitespace_nowrap()));
+        var dot_clicked = false;
         if (card.collapsed) {
             var one_buf: [256]u8 = undefined;
             var ow: std.Io.Writer = .fixed(&one_buf);
@@ -1105,7 +1105,7 @@ pub const AskCard = struct {
                 }
             }
         }
-        ymui.row_end(ctx);
+        head.end(ctx);
     }
 
     /// Filter input for questions with `>= ask.FILTER_AT` options (`app_ask.odin:800`).
