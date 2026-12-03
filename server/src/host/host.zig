@@ -343,6 +343,8 @@ pub const Host = struct {
     plugin_job: ?plugin_settings.Job = null,
     /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
     workers: []workers.Project = &.{},
+    /// The last Settings > Workers limits a client sent; a project that opens later gets them.
+    worker_limits: ?workers.SentLimits = null,
     reaper: records.Reaper = .{},
     worker_procs: []workers.Proc = &.{},
     bell: ?Bell = null,
@@ -1257,6 +1259,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         .@"x-ymir/host/summary",
         .@"x-ymir/providers/pool",
         .@"x-ymir/workers/cleanup",
+        .@"x-ymir/workers/limits",
         .@"x-ymir/worktree/create",
         => {
             const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
@@ -1267,6 +1270,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                 .@"x-ymir/sessions/open" => gui_ops.serve_open_sessions(h, ref, id, raw),
                 .@"x-ymir/host/summary" => gui_ops.serve_host_summary(h, ref, id, raw, known),
                 .@"x-ymir/workers/cleanup" => workers.serve_cleanup(h, ref, id, raw),
+                .@"x-ymir/workers/limits" => workers.serve_limits(h, ref, id, raw),
                 .@"x-ymir/worktree/create" => gui_ops.serve_worktree_create(h, ref, id, raw, known),
                 else => unreachable,
             };

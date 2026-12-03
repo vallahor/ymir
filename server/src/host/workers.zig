@@ -31,6 +31,7 @@ const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const frame = @import("../wire/frame.zig");
 const limit_module = @import("../workers/limit.zig");
+const limits_module = @import("../workers/limits.zig");
 const plugin_host = @import("../plugin/host.zig");
 const plugin_consent = @import("../plugin/consent.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
@@ -225,6 +226,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         break :failed null;
     };
     open_plugins(h, project, root);
+    if (h.worker_limits) |sent| limits_put(db, sent.limits, !sent.forced);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .config = .{ .idle_alarm_min = @import("project_settings.zig").idle_alarm_min(h, root) },
         .runners = .{ .context = project, .vtable = &RUNNERS },
@@ -840,6 +842,45 @@ fn find_run_for_cleanup(h: *Host, id: []const u8) ?Found {
         if (run) |run_index| return .{ .project = index, .index = run_index };
     }
     return null;
+}
+
+/// The workers-at-once limits of the app's Settings > Workers, as a client sent them last.
+/// `forced`: a change of the Settings, written over a project's limits; else only where a
+/// project has none.
+pub const SentLimits = struct { limits: limits_module.Limits, forced: bool };
+
+/// `x-ymir/workers/limits`: the app's Settings > Workers go to kv `limits` of every open
+/// project, where each scheduler reads them at its next step; a project that opens later gets
+/// them when it opens. A first write (`missing`) does not undo a change already sent.
+pub fn serve_limits(h: *Host, ref: host.Ref, id: []const u8, raw_params: []const u8) void {
+    const arena = h.arena.allocator();
+    const params = codec.decode(protocol.XWorkerLimitsParams, arena, raw_params, null) catch {
+        return host.reply_error(h, ref, id, .invalid_params, "expected global and session");
+    };
+    const value: limits_module.Limits = .{
+        .global = limits_module.clamp(params.global),
+        .session = limits_module.clamp(params.session),
+    };
+    if (!params.missing) {
+        h.worker_limits = .{ .limits = value, .forced = true };
+    } else if (h.worker_limits == null) {
+        h.worker_limits = .{ .limits = value, .forced = false };
+    }
+    const sent = h.worker_limits.?;
+    const projects = @min(h.projects.items.len, h.workers.len);
+    for (h.workers[0..projects]) |*project| {
+        if (!project.open) continue;
+        limits_put(project.db, sent.limits, params.missing);
+    }
+    host.reply_raw(h, ref, id, .result, "{}");
+}
+
+fn limits_put(db: db_module.Db, value: limits_module.Limits, only_if_missing: bool) void {
+    const written = if (only_if_missing)
+        limits_module.write_missing(db, value)
+    else
+        limits_module.write(db, value);
+    written catch |err| std.log.warn("workers: the limits were not written: {t}", .{err});
 }
 
 /// `x-ymir/workers/cleanup`: preview (`plan`) or apply (`keep`, `retry`, `discard`) person-level

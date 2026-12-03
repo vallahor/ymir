@@ -1383,19 +1383,22 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
             continue;
         }
         const session = actor.session_of(index);
-        const held: run_module.Held = if (actor.tree_max(session)) |max|
-            (if (actor.running_in(session) >= max) .tree else .none)
+        // The limit that holds the run, and its value: the status text names both.
+        const hold: struct { run_module.Held, u32 } = if (actor.tree_max(session)) |max|
+            (if (actor.running_in(session) >= max) .{ .tree, max } else .{ .none, 0 })
         else if (running >= actor.config.slots_max)
-            .global
+            .{ .global, actor.config.slots_max }
         else if (actor.running_in(session) >= actor.config.session_slots_max)
-            .session
+            .{ .session, actor.config.session_slots_max }
         else
-            .none;
+            .{ .none, 0 };
+        const held, const held_max = hold;
         if (held != .none) {
             // Do not reuse a retained ownership check across a wait for a slot.
             entry.retained_ready = false;
-            if (run.held != held) {
+            if (run.held != held or run.held_max != held_max) {
                 run.held = held;
+                run.held_max = held_max;
                 try out.add(.{ .persist = index });
             }
             continue;
@@ -1407,6 +1410,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         }
         entry.retained_ready = false;
         run.held = .none;
+        run.held_max = 0;
         run.state = .running;
         // A new process: its focus counters start again.
         run.drift = .none;

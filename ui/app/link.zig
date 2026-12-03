@@ -1304,6 +1304,32 @@ fn quit_pause_workers(app: *App, client: *Client, arena: Allocator) Error!void {
     }
 }
 
+/// Settings > Workers to the host (`x-ymir/workers/limits`), which writes them where every
+/// project's scheduler reads them. Edge-triggered, as limits_due
+/// (src/agent/ymir_workers.odin:248-266): the first send on a link writes only where no limits
+/// are yet, a later one only when the Settings change, so the last change of any window wins.
+pub fn sync_limits(app: *App, client: *Client, arena: Allocator) LinkError!void {
+    sync_worker_limits(app, client, arena) catch |err|
+        return report(app, client, "x-ymir/workers/limits", err);
+}
+
+fn sync_worker_limits(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"x-ymir/workers/limits")) return;
+    const sync = &app.limits_sync;
+    const global = std.math.clamp(app.workers_max, 1, state_file.WORKERS_MAX);
+    const session = std.math.clamp(app.workers_max_session, 1, state_file.WORKERS_MAX);
+    if (sync.started and sync.global == global and sync.session == session) return;
+    const missing = !sync.started;
+    // Marked first: a refusal is a notice once, not a request at every frame.
+    sync.* = .{ .global = global, .session = session, .started = true };
+    const params: wire.Params(.@"x-ymir/workers/limits") = .{
+        .global = @intCast(global),
+        .session = @intCast(session),
+        .missing = missing,
+    };
+    _ = try client.call(arena, .@"x-ymir/workers/limits", params);
+}
+
 /// A paused worker's Resume (worker_resume and wm_tick, src/gui/app_worker_model.odin:177-221):
 /// the host wakes it; a toast says "Resume: <run>", or "Resume: <why>" when the host refuses.
 fn worker_resume(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -3019,6 +3045,8 @@ fn relink(app: *App, client: *Client, arena: Allocator, project: Project) Relink
 
 /// Reconcile uncertain deliveries, rather than resending user actions after the gap.
 pub fn restore_link(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    // A host that started again has not had the Settings > Workers limits yet.
+    app.limits_sync.started = false;
     app.status.usage.connected(client.serves(ymir_client.provider_usage.METHOD));
     if (app.current()) |current| {
         if (app.local_queue()) |q| if (q.needs_snapshot) {

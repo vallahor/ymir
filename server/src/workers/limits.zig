@@ -97,6 +97,18 @@ pub fn write(db: Db, limits: Limits) Error!void {
     try kv_put(db, KEY_LIMITS, text);
 }
 
+/// Writes `limits` only where no row is yet: the app's first write at its start does not undo
+/// a change that another window made.
+pub fn write_missing(db: Db, limits: Limits) Error!void {
+    {
+        var statement = try db.prepare("SELECT 1 FROM kv WHERE key = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, KEY_LIMITS);
+        if (try statement.step()) return;
+    }
+    try write(db, limits);
+}
+
 /// The tree limits; a bad row reads as none.
 pub fn trees_read(db: Db, arena: std.mem.Allocator) Error![]TreeLimit {
     const text = (try kv_get(db, arena, KEY_TREES)) orelse return &.{};

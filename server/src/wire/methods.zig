@@ -169,6 +169,8 @@ pub const table = [_]Method{
     entry("x-ymir/sessions/open", .drive, .client, experimental, .host),
     entry("x-ymir/host/summary", .view, .client, experimental, .host),
     entry("x-ymir/workers/cleanup", .admin, .client, experimental, .host),
+    // Settings > Workers: the runs at once of every project's scheduler (kv `limits`).
+    entry("x-ymir/workers/limits", .admin, .client, experimental, .host),
     entry("x-ymir/worktree/create", .admin, .client, experimental, .host),
 };
 
@@ -238,8 +240,8 @@ comptime {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 101: 99 plus x-ymir/providers/pool and workers/set_model.
-    try testing.expectEqual(@as(usize, 101), table.len);
+    // 102: 99 plus x-ymir/providers/pool, workers/set_model and x-ymir/workers/limits.
+    try testing.expectEqual(@as(usize, 102), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -254,11 +256,12 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("workers/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 74), advertised.len);
+    try testing.expectEqual(@as(usize, 75), advertised.len);
     for ([_][]const u8{
         "x-ymir/session/trash",
         "x-ymir/session/untrash",
         "x-ymir/workers/cleanup",
+        "x-ymir/workers/limits",
         "x-ymir/worktree/create",
     }) |name| {
         const admin_gui = get(find(name).?);

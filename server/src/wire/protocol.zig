@@ -2327,6 +2327,15 @@ pub const XWorkerCleanupParams = struct {
     pub const omit_empty = .{"runs"};
 };
 
+/// The app's Settings > Workers: runs at once over every tree (`global`) and in one main
+/// session's tree (`session`), each 1 to 64. `missing`: write them only to the projects that
+/// have none yet (the app's first write at its start).
+pub const XWorkerLimitsParams = struct {
+    global: u32,
+    session: u32,
+    missing: bool = false,
+};
+
 pub const XWorkerCleanupPlanItem = struct {
     run_id: []const u8,
     path: []const u8,
@@ -2492,6 +2501,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/sessions/open", XOpenSessionsParams, XOpenSessionsResult),
     types("x-ymir/host/summary", XHostSummaryParams, XHostSummaryResult),
     types("x-ymir/workers/cleanup", XWorkerCleanupParams, XWorkerCleanupResult),
+    types("x-ymir/workers/limits", XWorkerLimitsParams, Empty),
     types("x-ymir/worktree/create", XWorktreeCreateParams, XWorktreeCreateResult),
 };
 
