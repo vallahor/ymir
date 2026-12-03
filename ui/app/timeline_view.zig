@@ -7191,6 +7191,8 @@ pub const CLOCK_BYTES_MAX = 26;
 const THOUGHT_BYTES_MAX = 48;
 /// reference: src/gui/app_tools.odin:453 (TOOL_ICON_X: the text of a tool row at 28 logical px)
 const THOUGHT_INDENT = 28;
+/// reference: src/gui/app_thinking.odin:39-41 (lw = text + 2, then x += lw + 6 * S)
+const THOUGHT_PREVIEW_GAP = 2 + 6;
 const PREVIEW_BYTES_MAX = 512;
 
 /// The first line of a thought as plain text, up to its first sentence's end: no heading,
@@ -7292,8 +7294,11 @@ fn draw_thought_head(
         .align_y = .center,
     });
     const hot = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
-    _ = try work_icon(ctx, @src(), .brain, if (live) .accent else .muted);
-    _ = try ymui.label(ctx, @src(), label, .{ .color = if (hot) .text else .faint, .wrap = .none });
+    // reference: src/gui/app_tools.odin:249-257 (tool_icon_color: dim when hovered, faint_ui
+    // otherwise). The label takes THEME.tool, which the tool rows draw as `muted`.
+    const icon_color: ColorToken = if (live) .accent else if (hot) .muted else .faint;
+    _ = try work_icon(ctx, @src(), .brain, icon_color);
+    _ = try ymui.label(ctx, @src(), label, .{ .color = if (hot) .text else .muted, .wrap = .none });
     if (open) {
         try ymui.spacer(ctx, @src(), .none);
     } else {
@@ -7302,6 +7307,12 @@ fn draw_thought_head(
             .clip_x = true,
             .align_y = .center,
         });
+        // reference: src/gui/app_thinking.odin:39-41 (the label's box is its text + 2 px, the
+        // preview starts 6 px after it): the row gap gives the first part.
+        if (ctx.metrics.unit == .pixel) {
+            const row_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+            try horizontal_gap(ctx, @src(), @max(0, THOUGHT_PREVIEW_GAP - row_gap));
+        }
         var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
         const preview = clip(thinking_preview(&preview_buffer, row.body));
         _ = try ymui.label(ctx, @src(), preview, .{ .color = .faint_text, .wrap = .none });
@@ -7311,7 +7322,8 @@ fn draw_thought_head(
         const chevron: ymui.command.Icon = if (open) .chevron_down else .chevron_right;
         _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
             .icon = chevron,
-            .color = if (hot) .muted else .faint_text,
+            // reference: src/gui/app_thinking.odin:35 (dim when hovered, faint_ui otherwise)
+            .color = if (hot) .muted else .faint,
             .wrap = .none,
         });
     }

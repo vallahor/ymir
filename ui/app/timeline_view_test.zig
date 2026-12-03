@@ -977,7 +977,7 @@ test "timeline reasoning: the row has the brain; the chevron only while hovered 
         "\"data\":{\"text\":\"Check the parser first.\"}}");
     defer f.deinit();
     const rest = try f.record();
-    try testing.expect(std.mem.find(u8, rest, "color=muted \"◎\" icon=brain") != null);
+    try testing.expect(std.mem.find(u8, rest, "color=faint \"◎\" icon=brain") != null);
     try testing.expect(std.mem.find(u8, rest, "icon=chevron_right") == null);
     try testing.expect(std.mem.find(u8, rest, "icon=chevron_down") == null);
     try f.renderer.move_to(f.ctx, "thinking_row");
@@ -990,6 +990,37 @@ test "timeline reasoning: the row has the brain; the chevron only while hovered 
     const open = try f.record();
     try testing.expect(std.mem.find(u8, open, "icon=chevron_down") != null);
     try testing.expect(std.mem.find(u8, open, "icon=chevron_right") == null);
+}
+
+// reference: src/gui/app_thinking.odin:32 (tool_icon_color: dim when hovered, faint_ui
+// otherwise; app_tools.odin:256), :35 (the chevron dim when hovered, faint_ui otherwise), :39-41
+// (the label in THEME.tool, text when hovered; the preview 2 + 6 px after the label's text)
+test "timeline reasoning: a done row's colours and the gap before its preview" {
+    var f = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Check the parser first.\"}}");
+    defer f.deinit();
+    const rest = try f.record();
+    try testing.expect(std.mem.find(u8, rest, "color=faint \"◎\" icon=brain") != null);
+    try testing.expect(std.mem.find(u8, rest, "color=muted \"Thought\"") != null);
+    const closed = try f.frame();
+    const head = try label_box(&closed, "Thought");
+    const preview = try label_box(&closed, "Check the parser first.");
+    try testing.expectEqual(8, preview.x - (head.x + head.width));
+    try f.renderer.move_to(f.ctx, "thinking_row");
+    _ = try f.record();
+    const hovered = try f.record();
+    try testing.expect(std.mem.find(u8, hovered, "color=muted \"◎\" icon=brain") != null);
+    try testing.expect(std.mem.find(u8, hovered, "color=text \"Thought\"") != null);
+    try click(&f, try label_center(&try f.frame(), "Thought"));
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
+    _ = try f.record();
+    const open = try f.record();
+    const chevron: ymui.command.Icon = .chevron_down;
+    const faint_chevron = try std.mem.concat(gpa, u8, &.{
+        "color=faint \"", chevron.glyph(), "\" icon=chevron_down",
+    });
+    defer gpa.free(faint_chevron);
+    try testing.expect(std.mem.find(u8, open, faint_chevron) != null);
 }
 
 // reference: src/gui/app_thinking.odin:26-31 (live thought ticks "Thinking for %s" at 1 Hz)
