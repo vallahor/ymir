@@ -4,6 +4,8 @@ const std = @import("std");
 const wire = @import("ymir_client").wire;
 const ymui = @import("ymui");
 const Images = @import("Images.zig");
+const ImagePipeline = @import("ImagePipeline.zig");
+const ImagePreview = @import("ImagePreview.zig");
 const Allocator = std.mem.Allocator;
 const Piece = ymui.text_wrap.Piece;
 pub const ROWS_MAX: u32 = 64;
@@ -23,6 +25,12 @@ pub const Action = struct {
     kind: enum { remove, send, back, edit, cancel_edit },
 };
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
+/// What the queue needs to draw a queued message's images, for one draw call.
+pub const Thumbs = struct {
+    gpa: Allocator,
+    pipeline: *ImagePipeline,
+    images_folded: bool,
+};
 const Span = struct { at: u32, len: u32 };
 
 /// A steered message accepted by the host while carrying image chips, so pulling it
@@ -66,6 +74,8 @@ pub const Queue = struct {
     folded: [ROWS_MAX]bool = @splat(false),
     bubble_scroll: [ROWS_MAX]f32 = @splat(0),
     bubble_scroll_rem: [ROWS_MAX]f32 = @splat(0),
+    /// The height of each shown row's thumbnails under its bubble, measured at each pixel draw.
+    thumb_heights: [ROWS_MAX]f32 = @splat(0),
     ranges: [ROWS_MAX]Span = undefined,
     bytes: std.ArrayList(u8) = .empty,
     pieces: std.ArrayList(Piece) = .empty,
@@ -505,6 +515,13 @@ pub const Queue = struct {
     pub fn prepare(q: *Queue, gpa: Allocator, ctx: *ymui.Context, width: f32) Allocator.Error!u32 {
         if (q.count == 0) return 0;
         if (q.width != width or q.line != ctx.metrics.line) {
+            // reference: src/gui/app_queue.odin:476-477 (bubble_x): a bubble is at most 80% of
+            // the pane wide, so its text wraps inside that width less its side padding.
+            const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
+            const wrap = if (ctx.metrics.unit == .pixel)
+                @max(1, width * 0.8 - 2 * padding)
+            else
+                width;
             q.width = -1;
             q.pieces.clearRetainingCapacity();
             for (0..q.count) |i| {
@@ -513,7 +530,7 @@ pub const Queue = struct {
                 var lines = std.mem.splitScalar(u8, body, '\n');
                 while (lines.next()) |part| {
                     const before = q.pieces.items.len;
-                    try ymui.text_wrap.wrap_plain(gpa, ctx.measure.?, part, width, &q.pieces);
+                    try ymui.text_wrap.wrap_plain(gpa, ctx.measure.?, part, wrap, &q.pieces);
                     const offset: u32 = @intCast(@intFromPtr(part.ptr) - @intFromPtr(body.ptr));
                     for (q.pieces.items[before..]) |*p| {
                         p.start += offset;
@@ -549,12 +566,13 @@ pub const Queue = struct {
         gap: f32,
         /// The row the composer edits: it shows that, not its actions.
         editing: Key,
-        images: *const @import("Images.zig"),
-        preview: *@import("ImagePreview.zig"),
-    ) ymui.context.Error!?Action {
+        images: *Images,
+        preview: *ImagePreview,
+        thumbs: Thumbs,
+    ) ImagePreview.DrawError!?Action {
         if (budget == 0) return null;
         if (source == .local and ctx.metrics.unit == .pixel) {
-            return q.draw_pixel_local(ctx, src, session, editing, images, preview);
+            return q.draw_pixel_local(ctx, src, session, editing, images, preview, thumbs);
         }
         const window = try ymui.scroll.scroll_list_begin(ctx, src, lines, .{
             .tag = if (source == .local) "queue_list" else "pending_list",
@@ -696,7 +714,77 @@ pub const Queue = struct {
         const bubble_pad: f32 = 20 * scale;
         const body_h = @as(f32, @floatFromInt(vis)) * line_h + bubble_pad;
         const actions_h = 24 * scale + 12 * scale;
-        return fold_h + body_h + actions_h;
+        return fold_h + body_h + q.thumb_heights[i] + actions_h;
+    }
+
+    /// The images of row `i` under its bubble: right-aligned rows of in-memory thumbnails
+    /// at most `QUEUE_THUMB_H` tall. Returns their height; draws them when `emit`.
+    /// reference: src/gui/app_queue.odin:457-466 (`queue_bubble`)
+    fn draw_thumbs(
+        q: *const Queue,
+        ctx: *ymui.Context,
+        i: usize,
+        images: *Images,
+        thumbs: Thumbs,
+        emit: bool,
+    ) ImagePreview.DrawError!f32 {
+        const pipeline = thumbs.pipeline;
+        if (!pipeline.any_shown(thumbs.images_folded)) return 0;
+        const scope = QUEUE_IMG_SCOPE | i;
+        const text_all = q.text(@intCast(i));
+        var seen: [Images.COUNT_MAX]Images.ImageId = undefined;
+        var src_bytes: [Images.COUNT_MAX][24]u8 = undefined;
+        var srcs: [Images.COUNT_MAX][]const u8 = undefined;
+        var seen_count: usize = 0;
+        var count: usize = 0;
+        var from: u32 = 0;
+        for (0..text_all.len) |_| {
+            const chip = @import("mention.zig").chip_next(text_all, from) orelse break;
+            from = chip.end;
+            const image = images.image_id(text_all[chip.start..chip.end]) orelse continue;
+            if (std.mem.findScalar(Images.ImageId, seen[0..seen_count], image) != null) continue;
+            if (seen_count == seen.len) break;
+            seen[seen_count] = image;
+            seen_count += 1;
+            var hash = images.content_hash(image);
+            const src = try pipeline.mem_src(
+                thumbs.gpa,
+                images.content(image),
+                &hash,
+                &src_bytes[count],
+            );
+            if (!pipeline.is_shown(thumbs.images_folded, scope, src)) continue;
+            srcs[count] = src;
+            count += 1;
+        }
+        if (count == 0) return 0;
+        const height = try pipeline.draw_row(
+            thumbs.gpa,
+            ctx,
+            scope,
+            srcs[0..count],
+            false,
+            q.width,
+            QUEUE_THUMB_H,
+        );
+        if (!emit) return height;
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(q.keys[i]) + 6 * ROWS_MAX },
+            .tag = "queue_thumbs",
+            .width = .grow,
+            .height = .{ .fixed = height },
+        });
+        _ = try pipeline.draw_row(
+            thumbs.gpa,
+            ctx,
+            scope,
+            srcs[0..count],
+            true,
+            q.width,
+            QUEUE_THUMB_H,
+        );
+        ymui.column_end(ctx);
+        return height;
     }
 
     fn shown_for(q: *const Queue, editing: Key) u32 {
@@ -728,14 +816,22 @@ pub const Queue = struct {
         src: std.lang.SourceLocation,
         session: []const u8,
         editing: Key,
-        images: *const @import("Images.zig"),
-        preview: *@import("ImagePreview.zig"),
-    ) ymui.context.Error!?Action {
+        images: *Images,
+        preview: *ImagePreview,
+        thumbs: Thumbs,
+    ) ImagePreview.DrawError!?Action {
         const line_h = ctx.metrics.line;
         const scale = line_h / 20;
         const col_h = @max(0, ctx.metrics.size.height - 9 * line_h);
         const cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
         const shown_n = q.shown_for(editing);
+        for (0..shown_n) |i| {
+            const measured = try q.draw_thumbs(ctx, i, images, thumbs, false);
+            if (measured != q.thumb_heights[i]) {
+                q.thumb_heights[i] = measured;
+                ctx.refresh(@src());
+            }
+        }
         const content_h = q.pixel_content_height(shown_n, line_h, scale);
         const scrolls = content_h > cap;
         const view_h = if (scrolls) cap else content_h;
@@ -895,13 +991,14 @@ pub const Queue = struct {
                 ctx.close();
                 ymui.column_end(ctx);
                 ymui.row_end(ctx);
+                _ = try q.draw_thumbs(ctx, i, images, thumbs, true);
                 _ = try ymui.row_begin(ctx, @src(), .{
                     .key = .{ .number = @backingInt(key) + 5 * ROWS_MAX },
                     .height = .{ .fixed = 4 * scale },
                     .width = .grow,
                 });
                 ymui.row_end(ctx);
-                y_pos += bubble_h + 4 * scale;
+                y_pos += bubble_h + q.thumb_heights[i] + 4 * scale;
             } else {
                 const count = @max(range.len, 1);
                 const bubble_h = @as(f32, @floatFromInt(count)) * line_h + 16 * scale;
@@ -950,13 +1047,14 @@ pub const Queue = struct {
                 }
                 ymui.column_end(ctx);
                 ymui.row_end(ctx);
+                _ = try q.draw_thumbs(ctx, i, images, thumbs, true);
                 _ = try ymui.row_begin(ctx, @src(), .{
                     .key = .{ .number = @backingInt(key) + 5 * ROWS_MAX },
                     .height = .{ .fixed = 4 * scale },
                     .width = .grow,
                 });
                 ymui.row_end(ctx);
-                y_pos += bubble_h + 4 * scale;
+                y_pos += bubble_h + q.thumb_heights[i] + 4 * scale;
             }
             const act_h = 24 * scale + 12 * scale;
             const act_vis = !scrolls or
