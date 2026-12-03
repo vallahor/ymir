@@ -4379,8 +4379,8 @@ const UsageFixture = struct {
         fixture.shell = .init(gpa);
         errdefer fixture.shell.deinit();
         for ([_][]const u8{
-            "USAGE_FIXTURE_KEY", "OPENROUTER_API_KEY",       "DEEPSEEK_API_KEY",
-            "MOONSHOT_API_KEY",  "YMIR_CLAUDE_ACCESS_TOKEN",
+            "USAGE_FIXTURE_KEY", "OPENROUTER_API_KEY",      "DEEPSEEK_API_KEY",
+            "MOONSHOT_API_KEY",  "CLAUDE_CODE_OAUTH_TOKEN",
         }) |name| try fixture.shell.put(name, "test-key-usage-only");
         const path = try std.fs.path.join(arena, &.{ root, "env" });
         fixture.keys = try .init(gpa, io, &fixture.shell, path);
@@ -4861,6 +4861,8 @@ const PublicUsageCase = struct {
     windows: []const u8,
     backend: @FieldType(Runner.Options, "backend") = null,
     provider: ?[]const u8 = null,
+    /// A `claude setup-token` saved as YMIR_CLAUDE_ACCESS_TOKEN (inference scope only).
+    setup_token: bool = false,
 };
 
 fn expect_public_usage(case: PublicUsageCase) !void {
@@ -4871,6 +4873,9 @@ fn expect_public_usage(case: PublicUsageCase) !void {
     const fixture = try UsageFixture.init(loop.transport(), case.model);
     defer fixture.deinit();
     fixture.backend = case.backend;
+    if (case.setup_token) {
+        try fixture.keys.env.put("YMIR_CLAUDE_ACCESS_TOKEN", "setup-token-inference-only");
+    }
     var runner = try fixture.open();
     defer runner.close();
     const reply = try fixture.pull(&runner);
@@ -4954,6 +4959,26 @@ test "public provider usage: a Claude Code session with no model yet reads the C
         .windows = "\"windows\":[{\"kind\":\"quota\",\"label\":\"5h\",\"used_fraction\":0.25," ++
             "\"resets_at_ms\":1799989200000,\"period_ms\":18000000}]",
     });
+}
+
+// reference: src/gui/app_usage.odin:121 (usage_token: CLAUDE_CODE_OAUTH_TOKEN, from
+// src/agent/usage_read.odin:83) and :191 (else Claude Code's login). A setup token in
+// YMIR_CLAUDE_ACCESS_TOKEN lacks the user:profile scope; /api/oauth/usage answers it 403.
+test "public provider usage: the Claude plan reads with Claude Code's token, not a setup token" {
+    const body = "{\"five_hour\":{\"utilization\":25,\"resets_at\":\"2027-01-15T05:00:00Z\"}}";
+    const windows = "\"windows\":[{\"kind\":\"quota\",\"label\":\"5h\",\"used_fraction\":0.25," ++
+        "\"resets_at_ms\":1799989200000,\"period_ms\":18000000}]";
+    var probe: PublicUsageCase = .{
+        .model = "claude-code/opus",
+        .origin = "https://api.anthropic.com",
+        .path = "/api/oauth/usage",
+        .body = body,
+        .windows = windows,
+        .setup_token = true,
+    };
+    try expect_public_usage(probe);
+    probe.model = "claude-subscription/claude-opus-5-5";
+    try expect_public_usage(probe);
 }
 
 test "public provider usage: Moonshot reports available balance and omits unknown amounts" {
