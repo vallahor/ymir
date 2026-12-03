@@ -192,7 +192,8 @@ test "session jump: exact chords and row order with no open row" {
     try app.add_session("s_a");
     try app.add_session("s_b");
     // Put the second list entry first in the plan, independently of the host's page order.
-    app.sessions.items[1].pinned = true;
+    const pins = &app.ui_state.pinned_sessions;
+    try @import("state.zig").add_pin(testing.allocator, pins, app.session_id(1));
     try testing.expectEqual(0, previous.target(&app).?);
     try testing.expectEqual(1, next.target(&app).?);
     try testing.expectEqual(1, jumps.binding(key('1', CMD)).?.target(&app).?);

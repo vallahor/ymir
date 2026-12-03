@@ -896,23 +896,67 @@ test "sidebar session row: a failed row centers its icon and its title over its 
     try T.expectApproxEqAbs(middle, icon.y + icon.height / 2, 1);
 }
 
-// reference: src/gui/app_sidebar.odin:599-612 (the arrow moves by the ink center of "H" in the
-// title font, not only the center of its 14 px box)
-test "sidebar worker tree: the worker arrow takes its ink center from the worker title" {
+// User layout (issue #8979) over src/gui/app_sidebar.odin:868-878, where the arrow sits on the
+// first line: [arrow on the whole row's middle] [name] {fill} [time], the state line under the
+// name.
+test "sidebar worker tree: the worker arrow on the row's middle, the state under the name" {
     var s = try Screen.init();
     defer s.deinit();
     try s.owner();
     const title = try s.text_box("child_0_0", "Unnamed worker");
-    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    const state = try s.text_box("child_0_0", "Failed");
+    const row_id = s.ctx.find_tag("child_0_0").?;
+    const row = s.ctx.box_of(row_id).?;
     var anchor: ?ymui.command.InkAnchor = null;
+    var arrow: ?ymui.metrics.Rect = null;
     for (s.ctx.commands.items) |c| {
         if (c.kind != .text or c.data == .none) continue;
         const data = s.ctx.data.items[@backingInt(c.data)];
         if (data.icon != .corner_down_right or !row.contains(c.box.center())) continue;
         anchor = data.ink_anchor;
+        arrow = c.box;
     }
     const ink = anchor orelse return error.IconNotFound;
-    try T.expect(ink == .adjacent_text);
-    try T.expectEqual(title, s.ctx.box_of(ink.adjacent_text.id).?);
-    try T.expectEqual(.capital, ink.adjacent_text.center);
+    try T.expect(ink == .box);
+    try T.expectEqual(row_id, ink.box);
+    // The arrow tile takes the row's vertical middle, left of the name and of the state.
+    const tile = arrow.?;
+    try T.expectApproxEqAbs(row.y + row.height / 2, tile.y + tile.height / 2, 0.5);
+    try T.expect(tile.x + tile.width <= title.x);
+    // The state line starts under the name, below it.
+    try T.expectEqual(title.x, state.x);
+    try T.expect(state.y >= title.y + title.height);
+}
+
+/// The color of the text command `text` inside row `tag`.
+fn text_color(s: *const Screen, tag: []const u8, text: []const u8) !ymui.command.ColorToken {
+    const box = try s.text_box(tag, text);
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none or !std.meta.eql(c.box, box)) continue;
+        return s.ctx.data.items[@backingInt(c.data)].color;
+    }
+    return error.TextNotFound;
+}
+
+// reference: src/gui/app_worker_diff_test.odin:605 and :461 (recorded_worker_draw_counts: a
+//   polled worker draws +4 in the add color and -2 in the remove color, no "—"; a worker with no
+//   counts draws "—")
+test "sidebar worker rows: a running worker shows its transcript counts; no counts show a dash" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.app.workers.update(.{ .session = "edits", .state = "running" });
+    try s.app.workers.update(.{ .session = "none", .state = "running" });
+    try s.frame();
+    _ = try s.text_box("child_0_0", "—");
+    _ = try s.text_box("child_0_1", "—");
+    const WorkerDiff = @import("WorkerDiff.zig");
+    const key: WorkerDiff.Key = .of(s.app.workers.states[0], &s.app.workers.meta[0]);
+    s.app.worker_diff.finish(.{ .id = "edits", .key = key }, .{ .added = 377, .deleted = 8 });
+    try s.frame();
+    try T.expectEqual(.diff_add, try text_color(&s, "child_0_0", "+377"));
+    try T.expectEqual(.diff_remove, try text_color(&s, "child_0_0", "-8"));
+    try T.expectError(error.TextNotFound, s.text_box("child_0_0", "—"));
+    _ = try s.text_box("child_0_1", "—");
 }
