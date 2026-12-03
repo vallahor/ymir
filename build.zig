@@ -366,6 +366,14 @@ pub fn build(b: *std.Build) void {
     backend_conformance.has_side_effects = true;
     b.step("backend_conformance", "Live probe of the installed Claude Code and agy backends")
         .dependOn(&backend_conformance.step);
+    // `zig build payload_parity -- REF_BIN ZIG_BIN FAKE_PROVIDER [OUT [CASE...]]`: the request
+    // bytes of two servers on the cases of tools/payload_cases.
+    const payload_parity = b.addRunArtifact(tool_exe(b, "payload_parity"));
+    payload_parity.setCwd(b.path("."));
+    payload_parity.addPassthruArgs();
+    payload_parity.has_side_effects = true;
+    b.step("payload_parity", "Compare the provider requests of two servers on the payload cases")
+        .dependOn(&payload_parity.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1588,6 +1596,7 @@ const TOOL_ROOTS = [_][]const u8{
     "net_ab_bench",
     "bench",
     "backend_conformance",
+    "payload_parity",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
@@ -1656,6 +1665,14 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
         });
         link_sqlite(b, &.{sqlite}, b.graph.host);
         module.addImport("sqlite", sqlite);
+    }
+    // The payload parity normalises request bodies with the server's regex engine.
+    if (std.mem.eql(u8, name, "payload_parity")) {
+        module.addImport("regex", b.createModule(.{
+            .root_source_file = b.path("server/src/regex/call.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }));
     }
     return module;
 }

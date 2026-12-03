@@ -72,6 +72,8 @@ pub const Proc = struct {
     stdout: LineReader,
     stderr_path: []const u8,
     end: ?End = null,
+    /// The write end of the child's stdin while `keep_stdin` holds it open; kill closes it.
+    stdin_fd: ?posix.fd_t = null,
 
     pub const Options = struct {
         cwd: []const u8,
@@ -79,6 +81,9 @@ pub const Proc = struct {
         stderr_path: []const u8,
         /// Text the child reads, then the end of its stdin; null: the null device.
         stdin: ?[]const u8 = null,
+        /// An empty stdin that stays open until kill, for a child that ends at the end of its
+        /// stdin (a terminal stays open the same way). Not with `stdin`.
+        keep_stdin: bool = false,
     };
 
     pub fn spawn(
@@ -95,7 +100,7 @@ pub const Proc = struct {
         const child = try std.process.spawn(io, .{
             .argv = argv,
             .cwd = .{ .path = options.cwd },
-            .stdin = if (options.stdin == null) .ignore else .pipe,
+            .stdin = if (options.stdin == null and !options.keep_stdin) .ignore else .pipe,
             .stdout = .pipe,
             .stderr = .{ .file = err_file },
             .pgid = 0,
@@ -108,6 +113,8 @@ pub const Proc = struct {
             },
             .stderr_path = options.stderr_path,
         };
+        std.debug.assert(!(options.keep_stdin and options.stdin != null));
+        if (options.keep_stdin) p.stdin_fd = child.stdin.?.handle;
         if (options.stdin) |bytes| {
             const pipe = child.stdin.?;
             defer pipe.close(io);
@@ -183,6 +190,10 @@ pub const Proc = struct {
             var status: c_int = 0;
             _ = std.c.waitpid(p.pid, &status, 0);
             p.end = .{ .signal = 9 };
+        }
+        if (p.stdin_fd) |fd| {
+            _ = std.c.close(fd);
+            p.stdin_fd = null;
         }
         if (!p.stdout.closed) {
             _ = std.c.close(p.stdout.fd);

@@ -270,8 +270,8 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 | net_measure, net_measure_test | by hand; net_ab_bench reads its rules | 2026-11-30 | moved: `tools/net_measure.zig`, with a Zig test |
 | p0_driver | docs/metrics/p0.md | 2026-11-23 | moved: `tools/p0_driver.zig` |
 | p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | delete as dead |
-| payload_anthropic_fake | payload_parity and replay_trace start it | 2026-11-27 | move to Zig, with payload_parity |
-| payload_parity | by hand (parity work) | 2026-11-30 | move to Zig |
+| payload_anthropic_fake | replay_trace starts it; payload_parity starts its Zig form | 2026-11-27 | moved: `tools/payload_anthropic_fake.zig`, run as `payload_parity --anthropic-fake`; the Lua file stays until replay_trace moves |
+| payload_parity | by hand (parity work) | 2026-11-30 | moved: `tools/payload_parity.zig` (`zig build payload_parity`); the self-test rows are Zig tests in it |
 | plugin_check | docs/plugins.md; the doc check (tools/gate/doc_check.zig) runs it on the C example | 2026-11-21 | moved: `tools/plugin_check.zig` |
 | replay_trace | by hand (parity work) | 2026-11-30 | move to Zig |
 

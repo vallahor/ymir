@@ -15,7 +15,7 @@
 -- /opt/homebrew/bin on PATH, YMIR_FFF_LIB from the caller, no TMPDIR (test.sh of the bench
 -- repository refuses one outside /tmp and makes its own). The clone is deleted after each replay.
 -- FAKE_PROVIDER is not used: the chat fake answers by rules, not by the order of the requests; it
--- stays in the argument list of tools/payload_parity.lua. No replay starts while
+-- stays in the argument list of tools/payload_parity.zig. No replay starts while
 -- /Users/vallahor/projects/ymir/.ymir/local/runs/bench-active exists.
 --
 -- Per call K and arm: the tool result text that the arm sends in the request after call K (the text
@@ -23,7 +23,7 @@
 -- types of the wire events that name the call, and the call_stats row of that request
 -- (YMIR_RUN_STATS: tool_ms, after_ms, post_ms, ymir_ms). Per replay: the wall from turn/start to
 -- turn.completed and the load (uptime) at the start. Texts are compared after the normalisation of
--- tools/payload_parity.lua (the arm folder, the session id, ids, dates, ports, elapsed times
+-- tools/payload_parity.zig (the arm folder, the session id, ids, dates, ports, elapsed times
 -- "[exit 0 · 21 ms]", the arm's notice nonces) and these masks of the replay route only:
 --   clock times "at 10:22:33" -> "at <TIME>", "<DATE>T10:22:33.000Z" -> "<DATE>T<TIME>"; a file
 --              position stays: "src/a.zig:12:34" and "a.c(583:12)" are not clock times
@@ -146,7 +146,7 @@ local function load_session(path)
   return {turn = turn, answers = answers, recorded = recorded, scripts = scripts, users = users}
 end
 
--- The notice nonces of one arm (see notice_nonces in tools/payload_parity.lua).
+-- The notice nonces of one arm (see notice_nonces in tools/payload_parity.zig).
 local function notice_nonces(bodies)
   local list, seen = {}, {}
   local intro = '%[ymir #(' .. string.rep('[0-9a-f]', 8)
@@ -193,7 +193,7 @@ local function sort_nav_runs(s)
   return table.concat(lines, '\n')
 end
 
--- The normalisation of tools/payload_parity.lua, then the masks of the replay route (see the head
+-- The normalisation of tools/payload_parity.zig, then the masks of the replay route (see the head
 -- comment).
 local function normalise(text, literals)
   local s = text
