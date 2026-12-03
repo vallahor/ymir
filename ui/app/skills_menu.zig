@@ -12,6 +12,8 @@ const palette_file = @import("palette.zig");
 const sidebar = @import("sidebar.zig");
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const Error = ymui.context.Error || std.mem.Allocator.Error;
 const Palette = palette_file.Palette;
 const assert = std.debug.assert;
@@ -494,15 +496,11 @@ fn fit_width(
 
 /// The line between the loaded skills and "Available skills", inset from the rows' ends.
 fn separator(ctx: *Context) Error!void {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "skills_separator",
-        .width = .grow,
-        .height = .{ .fixed = scaled(ctx, SEPARATOR_HEIGHT) },
-        .padding_x = .sm,
-        .padding_top = .sm,
-    });
+    var tree = elements.open(ctx);
+    const box = try tree.begin_free(ctx, div().at(@src()).flex_col().tag("skills_separator")
+        .w(.grow).h(.{ .fixed = scaled(ctx, SEPARATOR_HEIGHT) }).px(.sm).pt(.sm));
     try ymui.components.Rule.put_h(ctx, @src(), @max(1, @round(scaled(ctx, 1))));
-    ymui.column_end(ctx);
+    box.end(ctx);
 }
 
 /// "Available skills (N)" with the chevron of its submenu at the right end: a list row of
