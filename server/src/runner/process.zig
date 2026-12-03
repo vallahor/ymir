@@ -371,6 +371,9 @@ fn worker_focus(
     if (run_row.resume_task and run_row.resume_text.len > 0) {
         try state.brief(run_row.resume_text);
         try state.set_anchor(try Focus.anchor_of(arena, run_row.resume_text, null));
+    } else if (run_row.anchor.len > 0) {
+        // The anchor the start named (a risk review) replaces the one of its task.
+        try state.set_anchor(try Focus.anchor_of(arena, run_row.anchor, null));
     } else {
         try state.set_anchor(
             try Focus.anchor_of(arena, run_row.task, try step_anchor(arena, planner_db, run_row)),
@@ -379,7 +382,8 @@ fn worker_focus(
     return state;
 }
 
-/// The plan step of a run as an anchor; null: no step, or its plan cannot be read.
+/// The plan step of a run as an anchor; null: no step, a start that reviews a run (`of`), or
+/// its plan cannot be read.
 fn step_anchor(
     arena: std.mem.Allocator,
     planner_db: ?planner.Db,
@@ -387,6 +391,7 @@ fn step_anchor(
 ) std.mem.Allocator.Error!?Focus.StepAnchor {
     const db = planner_db orelse return null;
     if (run_row.plan == 0 or run_row.step == 0) return null;
+    if (run_row.of.len > 0) return null;
     const plan = (planner.load(db, arena, run_row.plan) catch |err| switch (err) {
         error.OutOfMemory => |oom| return oom,
         else => |other| {
@@ -7963,6 +7968,70 @@ test "runner process: a worker's focus anchor is its task's first line, after a 
         Focus.Role.off,
         focus_role_of(@as(WorkerRun, .{ .id = "yw_2", .agent = .consultant }).agent),
     );
+}
+
+// no reference test: git grep -n anchor a0301b53d -- 'src/*_test.odin' has no review row;
+// the rule: src/agent_core/workers.odin:643 (the step anchor only for a start with no `of`).
+test "runner process: a plan step is the focus anchor, except for a start that reviews a run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const steps = [_]planner.StepIn{.{ .title = "Parse" }};
+    const planner_db = rig.coordination.planner_db;
+    const made = try planner.create(planner_db, rig.root, "s_1", "p", "", &steps, 1);
+    try testing.expectEqual(@as(i64, 1), made.ok);
+    var stepped = try worker_focus(testing.allocator, arena, .{
+        .id = "yw_2",
+        .task = "Do the step.",
+        .plan = 1,
+        .step = 1,
+    }, planner_db, 0);
+    defer stepped.deinit();
+    try testing.expectEqualStrings("Plan P1 step 1: Parse", stepped.anchor);
+    var review = try worker_focus(testing.allocator, arena, .{
+        .id = "yw_3",
+        .agent = .reviewer,
+        .task = "Review yw_2.",
+        .of = "yw_2",
+        .plan = 1,
+        .step = 1,
+    }, planner_db, 0);
+    defer review.deinit();
+    try testing.expectEqualStrings("Review yw_2.", review.anchor);
+}
+
+// no reference test: git grep -n anchor a0301b53d -- 'src/*_test.odin' has no YMIR_ANCHOR
+// row of a reviewer; the runner reads it at src/agent_core/focus.odin:474 (trim, clip 300).
+test "runner process: a run row's anchor is the focus anchor, clipped at a character" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var named = try worker_focus(testing.allocator, arena, .{
+        .id = "yw_r",
+        .agent = .reviewer,
+        .task = "Risk review of worker yw_c's change: an independent review.",
+        .anchor = " Risk review of yw_c: security: src/policy.zig ",
+    }, null, 0);
+    defer named.deinit();
+    try testing.expectEqualStrings("Risk review of yw_c: security: src/policy.zig", named.anchor);
+    // 151 two-byte characters: the clip keeps 150 of them (300 bytes).
+    const long = try arena.alloc(u8, 302);
+    for (0..151) |i| @memcpy(long[i * 2 ..][0..2], "é");
+    var clipped = try worker_focus(
+        testing.allocator,
+        arena,
+        .{ .id = "yw_r", .task = "x", .anchor = long },
+        null,
+        0,
+    );
+    defer clipped.deinit();
+    try testing.expectEqualStrings(long[0..300], clipped.anchor);
 }
 
 test "runner process: a worker's first prompt carries the start evidence; its first search gets no second block" {
