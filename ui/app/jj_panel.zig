@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
 const elements = ymui.elements;
 const div = elements.div;
+const kit = ymui.components;
 const Icon = ymui.command.Icon;
 const ColorToken = ymui.command.ColorToken;
 const assert = std.debug.assert;
@@ -593,22 +594,13 @@ pub const State = struct {
 
     /// Draws the jj Bookmarks tab body (`src/gui/app_git_tabs.odin:1103-1235`).
     pub fn draw_bookmarks_tab(self: *State, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_bookmarks_tab",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new().at(@src())
+            .tag("jj_bookmarks_tab"));
+        defer tab.end(ctx);
 
         {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .gap = .xs,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
 
             var buf: ymui.text_input.TextBuffer = .{
                 .bytes = &self.new_bookmark_bytes,
@@ -647,12 +639,10 @@ pub const State = struct {
 
         for (self.bookmarks.items, 0..) |bm, idx| {
             const is_open = std.mem.eql(u8, self.open_bookmark(), bm.name);
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .width = .grow,
-                .gap = .xs,
-            });
-            defer ymui.column_end(ctx);
+            const entry_id = try ctx.make_id(@src(), .{ .number = idx });
+            const entry = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+                .with_id(entry_id));
+            defer entry.end(ctx);
 
             if (try ymui.buttons.button(ctx, @src(), bm.name, .{
                 .key = .{ .number = idx },
@@ -666,12 +656,9 @@ pub const State = struct {
             }
 
             if (is_open) {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .width = .grow,
-                    .padding_x = .sm,
-                    .gap = .xs,
-                });
-                defer ymui.row_end(ctx);
+                const actions = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                    .at(@src()));
+                defer actions.end(ctx);
 
                 if (try ymui.buttons.button(ctx, @src(), Strings.new_on, .{
                     .key = .{ .number = idx * 3 },
