@@ -217,6 +217,7 @@ test "ymui number_input: a bad text is invalid until it is fixed or Escape resto
     try std.testing.expectApproxEqAbs(5, value, tolerance);
 }
 
+// no reference test: `git grep -il number_input a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui number_input: the step keys in the field" {
     var value: f64 = 5;
     var changed = false;
@@ -242,6 +243,7 @@ test "ymui number_input: the step keys in the field" {
     try std.testing.expect(probe.has("\"0\""));
 }
 
+// no reference test: `git grep -il number_input a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui number_input: decimals format the value" {
     var value: f64 = 0.25;
     var changed = false;
@@ -263,6 +265,7 @@ test "ymui number_input: decimals format the value" {
     try std.testing.expect(probe.has("\"0.85\""));
 }
 
+// no reference test: `git grep -il number_input a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui number_input: a disabled input takes no events and no tab stop" {
     var value: f64 = 5;
     var changed = false;
@@ -325,6 +328,7 @@ fn parse_ratio(text: []const u8) ?f64 {
     return std.fmt.parseFloat(f64, number) catch null;
 }
 
+// no reference test: `git grep -il number_input a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui wave8 number_input: policy sets button and key steps, and a codec round trips" {
     var value: f64 = 8;
     var changed = false;

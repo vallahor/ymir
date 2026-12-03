@@ -3000,6 +3000,7 @@ test "diff view: only the revealed file pulses until its deadline" {
     try std.testing.expectEqual(null, ctx.wake_at_ms);
 }
 
+// reference: src/gui/app_diff_test.odin:134
 test "diff view: compact counts" {
     var buffer: [COUNT_BYTES_MAX]u8 = undefined;
     try std.testing.expectEqualStrings("999", DiffStat.compact_count(&buffer, 999));

@@ -177,6 +177,7 @@ test "ymui slider: every key of a continuous slider" {
     }
 }
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui slider: keys snap to the step and clamp" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();
@@ -223,6 +224,7 @@ test "ymui slider: the focus ring shows after Tab only" {
     try std.testing.expect(probe.has("border 72,2 16x16 color=focus"));
 }
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui slider: a disabled slider takes no events and no tab stop" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();
@@ -256,6 +258,7 @@ const Whole = struct {
     }
 };
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui slider_int: steps, keys and the pointer" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();
@@ -352,6 +355,7 @@ test "ymui range_slider: a press moves the nearer thumb and a drag stops at the 
     try std.testing.expect(!probe.has("color=focus"));
 }
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui range_slider: a disabled range takes no events and no tab stop" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();
@@ -372,6 +376,7 @@ test "ymui range_slider: a disabled range takes no events and no tab stop" {
     try std.testing.expectApproxEqAbs(0.75, high, tolerance);
 }
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui wave8 slider: a vertical log slider follows height and multiplicative keys" {
     for ([_]Metrics{ .cells(40, 17), pixels }) |frame_metrics| {
         var probe: Probe = try .init(frame_metrics);

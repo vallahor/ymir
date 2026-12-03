@@ -62,6 +62,7 @@ const Screen = struct {
     }
 };
 
+// no reference test: `git grep -n -i "to prompt" a0301b53d -- 'src/*_test.odin'` finds none.
 test "diff selection: Add to prompt puts the exact selected lines in the draft" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
