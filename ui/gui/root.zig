@@ -7,6 +7,7 @@ const std = @import("std");
 
 pub const font = @import("font.zig");
 pub const paint = @import("paint.zig");
+pub const measure_cache = @import("measure_cache.zig");
 pub const ImageStore = @import("image_store.zig");
 pub const input = @import("input.zig");
 pub const window = @import("window.zig");
@@ -37,6 +38,7 @@ test {
     _ = @import("damage.zig");
     _ = @import("replay.zig");
     _ = @import("paint_test.zig");
+    _ = @import("measure_cache_test.zig");
     _ = @import("input_test.zig");
     _ = @import("font_test.zig");
     _ = @import("system_font_test.zig");

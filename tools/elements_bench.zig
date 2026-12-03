@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const bench_options = @import("bench_options");
+const gui = if (bench_options.has_gui) @import("gui") else struct {};
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
@@ -113,7 +115,198 @@ const Chips = struct {
 
 /// `build` is the element API without the lowering into the frame; `empty` is a frame with no
 /// element, the cost that both APIs share.
-const Api = enum { old, new, build, empty };
+const Api = enum { old, new, build, empty, text_measure, text_paint };
+
+const LINE_BYTES_MAX = 128;
+
+const TextFixture = if (bench_options.has_gui) struct {
+    fonts: gui.font.Fonts,
+    atlas: gui.font.Atlas,
+    scale: gui.paint.Scale,
+    measure_state: gui.paint.MeasureState,
+    measure_cache: gui.measure_cache.Cache = .{},
+    placed_runs: gui.paint.PlacedRunCache,
+    lines: [ROWS_MAX][]const u8,
+    line_buffers: [ROWS_MAX][LINE_BYTES_MAX]u8,
+    line_roles: [ROWS_MAX]ymui.metrics.LabelType,
+    count: u32,
+    shaped_runs: u64 = 0,
+    painted_images: u64 = 0,
+    paint_frame_index: u32 = 0,
+    paint_ctx: *Context,
+    paint_frame: ymui.Frame = undefined,
+    paint_ready: bool = false,
+
+    const NullBackend = struct {
+        images: u64 = 0,
+        fills: u64 = 0,
+        pub const Error = error{};
+        pub fn fill(
+            b: *NullBackend,
+            _: gui.paint.PixelRect,
+            _: ymui.command.Rgba,
+        ) NullBackend.Error!void {
+            b.fills += 1;
+        }
+        pub fn clip(_: *NullBackend, _: ?gui.paint.PixelRect) NullBackend.Error!void {}
+        pub fn upload(
+            _: *NullBackend,
+            _: *const gui.font.Atlas,
+            _: gui.font.Area,
+        ) NullBackend.Error!void {}
+        pub fn image(
+            b: *NullBackend,
+            _: gui.font.Area,
+            _: gui.paint.PixelRect,
+            _: ymui.command.Rgba,
+        ) NullBackend.Error!void {
+            b.images += 1;
+        }
+        pub fn flush(_: *NullBackend) NullBackend.Error!void {}
+    };
+
+    const Measurer = struct {
+        fonts: *const gui.font.Fonts,
+        scale: gui.paint.Scale,
+        pub fn measure_text(
+            m: *Measurer,
+            role: ymui.metrics.TextRole,
+            text: []const u8,
+        ) ymui.metrics.Size {
+            return m.measure_label(.{ .role = role }, text);
+        }
+        pub fn measure_label(
+            m: *Measurer,
+            kind: ymui.metrics.LabelType,
+            text: []const u8,
+        ) ymui.metrics.Size {
+            return gui.paint.measure_label(m.fonts, kind, text, m.scale);
+        }
+        pub fn measure_generation(_: *const Measurer) u32 {
+            return 0;
+        }
+    };
+
+    fn init(allocator: std.mem.Allocator, chips: *const Chips) !*TextFixture {
+        const tf = try allocator.create(TextFixture);
+        errdefer allocator.destroy(tf);
+        tf.fonts = try gui.font.Fonts.init();
+        errdefer tf.fonts.deinit();
+        tf.atlas = try gui.font.Atlas.init(allocator);
+        errdefer tf.atlas.deinit(allocator);
+        tf.placed_runs = try gui.paint.PlacedRunCache.init(allocator);
+        errdefer tf.placed_runs.deinit(allocator);
+        tf.paint_ctx = try Context.create(allocator, .{});
+        errdefer tf.paint_ctx.destroy(allocator);
+        tf.scale = .{
+            .logical = .{ .width = 1280, .height = 20_000 },
+            .density = 2,
+            .ui = 1,
+        };
+        tf.measure_state = .of(&tf.fonts, tf.scale);
+        tf.measure_cache = .{};
+        tf.count = chips.count;
+        tf.shaped_runs = 0;
+        tf.painted_images = 0;
+        tf.paint_frame_index = 0;
+        tf.paint_ready = false;
+        const roles = [_]ymui.metrics.LabelType{
+            .{ .role = .ui },
+            .{ .role = .mono },
+            .{ .role = .small },
+            .{ .role = .medium },
+        };
+        for (0..chips.count) |i| {
+            tf.lines[i] = try std.fmt.bufPrint(
+                &tf.line_buffers[i],
+                "Wrapped line {d}: check parser diagnostics and layout metrics for panel row {d}",
+                .{ i, i % 17 },
+            );
+            tf.line_roles[i] = roles[i % roles.len];
+        }
+        try tf.build_paint_frame(chips);
+        return tf;
+    }
+
+    fn deinit(tf: *TextFixture, allocator: std.mem.Allocator) void {
+        tf.paint_ctx.destroy(allocator);
+        tf.placed_runs.deinit(allocator);
+        tf.atlas.deinit(allocator);
+        tf.fonts.deinit();
+        allocator.destroy(tf);
+    }
+
+    fn build_paint_frame(tf: *TextFixture, chips: *const Chips) !void {
+        const no_input: ymui.EventList = .empty;
+        var measurer: Measurer = .{ .fonts = &tf.fonts, .scale = tf.scale };
+        try ymui.context.begin(tf.paint_ctx, .{
+            .metrics = ymui.Metrics.pixels(tf.scale.logical, tf.scale.ui)
+                .with_density(tf.scale.density),
+            .events = &no_input,
+            .support_hover = true,
+            .measure = .of(&measurer),
+        });
+        _ = try ymui.column_begin(tf.paint_ctx, @src(), .{ .gap = .xs });
+        for (0..tf.count) |i| {
+            _ = try ymui.label(tf.paint_ctx, @src(), chips.labels[i], .{ .role = .small });
+            _ = try ymui.label(tf.paint_ctx, @src(), tf.lines[i], .{ .role = tf.line_roles[i].role });
+        }
+        ymui.column_end(tf.paint_ctx);
+        tf.paint_frame = try ymui.context.end(tf.paint_ctx);
+        tf.paint_ready = true;
+    }
+
+    noinline fn run_measure(tf: *TextFixture, chips: *const Chips) void {
+        var total_width: f32 = 0;
+        for (0..tf.count) |i| {
+            const chip = tf.measure_cache.measure(
+                &tf.measure_state,
+                &tf.fonts,
+                .{ .role = .small },
+                chips.labels[i],
+                tf.scale,
+            );
+            const line = tf.measure_cache.measure(
+                &tf.measure_state,
+                &tf.fonts,
+                tf.line_roles[i],
+                tf.lines[i],
+                tf.scale,
+            );
+            tf.shaped_runs += @intFromBool(chip.outcome != .hit);
+            tf.shaped_runs += @intFromBool(line.outcome != .hit);
+            total_width += chip.size.width + line.size.width;
+        }
+        std.mem.doNotOptimizeAway(total_width);
+    }
+
+    noinline fn run_paint(tf: *TextFixture) !void {
+        // Alternate hover color every frame so color changes while font + bytes stay constant.
+        const hover = (tf.paint_frame_index & 1) != 0;
+        tf.paint_frame_index +%= 1;
+        const color: ymui.command.Rgba = if (hover)
+            .{ .r = 255, .g = 210, .b = 120, .a = 255 }
+        else
+            .{ .r = 220, .g = 220, .b = 225, .a = 255 };
+        for (@constCast(tf.paint_frame.commands)) |*cmd| {
+            if (cmd.kind == .text) cmd.kind.text.color = color;
+        }
+        var backend: NullBackend = .{};
+        try gui.paint.paint(&tf.paint_frame, &backend, .{
+            .fonts = &tf.fonts,
+            .atlas = &tf.atlas,
+            .placed_runs = &tf.placed_runs,
+        }, tf.scale, .{});
+        tf.placed_runs.finish_frame();
+        tf.painted_images += backend.images;
+        std.mem.doNotOptimizeAway(backend.images);
+    }
+} else struct {
+    fn init(_: std.mem.Allocator, _: *const Chips) !*TextFixture {
+        unreachable;
+    }
+    fn deinit(_: *TextFixture, _: std.mem.Allocator) void {}
+};
 
 fn frame(ctx: *Context, recorder: *ymui.testing.Testing, chips: *Chips, api: Api) !void {
     const no_input: ymui.EventList = .empty;
@@ -128,6 +321,7 @@ fn frame(ctx: *Context, recorder: *ymui.testing.Testing, chips: *Chips, api: Api
         .new => elements.mount(ctx, Chips, chips, Chips.render),
         .build => elements.mount(ctx, Chips, chips, Chips.render_build),
         .empty => {},
+        .text_measure, .text_paint => unreachable,
     };
     built catch |err| {
         ymui.context.cancel(ctx);
@@ -142,6 +336,7 @@ const Arm = struct {
     counting: Counting,
     ctx: *Context,
     recorder: ymui.testing.Testing,
+    text: ?*TextFixture = null,
     /// The fastest batch, in ns per frame.
     best_ns: u64 = std.math.maxInt(u64),
     total_ns: u64 = 0,
@@ -149,10 +344,18 @@ const Arm = struct {
     allocations_before: u64 = 0,
 };
 
+fn run_one(arm: *Arm, chips: *Chips) !void {
+    switch (arm.api) {
+        .text_measure => if (bench_options.has_gui) arm.text.?.run_measure(chips),
+        .text_paint => if (bench_options.has_gui) try arm.text.?.run_paint(),
+        else => try frame(arm.ctx, &arm.recorder, chips, arm.api),
+    }
+}
+
 /// Times `batch` frames of `arm`.
 fn run_batch(io: std.Io, arm: *Arm, chips: *Chips, batch: u32) !void {
     const start = std.Io.Timestamp.now(io, .awake);
-    for (0..batch) |_| try frame(arm.ctx, &arm.recorder, chips, arm.api);
+    for (0..batch) |_| try run_one(arm, chips);
     const elapsed: u64 = @intCast(start.untilNow(io, .awake).toNanoseconds());
     arm.best_ns = @min(arm.best_ns, elapsed / batch);
     arm.total_ns += elapsed;
@@ -182,11 +385,13 @@ pub fn main(init: std.process.Init) !u8 {
     var arms: [apis.len]Arm = undefined;
     var arm_count: u32 = 0;
     defer for (arms[0..arm_count]) |*arm| {
+        if (arm.text) |tf| tf.deinit(arm.counting.allocator());
         arm.recorder.deinit();
         arm.ctx.destroy(arm.counting.allocator());
     };
     for (apis) |api| {
         if (only != null and only != api) continue;
+        if (!bench_options.has_gui and (api == .text_measure or api == .text_paint)) continue;
         const arm = &arms[arm_count];
         arm.* = .{
             .api = api,
@@ -199,9 +404,16 @@ pub fn main(init: std.process.Init) !u8 {
             .width = 1280,
             .height = 20_000,
         }, 2));
+        if (bench_options.has_gui and (api == .text_measure or api == .text_paint)) {
+            arm.text = try TextFixture.init(arm.counting.allocator(), chips);
+        }
         arm_count += 1;
         // The first frames fill the id tables and the state store.
-        for (0..4) |_| try frame(arm.ctx, &arm.recorder, chips, api);
+        for (0..4) |_| try run_one(arm, chips);
+        if (bench_options.has_gui) if (arm.text) |tf| {
+            tf.shaped_runs = 0;
+            tf.painted_images = 0;
+        };
         arm.allocations_before = arm.counting.allocations;
     }
     // The APIs take turns batch by batch in this one process, so a slow spell of the machine
@@ -215,15 +427,37 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout.interface;
     try out.print("{d} rows, {d} batches of {d} frames, interleaved\n", .{ rows, BATCHES, batch });
     for (arms[0..arm_count]) |*arm| {
-        try out.print("{t}: {d} ids, best {d} ns/frame, mean {d} ns/frame, " ++
-            "{d} allocations in {d} frames\n", .{
-            arm.api,
-            arm.ctx.ids.count(),
-            arm.best_ns,
-            arm.total_ns / arm.timed_frames,
-            arm.counting.allocations - arm.allocations_before,
-            arm.timed_frames,
-        });
+        if (bench_options.has_gui and arm.api == .text_measure) {
+            try out.print("{t}: {d} shaped_runs, best {d} ns/frame, mean {d} ns/frame, " ++
+                "{d} allocations in {d} frames\n", .{
+                arm.api,
+                arm.text.?.shaped_runs,
+                arm.best_ns,
+                arm.total_ns / arm.timed_frames,
+                arm.counting.allocations - arm.allocations_before,
+                arm.timed_frames,
+            });
+        } else if (bench_options.has_gui and arm.api == .text_paint) {
+            try out.print("{t}: {d} images/frame, best {d} ns/frame, mean {d} ns/frame, " ++
+                "{d} allocations in {d} frames\n", .{
+                arm.api,
+                arm.text.?.painted_images / arm.timed_frames,
+                arm.best_ns,
+                arm.total_ns / arm.timed_frames,
+                arm.counting.allocations - arm.allocations_before,
+                arm.timed_frames,
+            });
+        } else {
+            try out.print("{t}: {d} ids, best {d} ns/frame, mean {d} ns/frame, " ++
+                "{d} allocations in {d} frames\n", .{
+                arm.api,
+                arm.ctx.ids.count(),
+                arm.best_ns,
+                arm.total_ns / arm.timed_frames,
+                arm.counting.allocations - arm.allocations_before,
+                arm.timed_frames,
+            });
+        }
     }
     try out.flush();
     return 0;

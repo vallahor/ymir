@@ -1883,3 +1883,103 @@ test "gui paint: a drawn missing-glyph box counts when the resources take the co
     try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED);
     try std.testing.expectEqual(1, boxes);
 }
+
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "gui paint: placed run cache hits across color changes and evicts after one unused frame" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var cache: paint.PlacedRunCache = try .init(gpa);
+    defer cache.deinit(gpa);
+
+    const text = "Hover label 42";
+    const sized = fixture.fonts.label_font(.{ .role = .ui }, 1, 2);
+
+    // Frame 0: miss, then hit in current frame.
+    const first = cache.get_or_shape(&fixture.fonts, sized, text).?;
+    try std.testing.expectEqual(.miss, first.outcome);
+    const second = cache.get_or_shape(&fixture.fonts, sized, text).?;
+    try std.testing.expectEqual(.hit_current, second.outcome);
+    cache.finish_frame();
+
+    // Frame 1: promoted from previous frame.
+    const third = cache.get_or_shape(&fixture.fonts, sized, text).?;
+    try std.testing.expectEqual(.hit_previous, third.outcome);
+    cache.finish_frame();
+
+    // Frame 2: still present because frame 1 promoted it.
+    const fourth = cache.get_or_shape(&fixture.fonts, sized, text).?;
+    try std.testing.expectEqual(.hit_previous, fourth.outcome);
+    cache.finish_frame();
+
+    // Frame 3: unused; finish_frame drops it from previous.
+    cache.finish_frame();
+
+    // Frame 4: evicted -> miss again.
+    const fifth = cache.get_or_shape(&fixture.fonts, sized, text).?;
+    try std.testing.expectEqual(.miss, fifth.outcome);
+}
+
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "gui paint: placed run cache output is byte-equal to uncached across colors, clips and bypass" {
+    var fixture_uncached: Fixture = try .init();
+    defer fixture_uncached.deinit();
+    var fixture_cached: Fixture = try .init();
+    defer fixture_cached.deinit();
+    var cache: paint.PlacedRunCache = try .init(gpa);
+    defer cache.deinit(gpa);
+
+    const short_text = "Skills (0) AV Wi";
+    const long_len = paint.PlacedRunCache.RUN_BYTES_MAX + 12;
+    var full_buf: [short_text.len + 1 + long_len]u8 = undefined;
+    @memcpy(full_buf[0..short_text.len], short_text);
+    full_buf[short_text.len] = 0;
+    @memset(full_buf[short_text.len + 1 ..], 'x');
+    const full_text: []const u8 = &full_buf;
+    const short_len = short_text.len;
+    const long_start = short_len + 1;
+    var commands = [_]Command{
+        .{
+            .box = .{ .x = 0, .y = 0, .width = 80, .height = 200 },
+            .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
+        },
+        .{
+            .box = .{ .x = 4, .y = 8, .width = 120, .height = 22 },
+            .data = @fromBackingInt(0),
+            .kind = .{ .text = .{
+                .text = .{ .start = 0, .len = short_len },
+                .color = WHITE,
+            } },
+        },
+        .{
+            .box = .{ .x = 4, .y = 40, .width = 120, .height = 22 },
+            .data = @fromBackingInt(1),
+            .kind = .{ .text = .{
+                .text = .{ .start = long_start, .len = long_len },
+                .color = WHITE,
+            } },
+        },
+        .{ .box = .{}, .kind = .scissor_end },
+    };
+    const data = [_]ymui.command.UserData{ .{ .role = .ui }, .{ .role = .mono } };
+    const colors = [_]Rgba{ WHITE, RED, .{ .r = 40, .g = 200, .b = 120, .a = 255 } };
+    for (colors) |color| {
+        commands[1].kind.text.color = color;
+        commands[2].kind.text.color = color;
+        const frame: Frame = .{
+            .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+            .commands = &commands,
+            .data = &data,
+            .text = full_text,
+        };
+        var rec_uncached: Recorder = .init();
+        defer rec_uncached.deinit();
+        var rec_cached: Recorder = .init();
+        defer rec_cached.deinit();
+        var res_cached = fixture_cached.resources();
+        res_cached.placed_runs = &cache;
+        try paint.paint(&frame, &rec_uncached, fixture_uncached.resources(), scale_of(2), RED);
+        try paint.paint(&frame, &rec_cached, res_cached, scale_of(2), RED);
+        cache.finish_frame();
+        try std.testing.expectEqualStrings(rec_uncached.written(), rec_cached.written());
+    }
+}
