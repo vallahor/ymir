@@ -8815,6 +8815,7 @@ test "runner process: first request gets receiver git; resumed request gets the 
     defer gpa.free(output);
     const tool = worker_wire.last_tool(arena, output) orelse return error.MissingTool;
     try testing.expectEqualStrings("bash", tool.name);
+    try testing.expectEqualStrings("printf '  first\\nlast line  \\n'; sleep 25", tool.call);
     try testing.expectEqualStrings("  first\nlast line  \n", tool.output);
     first.kill(io);
 

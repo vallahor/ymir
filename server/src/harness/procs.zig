@@ -838,6 +838,8 @@ const Slot = struct {
     cancel: outcome.Stop = .none,
     completion: enum { open, sampling, committed } = .open,
     command: std.ArrayList(u8) = .empty,
+    /// Byte offset in `command` where the caller's command starts, after `status_export`.
+    command_start: usize = 0,
     timeout_ns: u64 = 0,
     // The thread's side.
     child: Child = undefined,
@@ -1467,8 +1469,10 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     const index = chosen orelse return error.Busy;
     const slot = &procs.slots[index];
     slot.command.clearRetainingCapacity();
+    slot.command_start = 0;
     try slot.command.appendSlice(procs.gpa, request.status_export);
     try slot.command.appendSlice(procs.gpa, request.command);
+    slot.command_start = request.status_export.len;
     if (!request.tracked_test) procs.external_epoch += 1;
     procs.warm_profile = request.profile;
     procs.warm_plain = plain;
@@ -1876,7 +1880,8 @@ pub fn job_number(procs: *Procs, id: SlotId) u32 {
 pub const CommandTail = struct { output: []const u8, command: []const u8, bytes: u64 };
 
 /// Copies the end of the output of a live foreground command to `buffer` and the start of
-/// its command to `command_buffer`. Null means no foreground command is running.
+/// its caller command (without `status_export`) to `command_buffer`. Null means no foreground
+/// command is running.
 pub fn command_tail(procs: *Procs, buffer: []u8, command_buffer: []u8) ?CommandTail {
     assert(procs.worker_output);
     assert(buffer.len <= TAIL_MAX);
@@ -1890,8 +1895,10 @@ pub fn command_tail(procs: *Procs, buffer: []u8, command_buffer: []u8) ?CommandT
         while (first < tail.len and tail[first] & 0xc0 == 0x80) first += 1;
         const kept = tail[first..];
         @memcpy(buffer[0..kept.len], kept);
+        assert(slot.command_start <= slot.command.items.len);
+        const model_command = slot.command.items[slot.command_start..];
         // A cut character is dropped by the snapshot's short form (`wire.short_call`).
-        const command = slot.command.items[0..@min(slot.command.items.len, command_buffer.len)];
+        const command = model_command[0..@min(model_command.len, command_buffer.len)];
         @memcpy(command_buffer[0..command.len], command);
         return .{
             .output = buffer[0..kept.len],
