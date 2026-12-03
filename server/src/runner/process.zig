@@ -371,6 +371,9 @@ fn worker_focus(
     if (run_row.resume_task and run_row.resume_text.len > 0) {
         try state.brief(run_row.resume_text);
         try state.set_anchor(try Focus.anchor_of(arena, run_row.resume_text, null));
+    } else if (run_row.anchor.len > 0) {
+        // The anchor the start named (a risk review) replaces the one of its task.
+        try state.set_anchor(try Focus.anchor_of(arena, run_row.anchor, null));
     } else {
         try state.set_anchor(
             try Focus.anchor_of(arena, run_row.task, try step_anchor(arena, planner_db, run_row)),
@@ -7962,6 +7965,35 @@ test "runner process: a worker's focus anchor is its task's first line, after a 
         Focus.Role.off,
         focus_role_of(@as(WorkerRun, .{ .id = "yw_2", .agent = .consultant }).agent),
     );
+}
+
+// no reference test: git grep -n anchor a0301b53d -- 'src/*_test.odin' has no YMIR_ANCHOR
+// row of a reviewer; the runner reads it at src/agent_core/focus.odin:474 (trim, clip 300).
+test "runner process: a run row's anchor is the focus anchor, clipped at a character" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var named = try worker_focus(testing.allocator, arena, .{
+        .id = "yw_r",
+        .agent = .reviewer,
+        .task = "Risk review of worker yw_c's change: an independent review.",
+        .anchor = " Risk review of yw_c: security: src/policy.zig ",
+    }, null, 0);
+    defer named.deinit();
+    try testing.expectEqualStrings("Risk review of yw_c: security: src/policy.zig", named.anchor);
+    // 151 two-byte characters: the clip keeps 150 of them (300 bytes).
+    const long = try arena.alloc(u8, 302);
+    for (0..151) |i| @memcpy(long[i * 2 ..][0..2], "é");
+    var clipped = try worker_focus(
+        testing.allocator,
+        arena,
+        .{ .id = "yw_r", .task = "x", .anchor = long },
+        null,
+        0,
+    );
+    defer clipped.deinit();
+    try testing.expectEqualStrings(long[0..300], clipped.anchor);
 }
 
 test "runner process: a worker's first prompt carries the start evidence; its first search gets no second block" {
