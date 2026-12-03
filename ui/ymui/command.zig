@@ -296,6 +296,8 @@ pub const Icon = enum(u8) {
     container,
     download,
     image,
+    /// reference: src/ui/icons.odin:82 (Brain: a thinking row)
+    brain,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -391,6 +393,7 @@ pub const Icon = enum(u8) {
             .container => "▣",
             .download => "↓",
             .image => "▣",
+            .brain => "◎",
             .none => "",
             .close => "×",
             .menu => "≡",
