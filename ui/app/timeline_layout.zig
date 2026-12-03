@@ -631,31 +631,16 @@ pub fn filter_shown_images(
 pub fn draw_user_images(ctx: *Context, shown_srcs: []const []const u8) Error!f32 {
     if (shown_srcs.len == 0) return 0;
     const row_h = ctx.metrics.line * 4;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "user_images",
-        .width = .grow,
-        .height = .{ .fixed = row_h },
-        .gap = .sm,
-    });
-    defer ymui.row_end(ctx);
-    try ymui.spacer(ctx, @src(), .none);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = try tree.begin(ctx, div().at(@src()).tag("user_images").w(.grow)
+        .h(.{ .fixed = row_h }).gap(.sm).child(div().size_full()));
+    defer row.end(ctx);
     for (shown_srcs, 0..) |src, i| {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .key = .{ .number = i },
-            .tag = "user_image_tile",
-            .width = .{ .fixed = row_h },
-            .height = .{ .fixed = row_h },
-            .fill = .surface,
-            .border = .thin,
-            .border_color = .border,
-            .radius = .card,
-        });
-        _ = try ymui.label(ctx, @src(), src, .{
-            .role = .small,
-            .color = .faint,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        try row.lower(ctx, div().at(@src()).key(i).tag("user_image_tile")
+            .w(.{ .fixed = row_h }).h(.{ .fixed = row_h }).bg(.surface).border(.thin)
+            .border_color(.border).rounded(.card)
+            .child(kit.Label.small(src).text_color(.faint).whitespace_nowrap()));
     }
     return row_h;
 }
