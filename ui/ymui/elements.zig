@@ -1354,15 +1354,21 @@ pub const Tree = struct {
     closes: u8 = 0,
 
     pub fn lower(tree: *Tree, ctx: *Context, root: Element) Error!void {
+        _ = try tree.lower_id(ctx, root);
+    }
+
+    /// `lower`, and the id of the root (for `Context.align_icon_to_capital` and the like).
+    pub fn lower_id(tree: *Tree, ctx: *Context, root: Element) Error!Id {
         const window = window_now();
         if (window.failure) |err| return err;
-        if (root == .none) return;
-        _ = try lower_tree_at(ctx, window, root, .{
+        if (root == .none) return .none;
+        const id = try lower_tree_at(ctx, window, root, .{
             .position = tree.position,
             .inherit = tree.inherit,
             .direction = tree.direction,
         });
         tree.position += 1;
+        return id;
     }
 
     /// Opens the div `root` with its children; the result adds more children until `end`.

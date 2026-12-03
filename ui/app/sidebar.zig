@@ -3085,41 +3085,26 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
     const session_id = app.session_id(owner);
     const id = try ctx.make_id(@src(), .{ .text = session_id });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    const key_tag = if (btw.oracle) "oracle_row" else "btw_row";
-    try ymui.element.box_open(ctx, id, .{
-        .tag = key_tag,
-        .semantic = .button,
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = sizes.row },
-        .align_y = .center,
-        .fill = if (hit.hovered) .hover else .none,
-        .radius = .round,
-        .clip_x = true,
-    });
-    const st = row_status(app, owner);
-    const color = status_color(st);
+    const color = status_color(row_status(app, owner));
+    const ink: ColorToken = if (hit.hovered) .strong else .muted;
+    const indent = sizes.worker_left + if (card) sizes.card_indent else 0;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var line = try tree.begin(ctx, div().with_id(id).hit(hit)
+        .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button)
+        .w(.{ .percent = 1 }).h(.{ .fixed = sizes.row }).items_center()
+        .bg(if (hit.hovered) .hover else .none).rounded(.round).overflow_x_hidden());
     if (!btw.oracle) {
-        try space(ctx, @src(), sizes.worker_left + if (card) sizes.card_indent else 0);
+        try line.lower(ctx, blank(indent));
         const arrow = try worker_arrow_icon(ctx, sizes);
-        try side_icon(ctx, @src(), sizes.icon_tile, .diamond, color, null);
-        try space(ctx, @src(), sizes.worker_title_left);
-        const btw_title = try ymui.label(ctx, @src(), "/btw", .{
-            .role = .small,
-            .color = if (hit.hovered) .strong else .muted,
-            .wrap = .none,
-        });
-        ctx.align_icon_to_capital(arrow, btw_title);
+        try line.lower(ctx, side_glyph(sizes.icon_tile, .diamond, color));
+        try line.lower(ctx, blank(sizes.worker_title_left));
+        ctx.align_icon_to_capital(arrow, try line.lower_id(ctx, small_text("/btw", ink)));
     } else {
-        try space(ctx, @src(), sizes.worker_left + sizes.worker_arrow + if (card) sizes.card_indent else 0);
-        try side_icon(ctx, @src(), sizes.worker_arrow, .circle, color, null);
-        try space(ctx, @src(), sizes.worker_title_left);
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        _ = try ymui.label(ctx, @src(), "Oracle", .{
-            .role = .small,
-            .color = if (hit.hovered) .strong else .muted,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        try line.lower(ctx, blank(indent + sizes.worker_arrow));
+        try line.lower(ctx, side_glyph(sizes.worker_arrow, .circle, color));
+        try line.lower(ctx, blank(sizes.worker_title_left));
+        try line.lower(ctx, div().w(.grow).overflow_x_hidden().child(small_text("Oracle", ink)));
         const btn_hit = try side_target_button(ctx, hit.hovered, sizes.icon_tile + 2);
         _ = side_target_row(app, ctx, hit, btn_hit, owner, .oracle, session_id, .ymir, true);
         if (hit.hovered and !hit.pressed and !app.side.drag.dragging) {
@@ -3133,8 +3118,8 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
             }
         }
     }
-    try space(ctx, @src(), sizes.row_right);
-    ymui.element.box_end(ctx);
+    try line.lower(ctx, blank(sizes.row_right));
+    line.end(ctx);
 }
 
 fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: u32) Error!void {
@@ -3571,6 +3556,23 @@ fn side_icon(
         .wrap = .none,
     });
     ymui.box_end(ctx);
+}
+
+/// `side_icon` as an element, with no ink override.
+fn side_glyph(side: f32, icon: Icon, color: ColorToken) Element {
+    return div().w(.{ .fixed = side }).h(.{ .fixed = side }).justify_center().items_center()
+        .child(ymui.components.Icon.new(icon).icon_size(.medium).text_color(color));
+}
+
+/// A one-line small label.
+fn small_text(bytes: []const u8, color: ColorToken) Element {
+    return elements.text(bytes).text_role(.small).text_color(color).whitespace_nowrap();
+}
+
+/// An empty element `width` wide; none for a width of 0.
+fn blank(width: f32) Element {
+    if (width <= 0) return .none;
+    return div().w(.{ .fixed = width });
 }
 
 /// An empty place `width` wide; none for a width of 0.
