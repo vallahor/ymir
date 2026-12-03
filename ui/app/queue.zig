@@ -1381,14 +1381,11 @@ fn draw_control(
 ) ymui.context.Error!bool {
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{});
-    try ymui.element.box_open(ctx, id, .{
-        .tag = options.tag,
-        .semantic = .button,
-        .height = .{ .fixed = ctx.metrics.line },
-        .fill = if (hit.hovered or hit.focused) .hover else .none,
-    });
+    var tree = elements.open(ctx);
+    const box = try tree.begin_free(ctx, div().with_id(id).tag(options.tag).semantic(.button)
+        .h(.{ .fixed = ctx.metrics.line }).bg(if (hit.hovered or hit.focused) .hover else .none));
     _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted, .wrap = .none });
-    ymui.box_end(ctx);
+    box.end(ctx);
     if (options.tip) |tip| try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     return hit.fired();
 }
