@@ -145,6 +145,9 @@ pub const Spec = struct {
     fields: ?[]const []const u8,
     usage: []const u8,
     returns: []const u8,
+    /// Named fields the helper also takes that its usage, its refusals and its contract do
+    /// not name: those texts keep the reference bytes (msg's `place`, docs/nets.md "Inbox").
+    hidden: []const []const u8 = &.{},
 };
 
 const WORKER_FILTER_FIELDS = [_][]const u8{
@@ -440,9 +443,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{text}",
     },
     .msg = .{
-        .fields = &.{ "to", "text", "call", "reply", "urgent", "place" },
-        .usage = "msg{to?, text, call?, reply?, urgent?, place?}",
+        .fields = &.{ "to", "text", "call", "reply", "urgent" },
+        .usage = "msg{to?, text, call?, reply?, urgent?}",
         .returns = "{id, state}",
+        .hidden = &.{"place"},
     },
     .query = .{
         .fields = &.{ "from", "where", "select", "order", "limit", "count", "group", "of" },
@@ -636,7 +640,11 @@ const FIELDS_MAX = 24;
 
 comptime {
     for (std.enums.values(Helper)) |helper| {
-        if (SPECS.get(helper).fields) |fields| assert(fields.len <= FIELDS_MAX);
+        if (SPECS.get(helper).fields) |fields| {
+            assert(fields.len + SPECS.get(helper).hidden.len <= FIELDS_MAX);
+        } else {
+            assert(SPECS.get(helper).hidden.len == 0);
+        }
     }
 }
 
@@ -648,7 +656,7 @@ const FIELD_SETS = blk: {
         // History has its own argument form but must also pass the literal-call check.
         const fields: []const []const u8 = switch (helper) {
             .git, .git_data => &(GIT_FIELDS ++ .{"history"}),
-            else => SPECS.get(helper).fields orelse &.{},
+            else => ACCEPTED.get(helper),
         };
         var pairs: [fields.len + 1]struct { []const u8 } = undefined;
         pairs[0] = .{"expect"};
@@ -656,6 +664,18 @@ const FIELD_SETS = blk: {
         sets.set(helper, .initComptime(pairs));
     }
     const final = sets;
+    break :blk final;
+};
+
+/// The named fields that each helper takes: its fields, then its hidden fields.
+const ACCEPTED = blk: {
+    var accepted = std.EnumArray(Helper, []const []const u8).initFill(&.{});
+    for (std.enums.values(Helper)) |helper| {
+        const spec = SPECS.get(helper);
+        const fields = spec.fields orelse continue;
+        accepted.set(helper, fields ++ spec.hidden);
+    }
+    const final = accepted;
     break :blk final;
 };
 
@@ -1032,7 +1052,7 @@ const NamedFields = struct { table: TableId, note: []const u8 = "" };
 
 fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!NamedFields {
     return check_named_form(ev, helper, t, from_lua, .{
-        .fields = SPECS.get(helper).fields.?,
+        .fields = ACCEPTED.get(helper),
         .field_text = FIELD_TEXT.get(helper),
     });
 }
@@ -1282,7 +1302,7 @@ fn reference_coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFai
             .custom_fields = true,
         },
         else => .{
-            .fields = SPECS.get(helper).fields.?,
+            .fields = ACCEPTED.get(helper),
             .field_text = FIELD_TEXT.get(helper),
             .required = switch (helper) {
                 .worker_start => &.{.{ .field = "task" }},

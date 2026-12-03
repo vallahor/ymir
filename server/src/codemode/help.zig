@@ -80,9 +80,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "review", "review{verdict:\"approve\"|\"changes\", text:string, step?:integer, plan?} -> {verdict, " ++
         "text}: the verdict entry; approve never closes the step." },
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
-        "urgent?:boolean, place?:string} -> {resumed?:string, text}: to an ended child of yours " ++
-        "resumes it with the text (resumed is its id); to=\"net_<run>\" with place= puts the " ++
-        "text as a token on that inbox place of the net run." },
+        "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
+        "with the text (resumed is its id)." },
     .{ "worker", "worker{id:string, cancel?:boolean | model?:string | brief?:boolean, effort?} -> " ++
         "{text}: status by default." },
     .{ "wait", "wait{ids:string[], seconds?} -> wait_workers{}'s table; wait{mail=true, seconds?} " ++
@@ -576,7 +575,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "msg", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "to", "text", "call", "reply", "urgent", "place" },
+            .fields = &.{ "to", "text", "call", "reply", "urgent" },
             .required = &.{"text"},
         },
     } } },
