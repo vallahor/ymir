@@ -196,6 +196,48 @@ test "status ctx: the GUI row draws the ring, the percent and the counts" {
     }
 }
 
+fn count_of(record: []const u8, needle: []const u8) usize {
+    return std.mem.count(u8, record, needle);
+}
+
+// ctx_color takes the unrounded percent: 69.6 % is dim and 89.6 % is warn, though the text shows
+// "70%" and "90%". No count yet: "–/1k", a dim track only (pct 0 draws no fill).
+// reference: src/gui/app_ctxmeter.odin:26-44, src/agent/api_events.odin:707
+test "status ctx: the ring and its text take the color of the unrounded percent" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    var screen: FormatScreen = .{ .format = "{ctx}" };
+    screen.status.set_stats(.{ .context_window = 1000, .context_tokens = 696 });
+    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    // The canvas draws from the box of the frame before.
+    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    var record = renderer.recorded();
+    try testing.expect(std.mem.find(u8, record, "color=muted \"70% · 696/1k\"") != null);
+    try testing.expectEqual(1, count_of(record, "stroke=border_focus"));
+    try testing.expectEqual(1, count_of(record, "stroke=muted"));
+    try testing.expectEqual(0, count_of(record, "stroke=warning"));
+
+    screen.status.set_stats(.{ .context_window = 1000, .context_tokens = 896 });
+    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    // The canvas draws from the box of the frame before.
+    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    record = renderer.recorded();
+    try testing.expect(std.mem.find(u8, record, "color=warning \"90% · 896/1k\"") != null);
+    try testing.expectEqual(1, count_of(record, "stroke=warning"));
+    try testing.expectEqual(0, count_of(record, "stroke=danger"));
+
+    screen.status.set_stats(.{ .context_window = 1000 });
+    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    // The canvas draws from the box of the frame before.
+    _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    record = renderer.recorded();
+    try testing.expect(std.mem.find(u8, record, "color=muted \"–/1k\"") != null);
+    try testing.expectEqual(1, count_of(record, "stroke=border_focus"));
+    try testing.expectEqual(0, count_of(record, "stroke=muted"));
+}
+
 // reference: src/gui/app_ctxmeter.odin:37-44 (pen_ring always draws ctx_text after the ring) and
 // src/gui/app_statusrow.odin:36-46 (pen_part, pen_text: the only cut is the row's end).
 // The default format: src/status_fmt/status_fmt.odin:10.
