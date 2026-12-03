@@ -51,6 +51,8 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `SideRow` | kit/side_row.zig | ComponentsPage.zig:236, 241, 247 | 21 |
 | `TextLine` | kit/text_line.zig | ComponentsPage.zig:252 | 5 |
 | `ShimmerLabel` | kit/shimmer_label.zig | ComponentsPage.zig:254 | 3 |
+| `TabBody` | kit/tab_body.zig | ComponentsPage.zig section_kit | 6 |
+| `FoldEntry` | kit/fold_entry.zig | ComponentsPage.zig section_kit | 10 |
 | `IconTile` | kit/icon_tile.zig | ComponentsPage.zig:210, 230 | 11 |
 | `Gap` | kit/gap.zig | ComponentsPage.zig:212 | 63 |
 | `Rule` | kit/rule.zig | ComponentsPage.zig:234 | 7 |
@@ -379,6 +381,30 @@ keyed row fills in `.selection`, a row under the pointer in `.hover`. The row is
 .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
 // ui/app/ask_card.zig:1598
 var row = try tree.begin(ctx, ymui.components.OptionRow.new(.{
+```
+
+### TabBody
+
+The body column of a panel tab: full width, `.sm` padding, `.sm` gap. The Git and jj tabs use it.
+
+- Chain: `TabBody.new()`, then `.child`.
+
+```zig
+// ui/app/git_panel.zig:1042
+const status_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+```
+
+### FoldEntry
+
+A list entry that opens in place: its row button and, while open, a row of actions under it
+(`.sm` leading inset, `.xs` gap), `.xs` apart. The Git branch, commit and stash rows and the jj
+bookmark and operation rows use it.
+
+- Chain: `FoldEntry.new()`, children: the row, then `FoldEntry.actions()` with the actions.
+
+```zig
+// ui/app/git_panel.zig:1559
+const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
 ```
 
 ## Containers

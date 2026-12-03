@@ -9,6 +9,9 @@ const ymui = @import("ymui");
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const Icon = ymui.command.Icon;
 const ColorToken = ymui.command.ColorToken;
 const assert = std.debug.assert;
@@ -471,14 +474,9 @@ pub const State = struct {
 
     /// Draws the bare-jj notice when `.jj` has no colocated `.git` (`jj_no_git.txt`).
     pub fn draw_bare_notice(ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_bare_notice",
-            .width = .grow,
-            .padding_x = .md,
-            .padding_y = .md,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const notice = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("jj_bare_notice").w(.grow).p(.md).gap(.sm));
+        defer notice.end(ctx);
 
         _ = try ymui.label(ctx, @src(), Strings.bare_jj_notice, .{
             .tag = "jj_bare_text",
@@ -490,25 +488,15 @@ pub const State = struct {
     pub fn draw_conflict_banner(self: *State, ctx: *Context) Error!void {
         if (!self.has_conflicts()) return;
 
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_conflict_banner",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .xs,
-            .fill = .code,
-            .border = .hairline,
-            .border_color = .border,
-        });
-        defer ymui.column_end(ctx);
+        const banner = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("jj_conflict_banner").w(.grow).px(.sm).py(.xs).gap(.xs).bg(.code)
+            .border(.hairline).border_color(.border));
+        defer banner.end(ctx);
 
         {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .gap = .sm,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .gap(.sm).items_center());
+            defer row.end(ctx);
 
             _ = try ymui.label(ctx, @src(), "", .{
                 .icon = .triangle_alert,
@@ -552,23 +540,15 @@ pub const State = struct {
         if (self.changes.items.len <= 1) return;
         const tail = self.changes.items[1..@min(self.changes.items.len, STACK_ROWS_MAX + 1)];
 
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_stack",
-            .width = .grow,
-            .gap = .xs,
-        });
-        defer ymui.column_end(ctx);
+        const stack = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("jj_stack").w(.grow).gap(.xs));
+        defer stack.end(ctx);
 
         for (tail, 0..) |ch, idx| {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .tag = "jj_stack_row",
-                .width = .grow,
-                .padding_x = .xs,
-                .gap = .sm,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row_id = try ctx.make_id(@src(), .{ .number = idx });
+            const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id)
+                .tag("jj_stack_row").w(.grow).px(.xs).gap(.sm).items_center());
+            defer row.end(ctx);
 
             _ = try ymui.label(ctx, @src(), ch.id, .{
                 .color = .accent,
@@ -614,22 +594,13 @@ pub const State = struct {
 
     /// Draws the jj Bookmarks tab body (`src/gui/app_git_tabs.odin:1103-1235`).
     pub fn draw_bookmarks_tab(self: *State, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_bookmarks_tab",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new().at(@src())
+            .tag("jj_bookmarks_tab"));
+        defer tab.end(ctx);
 
         {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .gap = .xs,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
 
             var buf: ymui.text_input.TextBuffer = .{
                 .bytes = &self.new_bookmark_bytes,
@@ -668,12 +639,10 @@ pub const State = struct {
 
         for (self.bookmarks.items, 0..) |bm, idx| {
             const is_open = std.mem.eql(u8, self.open_bookmark(), bm.name);
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .width = .grow,
-                .gap = .xs,
-            });
-            defer ymui.column_end(ctx);
+            const entry_id = try ctx.make_id(@src(), .{ .number = idx });
+            const entry = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+                .with_id(entry_id));
+            defer entry.end(ctx);
 
             if (try ymui.Button.draw(ctx, @src(), bm.name, .{
                 .key = .{ .number = idx },
@@ -687,12 +656,9 @@ pub const State = struct {
             }
 
             if (is_open) {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .width = .grow,
-                    .padding_x = .sm,
-                    .gap = .xs,
-                });
-                defer ymui.row_end(ctx);
+                const actions = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                    .at(@src()));
+                defer actions.end(ctx);
 
                 if (try ymui.Button.draw(ctx, @src(), Strings.new_on, .{
                     .key = .{ .number = idx * 3 },
@@ -731,14 +697,9 @@ pub const State = struct {
 
     /// Draws the jj Operations tab (`src/gui/app_git_tabs.odin:1565-1623`).
     pub fn draw_operations_tab(self: *State, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_ops_tab",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new().at(@src())
+            .tag("jj_ops_tab"));
+        defer tab.end(ctx);
 
         if (try ymui.Button.draw(ctx, @src(), Strings.undo_last, .{
             .tag = "jj_undo_last",
@@ -768,12 +729,10 @@ pub const State = struct {
 
         for (self.ops.items, 0..) |op, idx| {
             const is_open = std.mem.eql(u8, self.open_op(), op.hash);
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .width = .grow,
-                .gap = .xs,
-            });
-            defer ymui.column_end(ctx);
+            const entry_id = try ctx.make_id(@src(), .{ .number = idx });
+            const entry = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+                .with_id(entry_id));
+            defer entry.end(ctx);
 
             var label_buf: [192]u8 = undefined;
             const row_label = std.mem.print(&label_buf, "{s}  {s}", .{ op.short, op.subject }) catch op.short;
@@ -789,12 +748,9 @@ pub const State = struct {
             }
 
             if (is_open and idx > 0) {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .width = .grow,
-                    .padding_x = .sm,
-                    .gap = .xs,
-                });
-                defer ymui.row_end(ctx);
+                const actions = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                    .at(@src()));
+                defer actions.end(ctx);
 
                 if (try ymui.Button.draw(ctx, @src(), Strings.restore, .{
                     .key = .{ .number = idx * 2 },

@@ -44,6 +44,8 @@ const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
 const SideRow = components.SideRow;
 const TextLine = components.TextLine;
+const TabBody = components.TabBody;
+const FoldEntry = components.FoldEntry;
 const ShimmerLabel = components.ShimmerLabel;
 const div = elements.div;
 
@@ -202,6 +204,11 @@ fn section_kit(window: *Window) Element {
     const picked_id = ctx.make_id(@src(), .none) catch return .none;
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
         .child(Label.h3("Kit: list rows")).child(card)
+        .child(TabBody.new().bg(.raised).tag("comp_kit_tab_body")
+            .child(Label.small("TabBody, FoldEntry:").text_color(.muted))
+            .child(FoldEntry.new().child(Label.new("main")).child(FoldEntry.actions()
+            .child(Label.small("New on").text_color(.muted))
+            .child(Label.small("Copy name").text_color(.muted)))))
         .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
         .child(OptionRow.new(.{ .hint = "2", .label = "Postgres", .keyed = true }))
         .child(

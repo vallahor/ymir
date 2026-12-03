@@ -1039,8 +1039,8 @@ pub const Panel = struct {
     }
 
     fn draw_status_tab(panel: *Panel, ctx: *Context) Error!void {
-        const status_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_status_tab").w(.grow).p(.sm).gap(.sm));
+        const status_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_status_tab"));
         defer status_tab.end(ctx);
 
         // Changes header + Stage all / Unstage all
@@ -1171,8 +1171,8 @@ pub const Panel = struct {
     }
 
     fn draw_files_tab(panel: *Panel, ctx: *Context) Error!void {
-        const files_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_files_tab").w(.grow).p(.sm).gap(.sm));
+        const files_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_files_tab"));
         defer files_tab.end(ctx);
 
         const n_staged = panel.staged_count();
@@ -1469,8 +1469,8 @@ pub const Panel = struct {
     }
 
     fn draw_branches_tab(panel: *Panel, ctx: *Context) Error!void {
-        const branches_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_branches_tab").w(.grow).p(.sm).gap(.sm));
+        const branches_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_branches_tab"));
         defer branches_tab.end(ctx);
 
         // New branch input + Create
@@ -1556,8 +1556,8 @@ pub const Panel = struct {
     fn draw_branch_row(panel: *Panel, ctx: *Context, b: BranchEntry, idx: usize) Error!void {
         const opened = panel.is_open("b", b.name);
         const column_id = try ctx.make_id(@src(), .{ .number = idx });
-        const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
-            .flex_col().w(.grow).gap(.xs));
+        const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+            .with_id(column_id));
         defer column.end(ctx);
 
         if (try ymui.Button.draw(ctx, @src(), b.name, .{
@@ -1573,8 +1573,8 @@ pub const Panel = struct {
         }
 
         if (opened) {
-            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
-                .px(.sm).gap(.xs));
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                .at(@src()));
             defer row.end(ctx);
 
             if (!b.current) {
@@ -1626,8 +1626,8 @@ pub const Panel = struct {
         for (panel.commits.items, 0..) |c, idx| {
             const opened = panel.is_open("c", c.hash);
             const column_id = try ctx.make_id(@src(), .{ .number = idx });
-            const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
-                .flex_col().w(.grow).gap(.xs));
+            const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+                .with_id(column_id));
             defer column.end(ctx);
 
             var lbl_buf: [256]u8 = undefined;
@@ -1648,8 +1648,8 @@ pub const Panel = struct {
             }
 
             if (opened) {
-                const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
-                    .px(.sm).gap(.xs));
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                    .at(@src()));
                 defer row.end(ctx);
 
                 if (panel.is_jj) {
@@ -1738,8 +1738,8 @@ pub const Panel = struct {
     }
 
     fn draw_stash_tab(panel: *Panel, ctx: *Context) Error!void {
-        const stash_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_stash_tab").w(.grow).p(.sm).gap(.sm));
+        const stash_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_stash_tab"));
         defer stash_tab.end(ctx);
 
         // Stash composer
@@ -1811,8 +1811,8 @@ pub const Panel = struct {
         for (panel.stashes.items, 0..) |st, idx| {
             const opened = panel.is_open("z", st.ref);
             const column_id = try ctx.make_id(@src(), .{ .number = idx });
-            const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
-                .flex_col().w(.grow).gap(.xs));
+            const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+                .with_id(column_id));
             defer column.end(ctx);
 
             var lbl_buf: [256]u8 = undefined;
@@ -1829,8 +1829,8 @@ pub const Panel = struct {
             }
 
             if (opened) {
-                const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
-                    .px(.sm).gap(.xs));
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                    .at(@src()));
                 defer row.end(ctx);
 
                 if (try ymui.Button.draw(ctx, @src(), Strings.apply, .{
