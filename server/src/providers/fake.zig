@@ -112,6 +112,9 @@ pub const Reply = union(enum) {
     /// No answer: the server reads the request, sets `hanging` and reads until the client
     /// closes the connection (a blocked read on the client, for cancel tests).
     hang,
+    /// No answer: the server reads the request and closes the connection (a server that
+    /// closed a kept-alive connection while the request was on the way).
+    close,
 };
 
 /// The most headers of a failure reply.
@@ -156,6 +159,8 @@ pub const Server = struct {
     frame_delay_ms: u32 = 0,
     /// Serve the replies again from the first one, until the process ends (the command line).
     forever: bool = false,
+    /// False: the server closes each connection after its reply (an idle keep-alive timeout).
+    keep_alive: bool = true,
     /// The bodies of the requests served, in order (owned by `gpa`).
     bodies: std.ArrayList([]u8) = .empty,
     /// The authorization and session headers for the same captured requests.
@@ -375,7 +380,8 @@ pub const Server = struct {
             defer server.responded(io);
             const reply = server.replies[index];
             try server.respond(io, gpa, &request, reply, has_result);
-            if (reply == .disconnect or reply == .stall) return;
+            if (reply == .disconnect or reply == .stall or reply == .close) return;
+            if (!server.keep_alive) return;
         }
     }
 
@@ -458,6 +464,8 @@ pub const Server = struct {
                 server.hanging.set(io);
                 wait_for_close(request);
             },
+            // The caller closes the connection.
+            .close => {},
             .script, .recorded, .disconnect, .stall => {
                 var stream_bytes: std.Io.Writer.Allocating = .init(gpa);
                 defer stream_bytes.deinit();
@@ -467,7 +475,7 @@ pub const Server = struct {
                         try write_script(&stream_bytes.writer, script, has_result);
                         break :blk stream_bytes.written();
                     },
-                    .status, .hang => unreachable,
+                    .status, .hang, .close => unreachable,
                 };
                 var send_buffer: [4096]u8 = undefined;
                 var out = try request.respondStreaming(&send_buffer, .{ .respond_options = .{
