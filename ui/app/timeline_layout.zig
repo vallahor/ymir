@@ -511,32 +511,17 @@ pub fn draw_card(
     opts: CardOptions,
 ) Error!CardMetrics {
     const m = measure_card(ctx, text, width, opts);
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "timeline_card",
-        .width = .{ .fixed = width },
-        .height = if (m.cut) .{ .fixed = m.height } else .fit,
-        .padding = .sm,
-        .fill = opts.fill,
-        .border = .thin,
-        .border_color = opts.border,
-        .radius = opts.radius,
-        .clip_y = m.cut,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.label(ctx, @src(), text, .{
-        .role = opts.role,
-        .color = opts.color,
-        .wrap = .words,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var card = div().at(@src()).tag("timeline_card").flex_col().w(.{ .fixed = width })
+        .h(if (m.cut) .{ .fixed = m.height } else .fit).p(.sm).bg(opts.fill).border(.thin)
+        .border_color(opts.border).rounded(opts.radius)
+        .child(kit.Label.new(text).text_role(opts.role).text_color(opts.color).wrap(.words));
     if (m.cut) {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .tag = "card_fold_fade",
-            .width = .grow,
-            .height = .{ .fixed = m.fade_height },
-            .fill = opts.fill,
-        });
-        ymui.box_end(ctx);
+        card = card.overflow_y_hidden().child(div().tag("card_fold_fade").w(.grow)
+            .h(.{ .fixed = m.fade_height }).bg(opts.fill));
     }
+    try tree.lower(ctx, card);
     return m;
 }
 
