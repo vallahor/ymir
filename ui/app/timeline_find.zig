@@ -20,6 +20,11 @@ pub const Marks = struct {
     body: []const u8 = "",
     /// A quoted range pulsing from an ask ref or related jump (`app_ask_refs.odin:74`).
     pulse: ?search.Hit = null,
+    /// The part of the pointer selection in this row, as row body bytes.
+    /// reference: src/gui/app_select.odin:145,219-227 (a band under the selected text)
+    selected: ?Span = null,
+
+    pub const Span = struct { start: u32, end: u32 };
 
     fn before_row(row: u32, hit: search.Hit) bool {
         return hit.row.get().? < row;
@@ -72,13 +77,28 @@ pub const Marks = struct {
                 current = 0;
             }
         }
-        if (hits.len == 0 or bytes.len == 0) {
+        // Only text inside the row body has body positions.
+        const body_start = @intFromPtr(marks.body.ptr);
+        const inside = bytes.len > 0 and marks.body.len > 0 and
+            @intFromPtr(bytes.ptr) >= body_start and
+            @intFromPtr(bytes.ptr) + bytes.len <= body_start + marks.body.len;
+        if (!inside or (hits.len == 0 and marks.selected == null)) {
             _ = try ymui.label(ctx, src, bytes, options);
             return;
         }
         const base = bytes.ptr - marks.body.ptr;
+        // The selected bytes of this run, local to `bytes` (empty when none).
+        var select_lo: usize = 0;
+        var select_hi: usize = 0;
+        if (marks.selected) |span| {
+            if (span.start < base + bytes.len and span.end > base) {
+                select_lo = @max(span.start, base) - base;
+                select_hi = @min(span.end, base + bytes.len) - base;
+            }
+        }
         const first = std.sort.partitionPoint(search.Hit, hits, base, before_text);
-        if (first == hits.len or hits[first].start >= base + bytes.len) {
+        const hit_here = first < hits.len and hits[first].start < base + bytes.len;
+        if (!hit_here and select_lo >= select_hi) {
             _ = try ymui.label(ctx, src, bytes, options);
             return;
         }
@@ -91,7 +111,7 @@ pub const Marks = struct {
             const hi = @min(bytes.len, hit.end - base);
             var style = options;
             style.key = .{ .number = i };
-            if (at < lo) _ = try ymui.label(ctx, @src(), bytes[at..lo], style);
+            if (at < lo) try selected_label(ctx, bytes, at, lo, select_lo, select_hi, style);
             const active = if (current) |cur| cur == i else false;
             _ = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = i },
@@ -102,7 +122,43 @@ pub const Marks = struct {
             ymui.row_end(ctx);
             at = hi;
         }
-        if (at < bytes.len) _ = try ymui.label(ctx, @src(), bytes[at..], options);
+        if (at < bytes.len) {
+            try selected_label(ctx, bytes, at, bytes.len, select_lo, select_hi, options);
+        }
+    }
+
+    /// Draws `bytes[from..to]` as at most three runs: before, inside and after the selection
+    /// `[select_lo, select_hi)`. The selected run has the text selection fill under it.
+    fn selected_label(
+        ctx: *Context,
+        bytes: []const u8,
+        from: usize,
+        to: usize,
+        select_lo: usize,
+        select_hi: usize,
+        options: ymui.element.LabelOptions,
+    ) Error!void {
+        std.debug.assert(from < to);
+        const cut_lo = std.math.clamp(select_lo, from, to);
+        const cut_hi = std.math.clamp(select_hi, cut_lo, to);
+        var style = options;
+        if (from < cut_lo) {
+            style.key = .{ .number = from };
+            _ = try ymui.label(ctx, @src(), bytes[from..cut_lo], style);
+        }
+        if (cut_lo < cut_hi) {
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .key = .{ .number = cut_lo },
+                .fill = .text_selection,
+            });
+            defer ymui.row_end(ctx);
+            style.key = .{ .number = cut_lo };
+            _ = try ymui.label(ctx, @src(), bytes[cut_lo..cut_hi], style);
+        }
+        if (cut_hi < to) {
+            style.key = .{ .number = cut_hi };
+            _ = try ymui.label(ctx, @src(), bytes[cut_hi..to], style);
+        }
     }
 };
 
