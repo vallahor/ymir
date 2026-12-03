@@ -24,6 +24,10 @@ const ColorToken = ymui.command.ColorToken;
 const Icon = ymui.command.Icon;
 const SourceLocation = std.lang.SourceLocation;
 const Key = @FieldType(ymui.element.BoxOptions, "key");
+const elements = ymui.elements;
+const Element = elements.Element;
+const div = elements.div;
+const Cx = elements.Cx(DiffView);
 const assert = std.debug.assert;
 
 pub const Error = ymui.context.Error;
@@ -1824,14 +1828,7 @@ fn draw_toolbar(
     pane_width: f32,
     width: f32,
 ) Error!bool {
-    const before: [6]bool = .{
-        view.split,
-        view.wrap,
-        view.whitespace,
-        view.hide_tests,
-        view.tree,
-        view.any_open(),
-    };
+    const before = controls(view);
     const totals = view.totals();
     var label_buffer: [SOURCE_LABEL_BYTES_MAX]u8 = undefined;
     const fit = toolbar_fit(view, ctx, sizes, pane_width, source_label(&label_buffer, view));
@@ -1888,15 +1885,7 @@ fn draw_toolbar(
         try draw_toolbar_views(view, ctx, sizes);
         ymui.row_end(ctx);
         try tool_tips(view, ctx);
-        const after: [6]bool = .{
-            view.split,
-            view.wrap,
-            view.whitespace,
-            view.hide_tests,
-            view.tree,
-            view.any_open(),
-        };
-        return !std.meta.eql(before, after);
+        return !std.meta.eql(before, controls(view));
     }
 
     _ = try ymui.row_begin(ctx, @src(), .{
@@ -1924,15 +1913,12 @@ fn draw_toolbar(
     }
     ymui.row_end(ctx);
     try tool_tips(view, ctx);
-    const after: [6]bool = .{
-        view.split,
-        view.wrap,
-        view.whitespace,
-        view.hide_tests,
-        view.tree,
-        view.any_open(),
-    };
-    return !std.meta.eql(before, after);
+    return !std.meta.eql(before, controls(view));
+}
+
+/// The states the toolbar's toggles change.
+fn controls(view: *const DiffView) [6]bool {
+    return .{ view.split, view.wrap, view.whitespace, view.hide_tests, view.tree, view.any_open() };
 }
 
 fn draw_toolbar_items(
@@ -2005,7 +1991,7 @@ fn draw_toolbar_items(
 
 fn draw_toolbar_views(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
     _ = sizes;
-    try ymui.elements.mount(ctx, DiffView, view, render_toolbar_views);
+    try elements.mount(ctx, DiffView, view, render_toolbar_views);
     const ids = &view.tool_ids;
     ids.set(.stacked, ctx.find_tag("stacked") orelse .none);
     ids.set(.split, ctx.find_tag("split") orelse .none);
@@ -2015,14 +2001,9 @@ fn draw_toolbar_views(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
     ids.set(.tree, ctx.find_tag("tree") orelse .none);
 }
 
-fn render_toolbar_views(
-    view: *DiffView,
-    window: *ymui.elements.Window,
-    cx: *ymui.elements.Cx(DiffView),
-) ymui.elements.Element {
+fn render_toolbar_views(view: *DiffView, window: *elements.Window, cx: *Cx) Element {
     const sizes: Sizes = .of(window.metrics_of());
     const gap: ymui.metrics.Space = if (window.metrics_of().unit == .pixel) .sm else .xs;
-    const div = ymui.elements.div;
     const IconButton = ymui.components.IconButton;
     // Whitespace is a Git flag of the Branch source: recorded patches are what they are.
     const branch = view.pick == .changes;
@@ -2078,27 +2059,27 @@ fn render_toolbar_views(
     );
 }
 
-fn pick_stacked(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn pick_stacked(view: *DiffView, _: *Cx) void {
     view.split = false;
 }
 
-fn pick_split(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn pick_split(view: *DiffView, _: *Cx) void {
     view.split = true;
 }
 
-fn toggle_wrap(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn toggle_wrap(view: *DiffView, _: *Cx) void {
     view.wrap = !view.wrap;
 }
 
-fn toggle_ws(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn toggle_ws(view: *DiffView, _: *Cx) void {
     view.whitespace = !view.whitespace;
 }
 
-fn toggle_tests(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn toggle_tests(view: *DiffView, _: *Cx) void {
     view.hide_tests = !view.hide_tests;
 }
 
-fn toggle_tree(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn toggle_tree(view: *DiffView, _: *Cx) void {
     view.tree = !view.tree;
 }
 
@@ -2282,18 +2263,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
     // no load (no session yet) the panel is the session's: src/gui/app_panel.odin:192,236.
     const empty = options.project_open and view.count == 0 and !options.loading;
     if (empty and ctx.metrics.unit == .pixel) {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .grow,
-            .padding = .md,
-            .align_x = .center,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), "No recorded patches.", .{
-            .color = .faint,
-            .role = .small,
-        });
-        ymui.column_end(ctx);
+        try elements.mount(ctx, DiffView, view, render_empty);
     }
     if (view.copied != null and ctx.now_ms >= view.copied_at_ms + COPIED_MS) view.copied = null;
     if (view.copied != null) ctx.wake_at(view.copied_at_ms + COPIED_MS, @src());
@@ -2434,18 +2404,7 @@ fn file_row(
     const cut = std.mem.findScalarLast(u8, full, '/');
     const folder = if (cut) |at| full[0 .. at + 1] else "";
     const name = if (cut) |at| full[at + 1 ..] else full;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .clip_x = true,
-        .insets = .{ .right = .label_overhang },
-    });
-    if (folder.len > 0) {
-        _ = try ymui.label(ctx, @src(), folder, .{
-            .type_style = .body,
-            .color = .muted,
-            .wrap = .none,
-        });
-    }
-    const color: ColorToken = switch (file.status) {
+    var row_path: RowPath = .{ .folder = folder, .name = name, .color = switch (file.status) {
         .added => .success,
         .deleted => .danger,
         .renamed => .warning,
@@ -2454,9 +2413,8 @@ fn file_row(
             .deleted => .danger,
             .changed => .strong,
         },
-    };
-    _ = try ymui.label(ctx, @src(), name, .{ .type_style = .body, .color = color, .wrap = .none });
-    ymui.row_end(ctx);
+    } };
+    try elements.mount(ctx, RowPath, &row_path, RowPath.render);
     if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.sm));
     const copied = view.copied == index;
     const copy_icon: Icon = if (copied) .check else .copy;
@@ -2515,6 +2473,29 @@ fn file_row(
     if (open_clicked) return .open;
     return if (hit.clicked or copy_clicked or stage_clicked) .changed else .none;
 }
+
+/// The list's text while no file has changes.
+fn render_empty(_: *DiffView, _: *elements.Window, _: *Cx) Element {
+    return div().flex_col().w(.grow).h(.grow).p(.md).items_center().justify_center()
+        .child(elements.text("No recorded patches.").text_color(.faint).text_role(.small));
+}
+
+/// A file row's path: its folder, then its name in the color of its change.
+const RowPath = struct {
+    folder: []const u8,
+    name: []const u8,
+    color: ColorToken,
+
+    fn render(path: *RowPath, _: *elements.Window, _: *elements.Cx(RowPath)) Element {
+        const folder = if (path.folder.len > 0) path_text(path.folder, .muted) else .none;
+        return div().flex_row().overflow_x_hidden().pr(.label_overhang)
+            .child(folder).child(path_text(path.name, path.color));
+    }
+
+    fn path_text(bytes: []const u8, color: ColorToken) Element {
+        return elements.text(bytes).type_style(.body).text_color(color).whitespace_nowrap();
+    }
+};
 
 fn header_hover(ctx: *Context, height: f32) Error!void {
     const width = 3 * ctx.metrics.line / 20;
