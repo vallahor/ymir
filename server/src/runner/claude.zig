@@ -32,6 +32,7 @@ const Clock = @import("../clock.zig").Clock;
 const secret_mask = @import("../agent/secret_mask.zig");
 const claude_settings = @import("claude_settings.zig");
 const products = @import("../backend/products.zig");
+const notes = @import("../agent/notes.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
@@ -1246,6 +1247,14 @@ pub const ClaudeAgent = struct {
             try std.json.Stringify.valueAlloc(arena, value, .{})
         else
             "{}";
+        // A bare shell sleep waits blind: the codemode waits end when a worker ends or mail
+        // comes.
+        if (std.meta.stringToEnum(ClaudeTool, tool_name) == .Bash) {
+            const fields = object_of(request.get("input") orelse .null);
+            const command = if (fields) |map| string_of(map.get("command")) orelse "" else "";
+            if (notes.sleep_only_seconds(command) != null)
+                return claude.send_permission(request_id, .deny, input, notes.SLEEP_REFUSAL);
+        }
         const mapped = try tool_call_of(
             arena,
             tool_name,

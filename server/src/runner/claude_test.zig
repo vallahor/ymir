@@ -339,6 +339,31 @@ test "runner claude: lever check allow: can_use_tool gets the policy check's all
     );
 }
 
+// no reference test: git grep -n -i -E 'sleep_poll|shell sleep|bare sleep' a0301b53d -- src
+// (only the sleep hint, no refusal)
+test "runner claude: mail wake: a bare sleep of 5 s or more is denied; a short or mixed one runs" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=tool", null);
+    defer fixture.deinit();
+    fixture.claude.gate = TestGate.gate;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "tool deny: sleep refused: use the codemode helpers wait_workers{ids={...}, " ++
+            "seconds=N} or wait_mail(seconds) instead of a shell sleep: they end when a " ++
+            "worker ends or mail comes.",
+        try agent_turn(&fixture.claude, arena, "sleep 30"),
+    );
+    const short = try agent_turn(&fixture.claude, arena, "sleep 2");
+    try testing.expectEqualStrings("tool allow: ", short);
+    try testing.expectEqualStrings(
+        "tool allow: ",
+        try agent_turn(&fixture.claude, arena, "sleep 30 && make"),
+    );
+}
+
 test "runner claude: lever check ask: an ask becomes an approval and the user's answer goes to Claude" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;

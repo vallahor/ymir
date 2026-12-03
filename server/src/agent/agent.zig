@@ -4088,7 +4088,11 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
                 .approval = call.approval,
             });
         }
-        slot.result = native.run_tool(slot.arena.allocator(), call);
+        const arena = slot.arena.allocator();
+        slot.result = if (try native.sleep_wait(arena, call)) |end| .{
+            .text = try notes_module.sleep_text(arena, end),
+            .is_error = end.why == .stopped,
+        } else native.run_tool(arena, call);
         native.mask(slot) catch |err| {
             // An unmasked result cannot be published, even when the call took effect.
             slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
@@ -4100,6 +4104,25 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
         );
         try native.read_image(slot);
     }
+}
+
+/// A bash call that only sleeps while workers run waits on the note sources instead: mail or
+/// a worker's end ends it early. Null: the call runs.
+fn sleep_wait(
+    native: *Native,
+    arena: Allocator,
+    call: tools_module.Call,
+) error{OutOfMemory}!?notes_module.SleepEnd {
+    if (catalog.kind_of(call.name) != .bash) return null;
+    const command = try notes_module.command_of(arena, call.args_json);
+    const seconds = notes_module.sleep_only_seconds(command) orelse return null;
+    const sources = native.notes;
+    if (sources.vtable.live_children(sources.context) == 0) return null;
+    const ms_max: f64 = @floatFromInt(notes_module.SLEEP_WAIT_MS_MAX);
+    const ms: u32 = @intFromFloat(@min(seconds * std.time.ms_per_s, ms_max));
+    const end = sources.vtable.sleep_wait(sources.context, ms, &native.stop);
+    if (end.why == .unavailable) return null;
+    return end;
 }
 
 const Batch = struct {
