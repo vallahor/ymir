@@ -1524,7 +1524,18 @@ fn link_sqlite(
     target: std.Build.ResolvedTarget,
 ) void {
     if (target.result.os.tag == .macos) {
-        for (modules) |module| module.linkSystemLibrary("sqlite3", .{});
+        // Zig searches the SDK only for the native target. The SDK's libsqlite3.tbd covers
+        // x86_64 and arm64, so a release for the other Mac CPU links the same library.
+        const sdk = if (target.query.isNative())
+            null
+        else
+            std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
+        for (modules) |module| {
+            if (sdk) |path| {
+                module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ path, "usr/lib" }) });
+            }
+            module.linkSystemLibrary("sqlite3", .{});
+        }
         return;
     }
     const source = b.lazyDependency("sqlite", .{}) orelse return;

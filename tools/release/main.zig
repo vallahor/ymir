@@ -80,7 +80,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file = Io.File.stdout().writer(io, &stdout_buffer);
     const out = &stdout_file.interface;
-    defer out.flush() catch {};
+    defer out.flush() catch |err| std.log.err("stdout: {t}", .{err});
 
     var why: []const u8 = "";
     const options = parse_args(args[1..], &why) catch {
@@ -488,7 +488,11 @@ fn resolve(
                 .path = try std.fs.path.join(arena, &.{ stage, "bin", file.dest }),
                 .kind = .built,
             },
-            .fff => .{ .dest = file.dest, .path = try fff_path(context, release, stage), .kind = .fff },
+            .fff => .{
+                .dest = file.dest,
+                .path = try fff_path(context, release, stage),
+                .kind = .fff,
+            },
             .repo => |path| .{ .dest = file.dest, .path = path, .kind = .repo },
             .package => |package| switch (try packages.dir(package.package)) {
                 .dir => |dir| .{
@@ -782,7 +786,8 @@ const Packages = struct {
         while (names.next()) |name| {
             depth += 1;
             if (depth > plan.DEPTH_MAX) {
-                return .{ .missing = try arena.print("deeper than {d} packages", .{plan.DEPTH_MAX}) };
+                const why = try arena.print("deeper than {d} packages", .{plan.DEPTH_MAX});
+                return .{ .missing = why };
             }
             const list = switch (try packages.dependencies(zon)) {
                 .dependencies => |list| list,

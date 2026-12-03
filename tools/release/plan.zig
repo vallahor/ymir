@@ -209,7 +209,12 @@ pub const LICENSES = [_]Licence{
         .into = SERVER,
     },
     .{ .name = "tree-sitter-lua", .package = "grammar_lua", .file = "LICENSE.md", .into = SERVER },
-    .{ .name = "tree-sitter-d2ca8efb", .package = "grammar_odin", .file = "LICENSE", .into = SERVER },
+    .{
+        .name = "tree-sitter-d2ca8efb",
+        .package = "grammar_odin",
+        .file = "LICENSE",
+        .into = SERVER,
+    },
     .{
         .name = "zed-queries-d2ca8efb",
         .repo = "server/src/syntax/queries/odin/LICENSE-zed",
@@ -219,12 +224,22 @@ pub const LICENSES = [_]Licence{
     .{ .name = "tree-sitter-rust", .package = "grammar_rust", .file = "LICENSE", .into = SERVER },
     .{ .name = "tree-sitter-cpp", .package = "grammar_cpp", .file = "LICENSE", .into = SERVER },
     .{ .name = "tree-sitter-java", .package = "grammar_java", .file = "LICENSE", .into = SERVER },
-    .{ .name = "tree-sitter-c-sharp", .package = "grammar_csharp", .file = "LICENSE", .into = SERVER },
+    .{
+        .name = "tree-sitter-c-sharp",
+        .package = "grammar_csharp",
+        .file = "LICENSE",
+        .into = SERVER,
+    },
     .{ .name = "tree-sitter-ruby", .package = "grammar_ruby", .file = "LICENSE", .into = SERVER },
     .{ .name = "tree-sitter-php", .package = "grammar_php", .file = "LICENSE", .into = SERVER },
     .{ .name = "tree-sitter-yaml", .package = "grammar_yaml", .file = "LICENSE", .into = SERVER },
     .{ .name = "tree-sitter-c", .repo = "server/vendor/tree_sitter/c/LICENSE", .into = SERVER },
-    .{ .name = "tree-sitter-python", .package = "grammar_python", .file = "LICENSE", .into = SERVER },
+    .{
+        .name = "tree-sitter-python",
+        .package = "grammar_python",
+        .file = "LICENSE",
+        .into = SERVER,
+    },
     .{ .name = "tree-sitter-json", .package = "grammar_json", .file = "LICENSE", .into = SERVER },
     .{
         .name = "tree-sitter-markdown",
@@ -405,17 +420,23 @@ pub const NOT_LINKED = [_]struct { []const u8, []const []const u8 }{
     },
     .{ "ghostty-vt is built without Oniguruma", &.{"ghostty/oniguruma"} },
     .{ "the Ghostty application, not the ghostty-vt module", &.{
-        "ghostty/libxev",                   "ghostty/vaxis",           "ghostty/zigimg",
-        "ghostty/z2d",                      "ghostty/zig_objc",        "ghostty/zig_js",
-        "ghostty/zig_wayland",              "ghostty/zf",              "ghostty/zf_vaxis",
-        "ghostty/zf_vaxis_zigimg",          "ghostty/zf_vaxis_uucode", "ghostty/gobject",
-        "ghostty/dcimgui",                  "ghostty/fontconfig",      "ghostty/freetype",
-        "ghostty/gtk4_layer_shell",         "ghostty/harfbuzz",        "ghostty/libintl",
-        "ghostty/libpng",                   "ghostty/macos",           "ghostty/opengl",
-        "ghostty/sentry",                   "ghostty/zlib",            "ghostty/glslang",
-        "ghostty/spirv_cross",              "ghostty/wayland",         "ghostty/wayland_protocols",
-        "ghostty/plasma_wayland_protocols", "ghostty/jetbrains_mono",  "ghostty/nerd_fonts_symbols_only",
-        "ghostty/apple_sdk",                "ghostty/android_ndk",     "ghostty/iterm2_themes",
+        "ghostty/libxev",            "ghostty/vaxis",
+        "ghostty/zigimg",            "ghostty/z2d",
+        "ghostty/zig_objc",          "ghostty/zig_js",
+        "ghostty/zig_wayland",       "ghostty/zf",
+        "ghostty/zf_vaxis",          "ghostty/zf_vaxis_zigimg",
+        "ghostty/zf_vaxis_uucode",   "ghostty/gobject",
+        "ghostty/dcimgui",           "ghostty/fontconfig",
+        "ghostty/freetype",          "ghostty/gtk4_layer_shell",
+        "ghostty/harfbuzz",          "ghostty/libintl",
+        "ghostty/libpng",            "ghostty/macos",
+        "ghostty/opengl",            "ghostty/sentry",
+        "ghostty/zlib",              "ghostty/glslang",
+        "ghostty/spirv_cross",       "ghostty/wayland",
+        "ghostty/wayland_protocols", "ghostty/plasma_wayland_protocols",
+        "ghostty/jetbrains_mono",    "ghostty/nerd_fonts_symbols_only",
+        "ghostty/apple_sdk",         "ghostty/android_ndk",
+        "ghostty/iterm2_themes",
     } },
     .{ "the Linux headers of SDL's build", &.{"sdl/sdl_linux_deps"} },
 };
@@ -556,11 +577,15 @@ fn expect_dests(expected: []const []const u8, actual: []const File) !void {
 
 // no reference test: build tool moved from tools/release.lua; proof:
 // .ymir/local/runs/yw_c98b5339d2124914/files-lua-fff.txt and files-zig-fff.txt
-test "release plan: the macOS folder lists the binaries, fff and the licences of the server and TUI" {
+test "release plan: the macOS folder has the binaries, fff and the server and TUI licences" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const release: Release = .{ .system = .{ .os = .macos, .arch = .aarch64 }, .gui = false, .fff = true };
+    const release: Release = .{
+        .system = .{ .os = .macos, .arch = .aarch64 },
+        .gui = false,
+        .fff = true,
+    };
     try testing.expectEqualStrings(
         "ymir-2026.w49.d3.a1-nightly-macos-aarch64",
         try release.name(arena, "2026.w49.d3.a1-nightly"),
@@ -632,8 +657,9 @@ test "release plan: Windows ships the GUI and its licences, and no TUI or termin
     for (list) |file| try names.append(arena, file.dest);
     const all = try std.mem.join(arena, "\n", names.items);
     for ([_][]const u8{
-        "licenses/SDL-LICENSE.txt\n", "licenses/stb_truetype-LICENSE\n", "licenses/zig-LICENSE\n",
-        "licenses/ghostty-LICENSE\n", "licenses/wuffs-LICENSE\n",        "licenses/clay-LICENSE.md\n",
+        "licenses/SDL-LICENSE.txt\n", "licenses/stb_truetype-LICENSE\n",
+        "licenses/zig-LICENSE\n",     "licenses/ghostty-LICENSE\n",
+        "licenses/wuffs-LICENSE\n",   "licenses/clay-LICENSE.md\n",
     }) |dest| try testing.expect(std.mem.find(u8, all, dest) != null);
     try testing.expect(std.mem.find(u8, all, "uucode") == null);
     try testing.expect(std.mem.find(u8, all, "ymir-tui") == null);
