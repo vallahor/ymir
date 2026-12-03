@@ -285,6 +285,13 @@ fn lower_icon(ctx: *Context, window: *Window, id: Id, node: Element) Error!void 
     });
 }
 
+// The kit: one component per file in `kit/`.
+pub const Gap = @import("kit/gap.zig");
+pub const IconTile = @import("kit/icon_tile.zig");
+pub const IconAction = @import("kit/icon_action.zig");
+pub const TextLink = @import("kit/text_link.zig");
+pub const FoldSummary = @import("kit/fold_summary.zig");
+
 /// Square icon button with optional tooltip and loading spinner, wrapping `buttons.icon_only`.
 pub const IconButton = struct {
     pub fn new(name: []const u8, icon: command.Icon) Element {
