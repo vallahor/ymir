@@ -1695,10 +1695,11 @@ const RowWidth = struct {
     }
 };
 
-/// Measures the toolbar's rows. The views move to a second row when one row does not fit
-/// (src/gui/app_panel.odin:282, toolbar_rows :312-343); in the main pane too, so that no
-/// control falls past the pane edge. Where the first row is still too wide, the source label
-/// ellipsizes, then the head branch's box (already cut at `head_max`, :360) shrinks.
+/// Measures the toolbar's rows. The main pane keeps one row that clips at its edge, and no
+/// control shrinks (src/gui/app_panel.odin:282, :312-329; a clipping Clay row does not compress
+/// its children, src/vendor/clay/clay.h:2404-2409). In a worker pane the views move to a second
+/// row when one row does not fit (:282, toolbar_rows :312-343); where the first row is still
+/// too wide, the source label ellipsizes.
 fn toolbar_fit(
     view: *const DiffView,
     ctx: *const Context,
@@ -1707,7 +1708,6 @@ fn toolbar_fit(
     source: []const u8,
 ) ToolbarFit {
     const m = &ctx.metrics;
-    const branches = view.head_len > 0 and !view.worker.active;
     const head_label = ctx.label_size(.{ .role = .small, .style = .caption }, view.head());
     const head_full = @min(
         m.text_width(head_label.width) + m.gap(.label_overhang),
@@ -1720,6 +1720,7 @@ fn toolbar_fit(
         .head_width = head_full,
     };
     if (m.unit != .pixel) return fit;
+    if (!view.worker.active) return fit;
     const gap = m.gap(.sm);
     const small_icon = command_icon_side(ctx, .small);
     const picker = m.gap(.picker_lead) + gap + small_icon + m.gap(.picker_tail);
@@ -1727,13 +1728,6 @@ fn toolbar_fit(
     const source_text = m.text_width(source_label_size.width);
     var first: RowWidth = .{};
     first.add(picker + source_text);
-    if (branches) {
-        first.add(head_full);
-        const vs = ctx.label_size(.{ .role = .small }, "vs").width;
-        first.add(if (pane_width <= sizes.narrow) m.text_width(vs) else small_icon);
-        const base = ctx.label_size(.{ .role = .small, .style = .caption }, view.base()).width;
-        first.add(picker + m.text_width(base));
-    }
     first.add(0); // the spacer
     if (view.count > 0) {
         const t = view.totals();
@@ -1765,17 +1759,12 @@ fn toolbar_fit(
     if (view.tests_count > 0) one.add(sizes.tool_button);
     one.add(sizes.tool_button); // tree
     const pad = m.gap(.toolbar_pad);
-    fit.compact = if (view.worker.active)
-        worker_toolbar_width(view, ctx, sizes) > pane_width
-    else
-        one.total(pad, gap) > pane_width;
-    var excess = (if (fit.compact) first else one).total(pad, gap) - pane_width;
+    fit.compact = worker_toolbar_width(view, ctx, sizes) > pane_width;
+    const excess = (if (fit.compact) first else one).total(pad, gap) - pane_width;
     if (excess <= 0) return fit;
     const scale = m.line / PIXEL_LINE;
     const source_cut = @min(excess, @max(source_text - SOURCE_TEXT_MIN * scale, 0));
     fit.source_room = source_text - source_cut;
-    excess -= source_cut;
-    if (branches) fit.head_width = @max(head_full - @max(excess, 0), 0);
     return fit;
 }
 

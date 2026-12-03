@@ -751,15 +751,10 @@ pub const Status = struct {
         }
         var ring_action: StatusMore.Action = .none;
         if (status.context_window > 0 and pixels) {
-            // A narrow row drops the counts before it pushes the handle past its right edge.
-            var form: RingForm = .counts;
-            if (more_skills != null) {
-                var need = leading + status.ring_part_width(ctx, .counts) + gap;
-                for (totals[0..count]) |label| need += ctx.text_size(.small, label).width + gap;
-                if (need + StatusMore.slot_width(line / 20) > width) form = .percent;
-            }
-            ring_action = try status.draw_ring_part(ctx, .none, running, form);
-            if (more_skills != null) leading += status.ring_part_width(ctx, form) + gap;
+            // A narrow row keeps the counts; the row's end cuts them
+            // (src/gui/app_ctxmeter.odin:37-44, src/gui/app_statusrow.odin:36-46).
+            ring_action = try status.draw_ring_part(ctx, .none, running);
+            if (more_skills != null) leading += status.ring_part_width(ctx) + gap;
         } else if (status.context_window > 0) {
             var buffer: [PART_BYTES_MAX]u8 = undefined;
             const tokens = format_tokens(&buffer, status.context_tokens, status.context_window);
@@ -768,6 +763,8 @@ pub const Status = struct {
         }
         // Reserve the handle before placing the optional totals. Keep their order. When the
         // left flank fills, continue the totals on the right if the whole suffix fits there.
+        // When the totals before the handle would push it past the row's end, they go after
+        // it, and the row's end cuts them (src/gui/app_statusrow.odin:36-46).
         var insert_at = count;
         var widths: [3]f32 = @splat(0);
         if (more_skills != null) {
@@ -779,6 +776,7 @@ pub const Status = struct {
                 w.* = ctx.text_size(.small, label).width + gap;
                 left += w.*;
             }
+            const handle_out = left + StatusMore.slot_width(line / 20) > width;
             var split = count;
             while (split > 0 and left > room) {
                 split -= 1;
@@ -786,6 +784,7 @@ pub const Status = struct {
                 right += widths[split];
             }
             if (left <= room and right <= room) insert_at = split;
+            if (handle_out) insert_at = split;
         }
         var action: StatusMore.Action = .none;
         for (0..count + 1) |i| {
@@ -894,7 +893,7 @@ pub const Status = struct {
                     break :chip ctx.text_size(.small, label).width + 2 * ctx.metrics.gap(.lg);
                 },
                 .fill => 0,
-                .ctx => if (status.context_window > 0) status.ring_part_width(ctx, .counts) else -1,
+                .ctx => if (status.context_window > 0) status.ring_part_width(ctx) else -1,
                 else => if (status.format_text(&buffer, kind, text)) |label|
                     ctx.text_size(.small, label).width
                 else
@@ -965,12 +964,7 @@ pub const Status = struct {
             } else if (kind == .skills) {
                 if (try draw_skills_chip(ctx, skills.?)) action = .skills;
             } else if (kind == .ctx) {
-                const ring = try status.draw_ring_part(
-                    ctx,
-                    .{ .number = index },
-                    running,
-                    .counts,
-                );
+                const ring = try status.draw_ring_part(ctx, .{ .number = index }, running);
                 if (ring != .none) action = ring;
             } else {
                 var label = small;
@@ -1001,27 +995,22 @@ pub const Status = struct {
     }
 
     /// The text after the ring: "42% · 84k/200k", or "–/200k" while the agent has no count.
-    /// `.percent` keeps "42%" (or "–") for a row too narrow for the counts.
-    fn ring_text(status: *const Status, buffer: *[PART_BYTES_MAX]u8, form: RingForm) []const u8 {
+    fn ring_text(status: *const Status, buffer: *[PART_BYTES_MAX]u8) []const u8 {
         var window_buffer: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
         const window = worker_activity.fmt_tokens(status.context_window, &window_buffer);
         if (status.context_percent()) |percent| {
-            if (form == .percent) {
-                return std.mem.print(buffer, "{d}%", .{percent}) catch unreachable;
-            }
             var used_buffer: [worker_activity.TOKEN_BYTES_MAX]u8 = undefined;
             const used = worker_activity.fmt_tokens(status.context_tokens.?, &used_buffer);
             return std.mem.print(buffer, "{d}% · {s}/{s}", .{ percent, used, window }) catch
                 unreachable;
         }
-        if (form == .percent) return "–";
         return std.mem.print(buffer, "–/{s}", .{window}) catch unreachable;
     }
 
-    fn ring_part_width(status: *const Status, ctx: *Context, form: RingForm) f32 {
+    fn ring_part_width(status: *const Status, ctx: *Context) f32 {
         var buffer: [PART_BYTES_MAX]u8 = undefined;
         const scale = ctx.metrics.line / 20;
-        const text = status.ring_text(&buffer, form);
+        const text = status.ring_text(&buffer);
         return (RING_PX + RING_GAP_PX) * scale + ctx.text_size(.small, text).width;
     }
 
@@ -1032,7 +1021,6 @@ pub const Status = struct {
         ctx: *Context,
         key: ymui.id.Key,
         running: bool,
-        form: RingForm,
     ) Error!StatusMore.Action {
         const id = try ctx.make_id(@src(), key);
         const hit = try ymui.element.interact(ctx, @src(), id, .{});
@@ -1050,7 +1038,7 @@ pub const Status = struct {
             .align_y = .center,
         });
         defer ymui.box_end(ctx);
-        try status.draw_ring(ctx, form);
+        try status.draw_ring(ctx);
         status.context_card = .none;
         if (!status.context_open) return .none;
         const chip = ctx.box_of(id) orelse {
@@ -1248,9 +1236,9 @@ pub const Status = struct {
         return w.buffered();
     }
 
-    fn draw_ring(status: *const Status, ctx: *Context, form: RingForm) Error!void {
+    fn draw_ring(status: *const Status, ctx: *Context) Error!void {
         var buffer: [PART_BYTES_MAX]u8 = undefined;
-        try draw_context_ring(ctx, status.context_percent(), status.ring_text(&buffer, form));
+        try draw_context_ring(ctx, status.context_percent(), status.ring_text(&buffer));
     }
 };
 
@@ -1285,9 +1273,6 @@ pub fn draw_context_ring(ctx: *Context, percent: ?i128, text: []const u8) Error!
     const label: ymui.element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
     _ = try ymui.label(ctx, @src(), text, label);
 }
-
-/// The ring's text: the percent and the counts, or the percent only on a narrow row.
-const RingForm = enum { counts, percent };
 
 /// The ring's diameter and the gap before its text, in logical px at a 20 px line.
 const RING_PX = 13;
