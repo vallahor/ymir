@@ -307,6 +307,15 @@ pub fn build(b: *std.Build) void {
     p0_driver.has_side_effects = true;
     b.step("p0_driver", "Run the P1 process driver on this build's server")
         .dependOn(&p0_driver.step);
+    // `zig build bench_arm -- APP_TREE DIR | --clean DIR`: the Zig server arm of the bench
+    // runner. The tool builds the ReleaseFast server itself, with the app's build id.
+    const bench_arm = b.addRunArtifact(tool_exe(b, "bench_arm"));
+    bench_arm.setCwd(b.path("."));
+    bench_arm.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    bench_arm.addPassthruArgs();
+    bench_arm.has_side_effects = true;
+    b.step("bench_arm", "Make a bench arm dir (APP_TREE DIR, or --clean DIR, after --)")
+        .dependOn(&bench_arm.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1522,6 +1531,7 @@ const TOOL_ROOTS = [_][]const u8{
     "gui_scroll_probe",
     "p0_driver",
     "gui_idle",
+    "bench_arm",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.

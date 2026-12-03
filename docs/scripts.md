@@ -246,6 +246,7 @@ shell either.
 | `tools/gui_scroll_probe.zig` | runs the native window scroll probe in a private root under `YMIR_SCRATCH`, captures its window before and after a wheel scroll and counts the changed timeline pixels (macOS; docs/metrics/gui-window) | `zig build gui_scroll_probe -Dgui` |
 | `tools/p0_driver.zig` | the P1 process driver: request plus reply, an 8-client fan-out and a 960 KiB settings write and read through a host's socket, in a checked private root (docs/metrics/p0.md) | `zig build p0_driver -Doptimize=ReleaseFast` |
 | `tools/gui_idle.zig` | the idle check of the app window in a checked private root: no build and no present for 5 or 60 s, then one input frame after a 1 px resize (macOS; docs/metrics/gui-window) | `zig build gui_idle -Dgui [-- 5\|60 [STDERR_FILE]]` |
+| `tools/bench_arm.zig` | makes the Zig server arm dir of the bench runner: a shared clone of the app checkout, its build and this server built ReleaseFast with the app's build id; `--clean DIR` removes such a dir | `zig build bench_arm -- APP_TREE DIR` |
 
 ## Lua tools that move to Zig
 
@@ -256,7 +257,7 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 |---|---|---|---|
 | backend_conformance | nothing; an opt-in live probe of the Claude Code and agy backends, run by hand | 2026-12-01 | move to Zig |
 | bench | the bench decision (docs/lessons/decisions); by hand, with the reference binaries | 2026-11-23 | move to Zig |
-| bench_arm | nothing in this repository; the external bench runner, by hand | 2026-11-23 | move to Zig |
+| bench_arm | nothing in this repository; the external bench runner, by hand | 2026-11-23 | moved: `tools/bench_arm.zig` |
 | capture_slash_menu | nothing; a checkpoint capture of one fixture, which `ymir --fixture --capture` makes directly | 2026-11-23 | delete as dead |
 | codemode_bench | by hand; codemode_parity reads its chunks as data (lane LZ3) | 2026-11-21 | move to Zig; the chunks stay as data |
 | gui_idle | docs/metrics/gui-window/README.md | 2026-11-23 | moved: `tools/gui_idle.zig` |
