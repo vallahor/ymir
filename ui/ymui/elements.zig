@@ -22,6 +22,7 @@ const metrics = @import("metrics.zig");
 const command = @import("command.zig");
 const event_file = @import("event.zig");
 const id_file = @import("id.zig");
+const clay = @import("clay.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const style_file = @import("style.zig");
@@ -345,7 +346,10 @@ pub const Element = enum(u32) {
     }
     /// A one-line text child; also the accessible label of the element.
     pub fn label(e: Element, bytes: []const u8) Element {
-        return e.accessible_label(bytes).child(text(bytes).whitespace_nowrap());
+        const window = window_now();
+        const one_line = window.add_node(.{ .kind = .text, .bytes = bytes, .wrap = .none });
+        if (e != .none) window.nodes.items[@backingInt(e)].label = bytes;
+        return e.child(one_line);
     }
     pub fn on_click(e: Element, listener: Listener) Element {
         if (node_of(e)) |n| n.click = add_listener(listener);
@@ -367,15 +371,18 @@ pub const Element = enum(u32) {
 
     // Children.
     pub fn child(e: Element, item: Element) Element {
-        const parent = node_of(e) orelse return e;
-        const added = node_of(item) orelse return e;
+        if (e == .none or item == .none) return e;
+        // One window lookup for the three nodes: the builders run once per element.
+        const nodes = window_now().nodes.items;
+        const parent = &nodes[@backingInt(e)];
+        const added = &nodes[@backingInt(item)];
         assert(!added.flags.attached);
         assert(parent.kind == .div);
         added.flags.attached = true;
         if (parent.last == .none) {
             parent.first = item;
         } else {
-            node_of(parent.last).?.next = item;
+            nodes[@backingInt(parent.last)].next = item;
         }
         parent.last = item;
         return e;
@@ -742,7 +749,15 @@ pub fn widget(value: Widget) Element {
 /// Button replaces it.
 pub const Button = struct {
     pub fn new(name: []const u8) Element {
-        return div().id(name).style(.subtle).focusable().control(.medium).semantic(.button);
+        // One store write instead of a chain of setters: a button is a common element.
+        return window_now().add_node(.{
+            .kind = .div,
+            .name = .{ .text = name },
+            .style = .subtle,
+            .flags = .{ .styled = true, .focusable = true, .control = true },
+            .control = .medium,
+            .semantic = .button,
+        });
     }
 };
 
@@ -832,6 +847,18 @@ const Open = struct {
     closes: u8,
 };
 
+/// The id of `node` at `position` among its siblings, in the open scope.
+fn make_node_id(ctx: *Context, node: *const Node, position: u32) Error!Id {
+    return switch (node.name) {
+        .position => ctx.make_id_of(POSITION_SRC, position),
+        // The seed keeps a name apart from a position.
+        .text => |name| ctx.make_id_of(NAME_SRC, std.hash.Wyhash.hash(NAME_SEED, name)),
+        .src => |location| ctx.make_id(location.*, .none),
+    };
+}
+
+const NAME_SEED = 0x6e616d65;
+
 fn src_and_key(node: *const Node, position: u32) struct { SourceLocation, Key } {
     return switch (node.name) {
         // The position goes in the column: one hash input less than a number key.
@@ -859,8 +886,7 @@ fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
                 if (current == root) root_id = id;
             },
             .widget => {
-                const src, const key = src_and_key(node, position);
-                const id = try ctx.make_id(src, key);
+                const id = try make_node_id(ctx, node, position);
                 if (current == root) root_id = id;
                 try node.widget.lower(ctx, window, id, current);
             },
@@ -905,17 +931,39 @@ fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
 }
 
 fn lower_text(ctx: *Context, node: *const Node, position: u32, inherit: Inherit) Error!Id {
-    const src, const key = src_and_key(node, position);
-    return element.label(ctx, src, node.bytes, .{
-        .key = key,
-        .tag = node.tag,
-        .accessible_label = node.label,
+    const id = try make_node_id(ctx, node, position);
+    const tag = try ctx.add_tag(id, node.tag);
+    const color = if (node.text_color != .none) node.text_color else inherit.color;
+    // The text goes straight to the frame, with the values `element.label` gives it (the
+    // defaults of `element.LabelOptions` for the rest).
+    try ctx.text_element(id, node.bytes, .{
+        .text_color = ctx.rgba_of(color),
+        .wrap_mode = switch (node.wrap) {
+            .words => .words,
+            .newlines => .newlines,
+            .none => .none,
+        },
+    }, .{
+        .semantic = .text,
+        .label = try ctx.add_text(node.label),
         .role = if (node.flags.role_set) node.role else inherit.role,
-        .color = if (node.text_color != .none) node.text_color else inherit.color,
-        .opacity = inherit.opacity,
+        .type_style = .normal,
         .mods = inherit.mods,
-        .wrap = node.wrap,
+        .text_width = if (node.wrap == .none) .label else .advance,
+        .ink_anchor = .none,
+        .color = color,
+        .ink_override = null,
+        .code = .none,
+        .text_opacity = inherit.opacity,
+        .shine = null,
+        .icon = .none,
+        .icon_size = .normal,
+        .rotation = 0,
+        .file_icon = null,
+        .link = .empty,
+        .tag = tag,
     });
+    return id;
 }
 
 const Opened = struct { id: Id, inherit: Inherit, closes: u8 };
@@ -930,13 +978,18 @@ fn open_div(
 ) Error!Opened {
     var closes: u8 = 0;
     const src, const key = src_and_key(node, position);
-    var options = box_options(ctx, node, parent_direction);
+    var width = node.width;
+    var height = node.height;
+    if (node.flags.grow_main) switch (parent_direction) {
+        .row => width = .grow,
+        .column => height = .grow,
+    };
+    if (node.flags.control) height = node.control.height(&ctx.metrics);
     if (node.margin.any()) {
-
         // The margin box takes the place in the parent; the element fills it on a grown axis.
         try element.box_open(ctx, try ctx.make_id(MARGIN_SRC, key), .{
-            .width = if (options.width == .grow) .grow else .fit,
-            .height = if (options.height == .grow) .grow else .fit,
+            .width = if (width == .grow) .grow else .fit,
+            .height = if (height == .grow) .grow else .fit,
             .insets = .{
                 .left = node.margin.left,
                 .right = node.margin.right,
@@ -946,7 +999,7 @@ fn open_div(
         });
         closes += 1;
     }
-    const id = try ctx.make_id(src, key);
+    const id = try make_node_id(ctx, node, position);
     var inherit = parent_inherit;
     if (node.flags.role_set) inherit.role = node.role;
     if (node.text_color != .none) inherit.color = node.text_color;
@@ -967,35 +1020,163 @@ fn open_div(
             .click = node.click != .none,
         });
         states = hit.states(node.flags.selected, node.flags.disabled);
-        try queue_events(ctx, window, node, id, hit);
+        if (listens) try queue_events(ctx, window, node, id, hit);
     }
 
+    var look: Look = .{
+        .fill = node.bg,
+        .border = node.border,
+        .border_color = node.border_color,
+        .radius = node.radius,
+    };
     if (node.flags.styled) {
         const resolved = try element.resolve_hover(ctx, src, id, node.style, states);
         inherit.color = resolved.text();
         inherit.opacity = resolved.look.text_opacity;
         inherit.mods = resolved.focus_mark(&ctx.metrics);
-        try element.styled_open(ctx, id, resolved, options);
-        return .{ .id = id, .inherit = inherit, .closes = closes + 1 };
+        look = .{
+            .states = resolved.states,
+            .fill = resolved.look.fill,
+            .fill_override = resolved.fill_override,
+            .border = resolved.border,
+            .border_color = if (resolved.look.border == .none) .border else resolved.look.border,
+            .radius = resolved.radius,
+        };
+    } else {
+        // The state tokens over the resting ones.
+        const refines = [_]struct { on: bool, refine: Refine }{
+            .{ .on = states.hover and !states.disabled, .refine = node.hover },
+            .{ .on = states.active and !states.disabled, .refine = node.active },
+        };
+        for (refines) |item| {
+            if (!item.on) continue;
+            if (item.refine.bg != .none) look.fill = item.refine.bg;
+            if (item.refine.border != .none) look.border_color = item.refine.border;
+            if (item.refine.text != .none) inherit.color = item.refine.text;
+        }
+        if (node.flags.scroll_y) {
+            var options = box_options(ctx, node, parent_direction);
+            options.fill = look.fill;
+            options.border_color = look.border_color;
+            try open_scroll(ctx, node, id, options);
+            return .{ .id = id, .inherit = inherit, .closes = closes + 2 };
+        }
     }
-
-    // The state tokens over the resting ones.
-    const refines = [_]struct { on: bool, refine: Refine }{
-        .{ .on = states.hover and !states.disabled, .refine = node.hover },
-        .{ .on = states.active and !states.disabled, .refine = node.active },
-    };
-    for (refines) |item| {
-        if (!item.on) continue;
-        if (item.refine.bg != .none) options.fill = item.refine.bg;
-        if (item.refine.border != .none) options.border_color = item.refine.border;
-        if (item.refine.text != .none) inherit.color = item.refine.text;
-    }
-    if (node.flags.scroll_y) {
-        try open_scroll(ctx, node, id, options);
-        return .{ .id = id, .inherit = inherit, .closes = closes + 2 };
-    }
-    try element.box_open(ctx, id, options);
+    // The box goes straight to the frame, with the declaration that `element.box_open` makes
+    // from the same options (the test "elements: the same record as begin/end" holds them equal).
+    const tag = try ctx.add_tag(id, node.tag);
+    try ctx.open(id, div_declaration(ctx, node, width, height, look), .{
+        .semantic = node.semantic,
+        .label = try ctx.add_text(node.label),
+        .states = look.states,
+        .color = look.fill,
+        .fill_override = look.fill_override,
+        .border_color = look.border_color,
+        .border = look.border,
+        .radius = look.radius,
+        .tag = tag,
+    });
     return .{ .id = id, .inherit = inherit, .closes = closes + 1 };
+}
+
+/// The paint of a div after its style and its state tokens.
+const Look = struct {
+    states: style_file.States = .{},
+    fill: ColorToken,
+    fill_override: ?command.Rgba = null,
+    border: BorderKind,
+    border_color: ColorToken,
+    radius: Radius,
+};
+
+/// The Clay declaration of a div: the one `element.box_declaration` makes from `box_options`.
+fn div_declaration(
+    ctx: *const Context,
+    node: *const Node,
+    width: Sizing,
+    height: Sizing,
+    look: Look,
+) clay.ElementDeclaration {
+    const frame_metrics = &ctx.metrics;
+    const pixel = frame_metrics.unit == .pixel;
+    var padding: [4]u16 = undefined;
+    var gap = node.gap;
+    var align_x: Align = if (node.direction == .row) node.justify else node.items;
+    var align_y: Align = if (node.direction == .row) node.items else node.justify;
+    if (node.flags.control) {
+        // The box of `element.button`: an overlay border, so no room for it in pixels.
+        const border: BorderKind = if (pixel) .none else look.border;
+        const horizontal: Space = if (pixel) .lg else .xs;
+        const vertical: Space = if (pixel) .none else .xs;
+        const x = element.box_padding(frame_metrics, horizontal, border);
+        const y = element.box_padding(frame_metrics, vertical, border);
+        padding = .{ x, x, y, y };
+        gap = .toolbar_pad;
+        align_x = .center;
+        align_y = .center;
+    } else {
+        padding = .{
+            element.box_padding(frame_metrics, node.padding.left, look.border),
+            element.box_padding(frame_metrics, node.padding.right, look.border),
+            element.box_padding(frame_metrics, node.padding.top, look.border),
+            element.box_padding(frame_metrics, node.padding.bottom, look.border),
+        };
+    }
+    const border_width = frame_metrics.border(look.border);
+    var radius = frame_metrics.radius(look.radius);
+    // On a small button the two pill corners meet at the center of its short side.
+    if (look.radius == .pill and pixel) {
+        if (width == .fixed) radius = @min(radius, width.fixed / 2);
+        if (height == .fixed) radius = @min(radius, height.fixed / 2);
+    }
+    return .{
+        .layout = .{
+            .sizing = .{
+                .width = element.sizing_axis_bounded(width, node.width_min, node.width_max),
+                .height = element.sizing_axis_bounded(height, node.height_min, node.height_max),
+            },
+            .padding = .{
+                .left = padding[0],
+                .right = padding[1],
+                .top = padding[2],
+                .bottom = padding[3],
+            },
+            .child_gap = frame_metrics.space(gap),
+            .child_alignment = .{
+                .x = switch (align_x) {
+                    .start => .left,
+                    .center => .center,
+                    .end => .right,
+                },
+                .y = switch (align_y) {
+                    .start => .top,
+                    .center => .center,
+                    .end => .bottom,
+                },
+            },
+            .layout_direction = switch (node.direction) {
+                .row => .left_to_right,
+                .column => .top_to_bottom,
+            },
+        },
+        .background_color = if (look.fill == .none) .{} else ctx.rgba_of(look.fill),
+        .corner_radius = .{
+            .top_left = radius,
+            .top_right = radius,
+            .bottom_left = radius,
+            .bottom_right = radius,
+        },
+        .clip = .{ .horizontal = node.flags.clip_x, .vertical = node.flags.clip_y },
+        .border = .{
+            .color = if (look.border == .none) .{} else ctx.rgba_of(look.border_color),
+            .width = .{
+                .left = border_width,
+                .right = border_width,
+                .top = border_width,
+                .bottom = border_width,
+            },
+        },
+    };
 }
 
 fn box_options(ctx: *const Context, node: *const Node, parent: Direction) element.BoxOptions {

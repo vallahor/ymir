@@ -104,27 +104,31 @@ call site; otherwise the place among the siblings keys it.
 
 ## Measurement
 
-`zig build bench_elements -Doptimize=ReleaseFast -- 8000 200` (`tools/elements_bench.zig`) draws one
-screen piece in both APIs: a column of 200 status-row "Skills (N)" chips, each a compact subtle
-button with a label, as `ui/app/status.zig` draws it. Both APIs name each chip by its label. The
-Context and the recorder run on a counting allocator; the counts start after 4 warm-up frames.
-Five rounds alternate the APIs; the table gives the fastest round of each (Apple M-series laptop,
-other processes running, so single rounds vary by up to 30 %).
+`zig build bench_elements -Doptimize=ReleaseFast -- 100 200` (`tools/elements_bench.zig`) draws
+one screen piece in both APIs: a column of 200 status-row "Skills (N)" chips, each a compact
+subtle button with a label, as `ui/app/status.zig` draws it. Both APIs name each chip by its label
+and make the same 401 ids. Each API has its own Context and recorder on a counting allocator; the
+counts start after 4 warm-up frames. In one process the APIs take turns, 100 batches of 100
+frames each, so a slow spell of the machine hits all of them. The table gives the fastest batch of
+5 runs (Apple M-series laptop, other processes running).
 
-| Frame | ns/frame | Allocations per frame |
+| Frame | Best ns/frame | Allocations in 10 000 frames |
 |---|---|---|
-| begin/end API | 92 496 | 0 |
-| element API | 103 472 | 0 |
-| element API, build only (no lowering) | 19 167 | 0 |
-| empty frame (shared cost) | 15 667 | 0 |
+| begin/end API | 106 352 | 0 |
+| element API | 99 245 | 0 |
+| element API, build only (no lowering) | 21 696 | 0 |
+| empty frame (shared cost) | 18 276 | 0 |
 
 - No allocation on the steady path in either API.
-- The element API costs about 12 % more on this piece (about 55 ns per element). The build of the
-  tree costs about 3.5 µs (9 ns per element); the rest is the lowering.
-- The text children name their position in the column of their source location, not in a number
-  key: one hash input less per text. This took the gap from about 15 % to 12 %.
-- Goal 1 (equal or better frame time) is not met yet. A profile (`sample`) shows the extra time in
-  `open_div`, `box_options` and the node reads of `lower_tree`; the next step is a smaller `Node`
-  and options built in place.
+- The element API is about 7 % faster on this piece; each of the 5 runs gives the same order
+  (new 5 to 9 % faster on the best batch and on the mean).
+- The build of the tree costs about 3.4 µs (17 ns per chip). The lowering wins it back and more:
+  - A div goes straight to `ctx.open` with its Clay declaration (`div_declaration`), not through
+    `element.BoxOptions`, `box_declaration` and `styled_open`.
+  - A text goes straight to `ctx.text_element`, not through `element.LabelOptions`.
+  - An element named by its position or by a text gets its id from one hash of 8 bytes
+    (`Context.make_id_of`), not from the hash of the source location and a key.
+- The test "elements: a screen gives the same record as the begin/end API" holds the declarations
+  of the direct path equal to the begin/end ones.
 
 Raw output: `.ymir/local/runs/yw_f0ead4c4d6b7f4c5/elements_bench.txt`.
