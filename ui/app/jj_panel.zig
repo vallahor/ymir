@@ -539,23 +539,15 @@ pub const State = struct {
         if (self.changes.items.len <= 1) return;
         const tail = self.changes.items[1..@min(self.changes.items.len, STACK_ROWS_MAX + 1)];
 
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_stack",
-            .width = .grow,
-            .gap = .xs,
-        });
-        defer ymui.column_end(ctx);
+        const stack = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("jj_stack").w(.grow).gap(.xs));
+        defer stack.end(ctx);
 
         for (tail, 0..) |ch, idx| {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .tag = "jj_stack_row",
-                .width = .grow,
-                .padding_x = .xs,
-                .gap = .sm,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row_id = try ctx.make_id(@src(), .{ .number = idx });
+            const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id)
+                .tag("jj_stack_row").w(.grow).px(.xs).gap(.sm).items_center());
+            defer row.end(ctx);
 
             _ = try ymui.label(ctx, @src(), ch.id, .{
                 .color = .accent,
