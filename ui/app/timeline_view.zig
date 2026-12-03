@@ -39,6 +39,9 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const kit = ymui.components;
+const elements = ymui.elements;
+const Element = elements.Element;
+const div = elements.div;
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const Images = @import("Images.zig");
@@ -4215,10 +4218,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         } else {
             const step = ymui.anim_step(ctx, @src());
             // The row is as high as the one-line label, so the dot centers on the text line.
-            _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
-            try working_dot(ctx, step);
-            try shimmer_label(ctx, caption, step);
-            ymui.row_end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().gap(.sm).items_center()
+                .child(working_dot(ctx, step))
+                .child(kit.ShimmerLabel.new(caption, live_sweep(ctx, step))));
         }
         ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
     }
@@ -6078,12 +6082,11 @@ fn message_footer(
     /// Replaces the local timezone offset of the message time (tests).
     tz_offset_s: ?i64,
 ) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .height = .{ .fixed = height },
-        .gap = .md,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var footer = try tree.begin(ctx, div().h(.{ .fixed = height }).gap(.md).items_center()
+        .at(@src()));
+    defer footer.end(ctx);
     const retry_row: ?u32 = if (row.kind == .agent_message)
         if (timeline) |tl| failed_turn_prompt_row(tl, row) else null
     else
@@ -6112,25 +6115,11 @@ fn message_footer(
     const held = ctx.capture == copy or ctx.capture == layers;
     if (!over and !group_hit.ring and !held) return;
     const user = row.kind == .user_message;
-    if (user) try message_time(ctx, row.at_s, tz_offset_s);
+    if (user) try footer.lower(ctx, message_time(row.at_s, tz_offset_s));
     const hit = try ymui.element.interact(ctx, @src(), copy, .{});
     const copied_copy = copied_active and feedback.?.kind == .copy;
-    try ymui.element.box_open(ctx, copy, .{
-        .semantic = .button,
-        .width = .{ .fixed = height },
-        .height = .{ .fixed = height },
-        .align_x = .center,
-        .align_y = .center,
-        .tag = "copy_message",
-    });
     const copy_icon: ymui.command.Icon = if (copied_copy) .check else .copy;
-    _ = try ymui.label(ctx, @src(), copy_icon.glyph(), .{
-        .icon = copy_icon,
-        .icon_size = .medium,
-        .color = .muted,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
+    try footer.lower(ctx, icon_button_face(copy, height, copy_icon).tag("copy_message"));
     if (hit.fired()) {
         // The reference trims the outer spaces first (app_msg_actions.odin:81-82).
         try ctx.copy(std.mem.trim(u8, copy_text(row), " \t\r\n\x0b\x0c"));
@@ -6143,22 +6132,9 @@ fn message_footer(
             if (span.last) {
                 const layers_hit = try ymui.element.interact(ctx, @src(), layers, .{});
                 const copied_turn = copied_active and feedback.?.kind == .turn_md;
-                try ymui.element.box_open(ctx, layers, .{
-                    .semantic = .button,
-                    .width = .{ .fixed = height },
-                    .height = .{ .fixed = height },
-                    .align_x = .center,
-                    .align_y = .center,
-                    .tag = "copy_turn_md",
-                });
                 const layers_icon: ymui.command.Icon = if (copied_turn) .check else .layers;
-                _ = try ymui.label(ctx, @src(), layers_icon.glyph(), .{
-                    .icon = layers_icon,
-                    .icon_size = .medium,
-                    .color = .muted,
-                    .wrap = .none,
-                });
-                ymui.box_end(ctx);
+                const face = icon_button_face(layers, height, layers_icon).tag("copy_turn_md");
+                try footer.lower(ctx, face);
                 try ymui.Tooltip.new(layers).text("Copy turn as Markdown").side(.above).show(ctx);
                 if (layers_hit.fired()) {
                     var buf: [COPY_BYTES_MAX]u8 = undefined;
@@ -6180,25 +6156,28 @@ fn message_footer(
         }
     }
     if (copied_active) {
-        _ = try ymui.label(ctx, @src(), "Copied", .{ .role = .small, .wrap = .none });
+        try footer.lower(ctx, small_text(elements.text("Copied"), .text));
         ctx.wake_at(feedback.?.until_ms, @src());
     }
-    if (!user) try message_time(ctx, row.at_s, tz_offset_s);
+    if (!user) try footer.lower(ctx, message_time(row.at_s, tz_offset_s));
+}
+
+/// A square button `side` wide with a muted icon in its middle; the caller reads `id` first.
+fn icon_button_face(id: ymui.Id, side: f32, icon: ymui.command.Icon) Element {
+    return div().with_id(id).semantic(.button).w(.{ .fixed = side }).h(.{ .fixed = side })
+        .justify_center().items_center()
+        .child(kit.Icon.new(icon).icon_size(.medium).text_color(.muted));
 }
 
 /// The message's local time "HH:MM"; `tz_offset_s` replaces the local offset.
 /// reference: src/gui/app_msg_actions.odin:89-91 (local_offset_s, then format_hm)
-fn message_time(ctx: *Context, at_s: ?i64, tz_offset_s: ?i64) Error!void {
-    if (at_s) |seconds| {
-        const offset = tz_offset_s orelse ymir_client.time.local_offset_s(seconds);
-        const local = seconds + offset;
-        const minutes: u16 = @intCast(@mod(@divFloor(local, 60), 24 * 60));
-        var buffer: [5]u8 = undefined;
-        const time = std.mem.print(&buffer, "{d:0>2}:{d:0>2}", .{
-            minutes / 60, minutes % 60,
-        }) catch unreachable;
-        _ = try ymui.label(ctx, @src(), time, .{ .role = .small, .color = .faint, .wrap = .none });
-    }
+fn message_time(at_s: ?i64, tz_offset_s: ?i64) Element {
+    const seconds = at_s orelse return .none;
+    const offset = tz_offset_s orelse ymir_client.time.local_offset_s(seconds);
+    const local = seconds + offset;
+    const minutes: u16 = @intCast(@mod(@divFloor(local, 60), 24 * 60));
+    const time = elements.fmt_text("{d:0>2}:{d:0>2}", .{ minutes / 60, minutes % 60 });
+    return small_text(time, .faint);
 }
 
 const BUBBLE_INK: ymui.element.LabelOptions = .{ .color = .strong, .wrap = .none };
@@ -6890,6 +6869,9 @@ fn draw_line(
         },
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
+            var tree = elements.open(ctx);
+            defer tree.close();
+            const pad_x: ymui.metrics.Space = if (ctx.metrics.unit == .pixel) .sm else .none;
             const failed = row.state == .failed;
             // reference: src/gui/app_tools.odin:249-276 (tool_icon_color, tool_row_icon)
             const icon: ymui.command.Icon = switch (row.detail) {
@@ -6904,7 +6886,8 @@ fn draw_line(
                 .pending, .completed => .muted,
             };
             const is_plan = row.detail == .tool and plan_view.is_plan_tool(row.title);
-            const action = try kit.IconTile.put_lane(ctx, @src(), icon, icon_color);
+            const lane = kit.IconTile.lane(icon).text_color(icon_color).at(@src());
+            const action = try tree.lower_id(ctx, lane);
             if (!is_plan) chevron_press(view, ctx, action, row.index);
             if (is_plan) {
                 var plan_buf: [256]u8 = undefined;
@@ -6914,7 +6897,7 @@ fn draw_line(
                     ymui.anim_step(ctx, @src())
                 else
                     null;
-                try shimmer_label(ctx, summary, step);
+                try tree.lower(ctx, kit.ShimmerLabel.new(summary, live_sweep(ctx, step)));
             } else if (row.detail == .tool) {
                 const verb = row.detail.tool.verb;
                 const active = row.state == .running or row.state == .pending;
@@ -6947,7 +6930,8 @@ fn draw_line(
                 const shell_call = verb == .bash or verb == .shell_list;
                 const not_run = failed and shell_call and
                     tool_row.exit_code(row.body).code == null;
-                try shimmer_label(ctx, if (not_run) "Failed to run" else verb_caption, step);
+                const verb_shown = if (not_run) "Failed to run" else verb_caption;
+                try tree.lower(ctx, kit.ShimmerLabel.new(verb_shown, live_sweep(ctx, step)));
                 // A shell read shows its file as a read does (app_tools.odin:568-575).
                 const shell = if (verb == .bash or verb == .shell_list)
                     tool_row.bash_kind(row.subject)
@@ -7038,39 +7022,16 @@ fn draw_line(
                     show_clock or silent_text.len > 0 or row_hot;
                 // reference: src/gui/app_tools.odin:561-574 ("question · answer")
                 if (verb == .ask_user and ask_ans.len > 0) {
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .tag = "ask_row_summary",
-                        .width = .grow,
-                        .clip_x = true,
-                        .align_y = .center,
-                        .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
-                    });
-                    if (subject.len > 0) {
-                        _ = try ymui.label(ctx, @src(), clip(subject), .{
-                            .role = .ui,
-                            .color = .muted,
-                            .wrap = .none,
-                        });
-                        _ = try ymui.label(ctx, @src(), " · ", .{
-                            .role = .ui,
-                            .color = .muted,
-                            .wrap = .none,
-                        });
-                    }
-                    _ = try ymui.label(ctx, @src(), clip(ask_ans), .{
-                        .role = .ui,
-                        .color = .text,
-                        .wrap = .none,
-                    });
-                    ymui.row_end(ctx);
+                    const asked = subject.len > 0;
+                    const question: Element = if (asked) muted_text(clip(subject)) else .none;
+                    const dot: Element = if (asked) muted_text(" · ") else .none;
+                    try tree.lower(ctx, div().tag("ask_row_summary").w(.grow).overflow_x_hidden()
+                        .items_center().px(pad_x)
+                        .child(question)
+                        .child(dot)
+                        .child(elements.text(clip(ask_ans)).whitespace_nowrap()));
                 } else if (link_match) |match| {
                     const grow = marks_right and !file;
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .width = if (grow) .grow else .fit,
-                        .clip_x = grow,
-                        .align_y = .center,
-                        .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
-                    });
                     const link_id = try ctx.make_id(@src(), .{ .number = row.index });
                     const link_hit = try ymui.element.interact(
                         ctx,
@@ -7078,17 +7039,20 @@ fn draw_line(
                         link_id,
                         .{ .tab = null },
                     );
-                    try ymui.element.box_open(ctx, link_id, .{
-                        .tag = "tool_worker_link",
-                        .semantic = .button,
-                        .align_y = .center,
-                    });
-                    _ = try ymui.label(ctx, @src(), clip(link_who), .{
-                        .role = .ui,
-                        .color = if (link_hit.pressed) .muted else .accent,
-                        .wrap = .none,
-                    });
-                    ymui.element.box_end(ctx);
+                    const link_color: ColorToken = if (link_hit.pressed) .muted else .accent;
+                    const rest: Element = if (link_who.len < subject.len)
+                        elements.text(clip(subject[link_who.len..]))
+                            .text_color(if (row_hot) .text else .muted).whitespace_nowrap()
+                    else
+                        .none;
+                    var link_row = div().w(if (grow) .grow else .fit).items_center().px(pad_x)
+                        .child(div().with_id(link_id).tag("tool_worker_link").semantic(.button)
+                            .items_center()
+                            .child(elements.text(clip(link_who)).text_color(link_color)
+                            .whitespace_nowrap()))
+                        .child(rest);
+                    if (grow) link_row = link_row.overflow_x_hidden();
+                    try tree.lower(ctx, link_row);
                     var tip_buf: [128]u8 = undefined;
                     const tip = std.mem.print(
                         &tip_buf,
@@ -7100,27 +7064,10 @@ fn draw_line(
                         view.open_worker_index = match.index;
                         ctx.refresh(@src());
                     }
-                    if (link_who.len < subject.len) {
-                        _ = try ymui.label(ctx, @src(), clip(subject[link_who.len..]), .{
-                            .role = .ui,
-                            .color = if (row_hot) .text else .muted,
-                            .wrap = .none,
-                        });
-                    }
-                    ymui.row_end(ctx);
                 } else if (subject.len > 0) {
                     // A file chip keeps its size: a spacer takes the room after it.
                     const grow = marks_right and !file;
-                    const subject_row = try ymui.row_begin(ctx, @src(), .{
-                        .width = if (grow) .grow else .fit,
-                        .clip_x = grow,
-                        .align_y = .center,
-                        .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
-                        .gap = if (file) .file_icon_gap else .none,
-                        .fill = if (file and ctx.metrics.unit == .cell) .raised else .none,
-                        .radius = .round,
-                    });
-                    if (file) try file_badge(ctx, @src(), subject);
+                    const subject_id = try ctx.make_id(@src(), .none);
                     const subject_role: ymui.metrics.TextRole = if (file or verb == .ls or
                         verb == .ask_user or ymir_sum.subject.len > 0) .ui else .mono;
                     // A subject before the right marks cuts with "…" to its room.
@@ -7130,83 +7077,65 @@ fn draw_line(
                     else
                         0;
                     const shown = if (grow)
-                        fit_room(ctx, subject_row, 2 * pad, subject_role, clip(subject), &fit_text)
+                        fit_room(ctx, subject_id, 2 * pad, subject_role, clip(subject), &fit_text)
                     else
                         clip(subject);
-                    _ = try ymui.label(ctx, @src(), shown, .{
-                        .role = subject_role,
-                        .wrap = .none,
-                    });
-                    ymui.row_end(ctx);
+                    var subject_row = div().with_id(subject_id).w(if (grow) .grow else .fit)
+                        .items_center().px(pad_x).gap(if (file) .file_icon_gap else .none)
+                        .bg(if (file and ctx.metrics.unit == .cell) .raised else .none)
+                        .rounded(.round)
+                        .child(if (file) file_icon_of(subject) else .none)
+                        .child(elements.text(shown).text_role(subject_role).whitespace_nowrap());
+                    if (grow) subject_row = subject_row.overflow_x_hidden();
+                    try tree.lower(ctx, subject_row);
                 }
-                if (marks_right and (subject.len == 0 or file)) try ymui.spacer(ctx, @src(), .none);
+                if (marks_right and (subject.len == 0 or file)) {
+                    try tree.lower(ctx, div().w(.grow).h(.grow));
+                }
                 if (exit_shown) {
-                    var exit_bytes: [24]u8 = undefined;
-                    const code = std.mem.print(&exit_bytes, "exit {d}", .{exit.?}) catch
-                        unreachable;
-                    _ = try ymui.label(ctx, @src(), code, .{
-                        .role = .small,
-                        .color = .danger,
-                        .wrap = .none,
-                    });
+                    const code = elements.fmt_text("exit {d}", .{exit.?});
+                    try tree.lower(ctx, small_text(code, .danger));
                 }
                 if (failed) {
                     const x: ymui.command.Icon = .close;
-                    _ = try ymui.label(ctx, @src(), x.glyph(), .{
-                        .icon = x,
-                        .color = .danger,
-                        .wrap = .none,
-                    });
+                    const mark = elements.text(x.glyph()).icon(x).text_color(.danger);
+                    try tree.lower(ctx, mark.whitespace_nowrap());
                 }
                 if (hidden > 0) {
-                    var buffer: [32]u8 = undefined;
-                    const count = std.mem.print(&buffer, "+{d} lines", .{hidden}) catch
-                        unreachable;
-                    _ = try ymui.label(ctx, @src(), count, .{
-                        .role = .small,
-                        .color = .faint_text,
-                        .wrap = .none,
-                    });
+                    const count = elements.fmt_text("+{d} lines", .{hidden});
+                    try tree.lower(ctx, small_text(count, .faint_text));
                 }
                 if (show_clock) {
-                    _ = try ymui.label(ctx, @src(), clock_res.text, .{
-                        .tag = "tool_clock",
-                        .role = .small,
-                        .color = if (row.state == .running) .muted else .faint_text,
-                        .wrap = .none,
-                    });
+                    const clock_color: ColorToken = if (row.state == .running)
+                        .muted
+                    else
+                        .faint_text;
+                    const clock_text = elements.text(clock_res.text).tag("tool_clock");
+                    try tree.lower(ctx, small_text(clock_text, clock_color));
                 }
                 if (silent_text.len > 0) {
-                    _ = try ymui.label(ctx, @src(), silent_text, .{
-                        .tag = "tool_silent",
-                        .role = .small,
-                        .color = .warning,
-                        .wrap = .none,
-                    });
+                    const silent = elements.text(silent_text).tag("tool_silent");
+                    try tree.lower(ctx, small_text(silent, .warning));
                 }
-                if (row_hot and row.at_s != null) {
-                    try message_time(ctx, row.at_s, draw_options.tz_offset_s);
-                }
+                if (row_hot) try tree.lower(ctx, message_time(row.at_s, draw_options.tz_offset_s));
                 if (has_counts) {
                     // reference: src/gui/app_tools.odin:483-491 (the counts and their tip)
                     const gap = if (ctx.metrics.unit == .pixel) 6 * rich_scale(ctx) else 1;
                     // The tool line's gap stays between the two counts.
-                    const counts_id = try ymui.row_begin(ctx, @src(), .{
-                        .tag = "tool_counts",
-                        .gap = .sm,
-                    });
-                    try ymui.components.DiffStat.draw(ctx, changed.add, changed.del, gap);
-                    ymui.row_end(ctx);
+                    const counts_id = try tree.lower_id(ctx, div().tag("tool_counts").gap(.sm)
+                        .child(kit.DiffStat.new(changed.add, changed.del, gap)));
                     try ymui.Tooltip.new(counts_id).text(TOOL_COUNT_TIP).side(.above).show(ctx);
                 }
-                if (row_hot) try kit.Chevron.put(ctx, @src(), view.open.isSet(row.index), .{});
+                if (row_hot) {
+                    const open = view.open.isSet(row.index);
+                    try tree.lower(ctx, kit.Chevron.new(open).text_color(.muted).icon_size(.normal));
+                }
             } else {
-                _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
+                try tree.lower(ctx, elements.text(clip(row.title)).font_bold().whitespace_nowrap());
                 if (row.detail == .command) if (row.detail.command.exit) |exit| {
                     if (exit != 0) {
-                        var buffer: [40]u8 = undefined;
-                        const code = std.mem.print(&buffer, "exit {d}", .{exit}) catch unreachable;
-                        _ = try ymui.label(ctx, @src(), code, .{ .color = .danger, .wrap = .none });
+                        const code = elements.fmt_text("exit {d}", .{exit}).text_color(.danger);
+                        try tree.lower(ctx, code.whitespace_nowrap());
                     }
                 };
             }
@@ -7766,43 +7695,39 @@ fn phase(step: u64) f32 {
     return @as(f32, @floatFromInt(step % SWEEP_MS)) / SWEEP_MS;
 }
 
-fn shimmer_label(ctx: *Context, caption: []const u8, step: ?u64) Error!void {
-    _ = try ymui.label(ctx, @src(), caption, .{
-        .color = .muted,
-        .wrap = .none,
-        .shine = if (step) |sample| .{
-            .width = 72 * rich_scale(ctx),
-            .phase = phase(sample),
-        } else null,
-    });
+/// The band of a live caption at `step`; none when the frame does not animate.
+fn live_sweep(ctx: *Context, step: ?u64) ?ymui.command.Sweep {
+    const sample = step orelse return null;
+    return .{ .width = 72 * rich_scale(ctx), .phase = phase(sample) };
 }
 
-fn working_dot(ctx: *Context, step: ?u64) Error!void {
+/// The pulsing dot of the working row in the middle of a lane 24 wide.
+fn working_dot(ctx: *Context, step: ?u64) Element {
     const scale = rich_scale(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .{ .fixed = 24 * scale },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    const id = try ctx.make_id(@src(), .none);
     var accent = ctx.options.theme.rgba(.accent);
     if (step) |sample| {
         const wave = (1 + @cos(2 * std.math.pi * phase(sample))) / 2;
         accent.a = @intFromFloat(@as(f32, @floatFromInt(accent.a)) * (0.35 + 0.65 * wave));
     }
-    try ymui.element.styled_open(ctx, id, .{
-        .states = .{},
-        .look = .{ .fill = .accent },
-        .radius = .round,
-        .border = .none,
-        .fill_override = accent,
-    }, .{
-        .tag = "working_dot",
-        .width = .{ .fixed = 6 * scale },
-        .height = .{ .fixed = 6 * scale },
-    });
-    ymui.box_end(ctx);
-    ymui.row_end(ctx);
+    const dot = div().tag("working_dot").w(.{ .fixed = 6 * scale }).h(.{ .fixed = 6 * scale })
+        .bg(.accent).rounded(.round).fill_override(accent);
+    return div().w(.{ .fixed = 24 * scale }).justify_center().items_center().child(dot);
+}
+
+/// A one-line text in the ui font and the muted color.
+fn muted_text(bytes: []const u8) Element {
+    return elements.text(bytes).text_color(.muted).whitespace_nowrap();
+}
+
+/// The one-line small text `label` in `color`.
+fn small_text(label: Element, color: ColorToken) Element {
+    return label.text_role(.small).text_color(color).whitespace_nowrap();
+}
+
+/// The muted icon of the file type of `path`.
+fn file_icon_of(path: []const u8) Element {
+    const kind = ymui.command.FileIcon.from_path(path);
+    return kit.Icon.file(kind).text_color(.muted).icon_size(.normal);
 }
 
 fn task_box(ctx: *Context, task: markdown.Task) Error!void {
