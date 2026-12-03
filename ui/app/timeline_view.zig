@@ -7769,9 +7769,9 @@ const LinkSite = struct {
         const row_key = hash(site.view.link_epoch, site.row.id);
         const offset: u32 = @intCast(shown.ptr - site.row.body.ptr);
         const key = hash(hash(hash(row_key, std.mem.asBytes(&offset)), shown), url.bytes);
-        const id = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = key } });
-        _ = try ymui.label(ctx, @src(), shown, options);
-        ymui.row_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const id = try tree.lower_id(ctx, div().key(key).child(elements.label(shown, options)));
         var target = ctx.target_of(id) orelse return;
         target.clip = ctx.box_of(site.view.last_list) orelse return;
         if (site.column != .none) {
