@@ -211,11 +211,13 @@ const Probe = struct {
     /// The text of PROJECT/PHASE.ready once it ends with a newline; "" at the phase timeout;
     /// null when the probe ended first.
     fn wait_marker(p: Probe, stderr: *Io.File.MultiReader, phase: []const u8) !?[]const u8 {
-        const ready = try common.join(p.arena, &.{ p.project, try p.arena.print("{s}.ready", .{phase}) });
+        const ready_name = try p.arena.print("{s}.ready", .{phase});
+        const ready = try common.join(p.arena, &.{ p.project, ready_name });
         const start = Io.Timestamp.now(p.io, .awake);
         while (start.untilNow(p.io, .awake).toMilliseconds() < PHASE_MS_MAX) {
             if (!try poll(stderr, POLL_MS)) return null;
-            const text = try common.read_or_null(p.arena, p.io, Io.Dir.cwd(), ready) orelse continue;
+            const text = try common.read_or_null(p.arena, p.io, Io.Dir.cwd(), ready) orelse
+                continue;
             if (std.mem.endsWith(u8, text, "\n")) return text;
         }
         return "";
@@ -315,7 +317,8 @@ test "scroll probe reads the marker and counts the changed timeline pixels" {
     // proof: gui_scroll_probe-lua.txt vs gui_scroll_probe-zig.txt in the lane's run folder
     const m = parse_marker("14701 4 3 1 1 2 2\n").?;
     try std.testing.expectEqualStrings("14701", m.window);
-    try std.testing.expectEqual(Geometry{ .w = 4, .h = 3, .x = 1, .y = 1, .vw = 2, .vh = 2 }, m.geometry);
+    const geometry: Geometry = .{ .w = 4, .h = 3, .x = 1, .y = 1, .vw = 2, .vh = 2 };
+    try std.testing.expectEqual(geometry, m.geometry);
     try std.testing.expectEqual(null, parse_marker("014701 4 3 1 1 2 2\n"));
     try std.testing.expectEqual(null, parse_marker("14701 4 3 1 1 2 2"));
     try std.testing.expectEqual(null, parse_marker("14701 4 3 1 1 2\n"));

@@ -548,7 +548,10 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
     var watch = try io.concurrent(watchdog, .{io});
-    defer watch.cancel(io) catch {};
+    // The cancel ends the sleep, so Canceled is the normal result.
+    defer watch.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+    };
     var d: Driver = .{
         .arena = arena,
         .io = io,
