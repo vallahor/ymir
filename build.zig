@@ -691,6 +691,20 @@ fn add_ui(
         &b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step,
     );
     check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
+    // The frame time and allocations of the begin/end API against the element API.
+    const elements_bench = b.addExecutable(.{
+        .name = "elements-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/elements_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ymui", .module = ymui }},
+        }),
+    });
+    const elements_bench_run = b.addRunArtifact(elements_bench);
+    elements_bench_run.addPassthruArgs();
+    b.step("bench_elements", "Run the element API bench (FRAMES and ROWS after --)")
+        .dependOn(&elements_bench_run.step);
 
     // The wire client the TUI and the GUI share. Its tests start the server binary built here
     // as a real host; the check module gets an empty path.

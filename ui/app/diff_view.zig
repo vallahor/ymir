@@ -2004,49 +2004,102 @@ fn draw_toolbar_items(
 }
 
 fn draw_toolbar_views(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
+    _ = sizes;
+    try ymui.elements.mount(ctx, DiffView, view, render_toolbar_views);
     const ids = &view.tool_ids;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "views",
-        .padding = .xs,
-        .gap = .xs,
-        .fill = .background,
-        .radius = .card,
-        .align_y = .center,
-    });
-    const segment = sizes.segment;
-    const stacked = try tool(ctx, @src(), .stacked, segment, !view.split, false, "stacked");
-    ids.set(.stacked, stacked.id);
-    if (stacked.fired) view.split = false;
-    const split = try tool(ctx, @src(), .split, sizes.segment, view.split, false, "split");
-    ids.set(.split, split.id);
-    if (split.fired) view.split = true;
-    ymui.row_end(ctx);
-    const wrap = try tool(ctx, @src(), .wrap, sizes.tool_button, view.wrap, false, "wrap");
-    ids.set(.wrap, wrap.id);
-    if (wrap.fired) view.wrap = !view.wrap;
+    ids.set(.stacked, ctx.find_tag("stacked") orelse .none);
+    ids.set(.split, ctx.find_tag("split") orelse .none);
+    ids.set(.wrap, ctx.find_tag("wrap") orelse .none);
+    ids.set(.ws, ctx.find_tag("ws") orelse .none);
+    ids.set(.tests, if (view.tests_count > 0) ctx.find_tag("tests") orelse .none else .none);
+    ids.set(.tree, ctx.find_tag("tree") orelse .none);
+}
+
+fn render_toolbar_views(
+    view: *DiffView,
+    window: *ymui.elements.Window,
+    cx: *ymui.elements.Cx(DiffView),
+) ymui.elements.Element {
+    const sizes: Sizes = .of(window.metrics_of());
+    const gap: ymui.metrics.Space = if (window.metrics_of().unit == .pixel) .sm else .xs;
+    const div = ymui.elements.div;
+    const IconButton = ymui.components.IconButton;
     // Whitespace is a Git flag of the Branch source: recorded patches are what they are.
     const branch = view.pick == .changes;
-    const ws_on = !view.whitespace and branch;
-    const ws = try tool(ctx, @src(), .whitespace, sizes.tool_button, ws_on, !branch, "ws");
-    ids.set(.ws, ws.id);
-    if (ws.fired) view.whitespace = !view.whitespace;
-    ids.set(.tests, .none);
+    var row = div().flex_row().gap(gap).items_center()
+        .child(
+            div().tag("views").flex_row().p(.xs).gap(.xs).bg(.background).rounded(.card)
+                .items_center()
+                .child(
+                    IconButton.fixed("stacked", .stacked, sizes.segment)
+                        .tag("stacked")
+                        .no_tab_stop()
+                        .selected(!view.split)
+                        .on_click(cx.listener(pick_stacked)),
+                )
+                .child(
+                IconButton.fixed("split", .split, sizes.segment)
+                    .tag("split")
+                    .no_tab_stop()
+                    .selected(view.split)
+                    .on_click(cx.listener(pick_split)),
+            ),
+        )
+        .child(
+            IconButton.fixed("wrap", .wrap, sizes.tool_button)
+                .tag("wrap")
+                .no_tab_stop()
+                .selected(view.wrap)
+                .on_click(cx.listener(toggle_wrap)),
+        )
+        .child(
+        IconButton.fixed("ws", .whitespace, sizes.tool_button)
+            .tag("ws")
+            .no_tab_stop()
+            .selected(!view.whitespace and branch)
+            .disabled(!branch)
+            .on_click(cx.listener(toggle_ws)),
+    );
     if (view.tests_count > 0) {
-        const tests_btn = try tool(
-            ctx,
-            @src(),
-            .flask_conical_off,
-            sizes.tool_button,
-            view.hide_tests,
-            false,
-            "tests",
+        row = row.child(
+            IconButton.fixed("tests", .flask_conical_off, sizes.tool_button)
+                .tag("tests")
+                .no_tab_stop()
+                .selected(view.hide_tests)
+                .on_click(cx.listener(toggle_tests)),
         );
-        ids.set(.tests, tests_btn.id);
-        if (tests_btn.fired) view.hide_tests = !view.hide_tests;
     }
-    const tree = try tool(ctx, @src(), .tree, sizes.tool_button, view.tree, false, "tree");
-    ids.set(.tree, tree.id);
-    if (tree.fired) view.tree = !view.tree;
+    return row.child(
+        IconButton.fixed("tree", .tree, sizes.tool_button)
+            .tag("tree")
+            .no_tab_stop()
+            .selected(view.tree)
+            .on_click(cx.listener(toggle_tree)),
+    );
+}
+
+fn pick_stacked(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+    view.split = false;
+}
+
+fn pick_split(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+    view.split = true;
+}
+
+fn toggle_wrap(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+    view.wrap = !view.wrap;
+}
+
+fn toggle_ws(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+    view.whitespace = !view.whitespace;
+}
+
+fn toggle_tests(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+    view.hide_tests = !view.hide_tests;
+}
+
+fn toggle_tree(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+    view.tree = !view.tree;
 }
 
 /// Worker source context row: read-only worker Git or shared worktree notice, tail-clipped
