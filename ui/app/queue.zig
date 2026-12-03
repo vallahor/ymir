@@ -1192,15 +1192,10 @@ pub const Queue = struct {
         scale: f32,
     ) ymui.context.Error!?Action {
         var action: ?Action = null;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(key) },
-            .height = .{ .fixed = 24 * scale },
-            .width = .grow,
-            .gap = .sm,
-            .align_y = .center,
-            .fill = .surface,
-            .clip_x = true,
-        });
+        const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+        var row_tree = elements.open(ctx);
+        const row = try row_tree.begin_free(ctx, div().with_id(row_id).h(.{ .fixed = 24 * scale })
+            .w(.grow).gap(.sm).items_center().bg(.surface).overflow_x_hidden());
         try ymui.spacer(ctx, @src(), .none);
         const steer = q.modes[i] == .steer;
         const edited = key != .none and key == editing;
@@ -1233,13 +1228,11 @@ pub const Queue = struct {
             if (try icon_control(ctx, @src(), .close, "Remove", "queue_remove"))
                 action = .{ .source = .local, .key = key, .kind = .remove };
         }
-        ymui.row_end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(key) + ROWS_MAX },
-            .height = .{ .fixed = 12 * scale },
-            .width = .grow,
-        });
-        ymui.row_end(ctx);
+        row.end(ctx);
+        const gap_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + ROWS_MAX });
+        var gap_tree = elements.open(ctx);
+        defer gap_tree.close();
+        try gap_tree.lower(ctx, Gap.h(12 * scale).with_id(gap_id));
         return action;
     }
 };
