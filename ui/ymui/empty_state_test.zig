@@ -5,23 +5,22 @@ const Testing = @import("testing.zig").Testing;
 
 const gpa = std.testing.allocator;
 const modes = [_]metrics.Metrics{ .cells(60, 30), .pixels(.{ .width = 480, .height = 440 }, 1) };
-const empty = @import("empty_state.zig");
+const EmptyState = @import("kit/empty_state.zig");
 
 const Screen = struct {
-    action: ?empty.Action = .{ .label = "Retry", .tag = "retry" },
+    action: bool = true,
     disabled: bool = false,
     fired: u32 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        if (try empty.empty_state(ctx, @src(), "No results", .{
-            .tag = "state",
-            .description = "Try again.",
-            .action = screen.action,
-            .disabled = screen.disabled,
-        })) screen.fired += 1;
+        var state = EmptyState.new("No results").tag("state").description("Try again.");
+        if (screen.action) state = state.action("Retry").action_tag("retry");
+        if (try state.disabled(screen.disabled).show(ctx, @src())) screen.fired += 1;
     }
 };
 
+// no reference test: git grep -n -i 'empty_state' a0301b53d -- 'src/*.odin' finds no empty
+// state widget; the boxes and the action rules come from the ymui widget this replaces
 test "ymui empty_state: centers the action and does not fire when disabled or absent" {
     for (modes) |frame_metrics| {
         const ctx = try context.Context.create(gpa, .{});
@@ -53,7 +52,7 @@ test "ymui empty_state: centers the action and does not fire when disabled or ab
         try view.click_tag(ctx, "retry");
         _ = try view.settle(ctx, &screen);
         try std.testing.expectEqual(3, screen.fired);
-        screen.action = null;
+        screen.action = false;
         _ = try view.settle(ctx, &screen);
         try std.testing.expect(ctx.find_tag("retry") == null);
     }
