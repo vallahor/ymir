@@ -1287,6 +1287,14 @@ fn add_gui(
 
     const native_gui = GuiInstall{ .main_options = main_options, .sdl = sdl_host };
     const exe = install_gui(b, gui_step, native_gui, sdl_host, stb, server_exe, fff_install);
+    // `zig build gui_idle -Dgui [-- 5|60 [STDERR_FILE]]`: the idle check of the app window.
+    const idle = b.addRunArtifact(tool_exe(b, "gui_idle"));
+    idle.addArtifactArg(server_exe);
+    idle.addArtifactArg(exe);
+    idle.addPassthruArgs();
+    idle.has_side_effects = true;
+    b.step("gui_idle", "Run the idle and resize check of the app window (-Dgui, macOS)")
+        .dependOn(&idle.step);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     // ymir starts the ymir-server next to it.
@@ -1513,11 +1521,13 @@ const TOOL_ROOTS = [_][]const u8{
     "gui_pacing_probe",
     "gui_scroll_probe",
     "p0_driver",
+    "gui_idle",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
 const SAFE_ROOT_TOOLS = [_][]const u8{
     "p0_driver",
+    "gui_idle",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1540,6 +1550,11 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .link_libc = true,
             .imports = &.{.{ .name = "state_paths", .module = state_paths }},
         }));
+    }
+    // The idle check resizes the app window through the macOS AX API.
+    if (std.mem.eql(u8, name, "gui_idle") and b.graph.host.result.os.tag == .macos) {
+        module.linkFramework("ApplicationServices", .{});
+        module.linkFramework("CoreFoundation", .{});
     }
     return module;
 }

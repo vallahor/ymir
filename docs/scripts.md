@@ -245,6 +245,7 @@ shell either.
 | `tools/gui_pacing_probe.zig` | runs the native frame pacing probe in a private root under `YMIR_SCRATCH` and prints its receipt (docs/metrics/gui-window) | `zig build gui_pacing_probe -Dgui` |
 | `tools/gui_scroll_probe.zig` | runs the native window scroll probe in a private root under `YMIR_SCRATCH`, captures its window before and after a wheel scroll and counts the changed timeline pixels (macOS; docs/metrics/gui-window) | `zig build gui_scroll_probe -Dgui` |
 | `tools/p0_driver.zig` | the P1 process driver: request plus reply, an 8-client fan-out and a 960 KiB settings write and read through a host's socket, in a checked private root (docs/metrics/p0.md) | `zig build p0_driver -Doptimize=ReleaseFast` |
+| `tools/gui_idle.zig` | the idle check of the app window in a checked private root: no build and no present for 5 or 60 s, then one input frame after a 1 px resize (macOS; docs/metrics/gui-window) | `zig build gui_idle -Dgui [-- 5\|60 [STDERR_FILE]]` |
 
 ## Lua tools that move to Zig
 
@@ -258,7 +259,7 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 | bench_arm | nothing in this repository; the external bench runner, by hand | 2026-11-23 | move to Zig |
 | capture_slash_menu | nothing; a checkpoint capture of one fixture, which `ymir --fixture --capture` makes directly | 2026-11-23 | delete as dead |
 | codemode_bench | by hand; codemode_parity reads its chunks as data (lane LZ3) | 2026-11-21 | move to Zig; the chunks stay as data |
-| gui_idle | docs/metrics/gui-window/README.md | 2026-11-23 | move to Zig |
+| gui_idle | docs/metrics/gui-window/README.md | 2026-11-23 | moved: `tools/gui_idle.zig` |
 | gui_pacing_probe | docs/metrics/gui-window/README.md; ui/gui/window_pacing_probe.zig | 2026-11-22 | moved: `tools/gui_pacing_probe.zig` |
 | gui_scroll_probe | docs/metrics/gui-window (README.md, fixture-gates.md); ui/gui/window_scroll_probe.zig | 2026-11-22 | moved: `tools/gui_scroll_probe.zig` |
 | hostlink_probe | docs/metrics/p9.md; docs/parity/ledger_harness.tsv | 2026-11-28 | move to Zig |

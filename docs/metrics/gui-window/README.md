@@ -9,12 +9,14 @@ The GUI uses the normal SDL window renderer with VSync interval 1. No GPU trace 
 Use a short private `TMPDIR`, a private `HOME`, `ZIG_LOCAL_CACHE_DIR` and install prefix; `ZIG`
 stands for the absolute path to the Zig executable. Build with `"$ZIG" build -j1 --prefix "$OUT"`.
 `SERVER="$OUT/bin/ymir-server"` and `GUI="$OUT/bin/ymir"` below must be absolute paths.
-The idle script starts a private host, state directory, socket and project. It requires macOS
-Accessibility permission to resize its test process's window. It never activates a window.
+The idle check (`tools/gui_idle.zig`) runs on the server and app of the same build. It starts a
+private host, state directory, socket and project. It requires macOS Accessibility permission to
+resize its test process's window. It never activates a window. STDERR_FILE must be new and
+outside any Git repository.
 
 ```
-"$SERVER" script tools/gui_idle.lua "$SERVER" "$GUI" 5 "$TMPDIR/five-seconds.log"
-"$SERVER" script tools/gui_idle.lua "$SERVER" "$GUI" 60 "$TMPDIR/minute.log"
+"$ZIG" build gui_idle -Dgui -- 5 "$TMPDIR/five-seconds.log"
+"$ZIG" build gui_idle -Dgui -- 60 "$TMPDIR/minute.log"
 "$GUI" --size 960x540 --frames 1 --metrics --fixture ui/gui/testdata/app_fixture.json
 ```
 
