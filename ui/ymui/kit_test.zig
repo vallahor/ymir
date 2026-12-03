@@ -18,6 +18,8 @@ const IconTile = components.IconTile;
 const IconAction = components.IconAction;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
+const RaisedCard = components.RaisedCard;
+const CenterRow = components.CenterRow;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -206,4 +208,58 @@ test "kit: FoldSummary shows the dot only for a color and the count only above 0
     _ = try t.settle(ctx, &screen);
     try expect(!line_has(&t, "icon=circle_dot", ""));
     try expect(!line_has(&t, "color=faint \"", "role=small"));
+}
+
+const CardView = struct {
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+        return div().flex_col().w(.grow).tag("col").child(RaisedCard.new().tag("card")
+            .child(CenterRow.new().tag("row").child(elements.text("Name"))
+                .child(elements.text("Tall").text_role(.h2)))
+            .child(elements.text("Body")));
+    }
+};
+
+// no reference test: git grep a0301b53d -- src/ has no element RaisedCard; the Nets place,
+// transition and replay cards (src/gui/app_nets.odin) are raised bordered columns.
+test "kit: RaisedCard is a full-width raised column with a thin border, sm padding, xs gap" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: CardView = .{};
+    const root: elements.Root(CardView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const card = try box_of(ctx, "card");
+    try expect_equal(try width_of(ctx, "col"), card.width);
+    try expect(line_has(&t, "color=raised radius=round", "tag=card"));
+    const pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    const row = try box_of(ctx, "row");
+    try expect_equal(card.x + pad, row.x);
+    const body = try text_box(&t, "\"Body\"");
+    try expect_equal(row.y + row.height + gap, body.y);
+}
+
+// no reference test: git grep a0301b53d -- src/ has no element CenterRow; the Git and Nets
+// bars (src/gui/app_git.odin, src/gui/app_nets.odin) center their items with an xs gap.
+test "kit: CenterRow fills the width, centers its items and keeps them xs apart" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: CardView = .{};
+    const root: elements.Root(CardView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const card = try box_of(ctx, "card");
+    const row = try box_of(ctx, "row");
+    const pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    try expect_equal(card.width - 2 * pad, row.width);
+    const name = try text_box(&t, "\"Name\"");
+    const tall = try text_box(&t, "\"Tall\"");
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    try expect_equal(name.x + name.width + gap, tall.x);
+    try expect(name.height < tall.height);
+    try expect_equal(name.y + name.height / 2, tall.y + tall.height / 2);
 }
