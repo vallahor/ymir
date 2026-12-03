@@ -6507,8 +6507,7 @@ fn draw_line(
                 .color = if (fold.failed > 0) .danger else .muted,
                 .wrap = .none,
             });
-            const arrow: ymui.command.Icon = if (fold.folded) .chevron_right else .chevron_down;
-            _ = try work_icon(ctx, @src(), arrow, .muted);
+            _ = try work_icon(ctx, @src(), kit.Chevron.icon_of(!fold.folded), .muted);
             try ymui.divider(ctx, @src(), .{});
         },
         .empty_response => {
@@ -7199,17 +7198,7 @@ fn draw_line(
                     ymui.row_end(ctx);
                     try ymui.Tooltip.new(counts_id).text(TOOL_COUNT_TIP).side(.above).show(ctx);
                 }
-                if (row_hot) {
-                    const chev: ymui.command.Icon = if (view.open.isSet(row.index))
-                        .chevron_down
-                    else
-                        .chevron_right;
-                    _ = try ymui.label(ctx, @src(), chev.glyph(), .{
-                        .icon = chev,
-                        .color = .muted,
-                        .wrap = .none,
-                    });
-                }
+                if (row_hot) try kit.Chevron.put(ctx, @src(), view.open.isSet(row.index), .{});
             } else {
                 _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
                 if (row.detail == .command) if (row.detail.command.exit) |exit| {
@@ -7654,15 +7643,9 @@ fn draw_thought_head(
         _ = try ymui.label(ctx, @src(), preview, .{ .color = .faint_text, .wrap = .none });
         ymui.row_end(ctx);
     }
-    if (hot or open) {
-        const chevron: ymui.command.Icon = if (open) .chevron_down else .chevron_right;
-        _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
-            .icon = chevron,
-            // reference: src/gui/app_thinking.odin:35 (dim when hovered, faint_ui otherwise)
-            .color = if (hot) .muted else .faint,
-            .wrap = .none,
-        });
-    }
+    // reference: src/gui/app_thinking.odin:35 (dim when hovered, faint_ui otherwise)
+    const chevron_color: ymui.command.ColorToken = if (hot) .muted else .faint;
+    if (hot or open) try kit.Chevron.put(ctx, @src(), open, .{ .color = chevron_color });
     ymui.row_end(ctx);
 }
 
