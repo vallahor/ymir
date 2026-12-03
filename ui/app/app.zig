@@ -545,6 +545,15 @@ pub const App = struct {
         surface: diff_view.Surface = .diff,
         diff: diff_view.PanelKeep = .{},
         git: git_panel.Keep = .{},
+        file: FileKeep = .{},
+    };
+
+    /// A view's opened file tab and whether it is on screen: each view has its own surface
+    /// tabs (src/gui/app_surfaces.odin:13).
+    const FileKeep = struct {
+        len: u16 = 0,
+        bytes: [@import("markdown.zig").SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+        shown: bool = false,
     };
 
     const DiffPut = struct {
@@ -2014,6 +2023,22 @@ pub const App = struct {
         entry.surface = app.diff.surface;
         app.diff.save_keep(&entry.diff, 0, 0);
         app.git.save_keep(&entry.git);
+        app.save_file_keep(&entry.file);
+    }
+
+    fn save_file_keep(app: *const App, keep: *FileKeep) void {
+        const path = app.files.open_path() orelse "";
+        @memcpy(keep.bytes[0..path.len], path);
+        keep.len = @intCast(path.len);
+        keep.shown = app.diff.file_shown;
+    }
+
+    /// The view's file tab comes back; its source loads again when the tab shows.
+    fn load_file_keep(app: *App, keep: *const FileKeep) void {
+        app.files.open_len = 0;
+        app.diff.file_shown = false;
+        if (keep.len == 0) return;
+        if (app.files.open(.{ .path = keep.bytes[0..keep.len] })) app.diff.file_shown = keep.shown;
     }
 
     /// The view the diff panel belongs to: the active worker tab's, else the session's.
@@ -2031,8 +2056,16 @@ pub const App = struct {
         const shown = app.diff_view_id() orelse return;
         if (left) |old| {
             if (std.mem.eql(u8, old.text(), shown.text())) return;
-            if (app.panel_keep_entry(old.text())) |entry| app.diff.save_keep(&entry.diff, 0, 0);
+            if (app.panel_keep_entry(old.text())) |entry| {
+                app.diff.save_keep(&entry.diff, 0, 0);
+                app.save_file_keep(&entry.file);
+            }
         }
+        const no_file: FileKeep = .{};
+        app.load_file_keep(if (app.find_session_panel_keep(shown.text())) |i|
+            &app.session_panel_keeps.items[i].file
+        else
+            &no_file);
         app.diff_put = null;
         const keep: diff_view.PanelKeep = if (app.find_session_panel_keep(shown.text())) |i|
             app.session_panel_keeps.items[i].diff
@@ -2074,10 +2107,13 @@ pub const App = struct {
             app.diff.surface = entry.surface;
             app.diff.load_keep(&entry.diff);
             app.git.load_keep(&entry.git);
+            app.load_file_keep(&entry.file);
         } else {
             app.diff.surface = .diff;
             const empty_keep: git_panel.Keep = .{};
             app.git.load_keep(&empty_keep);
+            const no_file: FileKeep = .{};
+            app.load_file_keep(&no_file);
         }
     }
 
