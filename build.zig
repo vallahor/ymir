@@ -317,7 +317,7 @@ pub fn build(b: *std.Build) void {
         "Check state conformance between two binaries (-- --writer BIN --reader BIN)",
     ).dependOn(&state_conformance.step);
     // `zig build codemode_parity -Dparity_reference=BIN [-- FILTER...]`: the codemode results of
-    // this binary against the reference ymir-server BIN (tools/codemode_parity.lua).
+    // this binary against the reference ymir-server BIN (tools/gate/codemode_parity.zig).
     const parity_reference = b.option(
         []const u8,
         "parity_reference",
@@ -328,12 +328,10 @@ pub fn build(b: *std.Build) void {
         "Compare codemode results with the reference (-Dparity_reference=BIN)",
     );
     if (parity_reference) |reference| {
-        const codemode_parity = b.addRunArtifact(exe);
-        codemode_parity.setCwd(b.path("."));
-        codemode_parity.addArgs(&.{ "script", "tools/codemode_parity.lua", reference });
+        const codemode_parity = gate_run(b, "codemode_parity");
+        codemode_parity.addArg(reference);
         codemode_parity.addArtifactArg(exe);
         codemode_parity.addPassthruArgs();
-        codemode_parity.has_side_effects = true;
         codemode_parity_step.dependOn(&codemode_parity.step);
     } else {
         const missing = b.addFail("codemode_parity needs -Dparity_reference=BIN");
@@ -1451,14 +1449,31 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "reference_tests",
     "parity_ledger",
     "codemode_cases",
+    "codemode_parity",
 };
 
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
-    return b.createModule(.{
+    const module = b.createModule(.{
         .root_source_file = b.path(b.fmt("tools/gate/{s}.zig", .{name})),
         .target = b.graph.host,
         .optimize = .Debug,
     });
+    // The parity run checks each path it writes or removes with the server's own guard.
+    if (std.mem.eql(u8, name, "codemode_parity")) {
+        const state_paths = b.createModule(.{
+            .root_source_file = b.path("shared/state_paths.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        });
+        module.addImport("safe_root", b.createModule(.{
+            .root_source_file = b.path("shared/safe_root.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+        }));
+    }
+    return module;
 }
 
 /// A run of the gate program tools/gate/NAME.zig, built for this machine, from the repository
