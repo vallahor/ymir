@@ -2228,6 +2228,131 @@ test "providers transport: a cancelled connection is not reused" {
     try testing.expectEqual(@as(u32, 2), server.accepted);
 }
 
+/// The most waits of 2 ms for the fake server to close its idle connections.
+const CLOSE_WAITS_MAX: u32 = 2_500;
+
+/// Two sequential calls on one client. Without `keep_alive` the server closes the first
+/// connection before the second call. The second call must succeed in one attempt with no
+/// retry event, on a second connection.
+fn expect_fresh_connect(
+    replies: []const fake.Reply,
+    keep_alive: bool,
+) !void {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var server = try fake.Server.init(io, 0, replies);
+    defer server.deinit(io, gpa);
+    server.keep_alive = keep_alive;
+    var serving: ServeFuture = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
+    defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
+    var url_buffer: [64]u8 = undefined;
+    const options: transport.Options = .{ .base_url = server.url(&url_buffer) };
+    const entry = descriptor.find("openai").?;
+    var first: Collector = .{ .out = .init(gpa) };
+    defer first.out.deinit();
+    const first_outcome = try call_task(&client, &detached, entry, &first, options);
+    try testing.expect(!first_outcome.failed);
+    try testing.expectEqual(@as(usize, 1), client.connection_pool.free_len);
+    if (!keep_alive) {
+        // The server closed the connection that the client keeps idle in its pool.
+        var waits: u32 = 0;
+        while (waits < CLOSE_WAITS_MAX) : (waits += 1) {
+            server.mutex.lockUncancelable(io);
+            const open = server.open;
+            server.mutex.unlock(io);
+            if (open == 0) break;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        try testing.expect(waits < CLOSE_WAITS_MAX);
+    }
+    var second: Collector = .{ .out = .init(gpa) };
+    defer second.out.deinit();
+    const outcome = try call_task(&client, &detached, entry, &second, options);
+    try testing.expect(!outcome.failed);
+    try testing.expectEqual(@as(u32, 1), outcome.attempts);
+    try testing.expectEqualStrings(STREAMS[3].events, second.out.written());
+    try detached.await(io);
+    client.deinit();
+    client = .{ .allocator = gpa, .io = io };
+    try serving.await(io);
+    try testing.expectEqual(@as(u32, 2), server.accepted);
+}
+
+// no reference test: git grep -n "MAXAGE_CONN\|Empty reply" a0301b53d -- src (libcurl's own
+// reuse check, src/llm/http_lib.odin:81-110, has no test in the reference)
+test "providers transport: a pooled connection that the server closed gets a fresh connect" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "ok" } },
+        .{ .script = .{ .text = "ok" } },
+    };
+    try expect_fresh_connect(&replies, false);
+}
+
+// no reference test: see the test above.
+test "providers transport: a reused connection closed before the answer sends again at once" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "ok" } },
+        .close,
+        .{ .script = .{ .text = "ok" } },
+    };
+    try expect_fresh_connect(&replies, true);
+}
+
+// no reference test: see the tests above (CURLOPT_MAXAGE_CONN, src/llm/http_lib.odin:308).
+test "providers transport: an agent idle past IDLE_MS_MAX connects anew" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "ok" } },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var server = try fake.Server.init(io, 0, &replies);
+    defer server.deinit(io, gpa);
+    var serving: ServeFuture = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
+    defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
+    var url_buffer: [64]u8 = undefined;
+    const options: transport.Options = .{ .base_url = server.url(&url_buffer) };
+    const entry = descriptor.find("openai").?;
+    const request = request_of(entry, FIXTURES[1]);
+    // One agent: both calls share its lookups.
+    var lookups: transport.Lookups = .{};
+    for (0..2) |index| {
+        if (index == 1) {
+            const idle_ns = @as(i96, transport.IDLE_MS_MAX + 1_000) * std.time.ns_per_ms;
+            lookups.last_used.?.nanoseconds -= idle_ns;
+        }
+        var collector: Collector = .{ .out = .init(gpa) };
+        defer collector.out.deinit();
+        const outcome = try transport.call(
+            &client,
+            &detached,
+            &lookups,
+            gpa,
+            &request,
+            entry,
+            .{ .secret = "test-key" },
+            &collector.abort,
+            collector.sink(),
+            options,
+        );
+        try testing.expect(!outcome.failed);
+        try testing.expectEqual(@as(u32, 1), outcome.attempts);
+    }
+    try detached.await(io);
+    client.deinit();
+    client = .{ .allocator = gpa, .io = io };
+    try serving.await(io);
+    try testing.expectEqual(@as(u32, 2), server.accepted);
+}
+
 /// The most filler connects that fill the kernel's accept queue of a listener with a backlog of 1.
 const FILLERS_MAX: u32 = 16;
 /// A filler connect that takes longer than this waits in a full queue.

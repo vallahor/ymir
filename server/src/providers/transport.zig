@@ -28,7 +28,11 @@
 //! the client's one `ConnectionPool`: its lists are guarded by `ConnectionPool.mutex` (a
 //! `std.Io.Mutex`), which `findConnection`, `addUsed` and `release` take, so calls on
 //! different threads can find, use and give back connections at the same time. A reused
-//! connection needs no new TCP connect and no new TLS handshake.
+//! connection needs no new TCP connect and no new TLS handshake. A server can close an idle
+//! connection at any time: a request that fails on a reused connection before the first byte
+//! of the answer goes again at once on a new connection, and is not an attempt of the series.
+//! An agent that made no call for IDLE_MS_MAX drops the idle connections to the host first,
+//! because a server or a middlebox can drop them with no FIN.
 //!
 //! Cancellation: `Abort.set` may be called from any thread. It sets the flag and shuts the
 //! socket of the call's connection down in both directions, or ends the wait for a connect, from
@@ -54,6 +58,9 @@ const Descriptor = descriptor_mod.Descriptor;
 const Request = types.Request;
 const Event = types.Event;
 const idle_connections_max = 16;
+/// The longest time an agent can make no call and still reuse its idle connections. The value
+/// is the reference's libcurl CURLOPT_MAXAGE_CONN (src/llm/http_lib.odin:81 at a0301b53d).
+pub const IDLE_MS_MAX: u32 = 240_000;
 
 /// The most requests of one call: the first, one resend per refused feature
 /// (`recover.refused_feature`) and the retries of its series.
@@ -157,6 +164,27 @@ pub const Lookups = struct {
     waiters: [WAITERS_MAX]Waiter = @splat(.{}),
     /// Guarded by `mutex`: a ping and a request of one agent can run at once.
     refusals: Refusals = .{},
+    /// When the last attempt of this agent ended (the awake clock); null before the first.
+    /// Guarded by `mutex`.
+    last_used: ?std.Io.Timestamp = null,
+
+    /// An attempt ended: its connection was given back or closed.
+    fn mark_used(lookups: *Lookups, io: std.Io) void {
+        const now = std.Io.Timestamp.now(io, .awake);
+        lookups.mutex.lockUncancelable(io);
+        defer lookups.mutex.unlock(io);
+        lookups.last_used = now;
+    }
+
+    /// The agent made no call for longer than IDLE_MS_MAX.
+    fn idle_expired(lookups: *Lookups, io: std.Io) bool {
+        const now = std.Io.Timestamp.now(io, .awake);
+        lookups.mutex.lockUncancelable(io);
+        defer lookups.mutex.unlock(io);
+        const last = lookups.last_used orelse return false;
+        const idle_ns = last.durationTo(now).toNanoseconds();
+        return idle_ns > @as(i96, IDLE_MS_MAX) * std.time.ns_per_ms;
+    }
 
     /// The features that `provider/model` refused.
     fn refused(
@@ -707,16 +735,20 @@ pub fn call(
     var series: recover.Series = .{};
     const start = std.Io.Timestamp.now(io, .awake);
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
-    // Each pass is one attempt; the series ends before ATTEMPTS_MAX. The spans of the outcome
-    // are the attempt's own, from its send.
+    // Each pass is one attempt, or the resend of an attempt that a reused connection lost (at
+    // most one per attempt: the resend connects anew); the series ends before ATTEMPTS_MAX.
+    // The spans of the outcome are the attempt's own, from its send.
     var attempt_start = start;
+    var reuse: Reuse = .pooled;
     while (outcome.attempts < ATTEMPTS_MAX) {
         if (abort.is_set()) {
             _ = cancel_early(sink, &outcome);
             break;
         }
+        const pass_reuse = reuse;
+        reuse = .pooled;
         outcome.attempts += 1;
-        if (outcome.attempts > 1) {
+        if (outcome.attempts > 1 and pass_reuse == .pooled) {
             attempt_start = std.Io.Timestamp.now(io, .awake);
             if (sink.attempt_again) |again| again(sink.context);
         }
@@ -739,6 +771,7 @@ pub fn call(
             url,
             uri,
             options.connect_timeout_ms,
+            pass_reuse,
             options.timeouts,
             options.http_log,
             mapped_body,
@@ -749,7 +782,16 @@ pub fn call(
             wall_ms(io, options),
             &outcome,
         );
+        lookups.mark_used(io);
         switch (result) {
+            .stale => {
+                // The request never reached a live server: send it again at once on a new
+                // connection, as the same attempt.
+                assert(pass_reuse == .pooled);
+                outcome.attempts -= 1;
+                reuse = .fresh;
+                continue;
+            },
             .done => {
                 const answered = !outcome.failed and !outcome.cancelled;
                 if (answered and series.attempt > 0) sink.send(.{ .retry_end = .{
@@ -989,7 +1031,25 @@ const Attempt = union(enum) {
     done,
     /// A request or read failure: the caller may retry or renew.
     failure: types.Failure,
+    /// The request failed on a reused connection before the first byte of the answer: the
+    /// server had closed the idle connection. No event went to the sink.
+    stale,
 };
+
+/// Whether a connect may take a free pooled connection.
+pub const Reuse = enum { pooled, fresh };
+
+/// A failed `receiveHead` read no byte of the answer.
+fn nothing_received(
+    err: std.http.Client.Request.ReceiveHeadError,
+    connection: *std.http.Client.Connection,
+) bool {
+    return switch (err) {
+        error.HttpConnectionClosing => true,
+        error.ReadFailed => connection.reader().bufferedLen() == 0,
+        else => false,
+    };
+}
 
 fn renew_headers(
     arena: std.mem.Allocator,
@@ -1027,6 +1087,7 @@ fn attempt(
     url: []const u8,
     uri: std.Uri,
     connect_timeout_ms: u32,
+    reuse: Reuse,
     timeouts: Timeouts,
     http_log: []const u8,
     body: []u8,
@@ -1052,6 +1113,7 @@ fn attempt(
         url,
         abort,
         connect_timeout_ms,
+        reuse,
         &times,
     )) {
         .connection => |connection| connection,
@@ -1132,6 +1194,7 @@ fn attempt(
         if (abort.is_set()) return cancel_early(sink, outcome);
         http.rc = .send;
         if (watch.fired() != .none) return watch.failure(arena, &http, 0);
+        if (times.reused) return .stale;
         return transport_failure(arena, .send, err, .{});
     };
     watch.sent.set(io);
@@ -1140,6 +1203,7 @@ fn attempt(
         if (abort.is_set()) return cancel_early(sink, outcome);
         http.rc = .receive;
         if (watch.fired() != .none) return watch.failure(arena, &http, 0);
+        if (times.reused and nothing_received(err, connection)) return .stale;
         return switch (err) {
             error.ReadFailed => transport_failure(
                 arena,
@@ -1538,7 +1602,7 @@ pub fn connect(
     timeout_ms: u32,
 ) Error!Connected {
     var times: ConnectTimes = .{};
-    return connect_timed(client, detached, lookups, url, abort, timeout_ms, &times);
+    return connect_timed(client, detached, lookups, url, abort, timeout_ms, .pooled, &times);
 }
 
 /// Never fall back to inline DNS or TLS if a worker cannot start. The caller must arm
@@ -1552,7 +1616,17 @@ pub fn connect_bounded(
     timeout_ms: u32,
 ) Error!Connected {
     var times: ConnectTimes = .{};
-    return connect_with(client, detached, lookups, url, abort, timeout_ms, &times, .require_task);
+    return connect_with(
+        client,
+        detached,
+        lookups,
+        url,
+        abort,
+        timeout_ms,
+        .pooled,
+        &times,
+        .require_task,
+    );
 }
 
 /// `connect`, and what it did in `times`.
@@ -1563,9 +1637,20 @@ pub fn connect_timed(
     url: []const u8,
     abort: *Abort,
     timeout_ms: u32,
+    reuse: Reuse,
     times: *ConnectTimes,
 ) Error!Connected {
-    return connect_with(client, detached, lookups, url, abort, timeout_ms, times, .allow_inline);
+    return connect_with(
+        client,
+        detached,
+        lookups,
+        url,
+        abort,
+        timeout_ms,
+        reuse,
+        times,
+        .allow_inline,
+    );
 }
 
 fn connect_with(
@@ -1575,6 +1660,7 @@ fn connect_with(
     url: []const u8,
     abort: *Abort,
     timeout_ms: u32,
+    reuse: Reuse,
     times: *ConnectTimes,
     mode: ConnectMode,
 ) Error!Connected {
@@ -1583,12 +1669,22 @@ fn connect_with(
     const target: Target = .of(client, try std.Uri.parse(url));
     times.protocol = target.protocol;
     var addresses: Addresses = .{};
-    if (target.host_len > 0) {
+    if (target.host_len > 0 and reuse == .pooled) {
         const criteria: std.http.Client.ConnectionPool.Criteria = .{
             .host = .{ .bytes = target.host() },
             .port = target.port,
             .protocol = target.protocol,
         };
+        if (lookups.idle_expired(io)) {
+            // Each pass takes one free connection out of the pool, which holds at most
+            // idle_connections_max of them.
+            for (0..idle_connections_max) |_| {
+                const idle = (try client.connection_pool.findConnection(io, criteria)) orelse
+                    break;
+                idle.closing = true;
+                client.connection_pool.release(idle, io);
+            }
+        }
         if (try client.connection_pool.findConnection(io, criteria)) |connection| {
             times.reused = true;
             return connected(client, abort, connection, false);
