@@ -53,6 +53,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `ShimmerLabel` | kit/shimmer_label.zig | ComponentsPage.zig:254 | 3 |
 | `TabBody` | kit/tab_body.zig | ComponentsPage.zig section_kit | 6 |
 | `FoldEntry` | kit/fold_entry.zig | ComponentsPage.zig section_kit | 10 |
+| `Select` | kit/select.zig | ComponentsPage.zig:288 | 0 |
 | `IconTile` | kit/icon_tile.zig | ComponentsPage.zig:210, 230 | 11 |
 | `Gap` | kit/gap.zig | ComponentsPage.zig:212 | 63 |
 | `Rule` | kit/rule.zig | ComponentsPage.zig:234 | 7 |
@@ -187,6 +188,19 @@ pointer.
 ```zig
 // ui/app/sidebar.zig:2114
 links = links.child(kit.TextLink.new(text).tag("show_more").on_click(more));
+```
+
+### Select
+
+A dropdown that picks one item of a list, or many with `multiple`; `.filter` makes it a
+combobox. A pick calls `on_change` with the index (`cx.event()` `.picked`).
+
+- Chain: `Select.new(&selected, items)`, `.multiple`, `.filter`, `.show(ctx, src)`, or
+  `.element()` with `.on_change`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:288
+.child(Select.new(&page.kit_select, &SELECT_LABELS).element().tag("comp_kit_select")
 ```
 
 ## Status marks
@@ -607,5 +621,5 @@ These old files still draw with the begin/end API. Each gets one kit implementat
 its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
 segmented, divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
 `scroll_area.zig`, `canvas.zig`, `badge.zig`, `dialog.zig`, `menu.zig`, `popover.zig`,
-`image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `select.zig`, `list.zig`,
+`image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
 `measured_list.zig`, and the gallery-only files.

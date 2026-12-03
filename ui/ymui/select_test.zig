@@ -8,7 +8,7 @@ const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
 const element = @import("element.zig");
-const select_file = @import("select.zig");
+const Select = @import("kit/select.zig");
 const text_input = @import("text_input.zig");
 const Id = @import("id.zig").Id;
 const Testing = @import("testing.zig").Testing;
@@ -29,27 +29,18 @@ const Screen = struct {
     changes: *u32,
     items: []const []const u8,
     filter: ?*text_input.TextBuffer,
-    options: select_file.SelectOptions,
-    group_options: ?select_file.ChoiceOptions,
+    options: Select.Options,
+    group_options: ?Select.Options,
     /// A button after the select: a second tab stop.
     next: bool,
 
     pub fn run(screen: Screen, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{});
         const selected = screen.selected;
-        const changed = if (screen.group_options) |options|
-            (try select_file.select_choices(
-                ctx,
-                @src(),
-                selected,
-                screen.items,
-                screen.filter,
-                options,
-            )).changed
-        else if (screen.filter) |filter|
-            try select_file.combobox(ctx, @src(), selected, screen.items, filter, screen.options)
-        else
-            try select_file.select(ctx, @src(), selected, screen.items, screen.options);
+        var select = Select.new(selected, screen.items).with(screen.group_options orelse
+            screen.options);
+        if (screen.filter) |filter| select = select.filter(filter);
+        const changed = (try select.show(ctx, @src())).changed;
         if (changed) screen.changes.* += 1;
         if (screen.next) _ = try Button.wide(ctx, @src(), "next", .{ .tag = "next" });
         component.column_end(ctx);
@@ -66,8 +57,8 @@ const Probe = struct {
     filter: text_input.TextBuffer = .{ .bytes = &.{} },
     combo: bool = false,
     next: bool = false,
-    options: select_file.SelectOptions = .{ .tag = "sel" },
-    group_options: ?select_file.ChoiceOptions = null,
+    options: Select.Options = .{ .tag = "sel" },
+    group_options: ?Select.Options = null,
 
     fn init(frame_metrics: Metrics) !Probe {
         return .{ .ctx = try Context.create(gpa, .{}), .t = .init(gpa, frame_metrics) };
@@ -182,7 +173,7 @@ test "ymui select: a letter jumps to the next item that starts with it" {
     try probe.key(.enter);
     try expectEqual(1, probe.selected);
     const rows = [_]u32{ 0, 1, 2 };
-    try expectEqual(null, select_file.type_ahead(fruits, &rows, 0, 'z'));
+    try expectEqual(null, Select.type_ahead(fruits, &rows, 0, 'z'));
 }
 
 test "ymui select: Escape and a press outside close the list; the focus stays on the field" {
@@ -302,14 +293,13 @@ test "ymui select: the combobox filter keeps the matches in order; Enter picks a
 test "ymui select: a grouped select can skip disabled matches without a search input" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();
-    var disabled: select_file.ChoiceSet = .empty;
+    var disabled: Select.ChoiceSet = .empty;
     disabled.set(1);
-    probe.group_options = .{
-        .field = probe.options,
-        .disabled_items = disabled,
-        .groups = &.{.{ .first = 1, .title = "Other fruits" }},
-        .empty_label = "No fruit",
-    };
+    var grouped = probe.options;
+    grouped.disabled_items = disabled;
+    grouped.groups = &.{.{ .first = 1, .title = "Other fruits" }};
+    grouped.empty_label = "No fruit";
+    probe.group_options = grouped;
     try probe.settle();
     try probe.click("sel");
     try expect(!probe.has("sel.filter"));
@@ -337,11 +327,11 @@ test "ymui select: a grouped select can skip disabled matches without a search i
 }
 
 test "ymui select: a match is every query letter in order, ignoring case" {
-    try expect(select_file.matches("Blueberry", ""));
-    try expect(select_file.matches("Blueberry", "bry"));
-    try expect(select_file.matches("Blueberry", "BLUE"));
-    try expect(!select_file.matches("Blueberry", "yb"));
-    try expect(!select_file.matches("Fig", "figs"));
+    try expect(Select.matches("Blueberry", ""));
+    try expect(Select.matches("Blueberry", "bry"));
+    try expect(Select.matches("Blueberry", "BLUE"));
+    try expect(!Select.matches("Blueberry", "yb"));
+    try expect(!Select.matches("Fig", "figs"));
 }
 
 test "ymui select: the geometry in cells" {

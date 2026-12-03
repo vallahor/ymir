@@ -92,7 +92,7 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
   texts below. `.fill_override(rgba)` paints a mixed color in place of the fill token;
   `.snap_fill_origin()` puts the fill on whole logical points.
 - Behavior: `tag`, `style(StyleId)`, `selected`, `disabled`, `focusable`, `tab_index`,
-  `no_tab_stop`, `control(ButtonSize)`, `size(ControlSize)`, `semantic`, `accessible_label`,
+  `no_tab_stop`, `control(ControlSize)`, `size(ControlSize)`, `semantic`, `accessible_label`,
   `label`, `tooltip`, `tooltip_with`, `overflow_hidden`, `overflow_x_hidden`,
   `overflow_y_hidden`, `overflow_y_scroll`, `cached(key)`.
 - Kit looks: `variant`, `primary`, `secondary`, `subtle`, `danger`, `link`, `icon`,

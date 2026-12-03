@@ -573,18 +573,11 @@ pub fn styled_open(ctx: *Context, id: Id, resolved: Resolved, options: BoxOption
     try box_open_fill(ctx, id, with_style, resolved.fill_override);
 }
 
-pub const ButtonSize = enum(u8) {
-    medium = 28,
-    large = 32,
-    default = 22,
-    compact = 18,
-
-    pub fn height(size: ButtonSize, frame: *const Metrics) Sizing {
-        if (frame.unit == .cell) return .fit;
-        const points: f32 = @floatFromInt(@backingInt(size));
-        return .{ .fixed = points * frame.line / 20 };
-    }
-};
+/// The height of a control of `size`: fixed in pixels, one line (fit) in cells.
+pub fn control_sizing(frame: *const Metrics, size: metrics.ControlSize) Sizing {
+    if (frame.unit == .cell) return .fit;
+    return .{ .fixed = frame.control_height(size) };
+}
 
 /// Takes the left presses and releases of `target` in time order; true when a release ends a
 /// press inside the target's visible box. The press takes the capture (G4); the focus comes
