@@ -171,7 +171,11 @@ test "settings window: gear replaces the center column and keeps each region ins
                 try s.settle();
             }
             try s.on_screen("thinking");
-            try testing.expect(s.shows("Thinking level"));
+            // reference: src/gui/app_thinking_levels.odin:114 (the row is set_thinking,
+            // src/i18n/i18n.odin:2064) and :80 (thinking_select: unset is "adaptive (default)")
+            try testing.expect(!s.shows("Thinking level"));
+            try testing.expect(s.shows("\"Thinking\""));
+            try testing.expect(s.shows("adaptive (default)"));
         } else try testing.expect(s.has("thinking"));
     }
 }
@@ -779,9 +783,9 @@ test "settings window: search matches page section and field titles without open
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    const queries = [_][]const u8{ "aPPEarance", "shell isolation", "thinking level" };
-    // src/i18n/i18n.odin:1862 (set_sandbox)
-    const titles = [_][]const u8{ "Color theme", "OS sandbox for bash", "Thinking level" };
+    const queries = [_][]const u8{ "aPPEarance", "shell isolation", "thinking" };
+    // src/i18n/i18n.odin:1862 (set_sandbox) and :2064 (set_thinking)
+    const titles = [_][]const u8{ "Color theme", "OS sandbox for bash", "Thinking" };
     for (queries, titles) |query, title| {
         try s.query(query);
         try testing.expect(s.has("settings_hit_selected") and s.shows(title));
