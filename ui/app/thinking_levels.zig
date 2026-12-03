@@ -361,7 +361,8 @@ pub fn draw_general_row(
     const line = try SettingsRow.new("Thinking")
         .tag("thinking_general_row")
         .description("How much the model thinks before it answers; adaptive: the model " ++
-            "decides. A session takes it when it starts; its model menu changes a session's own.")
+            "decides. A session takes it when it starts; its model menu changes a " ++
+            "session's own.")
         .dirty(current.len > 0)
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
