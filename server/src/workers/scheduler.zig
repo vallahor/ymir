@@ -1209,7 +1209,8 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
     // The parent is a run id or `sup:<session>`: the session's own workers report to it.
-    const recipient = run.parent;
+    // Past a parent that failed or died, the nearest live ancestor hears it.
+    const recipient = scheduler.actor.report_to(index);
     // An answer that cannot be read does not stop the notice: it then has the result line.
     const stored = scheduler.answer_read(gpa, index) catch |err| stored: {
         std.log.warn("workers: the answer of run {s} was not read: {t}", .{ run.id, err });
@@ -1293,7 +1294,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     }
     // The rings follow the commit: a ring before the rows is a lost wake.
     if (scheduler.options.ring) |r| {
-        r.ring(run.parent);
+        r.ring(recipient);
         for (watchers) |watcher| r.ring(watcher);
     }
     scheduler.send_end(.{ .told = .{ .run = index } });
@@ -2411,6 +2412,51 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
         "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
         "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+/// The child end notices in `recipient`'s mail that name run `id`.
+fn child_ends_of(db: Db, recipient: []const u8, id: []const u8) !usize {
+    const mails = try db_module.mail_take(db, testing.allocator, recipient, 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    var buffer: [64]u8 = undefined;
+    const needle = try std.mem.print(&buffer, "(runId `{s}`", .{id});
+    var count: usize = 0;
+    for (mails) |mail| {
+        if (mail.kind() != .child_end) continue;
+        if (std.mem.find(u8, mail.text, needle) != null) count += 1;
+    }
+    return count;
+}
+
+// no reference test: the reference cancels the children of a failed parent
+// (src/worker_host/scheduler.odin:844 at a0301b53d), so no child end outlives it. User
+// decision 2026-12-03: the end goes to the nearest live ancestor, else the session.
+test "workers scheduler: a child of a failed parent reports to the nearest live ancestor" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const p = try s.start(try new_run("yw_p", "sup:s1", false));
+    const c = try s.start(try new_run("yw_c", "yw_p", false));
+    const g1 = try s.start(try new_run("yw_g1", "yw_c", false));
+    const g2 = try s.start(try new_run("yw_g2", "yw_c", false));
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .failed = .{
+        .cause = .provider,
+        .@"error" = "curl: (56) Recv failure",
+    } } } });
+    try testing.expectEqual(run_module.State.running, s.actor.get(g1).state);
+    try s.send(.{ .turn_ended = .{ .run = g1, .end = .{ .done = "first result" } } });
+    try testing.expectEqual(@as(usize, 0), try child_ends_of(rig.t.db, "yw_c", "yw_g1"));
+    try testing.expectEqual(@as(usize, 1), try child_ends_of(rig.t.db, "yw_p", "yw_g1"));
+    // With every ancestor ended, the session hears it.
+    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .failed = .{
+        .cause = .provider,
+        .@"error" = "curl: (52) Empty reply from server",
+    } } } });
+    try testing.expectEqual(run_module.State.running, s.actor.get(g2).state);
+    try s.send(.{ .turn_ended = .{ .run = g2, .end = .{ .done = "second result" } } });
+    try testing.expectEqual(@as(usize, 0), try child_ends_of(rig.t.db, "yw_p", "yw_g2"));
+    try testing.expectEqual(@as(usize, 1), try child_ends_of(rig.t.db, "sup:s1", "yw_g2"));
 }
 
 // no reference test: git grep -n 'MailKind\|child_end' a0301b53d -- src/worker_host
