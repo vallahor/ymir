@@ -142,14 +142,13 @@ pub fn draw(
             .model = ctx.text_size(.small, model).width,
             .access = ctx.text_size(.small, access).width,
         });
-        var fitted: [2][menu.DETAIL_BYTES_MAX]u8 = undefined;
         var footer: Footer = .{
             .submission = submission,
             .recalled = recalled,
             .stopping = stopping,
             .attach = attach_open != null,
-            .model = .fit(ctx, model, widths.model, &fitted[0]),
-            .access = .fit(ctx, access, widths.access, &fitted[1]),
+            .model = model,
+            .access = access,
             .access_color = mode_chip.color,
             .widths = widths,
         };
@@ -169,24 +168,6 @@ pub fn draw(
     return action;
 }
 
-/// A chip text that fits its box in pixels; a cut text explains its full label in a tooltip.
-const Chip = struct {
-    full: []const u8,
-    visible: []const u8,
-
-    fn fit(ctx: *const Context, full: []const u8, width: f32, buffer: *[menu.DETAIL_BYTES_MAX]u8) Chip {
-        if (ctx.metrics.unit == .cell) return .{ .full = full, .visible = full };
-        const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
-        return .{ .full = full, .visible = menu.fit_text(ctx, full, width - 2 * padding, buffer) };
-    }
-
-    fn tip(chip_text: Chip) []const u8 {
-        // fit_text returns the original slice when it fits. Byte length alone is ambiguous
-        // when a three-byte ellipsis replaces the last one or two characters.
-        return if (chip_text.visible.ptr != chip_text.full.ptr) chip_text.full else "";
-    }
-};
-
 /// The inputs of one build of the controls, and what their listeners chose.
 const Footer = struct {
     submission: Submission,
@@ -194,8 +175,8 @@ const Footer = struct {
     stopping: bool,
     /// Attachments can be added: the paperclip opens the attach menu.
     attach: bool,
-    model: Chip,
-    access: Chip,
+    model: []const u8,
+    access: []const u8,
     access_color: ColorToken,
     widths: Widths,
     action: Action = .none,
@@ -217,20 +198,20 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     const attach = glyph(.attach, .paperclip, d, attach_tip).text_color(.muted).hover(HOVER)
         .hover_when_disabled().disabled(!footer.attach);
     _ = row.child(if (footer.attach) attach.on_click(cx.listener(toggle_attach)) else attach);
-    if (footer.model.full.len != 0) {
+    if (footer.model.len != 0) {
         if (pixels) _ = row.child(gap(.attach_model, scale));
-        _ = row.child(chip(.model, footer.model, footer.widths.model, pixels).text_color(.muted)
+        _ = row.child(chip(.model, footer.model, footer.widths.model, .muted)
             .on_click(cx.listener_with(pick, @backingInt(Action.model))));
     }
     if (pixels and (footer.recalled or submission == .queue)) {
         // The hint can shrink to nothing. It must not push either chip or the send target.
-        const hint = if (footer.recalled) "Esc restores draft" else "Enter queues · ⌘Enter steers";
+        const queue_hint = "Enter queues · ⌘Enter steers";
+        const hint = if (footer.recalled) "Esc restores draft" else queue_hint;
         _ = row.child(div().w_full().overflow_x_hidden().child(elements.text(hint)
             .tag("prompt_hint").text_role(.small).text_color(.faint_text).whitespace_nowrap()));
     } else _ = row.child(div().w_full().h_full());
     if (pixels) _ = row.child(gap(.hint_access, scale));
-    _ = row.child(chip(.access, footer.access, footer.widths.access, pixels)
-        .text_color(footer.access_color)
+    _ = row.child(chip(.access, footer.access, footer.widths.access, footer.access_color)
         .on_click(cx.listener_with(pick, @backingInt(Action.access))));
     if (pixels) _ = row.child(gap(.access_mic, scale));
     _ = row.child(glyph(.mic, .mic, d, "Voice input is unavailable").text_color(.muted)
@@ -248,8 +229,10 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     // A running turn queues the typed prompt: the clock tells it apart from Send.
     const icon: Icon = if (stop) .square else if (submission == .queue) .clock else .arrow_up;
     const fill: ColorToken = if (enabled) .text else if (pixels) .off else .border;
-    return row.child(glyph(if (stop) .stop else .send, icon, d, tip).bg(fill).text_color(.surface)
-        .disabled(!enabled).on_click(cx.listener(pick_send)));
+    const action: Action = if (stop) .stop else .send;
+    return row.child(glyph(if (stop) .stop else .send, icon, d, tip).bg(fill)
+        .text_color(.surface).disabled(!enabled)
+        .on_click(cx.listener_with(pick, @backingInt(action))));
 }
 
 fn gap(which: Gap, scale: f32) Element {
@@ -269,10 +252,19 @@ fn glyph(which: Control, icon: Icon, d: f32, tip: []const u8) Element {
         .child(elements.text(icon.glyph()).icon(icon).whitespace_nowrap());
 }
 
-/// The model or the access chip; in pixels its text starts after the padding.
-fn chip(which: Control, label: Chip, width: f32, pixels: bool) Element {
-    const box = control(which, width, label.tip()).text_role(.small).hover(HOVER)
-        .child(elements.text(label.visible).whitespace_nowrap());
+/// The model or the access chip. In pixels a text that does not fit is cut, and the tooltip
+/// gives the full label.
+fn chip(which: Control, label: []const u8, width: f32, color: ColorToken) Element {
+    const ctx = elements.active_window().context();
+    const pixels = ctx.metrics.unit == .pixel;
+    const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
+    var buffer: [menu.DETAIL_BYTES_MAX]u8 = undefined;
+    const visible = if (pixels) menu.fit_text(ctx, label, width - 2 * padding, &buffer) else label;
+    // fit_text returns the original slice when it fits. Byte length alone is ambiguous
+    // when a three-byte ellipsis replaces the last one or two characters.
+    const cut = visible.ptr != label.ptr;
+    const box = control(which, width, if (cut) label else "").text_role(.small).text_color(color)
+        .hover(HOVER).child(elements.fmt_text("{s}", .{visible}).whitespace_nowrap());
     return if (pixels) box.px(.md).rounded(.group) else box.justify_center().rounded(.pill);
 }
 
@@ -280,20 +272,15 @@ fn toggle_attach(footer: *Footer, _: *FooterCx) void {
     footer.attach_toggled = true;
 }
 
+/// The listener tag is the action; Cmd on Send while a turn runs steers it.
 fn pick(footer: *Footer, cx: *FooterCx) void {
-    footer.action = @fromBackingInt(@as(@typeInfo(Action).@"enum".tag_type, @intCast(cx.tag())));
-}
-
-fn pick_send(footer: *Footer, cx: *FooterCx) void {
-    const mods: ymui.event.Modifiers = switch (cx.event()) {
-        .click => |click| click,
-        else => .none,
+    const action: Action = @fromBackingInt(@as(std.meta.Tag(Action), @intCast(cx.tag())));
+    const command = switch (cx.event()) {
+        .click => |mods| mods.is_command(),
+        else => false,
     };
-    footer.action = switch (footer.submission) {
-        .stop => .stop,
-        .queue => if (mods.is_command()) .steer else .send,
-        else => .send,
-    };
+    const steer = action == .send and footer.submission == .queue and command;
+    footer.action = if (steer) .steer else action;
 }
 
 test "prompt footer: measure chips in logical points with two physical pixels of slack" {
