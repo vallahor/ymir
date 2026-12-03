@@ -121,11 +121,10 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
 
 const Pick = enum { all, changes };
 
-// reference: src/gui/app_panel.odin:282 (compact only when a.worker_id != ""), :312-329 (the
-// main pane's one row clips horizontally) and src/vendor/clay/clay.h:2404-2409 (a parent that clips
-// in an axis does not compress its children in that axis). Widths of
-// src/gui/app_diff_readonly_test.odin:81 and the main pane at the reference's DIFF_MIN (360,
-// src/gui/app_layout.odin:22).
+// Compact only when a.worker_id != "" (:282); src/vendor/clay/clay.h:2404-2409: a parent that
+// clips in an axis does not compress its children in that axis. Widths of
+// src/gui/app_diff_readonly_test.odin:81 and DIFF_MIN 360 (src/gui/app_layout.odin:22).
+// reference: src/gui/app_panel.odin:312 (the main pane's one row clips horizontally, :312-329)
 test "diff toolbar: a main pane keeps one clipped row at narrow widths" {
     for ([2]f32{ 1, 2 }) |scale| {
         for ([2]Pick{ .all, .changes }) |pick| {
