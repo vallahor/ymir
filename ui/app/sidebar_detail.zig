@@ -9,6 +9,8 @@ const worker_tabs = @import("worker_tabs.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const ColorToken = ymui.command.ColorToken;
 const Snapshot = worker_activity.Snapshot;
 
@@ -186,77 +188,68 @@ pub fn draw(
         (if (detail.deleted.len > 0) ctx.text_size(.mono, detail.deleted).width else 0);
     const status_room = @max(0, col_width - status_indent - counts_w);
     var status_fit_buf: [worker_activity.STATUS_BYTES_MAX + 4]u8 = undefined;
-    const shown_status = @import("sidebar.zig").fit_text(
-        ctx,
-        .mono,
-        detail.status,
-        status_room,
-        &status_fit_buf,
-    );
-
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
-    if (status_indent > 0) {
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = status_indent } });
-        ymui.box_end(ctx);
-    }
-
-    const status_id = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), shown_status, .{
-        .role = .mono,
-        .type_style = .stat,
-        .color = detail.color,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
-
     var status_tip_buf: [DETAIL_BYTES_MAX * 2]u8 = undefined;
-    const status_tip = if (progress_text.len > 0)
-        std.mem.print(
+    var count_tip_buf: [COUNT_TIP.len + 64]u8 = undefined;
+    var line: Line = .{
+        .detail = detail,
+        .ready = diff.ready,
+        .status_indent = status_indent,
+        .gap_run = gap_run,
+        .status = @import("sidebar.zig").fit_text(
+            ctx,
+            .mono,
+            detail.status,
+            status_room,
+            &status_fit_buf,
+        ),
+        .status_tip = if (progress_text.len > 0) std.mem.print(
             &status_tip_buf,
             "{s}\n{s}",
             .{ detail.full_status, progress_text },
-        ) catch detail.full_status
-    else
-        detail.full_status;
-    if (status_tip.len > 0) try ymui.tooltip(ctx, status_id, status_tip, .above);
-
-    if (detail.added.len > 0 or detail.deleted.len > 0) {
-        const counts_id = try ymui.row_begin(ctx, @src(), .{ .align_y = .center });
-        if (detail.added.len > 0) {
-            _ = try ymui.label(ctx, @src(), detail.added, .{
-                .role = .mono,
-                .type_style = .stat,
-                .color = if (diff.ready) .diff_add else .muted,
-                .wrap = .none,
-            });
-        }
-        if (detail.added.len > 0 and detail.deleted.len > 0 and gap_run > 0) {
-            _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = gap_run } });
-            ymui.box_end(ctx);
-        }
-        if (detail.deleted.len > 0) {
-            _ = try ymui.label(ctx, @src(), detail.deleted, .{
-                .role = .mono,
-                .type_style = .stat,
-                .color = .diff_remove,
-                .wrap = .none,
-            });
-        }
-        ymui.row_end(ctx);
-
-        var count_tip_buf: [COUNT_TIP.len + 64]u8 = undefined;
-        const count_tip = if (detail.count_tip_note.len > 0)
-            std.mem.print(
-                &count_tip_buf,
-                "{s}\n{s}",
-                .{ COUNT_TIP, detail.count_tip_note },
-            ) catch COUNT_TIP
-        else
-            COUNT_TIP;
-        try ymui.tooltip(ctx, counts_id, count_tip, .above);
-    }
-    ymui.row_end(ctx);
+        ) catch detail.full_status else detail.full_status,
+        .count_tip = if (detail.count_tip_note.len > 0) std.mem.print(
+            &count_tip_buf,
+            "{s}\n{s}",
+            .{ COUNT_TIP, detail.count_tip_note },
+        ) catch COUNT_TIP else COUNT_TIP,
+    };
+    try elements.mount(ctx, Line, &line, Line.render);
 }
+
+/// The texts of one detail line; the slices live until `mount` returns.
+const Line = struct {
+    detail: FormattedDetail,
+    ready: bool,
+    status_indent: f32,
+    gap_run: f32,
+    status: []const u8,
+    status_tip: []const u8,
+    count_tip: []const u8,
+
+    fn render(line: *Line, _: *elements.Window, _: *elements.Cx(Line)) elements.Element {
+        const detail = &line.detail;
+        const row = div().w_full().items_center();
+        if (line.status_indent > 0) _ = row.child(div().w(.{ .fixed = line.status_indent }));
+        _ = row.child(div().w_full().overflow_x_hidden()
+            .tooltip_with(line.status_tip, .{ .side = .above })
+            .child(stat(line.status, detail.color)));
+        if (detail.added.len == 0 and detail.deleted.len == 0) return row;
+        const counts = div().items_center().tooltip_with(line.count_tip, .{ .side = .above });
+        if (detail.added.len > 0) {
+            _ = counts.child(stat(detail.added, if (line.ready) .diff_add else .muted));
+        }
+        if (detail.added.len > 0 and detail.deleted.len > 0 and line.gap_run > 0) {
+            _ = counts.child(div().w(.{ .fixed = line.gap_run }));
+        }
+        if (detail.deleted.len > 0) _ = counts.child(stat(detail.deleted, .diff_remove));
+        return row.child(counts);
+    }
+
+    fn stat(bytes: []const u8, color: ColorToken) elements.Element {
+        return elements.text(bytes).text_role(.mono).type_style(.stat).text_color(color)
+            .whitespace_nowrap();
+    }
+};
 
 const testing = std.testing;
 

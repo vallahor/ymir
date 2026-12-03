@@ -7,11 +7,22 @@
 // Keep the natural and minimum sizes of an empty replay slot. Its parent uses
 // both when it fits and shrinks the row during layout.
 void ymui_clay_intrinsic(uint32_t id, Clay_Dimensions sizes[2], bool restore) {
+    Clay_Context *context = Clay_GetCurrentContext();
     Clay_LayoutElement *row = Clay__GetHashMapItem(id)->layoutElement;
     if (!row) return;
     if (restore) {
         row->dimensions = sizes[0];
         row->minDimensions = sizes[1];
+        // Clay recomputes TOP_TO_BOTTOM container heights from children after text wrap.
+        // Give the single replay marker the saved inner height so column views keep size.
+        if (row->children.length == 1) {
+            Clay_LayoutElement *marker = Clay_LayoutElementArray_Get(
+                &context->layoutElements, row->children.elements[0]);
+            float pad_y = (float)(row->config.layout.padding.top +
+                                  row->config.layout.padding.bottom);
+            float h = sizes[0].height - pad_y;
+            if (h > 0) marker->dimensions.height = h;
+        }
     } else {
         sizes[0] = row->dimensions;
         sizes[1] = row->minDimensions;
