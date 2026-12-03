@@ -835,6 +835,7 @@ pub fn run(
         .walk_home = true,
         // A worker's too: the project's `.ymir/local/tmp/<run id>`.
         .scratch = try paths.run_file(arena, os, root, .scratch, session_id),
+        .build_slots_dir = try std.fs.path.join(arena, &.{ layout.root, "build-slots" }),
     }) catch return fail.send(
         out,
         session_id,
@@ -4405,6 +4406,8 @@ const SessionTools = struct {
         /// The session's scratch folder (`.ymir/local/tmp/<id>`); empty: none. `start` makes
         /// it, and the shells may write in it.
         scratch: []const u8 = "",
+        /// The host's build slots folder, shared by its runners; empty: no build slots.
+        build_slots_dir: []const u8 = "",
     };
 
     /// The profile and the list live in `arena` and `gpa`; `arena` must outlive the tools.
@@ -4543,6 +4546,7 @@ const SessionTools = struct {
             .spill_dir = inputs.spill_dir,
             .spill_run = inputs.spill_run,
             .scratch = inputs.scratch,
+            .build_gate = .{ .slots_dir = inputs.build_slots_dir },
             .records_dir = inputs.records_dir,
             .secrets = inputs.secrets,
             .worker_output = inputs.worker_output,
