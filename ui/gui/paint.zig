@@ -28,6 +28,8 @@ const Area = font.Area;
 /// The deepest nesting of clips: Clay nests one per scroll area.
 pub const CLIP_DEPTH_MAX = 32;
 const SHAPE_TILES_MAX = 512;
+/// Segments per quarter circle of a dashed border's corner.
+const DASH_CORNER_STEPS = 6;
 const SHAPE_WORK_MAX = 32 * 1024 * 1024;
 comptime {
     assert(raster.SIDE_MAX <= font.GLYPH_SIDE_MAX);
@@ -457,6 +459,10 @@ pub fn Painter(comptime Backend: type) type {
             const bottom = @min(box.height - top, band(w.bottom, d, physical));
             const left = @min(box.width, band(w.left, d, physical));
             const right = @min(box.width - left, band(w.right, d, physical));
+            if (payload.dash) |dash| {
+                const line = @as(f32, @floatFromInt(top)) / d;
+                return p.dashed_border(command.box, payload.radius, line, dash, payload.color);
+            }
             const radius = corner_pixels(payload.radius, box, d);
             if (radius > 0 and top > 0 and top == bottom and top == left and top == right) {
                 const line: u16 = @intCast(@min(top, radius));
@@ -505,6 +511,57 @@ pub fn Painter(comptime Backend: type) type {
             for (strips) |strip| {
                 if (!strip.is_empty()) try p.backend.fill(strip, payload.color);
             }
+        }
+
+        /// A dashed border is a closed stroke along the rounded outline, `line` wide and
+        /// inside `box`, with the shape rasterizer: its dashes follow the corners.
+        fn dashed_border(
+            p: *P,
+            box: Rect,
+            radius: f32,
+            line: f32,
+            dash: ymui.command.Dash,
+            color: Rgba,
+        ) Error!void {
+            const density = p.scale.density;
+            const width = box.width - line;
+            const height = box.height - line;
+            if (!(line > 0) or !(width > 0) or !(height > 0)) return;
+            var visible = shape_pixels(box, density);
+            const size = p.scale.logical;
+            const window: Rect = .{ .width = size.width, .height = size.height };
+            visible = visible.intersect(pixel_rect(window, density));
+            if (p.depth > 0) visible = visible.intersect(p.clips[p.depth - 1]);
+            if (visible.is_empty()) return;
+            const half = line / 2;
+            const r = std.math.clamp(radius - half, 0, @min(width, height) / 2);
+            const centers = [4]ymui.metrics.Point{
+                .{ .x = half + width - r, .y = half + r },
+                .{ .x = half + width - r, .y = half + height - r },
+                .{ .x = half + r, .y = half + height - r },
+                .{ .x = half + r, .y = half + r },
+            };
+            const quarter: f32 = std.math.tau / 4.0;
+            var points: [4 * (DASH_CORNER_STEPS + 1)]ymui.metrics.Point = undefined;
+            for (centers, 0..) |center, corner| {
+                for (0..DASH_CORNER_STEPS + 1) |step| {
+                    const part = @as(f32, @floatFromInt(step)) / DASH_CORNER_STEPS;
+                    const angle = (@as(f32, @floatFromInt(corner)) + part - 1) * quarter;
+                    points[corner * (DASH_CORNER_STEPS + 1) + step] = .{
+                        .x = center.x + r * @cos(angle),
+                        .y = center.y + r * @sin(angle),
+                    };
+                }
+            }
+            const path: ymui.command.Shape = .{
+                .kind = .rect,
+                .points = .empty,
+                .paint = .{ .stroke = .border, .width = line, .closed = true, .dash = dash },
+                .fill = .{},
+                .stroke = color,
+            };
+            const origin: ymui.metrics.Point = .{ .x = box.x * density, .y = box.y * density };
+            try p.shape_pass(visible, origin, path, &points, .stroke);
         }
 
         /// The four quarters of a 2 × radius mask at the four corners of `box`.

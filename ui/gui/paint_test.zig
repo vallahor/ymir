@@ -1453,6 +1453,52 @@ test "gui paint: a fill with a radius takes its corners from a disc mask" {
     try std.testing.expect(edge > 0 and edge < 255);
 }
 
+// no reference test: the reference dashes the queued bubble with its own painter
+// (app_queue.odin:534, `dash = 4 * S`); this checks the GUI painter's dashed border.
+test "gui paint: a dashed border strokes dashes with gaps along its edge and no fills" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const commands = [_]Command{.{
+        .box = .{ .x = 0, .y = 0, .width = 60, .height = 20 },
+        .kind = .{ .border = .{
+            .color = WHITE,
+            .width = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 },
+            .radius = 6,
+            .dash = .{ .on = 4, .off = 4 },
+        } },
+    }};
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED);
+    const out = recorder.written();
+    try std.testing.expectEqual(null, std.mem.find(u8, out, "fill "));
+    const at = std.mem.find(u8, out, "<- ") orelse return error.NoImage;
+    const rest = out[at + 3 ..];
+    const comma = std.mem.findScalar(u8, rest, ',') orelse return error.NoImage;
+    const space = std.mem.findScalar(u8, rest, ' ') orelse return error.NoImage;
+    const sx = try std.fmt.parseInt(usize, rest[0..comma], 10);
+    const sy = try std.fmt.parseInt(usize, rest[comma + 1 .. space], 10);
+    // The straight top edge, away from the corners: lit dashes and empty gaps.
+    var dashed = false;
+    for (0..3) |row| {
+        var on: u32 = 0;
+        var off: u32 = 0;
+        for (12..48) |x| {
+            const alpha = fixture.atlas.pixels[(sy + row) * font.ATLAS_SIDE + sx + x];
+            if (alpha > 128) on += 1;
+            if (alpha == 0) off += 1;
+        }
+        dashed = dashed or (on >= 8 and off >= 8);
+    }
+    try std.testing.expect(dashed);
+}
+
 test "gui paint: a child at its parent's edge draws over the assembled surface" {
     const Screen = struct {
         pub fn run(_: *@This(), ctx: *ymui.Context) !void {

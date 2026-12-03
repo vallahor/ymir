@@ -98,6 +98,8 @@ pub const BoxOptions = struct {
     /// Override the painted color without changing the semantic border role.
     border_override: ?command.Rgba = null,
     border_sides: Sides = .all,
+    /// Dash the border; a dashed border is never paired with the fill.
+    border_dash: ?command.Dash = null,
     /// False for a separator painted over an otherwise centered pixel row.
     reserve_border: bool = true,
     radius: metrics.Radius = .none,
@@ -276,6 +278,7 @@ fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba
         .fill_override = fill,
         .border_color = options.border_color,
         .border_override = options.border_override,
+        .border_dash = options.border_dash,
         .border = options.border,
         .radius = options.radius,
         .join = options.join,

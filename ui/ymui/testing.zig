@@ -412,6 +412,7 @@ const Recorder = struct {
             width.left,        width.right, width.top,
             width.bottom,
         });
+        if (payload.dash) |dash| try recorder.writer.print(" dash={d},{d}", .{ dash.on, dash.off });
         try recorder.tag(frame, data);
     }
     pub fn text(recorder: *Recorder, frame: *const Frame, item: *const Command, payload: anytype) Error!void {

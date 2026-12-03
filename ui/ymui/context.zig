@@ -1386,6 +1386,8 @@ fn pair_surfaces(commands: []Command, slots: []PendingSurface, clips: []u32) voi
                 }
                 const border = item.kind.border;
                 const w = border.width;
+                // A fill under a dashed border would show in its gaps.
+                if (border.dash != null) continue;
                 if (border.color.a == 0 or w.left == 0 or w.left != w.right or
                     w.left != w.top or w.left != w.bottom) continue;
                 if (slot.rectangle == none or slot.clip != clip) continue;
@@ -1527,6 +1529,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
                 .bottom = render.border.width.bottom,
             },
             .radius = render.border.corner_radius.top_left,
+            .dash = data.border_dash,
         } },
         .text => painted: {
             var color = data.ink_override orelse theme.text_rgba(data.color, data.code);

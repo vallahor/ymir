@@ -660,7 +660,7 @@ pub const Queue = struct {
                     .width = .grow,
                     .fill = .surface,
                 });
-                try preview.draw_queue(ctx, images, q.text(@intCast(i))[piece.start..piece.end]);
+                try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
                 ymui.row_end(ctx);
             }
             cursor += count;
@@ -829,7 +829,7 @@ pub const Queue = struct {
                     inner_max,
                 )) ctx.refresh(@src());
                 // reference: src/gui/app_queue.odin:510-534: the folded text scrolls inside the
-                // same right-aligned bordered bubble; only its height is capped.
+                // same right-aligned dashed, unfilled bubble; only its height is capped.
                 const bubble_h = inner_view + 16 * scale;
                 _ = try ymui.row_begin(ctx, @src(), .{
                     .key = .{ .number = @backingInt(key) + 3 * ROWS_MAX },
@@ -842,9 +842,9 @@ pub const Queue = struct {
                     .tag = "queue_bubble",
                     .width = .fit,
                     .height = .{ .fixed = bubble_h },
-                    .fill = .surface,
                     .border = .thin,
                     .border_color = if (key != .none and key == editing) .accent else .border,
+                    .border_dash = .{ .on = 4 * scale, .off = 4 * scale },
                     .radius = .card,
                     .padding_x = .md,
                     .padding_y = .sm,
@@ -887,7 +887,7 @@ pub const Queue = struct {
                         .height = .{ .fixed = line_h },
                         .width = line_width(ctx, line_text, inner_vis),
                     });
-                    if (inner_vis) try preview.draw_queue(ctx, images, line_text);
+                    if (inner_vis) try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
                     ymui.row_end(ctx);
                 }
                 ctx.close();
@@ -917,9 +917,9 @@ pub const Queue = struct {
                     .tag = "queue_bubble",
                     .width = .fit,
                     .height = .{ .fixed = bubble_h },
-                    .fill = .surface,
                     .border = .thin,
                     .border_color = if (key != .none and key == editing) .accent else .border,
+                    .border_dash = .{ .on = 4 * scale, .off = 4 * scale },
                     .radius = .card,
                     .padding_x = .md,
                     .padding_y = .sm,
@@ -937,7 +937,7 @@ pub const Queue = struct {
                         .height = .{ .fixed = line_h },
                         .width = line_width(ctx, line_text, line_vis),
                     });
-                    if (line_vis) try preview.draw_queue(ctx, images, line_text);
+                    if (line_vis) try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
                     ymui.row_end(ctx);
                 }
                 if (range.len == 0) {
