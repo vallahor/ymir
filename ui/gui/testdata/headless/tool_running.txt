@@ -10,9 +10,11 @@ agent {"type":"agent_start"}
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
 agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"b1","name":"bash","arguments":{"command":"cd /tmp && python3 - <<'EOF'\nimport time\nprint('step one')\nSCRIPT_TAIL = 1\nEOF"}}],"timestamp":1761700001000}}
 agent {"type":"tool_execution_start","toolCallId":"b1","toolName":"bash","args":{"command":"cd /tmp && python3 - <<'EOF'\nimport time\nprint('step one')\nSCRIPT_TAIL = 1\nEOF"}}
-expect "1 running shown"
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+expect "· 1 running"
 expect-not "SCRIPT_TAIL"
-click "1 tools"
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+click "Work · 1 tool"
 wait "+4 lines"
 expect "0:0"
 expect-not "SCRIPT_TAIL"

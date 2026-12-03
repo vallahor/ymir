@@ -16,6 +16,7 @@ agent {"type":"agent_settled"}
 expect "here"
 expect-not "Send a prompt to start"
 expect-not "ls -la"
-click "1 tools"
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+click "Work · 1 tool"
 click "ls -la"
 expect "foo.txt"
