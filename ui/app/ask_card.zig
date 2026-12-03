@@ -1146,11 +1146,9 @@ pub const AskCard = struct {
     /// A number question: [−] value [+] and its bounds (`app_ask.odin:812`).
     fn draw_number(card: *AskCard, ctx: *Context, q: ask.Question) Error!void {
         const draft = &card.drafts[card.cur];
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_number",
-            .gap = .sm,
-            .align_y = .center,
-        });
+        var number_tree = elements.open(ctx);
+        const number = try number_tree.begin_free(ctx, div().at(@src()).tag("ask_number")
+            .gap(.sm).items_center());
         const low = draft.number <= q.number_min;
         if (try ymui.button(ctx, @src(), "−", .{ .disabled = low })) {
             ask.step(q, draft, -1);
@@ -1182,7 +1180,7 @@ pub const AskCard = struct {
                 .wrap = .none,
             });
         }
-        ymui.row_end(ctx);
+        number.end(ctx);
     }
 
     /// The chips of the question's refs, then the Related button, flowed in rows of `width`.
