@@ -1551,7 +1551,6 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     const shimmer = @import("shimmer.zig");
     const skeleton = @import("skeleton.zig");
     const descriptions = @import("description_list.zig");
-    const groups = @import("input_group.zig");
     const toggle = @import("toggle.zig");
     const empty = @import("empty_state.zig");
 
@@ -1568,10 +1567,9 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     }, .{});
     var query: text_input.TextBuffer = .init(&kit.content_search);
     query.len = kit.content_query_len;
-    _ = try groups.search_input(ctx, @src(), &query, .{
-        .input = .{ .tag = "content_search", .placeholder = "Search content" },
-        .clear_tag = "content_clear",
-    });
+    _ = try InputGroup.new(.none).value(&query).search()
+        .input(.{ .tag = "content_search", .placeholder = "Search content" })
+        .clear_tag("content_clear").show(ctx, @src());
     kit.content_query_len = query.len;
     try kit.content_form(ctx);
     try kit.content_addons(ctx);
@@ -1605,17 +1603,14 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
 
 fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
     const Form = @import("form.zig");
-    const groups = @import("input_group.zig");
     var name: text_input.TextBuffer = .init(&kit.content_entry);
     name.len = kit.content_name_len;
     var form = try Form.new(.none).label_width(7 * ctx.metrics.line).begin(ctx, @src());
     const invalid = name.len == 0;
     const row = try form.field_begin(ctx, @src(), @import("field.zig").new(.none)
         .label("Path").required(true).error_text(if (invalid) "Enter a path" else ""));
-    const result = try groups.input_group(ctx, @src(), &name, .{
-        .prefix = .{ .text = "/" },
-        .input = .{ .tag = "content_path", .invalid = row.invalid },
-    });
+    const result = try InputGroup.new(.none).value(&name).prefix(.{ .text = "/" })
+        .input(.{ .tag = "content_path", .invalid = row.invalid }).show(ctx, @src());
     kit.content_name_len = name.len;
     form.field_end(ctx, @src(), .{ .id = result.input.id, .submitted = result.input.submitted });
     if (try form.end(ctx, @src(), .{ .tag = "content_submit" })) {
@@ -1625,7 +1620,7 @@ fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
     if (kit.content_saved) _ = try element.label(ctx, @src(), "Saved", .{ .color = .success });
 }
 
-const input_groups = @import("input_group.zig");
+const InputGroup = @import("input_group.zig");
 const ContentAddon = enum { count, choices, submit };
 
 fn content_labels(ctx: *Context) Error!void {
@@ -1668,19 +1663,17 @@ fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
         .len = kit.content_addon_length,
     };
     const pixel = ctx.metrics.unit == .pixel;
-    const result = try input_groups.input_group(ctx, @src(), &value, .{
-        .tag = "content_addons",
-        .width = .fit,
-        .input = .{
+    const result = try InputGroup.new(.none).value(&value).tag("content_addons").width(.fit)
+        .input(.{
             .tag = "content_addon_value",
             .accessible_label = "Example ID",
             .placeholder = "ID",
             .width = .fit,
             .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null,
             .clear_button = true,
-        },
-        .prefixes = &.{ .{ .icon = .folder }, .{ .text = "ID" } },
-        .suffixes = &.{
+        })
+        .prefixes(&.{ .{ .icon = .folder }, .{ .text = "ID" } })
+        .suffixes(&.{
             .{ .custom = content_addon_counter },
             .{ .custom = content_addon_menu },
             .{ .button = .{
@@ -1689,8 +1682,7 @@ fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
                 .size = .medium,
                 .variant = .secondary,
             } },
-        },
-    });
+        }).show(ctx, @src());
     if (result.suffix_actions.isSet(@backingInt(ContentAddon.choices))) {
         value.set("oxo") catch unreachable; // The gallery buffer has room for the example.
         ctx.refresh(@src());
@@ -1704,7 +1696,7 @@ fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
     if (kit.content_addon_submitted) _ = try element.label(ctx, @src(), "ID saved", .{});
 }
 
-fn content_addon_counter(ctx: *Context, state: input_groups.AddonState) Error!bool {
+fn content_addon_counter(ctx: *Context, state: InputGroup.AddonState) Error!bool {
     var bytes: [10]u8 = undefined;
     const count = std.unicode.utf8CountCodepoints(state.value) catch state.value.len;
     // The gallery buffer limits the counter to two decimal digits.
@@ -1713,7 +1705,7 @@ fn content_addon_counter(ctx: *Context, state: input_groups.AddonState) Error!bo
     return false;
 }
 
-fn content_addon_menu(ctx: *Context, state: input_groups.AddonState) Error!bool {
+fn content_addon_menu(ctx: *Context, state: InputGroup.AddonState) Error!bool {
     const menu = @import("menu.zig");
     const open = try ctx.state(bool, state.anchor, 0, false);
     if (try buttons.icon_only(ctx, @src(), .chevron_down, .{

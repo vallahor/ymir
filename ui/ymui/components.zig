@@ -47,6 +47,7 @@ pub const Slider = @import("slider.zig");
 pub const NumberInput = @import("number_input.zig");
 pub const Field = @import("field.zig");
 pub const Form = @import("form.zig");
+pub const InputGroup = @import("input_group.zig");
 
 const STATE_HOVER: u32 = 0x434d_0001;
 
