@@ -157,6 +157,22 @@ pub const CleanupPhase = enum(u8) {
     }
 };
 
+/// Closed set of what holds a worker (the wire's `held_by`, server/src/workers/info.zig:40).
+pub const HeldBy = enum(u8) {
+    none,
+    global,
+    session,
+    tree,
+    limit,
+    user,
+    lock,
+
+    pub fn parse(raw: []const u8) HeldBy {
+        if (raw.len == 0) return .none;
+        return std.meta.stringToEnum(HeldBy, raw) orelse .none;
+    }
+};
+
 /// Closed set of cost accounting confidence states for worker stats.
 pub const CostKind = enum(u8) { unknown, reported, estimated };
 

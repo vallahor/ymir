@@ -194,7 +194,15 @@ pub const Meta = struct {
         if (data.model.len > 0) meta.model.set(data.model);
         if (data.of.len > 0) meta.of.set(data.of);
         if (data.parent_id.len > 0) meta.parent_id.set(data.parent_id);
-        const body = if (data.@"error".len > 0) data.@"error" else data.result;
+        const held_by = worker_activity.HeldBy.parse(data.held_by);
+        const body = if (data.@"error".len > 0)
+            data.@"error"
+        else if (data.result.len > 0)
+            data.result
+        else if (held_by == .user)
+            data.held_reason
+        else
+            "";
         if (body.len > 0) meta.result.set(body);
         if (data.usage) |u| {
             meta.input = u.input;
@@ -1335,4 +1343,26 @@ test "worker_tabs: dismissals clear held state when failed run records ended_ms"
     try tabs.update(.{ .session = "yw_fail", .state = "running" });
     dismissals.update(&tabs, tabs.find("yw_fail").?);
     try testing.expect(!dismissals.hidden("yw_fail"));
+}
+
+// reference: src/agent/ymir_workers.odin:165 (a run whose cleanup waits for a person shows its why
+// as its result); the host sends that why as held_by "user" (server/src/workers/info.zig:49).
+test "worker_tabs: a worker held by the user keeps its cleanup why as its result" {
+    const why = "- /nowhere/yr-1 (branch b1) has uncommitted changes\n- and a second line of why";
+    const held = Meta.from_wire(.{
+        .session = "yr_1",
+        .state = "done",
+        .needs_you = true,
+        .held_by = "user",
+        .held_reason = why,
+    });
+    try testing.expectEqualStrings(why, held.result.get());
+    const done = Meta.from_wire(.{
+        .session = "yr_2",
+        .state = "done",
+        .result = "All tests pass",
+        .held_by = "user",
+        .held_reason = why,
+    });
+    try testing.expectEqualStrings("All tests pass", done.result.get());
 }
