@@ -1037,16 +1037,10 @@ pub const Status = struct {
             status.context_open = !status.context_open;
             ctx.refresh(@src());
         } else if (status.context_open) status.close_on_press_outside(ctx, id);
-        try ymui.element.box_open(ctx, id, .{
-            .tag = "status_ctx",
-            .semantic = .button,
-            .accessible_label = "Context",
-            .states = hit.states(status.context_open, false),
-            .direction = .row,
-            .height = .{ .fixed = ctx.metrics.line },
-            .align_y = .center,
-        });
-        defer ymui.box_end(ctx);
+        const face = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
+            .tag("status_ctx").semantic(.button).accessible_label("Context").hit(hit)
+            .selected(status.context_open).h(.{ .fixed = ctx.metrics.line }).items_center());
+        defer face.end(ctx);
         try status.draw_ring(ctx);
         status.context_card = .none;
         if (!status.context_open) return .none;
