@@ -27,6 +27,8 @@ fn has(t: *Testing, part: []const u8) bool {
     return std.mem.find(u8, t.recorded(), part) != null;
 }
 
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
 test "elements: the Chat button adds a message in the frame of the click" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -49,6 +51,8 @@ test "elements: the Chat button adds a message in the frame of the click" {
     try expect(has(&t, "\"How are you?\""));
 }
 
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
 test "elements: the gallery page shows the Chat view and its button adds a row" {
     const Gallery = @import("gallery.zig").Gallery;
     const ctx = try Context.create(gpa, .{ .reduce_motion = true });
@@ -105,6 +109,8 @@ fn record_of(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8
     return gpa.dupe(u8, t.recorded());
 }
 
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
 test "elements: a screen gives the same record as the begin/end API" {
     for ([_]@import("metrics.zig").Metrics{ .cells(30, 8), .pixels(.{
         .width = 240,
@@ -151,6 +157,8 @@ const Probe = struct {
     }
 };
 
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
 test "elements: hover and key listeners, inherited text color, hover tokens" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -173,6 +181,8 @@ test "elements: hover and key listeners, inherited text color, hover tokens" {
     try expect_equal(1, probe.keys);
 }
 
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
 test "elements: the wheel scrolls the Chat list within its content" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -222,6 +232,8 @@ fn last_text_top(recorded: []const u8, part: []const u8) error{NotFound}!f32 {
     return text_top(recorded, part, true);
 }
 
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
 test "elements: a full store fails the mount, not the process" {
     const ctx = try Context.create(gpa, .{ .elements_max = 8 });
     defer ctx.destroy(gpa);
@@ -233,6 +245,8 @@ test "elements: a full store fails the mount, not the process" {
     try std.testing.expectError(error.ElementsFull, t.settle(ctx, root));
 }
 
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
 test "elements: frames after the first allocate nothing" {
     var counting: std.testing.FailingAllocator = .init(gpa, .{});
     const counted = counting.allocator();
