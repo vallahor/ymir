@@ -2254,15 +2254,11 @@ const NavRow = struct {
 
 fn disclosure(ctx: *Context, palette: *const Palette, at: u32) Error!void {
     const item = palette.catalog.items[at];
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "settings_hit_detail",
-        .width = .grow,
-        .fill = .raised,
-        .padding_x = .sm,
-    });
-    _ = try ymui.label(ctx, @src(), palette.catalog.title(&palette.schema, item), .{});
-    _ = try ymui.label(ctx, @src(), palette.catalog.page_of(item).title(), .{ .color = .accent });
-    ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().flex_col().tag("settings_hit_detail").w(.grow).bg(.raised).px(.sm)
+        .child(elements.text(palette.catalog.title(&palette.schema, item)))
+        .child(elements.text(palette.catalog.page_of(item).title()).text_color(.accent)));
 }
 
 /// Returns the folder name of `cwd` for the project model row title.
