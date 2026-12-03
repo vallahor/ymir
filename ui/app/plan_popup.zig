@@ -853,7 +853,8 @@ pub fn worker_plan_popup(
 
     // Header row: [previous] {title} [next]
     var header_tree = elements.open(ctx);
-    const header = try header_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center().gap(.sm));
+    const header = try header_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
+        .gap(.sm));
     if (try plan_nav_button(
         ctx,
         "plan_popup_prev",
