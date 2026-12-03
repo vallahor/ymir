@@ -72,6 +72,13 @@ pub const Sources = struct {
         take_mail: TakeSteers = none_steers,
         /// The live task anchor, borrowed until the next focus update.
         fold_anchor: *const fn (context: *anyopaque) []const u8 = none_anchor,
+        /// Waits up to `ms` and ends early when mail comes for this agent or one of its
+        /// workers ends, or at `stop`.
+        sleep_wait: *const fn (
+            context: *anyopaque,
+            ms: u32,
+            stop: *const std.atomic.Value(bool),
+        ) SleepEnd = none_sleep,
 
         const TakeSteers = *const fn (*anyopaque, Allocator) Allocator.Error![]const []const u8;
     };
@@ -114,6 +121,10 @@ fn none_steers(_: *anyopaque, _: Allocator) Allocator.Error![]const []const u8 {
 
 fn none_anchor(_: *anyopaque) []const u8 {
     return "";
+}
+
+fn none_sleep(_: *anyopaque, _: u32, _: *const std.atomic.Value(bool)) SleepEnd {
+    return .{ .why = .unavailable };
 }
 
 /// The non-empty parts joined by line feeds; "" when all are empty.
@@ -442,6 +453,88 @@ pub fn sleep_hint(arena: Allocator, command: []const u8, live: u32) Allocator.Er
         "turn, instead of sleep polls.", .{live});
 }
 
+/// The pointer of a refused or ended shell sleep: the codemode waits that end at once.
+pub const SLEEP_POINTER = "use the codemode helpers wait_workers{ids={...}, seconds=N} or " ++
+    "wait_mail(seconds) instead of a shell sleep: they end when a worker ends or mail comes.";
+/// The refusal of a command that only sleeps SLEEP_POLL_MIN_S or longer.
+pub const SLEEP_REFUSAL = "sleep refused: " ++ SLEEP_POINTER;
+/// The longest sleep that the note sources wait for; a longer one waits this long.
+pub const SLEEP_WAIT_MS_MAX: u32 = 3_600_000;
+
+/// The seconds of a command that only sleeps (each `;`, `&&` or line part is `sleep N`), when
+/// they reach SLEEP_POLL_MIN_S; else null.
+pub fn sleep_only_seconds(command: []const u8) ?f64 {
+    var total: f64 = 0;
+    var parts: u32 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= command.len) {
+        const end = i == command.len;
+        const two = !end and i + 1 < command.len and command[i] == '&' and command[i + 1] == '&';
+        if (end or two or command[i] == ';' or command[i] == '\n') {
+            const segment = command[start..i];
+            if (std.mem.trim(u8, segment, " \t\r\x0b\x0c").len > 0) {
+                total += sleep_seconds(segment) orelse return null;
+                parts += 1;
+            }
+            i += if (two) 2 else 1;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if (parts == 0 or !(total >= SLEEP_POLL_MIN_S)) return null;
+    return total;
+}
+
+/// The seconds of a part that is exactly `sleep N`; else null.
+fn sleep_seconds(segment: []const u8) ?f64 {
+    var fields = std.mem.tokenizeAny(u8, segment, " \t\r\n\x0b\x0c");
+    const first = fields.next() orelse return null;
+    const second = fields.next() orelse return null;
+    if (fields.next() != null) return null;
+    if (!std.mem.eql(u8, first, "sleep")) return null;
+    const seconds = std.fmt.parseFloat(f64, std.mem.trimEnd(u8, second, "s")) catch return null;
+    if (!(seconds >= 0)) return null;
+    return seconds;
+}
+
+/// How a sleep that the note sources waited for ended, and after how long.
+pub const SleepEnd = struct {
+    why: Why,
+    waited_ms: i64 = 0,
+
+    pub const Why = enum {
+        /// No workers' rows here: the caller runs the sleep itself.
+        unavailable,
+        elapsed,
+        mail,
+        worker_ended,
+        stopped,
+    };
+};
+
+/// The result text of a sleep that ended as `end` says.
+pub fn sleep_text(arena: Allocator, end: SleepEnd) Allocator.Error![]const u8 {
+    assert(end.why != .unavailable);
+    const seconds = @divFloor(@max(end.waited_ms, 0), std.time.ms_per_s);
+    return switch (end.why) {
+        .unavailable => unreachable,
+        .elapsed => arena.print("sleep: {d} s passed; no mail came and no worker ended.", .{
+            seconds,
+        }),
+        .mail => arena.print("sleep: ended after {d} s: mail came. Next time {s}", .{
+            seconds,
+            SLEEP_POINTER,
+        }),
+        .worker_ended => arena.print("sleep: ended after {d} s: a worker ended. Next time {s}", .{
+            seconds,
+            SLEEP_POINTER,
+        }),
+        .stopped => "sleep: stopped",
+    };
+}
+
 // Tests.
 
 const testing = std.testing;
@@ -738,6 +831,19 @@ test "notes: a bash sleep of 5 s or more while workers run gets the sleep hint" 
         "end your turn, instead of sleep polls.", try sleep_hint(arena, "sleep 10", 2));
     try testing.expectEqualStrings("", try sleep_hint(arena, "sleep 10", 0));
     try testing.expectEqualStrings("", try sleep_hint(arena, "sleep 1", 2));
+}
+
+// no reference test: git grep -n -i -E 'sleep_poll|shell sleep|bare sleep' a0301b53d -- src
+// (only the sleep hint, no refusal or early wake)
+test "notes: mail wake: only a command that only sleeps 5 s or more is a sleep-only command" {
+    try testing.expectEqual(30, sleep_only_seconds("sleep 30"));
+    try testing.expectEqual(10, sleep_only_seconds("sleep 4; sleep 6s"));
+    try testing.expectEqual(null, sleep_only_seconds("sleep 2"));
+    try testing.expectEqual(null, sleep_only_seconds("sleep 30 && make"));
+    try testing.expectEqual(null, sleep_only_seconds("sleep 30 | cat"));
+    try testing.expectEqual(null, sleep_only_seconds("sleep 30 &"));
+    try testing.expectEqual(null, sleep_only_seconds("sleep"));
+    try testing.expectEqual(null, sleep_only_seconds(""));
 }
 
 test "notes: join skips empty parts" {

@@ -96,6 +96,8 @@ pub const Workers = struct {
     planner_db: sqlite.Db,
     push: Push,
     wait_order: bool = false,
+    /// The bell wait of the run's coordination; null: the sleep wait sleeps in slices.
+    wake: ?Wake = null,
 
     pub fn init(
         gpa: Allocator,
@@ -116,6 +118,20 @@ pub const Workers = struct {
     }
 };
 
+/// The wait of the run's bell: it returns at a ring (mail, a worker's end) or after
+/// `timeout_ms`, the same wake as the codemode waits.
+pub const Wake = struct {
+    context: *anyopaque,
+    wait_fn: *const fn (context: *anyopaque, timeout_ms: i64) void,
+};
+
+/// The longest one bell wait of a sleep wait: then the rows are read again.
+const SLEEP_SLICE_MS: i64 = 500;
+/// The most wakes of one sleep wait: a ring storm ends it as elapsed.
+const SLEEP_WAKES_MAX: u32 = 1 << 16;
+/// The longest sender id that the mail check reads.
+const SENDER_BYTES_MAX = 512;
+
 const VTABLE: notes.Sources.VTable = .{
     .nav = notes.Sources.none.vtable.nav,
     .lesson = lesson,
@@ -126,6 +142,7 @@ const VTABLE: notes.Sources.VTable = .{
     .take_steers = take_steers,
     .take_mail = take_mail,
     .fold_anchor = fold_anchor,
+    .sleep_wait = sleep_wait,
 };
 
 pub fn deinit(note_sources: *NoteSources) void {
@@ -166,6 +183,50 @@ fn live_children(context: *anyopaque) u32 {
         std.log.warn("notes: the workers were not counted: {t}", .{err});
         return 0;
     };
+}
+
+/// A sleep of the agent while its workers run: it ends at `ms`, at mail for the agent, at the
+/// end of one of its workers, or at `stop`. Without coordination: unavailable.
+fn sleep_wait(context: *anyopaque, ms: u32, stop: *const std.atomic.Value(bool)) notes.SleepEnd {
+    const owner = from(context);
+    if (owner.workers == null) return .{ .why = .unavailable };
+    const workers = &owner.workers.?;
+    const start = workers.clock.wall_ms();
+    const deadline = start +| ms;
+    const live_before = live_children(context);
+    for (0..SLEEP_WAKES_MAX) |_| {
+        const now = workers.clock.wall_ms();
+        const waited = now - start;
+        if (stop.load(.acquire)) return .{ .why = .stopped, .waited_ms = waited };
+        if (mail_waits(workers)) return .{ .why = .mail, .waited_ms = waited };
+        if (live_children(context) < live_before)
+            return .{ .why = .worker_ended, .waited_ms = waited };
+        if (now >= deadline) return .{ .why = .elapsed, .waited_ms = waited };
+        const slice = @min(deadline - now, SLEEP_SLICE_MS);
+        if (workers.wake) |wake| {
+            wake.wait_fn(wake.context, slice);
+        } else {
+            workers.io.sleep(.fromMilliseconds(slice), .awake) catch |err| switch (err) {
+                error.Canceled => return .{ .why = .stopped, .waited_ms = waited },
+            };
+        }
+    }
+    return .{ .why = .elapsed, .waited_ms = workers.clock.wall_ms() - start };
+}
+
+/// An unread message waits for the agent. A failed read is no mail: the sleep goes on.
+fn mail_waits(workers: *Workers) bool {
+    var buffer: [SENDER_BYTES_MAX]u8 = undefined;
+    const sender = worker_db.mail_pending(workers.db, &buffer, workers.push.me, "", 0) catch |err|
+        switch (err) {
+            // The row is there; only its sender is too long to copy.
+            error.BadRow => return true,
+            else => |other| {
+                std.log.warn("notes: the mail was not read: {t}", .{other});
+                return false;
+            },
+        };
+    return sender != null;
 }
 
 const STEERS_MAX = 64;
@@ -398,6 +459,69 @@ test "note sources: with workers the sleep hint counts the live children and the
         "[ymir status] yw_1: sleeping",
         try agent_sources.vtable.status(agent_sources.context, arena),
     );
+}
+
+/// A bell wait that moves the fake clock by its timeout, as a wait with no ring does.
+const FakeWake = struct {
+    clock: *FakeClock,
+    waits: u32 = 0,
+
+    fn wake(fake: *FakeWake) Wake {
+        return .{ .context = fake, .wait_fn = wait };
+    }
+
+    fn wait(context: *anyopaque, timeout_ms: i64) void {
+        const fake: *FakeWake = @ptrCast(@alignCast(context));
+        fake.waits += 1;
+        fake.clock.wall += timeout_ms;
+    }
+};
+
+// no reference test: git grep -n -i -E 'sleep_poll|shell sleep|bare sleep' a0301b53d -- src
+// (only the sleep hint, no early wake)
+test "note sources: mail wake: a sleep wait ends early on mail and else at its time" {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var planner_db = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner_db.close();
+    var clock: FakeClock = .{ .wall = 10_000 };
+    var fake_wake: FakeWake = .{ .clock = &clock };
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = "/nowhere" },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
+        .workers = .init(testing.allocator, testing.io, clock.clock(), db, planner_db, "sup:s_1"),
+    };
+    defer note_sources.deinit();
+    note_sources.workers.?.wake = fake_wake.wake();
+    const agent_sources = note_sources.sources();
+    try workers_db.run_put(
+        db,
+        testing.allocator,
+        &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running },
+        "s_1",
+        null,
+    );
+    var stop: std.atomic.Value(bool) = .init(false);
+    // No mail: the wait ends at its time, in bell slices.
+    const elapsed = agent_sources.vtable.sleep_wait(agent_sources.context, 2_000, &stop);
+    try testing.expectEqual(notes.SleepEnd.Why.elapsed, elapsed.why);
+    try testing.expectEqual(2_000, elapsed.waited_ms);
+    try testing.expectEqual(4, fake_wake.waits);
+    // Mail for the agent: the wait ends at once.
+    _ = try workers_db.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "yw_1",
+        .recipient = "sup:s_1",
+        .text = "done",
+    }, clock.wall);
+    const mail = agent_sources.vtable.sleep_wait(agent_sources.context, 30_000, &stop);
+    try testing.expectEqual(notes.SleepEnd.Why.mail, mail.why);
+    try testing.expectEqual(0, mail.waited_ms);
+    // A stop ends the wait before any slice.
+    stop.store(true, .release);
+    const stopped = agent_sources.vtable.sleep_wait(agent_sources.context, 30_000, &stop);
+    try testing.expectEqual(notes.SleepEnd.Why.stopped, stopped.why);
 }
 
 test "note sources: a worker's focus state gives the focus note of a batch; without one none" {

@@ -1120,7 +1120,14 @@ pub fn run(
         coordination.planner_db,
         coordination.coordinator.caller.id,
     );
-    if (note_sources.workers) |*workers| workers.wait_order = true;
+    if (note_sources.workers) |*workers| {
+        workers.wait_order = true;
+        // A sleep-only bash wakes on the same bell as the codemode waits.
+        const control = coordination.coordinator.control;
+        if (control.wait_fn) |wait_fn| {
+            workers.wake = .{ .context = control.context, .wait_fn = wait_fn };
+        }
+    }
     if (worker_run) |run_row| if (focus_role_of(run_row.agent) != .off) {
         const state = try worker_focus(gpa, arena, run_row, if (coordinated)
             coordination.planner_db

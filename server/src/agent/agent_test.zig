@@ -2152,6 +2152,61 @@ test "agent core: the notes after a batch come in their order, the last result's
     try h.finish();
 }
 
+/// Note sources with two live workers whose sleep wait ends at once on mail after 3 s.
+const MailSleepSources = struct {
+    fn sources() notes.Sources {
+        return .{ .context = @ptrCast(@constCast(&VTABLE)), .vtable = &VTABLE };
+    }
+
+    const VTABLE: notes.Sources.VTable = .{
+        .nav = notes.Sources.none.vtable.nav,
+        .lesson = notes.Sources.none.vtable.lesson,
+        .project = notes.Sources.none.vtable.project,
+        .live_children = live_children,
+        .status = notes.Sources.none.vtable.status,
+        .focus = notes.Sources.none.vtable.focus,
+        .sleep_wait = sleep_wait,
+    };
+
+    fn live_children(_: *anyopaque) u32 {
+        return 2;
+    }
+    fn sleep_wait(_: *anyopaque, ms: u32, _: *const std.atomic.Value(bool)) notes.SleepEnd {
+        std.debug.assert(ms == 30_000);
+        return .{ .why = .mail, .waited_ms = 3_000 };
+    }
+};
+
+// no reference test: git grep -n -i -E 'sleep_poll|shell sleep|bare sleep' a0301b53d -- src
+// (only the sleep hint, no early wake)
+test "agent core: mail wake: a sleep-only bash while workers run ends early on mail" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool_name = "bash", .tool_args = "{\"command\":\"sleep 30\"}" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.notes = MailSleepSources.sources();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "wait for the workers" });
+    try pull(&h.native, &out, null);
+    // The bash tool did not run: the sleep ended on the mail.
+    try testing.expectEqual(@as(usize, 0), t.runs.items.len);
+    const messages = h.native.history.items();
+    try testing.expectEqual(@as(usize, 4), messages.len);
+    const text = messages[2].blocks[0].tool_result.parts[0].text;
+    const want = "sleep: ended after 3 s: mail came. Next time use the codemode helpers " ++
+        "wait_workers{ids={...}, seconds=N} or wait_mail(seconds) instead of a shell sleep: " ++
+        "they end when a worker ends or mail comes.";
+    try testing.expectEqualStrings(want, text[0..@min(text.len, want.len)]);
+    try h.finish();
+}
+
 test "agent core: a result with text in the form of a ymir notice puts a nonce in the batch's notice heads" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool_name = "read", .tool_args = "{\"path\":\"a.md\"}" } },
