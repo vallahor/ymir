@@ -6166,55 +6166,17 @@ fn draw_ref_card(ctx: *Context, at: ymui.metrics.Rect, ref: context_block.DiffRe
     const x = @max(8 * scale, @min(at.x + at.width - width, window.width - width - 8 * scale));
     var y = at.y + at.height + 6 * scale;
     if (y + height > window.height - 8 * scale) y = at.y - 6 * scale - height;
-    const card: ymui.element.BoxOptions = .{
-        .direction = .column,
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = height },
-        .fill = .surface,
-        .border = .thin,
-        .border_color = .border_focus,
-        .radius = .round,
-        .popup_shadow = true,
-        .clip_x = true,
-        .clip_y = true,
-    };
-    var declaration = ymui.element.box_declaration(ctx, card);
-    declaration.layout.padding.top = @intFromFloat(pad);
-    declaration.layout.padding.bottom = @intFromFloat(pad);
-    declaration.floating = .{
-        .attach_to = .root,
-        .offset = .{ .x = x, .y = y },
-        .z_index = ymui.layer.Layer.tooltip.z(),
-        .pointer_capture_mode = .passthrough,
-    };
-    const id = try ctx.make_id(@src(), .none);
-    try ctx.open(id, declaration, .{
-        .tag = try ctx.add_tag(id, "diff_ref_card"),
-        .color = card.fill,
-        .border = card.border,
-        .border_color = card.border_color,
-        .radius = card.radius,
-    });
-    defer ctx.close();
-    const inset: u16 = @intFromFloat(pad);
-    {
-        var path_row = ymui.element.box_declaration(ctx, .{
-            .width = .grow,
-            .height = .{ .fixed = small },
-            .clip_x = true,
-        });
-        path_row.layout.padding.left = inset;
-        path_row.layout.padding.right = inset;
-        try ctx.open(try ctx.make_id(@src(), .none), path_row, .{});
-        defer ctx.close();
-        _ = try ymui.label(ctx, @src(), ref.path, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-    }
-    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = 6 * scale } });
-    ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    // The pointer passes through: the chip under the card keeps its hover.
+    const card = div().anchored().left(x).top(y).layer(.tooltip).pointer_passthrough()
+        .tag("diff_ref_card").flex_col().w(.{ .fixed = width }).h(.{ .fixed = height })
+        .bg(.surface).border_1().border_color(.border_focus).rounded(.round)
+        .overflow_hidden().inset_y(pad)
+        .child(div().w(.grow).h(.{ .fixed = small }).overflow_x_hidden().inset_x(pad)
+            .child(elements.text(ref.path).text_role(.small).text_color(.muted)
+            .whitespace_nowrap()))
+        .child(div().h(.{ .fixed = 6 * scale }));
     var lines = std.mem.splitScalar(u8, rows, '\n');
     var index: u32 = 0;
     while (lines.next()) |line| : (index += 1) {
@@ -6222,26 +6184,16 @@ fn draw_ref_card(ctx: *Context, at: ymui.metrics.Rect, ref: context_block.DiffRe
         const fill: ymui.command.ColorToken = if (std.mem.startsWith(u8, line, "+"))
             .diff_add
         else if (std.mem.startsWith(u8, line, "-")) .diff_remove else .none;
-        var row = ymui.element.box_declaration(ctx, .{
-            .width = .grow,
-            .height = .{ .fixed = mono },
-            .fill = fill,
-            .clip_x = true,
-        });
-        row.layout.padding.left = inset;
-        row.layout.padding.right = inset;
-        const row_id = try ctx.make_id(@src(), .{ .number = index });
-        try ctx.open(row_id, row, .{ .color = fill });
-        defer ctx.close();
         var buffer: [REF_TIP_LINE_BYTES_MAX]u8 = undefined;
-        _ = try ymui.label(ctx, @src(), detab(line, &buffer), .{
-            .key = .{ .number = index },
-            .role = .mono,
-            .wrap = .none,
-        });
+        _ = card.child(div().key(index).w(.grow).h(.{ .fixed = mono }).bg(fill)
+            .overflow_x_hidden().inset_x(pad)
+            .child(elements.fmt_text("{s}", .{detab(line, &buffer)}).text_role(.mono)
+            .whitespace_nowrap()));
     }
-    if (!more) return;
-    _ = try ymui.label(ctx, @src(), "…", .{ .role = .mono, .color = .faint, .wrap = .none });
+    if (more) {
+        _ = card.child(elements.text("…").text_role(.mono).text_color(.faint).whitespace_nowrap());
+    }
+    try tree.lower(ctx, card);
 }
 
 /// `line` with each tab as four spaces, cut at the buffer.
