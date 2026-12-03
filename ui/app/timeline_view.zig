@@ -7629,8 +7629,6 @@ fn chip_begin(ctx: *Context, count: u32, file: bool) Error!ymui.Id {
     return id;
 }
 
-/// Geometry comes from the last visible layout. A changed session, row, source span or
-/// destination gets a different capture id, even if the new link occupies the same box.
 /// The path cache of one draw call: a path span is a file chip only when its file exists.
 const PathCheck = struct {
     gpa: Allocator,
@@ -7643,6 +7641,8 @@ const PathCheck = struct {
     }
 };
 
+/// Geometry comes from the last visible layout. A changed session, row, source span or
+/// destination gets a different capture id, even if the new link occupies the same box.
 const LinkSite = struct {
     view: *View,
     row: *const RowView,
