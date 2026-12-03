@@ -716,6 +716,63 @@ pub const Queue = struct {
         return if (content_h > cap) cap else content_h;
     }
 
+    /// Opens the right-aligned row and the dashed, unfilled bubble in it
+    /// (reference: src/gui/app_queue.odin:510-534); `bubble_close` ends both.
+    fn bubble_open(
+        ctx: *ymui.Context,
+        key: Key,
+        edited: bool,
+        bubble_h: f32,
+        scale: f32,
+    ) ymui.context.Error!elements.Tree {
+        const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 3 * ROWS_MAX });
+        var tree = elements.open(ctx);
+        const row = try tree.begin_free(ctx, div().with_id(row_id).w(.grow)
+            .h(.{ .fixed = bubble_h }).justify_end());
+        // The elements API has no dashed border: the bubble stays an element box.
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(key) + 4 * ROWS_MAX },
+            .tag = "queue_bubble",
+            .width = .fit,
+            .height = .{ .fixed = bubble_h },
+            .border = .thin,
+            .border_color = if (edited) .accent else .border,
+            .border_dash = .{ .on = 4 * scale, .off = 4 * scale },
+            .radius = .card,
+            .padding_x = .md,
+            .padding_y = .sm,
+            .clip_x = true,
+        });
+        return row;
+    }
+
+    fn bubble_close(ctx: *ymui.Context, row: elements.Tree) void {
+        ymui.column_end(ctx);
+        row.end(ctx);
+    }
+
+    /// One text line of bubble `i`; out of view it keeps its width and draws nothing.
+    fn draw_bubble_line(
+        q: *Queue,
+        ctx: *ymui.Context,
+        images: *Images,
+        preview: *ImagePreview,
+        i: usize,
+        j: usize,
+        visible: bool,
+    ) ImagePreview.DrawError!void {
+        const range = q.ranges[i];
+        const piece = q.pieces.items[range.at + j];
+        const message = q.text(@intCast(i));
+        const line_id = try ctx.make_id(@src(), .{ .number = range.at + j });
+        var tree = elements.open(ctx);
+        const row = try tree.begin_free(ctx, div().with_id(line_id)
+            .h(.{ .fixed = ctx.metrics.line })
+            .w(line_width(ctx, message[piece.start..piece.end], visible)));
+        if (visible) try preview.draw_queue(ctx, images, message, piece);
+        row.end(ctx);
+    }
+
     /// A line out of view draws nothing but keeps its text width, so the bubble's width
     /// stays the width of its whole text (reference: src/gui/app_queue.odin:476-478 bubble_x).
     fn line_width(ctx: *ymui.Context, line: []const u8, in_view: bool) ymui.element.Sizing {
@@ -982,32 +1039,12 @@ pub const Queue = struct {
                     // reference: src/gui/app_queue.odin:510-534: the folded text scrolls inside the
                     // same right-aligned dashed, unfilled bubble; only its height is capped.
                     const bubble_h = inner_view + 16 * scale;
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) + 3 * ROWS_MAX },
-                        .width = .grow,
-                        .height = .{ .fixed = bubble_h },
-                        .align_x = .end,
-                    });
-                    _ = try ymui.column_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) + 4 * ROWS_MAX },
-                        .tag = "queue_bubble",
-                        .width = .fit,
-                        .height = .{ .fixed = bubble_h },
-                        .border = .thin,
-                        .border_color = if (key != .none and key == editing) .accent else .border,
-                        .border_dash = .{ .on = 4 * scale, .off = 4 * scale },
-                        .radius = .card,
-                        .padding_x = .md,
-                        .padding_y = .sm,
-                        .clip_x = true,
-                    });
-                    try ymui.element.box_open(ctx, bubble_id, .{
-                        .tag = "queue_bubble_scroll",
-                        .width = .fit,
-                        .height = .{ .fixed = inner_view },
-                        .clip_x = true,
-                        .clip_y = true,
-                    });
+                    const edited = key != .none and key == editing;
+                    const bubble = try bubble_open(ctx, key, edited, bubble_h, scale);
+                    var scroll_tree = elements.open(ctx);
+                    const scroll_box = try scroll_tree.begin_free(ctx, div().with_id(bubble_id)
+                        .tag("queue_bubble_scroll").w(.fit).h(.{ .fixed = inner_view })
+                        .overflow_hidden());
                     const bclip_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
                     var bclip = ymui.element.box_declaration(ctx, .{
                         .width = .fit,
@@ -1017,11 +1054,9 @@ pub const Queue = struct {
                     });
                     bclip.clip.child_offset = .{ .x = 0, .y = -q.bubble_scroll[i] };
                     try ctx.open(bclip_id, bclip, .{});
-                    _ = try ymui.element.box_begin(ctx, @src(), .{
-                        .direction = .column,
-                        .width = .fit,
-                        .height = .{ .fixed = inner_content },
-                    });
+                    var lines_tree = elements.open(ctx);
+                    const lines_box = try lines_tree.begin_free(ctx, div().at(@src()).flex_col()
+                        .w(.fit).h(.{ .fixed = inner_content }));
                     const inner_top = y_pos + 8 * scale;
                     const outer_vis = !scrolls or
                         (inner_top + inner_view > q.box_scroll + 0.5 and
@@ -1031,74 +1066,33 @@ pub const Queue = struct {
                         const inner_vis = outer_vis and
                             line_top + line_h > q.bubble_scroll[i] + 0.5 and
                             line_top < q.bubble_scroll[i] + inner_view - 0.5;
-                        const piece = q.pieces.items[range.at + j];
-                        const line_text = q.text(@intCast(i))[piece.start..piece.end];
-                        _ = try ymui.row_begin(ctx, @src(), .{
-                            .key = .{ .number = range.at + j },
-                            .height = .{ .fixed = line_h },
-                            .width = line_width(ctx, line_text, inner_vis),
-                        });
-                        if (inner_vis) {
-                            try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
-                        }
-                        ymui.row_end(ctx);
+                        try q.draw_bubble_line(ctx, images, preview, i, j, inner_vis);
                     }
+                    lines_box.end(ctx);
                     ctx.close();
-                    ctx.close();
-                    ctx.close();
-                    ymui.column_end(ctx);
-                    ymui.row_end(ctx);
+                    scroll_box.end(ctx);
+                    bubble_close(ctx, bubble);
                     y_pos += bubble_h;
                 } else {
                     const count = @max(range.len, 1);
                     const bubble_h = @as(f32, @floatFromInt(count)) * line_h + 16 * scale;
                     // reference: src/gui/app_queue.odin:481-535 (right-aligned dashed bubble).
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) + 3 * ROWS_MAX },
-                        .width = .grow,
-                        .height = .{ .fixed = bubble_h },
-                        .align_x = .end,
-                    });
-                    _ = try ymui.column_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) + 4 * ROWS_MAX },
-                        .tag = "queue_bubble",
-                        .width = .fit,
-                        .height = .{ .fixed = bubble_h },
-                        .border = .thin,
-                        .border_color = if (key != .none and key == editing) .accent else .border,
-                        .border_dash = .{ .on = 4 * scale, .off = 4 * scale },
-                        .radius = .card,
-                        .padding_x = .md,
-                        .padding_y = .sm,
-                        .clip_x = true,
-                    });
+                    const edited = key != .none and key == editing;
+                    const bubble = try bubble_open(ctx, key, edited, bubble_h, scale);
                     for (0..range.len) |j| {
                         const line_y = y_pos + 8 * scale + @as(f32, @floatFromInt(j)) * line_h;
                         const line_vis = !scrolls or
                             (line_y + line_h > q.box_scroll + 0.5 and
                                 line_y < q.box_scroll + view_h - 0.5);
-                        const piece = q.pieces.items[range.at + j];
-                        const line_text = q.text(@intCast(i))[piece.start..piece.end];
-                        _ = try ymui.row_begin(ctx, @src(), .{
-                            .key = .{ .number = range.at + j },
-                            .height = .{ .fixed = line_h },
-                            .width = line_width(ctx, line_text, line_vis),
-                        });
-                        if (line_vis) {
-                            try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
-                        }
-                        ymui.row_end(ctx);
+                        try q.draw_bubble_line(ctx, images, preview, i, j, line_vis);
                     }
                     if (range.len == 0) {
-                        _ = try ymui.row_begin(ctx, @src(), .{
-                            .key = .{ .number = @backingInt(key) },
-                            .height = .{ .fixed = line_h },
-                            .width = .fit,
-                        });
-                        ymui.row_end(ctx);
+                        const empty_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                        var empty_tree = elements.open(ctx);
+                        try empty_tree.lower(ctx, div().with_id(empty_id).h(.{ .fixed = line_h }));
+                        empty_tree.close();
                     }
-                    ymui.column_end(ctx);
-                    ymui.row_end(ctx);
+                    bubble_close(ctx, bubble);
                     y_pos += bubble_h;
                 }
             }
