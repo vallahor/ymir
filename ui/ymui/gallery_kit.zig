@@ -1715,7 +1715,7 @@ fn content_addon_menu(ctx: *Context, state: InputGroup.AddonState) Error!bool {
 }
 
 const structure_tabs = @import("tabs.zig");
-const structure_disclosure = @import("collapsible.zig");
+const Collapsible = @import("kit/collapsible.zig");
 const Card = @import("kit/card.zig");
 const structure_alert = @import("alert.zig");
 const structure_scroll = @import("scroll_area.zig");
@@ -1852,40 +1852,23 @@ fn structure_pin_item(pinned: bool) @import("menu.zig").Item {
 }
 
 fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
-    const details = try structure_disclosure.collapsible_begin(
-        ctx,
-        @src(),
-        "Details",
-        &kit.structure_open,
-        .{ .tag = "structure_disclosure", .motion = .reveal },
-    );
+    const details = try Collapsible.new("Details", &kit.structure_open)
+        .tag("structure_disclosure").motion(.reveal).begin(ctx, @src());
     if (details.open) {
         _ = try element.label(ctx, @src(), "Extra details go here.", .{});
-        structure_disclosure.collapsible_end(ctx);
+        Collapsible.end(ctx);
     }
     const flags = &kit.structure_accordion;
-    const group = try structure_disclosure.accordion_begin(ctx, @src(), flags, .{
-        .bordered = true,
-        .tag = "structure_accordion",
-        .motion = .reveal,
-    });
+    const group = try Collapsible.accordion(flags).bordered(true).tag("structure_accordion")
+        .motion(.reveal).begin(ctx, @src());
     const titles = [_][]const u8{ "Local files", "Shared files" };
     for (titles, flags.*, 0..) |title, open, index| {
-        const body_open = try structure_disclosure.accordion_item_begin(
-            ctx,
-            @src(),
-            &group,
-            @intCast(index),
-            title,
-            open,
-            "",
-        );
-        if (body_open) {
+        if (try group.item(ctx, @src(), @intCast(index), title, open, "")) {
             _ = try element.label(ctx, @src(), "No files yet.", .{});
-            structure_disclosure.collapsible_end(ctx);
+            Collapsible.end(ctx);
         }
     }
-    structure_disclosure.accordion_end(ctx);
+    Collapsible.Accordion.end(ctx);
 }
 
 fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {

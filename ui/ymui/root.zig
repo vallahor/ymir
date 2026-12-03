@@ -49,7 +49,6 @@ pub const tabs = @import("tabs.zig").tabs;
 pub const TabsOptions = @import("tabs.zig").TabsOptions;
 pub const tab_panel_begin = @import("tabs.zig").tab_panel_begin;
 pub const tab_panel_end = @import("tabs.zig").tab_panel_end;
-pub const collapsible = @import("collapsible.zig");
 pub const alert = @import("alert.zig");
 pub const Alert = alert.Alert;
 pub const scroll_area = @import("scroll_area.zig");
