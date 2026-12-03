@@ -11,6 +11,7 @@ const Key = @import("../id.zig").Key;
 const Context = context.Context;
 const Element = elements.Element;
 const div = elements.div;
+const IconButton = @import("../components.zig").IconButton;
 
 /// The card width in pixels: 380 at the 20 point line, less where the frame is narrower.
 pub fn width(ctx: *const Context) f32 {
@@ -71,12 +72,7 @@ pub fn action(ctx: *const Context, name: []const u8, label: []const u8) Element 
 
 /// The close button of a card.
 pub fn close(ctx: *const Context, name: []const u8) Element {
-    if (ctx.metrics.unit == .cell) {
-        const side = element.ButtonSize.medium.height(&ctx.metrics);
-        return div().id(name).tag(name).style(.icon).w(side).h(side).justify_center()
-            .items_center().overlay_border().focusable().semantic(.button)
-            .accessible_label("close").child(close_glyph().icon_size(.medium));
-    }
+    if (ctx.metrics.unit == .cell) return IconButton.plain(name, .close).tag(name);
     return pixel_button(name).accessible_label("Close").w(.{ .fixed = ctx.metrics.line })
         .text_color(.faint).hover(.{ .text = .text }).child(close_glyph());
 }

@@ -81,7 +81,8 @@ const TitleBar = struct {
             .child(div().w_full().h_full());
         if (bar.restore_shown) {
             const restore = if (bar.sizes.narrow)
-                reset_icon_button(cx.window.context())
+                ymui.components.IconButton.plain("settings_restore", controls.RESET_ICON)
+                    .tooltip_with("Restore defaults", .{ .side = .below })
             else
                 ymui.components.Button.new("settings_restore").label("Restore defaults");
             _ = row.child(restore.tag("settings_restore").disabled(bar.restore_disabled)
@@ -90,17 +91,6 @@ const TitleBar = struct {
         return row.child(ymui.components.Button.new("settings_close").tag("settings_close")
             .label("Close").tab_index(3)
             .on_click(cx.listener_with(press, @backingInt(Press.close))));
-    }
-
-    /// The square icon button of `ymui.icon_button`: the icon style, the medium side.
-    fn reset_icon_button(ctx: *const Context) Element {
-        const side = ymui.element.ButtonSize.medium.height(&ctx.metrics);
-        return div().id("settings_restore").style(.icon).focusable().semantic(.button)
-            .accessible_label(@tagName(controls.RESET_ICON))
-            .w(side).h(side).overlay_border().items_center()
-            .justify_center().tooltip_with("Restore defaults", .{ .side = .below })
-            .child(elements.text(controls.RESET_ICON.glyph()).icon(controls.RESET_ICON)
-            .icon_size(.medium).whitespace_nowrap());
     }
 
     fn press(bar: *TitleBar, cx: *elements.Cx(TitleBar)) void {
