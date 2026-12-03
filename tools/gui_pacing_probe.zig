@@ -51,11 +51,14 @@ pub fn main(init: std.process.Init) !u8 {
         try cwd.createDirPath(io, try common.join(arena, &.{ root, name }));
     }
     try output.print("receipt {s}\n", .{root});
+    const home = try arena.print("HOME={s}/home", .{root});
+    const tmp = try arena.print("TMPDIR={s}/tmp", .{root});
+    const state = try arena.print("YMIR_STATE_DIR={s}/state", .{root});
     const r = try common.run(arena, io, &.{
-        "/usr/bin/env",                             "-i",
-        "PATH=/usr/bin:/bin",                       try arena.print("HOME={s}/home", .{root}),
-        try arena.print("TMPDIR={s}/tmp", .{root}), try arena.print("YMIR_STATE_DIR={s}/state", .{root}),
-        "SDL_MAC_BACKGROUND_APP=1",                 "SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0",
+        "/usr/bin/env",             "-i",
+        "PATH=/usr/bin:/bin",       home,
+        tmp,                        state,
+        "SDL_MAC_BACKGROUND_APP=1", "SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0",
         exe,
     }, .{
         .cwd = try common.join(arena, &.{ root, "project" }),
