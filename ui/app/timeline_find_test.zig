@@ -129,6 +129,87 @@ test "timeline selection: drag across two pixel messages and copy the Unicode ra
     try t.expectEqualStrings("", s.app.composer.text());
 }
 
+/// Whether a text selection fill is drawn under the glyph run `bytes`.
+fn selected_under(s: *const Screen, bytes: []const u8) !bool {
+    const at = try text_point(s, bytes, 1);
+    const want = s.ctx.options.theme.rgba(.text_selection);
+    for (s.ctx.commands.items) |cmd| {
+        if (cmd.kind != .rectangle) continue;
+        if (!std.meta.eql(want, cmd.kind.rectangle.color)) continue;
+        if (cmd.box.contains(at)) return true;
+    }
+    return false;
+}
+
+// reference: src/gui/app_select.odin:145,219-227 (the selected bytes get a band under their text)
+test "timeline selection: a selected range draws the selection fill under its bytes only" {
+    var s: Screen = undefined;
+    const rows =
+        \\{"id":"a","kind":"user_message","status":"completed","data":{"text":"go café"}},
+        \\{"id":"b","kind":"agent_message","status":"completed","data":{"text":"Alpha beta gamma"}}
+    ;
+    try s.init(pixels, prefix ++ rows ++ "]}");
+    defer s.deinit();
+    const selection = &s.app.view.selection;
+    selection.anchor = .{ .row = .of(0), .revision = s.app.timeline.row_revision(0), .byte = 3 };
+    selection.end = .{ .row = .of(1), .revision = s.app.timeline.row_revision(1), .byte = 5 };
+    // A press in the timeline gives it the focus; the selection belongs to the focused pane.
+    s.app.focus = .timeline;
+    try s.frame();
+    try t.expect(try selected_under(&s, "café"));
+    try t.expect(try selected_under(&s, "Alpha"));
+    try t.expect(!try selected_under(&s, "go "));
+    try t.expect(!try selected_under(&s, " beta gamma"));
+}
+
+/// The drawn command box of the glyph run `bytes`.
+fn text_box(s: *const Screen, bytes: []const u8) !ymui.metrics.Rect {
+    for (s.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const span = cmd.kind.text.text;
+        if (std.mem.eql(u8, s.ctx.text.items[span.start..][0..span.len], bytes)) return cmd.box;
+    }
+    return error.TextRunNotFound;
+}
+
+// reference: src/gui/app_select.odin:425-432 (Cite under the end, or over it without room;
+// the frame takes border_focus)
+test "timeline selection: Cite at the end of the chat moves over the selection end" {
+    var s: Screen = undefined;
+    const rows =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"explain"}},
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"
+    ++ repeat("Some earlier paragraph.\\n\\n", 30) ++
+        \\Final words here"}}
+    ;
+    try s.init(pixels, prefix ++ rows ++ "]}");
+    defer s.deinit();
+    // The fill splits the run once selected: take its box before the drag.
+    const end_line = try text_box(&s, "Final words here");
+    const from = try text_point(&s, "Final words here", 2);
+    const to = try text_point(&s, "Final words here", 60);
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try s.frame();
+    try s.renderer.push(.{ .motion = .{ .button = .left, .position = to } });
+    try s.frame();
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
+    try s.frame();
+    try s.frame();
+    const list = (s.ctx.target_of(s.app.view.last_list) orelse return error.NoList).box;
+    const cite = try text_box(&s, "Cite");
+    try t.expect(end_line.y + end_line.height <= list.y + list.height);
+    try t.expect(cite.y >= list.y);
+    try t.expect(cite.y + cite.height <= end_line.y);
+    const focus = s.ctx.options.theme.rgba(.border_focus);
+    const at: ymui.event.Point = .{ .x = cite.x + 1, .y = cite.y + cite.height / 2 };
+    var framed = false;
+    for (s.ctx.commands.items) |cmd| {
+        if (cmd.kind != .border) continue;
+        if (std.meta.eql(focus, cmd.kind.border.color) and cmd.box.contains(at)) framed = true;
+    }
+    try t.expect(framed);
+}
+
 test "timeline selection: a release outside text leaves the next Copy to the pane" {
     var s: Screen = undefined;
     const rows =
