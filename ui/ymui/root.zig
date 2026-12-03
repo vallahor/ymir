@@ -94,8 +94,8 @@ pub const field_end = field.field_end;
 pub const Overlay = layer.Overlay;
 pub const tooltip = @import("tooltip.zig");
 pub const Tooltip = tooltip.Tooltip;
-pub const checkbox = @import("checkbox.zig").checkbox;
-pub const radio_group = @import("radio.zig").radio_group;
+pub const Checkbox = @import("checkbox.zig");
+pub const RadioGroup = @import("radio.zig");
 pub const select = @import("select.zig").select;
 pub const combobox = @import("select.zig").combobox;
 pub const icon_only = buttons.icon_only;
@@ -317,4 +317,5 @@ test {
     _ = @import("settings_page_test.zig");
     _ = @import("elements_test.zig");
     _ = @import("components_test.zig");
+    _ = @import("kit_test.zig");
 }

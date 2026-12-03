@@ -3,7 +3,7 @@
 const std = @import("std");
 const context = @import("context.zig");
 const element = @import("element.zig");
-const radio = @import("radio.zig");
+const RadioGroup = @import("radio.zig");
 const text_input = @import("text_input.zig");
 const Key = @import("id.zig").Key;
 const Context = context.Context;
@@ -148,13 +148,9 @@ fn draw_answer(
         .choice => |choices| {
             std.debug.assert(choices.len > 0);
             std.debug.assert(choices.len <= CHOICES_MAX);
-            const changed = try radio.radio_group(ctx, @src(), &answer.choice, choices, .{
-                .key = key,
-                .tag = options.answer_tag,
-                .accessible_label = question.prompt,
-                .tab_index = options.tab_index,
-                .disabled = options.disabled,
-            });
+            const changed = try RadioGroup.new(key).items(choices).selected(&answer.choice)
+                .tag(options.answer_tag).label(question.prompt).tab_index(options.tab_index)
+                .disabled(options.disabled).show(ctx, @src());
             return .{ .answered = answer.choice < choices.len, .changed = changed };
         },
         .text => {

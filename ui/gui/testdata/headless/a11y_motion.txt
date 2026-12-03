@@ -24,9 +24,11 @@ agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
 agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"bash","arguments":{"command":"sleep 5"}}],"timestamp":1761700001000}}
 agent {"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"sleep 5"}}
-expect "1 running shown"
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+expect "· 1 running"
 expect-not "sleep 5"
-click "1 tools"
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+click "Work · 1 tool"
 wait "sleep 5"
 dump Running
 shot build/headless-shots/a11y_motion-a11y_motion_working.png 260 120 500 100 scale 2

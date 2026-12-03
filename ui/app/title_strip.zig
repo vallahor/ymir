@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const kit = ymui.components;
 const view_key = @import("view_key.zig");
 const frame_layout = @import("frame_layout.zig");
 
@@ -152,7 +153,7 @@ pub fn draw(
         menu.session = if (crumbs.can_pick) session.id else .none;
         menu.worker = worker_id;
         if (crumbs.session_open) {
-            try space(ctx, @src(), sizes.gap);
+            try kit.Gap.put_w(ctx, @src(), sizes.gap);
             const menu_btn = try icon_box_id(
                 ctx,
                 @src(),
@@ -189,7 +190,7 @@ pub fn draw(
         }
         ymui.row_end(ctx);
         ymui.row_end(ctx);
-        try space(ctx, @src(), sizes.title_pad_right);
+        try kit.Gap.put_w(ctx, @src(), sizes.title_pad_right);
     }
     ymui.row_end(ctx);
     // The empty parts drag the window (src/gui/app_header.odin:939-941).
@@ -223,13 +224,6 @@ fn grow(ctx: *Context, src: SourceLocation) Error!ymui.Id {
     const id = try ymui.element.box_begin(ctx, src, .{ .width = .grow, .height = .grow });
     ymui.box_end(ctx);
     return id;
-}
-
-/// An empty place `width` wide; none for a width of 0.
-fn space(ctx: *Context, src: SourceLocation, width: f32) Error!void {
-    if (width <= 0) return;
-    _ = try ymui.box_begin(ctx, src, .{ .width = .{ .fixed = width } });
-    ymui.box_end(ctx);
 }
 
 /// A part of the breadcrumb: its text, cut at `crumb_max`; the hover fill says it is a button.

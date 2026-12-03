@@ -1783,7 +1783,7 @@ pub const AskCard = struct {
             .focus = want_focus,
             .placeholder = TEXT_OTHER,
             .embedded = true,
-            .chips = mention.chip_next,
+            .chips = .{ .find = mention.chip_find },
             .drop_hook = .{
                 .target_id = drop_target,
                 .context = &drop_ctx,
@@ -1816,7 +1816,8 @@ pub const AskCard = struct {
         });
         if (q.key.len > 0) {
             const remember = &draft.remember;
-            _ = try ymui.checkbox(ctx, @src(), TEXT_REMEMBER, remember, .{ .tag = "ask_remember" });
+            _ = try ymui.Checkbox.new(.none).label(TEXT_REMEMBER).checked(remember)
+                .tag("ask_remember").show(ctx, @src());
             if (ctx.find_tag("ask_remember")) |id| {
                 try ymui.Tooltip.new(id).text(TEXT_REMEMBER_TIP).side(.above).show(ctx);
             }

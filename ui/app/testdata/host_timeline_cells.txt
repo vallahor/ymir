@@ -15,10 +15,8 @@ text 7,1 1x1 role=ui color=muted "+" icon=plus
 scissor_start 1,2 78x9
 rectangle 73,2 6x1 color=raised radius=round tag=user_bubble
 text 73.5,2 5x1 role=ui color=text "hello"
-border 1,3 32.5x1 color=border kind=thin radius=none width=0,0,1,0
-text 34.5,3 9x1 role=small color=muted "Show Work"
-text 44.5,3 1x1 role=ui color=muted "›" icon=chevron_right
-border 46.5,3 32.5x1 color=border kind=thin radius=none width=0,0,1,0
+text 1,3 1x1 role=ui color=muted "‹" icon=chevron_left
+text 3,3 34x1 role=ui color=muted "Show Work · 1 tool · ran 1 command"
 text 1,5 5x1 role=ui color=text "Done:"
 rectangle 1,6 78x1 color=raised radius=none
 text 1,6 1x1 role=ui color=muted "▯" icon=file

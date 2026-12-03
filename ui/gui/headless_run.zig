@@ -1623,6 +1623,8 @@ const Runner = struct {
         }
         const intent = app.take_intent();
         _ = app.grammars.take_census_wanted();
+        // A chat path chip is a file chip when the Files host has the file.
+        if (runner.files_host) |host| try link.paths_exist(app, host.client, arena, host.session);
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             // The scripted host has no workers to change.

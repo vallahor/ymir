@@ -6,8 +6,8 @@ const std = @import("std");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
-const checkbox_file = @import("checkbox.zig");
-const radio_file = @import("radio.zig");
+const Checkbox = @import("checkbox.zig");
+const RadioGroup = @import("radio.zig");
 const select_file = @import("select.zig");
 const text_input = @import("text_input.zig");
 const metrics = @import("metrics.zig");
@@ -480,40 +480,29 @@ fn values_gain_slider(kit: *GalleryKit, ctx: *Context) Error!void {
 
 /// Checkboxes, radio groups, selects and comboboxes.
 fn choices(kit: *GalleryKit, ctx: *Context) Error!void {
-    const checkbox = checkbox_file.checkbox;
     _ = try element.label(ctx, @src(), "Checkboxes, radios and selects", .{ .color = .muted });
     _ = try component.row_begin(ctx, @src(), .{ .gap = .lg, .align_y = .center });
-    _ = try checkbox(ctx, @src(), "On", &kit.check_on, .{ .tag = "check_on" });
-    _ = try checkbox(ctx, @src(), "Off", &kit.check_off, .{ .tag = "check_off" });
-    _ = try checkbox(ctx, @src(), "Mixed", &kit.check_mixed, .{
-        .tag = "check_mixed",
-        .mixed = !kit.check_mixed,
-    });
-    _ = try checkbox(ctx, @src(), "Disabled", &kit.check_disabled, .{
-        .tag = "check_disabled",
-        .disabled = true,
-    });
-    _ = try checkbox(ctx, @src(), "Invalid", &kit.check_invalid, .{
-        .tag = "check_invalid",
-        .invalid = !kit.check_invalid,
-    });
+    _ = try Checkbox.new(.none).label("On").checked(&kit.check_on).tag("check_on")
+        .show(ctx, @src());
+    _ = try Checkbox.new(.none).label("Off").checked(&kit.check_off).tag("check_off")
+        .show(ctx, @src());
+    _ = try Checkbox.new(.none).label("Mixed").checked(&kit.check_mixed).tag("check_mixed")
+        .mixed(!kit.check_mixed).show(ctx, @src());
+    _ = try Checkbox.new(.none).label("Disabled").checked(&kit.check_disabled)
+        .tag("check_disabled").disabled(true).show(ctx, @src());
+    _ = try Checkbox.new(.none).label("Invalid").checked(&kit.check_invalid)
+        .tag("check_invalid").invalid(!kit.check_invalid).show(ctx, @src());
     component.row_end(ctx);
     const sizes: []const []const u8 = &.{ "Small", "Medium", "Large", "Huge" };
     const sizes_off: []const bool = &.{ false, false, false, true };
     _ = try component.row_begin(ctx, @src(), .{ .gap = .xl });
-    _ = try radio_file.radio_group(ctx, @src(), &kit.radio_vertical, sizes, .{
-        .tag = "radio_vertical",
-        .accessible_label = "Size",
-        .disabled_items = sizes_off,
-    });
+    _ = try RadioGroup.new(.none).items(sizes).selected(&kit.radio_vertical)
+        .tag("radio_vertical").label("Size").disabled_items(sizes_off).show(ctx, @src());
     const sides: []const []const u8 = &.{ "Left", "Center", "Right" };
     const sides_off: []const bool = &.{ false, true, false };
-    _ = try radio_file.radio_group(ctx, @src(), &kit.radio_horizontal, sides, .{
-        .tag = "radio_horizontal",
-        .accessible_label = "Align",
-        .orientation = .horizontal,
-        .disabled_items = sides_off,
-    });
+    _ = try RadioGroup.new(.none).items(sides).selected(&kit.radio_horizontal)
+        .tag("radio_horizontal").label("Align").orientation(.horizontal)
+        .disabled_items(sides_off).show(ctx, @src());
     component.row_end(ctx);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .lg, .align_y = .center });
     _ = try select_file.select(ctx, @src(), &kit.theme, &THEMES, .{
@@ -1139,7 +1128,7 @@ fn themes_preview(kit: *GalleryKit, ctx: *Context) Error!void {
         const current = kit.themes_progress;
         kit.themes_progress = if (current >= 1) 0 else @min(1, current + 0.2);
     }
-    _ = try checkbox_file.checkbox(ctx, @src(), "Ready", &kit.themes_checked, .{});
+    _ = try Checkbox.new(.none).label("Ready").checked(&kit.themes_checked).show(ctx, @src());
     try badges.badge(ctx, @src(), "Preview", .{ .tone = .success });
     try progress.progress_bar(ctx, @src(), kit.themes_progress, .{});
 }
@@ -2587,9 +2576,8 @@ fn panels_setting_control(
     disabled: bool,
 ) Error!void {
     const kit: *GalleryKit = @fieldParentPtr("panels_settings_content", content);
-    _ = try checkbox_file.checkbox(ctx, @src(), "Enabled", panels_setting_value(kit, index), .{
-        .disabled = disabled,
-    });
+    _ = try Checkbox.new(.none).label("Enabled").checked(panels_setting_value(kit, index))
+        .disabled(disabled).show(ctx, @src());
 }
 
 test "ymui gallery: panels shows the diff, dock and settings at both densities" {

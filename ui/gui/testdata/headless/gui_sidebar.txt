@@ -2,8 +2,12 @@
 size 1400 900
 wait "=Sessions"
 agent-start
-expect "s_headless_1"
-expect-order "<Pyramid>" "s_headless_1" "=idle"
+# An untitled session reads "New session" in the title and in its sidebar row (reference:
+# src/gui/app_sidebar.odin:238); the title draws first, so the row is match #2.
+expect "=New session" #2
+expect-y "<Pyramid>" 1 "=New session" 2 4
+expect-indent "<Pyramid>" 1 "=New session" 2 8
+expect-indent "=New session" 2 "=idle" 1 8
 key tab
 key tab
 key tab
