@@ -2140,15 +2140,12 @@ const PreviewTokenKind = enum { plain, keyword, string, number, comment, punct }
 const PreviewToken = struct { end: usize, kind: PreviewTokenKind };
 
 fn draw_code_tokens(ctx: *Context, line: []const u8, line_key: u32) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = line_key },
-        .width = .grow,
-        .gap = .none,
-        .clip_x = true,
-    });
+    var row_tree = elements.open(ctx);
+    const row = try row_tree.begin_free(ctx, div().key(line_key).w(.grow).gap(.none)
+        .overflow_x_hidden());
+    defer row.end(ctx);
     if (line.len == 0) {
         _ = try ymui.label(ctx, @src(), " ", .{ .role = .mono, .wrap = .none });
-        ymui.row_end(ctx);
         return;
     }
     var pos: usize = 0;
@@ -2169,7 +2166,6 @@ fn draw_code_tokens(ctx: *Context, line: []const u8, line_key: u32) Error!void {
         });
         pos = tok.end;
     }
-    ymui.row_end(ctx);
 }
 
 fn next_preview_token(line: []const u8, start: usize) PreviewToken {
