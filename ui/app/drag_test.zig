@@ -10,6 +10,7 @@ fn gesture(t: *Testing, from: ui.event.Point, to: ui.event.Point) !void {
     try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
 }
 
+// no reference test: git grep -n -i -E 'reorder|tab_drag|drag' a0301b53d -- 'src/gui/*test*'
 test "popup drag: the worker strip reorders on release within the pinned group" {
     const metrics_cases = [_]ui.Metrics{
         .cells(180, 40),
