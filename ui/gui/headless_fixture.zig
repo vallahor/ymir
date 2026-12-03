@@ -134,6 +134,8 @@ test "headless fixture: a reply, an unknown message and a line of no session are
     try std.testing.expectError(error.BadMessage, decode_line(arena, "not json", &unknown));
 }
 
+// no reference test: host.json is the Zig scripted host's own input;
+//   git grep -i host.json a0301b53d -- src finds no fixture of it.
 test "headless fixture: host.json decodes workers, plans, sessions, diffs, cleanup" {
     const raw =
         \\{
@@ -195,6 +197,8 @@ test "headless fixture: host.json decodes workers, plans, sessions, diffs, clean
     try std.testing.expectEqualStrings("b1", state.cleanup_plan[0].branch);
 }
 
+// no reference test: host.json is the Zig scripted host's own input;
+//   git grep -i host.json a0301b53d -- src finds no fixture of it.
 test "headless fixture: host.json rejects unknown fields and bad json" {
     try std.testing.expectError(
         error.BadHostState,
