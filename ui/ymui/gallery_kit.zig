@@ -3,6 +3,7 @@
 //! here; each component adds a section to its page with tags that tests reach.
 
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
@@ -306,13 +307,13 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         defer settings.settings_row_end(ctx);
         std.debug.assert(kit.forms_name_len <= kit.forms_name.len);
         var buffer: input.TextBuffer = .{ .bytes = &kit.forms_name, .len = kit.forms_name_len };
-        _ = try input.text_input(ctx, @src(), &buffer, .{
-            .tag = "forms_name",
-            .accessible_label = "Display name",
-            .placeholder = "Your name",
-            .width = .{ .fixed = width },
-            .height = if (pixel) .{ .fixed = line } else null,
-        });
+        _ = try Input.new(.none).value(&buffer)
+            .tag("forms_name")
+            .label("Display name")
+            .placeholder("Your name")
+            .width(.{ .fixed = width })
+            .height(if (pixel) .{ .fixed = line } else null)
+            .show(ctx, @src());
         kit.forms_name_len = buffer.len;
     }
     {
@@ -339,14 +340,14 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     defer Field.end(ctx);
     std.debug.assert(kit.forms_email_len <= kit.forms_email.len);
     var buffer: input.TextBuffer = .{ .bytes = &kit.forms_email, .len = kit.forms_email_len };
-    const result = try input.text_input(ctx, @src(), &buffer, .{
-        .tag = "forms_email",
-        .accessible_label = "Email",
-        .placeholder = "name@example.com",
-        .width = .grow,
-        .height = if (pixel) .{ .fixed = line } else null,
-        .invalid = form_field.invalid,
-    });
+    const result = try Input.new(.none).value(&buffer)
+        .tag("forms_email")
+        .label("Email")
+        .placeholder("name@example.com")
+        .width(.grow)
+        .height(if (pixel) .{ .fixed = line } else null)
+        .invalid(form_field.invalid)
+        .show(ctx, @src());
     if (result.changed) ctx.refresh(@src());
     kit.forms_email_len = buffer.len;
 }
@@ -358,16 +359,16 @@ fn forms_password_field(kit: *GalleryKit, ctx: *Context) Error!void {
         .bytes = &kit.forms_password,
         .len = kit.forms_password_len,
     };
-    _ = try text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "forms_password",
-        .accessible_label = "Password",
-        .placeholder = "Enter a password",
-        .width = .fit,
-        .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null,
-        .presentation = .password_with_reveal,
-        .clear_button = true,
-        .escape = .clear,
-    });
+    _ = try Input.new(.none).value(&buffer)
+        .tag("forms_password")
+        .label("Password")
+        .placeholder("Enter a password")
+        .width(.fit)
+        .height(if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null)
+        .presentation(.password_with_reveal)
+        .clear_button(true)
+        .escape(.clear)
+        .show(ctx, @src());
     kit.forms_password_len = buffer.len;
 }
 
@@ -377,17 +378,10 @@ fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {
     const inset: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .text_pad, .hairline));
     const caret: f32 = @floatFromInt(ctx.metrics.border(.thin));
     var notes: text_input.TextBuffer = .{ .bytes = &kit.forms_notes, .len = kit.forms_notes_len };
-    _ = try text_input.textarea(ctx, @src(), &notes, .{
-        .input = .{
-            .tag = "forms_notes",
-            .accessible_label = "Notes",
-            .placeholder = "Add a note",
-            .width = .{ .fixed = width },
-            .wrap_width = width - 2 * inset - caret,
-        },
-        .auto_grow = .{ .min_lines = 2, .max_lines = 4 },
-        .counter = .{ .limit = 160 },
-    });
+    _ = try Input.new(.none).value(&notes).tag("forms_notes").label("Notes")
+        .placeholder("Add a note").width(.{ .fixed = width }).wrap_width(width - 2 * inset - caret)
+        .auto_grow(.{ .min_lines = 2, .max_lines = 4 }).counter(.{ .limit = 160 })
+        .show(ctx, @src());
     kit.forms_notes_len = notes.len;
 }
 
@@ -1568,7 +1562,7 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     var query: text_input.TextBuffer = .init(&kit.content_search);
     query.len = kit.content_query_len;
     _ = try InputGroup.new(.none).value(&query).search()
-        .input(.{ .tag = "content_search", .placeholder = "Search content" })
+        .input(Input.new(.none).tag("content_search").placeholder("Search content"))
         .clear_tag("content_clear").show(ctx, @src());
     kit.content_query_len = query.len;
     try kit.content_form(ctx);
@@ -1610,7 +1604,7 @@ fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
     const row = try form.field_begin(ctx, @src(), @import("field.zig").new(.none)
         .label("Path").required(true).error_text(if (invalid) "Enter a path" else ""));
     const result = try InputGroup.new(.none).value(&name).prefix(.{ .text = "/" })
-        .input(.{ .tag = "content_path", .invalid = row.invalid }).show(ctx, @src());
+        .input(Input.new(.none).tag("content_path").invalid(row.invalid)).show(ctx, @src());
     kit.content_name_len = name.len;
     form.field_end(ctx, @src(), .{ .id = result.input.id, .submitted = result.input.submitted });
     if (try form.end(ctx, @src(), .{ .tag = "content_submit" })) {
@@ -1664,14 +1658,10 @@ fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
     };
     const pixel = ctx.metrics.unit == .pixel;
     const result = try InputGroup.new(.none).value(&value).tag("content_addons").width(.fit)
-        .input(.{
-            .tag = "content_addon_value",
-            .accessible_label = "Example ID",
-            .placeholder = "ID",
-            .width = .fit,
-            .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null,
-            .clear_button = true,
-        })
+        .input(Input.new(.none).tag("content_addon_value").label("Example ID").placeholder("ID")
+            .width(.fit)
+            .height(if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null)
+            .clear_button(true))
         .prefixes(&.{ .{ .icon = .folder }, .{ .text = "ID" } })
         .suffixes(&.{
             .{ .custom = content_addon_counter },

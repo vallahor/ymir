@@ -1,5 +1,6 @@
 //! Settings navigation and search. The caller draws the controls and owns their values.
 const std = @import("std");
+const Input = @import("input.zig");
 const command = @import("command.zig");
 const component = @import("component.zig");
 const context = @import("context.zig");
@@ -154,10 +155,10 @@ fn rail(
     });
     defer ctx.close();
     var bytes: TagBuffer = undefined;
-    const input = try InputGroup.new(.none).value(query).search().input(.{
-        .placeholder = "Search settings",
-        .tag = tag(&bytes, options.tag, "search", null),
-    }).disabled(options.disabled).tab_index(options.tab_index).show(ctx, @src());
+    const input = try InputGroup.new(.none).value(query).search()
+        .input(Input.new(.none).placeholder("Search settings")
+            .tag(tag(&bytes, options.tag, "search", null)))
+        .disabled(options.disabled).tab_index(options.tab_index).show(ctx, @src());
     const lookup = std.mem.trim(u8, query.text(), " \t");
     const state = try ctx.state(SearchState, rail_id, 0, .{});
     const hash = std.hash.Wyhash.hash(0, lookup);

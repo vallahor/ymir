@@ -15,6 +15,7 @@ const element = @import("element.zig");
 const buttons = @import("buttons.zig");
 const text_wrap = @import("text_wrap.zig");
 const text_edit = @import("text_edit.zig");
+const Input = @import("input.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -481,13 +482,9 @@ pub const InputResult = struct {
 
     /// Apply a field command before leaving the frame that drew this input. Do not keep a
     /// second selection in the menu. A replacement either fits in full or leaves the text alone.
-    pub fn apply(
-        result: *InputResult,
-        ctx: *Context,
-        buffer: *TextBuffer,
-        options: InputOptions,
-        change: Change,
-    ) Error!void {
+    pub fn apply(result: *InputResult, ctx: *Context, input: Input, change: Change) Error!void {
+        const buffer = input.target orelse unreachable; // `value` sets the target.
+        const options = input.look;
         assert(result.focused);
         const edit = try ctx.state(Edit, result.id, 0, .{});
         assert(edit.anchor == result.anchor);
@@ -523,13 +520,11 @@ pub const InputResult = struct {
     }
 };
 
-/// A text input over `buffer`. Tab reaches it and leaves it; Escape drops a selection.
-pub fn text_input(
-    ctx: *Context,
-    src: SourceLocation,
-    buffer: *TextBuffer,
-    options: InputOptions,
-) Error!InputResult {
+/// The drawing of `Input.show`: a text input over its buffer, or a text area.
+pub fn show(input: Input, ctx: *Context, src: SourceLocation) Error!InputResult {
+    const buffer = input.target orelse unreachable; // `value` sets the target.
+    const options = input.look;
+    if (input.grow != null or input.count != null) return textarea(ctx, src, buffer, input);
     if (options.presentation == .password_with_reveal or options.clear_button) {
         return draw_accessory_input(ctx, src, buffer, options);
     }
@@ -575,12 +570,12 @@ fn draw_accessory_input(
     if (options.width != .fit) field.width = .grow;
     var hit = try input_hit(ctx, src, field);
     const reveal = options.presentation == .password_with_reveal;
-    const show = try ctx.state(bool, row, 0, false);
+    const shown = try ctx.state(bool, row, 0, false);
     const reveal_hit = if (reveal) try accessory_hit(ctx, .reveal, options) else null;
     if (reveal_hit) |action| {
-        if (action.fired()) show.* = !show.*;
+        if (action.fired()) shown.* = !shown.*;
     }
-    if (options.disabled or !reveal) show.* = false;
+    if (options.disabled or !reveal) shown.* = false;
     const clear_hit = if (options.clear_button and !options.read_only and buffer.len > 0)
         try accessory_hit(ctx, .clear, options)
     else
@@ -590,12 +585,12 @@ fn draw_accessory_input(
     hit.focused = !options.disabled and ctx.focus == hit.id;
     const result = try draw_input(ctx, src, buffer, field, .{
         .hit = hit,
-        .revealed = show.*,
+        .revealed = shown.*,
         .clear = cleared,
     });
     if (reveal_hit) |action| {
-        const label = if (show.*) "Hide password" else "Show password";
-        _ = try buttons.icon_only(ctx, @src(), if (show.*) .eye_off else .eye, .{
+        const label = if (shown.*) "Hide password" else "Show password";
+        _ = try buttons.icon_only(ctx, @src(), if (shown.*) .eye_off else .eye, .{
             .tag = "input_reveal",
             .accessible_label = label,
             .tooltip_text = label,
@@ -632,29 +627,22 @@ pub const CharacterCount = union(enum) {
     limit: u32,
 };
 
-pub const TextareaOptions = struct {
-    /// Always multiline. With auto-grow, leave `height` null and use `wrap_width` to wrap.
-    input: InputOptions = .{},
-    auto_grow: ?AutoGrow = null,
-    /// Count Unicode code points in the committed buffer. Newlines count as one each.
-    counter: ?CharacterCount = null,
-};
-
-pub fn textarea(
+/// A multiline input that grows with its lines or counts its code points.
+fn textarea(
     ctx: *Context,
     src: SourceLocation,
     buffer: *TextBuffer,
-    options: TextareaOptions,
+    area: Input,
 ) Error!InputResult {
-    var input = options.input;
+    var input = area.look;
     input.multiline = true;
-    if (options.auto_grow) |grow| {
+    if (area.grow) |grow| {
         assert(grow.min_lines > 0);
         assert(grow.min_lines <= grow.max_lines);
         assert(input.height == null);
     }
-    const counter = options.counter orelse
-        return draw_input(ctx, src, buffer, input, .{ .grow = options.auto_grow });
+    const counter = area.count orelse
+        return draw_input(ctx, src, buffer, input, .{ .grow = area.grow });
     _ = try element.box_begin(ctx, src, .{
         .key = input.key,
         .direction = .column,
@@ -662,7 +650,7 @@ pub fn textarea(
     });
     defer element.box_end(ctx);
     if (input.width != .fit) input.width = .grow;
-    const result = try draw_input(ctx, src, buffer, input, .{ .grow = options.auto_grow });
+    const result = try draw_input(ctx, src, buffer, input, .{ .grow = area.grow });
     try draw_counter(ctx, buffer.text(), counter, input.disabled);
     return result;
 }

@@ -205,14 +205,14 @@ pub fn bar(
     const icon: ymui.command.Icon = .oct_search;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
     var buffer: ymui.text_input.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-    const edited = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "diff_find_query",
-        .placeholder = "Find in changes",
-        .placeholder_focused = true,
-        .embedded = true,
-        .height = .grow,
-        .focus = if (find.focus) true else null,
-    });
+    const edited = try ymui.Input.new(.none).value(&buffer)
+        .tag("diff_find_query")
+        .placeholder("Find in changes")
+        .placeholder_focused(true)
+        .embedded(true)
+        .height(.grow)
+        .focus(if (find.focus) true else null)
+        .show(ctx, @src());
     find.focus = false;
     find.field = edited.id;
     find.len = buffer.len;

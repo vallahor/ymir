@@ -3,6 +3,7 @@
 //! check a renderer by eye. Every element that a test reaches has a tag.
 
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
@@ -269,10 +270,10 @@ pub const Gallery = struct {
 
     fn inputs(gallery: *Gallery, ctx: *Context) Error!void {
         var name: TextBuffer = .{ .bytes = &gallery.name_bytes, .len = gallery.name_len };
-        const typed = try text_input.text_input(ctx, @src(), &name, .{
-            .tag = "name",
-            .placeholder = "Name",
-        });
+        const typed = try Input.new(.none).value(&name)
+            .tag("name")
+            .placeholder("Name")
+            .show(ctx, @src());
         gallery.name_len = name.len;
         if (typed.changed) gallery.act(.name);
         if (typed.submitted) gallery.act(.submit);
@@ -281,13 +282,13 @@ pub const Gallery = struct {
         const inset = root_pad + element.box_padding(&ctx.metrics, .text_pad, .hairline);
         const reserved: f32 = @floatFromInt(2 * inset + ctx.metrics.border(.thin));
         const width = @max(1, ctx.metrics.size.width - reserved);
-        const written = try text_input.text_input(ctx, @src(), &notes, .{
-            .wrap_width = if (gallery.wrap) width else null,
-            .tag = "notes",
-            .multiline = true,
-            .lines = 3,
-            .placeholder = "Notes",
-        });
+        const written = try Input.new(.none).value(&notes)
+            .wrap_width(if (gallery.wrap) width else null)
+            .tag("notes")
+            .multiline(true)
+            .lines(3)
+            .placeholder("Notes")
+            .show(ctx, @src());
         gallery.notes_len = notes.len;
         if (written.changed) gallery.act(.notes);
     }
