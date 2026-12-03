@@ -13,6 +13,12 @@ const Context = ymui.Context;
 const VISIBLE_MAX = 256;
 const COMMENT_BYTES_MAX = 4096;
 const ADD_LABEL = "Add to prompt";
+const NOW_LABEL = "Prompt";
+const CANCEL_LABEL = "Cancel";
+const KEYS_HINT = "⌘Enter";
+/// Logical height of the comment box under the selected lines, with its margins
+/// (reference: src/gui/app_diff_sel.odin:63, SEL_BOX_H).
+const COMMENT_BOX_HEIGHT: f32 = 128;
 /// Logical mono line advance, including leading. Keep the fractional part across rows.
 const HUNK_LINE_PT = 19.5;
 
@@ -60,6 +66,15 @@ const PLUS_DIAMETER: f32 = 14;
 const PLUS_ARM_LENGTH: f32 = 8;
 const PLUS_ARM_THICKNESS: f32 = 1.5;
 
+/// What the selection asks the app for in a frame.
+pub const Pick = enum(u8) {
+    none,
+    /// Add the lines and the comment to the composer.
+    add,
+    /// Send the lines and the comment as a prompt now.
+    send,
+};
+
 const Hit = struct {
     row: u32,
     file: u32,
@@ -78,7 +93,11 @@ pub const Body = struct {
     comment_bytes: [COMMENT_BYTES_MAX]u8 = undefined,
     comment_len: u32 = 0,
     comment_open: bool = false,
+    /// Prompt opened the box: Prompt is its primary button, else Add to prompt.
+    comment_now: bool = false,
     comment_focus: bool = false,
+    /// The choice of this frame: the toolbar, the box or Cmd+Enter.
+    pick: Pick = .none,
     first: u32 = 0,
     wheel_remainder: f32 = 0,
 
@@ -169,6 +188,7 @@ pub const Body = struct {
 
     fn close_comment(body: *Body) void {
         body.comment_open = false;
+        body.comment_now = false;
         body.comment_focus = false;
         body.comment_len = 0;
     }
@@ -178,11 +198,12 @@ pub const Body = struct {
     }
 
     /// The action stays by the last selected row and does not change the scroll position.
-    pub fn draw_selection(body: *Body, ctx: *Context, list: ymui.Id, g: Geometry) Error!bool {
+    /// Sets `pick` for Cmd+Enter and the toolbar; the box under the lines is `draw_comment_box`.
+    pub fn draw_selection(body: *Body, ctx: *Context, list: ymui.Id, g: Geometry) Error!void {
         body.selection_card = null;
-        const selection = body.selection orelse return false;
-        if (!selection.lines or ctx.metrics.unit != .pixel) return false;
-        var confirm = false;
+        body.pick = .none;
+        const selection = body.selection orelse return;
+        if (!selection.lines or ctx.metrics.unit != .pixel) return;
         for (ctx.frame_events()) |*event| {
             if (event.handled or event.data != .key) continue;
             const key = event.data.key;
@@ -191,22 +212,24 @@ pub const Body = struct {
                 if (body.comment_open) body.close_comment() else body.clear_selection();
                 ctx.handle(event, @src());
                 ctx.refresh(@src());
-                return false;
+                return;
             }
             if (body.comment_open and key.code == .enter and key.mods.is_command()) {
                 ctx.handle(event, @src());
-                confirm = true;
+                // The primary button's action; Prompt needs a comment
+                // (reference: src/gui/app_diff_sel.odin:296-297).
+                if (!body.comment_now) {
+                    body.pick = .add;
+                } else if (body.comment().len > 0) body.pick = .send;
             }
         }
-        if (selection.dragging) return false;
-        const box = ctx.box_of(list) orelse return false;
+        if (selection.dragging or body.comment_open) return;
+        const box = ctx.box_of(list) orelse return;
         const last = @max(selection.anchor.row, selection.end.row);
         for (body.hits[0..body.count]) |hit| {
             if (hit.row != last or hit.y + g.pitch > box.height) continue;
-            const clicked = try body.draw_selection_card(ctx, hit.y, box.width, box.height, g.pitch);
-            return clicked or confirm;
+            return body.draw_selection_card(ctx, hit.y, box.width, box.height, g.pitch);
         }
-        return false;
     }
 
     fn draw_selection_card(
@@ -216,13 +239,17 @@ pub const Body = struct {
         width: f32,
         height: f32,
         pitch: f32,
-    ) Error!bool {
+    ) Error!void {
         const scale = ctx.metrics.line / 20;
         const inset = 6 * scale;
-        const card_height = (if (body.comment_open) @as(f32, 112) else 36) * scale;
-        const preferred_width: f32 = if (body.comment_open) 450 else 160;
-        const card_width = @min(width - 2 * inset, preferred_width * scale);
-        if (card_width <= 0 or card_height > height) return false;
+        const card_height = 36 * scale;
+        // Two buttons of `ymui.button`: the label, `lg` on each side, an `xs` gap and padding.
+        const pad = ctx.metrics.gap(.lg);
+        const labels = ctx.text_size(.ui, ADD_LABEL).width + ctx.text_size(.ui, NOW_LABEL).width;
+        const content = labels + 4 * pad + 3 * ctx.metrics.gap(.xs);
+        const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
+        const card_width = @min(width - 2 * inset, @ceil(content + 2 * border));
+        if (card_width <= 0 or card_height > height) return;
         const below = row_y + pitch + inset;
         const above = @max(0, row_y - card_height - inset);
         const y = if (below + card_height <= height) below else above;
@@ -248,38 +275,112 @@ pub const Body = struct {
         };
         try ctx.open(id, declaration, .{});
         defer ctx.close();
-        if (body.comment_open) return body.draw_comment(ctx);
-        if (try ymui.Button.wide(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" })) {
+        // Add to prompt and Prompt open the comment box; the opener's button is its primary
+        // (reference: src/gui/app_diff_sel.odin:216-218).
+        _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs });
+        defer ymui.row_end(ctx);
+        const add = try ymui.Button.wide(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" });
+        const now = try ymui.Button.wide(ctx, @src(), NOW_LABEL, .{ .tag = "diff_selection_now" });
+        if (add or now) {
             body.comment_open = true;
+            body.comment_now = now;
             body.comment_focus = true;
             ctx.refresh(@src());
         }
-        return false;
     }
 
-    fn draw_comment(body: *Body, ctx: *Context) Error!bool {
+    /// The comment box under the last selected row, in the list's flow: the rows after it move
+    /// down by the returned height (reference: src/gui/app_diff.odin:962-964 and
+    /// src/gui/app_diff_sel.odin:248-256).
+    pub fn draw_comment_box(body: *Body, ctx: *Context, row: u32) Error!f32 {
+        if (!body.comment_open or ctx.metrics.unit != .pixel) return 0;
+        const selection = body.selection orelse return 0;
+        if (row != @max(selection.anchor.row, selection.end.row)) return 0;
+        const height = COMMENT_BOX_HEIGHT * ctx.metrics.line / 20;
+        // The card: 8 px from the sides and 6 px from the top and the bottom, 8 px inside.
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_comment_box",
+            .width = .{ .percent = 1 },
+            .height = .{ .fixed = height },
+            .padding_x = .md,
+            .padding_y = .toolbar_pad,
+        });
+        defer ymui.column_end(ctx);
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_comment_card",
+            .width = .grow,
+            .height = .grow,
+            .padding = .md,
+            .gap = .toolbar_pad,
+            .fill = .surface,
+            .border = .thin,
+            .border_color = .border_focus,
+            .overlay_border = true,
+            .radius = .card,
+            .popup_shadow = true,
+        });
+        defer ymui.column_end(ctx);
+        try body.draw_comment(ctx);
+        return height;
+    }
+
+    /// The comment, then the keys and Cancel, Prompt and Add to prompt: right to left, the
+    /// primary at the edge (reference: src/gui/app_diff_sel.odin:258-297).
+    fn draw_comment(body: *Body, ctx: *Context) Error!void {
         var buffer: ymui.text_input.TextBuffer = .{
             .bytes = &body.comment_bytes,
             .len = body.comment_len,
         };
-        _ = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-            .tag = "diff_comment",
-            .placeholder = "Add a comment…",
-            .placeholder_focused = true,
-            .multiline = true,
-            .lines = 2,
-            .focus = if (body.comment_focus) true else null,
-        });
+        _ = try ymui.Input.new(.none).value(&buffer)
+            .tag("diff_comment")
+            .placeholder("Add a comment…")
+            .placeholder_focused(true)
+            .multiline(true)
+            .lines(2)
+            .height(.grow)
+            .focus(if (body.comment_focus) true else null)
+            .show(ctx, @src());
         body.comment_focus = false;
         body.comment_len = buffer.len;
-        _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs });
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "diff_comment_foot",
+            .width = .grow,
+            .gap = .toolbar_pad,
+            .align_y = .center,
+        });
         defer ymui.row_end(ctx);
-        if (try ymui.Button.wide(ctx, @src(), "Cancel", .{ .tag = "diff_comment_cancel" })) {
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .width = .grow,
+            .clip_x = true,
+            .padding_left = .xs,
+        });
+        _ = try ymui.label(ctx, @src(), KEYS_HINT, .{
+            .role = .small,
+            .color = .faint_text,
+            .wrap = .none,
+        });
+        ymui.box_end(ctx);
+        if (try ymui.Button.draw(ctx, @src(), CANCEL_LABEL, .{
+            .tag = "diff_comment_cancel",
+            .variant = .subtle,
+            .size = .medium,
+        })) {
             body.close_comment();
             ctx.refresh(@src());
-            return false;
+            return;
         }
-        return ymui.Button.wide(ctx, @src(), ADD_LABEL, .{ .tag = "diff_comment_add" });
+        const order: [2]Pick = if (body.comment_now) .{ .add, .send } else .{ .send, .add };
+        for (order) |pick| {
+            const send = pick == .send;
+            const primary = send == body.comment_now;
+            if (try ymui.Button.draw(ctx, @src(), if (send) NOW_LABEL else ADD_LABEL, .{
+                .key = .{ .number = @backingInt(pick) },
+                .tag = if (send) "diff_comment_send" else "diff_comment_add",
+                .variant = if (primary) .primary else .secondary,
+                .size = .medium,
+                .disabled = send and body.comment().len == 0,
+            })) body.pick = pick;
+        }
     }
 
     /// Draws the round `+` line-selection marker centred on the gutter separator of the hovered

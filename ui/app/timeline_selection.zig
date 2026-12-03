@@ -350,8 +350,12 @@ pub fn copy_selected(
     return true;
 }
 
+/// The plain text of a selection that a cite takes: at most the composer's cite buffer.
+const CITE_PLAIN_BYTES_MAX = 8192;
+
 /// Formats the selected text into `out` as a Markdown blockquote (`> line\n\n`) for citations.
-/// reference: src/gui/app_select.odin:488-499
+/// The text is what the rows draw: a reply's Markdown marks do not show.
+/// reference: src/gui/app_select.odin:386-402 (sel_text), 488-499 (cite_body), 554-558
 pub fn write_cite_body(
     s: *const Selection,
     timeline: *const model.Timeline,
@@ -360,32 +364,41 @@ pub fn write_cite_body(
     const first, const last = s.ordered(timeline) orelse return false;
     const first_i = @backingInt(first.row);
     const last_i = @backingInt(last.row);
-    var wrote_any = false;
+    var plain_buffer: [CITE_PLAIN_BYTES_MAX]u8 = undefined;
+    var plain: std.Io.Writer = .fixed(&plain_buffer);
     var i = first_i;
     while (i <= last_i) : (i += 1) {
         const row = timeline.row(i);
         if (!selectable_kind(row.kind)) continue;
-        const lo: usize = if (i == first_i) first.byte else 0;
-        const hi: usize = if (i == last_i) last.byte else row.body.len;
+        const lo: u32 = if (i == first_i) first.byte else 0;
+        const hi: u32 = if (i == last_i) last.byte else @intCast(row.body.len);
         if (lo >= hi or hi > row.body.len) continue;
-        const trimmed = std.mem.trim(u8, row.body[lo..hi], "\n");
-        if (trimmed.len == 0) continue;
-        if (wrote_any) try out.writeAll(">\n");
-        var iter = std.mem.splitScalar(u8, trimmed, '\n');
-        while (iter.next()) |raw| {
-            const line = std.mem.trimEnd(u8, raw, " \t\r");
-            if (line.len > 0) {
-                try out.writeAll("> ");
-                try out.writeAll(line);
-            } else {
-                try out.writeByte('>');
-            }
-            try out.writeByte('\n');
+        const before = plain.end;
+        // A blank line between two rows' texts.
+        if (before > 0) try plain.writeAll("\n\n");
+        const text_start = plain.end;
+        if (row.kind == .agent_message) {
+            try markdown.write_plain(row.body, lo, hi, &plain);
+        } else {
+            try plain.writeAll(row.body[lo..hi]);
         }
-        wrote_any = true;
+        if (plain.end == text_start) plain.end = before;
     }
-    if (wrote_any) try out.writeByte('\n');
-    return wrote_any;
+    const text = std.mem.trim(u8, plain.buffered(), " \t\r\n");
+    if (text.len == 0) return false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, " \t\r");
+        if (line.len > 0) {
+            try out.writeAll("> ");
+            try out.writeAll(line);
+        } else {
+            try out.writeByte('>');
+        }
+        try out.writeByte('\n');
+    }
+    try out.writeByte('\n');
+    return true;
 }
 
 fn hits_skip(s: *const Selection, ctx: *const Context, p: Point) bool {
@@ -616,6 +629,42 @@ test "timeline selection: word_bounds and write_cite_body match reference" {
     try t.expect(try sel.write_cite_body(&timeline, &w));
     try t.expectEqualStrings(
         "> Alpha beta gamma delta.\n>\n> Second paragraph here.\n\n",
+        w.buffered(),
+    );
+}
+
+// reference: src/gui/app_select.odin:554-562 (cite_selection quotes sel_text, the drawn text
+// of the Markdown: md_plain at src/gui/app_select.odin:335-353 drops the `**` marks)
+test "timeline selection: a cite of Markdown quotes the drawn text, not its marks" {
+    const t = std.testing;
+    var timeline: model.Timeline = .init(t.allocator);
+    defer timeline.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const ev =
+        \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"a1",
+        \\"kind":"agent_message","status":"completed",
+        \\"data":{"text":"**Plugin openai-codex** (CXP) carrega.\n\n- **Provider:** dá"}}}
+    ;
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    _ = try timeline.apply(
+        arena.allocator(),
+        try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(), ev, opts),
+    );
+    const body = timeline.row(0).body;
+    const sel: Selection = .{
+        .anchor = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 0 },
+        .end = .{
+            .row = .of(0),
+            .revision = timeline.row_revision(0),
+            .byte = @intCast(body.len),
+        },
+    };
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try t.expect(try sel.write_cite_body(&timeline, &w));
+    try t.expectEqualStrings(
+        "> Plugin openai-codex (CXP) carrega.\n>\n> Provider: dá\n\n",
         w.buffered(),
     );
 }

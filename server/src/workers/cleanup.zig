@@ -301,8 +301,8 @@ pub const Cleaner = struct {
     memory: []u8,
     /// The next sweep; 0: at the next call.
     check_at_ms: i64 = 0,
-    /// The folder whose volume the sweeps watch for the disk notices; "": none.
-    disk_root: []const u8 = "",
+    /// Where the sweeps read the free disk for the disk notices.
+    disk: Disk = .none,
     /// The disk level that the session roots heard last.
     disk_level: build_gate.Level = .ok,
     /// The first sweeps after the host start also trim the trees of runs that wait for a
@@ -348,6 +348,15 @@ pub const Cleaner = struct {
         return false;
     }
 
+    /// A job of the run that a cleanup decision must wait for. A trim decides nothing, and
+    /// deletes only build folders: a person's decision does not wait for it.
+    pub fn decides(cleaner: *const Cleaner, index: u32) bool {
+        for (cleaner.jobs) |job| {
+            if (job.used and job.index == index and job.phase != .trim) return true;
+        }
+        return false;
+    }
+
     /// Check artifacts too: an orphan or a second run can name the same tree or branch.
     pub fn reserves_artifacts(cleaner: *const Cleaner, path: []const u8, branch: []const u8) bool {
         for (cleaner.jobs) |job| {
@@ -367,12 +376,17 @@ pub const Cleaner = struct {
     pub fn sweep(cleaner: *Cleaner, scheduler: *Scheduler, now_ms: i64) void {
         if (now_ms < cleaner.check_at_ms) return;
         cleaner.check_at_ms = now_ms + CHECK_MS;
-        if (cleaner.disk_root.len != 0) if (build_gate.free_bytes(cleaner.disk_root)) |free| {
+        const disk_free: ?u64 = switch (cleaner.disk) {
+            .none => null,
+            .folder => |folder| build_gate.free_bytes(folder),
+            .fixed => |free| free,
+        };
+        if (disk_free) |free| {
             cleaner.watch_disk(scheduler, free) catch |err| std.log.warn(
                 "workers: the disk notice was not sent: {t}",
                 .{err},
             );
-        };
+        }
         for (scheduler.actor.entries.items, 0..) |*entry, i| {
             const run = &entry.run;
             if (!run.state.terminal() or run.wt_path.len == 0) continue;
@@ -572,6 +586,16 @@ pub const Cleaner = struct {
         if (try uses_path(cleaner.io, cleaner.root, source.wt_saved_path, true)) return .owner_changed;
         return null;
     }
+};
+
+/// Where a cleaner reads the free disk.
+pub const Disk = union(enum) {
+    /// No disk notices.
+    none,
+    /// The volume of this folder.
+    folder: []const u8,
+    /// A fixed reading in bytes (a test host).
+    fixed: u64,
 };
 
 /// A live run works in `path`: nothing in it may be deleted.
@@ -1705,6 +1729,82 @@ test "workers cleanup: at the host start a tree that waits for a person loses it
     cleaner.kick();
     cleaner.sweep(&s, 20);
     try testing.expectEqual(@as(usize, 1), inline_executor.count);
+}
+
+// no reference test: user decision docs/resource-strategy.md 4.2; the reference has no trim.
+// The host gui ops test keeps such a run while the host start trims it.
+test "workers cleanup: a person decides while a trim holds the tree; a resume still waits" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    try artifacts.test_build_repo(io, memory, root);
+    var tree_buffer: [1024]u8 = undefined;
+    const trees = prep_module.TREES_DIR;
+    const tree = try artifacts.test_build_tree(io, memory, root, trees, "yw_k", &tree_buffer);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const index = try test_ended_run(&s, "yw_k", tree);
+    s.actor.get(index).cleanup_asks = run_module.CLEANUP_ASKS;
+    try s.actor.get(index).set(gpa, "cleanup_why", Why.NEEDS_YOU ++ "uncommitted changes");
+
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+    s.options.cleaner = &cleaner;
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, 1), inline_executor.count);
+    try testing.expect(cleaner.reserves(index));
+    try testing.expect(!cleaner.decides(index));
+    try s.send(.{ .cleanup_decide = .{ .run = index, .how = .keep } });
+    try testing.expect(s.actor.get(index).cleanup != .waiting);
+    try cleaner.finish(&s, inline_executor.tokens[0]);
+    try testing.expect(!cleaner.reserves(index));
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none);
+// a host test sets a fixed reading, so the real disk never sends it a notice.
+test "workers cleanup: a sweep reads the disk the cleaner names; a fixed low reading tells" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const GIB = build_gate.GIB;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const live: Run = .{ .id = "yw_a", .parent = "sup:s1", .task = "t" };
+    _ = try s.start(try live.clone(gpa));
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), "/unused", 100);
+    defer cleaner.deinit();
+    // No disk named: nothing is read and nothing is sent.
+    cleaner.sweep(&s, 10);
+    try test_disk_mails(&t, "sup:s1", false, "");
+    // Plenty free: no notice.
+    cleaner.disk = .{ .fixed = 1024 * GIB };
+    cleaner.kick();
+    cleaner.sweep(&s, 20);
+    try test_disk_mails(&t, "sup:s1", false, "");
+    cleaner.disk = .{ .fixed = 14 * GIB };
+    cleaner.kick();
+    cleaner.sweep(&s, 30);
+    try test_disk_mails(
+        &t,
+        "sup:s1",
+        false,
+        "[ymir disk] The disk has 14.0 GiB free, below the warn level of 16.0 GiB. " ++
+            "Builds are refused below 8.0 GiB. Free disk space: delete the build folders of " ++
+            "ended work (.zig-cache, zig-out, zig-pkg).",
+    );
 }
 
 fn test_disk_mails(

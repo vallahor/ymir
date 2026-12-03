@@ -505,6 +505,101 @@ test "elements: Refine border_kind, radius and opacity layer over .style(StyleId
     try expect(!has(&t, "color=accent"));
 }
 
+const Inert = struct {
+    keep_hover: bool,
+
+    const Cx = elements.Cx(Inert);
+
+    fn render(inert: *Inert, window: *Window, cx: *Cx) Element {
+        _ = window;
+        _ = cx;
+        const off = div().id("off").tag("off").w(.{ .fixed = 6 }).text_color(.muted)
+            .hover(.{ .bg = .hover, .text = .strong }).disabled(true)
+            .child(text("x").icon(.mic));
+        if (inert.keep_hover) _ = off.hover_when_disabled();
+        return div().p(.sm).child(off);
+    }
+
+    pub fn run(inert: *Inert, ctx: *Context) Error!void {
+        return elements.mount(ctx, Inert, inert, render);
+    }
+};
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: hover_when_disabled keeps the hover look; a text with an icon draws it" {
+    for ([_]bool{ false, true }) |keep_hover| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .cells(30, 6));
+        defer t.deinit();
+        var inert: Inert = .{ .keep_hover = keep_hover };
+        _ = try t.settle(ctx, &inert);
+        try expect(has(&t, "role=ui color=muted \"x\" icon=mic"));
+        try t.move_to(ctx, "off");
+        _ = try t.settle(ctx, &inert);
+        try expect_equal(keep_hover, has(&t, "color=hover"));
+        try expect_equal(keep_hover, has(&t, "role=ui color=strong \"x\" icon=mic"));
+        try expect_equal(!keep_hover, has(&t, "role=ui color=muted \"x\" icon=mic"));
+    }
+}
+
+/// A notice card: an overlay border with a painted color, a popup shadow, a line that keeps its
+/// advance and a button whose focus ring is a refinement.
+const Card = struct {
+    new_api: bool,
+
+    const RING: @import("command.zig").Rgba = .{ .r = 1, .g = 2, .b = 3, .a = 255 };
+
+    fn render(card: *Card, window: *Window, cx: *elements.Cx(Card)) Element {
+        _ = card;
+        _ = window;
+        _ = cx;
+        return div().w(.{ .fixed = 200 }).h(.{ .fixed = 36 }).px(.lg).gap(.lg).bg(.surface)
+            .border(.thin).border_color(.success).border_rgba(RING).overlay_border()
+            .popup_shadow().rounded(.card).items_center()
+            .child(text("Line").whitespace_nowrap().advance_width())
+            .child(div().id("go").tag("go").semantic(.button).w(.{ .fixed = 20 }).h_full()
+            .justify_center().items_center().overlay_border().border_color(.focus)
+            .focus(.{ .border_kind = .thin }).focusable().child(text("x")));
+    }
+
+    pub fn run(card: *Card, ctx: *Context) Error!void {
+        if (card.new_api) return elements.mount(ctx, Card, card, render);
+        _ = try element.box_begin(ctx, @src(), .{
+            .width = .{ .fixed = 200 },
+            .height = .{ .fixed = 36 },
+            .padding_x = .lg,
+            .gap = .lg,
+            .fill = .surface,
+            .border = .thin,
+            .border_color = .success,
+            .border_override = RING,
+            .overlay_border = true,
+            .popup_shadow = true,
+            .radius = .card,
+            .align_y = .center,
+        });
+        _ = try element.label(ctx, @src(), "Line", .{ .wrap = .none, .text_width = .advance });
+        const id = try ctx.make_id(@src(), .none);
+        const hit = try element.interact(ctx, @src(), id, .{});
+        try element.box_open(ctx, id, .{
+            .tag = "go",
+            .semantic = .button,
+            .width = .{ .fixed = 20 },
+            .height = .grow,
+            .align_x = .center,
+            .align_y = .center,
+            .overlay_border = true,
+            .border = if (hit.ring) .thin else .none,
+            .border_color = .focus,
+        });
+        _ = try element.label(ctx, @src(), "x", .{});
+        element.box_end(ctx);
+        element.box_end(ctx);
+    }
+};
+
 /// One screen in both APIs: a row whose input is read before its box opens, with a fill override
 /// and a snapped fill origin, as the sidebar and Diff rows draw them.
 const Early = struct {
@@ -641,6 +736,82 @@ const Mixed = struct {
         element.box_end(ctx);
     }
 };
+
+fn card_record(new_api: bool, ring: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 240, .height = 120 }, 1));
+    defer t.deinit();
+    var card: Card = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &card);
+    if (ring) {
+        try t.press_key(.tab, .none);
+        _ = try t.settle(ctx, &card);
+    }
+    return gpa.dupe(u8, t.recorded());
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: a card with an overlay border, a shadow and a focus ring records as begin/end" {
+    for ([_]bool{ false, true }) |ring| {
+        const old = try card_record(false, ring);
+        defer gpa.free(old);
+        const new = try card_record(true, ring);
+        defer gpa.free(new);
+        try std.testing.expectEqualStrings(old, new);
+        try expect(std.mem.find(u8, new, "popup_shadow") != null);
+        // The ring shows only after Tab: one border for the card, a second for the button.
+        const borders = std.mem.count(u8, new, "border");
+        try expect_equal(@as(usize, if (ring) 2 else 1), borders);
+    }
+}
+
+/// One row of a list as a mount of its own; `key` keeps the roots apart.
+const Keyed = struct {
+    index: u32,
+    clicks: u32 = 0,
+
+    const TAGS = [_][]const u8{ "k0", "k1" };
+
+    fn render(keyed: *Keyed, window: *Window, cx: *elements.Cx(Keyed)) Element {
+        _ = window;
+        return div().key(keyed.index).tag(TAGS[keyed.index]).w(.{ .fixed = 5 })
+            .h(.{ .fixed = 1 }).on_click(cx.listener(click));
+    }
+
+    fn click(keyed: *Keyed, cx: *elements.Cx(Keyed)) void {
+        _ = cx;
+        keyed.clicks += 1;
+    }
+};
+
+const KeyedRows = struct {
+    rows: [2]Keyed = .{ .{ .index = 0 }, .{ .index = 1 } },
+
+    pub fn run(rows: *KeyedRows, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
+        for (&rows.rows) |*keyed| try elements.mount(ctx, Keyed, keyed, Keyed.render);
+        element.box_end(ctx);
+    }
+};
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: key gives each mounted row its own id, and a click reaches one row" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 4));
+    defer t.deinit();
+    var rows: KeyedRows = .{};
+    _ = try t.settle(ctx, &rows);
+    // Two roots at the first place of one scope would be the same id twice.
+    try expect_equal(0, ctx.duplicate_ids);
+    try t.click_tag(ctx, "k1");
+    _ = try t.settle(ctx, &rows);
+    try expect_equal(0, rows.rows[0].clicks);
+    try expect_equal(1, rows.rows[1].clicks);
+}
 
 fn mixed_record(new_api: bool) ![]u8 {
     const ctx = try Context.create(gpa, .{});

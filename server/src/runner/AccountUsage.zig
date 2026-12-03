@@ -154,12 +154,8 @@ const UsageCredentials = struct {
         const credentials: *const UsageCredentials = @ptrCast(@alignCast(context));
         const usage = credentials.usage;
         std.debug.assert(std.mem.eql(u8, name, ClaudeLogin.TOKEN_ENV));
-        if (usage.keys.env.get(name)) |value| {
-            if (value.len > 0) return value;
-        }
-        if (usage.keys.env.get("CLAUDE_CODE_OAUTH_TOKEN")) |value| {
-            if (value.len > 0) return value;
-        }
+        // Only Claude Code's login (user decision 2026-12-03): the token variables hold tokens
+        // of model calls, and a setup token lacks the user:profile scope of the plan endpoint.
         const login = usage.claude_login orelse return null;
         // Metadata reads only the current login. It never starts a renewer.
         return switch (login.read(credentials.arena) catch return null) {

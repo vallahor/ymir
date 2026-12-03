@@ -5,11 +5,13 @@
 const std = @import("std");
 const IconButton = @import("kit/icon_button.zig");
 const Button = @import("kit/button.zig");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
 const layer = @import("layer.zig");
-const toast_card = @import("toast_card.zig");
+const elements = @import("elements.zig");
+const toast_card = @import("kit/toast_card.zig");
 const measured_list = @import("measured_list.zig");
 const view = @import("view.zig");
 const scroll = @import("scroll.zig");
@@ -272,10 +274,10 @@ pub const Gallery = struct {
 
     fn inputs(gallery: *Gallery, ctx: *Context) Error!void {
         var name: TextBuffer = .{ .bytes = &gallery.name_bytes, .len = gallery.name_len };
-        const typed = try text_input.text_input(ctx, @src(), &name, .{
-            .tag = "name",
-            .placeholder = "Name",
-        });
+        const typed = try Input.new(.none).value(&name)
+            .tag("name")
+            .placeholder("Name")
+            .show(ctx, @src());
         gallery.name_len = name.len;
         if (typed.changed) gallery.act(.name);
         if (typed.submitted) gallery.act(.submit);
@@ -284,13 +286,13 @@ pub const Gallery = struct {
         const inset = root_pad + element.box_padding(&ctx.metrics, .text_pad, .hairline);
         const reserved: f32 = @floatFromInt(2 * inset + ctx.metrics.border(.thin));
         const width = @max(1, ctx.metrics.size.width - reserved);
-        const written = try text_input.text_input(ctx, @src(), &notes, .{
-            .wrap_width = if (gallery.wrap) width else null,
-            .tag = "notes",
-            .multiline = true,
-            .lines = 3,
-            .placeholder = "Notes",
-        });
+        const written = try Input.new(.none).value(&notes)
+            .wrap_width(if (gallery.wrap) width else null)
+            .tag("notes")
+            .multiline(true)
+            .lines(3)
+            .placeholder("Notes")
+            .show(ctx, @src());
         gallery.notes_len = notes.len;
         if (written.changed) gallery.act(.notes);
     }
@@ -392,19 +394,14 @@ pub const Gallery = struct {
                     .align_y = .center,
                 })
                 .begin(ctx, @src());
-            if (pixel) {
-                const saved_card = toast_card.pixels(ctx, .none, .border_focus);
-                _ = try element.box_begin(ctx, @src(), saved_card);
-                try toast_card.message(ctx, @src(), "Saved");
-            } else {
-                _ = try element.label(ctx, @src(), "Saved", .{ .wrap = .none });
-            }
-            if (try toast_card.button(ctx, @src(), .close, "toast_close")) {
+            if (!pixel) _ = try element.label(ctx, @src(), "Saved", .{ .wrap = .none });
+            var saved: SavedToast = .{};
+            try elements.mount(ctx, SavedToast, &saved, SavedToast.render);
+            if (saved.closed) {
                 gallery.toast = false;
                 gallery.act(.toast_close);
                 ctx.refresh(@src());
             }
-            if (pixel) element.box_end(ctx);
             layer.Overlay.end(ctx);
         }
         if (gallery.modal_open) {
@@ -441,6 +438,27 @@ pub const Gallery = struct {
             component.row_end(ctx);
             layer.Overlay.end(ctx);
         }
+    }
+};
+
+/// The Saved notice: the card and its message in pixels, the close button alone in cells.
+const SavedToast = struct {
+    closed: bool = false,
+
+    fn render(
+        saved: *SavedToast,
+        window: *elements.Window,
+        cx: *elements.Cx(SavedToast),
+    ) elements.Element {
+        _ = saved;
+        const ctx = window.context();
+        const close = toast_card.close(ctx, "toast_close").on_click(cx.listener(on_close));
+        if (ctx.metrics.unit == .cell) return close;
+        return toast_card.new(ctx, .border_focus).child(toast_card.message("Saved")).child(close);
+    }
+
+    fn on_close(saved: *SavedToast, _: *elements.Cx(SavedToast)) void {
+        saved.closed = true;
     }
 };
 

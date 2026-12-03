@@ -273,6 +273,26 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.radius = radius;
         return e;
     }
+    /// The painted border color, over the token; the token stays the border's role.
+    pub fn border_rgba(e: Element, rgba: ?command.Rgba) Element {
+        if (extra_of(e)) |x| x.border_override = rgba;
+        return e;
+    }
+    /// A pixel border drawn over the content: the padding takes no room for it.
+    pub fn overlay_border(e: Element) Element {
+        if (node_of(e)) |n| n.flags.overlay_border = true;
+        return e;
+    }
+    /// A popup shadow under the element's own box.
+    pub fn popup_shadow(e: Element) Element {
+        if (node_of(e)) |n| n.flags.popup_shadow = true;
+        return e;
+    }
+    /// A one-line text that keeps its advance width, as a line of a wrapped text does.
+    pub fn advance_width(e: Element) Element {
+        if (node_of(e)) |n| n.flags.advance_width = true;
+        return e;
+    }
     /// The color of the texts in the element; the children inherit it.
     pub fn text_color(e: Element, token: ColorToken) Element {
         if (node_of(e)) |n| n.text_color = token;
@@ -335,9 +355,20 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |x| x.hover = refine;
         return e;
     }
+    /// Keeps the hover look on a disabled element: a control that is off still shows that the
+    /// pointer is on it, and its tooltip says why.
+    pub fn hover_when_disabled(e: Element) Element {
+        if (node_of(e)) |n| n.flags.hover_disabled = true;
+        return e;
+    }
     /// The tokens while the left button is down on the element.
     pub fn active(e: Element, refine: Refine) Element {
         if (extra_of(e)) |x| x.active = refine;
+        return e;
+    }
+    /// The tokens while the element holds the focus from the keyboard (the focus ring).
+    pub fn focus(e: Element, refine: Refine) Element {
+        if (extra_of(e)) |x| x.focus = refine;
         return e;
     }
 
@@ -741,9 +772,13 @@ const Flags = packed struct(u32) {
     no_tab_stop: bool = false,
     opacity_set: bool = false,
     cached: bool = false,
+    hover_disabled: bool = false,
+    overlay_border: bool = false,
+    popup_shadow: bool = false,
+    advance_width: bool = false,
     pre_hit: bool = false,
     snap_fill_origin: bool = false,
-    _pad: u13 = 0,
+    _pad: u9 = 0,
 };
 
 const Kind = enum(u8) { div, text, widget, view };
@@ -774,11 +809,13 @@ const Extra = struct {
     text_opacity: u8 = 255,
     hover: Refine = .{},
     active: Refine = .{},
+    focus: Refine = .{},
     control_size: ControlSize = .default,
     icon: command.Icon = .none,
     trailing_icon: command.Icon = .none,
     icon_size: ?command.IconSize = null,
     rotation: f32 = 0,
+    border_override: ?command.Rgba = null,
     tooltip_text: []const u8 = "",
     tooltip_options: tooltip_file.Options = .{},
     tab_index: u16 = 0,
@@ -1674,16 +1711,16 @@ fn lower_text(
         .role = if (node.flags.role_set) node.role else inherit.role,
         .type_style = x.type_style,
         .mods = mods,
-        .text_width = if (node.wrap == .none) .label else .advance,
+        .text_width = if (node.wrap == .none and !node.flags.advance_width) .label else .advance,
         .ink_anchor = .none,
         .color = color,
         .ink_override = null,
         .code = .none,
         .text_opacity = if (node.flags.opacity_set) x.text_opacity else inherit.opacity,
         .shine = null,
-        .icon = .none,
-        .icon_size = .normal,
-        .rotation = 0,
+        .icon = x.icon,
+        .icon_size = x.icon_size orelse .normal,
+        .rotation = x.rotation,
         .file_icon = null,
         .link = .empty,
         .tag = tag,
@@ -1731,7 +1768,7 @@ fn open_div(
 
     const x = read_extra(window, node);
     const listens = node.click != .none or x.hover_listener != .none or x.key != .none;
-    const has_refine = x.hover.any() or x.active.any();
+    const has_refine = x.hover.any() or x.active.any() or x.focus.any();
     const looks = node.flags.styled or has_refine;
     var states: style_file.States = .{
         .on = node.flags.selected,
@@ -1750,6 +1787,10 @@ fn open_div(
         });
         states = hit.states(node.flags.selected, node.flags.disabled);
         if (listens) try queue_events(ctx, window, node, x, id, hit);
+    }
+    // A disabled element has no hit state; its pointer hover comes from the last layout.
+    if (node.flags.disabled and node.flags.hover_disabled) {
+        if (ctx.target_of(id)) |target| states.hover = ctx.hovered(target);
     }
 
     var look: Look = .{
@@ -1774,10 +1815,11 @@ fn open_div(
         };
     }
     // Apply hover/active refinements over both resting tokens and resolved `.style(StyleId)` looks.
-    if (has_refine and !states.disabled) {
+    if (has_refine and (!states.disabled or node.flags.hover_disabled)) {
         const refines = [_]struct { on: bool, refine: Refine }{
             .{ .on = states.hover, .refine = x.hover },
             .{ .on = states.active, .refine = x.active },
+            .{ .on = states.focus, .refine = x.focus },
         };
         for (refines) |item| {
             if (!item.on) continue;
@@ -1811,8 +1853,10 @@ fn open_div(
         .color = look.fill,
         .fill_override = look.fill_override,
         .border_color = look.border_color,
+        .border_override = x.border_override,
         .border = look.border,
         .radius = look.radius,
+        .popup_shadow = node.flags.popup_shadow,
         .snap_fill_origin = node.flags.snap_fill_origin,
         .tag = tag,
     });
@@ -1865,15 +1909,13 @@ fn div_declaration(
         align_y = .center;
     } else {
         const sides = extra.border_sides;
+        // An overlay border takes no room in pixels.
+        const border: BorderKind = if (pixel and node.flags.overlay_border) .none else look.border;
         padding = .{
-            element.box_padding(frame_metrics, node.padding.left, side(sides.left, look.border)),
-            element.box_padding(frame_metrics, node.padding.right, side(sides.right, look.border)),
-            element.box_padding(frame_metrics, node.padding.top, side(sides.top, look.border)),
-            element.box_padding(
-                frame_metrics,
-                node.padding.bottom,
-                side(sides.bottom, look.border),
-            ),
+            element.box_padding(frame_metrics, node.padding.left, side(sides.left, border)),
+            element.box_padding(frame_metrics, node.padding.right, side(sides.right, border)),
+            element.box_padding(frame_metrics, node.padding.top, side(sides.top, border)),
+            element.box_padding(frame_metrics, node.padding.bottom, side(sides.bottom, border)),
         };
     }
     const sides = extra.border_sides;
@@ -1962,6 +2004,9 @@ fn box_options(
         .fill = node.bg,
         .border = node.border,
         .border_color = node.border_color,
+        .border_override = x.border_override,
+        .overlay_border = node.flags.overlay_border,
+        .popup_shadow = node.flags.popup_shadow,
         .border_sides = x.border_sides,
         .radius = node.radius,
         .align_x = if (node.direction == .row) node.justify else node.items,

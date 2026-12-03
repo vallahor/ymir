@@ -2,6 +2,7 @@
 //! selection, undo and redo, the code words of a word scope and the atomic tokens.
 
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const event_file = @import("event.zig");
 const renderer = @import("renderer.zig");
@@ -25,17 +26,17 @@ const Field = struct {
     chips: ?text_edit.Chips = null,
 
     pub fn run(screen: Field, ctx: *Context) Error!void {
-        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{
-            .tag = "field",
-            .multiline = screen.multiline,
-            .lines = if (screen.multiline) 3 else 1,
-            .embedded = screen.wrap_width != null,
-            .wrap_width = screen.wrap_width,
-            .focus = true,
-            .undo = screen.undo,
-            .word_scope = screen.word_scope,
-            .chips = screen.chips,
-        });
+        _ = try Input.new(.none).value(screen.buffer)
+            .tag("field")
+            .multiline(screen.multiline)
+            .lines(if (screen.multiline) 3 else 1)
+            .embedded(screen.wrap_width != null)
+            .wrap_width(screen.wrap_width)
+            .focus(true)
+            .undo(screen.undo)
+            .word_scope(screen.word_scope)
+            .chips(screen.chips)
+            .show(ctx, @src());
     }
 };
 
@@ -107,16 +108,9 @@ const Textarea = struct {
     lines: text_input.AutoGrow = .{ .min_lines = 2, .max_lines = 4 },
 
     pub fn run(screen: Textarea, ctx: *Context) Error!void {
-        _ = try text_input.textarea(ctx, @src(), screen.buffer, .{
-            .input = .{
-                .tag = "textarea",
-                .wrap_width = screen.wrap_width,
-                .width = .{ .fixed = ctx.metrics.line * 12 },
-                .focus = true,
-            },
-            .auto_grow = screen.lines,
-            .counter = .{ .limit = 4 },
-        });
+        _ = try Input.new(.none).value(screen.buffer).tag("textarea")
+            .wrap_width(screen.wrap_width).width(.{ .fixed = ctx.metrics.line * 12 }).focus(true)
+            .auto_grow(screen.lines).counter(.{ .limit = 4 }).show(ctx, @src());
     }
 };
 
@@ -453,6 +447,8 @@ fn token_chips(_: ?*const anyopaque, text: []const u8, from: u32) ?text_edit.Ran
     return .{ .start = start, .end = start + @as(u32, TOKEN.len) };
 }
 
+// no reference test: `git grep -il chip a0301b53d -- 'src/ui/*_test.odin'` finds none;
+// the nearest, src/ui/edit_test.odin:477, snaps by a proc over plain text, not chips.
 test "ymui text keys: a token goes whole, and the caret does not stop in it" {
     const harness = try Harness.create();
     defer harness.destroy();
@@ -468,12 +464,16 @@ test "ymui text keys: a token goes whole, and the caret does not stop in it" {
     try harness.expect_marked("x |");
 }
 
+// no reference test: `git grep -n -i disabled a0301b53d -- 'src/ui/*_test.odin'` finds only
+// the style colors in src/ui/style_test.odin:10.
 test "ymui field: a disabled input with text settles" {
     const Screen = struct {
         buffer: *text_input.TextBuffer,
 
         pub fn run(screen: @This(), ctx: *Context) Error!void {
-            _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .disabled = true });
+            _ = try Input.new(.none).value(screen.buffer)
+                .disabled(true)
+                .show(ctx, @src());
         }
     };
     const ctx = try Context.create(gpa, .{});
@@ -489,18 +489,20 @@ test "ymui field: a disabled input with text settles" {
     try testing.expectEqual(null, frame.refresh);
 }
 
+// no reference test: `git grep -n -i inset a0301b53d -- 'src/ui/*_test.odin'` finds only
+// the rect helper in src/ui/ui_test.odin:347.
 test "ymui field: the side inset scales without moving the vertical inset or IME anchor" {
     const Screen = struct {
         focused: bool,
         buffer: *text_input.TextBuffer,
 
         pub fn run(screen: @This(), ctx: *Context) Error!void {
-            _ = try text_input.text_input(ctx, @src(), screen.buffer, .{
-                .tag = "field",
-                .placeholder = "Hint",
-                .focus = screen.focused,
-                .role = .small,
-            });
+            _ = try Input.new(.none).value(screen.buffer)
+                .tag("field")
+                .placeholder("Hint")
+                .focus(screen.focused)
+                .role(.small)
+                .show(ctx, @src());
         }
     };
     for ([_]f32{ 1, 2 }) |density| {
@@ -558,6 +560,26 @@ test "ymui field: the side inset scales without moving the vertical inset or IME
         try testing.expectEqual(1, ring_count);
     }
 }
+// no reference test: `git grep -n "Input.new" a0301b53d -- src` finds no chained builder.
+test "ymui text: each Input builder returns a changed copy" {
+    std.testing.refAllDecls(Input);
+    var storage: [8]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&storage);
+    const base = Input.new(.none).value(&buffer).placeholder("Name");
+    const area = base.label("Notes").read_only(true).auto_grow(.{ .min_lines = 1, .max_lines = 3 });
+    try testing.expectEqual(&buffer, base.target.?);
+    try testing.expectEqualStrings("Name", base.look.placeholder);
+    try testing.expectEqual(null, base.look.accessible_label);
+    try testing.expect(!base.look.read_only);
+    try testing.expect(!base.look.multiline);
+    try testing.expectEqual(null, base.grow);
+    try testing.expectEqualStrings("Name", area.look.placeholder);
+    try testing.expectEqualStrings("Notes", area.look.accessible_label.?);
+    try testing.expect(area.look.read_only);
+    try testing.expect(area.look.multiline);
+    try testing.expectEqual(3, area.grow.?.max_lines);
+}
+
 const InputProbe = struct {
     buffer: *text_input.TextBuffer,
     result: *text_input.InputResult,
@@ -565,9 +587,10 @@ const InputProbe = struct {
     apply: ?text_input.InputResult.Change = null,
 
     pub fn run(probe: InputProbe, ctx: *Context) Error!void {
-        probe.result.* = try text_input.text_input(ctx, @src(), probe.buffer, probe.options);
+        const input: Input = .{ .target = probe.buffer, .look = probe.options };
+        probe.result.* = try input.show(ctx, @src());
         if (probe.apply) |change| {
-            try probe.result.apply(ctx, probe.buffer, probe.options, change);
+            try probe.result.apply(ctx, input, change);
         }
     }
 };

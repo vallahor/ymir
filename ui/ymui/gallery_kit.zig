@@ -3,6 +3,7 @@
 //! here; each component adds a section to its page with tags that tests reach.
 
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
@@ -270,7 +271,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
 /// Fields, settings rows and section headers.
 fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     const settings = @import("settings_row.zig");
-    const field = @import("field.zig");
+    const Field = @import("field.zig");
     const input = @import("text_input.zig");
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
@@ -307,13 +308,13 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         defer settings.settings_row_end(ctx);
         std.debug.assert(kit.forms_name_len <= kit.forms_name.len);
         var buffer: input.TextBuffer = .{ .bytes = &kit.forms_name, .len = kit.forms_name_len };
-        _ = try input.text_input(ctx, @src(), &buffer, .{
-            .tag = "forms_name",
-            .accessible_label = "Display name",
-            .placeholder = "Your name",
-            .width = .{ .fixed = width },
-            .height = if (pixel) .{ .fixed = line } else null,
-        });
+        _ = try Input.new(.none).value(&buffer)
+            .tag("forms_name")
+            .label("Display name")
+            .placeholder("Your name")
+            .width(.{ .fixed = width })
+            .height(if (pixel) .{ .fixed = line } else null)
+            .show(ctx, @src());
         kit.forms_name_len = buffer.len;
     }
     {
@@ -333,24 +334,21 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     try kit.forms_password_field(ctx);
     try kit.forms_textarea(ctx);
     try settings.section_header(ctx, @src(), "Validation", .{});
-    const form_field = try field.field_begin(ctx, @src(), .{
-        .tag = "forms_email_field",
-        .label = "Email",
-        .description = "Use your work address for notifications.",
-        .error_text = if (kit.forms_email_len == 0) "Enter a work email address." else "",
-        .required = true,
-    });
-    defer field.field_end(ctx);
+    const form_field = try Field.new(.none).tag("forms_email_field").label("Email")
+        .description("Use your work address for notifications.")
+        .error_text(if (kit.forms_email_len == 0) "Enter a work email address." else "")
+        .required(true).begin(ctx, @src());
+    defer Field.end(ctx);
     std.debug.assert(kit.forms_email_len <= kit.forms_email.len);
     var buffer: input.TextBuffer = .{ .bytes = &kit.forms_email, .len = kit.forms_email_len };
-    const result = try input.text_input(ctx, @src(), &buffer, .{
-        .tag = "forms_email",
-        .accessible_label = "Email",
-        .placeholder = "name@example.com",
-        .width = .grow,
-        .height = if (pixel) .{ .fixed = line } else null,
-        .invalid = form_field.invalid,
-    });
+    const result = try Input.new(.none).value(&buffer)
+        .tag("forms_email")
+        .label("Email")
+        .placeholder("name@example.com")
+        .width(.grow)
+        .height(if (pixel) .{ .fixed = line } else null)
+        .invalid(form_field.invalid)
+        .show(ctx, @src());
     if (result.changed) ctx.refresh(@src());
     kit.forms_email_len = buffer.len;
 }
@@ -362,16 +360,16 @@ fn forms_password_field(kit: *GalleryKit, ctx: *Context) Error!void {
         .bytes = &kit.forms_password,
         .len = kit.forms_password_len,
     };
-    _ = try text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "forms_password",
-        .accessible_label = "Password",
-        .placeholder = "Enter a password",
-        .width = .fit,
-        .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null,
-        .presentation = .password_with_reveal,
-        .clear_button = true,
-        .escape = .clear,
-    });
+    _ = try Input.new(.none).value(&buffer)
+        .tag("forms_password")
+        .label("Password")
+        .placeholder("Enter a password")
+        .width(.fit)
+        .height(if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null)
+        .presentation(.password_with_reveal)
+        .clear_button(true)
+        .escape(.clear)
+        .show(ctx, @src());
     kit.forms_password_len = buffer.len;
 }
 
@@ -381,53 +379,38 @@ fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {
     const inset: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .text_pad, .hairline));
     const caret: f32 = @floatFromInt(ctx.metrics.border(.thin));
     var notes: text_input.TextBuffer = .{ .bytes = &kit.forms_notes, .len = kit.forms_notes_len };
-    _ = try text_input.textarea(ctx, @src(), &notes, .{
-        .input = .{
-            .tag = "forms_notes",
-            .accessible_label = "Notes",
-            .placeholder = "Add a note",
-            .width = .{ .fixed = width },
-            .wrap_width = width - 2 * inset - caret,
-        },
-        .auto_grow = .{ .min_lines = 2, .max_lines = 4 },
-        .counter = .{ .limit = 160 },
-    });
+    _ = try Input.new(.none).value(&notes).tag("forms_notes").label("Notes")
+        .placeholder("Add a note").width(.{ .fixed = width }).wrap_width(width - 2 * inset - caret)
+        .auto_grow(.{ .min_lines = 2, .max_lines = 4 }).counter(.{ .limit = 160 })
+        .show(ctx, @src());
     kit.forms_notes_len = notes.len;
 }
 
 /// Sliders, range sliders and number inputs.
 fn values(kit: *GalleryKit, ctx: *Context) Error!void {
-    const slider_file = @import("slider.zig");
-    const number_file = @import("number_input.zig");
+    const Slider = @import("slider.zig");
+    const NumberInput = @import("number_input.zig");
     _ = try element.label(ctx, @src(), "Sliders and number inputs", .{ .color = .muted });
     const row: element.BoxOptions = .{ .align_y = .center, .gap = .md };
     var bytes: [32]u8 = undefined;
 
     _ = try component.row_begin(ctx, @src(), row);
-    _ = try slider_file.slider(ctx, @src(), &kit.values_level, .{
-        .tag = "values_slider",
-        .accessible_label = "Level",
-    });
+    _ = try Slider.new(.none).value(&kit.values_level).tag("values_slider").label("Level")
+        .show(ctx, @src());
     const level = std.mem.print(&bytes, "{d:.2}", .{kit.values_level}) catch unreachable;
     _ = try element.label(ctx, @src(), level, .{ .tag = "values_slider_label", .wrap = .none });
     component.row_end(ctx);
 
     _ = try component.row_begin(ctx, @src(), row);
-    _ = try slider_file.slider_int(ctx, @src(), &kit.values_steps, .{
-        .tag = "values_slider_int",
-        .accessible_label = "Steps",
-        .min = 0,
-        .max = 10,
-    });
+    _ = try Slider.new(.none).value_int(&kit.values_steps).max(10).tag("values_slider_int")
+        .label("Steps").show(ctx, @src());
     const steps = std.mem.print(&bytes, "{d}", .{kit.values_steps}) catch unreachable;
     _ = try element.label(ctx, @src(), steps, .{ .wrap = .none });
     component.row_end(ctx);
 
     _ = try component.row_begin(ctx, @src(), row);
-    _ = try slider_file.range_slider(ctx, @src(), &kit.values_low, &kit.values_high, .{
-        .tag = "values_range",
-        .accessible_label = "Range",
-    });
+    _ = try Slider.new(.none).values(&kit.values_low, &kit.values_high).tag("values_range")
+        .label("Range").show(ctx, @src());
     const range = std.mem.print(&bytes, "{d:.2} to {d:.2}", .{
         kit.values_low,
         kit.values_high,
@@ -435,29 +418,16 @@ fn values(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.label(ctx, @src(), range, .{ .wrap = .none });
     component.row_end(ctx);
 
-    _ = try slider_file.slider(ctx, @src(), &kit.values_frozen, .{
-        .tag = "values_slider_disabled",
-        .accessible_label = "Disabled",
-        .disabled = true,
-    });
+    _ = try Slider.new(.none).value(&kit.values_frozen).tag("values_slider_disabled")
+        .label("Disabled").disabled(true).show(ctx, @src());
 
     _ = try component.row_begin(ctx, @src(), row);
-    _ = try number_file.number_input(ctx, @src(), &kit.values_count, .{
-        .tag = "values_number",
-        .accessible_label = "Count",
-    });
-    _ = try number_file.number_input(ctx, @src(), &kit.values_ratio, .{
-        .tag = "values_number_decimal",
-        .accessible_label = "Ratio",
-        .max = 1,
-        .step = 0.05,
-        .decimals = 2,
-    });
-    _ = try number_file.number_input(ctx, @src(), &kit.values_frozen_count, .{
-        .tag = "values_number_disabled",
-        .accessible_label = "Disabled",
-        .disabled = true,
-    });
+    _ = try NumberInput.new(.none).value(&kit.values_count).tag("values_number")
+        .label("Count").show(ctx, @src());
+    _ = try NumberInput.new(.none).value(&kit.values_ratio).max(1).step(0.05).decimals(2)
+        .tag("values_number_decimal").label("Ratio").show(ctx, @src());
+    _ = try NumberInput.new(.none).value(&kit.values_frozen_count)
+        .tag("values_number_disabled").label("Disabled").disabled(true).show(ctx, @src());
     component.row_end(ctx);
     try kit.values_gain_slider(ctx);
 }
@@ -465,15 +435,9 @@ fn values(kit: *GalleryKit, ctx: *Context) Error!void {
 fn values_gain_slider(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try component.row_begin(ctx, @src(), .{ .align_y = .center, .gap = .md });
     defer component.row_end(ctx);
-    _ = try @import("slider.zig").slider(ctx, @src(), &kit.values_gain, .{
-        .tag = "values_gain",
-        .accessible_label = "Logarithmic gain",
-        .orientation = .vertical,
-        .scale = .logarithmic,
-        .min = 1,
-        .max = 100,
-        .height = .{ .fixed = 5 * ctx.metrics.line },
-    });
+    _ = try @import("slider.zig").new(.none).value(&kit.values_gain).tag("values_gain")
+        .label("Logarithmic gain").vertical().logarithmic().min(1).max(100)
+        .height(.{ .fixed = 5 * ctx.metrics.line }).show(ctx, @src());
     var bytes: [48]u8 = undefined;
     const label = std.mem.print(&bytes, "Logarithmic gain: {d:.1}", .{kit.values_gain});
     _ = try element.label(ctx, @src(), label catch unreachable, .{});
@@ -1581,7 +1545,6 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     const shimmer = @import("shimmer.zig");
     const skeleton = @import("skeleton.zig");
     const descriptions = @import("description_list.zig");
-    const groups = @import("input_group.zig");
     const toggle = @import("toggle.zig");
     const empty = @import("empty_state.zig");
 
@@ -1598,10 +1561,9 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     }, .{});
     var query: text_input.TextBuffer = .init(&kit.content_search);
     query.len = kit.content_query_len;
-    _ = try groups.search_input(ctx, @src(), &query, .{
-        .input = .{ .tag = "content_search", .placeholder = "Search content" },
-        .clear_tag = "content_clear",
-    });
+    _ = try InputGroup.new(.none).value(&query).search()
+        .input(Input.new(.none).tag("content_search").placeholder("Search content"))
+        .clear_tag("content_clear").show(ctx, @src());
     kit.content_query_len = query.len;
     try kit.content_form(ctx);
     try kit.content_addons(ctx);
@@ -1635,30 +1597,24 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
 
 fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
     const Form = @import("form.zig");
-    const groups = @import("input_group.zig");
     var name: text_input.TextBuffer = .init(&kit.content_entry);
     name.len = kit.content_name_len;
-    var form = try Form.form_begin(ctx, @src(), .{ .label_width = 7 * ctx.metrics.line });
+    var form = try Form.new(.none).label_width(7 * ctx.metrics.line).begin(ctx, @src());
     const invalid = name.len == 0;
-    const row = try form.field_begin(ctx, @src(), .{
-        .label = "Path",
-        .required = true,
-        .error_text = if (invalid) "Enter a path" else "",
-    });
-    const result = try groups.input_group(ctx, @src(), &name, .{
-        .prefix = .{ .text = "/" },
-        .input = .{ .tag = "content_path", .invalid = row.invalid },
-    });
+    const row = try form.field_begin(ctx, @src(), @import("field.zig").new(.none)
+        .label("Path").required(true).error_text(if (invalid) "Enter a path" else ""));
+    const result = try InputGroup.new(.none).value(&name).prefix(.{ .text = "/" })
+        .input(Input.new(.none).tag("content_path").invalid(row.invalid)).show(ctx, @src());
     kit.content_name_len = name.len;
     form.field_end(ctx, @src(), .{ .id = result.input.id, .submitted = result.input.submitted });
-    if (try form.form_end(ctx, @src(), .{ .tag = "content_submit" })) {
+    if (try form.end(ctx, @src(), .{ .tag = "content_submit" })) {
         kit.content_saved = true;
         ctx.refresh(@src());
     }
     if (kit.content_saved) _ = try element.label(ctx, @src(), "Saved", .{ .color = .success });
 }
 
-const input_groups = @import("input_group.zig");
+const InputGroup = @import("input_group.zig");
 const ContentAddon = enum { count, choices, submit };
 
 fn content_labels(ctx: *Context) Error!void {
@@ -1701,19 +1657,13 @@ fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
         .len = kit.content_addon_length,
     };
     const pixel = ctx.metrics.unit == .pixel;
-    const result = try input_groups.input_group(ctx, @src(), &value, .{
-        .tag = "content_addons",
-        .width = .fit,
-        .input = .{
-            .tag = "content_addon_value",
-            .accessible_label = "Example ID",
-            .placeholder = "ID",
-            .width = .fit,
-            .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null,
-            .clear_button = true,
-        },
-        .prefixes = &.{ .{ .icon = .folder }, .{ .text = "ID" } },
-        .suffixes = &.{
+    const result = try InputGroup.new(.none).value(&value).tag("content_addons").width(.fit)
+        .input(Input.new(.none).tag("content_addon_value").label("Example ID").placeholder("ID")
+            .width(.fit)
+            .height(if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null)
+            .clear_button(true))
+        .prefixes(&.{ .{ .icon = .folder }, .{ .text = "ID" } })
+        .suffixes(&.{
             .{ .custom = content_addon_counter },
             .{ .custom = content_addon_menu },
             .{ .button = .{
@@ -1722,8 +1672,7 @@ fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
                 .size = .medium,
                 .variant = .secondary,
             } },
-        },
-    });
+        }).show(ctx, @src());
     if (result.suffix_actions.isSet(@backingInt(ContentAddon.choices))) {
         value.set("oxo") catch unreachable; // The gallery buffer has room for the example.
         ctx.refresh(@src());
@@ -1737,7 +1686,7 @@ fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
     if (kit.content_addon_submitted) _ = try element.label(ctx, @src(), "ID saved", .{});
 }
 
-fn content_addon_counter(ctx: *Context, state: input_groups.AddonState) Error!bool {
+fn content_addon_counter(ctx: *Context, state: InputGroup.AddonState) Error!bool {
     var bytes: [10]u8 = undefined;
     const count = std.unicode.utf8CountCodepoints(state.value) catch state.value.len;
     // The gallery buffer limits the counter to two decimal digits.
@@ -1746,7 +1695,7 @@ fn content_addon_counter(ctx: *Context, state: input_groups.AddonState) Error!bo
     return false;
 }
 
-fn content_addon_menu(ctx: *Context, state: input_groups.AddonState) Error!bool {
+fn content_addon_menu(ctx: *Context, state: InputGroup.AddonState) Error!bool {
     const menu = @import("menu.zig");
     const open = try ctx.state(bool, state.anchor, 0, false);
     if (try IconButton.button(ctx, @src(), .chevron_down, .{

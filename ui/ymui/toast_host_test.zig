@@ -169,6 +169,8 @@ test "ymui toast_host: Targino paints only the success notice border in mauve" {
     try equal(1, warning_count);
 }
 
+// no reference test: the reference ymui has no toast_host widget:
+//   git ls-tree -r --name-only a0301b53d src/ymui | grep -i toast_host finds no file.
 test "ymui toast_host: placement overrides stack separately but use one queue" {
     for ([_]f32{ 1, 2 }) |density| {
         var probe = try Probe.init(PIXELS.with_density(density));
@@ -295,6 +297,8 @@ test "ymui toast_host: pointer action and close report the card id without takin
     }
 }
 
+// no reference test: the reference ymui has no toast_host widget:
+//   git ls-tree -r --name-only a0301b53d src/ymui | grep -i toast_host finds no file.
 test "ymui toast_host: disabled controls ignore action and Escape but still time out" {
     var probe = try Probe.init(PIXELS);
     defer probe.deinit();

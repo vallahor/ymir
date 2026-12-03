@@ -727,14 +727,10 @@ pub const Panel = struct {
             panel.replay_index = @intCast(@max(0, scrub_val - 1));
             ctx.refresh(@src());
         }
-        if (try ymui.slider_int(ctx, @src(), &scrub_val, .{
-            .tag = "net_replay_slider",
-            .accessible_label = "Replay scrubber",
-            .min = 0,
-            .max = log_count,
-            .step = 1,
-            .width = .grow,
-        })) {
+        if (try ymui.Slider.new(.none).value_int(&scrub_val).max(@floatFromInt(log_count))
+            .step(1).width(.grow).tag("net_replay_slider").label("Replay scrubber")
+            .show(ctx, @src()))
+        {
             panel.replay_index = if (scrub_val >= log_count) null else @intCast(scrub_val);
             ctx.refresh(@src());
         }

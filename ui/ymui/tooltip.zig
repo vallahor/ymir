@@ -342,6 +342,7 @@ fn draw_lines(
     }
 }
 
+// reference: src/ymui/tooltip_test.odin:83 (muted after a click; anchor flip and snap at :94)
 test "ymui tooltip: real commands bound and flip all sides, then a press mutes the owner" {
     const testing = std.testing;
     const frame_run = @import("renderer.zig").run_frame;
@@ -497,6 +498,8 @@ test "ymui tooltip: shortcut text uses the reference's platform notation" {
     try testing.expectEqualStrings("", invalid.display(.mac, &buffer));
 }
 
+// no reference test: src/ymui/tooltip_test.odin tests delay, mute, anchor and keys only;
+//   git grep -i shortcut a0301b53d -- src/ymui/tooltip_test.odin finds none.
 test "ymui tooltip: a muted shortcut stays beside the hint at both densities" {
     const testing = std.testing;
     const frame_run = @import("renderer.zig").run_frame;

@@ -391,13 +391,13 @@ fn install_row(ctx: *ymui.Context, plugins: *Plugins) Error!bool {
     });
     defer controls.settings_row_end(ctx);
     var buffer: TextBuffer = .{ .bytes = &plugins.path_bytes, .len = plugins.path_len };
-    const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "plugin_path",
-        .placeholder = "/path/to/plugin",
-        .width = .{ .fixed = controls.px(ctx, PATH_FIELD_WIDTH, 34) },
-        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
-        .disabled = plugins.asked,
-    });
+    const typed = try ymui.Input.new(.none).value(&buffer)
+        .tag("plugin_path")
+        .placeholder("/path/to/plugin")
+        .width(.{ .fixed = controls.px(ctx, PATH_FIELD_WIDTH, 34) })
+        .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
+        .disabled(plugins.asked)
+        .show(ctx, @src());
     plugins.path_len = buffer.len;
     plugins.field = typed.id;
     if (try ymui.Button.wide(ctx, @src(), "Choose…", .{
