@@ -2052,9 +2052,10 @@ pub const App = struct {
     }
 
     /// The view on screen changed from `left` (a worker tab or the session). Its diff choices
-    /// are kept and the new view's come back. The recorded source is the view's own changes,
-    /// so it loads again; a Git source stays as it is, with no new layout
-    /// (src/gui/app_diff.odin:180-189, src/gui/app_workers.odin:469-472, 835-847).
+    /// are kept and the new view's come back, on every source: the recorded source is the
+    /// view's own changes, and a worker's Git source is its own worktree, so both load again
+    /// (src/gui/app_panel_keep.odin:123-160, src/gui/app_worker_git.odin:75-96,
+    /// src/gui/app_workers.odin:469-472, 835-847).
     fn switch_diff_view(app: *App, left: ?session_views.Id) void {
         const shown = app.diff_view_id() orelse return;
         if (left) |old| {
@@ -2075,7 +2076,6 @@ pub const App = struct {
         else
             .{};
         const pick = if (keep.seen) keep.pick else app.diff.pick;
-        if (!app.diff.no_git and !app.diff.pick.recorded() and !pick.recorded()) return;
         if (keep.seen) {
             app.diff.pick = pick;
             app.diff.turn = keep.turn;
