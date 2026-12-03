@@ -619,6 +619,91 @@ pub const Inline = struct {
     }
 };
 
+/// What stands between two drawn texts in plain text, from the source between them: its line
+/// breaks (at most a blank line), a tab between table cells, a space, or nothing (`**`, a
+/// link's url).
+/// reference: src/gui/app_select.odin:325-332 (md_gap)
+fn plain_gap(gap: []const u8) []const u8 {
+    const breaks = std.mem.count(u8, gap, "\n");
+    if (breaks > 0) return "\n\n"[0..@min(breaks, 2)];
+    if (std.mem.findScalar(u8, gap, '|') != null) return "\t";
+    if (std.mem.findAny(u8, gap, " \t") != null) return " ";
+    return "";
+}
+
+/// The drawn texts of a source range in source order, each written once with the gap before it.
+const Plain = struct {
+    source: []const u8,
+    lo: u32,
+    hi: u32,
+    out: *std.Io.Writer,
+    /// The source end of the last text written; null: none yet.
+    previous: ?u32 = null,
+    /// The code block of the last text written; 0: not code.
+    previous_code: u32 = 0,
+
+    /// The drawn text source[start..end] of code block `code` (0: not code), cut to [lo, hi).
+    fn text(plain: *Plain, start: u32, end: u32, code: u32) std.Io.Writer.Error!void {
+        const from = @max(plain.lo, start);
+        const to = @min(plain.hi, end);
+        if (from >= to) return;
+        if (plain.previous) |previous| {
+            if (from > previous) {
+                const gap = plain.source[previous..from];
+                // The lines of one code block keep the source between them.
+                const same_code = code != 0 and code == plain.previous_code;
+                try plain.out.writeAll(if (same_code) gap else plain_gap(gap));
+            }
+        }
+        try plain.out.writeAll(plain.source[from..to]);
+        plain.previous = to;
+        plain.previous_code = code;
+    }
+
+    /// The inline parts of `content`, a slice of the source, as drawn: without their marks.
+    fn parts(plain: *Plain, content: []const u8) std.Io.Writer.Error!void {
+        const offset: u32 = @intCast(content.ptr - plain.source.ptr);
+        var inline_parts: Inline = .init(content);
+        while (inline_parts.next()) |span| {
+            try plain.text(offset + span.start, offset + span.start + span.len, 0);
+        }
+    }
+};
+
+/// The source bytes [lo, hi) of a reply as plain text: its drawn texts in order, joined by
+/// `plain_gap`. The marks (`**`, `#`, a list marker, a fence, a link's url) do not show.
+/// reference: src/gui/app_select.odin:334-353 (md_plain)
+pub fn write_plain(
+    source: []const u8,
+    lo: u32,
+    hi: u32,
+    out: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    assert(lo <= hi and hi <= source.len);
+    var plain: Plain = .{ .source = source, .lo = lo, .hi = hi, .out = out };
+    var lines: Lines = .init(source, true);
+    var code_block: u32 = 0;
+    while (lines.next()) |line| {
+        if (line.start >= hi) break;
+        const bytes = lines.bytes(line);
+        switch (line.kind) {
+            .fence => if (lines.in_code) {
+                code_block += 1;
+            },
+            .code => try plain.text(line.start, line.start + line.len, code_block),
+            .rule => {},
+            .heading => try plain.parts((heading_of(bytes) orelse unreachable).content),
+            .list => try plain.parts((list_item_of(bytes) orelse unreachable).content),
+            .quote => try plain.parts(bytes["> ".len..]),
+            .text => try plain.parts(std.mem.trimStart(u8, bytes, " \t")),
+            .table_head, .table_body => {
+                const cells = table_cells(bytes);
+                for (cells.values[0..cells.count]) |cell| try plain.parts(cell);
+            },
+        }
+    }
+}
+
 /// The longest start of `text` that has at most `bytes_max` bytes and ends on a whole UTF-8
 /// sequence.
 pub fn clip_utf8(text: []const u8, bytes_max: usize) []const u8 {
@@ -1121,6 +1206,21 @@ test "markdown: inline code, bold and links; an open one is text" {
     const open = "a `b and **c and [d] (e) and [f](g";
     try expect_spans(open, &.{.{ .text, open, "" }});
     try expect_spans("``, ****, []()", &.{.{ .text, "``, ****, []()", "" }});
+}
+
+fn expect_plain(expected: []const u8, source: []const u8, lo: u32, hi: u32) !void {
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try write_plain(source, lo, hi, &out);
+    try testing.expectEqualStrings(expected, out.buffered());
+}
+
+// reference: src/gui/app_select_test.odin:34-42 (test_select_markdown_plain_text: a paragraph
+// break stays a blank line, a code block keeps its lines and its tabs, the marks do not show)
+test "markdown: the plain text of a range is its drawn text" {
+    const source = "Some **bold** text\n\n\n\n```\na\n\tb\n```\n";
+    try expect_plain("Some bold text\n\na\n\tb", source, 0, source.len);
+    try expect_plain("me bo", source, 2, 9);
 }
 
 test "markdown: lists, chips, tables, quotes" {
