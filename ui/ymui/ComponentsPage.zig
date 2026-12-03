@@ -337,24 +337,23 @@ fn section_overlays_tabs(page: *Page, cx: *Cx) Element {
         div().flex_col().flex_1().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
             .child(Label.h3("Tabs"))
             .child(
-                Tabs.new("comp_tabs", &page.tab_selected, &TAB_LABELS, .{
-                    .variant = .underline,
-                    .disabled_items = &TAB_DISABLED,
-                    .closable_items = &TAB_CLOSABLE,
-                }).tag("comp_tabs").size(.md),
+                Tabs.new(&page.tab_selected, &TAB_LABELS)
+                    .variant(.underline)
+                    .disabled_items(&TAB_DISABLED)
+                    .closable_items(&TAB_CLOSABLE)
+                    .element().id("comp_tabs").tag("comp_tabs").size(.md),
             )
             .child(
-                Tabs.panel("tp0", page.tab_selected, 0)
+                Tabs.panel(page.tab_selected, 0).id("tp0")
                     .child(Label.small("Overview tab content").text_color(.muted)),
             )
             .child(
-                Tabs.panel("tp1", page.tab_selected, 1)
+                Tabs.panel(page.tab_selected, 1).id("tp1")
                     .child(Label.small("States tab content").text_color(.muted)),
             )
             .child(
-            Tabs.new("comp_pills", &page.pill_selected, &PILL_LABELS, .{
-                .variant = .pill,
-            }).size(.sm),
+            Tabs.new(&page.pill_selected, &PILL_LABELS).variant(.pill)
+                .element().id("comp_pills").size(.sm),
         ),
     );
 }

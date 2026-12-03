@@ -3,7 +3,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const split = @import("split.zig");
-const tabs = @import("tabs.zig");
+const Tabs = @import("kit/tabs.zig");
 const Key = @import("id.zig").Key;
 const Size = @import("metrics.zig").Size;
 const Context = context.Context;
@@ -13,7 +13,7 @@ const assert = std.debug.assert;
 
 pub const Region = enum { center, left, right, bottom };
 pub const Edge = enum { left, right, bottom };
-pub const PANELS_MAX = tabs.ITEMS_MAX;
+pub const PANELS_MAX = Tabs.ITEMS_MAX;
 
 pub const EdgeLayout = struct {
     visible: bool = true,
@@ -55,7 +55,7 @@ pub const Options = struct {
     tab_index: u16 = 0,
     width: element.Sizing = .grow,
     height: element.Sizing = .grow,
-    variant: tabs.Variant = .underline,
+    variant: Tabs.Variant = .underline,
 };
 
 /// Embed the interface in the caller's content. `disabled` applies to its controls too.
@@ -241,13 +241,13 @@ const Draw = struct {
         });
         defer ctx.close();
         if (labels.len == 0) return;
-        _ = try tabs.tabs(ctx, @src(), active, labels, .{
-            .tag = tag(&bytes, frame.opts.tag, @tagName(location), ".tabs"),
-            .disabled = frame.opts.disabled,
-            .tab_index = frame.opts.tab_index,
-            .variant = frame.opts.variant,
-            .size = .compact,
-        });
+        _ = try Tabs.new(active, labels)
+            .tag(tag(&bytes, frame.opts.tag, @tagName(location), ".tabs"))
+            .disabled(frame.opts.disabled)
+            .tab_index(frame.opts.tab_index)
+            .variant(frame.opts.variant)
+            .size(.compact)
+            .show(ctx, @src());
         try frame.content.draw(frame.content, ctx, location, active.*, frame.opts.disabled);
     }
 };
