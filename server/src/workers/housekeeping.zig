@@ -13,6 +13,7 @@ const paths = @import("../platform/paths.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 const Scheduler = @import("scheduler.zig");
 const Cleaner = @import("cleanup.zig").Cleaner;
+const artifacts = @import("cleanup_artifacts.zig");
 const store = @import("../store/store.zig");
 
 const DEPTH_MAX = 64;
@@ -264,12 +265,12 @@ fn dirty_of(arena: Allocator, io: Io, tree: []const u8) Allocator.Error!Dirty {
         const path = std.mem.cutPrefix(u8, item, "!! ") orelse return .source;
         if (ignored == .ignored) continue;
         ignored = .ignored;
-        for ([_][]const u8{ ".zig-cache/", "zig-out/", "target/", "build/" }) |prefix| {
-            if (std.mem.startsWith(u8, path, prefix)) {
-                ignored = .build;
-                break;
-            }
-        }
+        // A path in a regenerable folder at the root whose marker file is there too.
+        const slash = std.mem.findScalar(u8, path, '/') orelse continue;
+        const build = artifacts.regenerable(io, tree, path[0..slash]) catch |err| switch (err) {
+            error.Canceled => return .unknown,
+        };
+        if (build) ignored = .build;
     }
     return ignored;
 }

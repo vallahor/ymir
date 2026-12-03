@@ -164,7 +164,9 @@ pub const Outcome = union(enum) {
 const git = retained.git;
 
 /// Reads the facts of a tree (on a pool thread). `base` empty: HEAD of the root.
-/// `held_buffer` holds the paths that hold the tree.
+/// `held_buffer` holds the paths that hold the tree. `ended`: the run ended, so the
+/// regenerable folders of a merged tree are deleted before the check (user decision:
+/// docs/resource-strategy.md 4.2 step 3).
 pub fn facts_of(
     io: Io,
     memory: []u8,
@@ -173,6 +175,7 @@ pub fn facts_of(
     branch: []const u8,
     base: []const u8,
     held_buffer: *[artifacts.HELD_BYTES_MAX]u8,
+    ended: bool,
 ) !Facts {
     const merged = if (branch.len == 0)
         true
@@ -181,6 +184,7 @@ pub fn facts_of(
             "HEAD"
         else
             base })) == .succeeded;
+    if (ended and merged) _ = try artifacts.delete_regenerable(io, memory, path);
     const held = (try artifacts.tree_work(io, memory, path, held_buffer)) orelse
         return error.GitFailed;
     return .{ .merged = merged, .dirty = held.len != 0, .held = held };
@@ -602,6 +606,7 @@ fn run_job(context: *anyopaque) void {
         job.branch,
         job.base,
         &job.held_buffer,
+        job.state.terminal(),
     ) catch |err| switch (err) {
         error.Canceled => {
             job.canceled = true;
@@ -1196,7 +1201,7 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
         &.{ "worktree", "add", "-q", "-b", "ymir/a", merged_path, "HEAD" },
     )) == .succeeded);
     var held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined;
-    const facts = try facts_of(io, memory, root, merged_path, "ymir/a", "", &held_buffer);
+    const facts = try facts_of(io, memory, root, merged_path, "ymir/a", "", &held_buffer, true);
     try testing.expect(facts.merged and !facts.dirty);
     try testing.expectEqual(
         Outcome{ .removed = true },
@@ -1213,7 +1218,8 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
         &.{ "worktree", "add", "-q", "-b", "ymir/b", dirty_path, "HEAD" },
     )) == .succeeded);
     try tmp.dir.writeFile(io, .{ .sub_path = "wt_b/new.txt", .data = "work" });
-    const dirty_facts = try facts_of(io, memory, root, dirty_path, "ymir/b", "", &held_buffer);
+    const dirty_facts =
+        try facts_of(io, memory, root, dirty_path, "ymir/b", "", &held_buffer, true);
     try testing.expect(dirty_facts.dirty);
     const run: Run = .{ .state = .done, .wt_path = dirty_path, .cleanup = .waiting };
     var why_buffer: [WHY_MAX]u8 = undefined;
@@ -1248,6 +1254,10 @@ const DataCase = struct {
     held: []const u8 = "",
     /// Stage the files (a tracked change).
     stage: bool = false,
+    /// Committed on the branch before the merge (a marker file).
+    tracked: []const []const u8 = &.{},
+    /// A tree-relative path that the cleanup deleted although the tree is held.
+    gone: []const u8 = "",
 };
 
 fn data_put(io: Io, root: Io.Dir, files: []const []const u8) !void {
@@ -1282,21 +1292,23 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
         "worktree", "add", "-q", "-b", "worker", tree, "HEAD",
     })) == .succeeded);
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/info/exclude", .data = case.exclude });
-    try testing.expect((try git(io, memory, tree, &(who ++
-        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
-    try testing.expect((try git(io, memory, repo, &.{ "merge", "--ff-only", "-q", "worker" })) ==
-        .succeeded);
     var tree_dir = try tmp.dir.openDir(io, "tree", .{});
     defer tree_dir.close(io);
     var repo_dir = try tmp.dir.openDir(io, "repo", .{});
     defer repo_dir.close(io);
+    try data_put(io, tree_dir, case.tracked);
+    try testing.expect((try git(io, memory, tree, &.{ "add", "-A" })) == .succeeded);
+    try testing.expect((try git(io, memory, tree, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
+    try testing.expect((try git(io, memory, repo, &.{ "merge", "--ff-only", "-q", "worker" })) ==
+        .succeeded);
     try data_put(io, tree_dir, case.files);
     try data_put(io, repo_dir, case.main);
     if (case.stage)
         try testing.expect((try git(io, memory, tree, &.{ "add", "-A" })) == .succeeded);
 
     var held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined;
-    const facts = try facts_of(io, memory, repo, tree, "worker", "", &held_buffer);
+    const facts = try facts_of(io, memory, repo, tree, "worker", "", &held_buffer, true);
     const run: Run = .{
         .state = .done,
         .wt_path = tree,
@@ -1317,6 +1329,8 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
         try testing.expectEqual(Cleanup.waiting, step.cleanup);
         _ = try tree_dir.statFile(io, case.held, .{});
         try testing.expect(std.mem.find(u8, step.why, case.held) != null);
+        if (case.gone.len != 0)
+            try testing.expectError(error.FileNotFound, tree_dir.statFile(io, case.gone, .{}));
     }
 }
 
@@ -1434,4 +1448,42 @@ test "workers cleanup: an unknown ignored file holds a merged tree with the refe
         .dirty = true,
         .held = "data/sub/f",
     }, &why_buffer).why);
+}
+
+const ZIG_OUTPUTS = [_][]const u8{
+    ".zig-cache/h/abc.txt",    "manifest",
+    "zig-out/bin/notes.txt",   "text",
+    "zig-pkg/p/build.zig.zon", ".{}",
+};
+const ZIG_EXCLUDE = ".zig-cache/\nzig-out/\nzig-pkg/\n";
+
+// user decision: docs/resource-strategy.md 4.1-4.2
+// (lesson resource-strategy-approved-disk-guard-and-build-slots-wait-f)
+test "workers cleanup: the regenerable folders of a merged tree go with a marker at the root" {
+    const io = testing.io;
+    const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
+    defer testing.allocator.free(memory);
+    const cases = [_]DataCase{
+        .{
+            .name = "zig-marker",
+            .tracked = &.{ "build.zig", "// build" },
+            .files = &ZIG_OUTPUTS,
+            .exclude = ZIG_EXCLUDE,
+        },
+        .{
+            .name = "zig-no-marker",
+            .files = &ZIG_OUTPUTS,
+            .exclude = ZIG_EXCLUDE,
+            .held = ".zig-cache/h/abc.txt",
+        },
+        .{
+            .name = "zig-marker-unknown",
+            .tracked = &.{ "build.zig", "// build" },
+            .files = &(ZIG_OUTPUTS ++ [_][]const u8{ "notes/todo.txt", "user notes" }),
+            .exclude = ZIG_EXCLUDE ++ "notes/\n",
+            .held = "notes/todo.txt",
+            .gone = ".zig-cache",
+        },
+    };
+    for (cases) |case| try data_case(io, memory, case);
 }

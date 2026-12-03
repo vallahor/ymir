@@ -3,6 +3,10 @@
 //! output (nor an exact copy of the main checkout's file) are work, and they hold it.
 //! The rule and the recognition of build outputs follow the Odin worker host at a0301b53d
 //! (src/worker_host/cleanup_artifacts.odin:10-13, 46-61, 82-210), which this server must match.
+//!
+//! Before that check, the regenerable folders of a merged tree are deleted (`REGENERABLE`):
+//! user decision docs/resource-strategy.md 4.1-4.2 (lesson resource-strategy-approved-disk-
+//! guard-and-build-slots-wait-f), a difference from the reference that the user approved.
 
 const std = @import("std");
 const Io = std.Io;
@@ -334,6 +338,79 @@ pub fn build_output(io: Io, path: []const u8) Error!bool {
         },
         else => return false,
     }
+}
+
+/// A marker file at the tree root and the folders it makes regenerable: deleting one loses
+/// only time. `zig-pkg` holds content-hashed packages that `zig build --fetch` gets again.
+pub const Regenerable = struct {
+    marker: []const u8,
+    dirs: []const []const u8,
+};
+
+const PYTHON_DIRS = [_][]const u8{ ".venv", "__pycache__", ".pytest_cache" };
+
+/// The defaults of docs/resource-strategy.md 4.1. A folder counts only when its marker file
+/// is at the tree root.
+pub const REGENERABLE = [_]Regenerable{
+    .{ .marker = "build.zig", .dirs = &.{ ".zig-cache", "zig-out", "zig-pkg" } },
+    .{ .marker = "Cargo.toml", .dirs = &.{"target"} },
+    .{ .marker = "package.json", .dirs = &.{ "node_modules", "dist", ".next" } },
+    .{ .marker = "pyproject.toml", .dirs = &PYTHON_DIRS },
+    .{ .marker = "requirements.txt", .dirs = &PYTHON_DIRS },
+    .{ .marker = "CMakeLists.txt", .dirs = &.{"build"} },
+};
+
+/// The folder `name` at the root of `tree` is regenerable: its marker file is a regular file
+/// at the tree root.
+pub fn regenerable(io: Io, tree: []const u8, name: []const u8) Error!bool {
+    for (REGENERABLE) |entry| {
+        for (entry.dirs) |dir| {
+            if (!eql(u8, dir, name)) continue;
+            var path_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
+            const marker = std.mem.print(&path_buffer, "{s}/{s}", .{ tree, entry.marker }) catch
+                continue;
+            const stat = try lstat(io, marker) orelse continue;
+            if (stat.kind == .file) return true;
+        }
+    }
+    return false;
+}
+
+/// Deletes the regenerable folders at the root of `tree` that git ignores whole (a folder
+/// with tracked or untracked files in it is not one entry, so it stays). A folder that
+/// cannot be deleted stays, and the check that follows holds the tree with its paths.
+/// Runs on a pool thread: a deletion can take minutes. Null: git status failed.
+pub fn delete_regenerable(io: Io, memory: []u8, tree: []const u8) Error!?u32 {
+    const result = retained.git(io, memory, tree, &.{
+        "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching",
+    }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    const status = switch (result) {
+        .succeeded => |bytes| bytes,
+        .failed => return null,
+    };
+    var deleted: u32 = 0;
+    // The output is at most OUTPUT_BYTES_MAX bytes: the loop ends at its last record.
+    var entries = std.mem.splitScalar(u8, status, 0);
+    while (entries.next()) |entry| {
+        const folder = std.mem.cutPrefix(u8, entry, "!! ") orelse continue;
+        const name = std.mem.cutSuffix(u8, folder, "/") orelse continue;
+        if (name.len == 0 or std.mem.findScalar(u8, name, '/') != null) continue;
+        if (!try regenerable(io, tree, name)) continue;
+        var path_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
+        const path = std.mem.print(&path_buffer, "{s}/{s}", .{ tree, name }) catch continue;
+        // A link is not followed: only a real folder of the tree goes.
+        const stat = try lstat(io, path) orelse continue;
+        if (stat.kind != .directory) continue;
+        Io.Dir.cwd().deleteTree(io, path) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        deleted += 1;
+    }
+    return deleted;
 }
 
 const testing = std.testing;
