@@ -594,55 +594,42 @@ pub const Window = struct {
             (window.schema_page == .providers and palette.providers.has_focused_field(ctx.focus));
         if (sizes.narrow) {
             // A fixed height: the body is the one box that Clay compresses, to the exact pixel.
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .{ .fixed = sizes.search },
-                .padding_x = .sm,
-                .padding_y = .xs,
-                .fill = .surface,
-            });
+            var search_tree = elements.open(ctx);
+            const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
+                .h(.{ .fixed = sizes.search }).px(.sm).py(.xs).bg(.surface));
             try window.search_field(ctx, palette, sizes, page_input_focused);
-            ymui.row_end(ctx);
+            search_row.end(ctx);
         }
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-        defer ymui.row_end(ctx);
+        var body_tree = elements.open(ctx);
+        const body = try body_tree.begin_free(ctx, div().at(@src()).w(.grow).h(.grow));
+        defer body.end(ctx);
         const searching = window.len > 0;
         var clipped: ?u32 = null;
         // The reference's nav padding: the pages are inset cards, their icons inside them. The
         // terminal keeps a cell around the search field instead.
         const pixel = ctx.metrics.unit == .pixel;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "settings_nav",
-            .width = .{ .fixed = sizes.rail },
-            .height = .grow,
-            .fill = .surface,
-            .clip_x = true,
-            .clip_y = true,
-            .padding_x = if (pixel) .md else .none,
-            .padding_top = if (pixel) .md else .none,
-            .padding_bottom = if (pixel) .md else .none,
-        });
+        var nav_tree = elements.open(ctx);
+        const nav = try nav_tree.begin_free(ctx, div().at(@src()).flex_col().tag("settings_nav")
+            .w(.{ .fixed = sizes.rail }).h(.grow).bg(.surface).overflow_hidden()
+            .px(if (pixel) .md else .none).pt(if (pixel) .md else .none)
+            .pb(if (pixel) .md else .none));
         if (!sizes.narrow) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .padding_x = if (pixel) .none else .sm,
-                .padding_top = if (pixel) .none else .sm,
-                .padding_bottom = if (pixel) .toolbar_pad else .sm,
-            });
+            var search_tree = elements.open(ctx);
+            const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
+                .px(if (pixel) .none else .sm).pt(if (pixel) .none else .sm)
+                .pb(if (pixel) .toolbar_pad else .sm));
             try window.search_field(ctx, palette, sizes, page_input_focused);
-            ymui.row_end(ctx);
+            search_row.end(ctx);
         }
         if (searching and !sizes.narrow) {
             const inner = if (pixel) sizes.rail - 2 * ctx.metrics.gap(.md) else sizes.rail;
             clipped = try window.results(ctx, palette, sizes, inner);
         } else try window.pages(ctx, sizes);
-        ymui.column_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "settings_content",
-            .width = .grow,
-            .height = .grow,
-        });
-        defer ymui.column_end(ctx);
+        nav.end(ctx);
+        var content_tree = elements.open(ctx);
+        const reading = try content_tree.begin_free(ctx, div().at(@src()).flex_col()
+            .tag("settings_content").w(.grow).h(.grow));
+        defer reading.end(ctx);
         // A clipped hit discloses its full label in the reading area, without another popup.
         if (clipped) |at| try disclosure(ctx, palette, at);
         if (searching and sizes.narrow) {
