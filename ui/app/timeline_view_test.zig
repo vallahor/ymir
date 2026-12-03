@@ -461,6 +461,8 @@ const MarkdownFrame = struct {
     images: ImagePipeline = .empty,
     show_images: bool = false,
     images_folded: bool = false,
+    paths: ?*@import("PathCache.zig") = null,
+    session: ?[]const u8 = null,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -529,6 +531,8 @@ const MarkdownFrame = struct {
             .tz_offset_s = f.tz_offset_s,
             .images = if (f.show_images) &f.images else null,
             .images_folded = f.images_folded,
+            .paths = f.paths,
+            .session = f.session,
         });
     }
 
@@ -2621,6 +2625,57 @@ test "markdown web link: a path chip opens only the matching Changes section" {
     try testing.expect(f.changes.files[0].open);
     try testing.expect(!f.changes.files[1].open);
     try testing.expect(f.view.take_web_url() == null);
+}
+
+/// The drawn frame after the server answers: `src/main.zig` exists, `a/b.zig` does not, and
+/// the other asked paths get no answer.
+fn file_chip_output(f: *MarkdownFrame, paths: *@import("PathCache.zig")) ![]const u8 {
+    f.paths = paths;
+    f.session = "s";
+    _ = try f.record();
+    _ = try paths.take_batch(f.arena.allocator());
+    try paths.receive(gpa, &.{
+        .{ .path = "src/main.zig", .exists = true, .abs = "/p/src/main.zig" },
+        .{ .path = "a/b.zig", .exists = false },
+    });
+    return f.record();
+}
+
+// reference: src/gui/app_markdown.odin:809 (a code span is a file chip only when
+// md.looks_like_path holds and md_exists finds the file)
+test "markdown: `+/-` is inline code, not a file chip" {
+    var paths: @import("PathCache.zig") = .{};
+    defer paths.deinit(gpa);
+    var f = try MarkdownFrame.init("a `+/-` b");
+    defer f.deinit();
+    const output = try file_chip_output(&f, &paths);
+    try testing.expect(std.mem.find(u8, output, "\"+/-\"") != null);
+}
+
+// reference: src/gui/app_markdown.odin:809 (md_exists finds no file: inline code)
+test "markdown: a path that does not exist is inline code, not a file chip" {
+    var paths: @import("PathCache.zig") = .{};
+    defer paths.deinit(gpa);
+    var f = try MarkdownFrame.init("`a/b.zig`\n\n| x |\n|---|\n| `c/d.zig` |");
+    defer f.deinit();
+    const output = try file_chip_output(&f, &paths);
+    try testing.expect(std.mem.find(u8, output, "\"a/b.zig\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"b.zig\"") == null);
+    // A table cell takes the same check.
+    try testing.expect(std.mem.find(u8, output, "\"c/d.zig\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"d.zig\"") == null);
+}
+
+// reference: src/gui/app_markdown.odin:809 (md_exists finds the file: a file chip)
+test "markdown: a path of an existing file is a file chip" {
+    var paths: @import("PathCache.zig") = .{};
+    defer paths.deinit(gpa);
+    var f = try MarkdownFrame.init("`src/main.zig`");
+    defer f.deinit();
+    const output = try file_chip_output(&f, &paths);
+    // The chip shows the base name.
+    try testing.expect(std.mem.find(u8, output, "\"main.zig\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"src/main.zig\"") == null);
 }
 
 test "markdown web link: blocked targets and image labels stay inert" {
