@@ -7666,7 +7666,11 @@ fn draw_card(
             _ = try ymui.label(ctx, @src(), title, .{ .color = .strong, .wrap = .none });
             try kit.Gap.put_w(ctx, @src(), if (pixels) 8 * scale else 1);
             const gap = if (pixels) 6 * scale else 1;
-            try ymui.components.DiffStat.draw(ctx, card.add, card.del, gap);
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, kit.DiffStat.new(card.add, card.del, gap));
+            }
             ymui.element.box_end(ctx);
             if (fold.fired()) {
                 try view.toggle_card(gpa, row, card.turn, turn_card.BODY, open);
@@ -7717,7 +7721,11 @@ fn draw_card(
             .wrap = .none,
         });
         try ymui.spacer(ctx, @src(), .none);
-        try ymui.components.DiffStat.draw(ctx, node.add, node.del, if (pixels) 6 * scale else 1);
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1));
+        }
         try kit.Gap.put_w(ctx, @src(), if (pixels) 16 * scale else 1);
         ymui.element.box_end(ctx);
         if (hit.fired()) {

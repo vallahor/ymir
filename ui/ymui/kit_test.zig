@@ -291,7 +291,9 @@ const LaneScreen = struct {
 
     pub fn run(screen: *LaneScreen, ctx: *Context) Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .tag = "lane_row", .height = .{ .fixed = 30 } });
-        screen.lane = try IconTile.put_lane(ctx, @src(), .brain, .accent);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        screen.lane = try tree.lower_id(ctx, IconTile.lane(.brain).text_color(.accent).at(@src()));
         _ = try element.label(ctx, @src(), "Thought", .{});
         element.box_end(ctx);
     }
