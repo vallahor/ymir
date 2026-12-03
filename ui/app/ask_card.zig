@@ -1193,9 +1193,11 @@ pub const AskCard = struct {
     ) Error!void {
         const gap = ctx.text_size(.small, "x").width;
         const chip_max = chip_width_max(ctx, CHIP_POINTS_MAX);
-        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "ask_refs", .gap = .xs });
-        _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs, .align_y = .center });
+        var refs_tree = elements.open(ctx);
+        const refs = try refs_tree.begin_free(ctx, div().at(@src()).tag("ask_refs").flex_col()
+            .gap(.xs));
         var line: u32 = 0;
+        var row = try chip_row(ctx, line);
         var x: f32 = 0;
         for (q.refs, 0..) |ref, index| {
             var label_bytes: [LABEL_BYTES_MAX]u8 = undefined;
@@ -1203,13 +1205,9 @@ pub const AskCard = struct {
             const chip = try card.chip_of(sources, ref, &label_bytes, &tip_bytes);
             const chip_width = @min(chip_width_of(ctx, chip.label), chip_max, width);
             if (x > 0 and x + chip_width > width) {
-                ymui.row_end(ctx);
+                row.end(ctx);
                 line += 1;
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = line },
-                    .gap = .xs,
-                    .align_y = .center,
-                });
+                row = try chip_row(ctx, line);
                 x = 0;
             }
             try draw_chip(ctx, chip, @intCast(index), chip_max, sources);
@@ -1217,40 +1215,26 @@ pub const AskCard = struct {
         }
         const related_width = chip_width_of(ctx, TEXT_RELATED);
         if (x > 0 and x + related_width > width) {
-            ymui.row_end(ctx);
+            row.end(ctx);
             line += 1;
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = line },
-                .gap = .xs,
-                .align_y = .center,
-            });
+            row = try chip_row(ctx, line);
         }
         const open = card.related_open and card.related_for == card.cur;
-        const button = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_related",
-            // reference: src/gui/app_ask_refs.odin:229 and 239-240: 6 px, the 14 px icon,
-            // 5 px, the label, 8 px.
-            .padding_left = .toolbar_pad,
-            .padding_right = .md,
-            .padding_y = .xs,
-            .gap = .picker_tail,
-            .align_y = .center,
-            .fill = if (open) .raised else .none,
-            .radius = .inner,
-        });
         // A label with an icon draws only the icon, so the word is a label of its own.
         const ink: ymui.command.ColorToken = if (open) .strong else .muted;
+        var button_tree = elements.open(ctx);
         // The icon's text is what a terminal draws in its place.
-        _ = try ymui.label(ctx, @src(), "⌕", .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-            .icon = .search,
-            .icon_size = .medium,
-        });
-        const word: ymui.element.LabelOptions = .{ .role = .small, .color = ink, .wrap = .none };
-        _ = try ymui.label(ctx, @src(), TEXT_RELATED, word);
-        ymui.row_end(ctx);
+        const search = elements.text("⌕").text_role(.small).text_color(.muted)
+            .whitespace_nowrap().icon(.search).icon_size(.medium);
+        const word = elements.text(TEXT_RELATED).text_role(.small).text_color(ink)
+            .whitespace_nowrap();
+        const button = try ctx.make_id(@src(), .none);
+        // reference: src/gui/app_ask_refs.odin:229 and 239-240: 6 px, the 14 px icon,
+        // 5 px, the label, 8 px.
+        try button_tree.lower(ctx, div().with_id(button).tag("ask_related").pl(.toolbar_pad)
+            .pr(.md).py(.xs).gap(.picker_tail).items_center().bg(if (open) .raised else .none)
+            .rounded(.inner).child(search).child(word));
+        button_tree.close();
         try ymui.Tooltip.new(button).text(TEXT_RELATED_TIP).side(.above).show(ctx);
         if (ctx.target_of(button)) |target| {
             if (ymui.element.clicked(ctx, @src(), target)) {
@@ -1262,8 +1246,14 @@ pub const AskCard = struct {
                 }
             }
         }
-        ymui.row_end(ctx);
-        ymui.column_end(ctx);
+        row.end(ctx);
+        refs.end(ctx);
+    }
+
+    /// One row of the flowed ref chips; `line` keys it among the rows of the refs column.
+    fn chip_row(ctx: *Context, line: u32) Error!elements.Tree {
+        var tree = elements.open(ctx);
+        return tree.begin_free(ctx, div().key(line).gap(.xs).items_center());
     }
 
     /// Looks for the question's words, what the model says it knows and the choices.
