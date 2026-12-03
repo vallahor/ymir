@@ -663,5 +663,8 @@ test "timeline selection: a cite of Markdown quotes the drawn text, not its mark
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try t.expect(try sel.write_cite_body(&timeline, &w));
-    try t.expectEqualStrings("> Plugin openai-codex (CXP) carrega.\n>\n> Provider: dá\n\n", w.buffered());
+    try t.expectEqualStrings(
+        "> Plugin openai-codex (CXP) carrega.\n>\n> Provider: dá\n\n",
+        w.buffered(),
+    );
 }
