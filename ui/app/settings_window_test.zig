@@ -1862,6 +1862,14 @@ test "settings nav: page order, labels and group headings match the reference" {
     try testing.expect(index.Page.storage.group() != index.Page.advanced.group());
 }
 
+// reference: src/gui/app_sidebar_detail.odin:85-86 (THEME.add is the add ink, THEME.del the
+// remove ink): the role dots take the ink tokens, not the diff fills.
+test "settings workers: reviewer and planner dots use ink tokens, not diff fills" {
+    const WorkerProfiles = @import("WorkerProfiles.zig");
+    try testing.expectEqual(ymui.command.ColorToken.danger, WorkerProfiles.role_color(.reviewer));
+    try testing.expectEqual(ymui.command.ColorToken.success, WorkerProfiles.role_color(.planner));
+}
+
 // reference: src/gui/app_settings_workers.odin:61 (role_color, model_short, pill_name,
 // quota/cleanup labels, cell_bounds, collect_providers, account_anchor, curve_points).
 test "settings workers: role color, model_short, pill_name, labels, map providers, and curves" {
