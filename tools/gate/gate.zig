@@ -84,6 +84,46 @@ pub fn write_step_line(w: *Io.Writer, step: Step, end: StepEnd) Io.Writer.Error!
 
 pub const Pin = enum { ok, mismatch, unreadable };
 
+/// The summary line when parity cannot run, null when every pin matches. A file that cannot
+/// be read is a missing reference, not a hash difference.
+pub fn parity_block(pins: []const Pin) ?[]const u8 {
+    var mismatch = false;
+    for (pins) |pin| switch (pin) {
+        .ok => {},
+        .mismatch => mismatch = true,
+        .unreadable => return "parity not run: reference missing\n",
+    };
+    return if (mismatch) "parity not run: pin mismatch\n" else null;
+}
+
+/// The main checkout of a repository whose git common folder is common_dir. A lane worktree
+/// shares the common folder of the main checkout: the checkout is its parent. A shared clone
+/// (the gate's own, or main's integration clone) has its own common folder, and the first line
+/// of its objects/info/alternates names CHECKOUT/.git/objects: the checkout is two folders up.
+pub fn main_checkout(common_dir: []const u8, alternates: ?[]const u8) []const u8 {
+    if (alternates) |text| {
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        if (lines.next()) |objects| {
+            const git_dir = common.dir_name(objects);
+            const is_git = std.mem.eql(u8, std.fs.path.basename(git_dir), ".git");
+            if (std.fs.path.isAbsolute(objects) and is_git) return common.dir_name(git_dir);
+        }
+    }
+    return common.dir_name(common_dir);
+}
+
+/// The reference ymir-server: the option, or the default; a relative path is under the main
+/// checkout, where the reference binaries are.
+pub fn resolve_reference(
+    arena: Allocator,
+    checkout: []const u8,
+    option: []const u8,
+) error{OutOfMemory}![]const u8 {
+    if (option.len == 0) return common.join(arena, &.{ checkout, REFERENCE_DEFAULT });
+    if (std.fs.path.isAbsolute(option)) return option;
+    return common.join(arena, &.{ checkout, option });
+}
+
 /// Compares the SHA-256 of the file at path with expected (lowercase hex).
 pub fn check_pin(io: Io, dir: Io.Dir, path: []const u8, expected: *const [64]u8) Pin {
     const file = dir.openFile(io, path, .{}) catch return .unreadable;
@@ -258,11 +298,12 @@ fn gate(
     const common_dir = try git_text(arena, io, output, &.{
         "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir",
     });
-    const main_checkout = common.dir_name(common_dir);
-    const reference = if (options.reference.len > 0)
-        options.reference
-    else
-        try common.join(arena, &.{ main_checkout, REFERENCE_DEFAULT });
+    const alternates = try common.read_or_null(arena, io, cwd, try common.join(
+        arena,
+        &.{ common_dir, "objects", "info", "alternates" },
+    ));
+    const checkout = main_checkout(common_dir, alternates);
+    const reference = try resolve_reference(arena, checkout, options.reference);
     const cache = try common.user_cache_dir(arena, environ) orelse
         return fatal(output, "no user cache folder: set HOME (LOCALAPPDATA on Windows)", .{});
     const fff = if (options.fff.len > 0)
@@ -409,20 +450,20 @@ fn gate_in_root(
         .{ reference, PIN_SERVER },
         .{ fake_provider, PIN_FAKE_PROVIDER },
     };
-    var pins_ok = true;
-    for (pins) |pin| {
-        const result = check_pin(io, cwd, pin[0], pin[1]);
-        if (result != .ok) pins_ok = false;
-        try write_pin_line(e, pin[0], result);
+    var pin_results: [pins.len]Pin = undefined;
+    for (pins, &pin_results) |pin, *result| {
+        result.* = check_pin(io, cwd, pin[0], pin[1]);
+        try write_pin_line(e, pin[0], result.*);
     }
+    const parity_blocked = parity_block(&pin_results);
     try write_file(output, io, try common.join(arena, &.{ out, "env.txt" }), env_text.written());
 
     var failed = false;
     const jobs = try arena.print("-j{d}", .{options.jobs});
     for (std.enums.values(Step)) |step| {
         if (!options.steps.contains(step)) continue;
-        if (step == .parity and !pins_ok) {
-            try summary.writeAll("parity not run: pin mismatch\n");
+        if (step == .parity and parity_blocked != null) {
+            try summary.writeAll(parity_blocked.?);
             try summary.flush();
             failed = true;
             continue;
@@ -571,6 +612,52 @@ test "gate: the pin check compares the SHA-256 of the file" {
             "ref/missing: FAILED open or read\n",
         w.buffered(),
     );
+}
+
+// no reference test: tools/gate is Zig-only
+// (git grep gate a0301b53d -- tools finds no gate program)
+test "gate: parity waits on the pins; a missing reference is not a pin mismatch" {
+    try std.testing.expectEqual(null, parity_block(&.{ .ok, .ok }));
+    try std.testing.expectEqualStrings(
+        "parity not run: pin mismatch\n",
+        parity_block(&.{ .ok, .mismatch }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "parity not run: reference missing\n",
+        parity_block(&.{ .unreadable, .ok }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "parity not run: reference missing\n",
+        parity_block(&.{ .mismatch, .unreadable }).?,
+    );
+}
+
+// no reference test: tools/gate is Zig-only
+// (git grep gate a0301b53d -- tools finds no gate program)
+test "gate: the reference path is under the main checkout of a worktree or a shared clone" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A lane worktree: the common folder is the main checkout's .git.
+    try std.testing.expectEqualStrings("/m", main_checkout("/m/.git", null));
+    // A shared clone: its alternates name the main checkout's objects.
+    try std.testing.expectEqualStrings(
+        "/m",
+        main_checkout("/c/int/.git", "/m/.git/objects\n"),
+    );
+    // Alternates that do not name a checkout's .git keep the clone.
+    try std.testing.expectEqualStrings(
+        "/c/int",
+        main_checkout("/c/int/.git", "/b/repo.git/objects\n"),
+    );
+    try std.testing.expectEqualStrings("/c/int", main_checkout("/c/int/.git", "objects\n"));
+    try std.testing.expectEqualStrings(
+        "/m/" ++ REFERENCE_DEFAULT,
+        try resolve_reference(arena, "/m", ""),
+    );
+    try std.testing.expectEqualStrings("/r/bin", try resolve_reference(arena, "/m", "/r/bin"));
+    try std.testing.expectEqualStrings("/m/r/bin", try resolve_reference(arena, "/m", "r/bin"));
 }
 
 test "gate: the zig cache folder comes from the ZON of zig env" {
