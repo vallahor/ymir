@@ -162,28 +162,23 @@ fn same(saved: []const []const u8, tabs: []const Tab) bool {
 
 /// Draw the center strip at the same height as the other split.
 pub fn draw(ctx: *ymui.context.Context, sizes: Sizes) ymui.context.Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "center_tabs",
-        .width = .grow,
-        .height = .{ .fixed = sizes.strip },
-        .fill = .tab_bar,
-        .align_y = .center,
-        .gap = .sm,
-    });
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "main_tab",
-        .height = .{ .fixed = sizes.tab_height },
-        .fill = .tab_active,
-        .radius = .round,
-        .align_y = .center,
-    });
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = sizes.tab_pad } });
-    ymui.box_end(ctx);
-    _ = try ymui.label(ctx, @src(), "Main", .{ .role = .small, .wrap = .none });
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = sizes.tab_pad } });
-    ymui.box_end(ctx);
-    ymui.row_end(ctx);
-    const icon: ymui.command.Icon = .plus;
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .muted });
-    ymui.row_end(ctx);
+    var strip = sizes;
+    try ymui.elements.mount(ctx, Sizes, &strip, render);
+}
+
+fn render(
+    sizes: *Sizes,
+    _: *ymui.elements.Window,
+    _: *ymui.elements.Cx(Sizes),
+) ymui.elements.Element {
+    const div = ymui.elements.div;
+    const pad: ymui.elements.Sizing = .{ .fixed = sizes.tab_pad };
+    return div().tag("center_tabs").flex_row().w(.grow).h(.{ .fixed = sizes.strip }).bg(.tab_bar)
+        .items_center().gap(.sm)
+        .child(div().tag("main_tab").flex_row().h(.{ .fixed = sizes.tab_height }).bg(.tab_active)
+            .rounded(.round).items_center()
+            .child(div().w(pad))
+            .child(ymui.elements.text("Main").text_role(.small).whitespace_nowrap())
+            .child(div().w(pad)))
+        .child(ymui.components.Icon.new(.plus).icon_size(.normal).text_color(.muted));
 }
