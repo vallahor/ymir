@@ -196,6 +196,7 @@ later `initialize` replies.
 | `x-ymir/sessions/open` | drive | host | `op` (`get` or `set`), `sessions` | `{sessions}` |
 | `x-ymir/host/summary` | view | host | `project` or `root` | `{active_workers, cleanup_workers, dirty_worktrees, caches, reclaimable_bytes}` |
 | `x-ymir/workers/cleanup` | admin | host | `action` (`plan`, `keep`, `retry`, `discard`), `runs`, `project` or `root` | `{ended, failed, plan}` |
+| `x-ymir/workers/limits` | admin | host | `global`, `session`, `missing` | `{}` |
 | `x-ymir/worktree/create` | admin | host | `branch`, `project` or `root` | `{path, branch, created_branch}` |
 | `x-ymir/pty/open` | drive | unsupported | `session`, `cols`, `rows`, `command` | `{pty}` |
 | `x-ymir/pty/write` | drive | unsupported | `session`, `pty`, `base64` | `{}` |
@@ -291,6 +292,9 @@ Notes on the served methods:
   `branch`, `why`, `needs_you`), cache summaries (`path`, `kind`, `bytes`) and `reclaimable_bytes`.
 - `x-ymir/workers/cleanup` previews (`action: "plan"`) or runs (`keep`, `retry`, `discard`) worktree cleanup for
   selected `runs` (or all matching runs in the project).
+- `x-ymir/workers/limits` sets the runs at once of Settings > Workers (`global`: every tree, `session`: one main
+  session's tree; 1 to 64) in every open project and in each project that opens later. With `missing: true` it
+  writes only to projects that have no limits yet.
 - `x-ymir/worktree/create` creates a sibling Git worktree for `branch` in a trusted project (`{path, branch,
   created_branch}`).
 - `session/fork` writes the new session off the host loop (a copy of session.db). It replies `{session}`. A `title`

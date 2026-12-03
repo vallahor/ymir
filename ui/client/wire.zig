@@ -165,6 +165,7 @@ pub const Method = enum {
     @"x-ymir/sessions/open",
     @"x-ymir/host/summary",
     @"x-ymir/workers/cleanup",
+    @"x-ymir/workers/limits",
     @"x-ymir/worktree/create",
 };
 
@@ -1244,6 +1245,14 @@ pub const XWorkerCleanupParams = struct {
     root: ?[]const u8 = null,
 };
 
+/// Settings > Workers: runs at once over every tree and in one main session's tree.
+/// `missing`: write only where a project has no limits yet.
+pub const XWorkerLimitsParams = struct {
+    global: u32,
+    session: u32,
+    missing: bool = false,
+};
+
 pub const XWorkerCleanupPlanItem = struct {
     run_id: []const u8,
     path: []const u8,
@@ -1533,6 +1542,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/sessions/open" => XOpenSessionsParams,
         .@"x-ymir/host/summary" => XHostSummaryParams,
         .@"x-ymir/workers/cleanup" => XWorkerCleanupParams,
+        .@"x-ymir/workers/limits" => XWorkerLimitsParams,
         .@"x-ymir/worktree/create" => XWorktreeCreateParams,
     };
 }
@@ -1600,6 +1610,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/sessions/open" => XOpenSessionsResult,
         .@"x-ymir/host/summary" => XHostSummaryResult,
         .@"x-ymir/workers/cleanup" => XWorkerCleanupResult,
+        .@"x-ymir/workers/limits" => Empty,
         .@"x-ymir/worktree/create" => XWorktreeCreateResult,
     };
 }

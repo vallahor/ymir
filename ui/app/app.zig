@@ -319,6 +319,9 @@ pub const App = struct {
     /// At most this many workers run at once: the note of a queued worker names it.
     workers_max: i32 = @as(@import("state.zig").Settings, .{}).workers_max,
     workers_max_session: i32 = @as(@import("state.zig").Settings, .{}).workers_max_session,
+    /// `workers_max` and `workers_max_session` as the link last sent them to the host
+    /// (`x-ymir/workers/limits`); `started`: sent once on this link.
+    limits_sync: struct { global: i32 = 0, session: i32 = 0, started: bool = false } = .{},
     workers_extra: i32 = @as(@import("state.zig").Settings, .{}).workers_extra,
     worker_quota_confirm: i32 = @as(@import("state.zig").Settings, .{}).worker_quota_confirm,
     quit_workers: @import("state.zig").QuitWorkers = .ask,

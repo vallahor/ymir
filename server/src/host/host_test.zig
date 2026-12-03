@@ -4937,6 +4937,33 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
         try testing.expectEqual(@as(usize, 1), kept.ended.len);
     }
 
+    // 5b. x-ymir/workers/limits: two windows, as src/agent/workers_test.odin:489. A first
+    // send writes only where no limits are yet; the last change wins.
+    {
+        const limits_module = @import("../workers/limits.zig");
+        const project_db_path = try paths.project_file(arena, .native, root, .project_db);
+        const pdb_z = try arena.dupeSentinel(u8, project_db_path, 0);
+        const sends = [_]struct { []const u8, limits_module.Limits }{
+            .{ "{\"global\":4,\"session\":4,\"missing\":true}", .{ .global = 4, .session = 4 } },
+            .{ "{\"global\":2,\"session\":2,\"missing\":true}", .{ .global = 4, .session = 4 } },
+            .{ "{\"global\":8,\"session\":4}", .{ .global = 8, .session = 4 } },
+            .{ "{\"global\":3,\"session\":2}", .{ .global = 3, .session = 2 } },
+        };
+        for (sends, 0..) |send, i| {
+            _ = try result_of(try send_request(
+                &client,
+                &buffer,
+                @intCast(100 + i),
+                "x-ymir/workers/limits",
+                send[0],
+            ));
+            var refusal: store.Refusal = undefined;
+            var pdb = try store.open(.project, pdb_z, .read_write, &refusal);
+            defer pdb.close();
+            try testing.expectEqual(send[1], try limits_module.read(pdb, arena));
+        }
+    }
+
     // 6. x-ymir/worktree/create refuses untrusted repos, and succeeds once trusted.
     {
         const denied = try send_request(

@@ -18,6 +18,7 @@ const run_module = @import("run.zig");
 const actor_module = @import("actor.zig");
 const db_module = @import("db.zig");
 const limit_module = @import("limit.zig");
+const limits_module = @import("limits.zig");
 const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
@@ -59,6 +60,8 @@ usage_arena: std.heap.ArenaAllocator,
 usage_arena_busy: bool = false,
 /// The wall time of the next adoption check (`ADOPT_CHECK_MS`).
 adopt_at_ms: i64 = 0,
+/// The user's limits were read from project.db once (`limits_step`).
+limits_loaded: bool = false,
 
 /// Starts and ends runner processes.
 pub const Runners = struct {
@@ -569,6 +572,7 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
             }
         }
     }
+    if (msg == .tick or !scheduler.limits_loaded) scheduler.limits_step();
     if (msg == .tick) {
         scheduler.save_unsaved(.due);
         scheduler.adopt_due();
@@ -859,9 +863,25 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
 /// Admits `run` and stops at the first failed effect: a start whose row was not written
 /// gets no runner, and `start` ends it.
 fn admit(scheduler: *Scheduler, run: Run) Error!void {
+    scheduler.limits_step();
     var effects: Effects = .{};
     try scheduler.actor.receive(.{ .admit = run }, scheduler.clock.wall_ms(), &effects);
     for (effects.slice()) |effect| try scheduler.run_effect(effect, null);
+}
+
+/// Reads the user's limits (kv `limits`: Settings > Workers) before the slots are filled, so
+/// a change holds at the next tick without a restart. A read that fails keeps the limits that
+/// held.
+fn limits_step(scheduler: *Scheduler) void {
+    var buffer: [1024]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const value = limits_module.read(scheduler.db, fixed.allocator()) catch |err| {
+        std.log.warn("workers: the limits were not read: {t}", .{err});
+        return;
+    };
+    scheduler.actor.config.slots_max = value.global;
+    scheduler.actor.config.session_slots_max = value.session;
+    scheduler.limits_loaded = true;
 }
 
 /// Sends the run's update when what it shows changed since the last one.
@@ -2317,6 +2337,51 @@ test "workers scheduler: a stalled run's parent gets one urgent mail" {
 }
 
 // reference: src/agent_core/workers_test.odin:782
+// reference: src/worker_host/limits_test.odin:40 (test_limits_global)
+test "workers scheduler limits: the global limit counts every tree; a change holds at once" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    try limits_module.write(rig.t.db, .{ .global = 2, .session = 4 });
+    const a1 = try s.start(try new_run("yw_a1", "sup:a", false));
+    const a2 = try s.start(try new_run("yw_a2", "sup:a", false));
+    const b1 = try s.start(try new_run("yw_b1", "sup:b", false));
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.running, s.actor.get(a1).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(a2).state);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(b1).state);
+    try testing.expectEqual(run_module.Held.global, s.actor.get(b1).held);
+    try testing.expectEqual(@as(u32, 2), s.actor.get(b1).held_max);
+    // A change holds without a restart.
+    try limits_module.write(rig.t.db, .{ .global = 3, .session = 4 });
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.running, s.actor.get(b1).state);
+    try testing.expectEqual(@as(u32, 0), s.actor.get(b1).held_max);
+}
+
+// reference: src/worker_host/limits_test.odin:62 (test_limits_session)
+test "workers scheduler limits: the session limit counts one tree; another session still starts" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    try limits_module.write(rig.t.db, .{ .global = 4, .session = 2 });
+    const a1 = try s.start(try new_run("yw_a1", "sup:a", false));
+    try s.send(.tick);
+    // a1's child: the same tree.
+    const a2 = try s.start(try new_run("yw_a2", "yw_a1", false));
+    const a3 = try s.start(try new_run("yw_a3", "sup:a", false));
+    const b1 = try s.start(try new_run("yw_b1", "sup:b", false));
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.running, s.actor.get(a1).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(a2).state);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(a3).state);
+    try testing.expectEqual(run_module.Held.session, s.actor.get(a3).held);
+    try testing.expectEqual(@as(u32, 2), s.actor.get(a3).held_max);
+    try testing.expectEqual(run_module.State.running, s.actor.get(b1).state);
+}
+
 test "workers scheduler: runs a request; the end notice is mail to the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
