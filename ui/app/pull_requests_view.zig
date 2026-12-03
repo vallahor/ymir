@@ -139,15 +139,11 @@ fn px(ctx: *const Ctx, value: f32) f32 {
     return ctx.metrics.line * value / 18;
 }
 
-fn toolbar(ctx: *Ctx, src: std.lang.SourceLocation, height: f32) Error!void {
-    _ = try ymui.row_begin(ctx, src, .{
-        .width = .grow,
-        .height = .{ .fixed = height },
-        .align_y = .center,
-        .gap = .xs,
-        .padding_x = .sm,
-        .fill = .raised,
-    });
+/// A raised bar row; the caller ends it after its children.
+fn toolbar(ctx: *Ctx, comptime src: std.lang.SourceLocation, height: f32) Error!elements.Tree {
+    var tree = elements.open(ctx);
+    return tree.begin_free(ctx, div().at(src).w(.grow).h(.{ .fixed = height }).items_center()
+        .gap(.xs).px(.sm).bg(.raised));
 }
 
 fn refresh(state: *PullRequests, ctx: *Ctx, request: gh.Request) Error!void {
@@ -182,7 +178,7 @@ fn filters(state: *PullRequests, ctx: *Ctx, width: f32, height: f32) Error!f32 {
     const bar = px(ctx, FILTER_BAR);
     const narrow = width < px(ctx, 470);
     const names: [3][]const u8 = .{ "Open", "Closed", "All" };
-    try toolbar(ctx, @src(), bar);
+    const first_bar = try toolbar(ctx, @src(), bar);
     inline for (std.enums.values(gh.StateFilter), names) |filter, label| {
         if (try ymui.buttons.button(ctx, @src(), label, .{
             .key = .{ .number = @backingInt(filter) },
@@ -198,12 +194,12 @@ fn filters(state: *PullRequests, ctx: *Ctx, width: f32, height: f32) Error!f32 {
     if (!narrow) try who_filters(state, ctx);
     try ymui.spacer(ctx, @src(), .none);
     try refresh(state, ctx, .{ .list = state.filters });
-    ymui.row_end(ctx);
+    first_bar.end(ctx);
     if (!narrow) return height - bar;
     const second = px(ctx, SECOND_BAR);
-    try toolbar(ctx, @src(), second);
+    const second_bar = try toolbar(ctx, @src(), second);
     try who_filters(state, ctx);
-    ymui.row_end(ctx);
+    second_bar.end(ctx);
     return height - bar - second;
 }
 
@@ -320,7 +316,7 @@ fn detail_bar(
     source: gh.TokenSource,
     payload: ?gh.Payload,
 ) Error!f32 {
-    try toolbar(ctx, @src(), px(ctx, FILTER_BAR));
+    const first_bar = try toolbar(ctx, @src(), px(ctx, FILTER_BAR));
     if (payload) |answer| if (answer == .detail) {
         const detail = answer.detail;
         var name: [512]u8 = undefined;
@@ -335,10 +331,10 @@ fn detail_bar(
     };
     try ymui.spacer(ctx, @src(), .none);
     try refresh(state, ctx, .{ .detail = state.selected.? });
-    ymui.row_end(ctx);
+    first_bar.end(ctx);
     if (source == .none) {
-        try toolbar(ctx, @src(), px(ctx, SECOND_BAR));
-        defer ymui.row_end(ctx);
+        const second_bar = try toolbar(ctx, @src(), px(ctx, SECOND_BAR));
+        defer second_bar.end(ctx);
         _ = try ymui.label(ctx, @src(), NO_TOKEN, .{ .role = .small, .color = .muted });
         try ymui.spacer(ctx, @src(), .none);
         if (try ymui.buttons.button(ctx, @src(), "Open Settings", .{
