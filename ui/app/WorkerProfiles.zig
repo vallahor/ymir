@@ -15,6 +15,8 @@ const provider_usage = @import("ymir_client").provider_usage;
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const ColorToken = ymui.command.ColorToken;
 const Id = ymui.Id;
 const Point = ymui.Canvas.Point;
@@ -300,14 +302,13 @@ fn draw_profiles_section(
 
 fn pills(profiles: *WorkerProfiles, ctx: *Context, narrow: bool) Error!void {
     const items = profiles.config.profiles.items;
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .direction = if (narrow or items.len > 4) .column else .row,
-        .width = .grow,
-        .gap = .xs,
-        .padding_top = .sm,
-        .padding_bottom = .xs,
-    });
-    defer ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    const pill_box = div().at(@src()).w(.grow).gap(.xs).pt(.sm).pb(.xs);
+    const box = try tree.begin_free(ctx, if (narrow or items.len > 4)
+        pill_box.flex_col()
+    else
+        pill_box);
+    defer box.end(ctx);
     for (items, 0..) |profile, at| {
         const index: Index = @fromBackingInt(@as(u8, @intCast(at)));
         var tag_buf: [32]u8 = undefined;
