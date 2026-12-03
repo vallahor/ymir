@@ -243,6 +243,7 @@ shell either.
 | `tools/gate/parity_ledger.zig` | checks the parity ledgers of `docs/parity` and prints the counts of each area; `--scope AREA,...` and `--test-log FILE` check the selected rows against a test run | `zig build parity_ledger` |
 | `tools/plugin_check.zig` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md); the doc check runs it on the C example | `zig build plugin_check -- DIR` |
 | `tools/gui_pacing_probe.zig` | runs the native frame pacing probe in a private root under `YMIR_SCRATCH` and prints its receipt (docs/metrics/gui-window) | `zig build gui_pacing_probe -Dgui` |
+| `tools/gui_scroll_probe.zig` | runs the native window scroll probe in a private root under `YMIR_SCRATCH`, captures its window before and after a wheel scroll and counts the changed timeline pixels (macOS; docs/metrics/gui-window) | `zig build gui_scroll_probe -Dgui` |
 
 ## Lua tools that move to Zig
 
@@ -258,7 +259,7 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 | codemode_bench | by hand; codemode_parity reads its chunks as data (lane LZ3) | 2026-11-21 | move to Zig; the chunks stay as data |
 | gui_idle | docs/metrics/gui-window/README.md | 2026-11-23 | move to Zig |
 | gui_pacing_probe | docs/metrics/gui-window/README.md; ui/gui/window_pacing_probe.zig | 2026-11-22 | moved: `tools/gui_pacing_probe.zig` |
-| gui_scroll_probe | docs/metrics/gui-window (README.md, fixture-gates.md); ui/gui/window_scroll_probe.zig | 2026-11-22 | move to Zig |
+| gui_scroll_probe | docs/metrics/gui-window (README.md, fixture-gates.md); ui/gui/window_scroll_probe.zig | 2026-11-22 | moved: `tools/gui_scroll_probe.zig` |
 | hostlink_probe | docs/metrics/p9.md; docs/parity/ledger_harness.tsv | 2026-11-28 | move to Zig |
 | net_ab_bench, net_ab_bench_test | by hand; the test loads the bench as a module | 2026-12-01 | move to Zig; the test becomes Zig tests |
 | net_measure, net_measure_test | by hand; net_ab_bench reads its rules | 2026-11-30 | move to Zig; the test becomes Zig tests |

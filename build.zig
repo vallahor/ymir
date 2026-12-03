@@ -1237,8 +1237,16 @@ fn add_gui(
     const probe_module = b.createModule(probe_options);
     probe_module.linkLibrary(sdl_host.artifact("SDL3"));
     const probe = b.addExecutable(.{ .name = "gui-scroll-probe", .root_module = probe_module });
-    b.step("gui_scroll_probe", "Install the native window scroll probe (-Dgui)")
-        .dependOn(&b.addInstallArtifact(probe, .{}).step);
+    // tools/gui_scroll_probe.zig runs the probe in a private root under YMIR_SCRATCH.
+    const probe_run = b.addRunArtifact(tool_exe(b, "gui_scroll_probe"));
+    probe_run.addArtifactArg(probe);
+    probe_run.has_side_effects = true;
+    const probe_step = b.step(
+        "gui_scroll_probe",
+        "Install and run the native window scroll probe (-Dgui, macOS, YMIR_SCRATCH set)",
+    );
+    probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+    probe_step.dependOn(&probe_run.step);
 
     var pacing_options = main_options;
     pacing_options.root_source_file = b.path("ui/gui/window_pacing_probe.zig");
@@ -1495,6 +1503,7 @@ fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
 const TOOL_ROOTS = [_][]const u8{
     "plugin_check",
     "gui_pacing_probe",
+    "gui_scroll_probe",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
