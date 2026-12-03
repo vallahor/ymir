@@ -84,6 +84,8 @@
   Debug is the default mode because it compiles fastest.
 - When a change is done: its tests once, `zig build test -Dfilter=NAME`.
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. A speed claim needs a ReleaseFast measurement.
+- `zig build gate -- REV BASE` runs the gate steps below in a clone and writes `.ymir/local/runs/gate-SHA/`;
+  `zig build preview` makes a ReleaseFast GUI build of HEAD ([docs/gate.md](docs/gate.md)).
 - Gate once before merging into main: `zig fmt --check --exclude zig-pkg .` (third-party packages).
 - Gate tests: `zig build test -Dgui --summary all`; check GUI test counts and zero leaks.
 - Also run `zig build conformance`, `zig build doc_check`, and the parity step below.

@@ -1132,14 +1132,14 @@ pub const AskCard = struct {
         };
         const pressed = box_pressed(ctx, filter_row);
         const want_focus: ?bool = if (card.focus_filter) |f| f else if (pressed) true else null;
-        const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-            .tag = "ask_filter",
-            .multiline = false,
-            .enter = .submit,
-            .focus = want_focus,
-            .placeholder = TEXT_FILTER,
-            .embedded = true,
-        });
+        const typed = try ymui.Input.new(.none).value(&buffer)
+            .tag("ask_filter")
+            .multiline(false)
+            .enter(.submit)
+            .focus(want_focus)
+            .placeholder(TEXT_FILTER)
+            .embedded(true)
+            .show(ctx, @src());
         ymui.row_end(ctx);
         card.focus_filter = null;
         card.filter_len = buffer.len;
@@ -1769,22 +1769,22 @@ pub const AskCard = struct {
         const drop_target = if (card.other_id != .none) card.other_id else row;
         const pressed = box_pressed(ctx, row);
         const want_focus: ?bool = if (card.focus_field) |f| f else if (pressed) true else null;
-        const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-            .tag = "ask_answer",
-            .multiline = true,
-            .wrap_width = text_w,
-            .lines = lines,
-            .enter = .submit,
-            .focus = want_focus,
-            .placeholder = TEXT_OTHER,
-            .embedded = true,
-            .chips = .{ .find = mention.chip_find },
-            .drop_hook = .{
+        const typed = try ymui.Input.new(.none).value(&buffer)
+            .tag("ask_answer")
+            .multiline(true)
+            .wrap_width(text_w)
+            .lines(lines)
+            .enter(.submit)
+            .focus(want_focus)
+            .placeholder(TEXT_OTHER)
+            .embedded(true)
+            .chips(.{ .find = mention.chip_find })
+            .drop_hook(.{
                 .target_id = drop_target,
                 .context = &drop_ctx,
                 .format = DropCtx.format,
-            },
-        });
+            })
+            .show(ctx, @src());
         ymui.row_end(ctx);
         card.focus_field = null;
         card.other_id = typed.id;

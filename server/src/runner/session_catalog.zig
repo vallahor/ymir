@@ -7623,12 +7623,21 @@ test "ledger harness reference: installed OLS confirms a source reference throug
 
 const ReferenceFixtureError = Allocator.Error || Io.Dir.WriteFileError || Io.Dir.CreateDirPathError;
 
+/// The fixture's build.sh. The test writes it into the fixture project; the repository holds no
+/// shell script (AGENTS.md: all project code is Zig).
+const SCOUT_FIXTURE_BUILD_SH =
+    \\#!/bin/sh
+    \\# Build the billing pricing package.
+    \\odin build src/pricing -build-mode:obj
+    \\
+;
+
 fn write_scout_fixture(project: *ReferenceProject) ReferenceFixtureError!void {
     const fixture_files = [_]struct { []const u8, []const u8 }{
         .{ "README.md", @embedFile("testdata/scout_query/README.md") },
         .{ "AGENTS.md", @embedFile("testdata/scout_query/AGENTS.md") },
         .{ "Makefile", @embedFile("testdata/scout_query/Makefile") },
-        .{ "build.sh", @embedFile("testdata/scout_query/build.sh") },
+        .{ "build.sh", SCOUT_FIXTURE_BUILD_SH },
         .{
             "src/pricing/pricing.odin",
             @embedFile("testdata/scout_query/src/pricing/pricing.odin"),

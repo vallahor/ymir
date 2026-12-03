@@ -3,8 +3,14 @@
 //! text, clamps the value and formats it again. A text that is not a number shows the invalid
 //! look until the text is fixed or Escape restores it. While the field holds the focus, Up and
 //! Down step the value, PageUp and PageDown move 10 steps.
+//!
+//! `NumberInput.new(key).value(&count).max(10).label("Count").show(ctx, @src())` draws it and
+//! is true when the value changed.
+
+const NumberInput = @This();
 
 const std = @import("std");
+const Input = @import("input.zig");
 const metrics = @import("metrics.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
@@ -43,17 +49,21 @@ comptime {
 }
 
 pub const Direction = enum(u8) { decrease, increase };
-pub const Step = *const fn (value: f64, direction: Direction) f64;
+pub const Step = *const fn (quantity: f64, direction: Direction) f64;
 pub const Codec = struct {
     /// Write one line of UTF-8 and return its byte count. Null uses decimal text.
-    print: *const fn (bytes: *[text_bytes_max]u8, value: f64) ?u8,
+    print: *const fn (bytes: *[text_bytes_max]u8, quantity: f64) ?u8,
     /// Null lets the default decimal parser try the text.
     parse: *const fn (text: []const u8) ?f64,
 };
 
-pub const NumberInputOptions = struct {
+key: Key = .none,
+/// The value; `show` needs it. It lives for the frame that draws the input.
+target: ?*f64 = null,
+look: Look = .{},
+
+const Look = struct {
     accessible_label: []const u8 = "",
-    key: Key = .none,
     tag: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
@@ -71,6 +81,107 @@ pub const NumberInputOptions = struct {
     width: ?element.Sizing = null,
 };
 
+pub fn new(key: Key) NumberInput {
+    return .{ .key = key };
+}
+
+pub fn value(input: NumberInput, number: *f64) NumberInput {
+    var next = input;
+    next.target = number;
+    return next;
+}
+
+pub fn min(input: NumberInput, number: f64) NumberInput {
+    var next = input;
+    next.look.min = number;
+    return next;
+}
+
+pub fn max(input: NumberInput, number: f64) NumberInput {
+    var next = input;
+    next.look.max = number;
+    return next;
+}
+
+/// The step of the buttons and the arrow keys; it is positive.
+pub fn step(input: NumberInput, number: f64) NumberInput {
+    var next = input;
+    next.look.step = number;
+    return next;
+}
+
+/// A positive step from the current value. An invalid result uses `step`.
+pub fn step_at(input: NumberInput, choose: Step) NumberInput {
+    var next = input;
+    next.look.step_at = choose;
+    return next;
+}
+
+pub fn decimals(input: NumberInput, count: u8) NumberInput {
+    var next = input;
+    next.look.decimals = count;
+    return next;
+}
+
+/// The text form of the value: its printer and its parser.
+pub fn codec(input: NumberInput, text_codec: Codec) NumberInput {
+    var next = input;
+    next.look.codec = text_codec;
+    return next;
+}
+
+/// A muted text before the field.
+pub fn prefix(input: NumberInput, text: []const u8) NumberInput {
+    var next = input;
+    next.look.prefix = text;
+    return next;
+}
+
+/// A muted text after the field.
+pub fn suffix(input: NumberInput, text: []const u8) NumberInput {
+    var next = input;
+    next.look.suffix = text;
+    return next;
+}
+
+pub fn size(input: NumberInput, control_size: metrics.ControlSize) NumberInput {
+    var next = input;
+    next.look.size = control_size;
+    return next;
+}
+
+/// The width of the value box.
+pub fn width(input: NumberInput, sizing: element.Sizing) NumberInput {
+    var next = input;
+    next.look.width = sizing;
+    return next;
+}
+
+/// The name of the input for assistive technology.
+pub fn label(input: NumberInput, text: []const u8) NumberInput {
+    var next = input;
+    next.look.accessible_label = text;
+    return next;
+}
+
+pub fn tag(input: NumberInput, name: []const u8) NumberInput {
+    var next = input;
+    next.look.tag = name;
+    return next;
+}
+
+pub fn disabled(input: NumberInput, flag: bool) NumberInput {
+    var next = input;
+    next.look.disabled = flag;
+    return next;
+}
+
+pub fn tab_index(input: NumberInput, index: u16) NumberInput {
+    var next = input;
+    next.look.tab_index = index;
+    return next;
+}
+
 /// The retained field of a number input.
 const NumberState = struct {
     bytes: [text_bytes_max]u8 = undefined,
@@ -87,17 +198,17 @@ const NumberState = struct {
     }
 
     /// Show `value` and clear the invalid look.
-    fn show(number: *NumberState, value: f64, options: NumberInputOptions) void {
-        number.len = @intCast(format(&number.bytes, value, options).len);
+    fn show(number: *NumberState, quantity: f64, options: Look) void {
+        number.len = @intCast(format(&number.bytes, quantity, options).len);
         number.invalid = false;
     }
 };
 
 /// The text of `value` with `decimals`.
-fn format(bytes: *[text_bytes_max]u8, value: f64, options: NumberInputOptions) []const u8 {
+fn format(bytes: *[text_bytes_max]u8, quantity: f64, options: Look) []const u8 {
     assert(options.decimals <= decimals_max);
-    assert(@abs(value) <= value_abs_max);
-    if (options.codec) |codec| if (codec.print(bytes, value)) |len| {
+    assert(@abs(quantity) <= value_abs_max);
+    if (options.codec) |text_codec| if (text_codec.print(bytes, quantity)) |len| {
         if (len > 0 and len <= bytes.len) {
             const text = bytes[0..len];
             const single_line = std.mem.findAny(u8, text, "\x00\r\n") == null;
@@ -105,7 +216,7 @@ fn format(bytes: *[text_bytes_max]u8, value: f64, options: NumberInputOptions) [
         }
     };
     // The comptime block proves the fit.
-    return std.mem.print(bytes, "{d:.[1]}", .{ value, options.decimals }) catch unreachable;
+    return std.mem.print(bytes, "{d:.[1]}", .{ quantity, options.decimals }) catch unreachable;
 }
 
 /// The values the input takes: from `min` to `max`, rounded to `decimals`.
@@ -114,9 +225,9 @@ const Range = struct {
     max: f64,
     decimals: u8,
 
-    fn fit(range: Range, value: f64) f64 {
+    fn fit(range: Range, quantity: f64) f64 {
         const scale = std.math.pow(f64, 10, @floatFromInt(range.decimals));
-        const rounded = @round(std.math.clamp(value, range.min, range.max) * scale) / scale;
+        const rounded = @round(std.math.clamp(quantity, range.min, range.max) * scale) / scale;
         const result = std.math.clamp(rounded, range.min, range.max);
         assert(result >= range.min);
         assert(result <= range.max);
@@ -124,22 +235,22 @@ const Range = struct {
     }
 
     /// The number in `text`, in the range; null for a text that is not a finite number.
-    fn parse(range: Range, text: []const u8, codec: ?Codec) ?f64 {
+    fn parse(range: Range, text: []const u8, text_codec: ?Codec) ?f64 {
         const trimmed = std.mem.trim(u8, text, " ");
         if (trimmed.len == 0) return null;
-        const custom = if (codec) |custom_codec| custom_codec.parse(trimmed) else null;
-        const value = custom orelse std.fmt.parseFloat(f64, trimmed) catch return null;
-        if (!std.math.isFinite(value)) return null;
-        return range.fit(value);
+        const custom = if (text_codec) |custom_codec| custom_codec.parse(trimmed) else null;
+        const quantity = custom orelse std.fmt.parseFloat(f64, trimmed) catch return null;
+        if (!std.math.isFinite(quantity)) return null;
+        return range.fit(quantity);
     }
 };
 
-fn step_value(range: Range, value: f64, steps: f64, options: NumberInputOptions) f64 {
+fn step_value(range: Range, quantity: f64, steps: f64, options: Look) f64 {
     assert(steps != 0);
     const direction: Direction = if (steps < 0) .decrease else .increase;
-    const amount = if (options.step_at) |choose| choose(value, direction) else options.step;
-    const step = if (std.math.isFinite(amount) and amount > 0) amount else options.step;
-    return range.fit(value + steps * step);
+    const amount = if (options.step_at) |choose| choose(quantity, direction) else options.step;
+    const step_size = if (std.math.isFinite(amount) and amount > 0) amount else options.step;
+    return range.fit(quantity + steps * step_size);
 }
 
 /// The step of a key in the field, or null for another key. Escape gives zero steps.
@@ -156,12 +267,9 @@ fn key_steps(key: event_file.Key) ?f64 {
 }
 
 /// A number field between a − and a + button. True when `value` changed.
-pub fn number_input(
-    ctx: *Context,
-    src: SourceLocation,
-    value: *f64,
-    options: NumberInputOptions,
-) Error!bool {
+pub fn show(input: NumberInput, ctx: *Context, src: SourceLocation) Error!bool {
+    const quantity = input.target orelse unreachable; // `value` sets the target.
+    const options = input.look;
     assert(options.max > options.min);
     assert(std.math.isFinite(options.step) and options.step > 0);
     assert(options.decimals <= decimals_max);
@@ -172,12 +280,12 @@ pub fn number_input(
         .max = options.max,
         .decimals = options.decimals,
     };
-    const before = value.*;
-    value.* = range.fit(value.*);
-    const id = try ctx.make_id(src, options.key);
+    const before = quantity.*;
+    quantity.* = range.fit(quantity.*);
+    const id = try ctx.make_id(src, input.key);
     const number = try ctx.state(NumberState, id, 0, .{});
     // A field without the focus follows the value; a bad text stays until it is fixed.
-    if (!number.focused and !number.invalid) number.show(value.*, options);
+    if (!number.focused and !number.invalid) number.show(quantity.*, options);
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
     try element.box_open(ctx, id, .{
@@ -190,9 +298,9 @@ pub fn number_input(
     });
     // The text changed from outside the field: its caret goes to the end.
     var replaced = false;
-    if (try step_button(ctx, .less, value.* <= range.min, options)) {
-        value.* = step_value(range, value.*, -1, options);
-        number.show(value.*, options);
+    if (try step_button(ctx, .less, quantity.* <= range.min, options)) {
+        quantity.* = step_value(range, quantity.*, -1, options);
+        number.show(quantity.*, options);
         replaced = true;
     }
     // The field's keys: the steps and Escape, before the field reads its own keys.
@@ -207,12 +315,12 @@ pub fn number_input(
             if (steps == 0) {
                 // Escape restores the text of the value; with a valid text it stays for others.
                 var scratch: [text_bytes_max]u8 = undefined;
-                const current = format(&scratch, value.*, options);
+                const current = format(&scratch, quantity.*, options);
                 if (!number.invalid and std.mem.eql(u8, number.text(), current)) continue;
             } else {
-                value.* = step_value(range, value.*, steps, options);
+                quantity.* = step_value(range, quantity.*, steps, options);
             }
-            number.show(value.*, options);
+            number.show(quantity.*, options);
             replaced = true;
             ctx.handle(event, src);
         }
@@ -250,11 +358,11 @@ pub fn number_input(
         var buffer: TextBuffer = .init(&number.bytes);
         buffer.len = number.len;
         if (replaced) buffer.caret_to = buffer.len;
-        const result = try text_input_file.text_input(ctx, @src(), &buffer, .{
-            .accessible_label = options.accessible_label,
-            .embedded = true,
-            .tab_index = options.tab_index,
-        });
+        const result = try Input.new(.none).value(&buffer)
+            .label(options.accessible_label)
+            .embedded(true)
+            .tab_index(options.tab_index)
+            .show(ctx, @src());
         ctx.close();
         assert(buffer.len <= text_bytes_max);
         number.len = @intCast(buffer.len);
@@ -263,8 +371,8 @@ pub fn number_input(
         if (result.submitted or (number.focused and !result.focused)) {
             // Enter or the loss of the focus: the text becomes the value.
             if (range.parse(number.text(), options.codec)) |parsed| {
-                value.* = parsed;
-                number.show(value.*, options);
+                quantity.* = parsed;
+                number.show(quantity.*, options);
             } else {
                 number.invalid = true;
             }
@@ -277,20 +385,20 @@ pub fn number_input(
         number.focused = result.focused;
     }
     try affix(ctx, @src(), options.suffix, options.disabled);
-    if (try step_button(ctx, .more, value.* >= range.max, options)) {
-        value.* = step_value(range, value.*, 1, options);
-        number.show(value.*, options);
+    if (try step_button(ctx, .more, quantity.* >= range.max, options)) {
+        quantity.* = step_value(range, quantity.*, 1, options);
+        number.show(quantity.*, options);
         // The field drew before the click: the next frame shows the new text.
         ctx.refresh(src);
     }
     ctx.close();
-    return value.* != before;
+    return quantity.* != before;
 }
 
-fn affix(ctx: *Context, src: SourceLocation, text: []const u8, disabled: bool) Error!void {
+fn affix(ctx: *Context, src: SourceLocation, text: []const u8, off: bool) Error!void {
     if (text.len == 0) return;
     _ = try element.label(ctx, src, text, .{
-        .color = if (disabled) .faint else .muted,
+        .color = if (off) .faint else .muted,
         .role = .small,
         .wrap = .none,
     });
@@ -300,11 +408,11 @@ const Side = enum(u8) { less, more };
 
 /// A square bordered button with − or +. At its limit it is faint and not a tab stop. True on a
 /// click or on Enter or Space.
-fn step_button(ctx: *Context, side: Side, at_limit: bool, options: NumberInputOptions) Error!bool {
+fn step_button(ctx: *Context, side: Side, at_limit: bool, options: Look) Error!bool {
     const button_id = try ctx.make_id(@src(), .{ .number = @backingInt(side) });
-    const disabled = options.disabled or at_limit;
+    const off = options.disabled or at_limit;
     const hit = try element.interact(ctx, @src(), button_id, .{
-        .disabled = disabled,
+        .disabled = off,
         .tab_index = options.tab_index,
     });
     const pixel = ctx.metrics.unit == .pixel;
@@ -318,7 +426,7 @@ fn step_button(ctx: *Context, side: Side, at_limit: bool, options: NumberInputOp
             .less => "Decrease",
             .more => "Increase",
         },
-        .states = hit.states(false, disabled),
+        .states = hit.states(false, off),
         .width = side_size,
         .height = side_size,
         .align_x = .center,
@@ -334,7 +442,7 @@ fn step_button(ctx: *Context, side: Side, at_limit: bool, options: NumberInputOp
         .more => if (pixel) "+" else "[+]",
     };
     _ = try element.label(ctx, @src(), glyph, .{
-        .color = if (disabled) .faint else if (hit.hovered) .strong else .text,
+        .color = if (off) .faint else if (hit.hovered) .strong else .text,
         .mods = .{ .underline = !pixel and hit.ring },
         .wrap = .none,
     });

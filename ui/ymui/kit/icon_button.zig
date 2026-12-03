@@ -1,12 +1,14 @@
 //! A square icon button with an optional tooltip and a loading spinner.
 //! `IconButton.new(name, icon)` takes the control sizes (Compact 18 / Default 22 / Medium 28 /
-//! Large 32); `fixed(name, icon, side)` an exact side (a toolbar control); `row(name, icon,
+//! Large 32); `plain(name, icon)` the frameless button of `component.icon_button`;
+//! `fixed(name, icon, side)` an exact side (a toolbar control); `row(name, icon,
 //! side)` the action of a list row: no fill at rest, the hover fill under the pointer, a faint
 //! icon that turns to text on hover and to the success color while selected.
 
 const std = @import("std");
 const buttons = @import("../buttons.zig");
 const command = @import("../command.zig");
+const component = @import("../component.zig");
 const components = @import("../components.zig");
 const context = @import("../context.zig");
 const element = @import("../element.zig");
@@ -33,6 +35,15 @@ pub fn new(name: []const u8, icon: command.Icon) Element {
         .icon(icon)
         .style(.icon)
         .size(.default)
+        .focusable()
+        .semantic(.button);
+}
+
+/// The frameless icon button of `component.icon_button`: the icon style, the medium side.
+pub fn plain(name: []const u8, icon: command.Icon) Element {
+    return elements.widget(.{ .lower = lower_plain, .data = 0 })
+        .id(name)
+        .icon(icon)
         .focusable()
         .semantic(.button);
 }
@@ -126,6 +137,29 @@ fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     });
     ctx.close();
     try components.queue_hit_events(ctx, window, meta, id, hit, hit.fired());
+}
+
+fn lower_plain(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
+    const meta = window.meta_of(node);
+    const hit = try element.interact(ctx, @src(), id, .{
+        .tab = if (meta.no_tab_stop) null else .stop,
+        .disabled = meta.disabled,
+        .tab_index = meta.tab_index,
+    });
+    const fired = try component.icon_button_at(ctx, @src(), id, hit, meta.icon, .{
+        .accessible_label = if (meta.label.len > 0) meta.label else null,
+        .tag = meta.tag,
+        .on = meta.selected,
+        .disabled = meta.disabled,
+        .tab_index = meta.tab_index,
+    });
+    if (meta.tooltip_text.len > 0) {
+        try tooltip_file.Tooltip.new(id)
+            .text(meta.tooltip_text)
+            .with(meta.tooltip_options)
+            .show(ctx);
+    }
+    try components.queue_hit_events(ctx, window, meta, id, hit, fired);
 }
 
 fn lower_fixed(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {

@@ -268,15 +268,15 @@ pub const Find = struct {
         defer ymui.row_end(ctx);
         _ = try ymui.label(ctx, @src(), "Find", .{ .color = .muted, .wrap = .none });
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-        const edited = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-            .tag = "find_query",
-            .placeholder = "Find in conversation",
-            .placeholder_focused = true,
-            .embedded = true,
-            .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
-            .height = .grow,
-            .focus = true,
-        });
+        const edited = try ymui.Input.new(.none).value(&buffer)
+            .tag("find_query")
+            .placeholder("Find in conversation")
+            .placeholder_focused(true)
+            .embedded(true)
+            .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
+            .height(.grow)
+            .focus(true)
+            .show(ctx, @src());
         find.len = buffer.len;
         if (edited.changed) find.index.revision = null;
         const changed = find.index.sync(model, buffer.text());

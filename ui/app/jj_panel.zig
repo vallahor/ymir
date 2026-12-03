@@ -635,12 +635,12 @@ pub const State = struct {
                 .bytes = &self.new_bookmark_bytes,
                 .len = self.new_bookmark_len,
             };
-            const res = try ymui.text_input.text_input(ctx, @src(), &buf, .{
-                .tag = "jj_new_bookmark",
-                .placeholder = Strings.new_bookmark_hint,
-                .enter = .submit,
-                .height = .{ .fixed = ctx.metrics.control_height(.medium) },
-            });
+            const res = try ymui.Input.new(.none).value(&buf)
+                .tag("jj_new_bookmark")
+                .placeholder(Strings.new_bookmark_hint)
+                .enter(.submit)
+                .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+                .show(ctx, @src());
             self.new_bookmark_len = buf.len;
 
             const name = std.mem.trim(u8, buf.text(), " \t\r\n");

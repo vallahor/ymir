@@ -453,7 +453,9 @@ const FocusedField = struct {
     buffer: *ymui.text_input.TextBuffer,
 
     pub fn run(screen: FocusedField, ctx: *ymui.Context) ymui.context.Error!void {
-        _ = try ymui.text_input.text_input(ctx, @src(), screen.buffer, .{ .focus = true });
+        _ = try ymui.Input.new(.none).value(screen.buffer)
+            .focus(true)
+            .show(ctx, @src());
     }
 };
 

@@ -1472,12 +1472,12 @@ pub const Panel = struct {
             .bytes = &panel.commit_msg_bytes,
             .len = panel.commit_msg_len,
         };
-        const res = try ymui.text_input.text_input(ctx, @src(), &buf, .{
-            .tag = "git_commit_msg",
-            .placeholder = if (panel.is_jj) jj_panel.Strings.msg_hint else Strings.msg_hint,
-            .enter = .submit,
-            .height = .{ .fixed = ctx.metrics.control_height(.medium) },
-        });
+        const res = try ymui.Input.new(.none).value(&buf)
+            .tag("git_commit_msg")
+            .placeholder(if (panel.is_jj) jj_panel.Strings.msg_hint else Strings.msg_hint)
+            .enter(.submit)
+            .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+            .show(ctx, @src());
         panel.commit_msg_len = buf.len;
         if (res.submitted) {
             _ = panel.submit_commit();
@@ -1562,12 +1562,12 @@ pub const Panel = struct {
                 .bytes = &panel.new_branch_bytes,
                 .len = panel.new_branch_len,
             };
-            const res = try ymui.text_input.text_input(ctx, @src(), &buf, .{
-                .tag = "git_new_branch_input",
-                .placeholder = Strings.new_branch_hint,
-                .enter = .submit,
-                .height = .{ .fixed = ctx.metrics.control_height(.medium) },
-            });
+            const res = try ymui.Input.new(.none).value(&buf)
+                .tag("git_new_branch_input")
+                .placeholder(Strings.new_branch_hint)
+                .enter(.submit)
+                .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+                .show(ctx, @src());
             panel.new_branch_len = buf.len;
             const name = std.mem.trim(u8, buf.text(), " \t\r\n");
 
@@ -1854,12 +1854,12 @@ pub const Panel = struct {
                 .bytes = &panel.stash_msg_bytes,
                 .len = panel.stash_msg_len,
             };
-            const res = try ymui.text_input.text_input(ctx, @src(), &buf, .{
-                .tag = "git_stash_msg",
-                .placeholder = Strings.stash_msg,
-                .enter = .submit,
-                .height = .{ .fixed = ctx.metrics.control_height(.medium) },
-            });
+            const res = try ymui.Input.new(.none).value(&buf)
+                .tag("git_stash_msg")
+                .placeholder(Strings.stash_msg)
+                .enter(.submit)
+                .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+                .show(ctx, @src());
             panel.stash_msg_len = buf.len;
 
             const clicked = try ymui.buttons.button(ctx, @src(), Strings.stash_btn, .{
