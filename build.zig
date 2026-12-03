@@ -531,7 +531,7 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
     const debug = b.option(bool, "release_debug", "Release: build Debug, a check of the " ++
         "release steps, never a release") orelse false;
 
-    const tool_module = b.createModule(.{
+    const release_module = b.createModule(.{
         .root_source_file = b.path("tools/release/main.zig"),
         .target = b.graph.host,
         .optimize = .Debug,
@@ -548,10 +548,13 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
             }) },
         },
     });
-    const tool = b.addExecutable(.{ .name = "release", .root_module = tool_module });
-    const tool_tests = b.addTest(.{ .root_module = tool_module, .filters = options.test_filters });
+    const tool = b.addExecutable(.{ .name = "release", .root_module = release_module });
+    const tool_tests = b.addTest(.{
+        .root_module = release_module,
+        .filters = options.test_filters,
+    });
     options.test_step.dependOn(&b.addRunArtifact(tool_tests).step);
-    options.check.dependOn(&b.addTest(.{ .root_module = tool_module }).step);
+    options.check.dependOn(&b.addTest(.{ .root_module = release_module }).step);
 
     const target = options.target.result;
     const system = b.fmt("{t}-{t}", .{ target.os.tag, target.cpu.arch });
