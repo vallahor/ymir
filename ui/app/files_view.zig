@@ -2,6 +2,9 @@
 const Files = @This();
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const frame_layout = @import("frame_layout.zig");
 const SourceTarget = @import("markdown.zig").SourceTarget;
 const MarkdownPreview = @import("MarkdownPreview.zig");
@@ -235,17 +238,10 @@ pub fn receive(files: *Files, paths: []const []const u8) void {
 pub fn draw(files: *Files, ctx: *ymui.Context, width: f32, options: Options) Error!void {
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     defer if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
-    const pane = try ymui.column_begin(ctx, @src(), .{
-        .tag = "files_view",
-        .width = .grow,
-        .height = .grow,
-        .padding = .md,
-        .padding_y = .sm,
-        .gap = .xs,
-        .clip_x = true,
-        .clip_y = true,
-    });
-    defer ymui.column_end(ctx);
+    const pane = try ctx.make_id(@src(), .none);
+    const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(pane).flex_col()
+        .tag("files_view").size_full().px(.md).py(.sm).gap(.xs).overflow_hidden());
+    defer column.end(ctx);
     if (files.open_len != 0) return files.draw_preview(ctx, width, options.font);
     switch (files.result) {
         .loading => _ = try ymui.label(ctx, @src(), "Loading paths…", .{}),
@@ -317,11 +313,9 @@ pub fn size_text(buf: []u8, size: u64) []const u8 {
 }
 
 fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options) Error!void {
-    const controls = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .sm,
-        .align_y = .center,
-    });
+    const controls = try ctx.make_id(@src(), .none);
+    const bar = try elements.open(ctx).begin_and_close(ctx, div().with_id(controls).w(.grow)
+        .gap(.sm).items_center());
     const typed = try files.filter.input(ctx, "files_filter", "Filter files", null);
     if (typed.changed) ctx.refresh(@src());
     const refresh = if (ctx.metrics.unit == .pixel)
@@ -335,7 +329,7 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
         )
     else
         try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
-    ymui.row_end(ctx);
+    bar.end(ctx);
     if (refresh) {
         files.menu = null;
         files.result = .loading;
@@ -371,15 +365,12 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
     for (visible[window.first..window.end]) |id| {
         const node = files.tree.at(id);
         const name = files.bytes[node.start..node.end];
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(id) },
-            .width = .grow,
-        });
-        defer ymui.row_end(ctx);
+        const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(id) });
+        const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id).w(.grow));
+        defer row.end(ctx);
         if (node.depth != 0) {
             const indent = @as(f32, @floatFromInt(node.depth)) * ctx.metrics.line / 2;
-            _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = indent } });
-            ymui.box_end(ctx);
+            try kit.Gap.put_w(ctx, @src(), indent);
         }
         switch (node.kind) {
             .folder => |expanded| if (try ymui.list_item(ctx, @src(), name, .{
@@ -677,12 +668,10 @@ fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
 fn draw_preview(files: *Files, ctx: *ymui.Context, width: f32, font: i32) Error!void {
     const name = files.open_bytes[0..files.open_len];
     if (ctx.metrics.unit == .pixel) {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .gap = .sm,
-            .align_y = .center,
-        });
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+        const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).gap(.sm)
+            .items_center());
+        const folder_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .overflow_x_hidden());
         if (std.fs.path.dirnamePosix(name)) |folder| {
             var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
             const prefix = std.mem.print(&bytes, "{s}/", .{folder}) catch unreachable;
@@ -690,13 +679,13 @@ fn draw_preview(files: *Files, ctx: *ymui.Context, width: f32, font: i32) Error!
         } else {
             _ = try ymui.label(ctx, @src(), name, .{ .color = .muted, .wrap = .none });
         }
-        ymui.box_end(ctx);
+        folder_box.end(ctx);
         const btn_size = ctx.metrics.control_height(.compact);
         if (try icon_button(ctx, @src(), .copy, btn_size, "copy_path", "Copy path")) {
             try ctx.copy(name);
             ctx.refresh(@src());
         }
-        ymui.row_end(ctx);
+        head.end(ctx);
     } else if (std.fs.path.dirnamePosix(name)) |folder| {
         var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
         const prefix = std.mem.print(&bytes, "{s}/", .{folder}) catch unreachable;
@@ -731,14 +720,10 @@ fn draw_preview(files: *Files, ctx: *ymui.Context, width: f32, font: i32) Error!
 }
 
 fn draw_lines(files: *Files, ctx: *ymui.Context, name: []const u8, font: i32) Error!void {
-    const pane = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .grow,
-        .clip_x = true,
-        .clip_y = true,
-        .fill = .code,
-    });
-    defer ymui.column_end(ctx);
+    const pane = try ctx.make_id(@src(), .none);
+    const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(pane).flex_col()
+        .size_full().overflow_hidden().bg(.code));
+    defer column.end(ctx);
     const height = if (ctx.box_of(pane)) |box| box.height else ctx.metrics.size.height;
     const pitch = @import("diff_body.zig").Geometry.of(ctx, font).pitch;
     const rows: u16 = @intFromFloat(@min(VISIBLE_ROWS_MAX, @max(1, @floor(height / pitch))));
@@ -807,12 +792,10 @@ fn draw_line(
     });
     defer ymui.row_end(ctx);
     const advance = @max(1, ctx.text_advance(.mono, " "));
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = advance + 1 } });
-    ymui.box_end(ctx);
+    try kit.Gap.put_w(ctx, @src(), advance + 1);
     const digits = std.math.log10_int(files.lines.items.len - 1) + 1;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .{ .fixed = @as(f32, @floatFromInt(digits + 1)) * advance },
-    });
+    const number_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .w(.{ .fixed = @as(f32, @floatFromInt(digits + 1)) * advance }));
     var number: [7]u8 = undefined; // At most SOURCE_BYTES_MAX lines.
     const label = std.mem.print(&number, "{d}", .{line + 1}) catch unreachable;
     _ = try ymui.label(ctx, @src(), label, .{
@@ -820,7 +803,7 @@ fn draw_line(
         .color = if (active) .line_number_active else .line_number,
         .wrap = .none,
     });
-    ymui.row_end(ctx);
+    number_box.end(ctx);
     // reference: src/gui/app_files.odin:716: the row in its tree-sitter colors (hl_line).
     const shown = @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX);
     if (shown.len == 0) return;
