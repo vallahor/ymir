@@ -29,6 +29,7 @@ const style_file = @import("style.zig");
 const scroll = @import("scroll.zig");
 const buttons = @import("buttons.zig");
 const tooltip_file = @import("tooltip.zig");
+const view_file = @import("view.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
@@ -336,6 +337,16 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.tag = name;
         return e;
     }
+
+    /// Opt-in subtree caching via `ui/ymui/view.zig`: skips lowering children (and child view
+    /// `render`) while `key`, view dirty state, and layout constraints stay unchanged.
+    pub fn cached(e: Element, key: u64) Element {
+        if (node_of(e)) |node| {
+            node.flags.cached = true;
+            node.cache_key = key;
+        }
+        return e;
+    }
     /// The theme's style for the states of the element (hover, press, focus, selected).
     pub fn style(e: Element, style_id: StyleId) Element {
         if (node_of(e)) |n| {
@@ -573,10 +584,10 @@ pub fn Cx(comptime V: type) type {
             return .{ .call = Thunk.call, .view = cx.view_index };
         }
 
-        /// The view changed: the frame is built again before it is painted.
+        /// Marks this view dirty so its cached subtree rebuilds; requests a full `redo_frame`
+        /// only during listener dispatch when this frame was already lowered with stale state.
         pub fn notify(cx: *Self) void {
-            cx.window.notified = true;
-            cx.window.context().redo_frame(@src());
+            cx.window.mark_dirty(cx.view_index);
         }
 
         /// What the running listener was called for; `.none` during render.
@@ -622,7 +633,7 @@ const Name = union(enum) {
     src: *const SourceLocation,
 };
 
-const Flags = packed struct(u16) {
+const Flags = packed struct(u32) {
     attached: bool = false,
     grow_main: bool = false,
     clip_x: bool = false,
@@ -639,9 +650,16 @@ const Flags = packed struct(u16) {
     spin: bool = false,
     no_tab_stop: bool = false,
     opacity_set: bool = false,
+    cached: bool = false,
+    _pad: u15 = 0,
 };
 
-const Kind = enum(u8) { div, text, widget };
+const Kind = enum(u8) { div, text, widget, view };
+
+const ChildView = struct {
+    render: *const fn (window: *Window, view: ViewIndex) Element,
+    view: ViewIndex,
+};
 
 /// One element. The slices point at the caller's bytes or the window's text; they are read
 /// during the lowering of the same `mount`.
@@ -697,7 +715,9 @@ const Node = struct {
     submit: ListenerIndex = .none,
     pick: ListenerIndex = .none,
     close: ListenerIndex = .none,
+    cache_key: u64 = 0,
     widget: Widget = undefined,
+    child_view: ChildView = undefined,
 };
 
 /// Read-only view of a node's fields for `.widget` lowerers.
@@ -741,6 +761,8 @@ pub const NodeMeta = struct {
 };
 
 const Fired = struct { listener: ListenerIndex, detail: Detail };
+const VIEW_EPOCHS_MAX = 64;
+const ViewEpoch = struct { ptr: usize = 0, epoch: u64 = 0 };
 
 /// The per-frame element store of a Context (gpui's `Window` for the build).
 pub const Window = struct {
@@ -750,9 +772,13 @@ pub const Window = struct {
     /// The views of the current `mount`, by `ViewIndex`; reset by each `mount`.
     views: std.ArrayList(*anyopaque),
     fired: std.ArrayList(Fired),
+    /// Per-view dirty epochs preserved across frames so `cx.notify()` invalidates only that view.
+    view_epochs: [VIEW_EPOCHS_MAX]ViewEpoch = @splat(.{}),
+    view_epoch_next: u8 = 0,
     /// The first full array of the build; `mount` returns it.
     failure: ?Error = null,
     notified: bool = false,
+    dispatching: bool = false,
     generation: u64 = 0,
 
     pub fn init(
@@ -804,6 +830,7 @@ pub const Window = struct {
         window.fired.clearRetainingCapacity();
         window.failure = null;
         window.notified = false;
+        window.dispatching = false;
         next_generation +%= 1;
         if (next_generation == 0) next_generation = 1;
         window.generation = next_generation;
@@ -811,6 +838,42 @@ pub const Window = struct {
 
     pub fn fail_build(window: *Window, err: Error) void {
         window.fail(err);
+    }
+
+    /// Marks `target` dirty so only its cached subtree rebuilds on the next frame, without
+    /// requesting an immediate `redo_frame`.
+    pub fn notify_view(window: *Window, target: *const anyopaque) void {
+        const key = @intFromPtr(target);
+        window.notified = true;
+        for (&window.view_epochs) |*slot| {
+            if (slot.ptr == key) {
+                slot.epoch +%= 1;
+                return;
+            }
+            if (slot.ptr == 0) {
+                slot.* = .{ .ptr = key, .epoch = 1 };
+                return;
+            }
+        }
+        const victim = &window.view_epochs[window.view_epoch_next % VIEW_EPOCHS_MAX];
+        window.view_epoch_next +%= 1;
+        victim.* = .{ .ptr = key, .epoch = victim.epoch +% 1 };
+    }
+
+    fn mark_dirty(window: *Window, index: ViewIndex) void {
+        window.notify_view(window.views.items[@backingInt(index)]);
+        if (window.dispatching) {
+            window.context().redo_frame(@src());
+        }
+    }
+
+    fn view_epoch(window: *const Window, target: *const anyopaque) u64 {
+        const key = @intFromPtr(target);
+        for (&window.view_epochs) |*slot| {
+            if (slot.ptr == key) return slot.epoch;
+            if (slot.ptr == 0) return 0;
+        }
+        return 0;
     }
 
     /// Stores a transient caller-owned value reference for this `mount`; cleared when `mount`
@@ -885,10 +948,10 @@ pub const Window = struct {
         return @fromBackingInt(index);
     }
 
-    fn add_view(window: *Window, view: *anyopaque) Error!ViewIndex {
+    fn add_view(window: *Window, target: *anyopaque) Error!ViewIndex {
         if (window.views.items.len == window.views.capacity) return error.ElementsFull;
         const index: u16 = @intCast(window.views.items.len);
-        window.views.appendAssumeCapacity(view);
+        window.views.appendAssumeCapacity(target);
         return @fromBackingInt(index);
     }
 
@@ -996,6 +1059,30 @@ pub fn widget(value: Widget) Element {
     return window_now().add_node(.{ .kind = .widget, .widget = value });
 }
 
+/// A nested child view rendered within the current `mount` without resetting `Window`.
+/// Combine with `.id(...)` and `.cached(key)` to skip `render_fn` while the child view is clean.
+pub fn view(
+    comptime V: type,
+    target: *V,
+    comptime render_fn: fn (view: *V, window: *Window, cx: *Cx(V)) Element,
+) Element {
+    const window = window_now();
+    const index = window.add_view(target) catch |err| {
+        window.fail(err);
+        return .none;
+    };
+    const Thunk = struct {
+        fn render(w: *Window, idx: ViewIndex) Element {
+            var cx: Cx(V) = .{ .window = w, .view_index = idx };
+            return render_fn(w.view_of(V, idx), w, &cx);
+        }
+    };
+    return window.add_node(.{
+        .kind = .view,
+        .child_view = .{ .render = Thunk.render, .view = index },
+    });
+}
+
 /// A minimal button: the theme's subtle style, a tab stop, the medium control box. The kit's
 /// Button replaces it.
 pub const Button = struct {
@@ -1017,27 +1104,36 @@ pub const Button = struct {
 pub fn mount(
     ctx: *Context,
     comptime V: type,
-    view: *V,
+    target: *V,
     comptime render: fn (view: *V, window: *Window, cx: *Cx(V)) Element,
 ) Error!void {
     assert(ctx.in_frame);
-    assert(current_window == null);
     const window = &ctx.window;
-    window.reset();
-    current_window = window;
-    defer {
+    const outer = current_window == null;
+    if (outer) {
+        window.reset();
+        current_window = window;
+    } else {
+        assert(current_window == window);
+    }
+    defer if (outer) {
+        window.dispatching = false;
         window.views.clearRetainingCapacity();
         current_window = null;
-    }
-    const index = try window.add_view(view);
+    };
+    const index = try window.add_view(target);
     var cx: Cx(V) = .{ .window = window, .view_index = index };
-    const root = render(view, window, &cx);
+    const root = render(target, window, &cx);
     if (window.failure) |err| return err;
     if (root == .none) return;
     _ = try lower_tree(ctx, window, root);
-    for (window.fired.items) |fired| {
-        const listener = window.listeners.items[@backingInt(fired.listener)];
-        listener.call(window, listener.view, fired.detail);
+    if (outer) {
+        window.dispatching = true;
+        defer window.dispatching = false;
+        for (window.fired.items) |fired| {
+            const listener = window.listeners.items[@backingInt(fired.listener)];
+            listener.call(window, listener.view, fired.detail);
+        }
     }
 }
 
@@ -1096,6 +1192,8 @@ const Open = struct {
     count: u32 = 0,
     /// The Clay elements that the node opened.
     closes: u8,
+    /// True when this element opened a `view.begin` recording that `view.end` must close.
+    view_active: bool = false,
 };
 
 /// The id of `node` at `position` among its siblings, in the open scope.
@@ -1141,16 +1239,69 @@ fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
                 if (current == root) root_id = id;
                 try node.widget.lower(ctx, window, id, current);
             },
+            .view => {
+                const cv = node.child_view;
+                const target_ptr = window.views.items[@backingInt(cv.view)];
+                if (node.flags.cached) {
+                    const opened = try open_div(ctx, window, node, position, inherit, direction);
+                    if (current == root) root_id = opened.id;
+                    const src, _ = src_and_key(node, position);
+                    const epoch = window.view_epoch(target_ptr);
+                    const effective_key = node.cache_key ^ (epoch *% 0x9e37_79b9_7f4a_7c15);
+                    if (try view_file.begin(ctx, src, effective_key)) {
+                        const child_root = cv.render(window, cv.view);
+                        if (window.failure) |err| return err;
+                        if (child_root != .none) _ = try lower_tree(ctx, window, child_root);
+                        view_file.end(ctx);
+                    }
+                    for (0..opened.closes) |_| ctx.close();
+                } else {
+                    const child_root = cv.render(window, cv.view);
+                    if (window.failure) |err| return err;
+                    if (child_root != .none) {
+                        const id = try lower_tree(ctx, window, child_root);
+                        if (current == root) root_id = id;
+                    }
+                }
+            },
             .div => {
                 if (stack.items.len == stack.capacity) return error.TooDeep;
                 const opened = try open_div(ctx, window, node, position, inherit, direction);
                 if (current == root) root_id = opened.id;
+                var view_active = false;
+                if (node.flags.cached) {
+                    const src, _ = src_and_key(node, position);
+                    if (!try view_file.begin(ctx, src, node.cache_key)) {
+                        for (0..opened.closes) |_| ctx.close();
+                        // Skip lowering cached children; fall through to sibling advance.
+                        while (true) {
+                            if (stack.items.len == 0) return root_id;
+                            const sibling = window.nodes.items[@backingInt(current)].next;
+                            const top = &stack.items[stack.items.len - 1];
+                            top.count += 1;
+                            if (sibling != .none) {
+                                position = top.count;
+                                current = sibling;
+                                break;
+                            }
+                            const done = stack.pop().?;
+                            if (done.view_active) view_file.end(ctx);
+                            for (0..done.closes) |_| ctx.close();
+                            inherit = done.inherit;
+                            direction = done.direction;
+                            current = done.node;
+                        }
+                        continue;
+                    }
+                    view_active = true;
+                }
                 if (node.first != .none) {
                     stack.appendAssumeCapacity(.{
                         .node = current,
                         .inherit = inherit,
                         .direction = direction,
                         .closes = opened.closes,
+                        .view_active = view_active,
                     });
                     inherit = opened.inherit;
                     direction = node.direction;
@@ -1158,6 +1309,7 @@ fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
                     current = node.first;
                     continue;
                 }
+                if (view_active) view_file.end(ctx);
                 for (0..opened.closes) |_| ctx.close();
             },
         }
@@ -1173,6 +1325,7 @@ fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
                 break;
             }
             const done = stack.pop().?;
+            if (done.view_active) view_file.end(ctx);
             for (0..done.closes) |_| ctx.close();
             inherit = done.inherit;
             direction = done.direction;

@@ -73,6 +73,7 @@ const Chips = struct {
     buffers: [ROWS_MAX][LABEL_BYTES_MAX]u8,
     count: u32,
     clicks: u32 = 0,
+    tick: u32 = 0,
 
     const Cx = elements.Cx(Chips);
 
@@ -107,6 +108,15 @@ const Chips = struct {
         return .none;
     }
 
+    /// One changing label beside a 200-chip column wrapped in `.cached(1)`.
+    fn render_cached(chips: *Chips, window: *elements.Window, cx: *Cx) Element {
+        _ = window;
+        chips.tick +%= 1;
+        return elements.div().flex_col().gap(.sm)
+            .child(cx.fmt("Frame {d}", .{chips.tick}))
+            .child(elements.view(Chips, chips, Chips.render).id("chips_panel").cached(1));
+    }
+
     fn on_click(chips: *Chips, cx: *Cx) void {
         _ = cx;
         chips.clicks += 1;
@@ -115,7 +125,7 @@ const Chips = struct {
 
 /// `build` is the element API without the lowering into the frame; `empty` is a frame with no
 /// element, the cost that both APIs share.
-const Api = enum { old, new, build, empty, text_measure, text_paint };
+const Api = enum { old, new, cached, build, empty, text_measure, text_paint };
 
 const LINE_BYTES_MAX = 128;
 
@@ -319,6 +329,7 @@ fn frame(ctx: *Context, recorder: *ymui.testing.Testing, chips: *Chips, api: Api
     const built = switch (api) {
         .old => chips.old_api(ctx),
         .new => elements.mount(ctx, Chips, chips, Chips.render),
+        .cached => elements.mount(ctx, Chips, chips, Chips.render_cached),
         .build => elements.mount(ctx, Chips, chips, Chips.render_build),
         .empty => {},
         .text_measure, .text_paint => unreachable,
@@ -377,6 +388,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer gpa.destroy(chips);
     chips.count = rows;
     chips.clicks = 0;
+    chips.tick = 0;
     for (0..rows) |index| {
         chips.labels[index] = try std.mem.print(&chips.buffers[index], "Skills ({d})", .{index});
     }

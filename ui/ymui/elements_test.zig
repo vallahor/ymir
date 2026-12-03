@@ -268,3 +268,128 @@ test "elements: frames after the first allocate nothing" {
     }
     try expect_equal(before, counting.allocations);
 }
+
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: cached div replays unchanged subtree and matches uncached output" {
+    const Scene = struct {
+        use_cache: bool = true,
+        key: u64 = 1,
+        tick: u32 = 0,
+
+        const Cx = elements.Cx(@This());
+
+        pub fn render(s: *@This(), _: *Window, cx: *Cx) Element {
+            var panel = div().id("panel").flex_col().gap(.xs);
+            if (s.use_cache) panel = panel.cached(s.key);
+            for (0..4) |i| {
+                _ = panel.child(elements.Button.new(switch (i) {
+                    0 => "c0",
+                    1 => "c1",
+                    2 => "c2",
+                    else => "c3",
+                }).label("item"));
+            }
+            return div().flex_col().child(cx.fmt("Tick {d}", .{s.tick})).child(panel);
+        }
+    };
+
+    const full_ctx = try Context.create(gpa, .{});
+    defer full_ctx.destroy(gpa);
+    var full_t: Testing = .init(gpa, .pixels(.{ .width = 600, .height = 600 }, 1));
+    defer full_t.deinit();
+    const cached_ctx = try Context.create(gpa, .{});
+    defer cached_ctx.destroy(gpa);
+    var cached_t: Testing = .init(gpa, .pixels(.{ .width = 600, .height = 600 }, 1));
+    defer cached_t.deinit();
+
+    var full_scene: Scene = .{ .use_cache = false };
+    var cached_scene: Scene = .{ .use_cache = true };
+    const full_root: elements.Root(Scene) = .{ .view = &full_scene };
+    const cached_root: elements.Root(Scene) = .{ .view = &cached_scene };
+
+    for (0..3) |step| {
+        full_scene.tick = @intCast(step);
+        cached_scene.tick = @intCast(step);
+        _ = try full_t.settle(full_ctx, full_root);
+        _ = try cached_t.settle(cached_ctx, cached_root);
+        try std.testing.expectEqualStrings(full_t.recorded(), cached_t.recorded());
+    }
+    try expect(cached_ctx.views.total.replays >= 2);
+}
+
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: nested child views and view-local cx.notify dirty only the notified view" {
+    const Child = struct {
+        label: []const u8,
+        count: u32 = 0,
+        renders: u32 = 0,
+        notify_in_render: bool = false,
+
+        const Cx = elements.Cx(@This());
+
+        fn render(c: *@This(), _: *Window, cx: *Cx) Element {
+            c.renders += 1;
+            if (c.notify_in_render) {
+                c.notify_in_render = false;
+                cx.notify();
+            }
+            return div().flex_row().gap(.xs)
+                .child(cx.fmt("{s}:{d}", .{ c.label, c.count }))
+                .child(elements.Button.new(c.label).tag(c.label).label("inc")
+                .on_click(cx.listener(on_click)));
+        }
+
+        fn on_click(c: *@This(), cx: *Cx) void {
+            c.count += 1;
+            cx.notify();
+        }
+    };
+
+    const Parent = struct {
+        a: Child = .{ .label = "child_a" },
+        b: Child = .{ .label = "child_b" },
+
+        const Cx = elements.Cx(@This());
+
+        pub fn render(p: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().gap(.sm)
+                .child(text("header"))
+                .child(elements.view(Child, &p.a, Child.render).id("va").cached(1))
+                .child(elements.view(Child, &p.b, Child.render).id("vb").cached(1));
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(40, 12));
+    defer t.deinit();
+    var parent: Parent = .{};
+    const root: elements.Root(Parent) = .{ .view = &parent };
+
+    // Frame 0 builds both; Frame 1 replays both without calling render.
+    _ = try t.settle(ctx, root);
+    const a0 = parent.a.renders;
+    const b0 = parent.b.renders;
+    _ = try t.settle(ctx, root);
+    try expect_equal(a0, parent.a.renders);
+    try expect_equal(b0, parent.b.renders);
+
+    // Clicking child_a runs its listener, calls cx.notify() -> redo_frame updates child_a
+    // and leaves child_b unchanged in content.
+    try t.click_tag(ctx, "child_a");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), parent.a.count);
+    try expect_equal(@as(u32, 0), parent.b.count);
+    try expect(has(&t, "\"child_a:1\""));
+    try expect(has(&t, "\"child_b:0\""));
+
+    // Calling notify_view on child_a outside dispatch marks only child_a dirty without redo_frame.
+    const a_before = parent.a.renders;
+    const b_before = parent.b.renders;
+    ctx.window.notify_view(&parent.a);
+    try expect(!ctx.redo);
+    _ = try @import("renderer.zig").run_frame(ctx, &t, root);
+    try expect(!ctx.redo);
+    try expect_equal(a_before + 1, parent.a.renders);
+    try expect_equal(b_before, parent.b.renders);
+}
