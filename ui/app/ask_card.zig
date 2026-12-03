@@ -1691,14 +1691,10 @@ pub const AskCard = struct {
         sources: *Sources,
     ) Error!?Outcome {
         const draft = &card.drafts[card.cur];
-        const row = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_other",
-            .width = .grow,
-            .padding_x = .md,
-            .padding_y = .sm,
-            .gap = .sm,
-            .align_y = .start,
-        });
+        const row = try ctx.make_id(@src(), .none);
+        var row_tree = elements.open(ctx);
+        const row_box = try row_tree.begin_free(ctx, div().with_id(row).tag("ask_other")
+            .w(.grow).px(.md).py(.sm).gap(.sm).items_start());
         if (count < DIGITS.len) {
             try ymui.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
         }
@@ -1737,7 +1733,7 @@ pub const AskCard = struct {
                 .format = DropCtx.format,
             })
             .show(ctx, @src());
-        ymui.row_end(ctx);
+        row_box.end(ctx);
         card.focus_field = null;
         card.other_id = typed.id;
         card.other_caret = typed.caret;
