@@ -1556,8 +1556,8 @@ pub const Panel = struct {
     fn draw_branch_row(panel: *Panel, ctx: *Context, b: BranchEntry, idx: usize) Error!void {
         const opened = panel.is_open("b", b.name);
         const column_id = try ctx.make_id(@src(), .{ .number = idx });
-        const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
-            .flex_col().w(.grow).gap(.xs));
+        const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+            .with_id(column_id));
         defer column.end(ctx);
 
         if (try ymui.buttons.button(ctx, @src(), b.name, .{
@@ -1573,8 +1573,8 @@ pub const Panel = struct {
         }
 
         if (opened) {
-            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
-                .px(.sm).gap(.xs));
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                .at(@src()));
             defer row.end(ctx);
 
             if (!b.current) {
