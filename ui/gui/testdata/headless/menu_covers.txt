@@ -18,7 +18,7 @@ agent {"type":"message_start","message":{"role":"assistant","content":[],"timest
 agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"codemode","arguments":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}],"timestamp":1761700001000}}
 agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"codemode","args":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}
 agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"codemode","result":{"content":[{"type":"text","text":"Started yw_menu_1."}]},"isError":false}
-# running: it has a tab
+# running: its sidebar row
 wait "=Unnamed worker"
 # Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
 click "Work · 1 tool"
@@ -27,7 +27,11 @@ drag 640 300 480 300
 expect "Run the full test suite"
 drag 480 300 640 300
 # the worker row alone: its tooltip
-move "=Unnamed worker" #2
+# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
+# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
+# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
+# So the sidebar row is the only "Unnamed worker".
+move "=Unnamed worker"
 wait "Click to open its transcript"
 move 700 400
 wait-gone "Click to open its transcript"
