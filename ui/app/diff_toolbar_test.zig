@@ -220,6 +220,94 @@ fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32) !void {
     try testing.expect(view.source_menu);
 }
 
+// reference: src/gui/app_panel.odin:312
+test "diff toolbar: view controls match recorded frame before component move" {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    const view = &screen.view;
+    const files = [_]diff_view.FileInput{.{ .path = "fixture.zig", .add = 12, .del = 3 }};
+    try view.load(&files, "main", "main");
+    view.pick = .changes;
+    view.tests_count = 2;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 540, .height = 120 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &screen);
+    const before_record =
+        \\frame pixel 540x120
+        \\rectangle 0,0 540x32 color=tab_bar radius=none tag=panel_tabs
+        \\rectangle 0,2 83x30 color=tab_active radius=round tag=panel_tab
+        \\text 10,10.5 12x12 role=ui color=strong "±" icon=file_diff
+        \\text 29,9.5 28x14 role=small color=text "Diff"
+        \\text 65,10.5 12x12 role=ui color=muted "×" icon=close
+        \\text 494,7 14x14 role=ui color=muted "+" icon=plus
+        \\text 521,7 14x14 role=ui color=muted "⤢" icon=expand
+        \\rectangle 0,32 540x88 color=background radius=card
+        \\scissor_start 0,32 540x34
+        \\text 13,41 56x16 role=ui color=text "Changes"
+        \\text 73,43 12x12 role=small color=faint "▾" icon=chevron_down
+        \\scissor_start 94,42 29x14
+        \\text 94,42 28x14 role=small color=muted "main"
+        \\scissor_end 0,0 0x0
+        \\text 127,43 12x12 role=small color=faint "→" icon=arrow_right
+        \\text 150,42 28x14 role=small color=text "main"
+        \\text 182,43 12x12 role=small color=faint "▾" icon=chevron_down
+        \\text 266,41 24x16 role=mono color=success "+12"
+        \\text 294,41 16x16 role=mono color=danger "-3"
+        \\text 325,42 14x14 role=ui color=muted "↻" icon=refresh
+        \\text 353,42 14x14 role=ui color=muted "⊟" icon=collapse_all
+        \\rectangle 376,37 46x24 color=background radius=card tag=views
+        \\rectangle 378,39 20x20 color=selection radius=round tag=stacked
+        \\text 381,42 14x14 role=ui color=strong "☰" icon=stacked
+        \\text 403,42 14x14 role=ui color=muted "◫" icon=split
+        \\rectangle 426,37 24x24 color=selection radius=round tag=wrap
+        \\text 431,42 14x14 role=ui color=strong "↩" icon=wrap
+        \\rectangle 454,37 24x24 color=selection radius=round tag=ws
+        \\text 459,42 14x14 role=ui color=strong "¶" icon=whitespace
+        \\text 487,42 14x14 role=ui color=muted "⚗" icon=flask_conical_off
+        \\text 515,42 14x14 role=ui color=muted "⊢" icon=tree
+        \\border 0,32 540x34 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
+        \\scissor_end 0,0 0x0
+        \\scissor_start 0,66 540x54
+        \\scissor_start 0,66 540x32
+        \\rectangle 0,66 540x32 color=background radius=none tag=file_0
+        \\text 8,74 16x16 role=ui color=muted "▾" icon=chevron_down
+        \\text 24,74 16x16 role=ui color=muted "▯" icon=file
+        \\scissor_start 46,74 89x16
+        \\text 46,74 88x16 role=ui color=strong "fixture.zig"
+        \\scissor_end 0,0 0x0
+        \\text 143,76 12x12 role=ui color=faint "⧉" icon=copy
+        \\text 167,76 12x12 role=ui color=faint "▯" icon=file
+        \\text 480,74 24x16 role=mono color=success "+12"
+        \\text 511,74 16x16 role=mono color=danger "-3"
+        \\scissor_end 0,0 0x0
+        \\scissor_end 0,0 0x0
+        \\
+    ;
+    try testing.expectEqualStrings(before_record, t.recorded());
+
+    // Click each migrated toolbar button and check state transitions.
+    try t.click_tag(ctx, "split");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.split);
+    try t.click_tag(ctx, "stacked");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!view.split);
+    try t.click_tag(ctx, "wrap");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!view.wrap);
+    try t.click_tag(ctx, "ws");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.whitespace);
+    try t.click_tag(ctx, "tests");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.hide_tests);
+    try t.click_tag(ctx, "tree");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.tree);
+}
+
 /// The `x,y wxh` box at the start of a recorded command.
 fn parse_box(bytes: []const u8) !Rect {
     const head = bytes[0 .. std.mem.findScalar(u8, bytes, ' ') orelse return error.BadBox];
