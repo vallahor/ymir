@@ -26,6 +26,8 @@ const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
 const SideRow = components.SideRow;
 const TextLine = components.TextLine;
+const TabBody = components.TabBody;
+const FoldEntry = components.FoldEntry;
 const ShimmerLabel = components.ShimmerLabel;
 const div = elements.div;
 
@@ -675,4 +677,71 @@ test "kit: ShimmerLabel sweeps a muted caption with a band and keeps a still one
     });
     try expect(line_has(&t, band, ""));
     try expect_equal(1, std.mem.count(u8, t.recorded(), "shimmer "));
+}
+
+const TabBodyView = struct {
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+        return div().flex_col().w(.grow).tag("col").child(TabBody.new().tag("body")
+            .child(elements.text("First")).child(elements.text("Second")));
+    }
+};
+
+// no reference test: git grep -n -i 'tab_body\|fold_entry' a0301b53d -- src/ finds nothing;
+// the Git and jj tab bodies (src/gui/app_git_tabs.odin:1103, :1565) start sm in from the pane.
+test "kit: TabBody is a full-width column with sm padding and an sm gap" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TabBodyView = .{};
+    const root: elements.Root(TabBodyView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const body = try box_of(ctx, "body");
+    try expect_equal(try width_of(ctx, "col"), body.width);
+    const pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const first = try text_box(&t, "\"First\"");
+    try expect_equal(body.x + pad, first.x);
+    try expect_equal(body.y + pad, first.y);
+    const second = try text_box(&t, "\"Second\"");
+    try expect_equal(first.x, second.x);
+    try expect_equal(first.y + first.height + pad, second.y);
+}
+
+const FoldEntryView = struct {
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+        return div().flex_col().w(.grow).tag("col").child(FoldEntry.new().tag("entry")
+            .child(elements.text("Head"))
+            .child(FoldEntry.actions().tag("actions").child(elements.text("Act"))
+            .child(elements.text("More"))));
+    }
+};
+
+// no reference test: git grep -n -i 'tab_body\|fold_entry' a0301b53d -- src/ finds nothing;
+// an open branch, commit or bookmark shows its actions in a row under it.
+test "kit: FoldEntry stacks its head and its actions row xs apart; the actions sit sm in" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: FoldEntryView = .{};
+    const root: elements.Root(FoldEntryView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const entry = try box_of(ctx, "entry");
+    try expect_equal(try width_of(ctx, "col"), entry.width);
+    const actions = try box_of(ctx, "actions");
+    try expect_equal(entry.width, actions.width);
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const head = try text_box(&t, "\"Head\"");
+    try expect_equal(entry.x, head.x);
+    try expect_equal(head.y + head.height + gap, actions.y);
+    const act = try text_box(&t, "\"Act\"");
+    try expect_equal(actions.x + inset, act.x);
+    try expect_equal(actions.y, act.y);
+    const more = try text_box(&t, "\"More\"");
+    try expect_equal(act.x + act.width + gap, more.x);
 }
