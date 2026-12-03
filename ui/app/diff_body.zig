@@ -262,14 +262,14 @@ pub const Body = struct {
             .bytes = &body.comment_bytes,
             .len = body.comment_len,
         };
-        _ = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-            .tag = "diff_comment",
-            .placeholder = "Add a comment…",
-            .placeholder_focused = true,
-            .multiline = true,
-            .lines = 2,
-            .focus = if (body.comment_focus) true else null,
-        });
+        _ = try ymui.Input.new(.none).value(&buffer)
+            .tag("diff_comment")
+            .placeholder("Add a comment…")
+            .placeholder_focused(true)
+            .multiline(true)
+            .lines(2)
+            .focus(if (body.comment_focus) true else null)
+            .show(ctx, @src());
         body.comment_focus = false;
         body.comment_len = buffer.len;
         _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs });

@@ -1,5 +1,6 @@
 //! A searchable command dialog. Return command indices; the caller runs the actions.
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const dialog = @import("dialog.zig");
 const input = @import("text_input.zig");
@@ -260,13 +261,13 @@ fn search_input(
 ) Error!input.InputResult {
     var buffer: input.TextBuffer = .{ .bytes = &state.bytes, .len = state.len };
     if (state.reset_caret) buffer.caret_to = state.len;
-    const result = try input.text_input(ctx, @src(), &buffer, .{
-        .tag = options.search_tag,
-        .placeholder = options.placeholder,
-        .accessible_label = options.placeholder,
-        .tab_index = options.tab_index,
-        .focus = if (ctx.focus == card) true else null,
-    });
+    const result = try Input.new(.none).value(&buffer)
+        .tag(options.search_tag)
+        .placeholder(options.placeholder)
+        .label(options.placeholder)
+        .tab_index(options.tab_index)
+        .focus(if (ctx.focus == card) true else null)
+        .show(ctx, @src());
     state.len = buffer.len;
     state.reset_caret = false;
     return result;

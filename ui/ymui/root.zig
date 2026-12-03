@@ -107,6 +107,7 @@ pub const progress_ring_end = progress.progress_ring_end;
 pub const RingOptions = progress.RingOptions;
 pub const Slider = @import("slider.zig");
 pub const NumberInput = @import("number_input.zig");
+pub const Input = @import("input.zig");
 pub const Canvas = @import("canvas.zig");
 pub const CanvasOptions = Canvas.CanvasOptions;
 pub const canvas_begin = Canvas.canvas_begin;

@@ -1,6 +1,7 @@
 //! A swatch trigger with an anchored palette, hex input and optional channel controls.
 
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
@@ -278,15 +279,15 @@ fn hex_input(
     var draft = text_input.TextBuffer.init(&state.draft);
     draft.len = state.len;
     if (request.reset) draft.caret_to = draft.len;
-    const input = try text_input.text_input(ctx, @src(), &draft, .{
-        .tag = options.hex_tag,
-        .role = .mono,
-        .accessible_label = "Hex color",
-        .enter = .submit,
-        .height = .{ .fixed = hex_height(ctx, options.size) },
-        .invalid = state.invalid,
-        .focus = if (request.focus) true else null,
-    });
+    const input = try Input.new(.none).value(&draft)
+        .tag(options.hex_tag)
+        .role(.mono)
+        .label("Hex color")
+        .enter(.submit)
+        .height(.{ .fixed = hex_height(ctx, options.size) })
+        .invalid(state.invalid)
+        .focus(if (request.focus) true else null)
+        .show(ctx, @src());
     state.len = @intCast(draft.len);
     const parsed = parse_hex(draft.text()) catch null;
     if (input.changed or input.submitted) {

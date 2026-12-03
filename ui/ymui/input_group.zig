@@ -5,6 +5,7 @@
 const InputGroup = @This();
 
 const std = @import("std");
+const Input = @import("input.zig");
 const buttons = @import("buttons.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
@@ -56,7 +57,8 @@ const Look = struct {
     disabled: bool = false,
     tab_index: u16 = 0,
     width: element.Sizing = .grow,
-    input: text_input.InputOptions = .{},
+    /// The input; its buffer is the group's `value`.
+    input: Input = .{},
     prefix: Addon = .none,
     suffix: Addon = .none,
     /// Extra add-ons follow the legacy slot on each side, in slice order.
@@ -116,9 +118,9 @@ pub fn width(group: InputGroup, sizing: element.Sizing) InputGroup {
     return next;
 }
 
-pub fn input(group: InputGroup, options: text_input.InputOptions) InputGroup {
+pub fn input(group: InputGroup, field: Input) InputGroup {
     var next = group;
-    next.look.input = options;
+    next.look.input = field;
     return next;
 }
 
@@ -178,8 +180,8 @@ pub fn show(group: InputGroup, ctx: *Context, src: SourceLocation) Error!Result 
         if (options.suffixes.len > ADDONS_MAX) return error.ElementsFull;
         return draw(ctx, src, group.key, buffer, options, false);
     }
-    std.debug.assert(!options.input.multiline);
-    if (options.input.placeholder.len == 0) options.input.placeholder = "Search";
+    std.debug.assert(!options.input.look.multiline);
+    if (options.input.look.placeholder.len == 0) options.input.look.placeholder = "Search";
     options.prefix = .{ .icon = .search };
     options.suffix = .{ .button = .{
         .face = .{ .icon = .{ .glyph = .close, .label = group.clear_button.label } },
@@ -199,7 +201,7 @@ fn draw(
     searching: bool,
 ) Error!Result {
     const group_id = try ctx.make_id(src, key);
-    var entry = options.input;
+    var entry = options.input.look;
     entry.disabled = entry.disabled or options.disabled;
     if (options.tab_index != 0) entry.tab_index = options.tab_index;
     const input_src = @src();
@@ -241,7 +243,7 @@ fn draw(
     const escape = can_clear and buffer.len > 0 and
         (entry.focus orelse (ctx.focus == input_id)) and take_escape(ctx, src);
     var result: Result = .{
-        .input = try text_input.text_input(ctx, input_src, buffer, entry),
+        .input = try with_look(options.input, buffer, entry).show(ctx, input_src),
         .prefix_fired = prefix_fired,
         .prefix_actions = prefix_actions,
     };
@@ -250,9 +252,16 @@ fn draw(
     result.suffix_fired = try addon(ctx, @src(), options.suffix, state);
     result.suffix_actions = try addons(ctx, @src(), options.suffixes, state);
     if (can_clear and (escape or result.suffix_fired) and buffer.len > 0) {
-        try clear(ctx, src, buffer, entry, &result);
+        try clear(ctx, src, with_look(options.input, buffer, entry), &result);
     }
     return result;
+}
+
+/// The group's input over `buffer` with the look that the group resolved.
+fn with_look(field: Input, buffer: *text_input.TextBuffer, look: text_input.InputOptions) Input {
+    var resolved = field.value(buffer);
+    resolved.look = look;
+    return resolved;
 }
 
 fn take_escape(ctx: *Context, src: SourceLocation) bool {
@@ -272,12 +281,12 @@ fn take_escape(ctx: *Context, src: SourceLocation) bool {
 fn clear(
     ctx: *Context,
     src: SourceLocation,
-    buffer: *text_input.TextBuffer,
-    options: text_input.InputOptions,
+    field: Input,
     result: *Result,
 ) Error!void {
+    const buffer = field.target orelse unreachable; // `with_look` sets the target.
     if (result.input.focused) {
-        try result.input.apply(ctx, buffer, options, .clear);
+        try result.input.apply(ctx, field, .clear);
     } else {
         buffer.set("") catch unreachable; // An empty query fits any buffer.
         result.input.caret = 0;

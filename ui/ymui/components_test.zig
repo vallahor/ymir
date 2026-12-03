@@ -368,11 +368,8 @@ test "components: Input wraps text_input with change, submit, invalid, and disab
 
         pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
             return div().flex_col().w_full().p(.xs).child(
-                Input.new("name", &v.buf, .{
-                    .placeholder = "Type name",
-                    .invalid = v.invalid,
-                    .disabled = v.disabled,
-                })
+                Input.new(.none).value(&v.buf).placeholder("Type name").invalid(v.invalid)
+                    .disabled(v.disabled).element().id("name")
                     .tag("field")
                     .on_change(cx.listener(@This().on_change))
                     .on_submit(cx.listener(@This().on_submit)),
@@ -687,7 +684,7 @@ test "components: frames after the first allocate nothing" {
             return div().flex_col().gap(.xs).p(.xs)
                 .child(Button.new("b").tag("b").label("Go").on_click(cx.listener(@This().hit)))
                 .child(IconButton.new("ib", .refresh).tooltip("Refresh"))
-                .child(Input.new("in", &v.buf, .{ .placeholder = "x" }))
+                .child(Input.new(.none).value(&v.buf).placeholder("x").element().id("in"))
                 .child(Tabs.new("t", &v.tab, &.{ "A", "B" }, .{}))
                 .child(Popover.new("p", &v.open, Button.new("pt").label("P"), .{}));
         }

@@ -846,14 +846,13 @@ fn pool_field(
     defer controls.settings_row_end(ctx);
 
     var buffer: TextBuffer = .{ .bytes = bytes, .len = len.* };
-    const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .key = .{ .text = tag },
-        .tag = tag,
-        .placeholder = hint,
-        .presentation = if (mask) .password else .plain,
-        .width = .{ .fixed = controls.px(ctx, FIELD_WIDTH, 30) },
-        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
-    });
+    const typed = try ymui.Input.new(.{ .text = tag }).value(&buffer)
+        .tag(tag)
+        .placeholder(hint)
+        .presentation(if (mask) .password else .plain)
+        .width(.{ .fixed = controls.px(ctx, FIELD_WIDTH, 30) })
+        .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
+        .show(ctx, @src());
     len.* = buffer.len;
     if (slot < pool.field_ids.len) pool.field_ids[slot] = typed.id;
     return typed.submitted;

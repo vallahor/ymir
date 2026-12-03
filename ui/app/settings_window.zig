@@ -866,16 +866,15 @@ pub const Window = struct {
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
         const padding: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad));
         const line = ctx.label_size(.{ .role = .ui }, " ").height;
-        const typed = try window.field_menu.draw(ctx, @src(), &buffer, false, .{
-            .tag = "settings_search_input",
-            .undo = &window.search_undo,
-            .accessible_label = "Search settings",
-            .placeholder = "Search settings",
-            .placeholder_focused = pixels,
-            .embedded = true,
-            .embedded_padding = if (pixels) .toolbar_pad else .none,
-            .height = if (pixels) .{ .fixed = line + 2 * padding } else .grow,
-        });
+        const typed = try window.field_menu.draw(ctx, @src(), ymui.Input.new(.none).value(&buffer)
+            .tag("settings_search_input")
+            .undo(&window.search_undo)
+            .label("Search settings")
+            .placeholder("Search settings")
+            .placeholder_focused(pixels)
+            .embedded(true)
+            .embedded_padding(if (pixels) .toolbar_pad else .none)
+            .height(if (pixels) .{ .fixed = line + 2 * padding } else .grow), false);
         window.len = buffer.len;
         if (typed.changed) {
             window.cursor = 0;

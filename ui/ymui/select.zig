@@ -635,12 +635,12 @@ fn draw_list(
         var filter_tag: [tag_bytes_max]u8 = undefined;
         var placeholder = frame.options.search_placeholder;
         if (placeholder.len == 0 and frame.selection == .multiple) placeholder = "Filter choices";
-        const result = try text_input.text_input(ctx, @src(), buffer, .{
-            .tag = tag_with(&filter_tag, options.tag, "filter", null),
-            .focus = if (state.focus_filter) true else null,
-            .width = .grow,
-            .placeholder = placeholder,
-        });
+        const result = try @import("input.zig").new(.none).value(buffer)
+            .tag(tag_with(&filter_tag, options.tag, "filter", null))
+            .focus(if (state.focus_filter) true else null)
+            .width(.grow)
+            .placeholder(placeholder)
+            .show(ctx, @src());
         state.filter = result.id;
         state.focus_filter = false;
         if (result.changed) {

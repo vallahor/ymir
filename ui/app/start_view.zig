@@ -185,14 +185,14 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         .bytes = &prompt.branch_bytes,
         .len = prompt.branch_len,
     };
-    const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "worktree_branch",
-        .accessible_label = "Worktree branch name",
-        .placeholder = "Branch name (e.g. feat/my-change)",
-        .enter = .submit,
-        .height = .{ .fixed = ctx.metrics.control_height(.medium) },
-        .disabled = prompt.busy,
-    });
+    const input = try ymui.Input.new(.none).value(&buffer)
+        .tag("worktree_branch")
+        .label("Worktree branch name")
+        .placeholder("Branch name (e.g. feat/my-change)")
+        .enter(.submit)
+        .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+        .disabled(prompt.busy)
+        .show(ctx, @src());
     if (prompt.focus_next) {
         ctx.focus = input.id;
         prompt.focus_next = false;

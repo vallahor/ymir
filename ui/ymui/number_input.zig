@@ -10,6 +10,7 @@
 const NumberInput = @This();
 
 const std = @import("std");
+const Input = @import("input.zig");
 const metrics = @import("metrics.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
@@ -357,11 +358,11 @@ pub fn show(input: NumberInput, ctx: *Context, src: SourceLocation) Error!bool {
         var buffer: TextBuffer = .init(&number.bytes);
         buffer.len = number.len;
         if (replaced) buffer.caret_to = buffer.len;
-        const result = try text_input_file.text_input(ctx, @src(), &buffer, .{
-            .accessible_label = options.accessible_label,
-            .embedded = true,
-            .tab_index = options.tab_index,
-        });
+        const result = try Input.new(.none).value(&buffer)
+            .label(options.accessible_label)
+            .embedded(true)
+            .tab_index(options.tab_index)
+            .show(ctx, @src());
         ctx.close();
         assert(buffer.len <= text_bytes_max);
         number.len = @intCast(buffer.len);

@@ -342,13 +342,13 @@ fn draw_menu(self: *FontSettings, ctx: *Context, field_id: Id, which: Family, w:
         .bytes = &self.filter_bytes,
         .len = self.filter_len,
     };
-    const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "font_filter",
-        .accessible_label = "Filter fonts",
-        .placeholder = "Filter fonts…",
-        .enter = .submit,
-        .height = .{ .fixed = controls.px(ctx, 26, 1) },
-    });
+    const input = try ymui.Input.new(.none).value(&buffer)
+        .tag("font_filter")
+        .label("Filter fonts")
+        .placeholder("Filter fonts…")
+        .enter(.submit)
+        .height(.{ .fixed = controls.px(ctx, 26, 1) })
+        .show(ctx, @src());
     self.field = input.id;
     if (self.focus_filter) {
         ctx.focus = input.id;

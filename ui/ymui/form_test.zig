@@ -1,4 +1,5 @@
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
@@ -39,11 +40,11 @@ fn draw_field(
 ) context.Error!void {
     const field = try form.field_begin(ctx, @src(), Field.new(.{ .text = tag }).label(label)
         .required(true).error_text(if (invalid) "Required" else ""));
-    const result = try input.text_input(ctx, @src(), buffer, .{
-        .tag = tag,
-        .invalid = field.invalid,
-        .disabled = field.disabled,
-    });
+    const result = try Input.new(.none).value(buffer)
+        .tag(tag)
+        .invalid(field.invalid)
+        .disabled(field.disabled)
+        .show(ctx, @src());
     form.field_end(ctx, @src(), .{ .id = result.id, .submitted = result.submitted });
 }
 

@@ -55,10 +55,6 @@ const StyledLabelSlot = struct {
     primary: []const u8,
     options: styled_label.Options,
 };
-const InputSlot = struct {
-    buffer_ref: ViewIndex,
-    options: Input.Options,
-};
 const ListItemMenuSlot = struct {
     hint: []const u8,
 };
@@ -316,89 +312,7 @@ pub const IconAction = @import("kit/icon_action.zig");
 pub const TextLink = @import("kit/text_link.zig");
 pub const FoldSummary = @import("kit/fold_summary.zig");
 
-/// Text input wrapping `ui/ymui/text_input.zig`.
-pub const Input = struct {
-    pub const Options = struct {
-        accessible_label: []const u8 = "",
-        placeholder: []const u8 = "",
-        placeholder_focused: bool = false,
-        role: metrics.TextRole = .ui,
-        type_style: metrics.TypeStyle = .normal,
-        multiline: bool = false,
-        wrap_width: ?f32 = null,
-        enter: text_input.EnterKey = .new_line,
-        escape: text_input.EscapeKey = .deselect,
-        lines: u16 = 1,
-        min_line_height: f32 = 0,
-        width: element.Sizing = .grow,
-        height: ?element.Sizing = null,
-        embedded: bool = false,
-        fill: ?command.ColorToken = null,
-        disabled: bool = false,
-        read_only: bool = false,
-        presentation: text_input.Presentation = .plain,
-        clear_button: bool = false,
-        invalid: bool = false,
-        tab_index: u16 = 0,
-    };
-
-    pub fn new(
-        name: []const u8,
-        buffer: *text_input.TextBuffer,
-        options: Options,
-    ) Element {
-        const window = elements.active_window();
-        const ref = window.add_ref(buffer) orelse return .none;
-        const index = window.alloc_slot(InputSlot, .{
-            .buffer_ref = ref,
-            .options = options,
-        }) orelse return .none;
-        return elements.widget(.{ .lower = lower_input, .data = index }).id(name);
-    }
-};
-
-fn lower_input(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    const data = window.get_slot(InputSlot, window.widget_of(node).data);
-    const buffer = window.ref_of(text_input.TextBuffer, data.buffer_ref);
-    const o = data.options;
-    const width = if (meta.width != .fit) meta.width else o.width;
-    const height = if (meta.height != .fit) meta.height else o.height;
-    const result = try text_input.text_input(ctx, @src(), buffer, .{
-        .key = .{ .number = @backingInt(id) },
-        .tag = meta.tag,
-        .accessible_label = if (meta.label.len > 0) meta.label else o.accessible_label,
-        .placeholder = o.placeholder,
-        .placeholder_focused = o.placeholder_focused,
-        .role = if (meta.role_set) meta.role else o.role,
-        .type_style = if (meta.type_style != .normal) meta.type_style else o.type_style,
-        .multiline = o.multiline,
-        .wrap_width = o.wrap_width,
-        .enter = o.enter,
-        .escape = o.escape,
-        .lines = o.lines,
-        .min_line_height = o.min_line_height,
-        .width = width,
-        .height = height,
-        .embedded = o.embedded,
-        .fill = o.fill,
-        .disabled = o.disabled or meta.disabled,
-        .read_only = o.read_only,
-        .presentation = o.presentation,
-        .clear_button = o.clear_button,
-        .invalid = o.invalid,
-        .tab_index = if (meta.tab_index != 0) meta.tab_index else o.tab_index,
-    });
-    if (meta.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, result.id, meta.tooltip_text, meta.tooltip_options);
-    }
-    if (result.changed and meta.change != .none) {
-        try window.queue(meta.change, .{ .changed = true });
-    }
-    if (result.submitted and meta.submit != .none) {
-        try window.queue(meta.submit, .submitted);
-    }
-}
+pub const Input = @import("input.zig");
 
 /// A selectable list row wrapping `component.list_item` and `component.menu_item`.
 pub const ListItem = struct {
