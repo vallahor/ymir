@@ -120,9 +120,12 @@ A worker shows no card. Its ask goes to its parent, the holder, which answers in
 
 Only the holder of an ask answers it, once, and the worker accepts only the answer to its own ask. A message is
 never an answer: `msg` refuses a text that starts with `[ymir approval` (any case, after white space: a wake
-or an item mail) and a reply to such a mail. An ask with no answer after `ask_timeout_s` is a deny. A holder that
-ended, or a top session that no user watches, is a deny at once. The refusal tells the worker who denied the call
-and why, so it can report the block.
+or an item mail) and a reply to such a mail. An ask with no answer after `ask_timeout_s` (seconds, a fraction
+too) is a deny. A holder that ended, or a top session that no user watches, is a deny at once. With the policy key
+`"unattended": "wait"` an ask to a top session that no user watches waits up to `ask_timeout_s` instead; it is
+still a deny when nobody answers. The most local layer that sets either key decides. Each ask uses the key of
+the session that sends it on: the worker's own for its ask, the holder's for an ask it passes up. The refusal
+tells the worker who denied the call and why, so it can report the block.
 
 A holder can send an action that its policy allows on to someone else, with the policy key `escalate`:
 
