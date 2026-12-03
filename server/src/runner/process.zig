@@ -1343,7 +1343,6 @@ pub fn run(
         .ymir_server_exe = self_exe,
         .path_env = init.environ_map.get("PATH") orelse "",
         .runner_env = shell_env,
-        .system_prompt = models.base.head,
         .codemode_tool = &session_catalog.codemode,
         .path_override = backend_overrides.claude_code.path,
         .max_children_override = backend_overrides.claude_code.max_children,
@@ -1368,7 +1367,6 @@ pub fn run(
         .ymir_server_exe = self_exe,
         .path_env = init.environ_map.get("PATH") orelse "",
         .runner_env = shell_env,
-        .system_prompt = models.base.head,
         .codemode_tool = &session_catalog.codemode,
         .path_override = backend_overrides.antigravity.path,
         .max_children_override = backend_overrides.antigravity.max_children,
@@ -1592,6 +1590,11 @@ pub fn run(
             .outcome = outcome,
         });
     }
+    // The drivers open at the first prompt: they start with the texts of this session.
+    try give_bridge_texts(arena, &models, &session_catalog, &.{
+        &claude_driver,
+        &antigravity_driver,
+    });
     var pin_kv: PinKv = undefined;
     if (global_db) |db| {
         pin_kv = .{ .db = db, .clock = system_clock.clock() };
@@ -2100,6 +2103,23 @@ fn login_of(
             null,
     };
     return null;
+}
+
+/// A bridged backend (Claude Code, Antigravity) offers codemode alone through its MCP server:
+/// it gets codemode's session description in the tools-only form and the native system text,
+/// not codemode's short text and the head alone.
+fn give_bridge_texts(
+    arena: std.mem.Allocator,
+    models: *const Models,
+    catalog: *const SessionCatalog,
+    drivers: []const *BackendDriver,
+) error{OutOfMemory}!void {
+    const codemode_text = try catalog.codemode_only_description(arena);
+    const system_text = try models.bridge_system(arena);
+    for (drivers) |driver| {
+        driver.config.codemode_description = codemode_text;
+        driver.config.system_prompt = system_text;
+    }
 }
 
 /// The project row is the model control channel. Only the worker's agent thread reads it.
@@ -3633,6 +3653,21 @@ const Models = struct {
     fn set_parts(models: *Models, parts: prompt.Parts) void {
         models.base.parts = parts;
         if (models.native_ready) models.native.set_parts(parts);
+    }
+
+    /// The system text of a bridged backend: the parts the native agent sends, in its order
+    /// (agent.zig `system_of`): the head, the tail (working directory, date, project
+    /// instructions, skills), the code tooling block and the policy block.
+    fn bridge_system(models: *const Models, arena: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        var parts = models.base.parts;
+        if (models.base.parts_source) |source| try source.fresh_fn(source.context, arena, &parts);
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        w.writeAll(models.base.head) catch return error.OutOfMemory;
+        prompt.write_tail(w, parts) catch return error.OutOfMemory;
+        w.writeAll(models.tooling_text) catch return error.OutOfMemory;
+        w.writeAll(models.base.policy_block) catch return error.OutOfMemory;
+        return out.written();
     }
 
     fn set_tooling_source(models: *Models, source: tooling.Source) void {
@@ -15561,6 +15596,146 @@ test "runner process: worker starts with antigravity + effort and live-switches 
     );
     try testing.expectEqualStrings("xhigh", agy_driver.config.thinking_level);
     try testing.expectEqualStrings("xhigh", claude_driver.config.thinking_level);
+}
+
+// no reference test: the reference's Claude Code route (src/agent/claude.odin:471 at a0301b53d)
+// runs Claude's own tools with no MCP bridge and no system text; the bridge is Zig only.
+test "runner process: a bridged backend gets the native codemode description and system text" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var system_clock: SystemClock = .init(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+
+    var stack = settings_layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = "sandbox", .value = "\"off\"" }} });
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
+    defer policy.deinit();
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .tree_trusted = true,
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &policy,
+        .stack = &stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .spill_run = 1,
+        .guard = .{ .kind = .passthrough, .available = false },
+        .bash = "",
+    });
+    defer session_tools.deinit(gpa, io);
+    var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
+    var session_catalog: SessionCatalog = undefined;
+    try session_catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system_clock.clock(),
+        .harness = &session_tools.harness,
+        .mcp_set = &mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = .{ .kind = .passthrough, .available = false },
+        .session = "s_1",
+    });
+    defer session_catalog.deinit();
+    try session_catalog.describe(.{ .form = .main, .project_lines = &.{"make -> check{}"} });
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const head = "You are the agent.";
+    const skills = "\n<skills>\n<skill>zig-lang</skill>\n</skills>\n";
+    var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .head = head,
+        .parts = .{
+            .cwd = root,
+            .date = "2026-12-03",
+            .instructions = &.{.{ .path = "/p/AGENTS.md", .text = "Use Zig." }},
+            .skills = skills,
+        },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    const tooling_block = "\n<code_tooling>\nTree-sitter covers .zig.\n</code_tooling>\n";
+    try models.set_tooling_block(tooling_block);
+    const policy_block = "\n<security_policy>\ndeny exec rm *\n</security_policy>\n";
+    models.set_policy_block(try gpa.dupe(u8, policy_block));
+
+    var claude_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
+        .product = .@"claude-code",
+        .cwd = root,
+        .session_id = "s_1",
+    });
+    defer claude_driver.deinit();
+    var agy_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = "s_1",
+    });
+    defer agy_driver.deinit();
+    try give_bridge_texts(arena, &models, &session_catalog, &.{ &claude_driver, &agy_driver });
+
+    // The native description of a session that sends codemode alone.
+    session_catalog.set_tools_only(true);
+    const native_text = for (session_catalog.tools().schemas()) |schema| {
+        if (std.mem.eql(u8, schema.name, AgentTool.NAME)) break schema.description;
+    } else return error.TestUnexpectedResult;
+    // The tail the native agent sends after the head (agent.zig `prefix`).
+    var tail: std.Io.Writer.Allocating = .init(arena);
+    try prompt.write_tail(&tail.writer, models.base.parts);
+    const native_system = try std.mem.concat(
+        arena,
+        u8,
+        &.{ head, tail.written(), tooling_block, policy_block },
+    );
+    for ([_]*BackendDriver{ &claude_driver, &agy_driver }) |driver| {
+        _ = try driver.start_mcp_for_test();
+        const reply = (try driver.mcp.?.handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
+        )) orelse return error.TestUnexpectedResult;
+        defer gpa.free(reply);
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, reply, .{});
+        const tools_list = parsed.value.object.get("result").?.object.get("tools").?.array;
+        try testing.expectEqual(1, tools_list.items.len);
+        const sent = tools_list.items[0].object.get("description").?.string;
+        try testing.expectEqualStrings(native_text, sent);
+
+        const system = driver.config.system_prompt;
+        try testing.expectEqualStrings(native_system, system);
+        try testing.expect(std.mem.find(u8, system, "Working directory: ") != null);
+        try testing.expect(std.mem.find(u8, system, "Date: 2026-12-03") != null);
+        try testing.expect(std.mem.find(
+            u8,
+            system,
+            "<project_instructions path=\"/p/AGENTS.md\">\nUse Zig.\n",
+        ) != null);
+        try testing.expect(std.mem.find(u8, system, skills) != null);
+        try testing.expect(std.mem.find(u8, system, tooling_block) != null);
+        try testing.expect(std.mem.find(u8, system, policy_block) != null);
+    }
 }
 
 // no reference test: CredentialPool PoolRotator wiring in process.zig is new in Ymir Zig server

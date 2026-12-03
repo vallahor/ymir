@@ -489,6 +489,19 @@ pub const SessionCatalog = struct {
         return session.agent_tools.describe(full);
     }
 
+    /// Codemode's description for a bridge that offers codemode alone (the MCP server of a
+    /// Claude Code or Antigravity backend): the text of the last `describe` in its tools-only
+    /// form, the one the native agent sends in the tools mode `codemode`. Not described yet:
+    /// codemode's own text.
+    pub fn codemode_only_description(
+        session: *const SessionCatalog,
+        arena: Allocator,
+    ) Allocator.Error![]const u8 {
+        var options = session.agent_tools.options orelse return AgentTool.DESCRIPTION;
+        options.tools_only = true;
+        return description.build(arena, options);
+    }
+
     /// The codemode preference of a settings change: the next request sends the descriptions
     /// built with it, and the pin adopts them. Any thread.
     pub fn set_preferred(session: *SessionCatalog, preferred: bool) void {
