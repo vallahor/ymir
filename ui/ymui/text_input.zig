@@ -791,18 +791,51 @@ fn draw_input(
     result.anchor = edit.anchor;
     result.focused = hit.focused;
     result.caret = edit.caret;
+    // A composition shows spliced in at the caret, and the text wraps again with it
+    // (reference: src/ui/text_area.odin:390-393). Its bytes stay in the buffer's free room
+    // for this drawing only: they leave before the input returns, and `buffer.len` stays.
+    const composition_all, const composition_cursor = ctx.composition();
+    const pending = if (hit.focused and !options.read_only)
+        composition_fit(composition_all, buffer.bytes.len - buffer.len)
+    else
+        "";
+    const pending_start = edit.caret;
+    const pending_tail = buffer.len - pending_start;
+    if (pending.len > 0) {
+        @memmove(
+            buffer.bytes[pending_start + pending.len ..][0..pending_tail],
+            buffer.bytes[pending_start..][0..pending_tail],
+        );
+        @memcpy(buffer.bytes[pending_start..][0..pending.len], pending);
+    }
+    defer if (pending.len > 0) @memmove(
+        buffer.bytes[pending_start..][0..pending_tail],
+        buffer.bytes[pending_start + pending.len ..][0..pending_tail],
+    );
+    const shown = buffer.bytes[0 .. buffer.len + pending.len];
+    // The view and the caret stand at the IME's cursor in the composition.
+    const caret_kept = edit.caret;
+    const anchor_kept = edit.anchor;
+    if (pending.len > 0) {
+        edit.caret += @intCast(@min(composition_cursor, pending.len));
+        edit.anchor = edit.caret;
+    }
+    defer {
+        edit.caret = caret_kept;
+        edit.anchor = anchor_kept;
+    }
     // The view follows the caret.
     var view = if (result.changed) unfolded(options) else options;
     if (!masked) view.presentation = .plain;
     if (frame.grow) |bounds| {
-        view.lines = fitted_lines(ctx, buffer.text(), view, bounds, edit.caret);
+        view.lines = fitted_lines(ctx, shown, view, bounds, edit.caret);
     }
     const lines = view.lines;
     const visual = if (view.wrap_width != null or has_folds(view))
-        locate(ctx, buffer.text(), edit.*, view)
+        locate(ctx, shown, edit.*, view)
     else
         null;
-    const caret_line = if (visual) |v| v.index else line_index(buffer.text(), edit.caret);
+    const caret_line = if (visual) |v| v.index else line_index(shown, edit.caret);
     if (caret_line < edit.top_line) edit.top_line = caret_line;
     if (caret_line >= edit.top_line + lines) edit.top_line = caret_line + 1 - lines;
     // A view that grew shows the lines above it again.
@@ -811,11 +844,11 @@ fn draw_input(
         var remaining = v.remaining;
         var last = v.index;
         while (edit.top_line > 0 and last + 1 < edit.top_line + lines) {
-            _ = remaining.next(ctx, buffer.text(), options.role, options.wrap_width) orelse break;
+            _ = remaining.next(ctx, shown, options.role, options.wrap_width) orelse break;
             last += 1;
         }
         break :last last;
-    } else line_index(buffer.text(), buffer.len);
+    } else line_index(shown, @intCast(shown.len));
     if (last_line + 1 < edit.top_line + lines) {
         edit.top_line = (last_line + 1) -| lines;
     }
@@ -824,7 +857,7 @@ fn draw_input(
     if (options.multiline or options.width == .fit) {
         edit.scroll_x = 0;
     } else if (hit.target) |target| {
-        const text = buffer.text();
+        const text = shown;
         const start = line_start(text, edit.caret);
         const line = text[start..line_end(text, edit.caret)];
         const inner = target.box.width - inset_x * 2;
@@ -892,11 +925,11 @@ fn draw_input(
             caret_inset = .{ .x = 0, .y = 0 };
         }
     } else {
-        const composition = if (hit.focused and !options.read_only) ctx.composition()[0] else "";
-        const caret_row = try draw_lines(ctx, src, buffer.text(), edit.*, .{
+        const caret_row = try draw_lines(ctx, src, shown, edit.*, .{
             .focused = hit.focused,
             .color = resolved.text(),
-            .composition = composition,
+            .composition_start = pending_start,
+            .composition_end = pending_start + @as(u32, @intCast(pending.len)),
             .caret_line = caret_line,
             .changed = result.changed,
             .gutter = gutter,
@@ -911,13 +944,8 @@ fn draw_input(
     ctx.close();
 
     if (hit.focused) {
-        const text = buffer.text();
-        const start = if (visual) |v| v.piece.start else line_start(text, edit.caret);
-        const composition, const composition_cursor = ctx.composition();
-        // The caret stands at the IME's cursor in the displayed composition.
-        const preedit = if (options.read_only) "" else composition[0..composition_cursor];
-        const prefix = display_width(ctx, options.role, text[start..edit.caret], masked) +
-            display_width(ctx, options.role, preedit, masked);
+        const start = if (visual) |v| v.piece.start else line_start(shown, edit.caret);
+        const prefix = display_width(ctx, options.role, shown[start..edit.caret], masked);
         // The pixel viewport already moves the row and its caret.
         const scroll_x = if (caret_owner != id and ctx.metrics.unit == .pixel) 0 else edit.scroll_x;
         ctx.set_caret(caret_owner, .{ .role = options.role, .box = .{
@@ -981,6 +1009,18 @@ const MASK_LABEL = label: {
     break :label bytes;
 };
 
+/// The start of the composition that fits in `room` bytes, cut at a codepoint edge.
+fn composition_fit(composition: []const u8, room: usize) []const u8 {
+    var len = @min(composition.len, room);
+    // A codepoint has at most 3 continuation bytes to step back over.
+    for (0..3) |_| {
+        if (len == 0 or len == composition.len) break;
+        if (composition[len] & 0xc0 != 0x80) break;
+        len -= 1;
+    }
+    return composition[0..len];
+}
+
 fn display_width(ctx: *Context, role: metrics.TextRole, bytes: []const u8, masked: bool) f32 {
     if (!masked) return ctx.text_size(role, bytes).width;
     return ctx.text_advance(role, MASK_GLYPH) * @as(f32, @floatFromInt(codepoints(bytes)));
@@ -1026,8 +1066,10 @@ fn draw_mask(
 const LinesLook = struct {
     focused: bool,
     color: command.ColorToken,
-    /// The IME's text that has not committed: it shows at the caret, underlined.
-    composition: []const u8,
+    /// The IME's text that has not committed, spliced into the drawn text at the caret: it
+    /// shows underlined.
+    composition_start: u32,
+    composition_end: u32,
     caret_line: u32,
     changed: bool,
     gutter: f32,
@@ -1069,7 +1111,8 @@ fn draw_lines(
     }
     defer if (shifted) ctx.close();
     const selection_start, const selection_end = edit.selection();
-    const composing = look.focused and look.composition.len > 0;
+    assert(look.composition_start <= look.composition_end);
+    const composing = look.focused and look.composition_end > look.composition_start;
     const show_selection = look.focused and edit.selected() and !composing;
     const color = look.color;
     var rows = Rows.projected(text, options, edit.caret);
@@ -1105,15 +1148,18 @@ fn draw_lines(
             }
             // In cells, a one-line view starts on a whole codepoint.
             const from = if (edit.first > start and edit.first <= end) edit.first else start;
-            const caret_here = composing and line == look.caret_line;
-            // With no selection the line is one text.
-            const a = if (show_selection) std.math.clamp(selection_start, from, end) else end;
-            const b = if (show_selection) std.math.clamp(selection_end, from, end) else end;
-            const masked = options.presentation != .plain;
-            const parts = if (caret_here)
-                [3][]const u8{ text[from..edit.caret], look.composition, text[edit.caret..end] }
+            // With no selection or composition the line is one text.
+            const middle_start, const middle_end = if (composing)
+                .{ look.composition_start, look.composition_end }
+            else if (show_selection)
+                .{ selection_start, selection_end }
             else
-                [3][]const u8{ text[from..a], text[a..b], text[b..end] };
+                .{ end, end };
+            const a = std.math.clamp(middle_start, from, end);
+            const b = std.math.clamp(middle_end, from, end);
+            const caret_here = composing and b > a;
+            const masked = options.presentation != .plain;
+            const parts = [3][]const u8{ text[from..a], text[a..b], text[b..end] };
             const starts = [3]u32{ from, a, b };
             for (parts, 0..) |part, index| {
                 if (part.len == 0) continue;
@@ -1150,10 +1196,10 @@ fn draw_lines(
                         .text_width = .advance,
                         .wrap = .none,
                     });
-                } else if (options.code != null and !look.changed and !caret_here) {
+                } else if (options.code != null and !look.changed and !composing) {
                     try draw_code_part(ctx, part, starts[index], color, options);
                 } else {
-                    const chips = if (caret_here) null else options.chips;
+                    const chips = if (index == 1 and caret_here) null else options.chips;
                     try draw_part(
                         ctx,
                         src,

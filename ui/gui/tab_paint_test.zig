@@ -994,3 +994,155 @@ test "start view paint: Start chat and Start worktree share height and inner pad
         );
     }
 }
+
+fn field_overflow(ctx: *Context, driver: *Driver, step: []const u8) !u32 {
+    const field = try box(ctx, "prompt");
+    var count: u32 = 0;
+    for (ctx.commands.items) |c| {
+        if (c.kind != .text or !field.contains(c.box.center())) continue;
+        const bytes = ctx.event_text(c.kind.text.text);
+        const kind = ctx.data.items[@backingInt(c.data)];
+        const size = driver.inner.measure_label(.{
+            .role = kind.role,
+            .style = kind.type_style,
+        }, bytes);
+        if (c.box.width + 1 < size.width or c.box.x + c.box.width > field.x + field.width + 0.5) {
+            std.debug.print("{s}: field {d}..{d} text x {d} w {d} '{s}'\n", .{
+                step, field.x, field.x + field.width, c.box.x, c.box.width, bytes,
+            });
+            count += 1;
+        }
+    }
+    return count;
+}
+
+// no reference test: git grep -i -E 'test.*(composer|text_area).*(resize|narrow|width)'
+// a0301b53d -- src found none; the wrap rule is src/gui/app_center.odin:291 and
+// src/ui/text_area.odin:175 (the wrap width is the drawn field's inner width)
+test "composer paint: a narrower window rewraps the text with a cite chip in the first frame" {
+    const quote = "> UI:** a API nova e os componentes ficaram prontos";
+    const typed = "mas isso tudo ficou pronto tao rapido? entao ja insira na main e " ++
+        "converta toda a ui pra essa nova versao";
+    var hits: u32 = 0;
+    for ([_]u8{ 1, 2 }) |density| for ([_]u8{ 0, 1, 2 }) |entry| {
+        const cite_after = entry == 1;
+        // Width 0 opens the right pane instead of a resize.
+        for ([_]u16{ 0, 1500, 1200, 1000, 800 }) |narrow| {
+            var app: App = .init(gpa);
+            defer app.deinit();
+            try app.set_current("s_1");
+            var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 16 };
+            try driver.inner.init(gpa, std.testing.io, .{
+                .width = 1800,
+                .height = 900,
+                .density = density,
+                .target = .offscreen,
+            });
+            var live = true;
+            defer if (live) driver.inner.deinit();
+            defer driver.script.deinit();
+            const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+            defer ctx.destroy(gpa);
+            _ = try driver.settle(ctx, &app);
+            if (!cite_after) _ = try app.composer.append_cite(gpa, quote, 0);
+            _ = try driver.settle(ctx, &app);
+            try driver.script.click_tag(ctx, "prompt");
+            try driver.script.press_key(.end, .{});
+            if (entry == 2) try driver.script.paste(typed) else try driver.script.write_text(typed);
+            _ = try driver.settle(ctx, &app);
+            if (cite_after) {
+                _ = try app.composer.append_cite(gpa, quote, 0);
+                ctx.refresh(@src());
+                _ = try driver.settle(ctx, &app);
+            }
+            hits += try field_overflow(ctx, &driver, "wide");
+            if (narrow == 0) {
+                app.panels.toggle(.right);
+                ctx.refresh(@src());
+            } else {
+                driver.inner.deinit();
+                live = false;
+                try driver.inner.init(gpa, std.testing.io, .{
+                    .width = narrow,
+                    .height = 900,
+                    .density = density,
+                    .target = .offscreen,
+                });
+                live = true;
+            }
+            for (0..4) |frame| {
+                const result = try ymui.renderer.run_frame(ctx, &driver, &app);
+                var step_buffer: [64]u8 = undefined;
+                const step = try std.mem.print(&step_buffer, "d{d} w{d} entry {d} f{d}", .{
+                    density, narrow, entry, frame,
+                });
+                hits += try field_overflow(ctx, &driver, step);
+                if (result.refresh == null) break;
+            }
+        }
+    };
+    try std.testing.expectEqual(0, hits);
+}
+// reference: src/ui/text_area.odin:390-393 (a composition is spliced in at the caret and the
+// text wraps again), :438 (the chips draw over that text) and :447 (the underline)
+test "composer paint: a composition on the chip line wraps again and keeps the chip" {
+    const quote = "> UI:** a API nova e os componentes ficaram prontos";
+    const typed = "mas isso tudo ficou pronto tao rapido? entao ja insira na main e " ++
+        "converta toda a ui pra essa nova versao";
+    // An inline prediction: the IME shows the rest of a word as marked text.
+    const pending = "ntemente ainda";
+    for ([_]u8{ 1, 2 }) |density| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try app.set_current("s_1");
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 16 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1800,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        _ = try app.composer.append_cite(gpa, quote, 0);
+        _ = try driver.settle(ctx, &app);
+        try driver.script.click_tag(ctx, "prompt");
+        try driver.script.press_key(.end, .{});
+        try driver.script.write_text(typed);
+        _ = try driver.settle(ctx, &app);
+        // The caret goes to the end of the first row, after "converta".
+        try driver.script.press_key(.up, .{});
+        try driver.script.press_key(.end, .{});
+        try driver.script.press_key(.left, .{});
+        _ = try driver.settle(ctx, &app);
+        const span = try driver.script.events.append_text(gpa, pending);
+        try driver.script.push(.{ .compose = .{ .text = span, .cursor = pending.len } });
+        _ = try driver.settle(ctx, &app);
+        const field = try box(ctx, "prompt");
+        const inner_right = field.x + field.width - ctx.metrics.gap(.toolbar_pad);
+        var chip_label = false;
+        var raw_token = false;
+        var drawn_pending = false;
+        for (ctx.commands.items) |c| {
+            if (c.kind != .text or !field.contains(c.box.center())) continue;
+            const bytes = ctx.event_text(c.kind.text.text);
+            // The chip label joins "Quote" and its dot with no-break spaces.
+            if (std.mem.startsWith(u8, bytes, "Quote\u{a0}·\u{a0}UI:**")) chip_label = true;
+            if (std.mem.find(u8, bytes, "      Quote") != null) raw_token = true;
+            if (std.mem.find(u8, bytes, pending) != null) drawn_pending = true;
+            const kind = ctx.data.items[@backingInt(c.data)];
+            const size = driver.inner.measure_label(.{
+                .role = kind.role,
+                .style = kind.type_style,
+            }, bytes);
+            try expect(c.box.width + 1 >= size.width);
+            try expect(c.box.x + c.box.width <= inner_right + 0.5);
+        }
+        try expect(chip_label);
+        try expect(!raw_token);
+        try expect(drawn_pending);
+    }
+}
