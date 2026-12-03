@@ -61,6 +61,27 @@ description: Load only for changes to drawn GUI pixels or TUI cells, including c
 - After a rejection, add the measurement that would have caught it. Apply it to the rejected
   capture and the corrected capture; record the failing and passing values in the brief.
 
+## 5. Write a screen with elements and the kit
+
+- Build the screen as a tree: `div()` chains, `elements.text`, and kit components from
+  `ymui.components` (`docs/ymui-kit.md`). A view with listeners goes through
+  `elements.mount(ctx, V, view, render)` and `cx.listener(f)`. A part with no listener uses
+  `elements.open(ctx)`, `tree.begin`, `tree.lower` and `end` (`docs/ymui-elements.md`).
+- Read the input first when an action in a row must take its click before the row:
+  `ctx.make_id`, `element.interact`, then `div().with_id(id).hit(hit)`.
+- Do not draw a widget by hand when the kit has it. Do not call removed widgets
+  (`buttons.zig`, `IconAction`, `badge.kbd`, `progress.spinner`, `copy_button`,
+  `component.toggle`, `shimmer_label`).
+- Add a kit component only for a piece that repeats in 2 or more places. Deliver all of it:
+  `ui/ymui/kit/<name>.zig`; one re-export line in `ui/ymui/components.zig`; a kit test that you
+  saw red first; a `ComponentsPage` gallery entry; a row in `docs/ymui-kit.md`. Keep one
+  implementation per widget. Never wrap an old widget: move its callers and delete it.
+- Before and after a conversion, record the frame of the old code and of the new code
+  (`ymui.testing` `record`, `Testing.recorded`) at s1 and s2, rest and hover. The diff must be
+  empty; a difference needs a cited reason.
+- For a change on the element path, run `zig build bench_elements -Doptimize=ReleaseFast --
+  100 200`. Report the ns per frame, and 0 allocations per frame for each row.
+
 ## Approved scene checks
 
 - Targino is the default theme.
