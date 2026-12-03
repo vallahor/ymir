@@ -7,9 +7,10 @@ const adapter = @import("../providers/adapter.zig");
 const anthropic = @import("../providers/anthropic.zig");
 const Allocator = std.mem.Allocator;
 
-const BODY_BYTES_MAX = 128 * 1024;
+/// A plugin's model list body has the bound of every service response, as the server's own
+/// list (src/plugin_service/service.odin:17-18 of the reference: 1 MiB).
+const BODY_BYTES_MAX = service.BODY_BYTES_MAX;
 const PATH_BYTES_MAX = 2048;
-const TIMEOUT_MS_MAX = 5_000;
 const ID_BYTES_MAX = 256;
 const NAME_BYTES_MAX = 256;
 const Version = enum(u8) { first = 1 };
@@ -64,7 +65,7 @@ pub fn read(
         .headers = list.items,
         .body = null,
         .authorization = authorization,
-        .timeout_ms = TIMEOUT_MS_MAX,
+        .timeout_ms = service.CATALOG_TIMEOUT_MS,
         .usage_body_bytes_max = BODY_BYTES_MAX,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -181,3 +182,132 @@ pub const Cache = struct {
         }
     };
 };
+
+/// A model list reply: 8 models and a pad of `x` up to exactly `bytes`.
+fn codex_list(arena: Allocator, bytes: usize) Allocator.Error![]const u8 {
+    var models: std.Io.Writer.Allocating = .init(arena);
+    models.writer.writeAll("],\"models\":[") catch return error.OutOfMemory;
+    for (0..8) |index| {
+        if (index > 0) models.writer.writeByte(',') catch return error.OutOfMemory;
+        models.writer.print("{{\"slug\":\"gpt-6-{d}\",\"display_name\":\"GPT 6 {d}\"}}", .{
+            index,
+            index,
+        }) catch return error.OutOfMemory;
+    }
+    models.writer.writeAll("]}") catch return error.OutOfMemory;
+    const head = "{\"pad\":[\"";
+    const pad_end = "\"";
+    const fixed = head.len + pad_end.len + models.written().len;
+    std.debug.assert(bytes > fixed);
+    const pad = try arena.alloc(u8, bytes - fixed);
+    @memset(pad, 'x');
+    const body = try std.mem.concat(arena, u8, &.{ head, pad, pad_end, models.written() });
+    std.debug.assert(body.len == bytes);
+    return body;
+}
+
+const FakeTransport = struct {
+    body: []const u8,
+    timeout_ms: u32 = 0,
+    usage_body_bytes_max: ?u32 = null,
+
+    fn send(
+        context: *anyopaque,
+        arena: Allocator,
+        request: service.Send,
+    ) service.Transport.Error!service.Response {
+        _ = arena;
+        const fake: *FakeTransport = @ptrCast(@alignCast(context));
+        fake.timeout_ms = request.timeout_ms;
+        fake.usage_body_bytes_max = request.usage_body_bytes_max;
+        return .{ .status = 200, .body = fake.body };
+    }
+
+    fn exchange(
+        context: *anyopaque,
+        arena: Allocator,
+        socket: service.WebSocket,
+    ) service.Transport.WebSocketError![]const []const u8 {
+        _ = context;
+        _ = arena;
+        _ = socket;
+        return error.Setup;
+    }
+};
+
+/// The plugin side of a Codex list: its path, then its `models` with `slug` as rows.
+fn fake_invoke(
+    context: *anyopaque,
+    arena: Allocator,
+    owner: hook.Owner,
+    phase: hook.Phase,
+    input: []const u8,
+) Error![]const u8 {
+    _ = context;
+    _ = owner;
+    switch (phase) {
+        .models_request => return "{\"method\":\"GET\",\"path\":\"/backend-api/codex/models\"}",
+        .models_response => {},
+        .request, .response => return error.ProviderHookRefused,
+    }
+    const Reply = struct { version: u8, status: u16, body: []const u8 };
+    const reply = std.json.parseFromSliceLeaky(Reply, arena, input, .{}) catch
+        return error.ProviderHookRefused;
+    const Row = struct { slug: []const u8, display_name: []const u8 };
+    const List = struct { models: []const Row };
+    const list = std.json.parseFromSliceLeaky(List, arena, reply.body, .{
+        .ignore_unknown_fields = true,
+    }) catch return error.ProviderHookRefused;
+    const rows = try arena.alloc(descriptor.Model, list.models.len);
+    for (rows, list.models) |*out, row| {
+        out.* = .{ .id = row.slug, .name = row.display_name, .window = 0 };
+    }
+    return std.json.Stringify.valueAlloc(arena, .{ .version = 1, .models = rows }, .{});
+}
+
+fn read_fake(arena: Allocator, fake: *FakeTransport) Error![]const descriptor.Model {
+    var unused: u8 = 0;
+    const link: hook.Link = .{
+        .context = &unused,
+        .owner = .{ .entry = @fromBackingInt(0), .generation = 0 },
+        .invoke_fn = fake_invoke,
+    };
+    const transport: service.Transport = .{
+        .context = fake,
+        .send_fn = FakeTransport.send,
+        .exchange_fn = FakeTransport.exchange,
+    };
+    const provider: descriptor.Provider = .{
+        .id = "openai-codex",
+        .wire = .responses,
+        .base = "https://chatgpt.com/backend-api/codex",
+        .models_origin = "https://chatgpt.com",
+    };
+    return read(arena, link, transport, provider, "");
+}
+
+// reference: src/plugin_service/service_test.odin:229 (a body of MAX_RESPONSE_BYTES / 2 passes),
+// src/plugin_service/service.odin:17-18 (1 MiB), src/provider_meta/catalog_test.odin:33 (15 s)
+test "provider catalog: a model list over 128 KiB and within 1 MiB lists all its models" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: FakeTransport = .{ .body = try codex_list(arena, (1 << 20) / 2) };
+    const models = try read_fake(arena, &fake);
+    try std.testing.expectEqual(8, models.len);
+    for (models, 0..) |row, index| {
+        try std.testing.expectEqualStrings(try arena.print("gpt-6-{d}", .{index}), row.id);
+    }
+    try std.testing.expectEqual(15_000, fake.timeout_ms);
+    try std.testing.expectEqual(1 << 20, fake.usage_body_bytes_max.?);
+}
+
+// reference: src/plugin_service/service_test.odin:229 (a body of MAX_BODY_BYTES + 1 fails),
+// src/plugin_service/service.odin:254 ("service response limit exceeded")
+test "provider catalog: a model list over 1 MiB is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: FakeTransport = .{ .body = try codex_list(arena, (1 << 20) + 1) };
+    try std.testing.expectError(error.ProviderHookRefused, read_fake(arena, &fake));
+}
