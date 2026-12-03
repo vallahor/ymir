@@ -1100,7 +1100,7 @@ pub const AskCard = struct {
             .w(.grow).px(.sm).py(.xs).gap(.xs).items_center().border(.thin)
             .border_color(if (card.filter_focused) .focus else .border).rounded(.inner)
             .child(elements.text(ymui.command.Icon.oct_search.glyph()).icon(.oct_search)
-                .text_color(.faint_text).whitespace_nowrap()));
+            .text_color(.faint_text).whitespace_nowrap()));
         var buffer: ymui.text_input.TextBuffer = .{
             .bytes = &card.filter_bytes,
             .len = card.filter_len,
