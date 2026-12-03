@@ -48,8 +48,8 @@ scissor_start 297,373.5 13x13
 shape arc 297.11472,373.52875 12.885275x12.942479 points=15 fill=none alpha=1 stroke=border_focus width=2.5 closed=true
 shape arc 302.25,373.5 4.4326544x2.8686738 points=9 fill=none alpha=1 stroke=muted width=2.5 closed=false
 scissor_end 0,0 0x0
-text 315,373 14x14 role=small color=muted "6%"
-text 339,373 35x14 role=small color=faint_text "$0.50"
+text 315,373 91x14 role=small color=muted "6% · 12k/200k"
+text 416,373 35x14 role=small color=faint_text "$0.50"
 composer_hill 563,372 32x18
 text 572,376 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,390 622x96

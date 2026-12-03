@@ -182,13 +182,16 @@ test "status ctx: the GUI row draws the ring, the percent and the counts" {
         const ring = ctx.box_of(ring_id) orelse return error.MissingBox;
         try testing.expectEqual(13, ring.width);
         try testing.expectEqual(ring.x + 13 + 5, percent.x);
-        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=muted \"42% · 42/100\"") != null);
+        const muted = "color=muted \"42% · 42/100\"";
+        try testing.expect(std.mem.find(u8, renderer.recorded(), muted) != null);
         screen.status.set_stats(.{ .context_window = 100, .context_tokens = 80 });
         _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
-        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=warning \"80% · 80/100\"") != null);
+        const warning = "color=warning \"80% · 80/100\"";
+        try testing.expect(std.mem.find(u8, renderer.recorded(), warning) != null);
         screen.status.set_stats(.{ .context_window = 100, .context_tokens = 95 });
         _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
-        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=danger \"95% · 95/100\"") != null);
+        const danger = "color=danger \"95% · 95/100\"";
+        try testing.expect(std.mem.find(u8, renderer.recorded(), danger) != null);
     }
 }
 
