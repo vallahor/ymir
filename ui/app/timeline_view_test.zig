@@ -920,6 +920,60 @@ test "timeline reasoning: a completed thought reads Thought for its time until t
     try testing.expect(std.mem.find(u8, recorded, "\"Thought for 12s\"") != null);
 }
 
+// reference: src/gui/app_thinking.odin:21 (a click on the row toggles row_open), :43 (the preview
+// only while closed) and :46-52 (open: the thought as Markdown, text and strong in the dim colour,
+// at the tools' text indent)
+test "timeline reasoning: a click opens the whole thought as muted Markdown at the indent" {
+    var f = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Check the parser first. Then the tests.\\n\\nSome **bold** words.\"}}");
+    defer f.deinit();
+    const closed = try f.record();
+    try testing.expect(std.mem.find(u8, closed, "\"Check the parser first.\"") != null);
+    try testing.expect(std.mem.find(u8, closed, "Then the tests") == null);
+    try click(&f, try label_center(&try f.frame(), "Thought"));
+    const open = try f.record();
+    try testing.expect(std.mem.find(u8, open, "\"Check the parser first.\"") == null);
+    const whole = "color=muted \"Check the parser first. Then the tests.\"";
+    try testing.expect(std.mem.find(u8, open, whole) != null);
+    try testing.expect(std.mem.find(u8, open, "role=bold color=muted \"bold\"") != null);
+    const opened = try f.frame();
+    const head = try label_box(&opened, "Thought");
+    const body = try label_box(&opened, "Check the parser first. Then the tests.");
+    try testing.expectEqual(head.x, body.x);
+    try click(&f, try label_center(&try f.frame(), "Thought"));
+    const again = try f.record();
+    try testing.expect(std.mem.find(u8, again, "\"Check the parser first.\"") != null);
+    try testing.expect(std.mem.find(u8, again, "Then the tests") == null);
+}
+
+// reference: src/gui/app_thinking.odin:32 (the brain in the tools' icon column: the running colour
+// while it thinks, the done colour after) and :34-37 (Chevron_Down open, Chevron_Right closed,
+// shown only while hovered or open)
+test "timeline reasoning: the row has the brain; the chevron only while hovered or open" {
+    var live = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"running\"," ++
+        "\"data\":{\"text\":\"Check the parser first.\"}}");
+    defer live.deinit();
+    const live_recorded = try live.record();
+    try testing.expect(std.mem.find(u8, live_recorded, "color=accent \"◎\" icon=brain") != null);
+    var f = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Check the parser first.\"}}");
+    defer f.deinit();
+    const rest = try f.record();
+    try testing.expect(std.mem.find(u8, rest, "color=muted \"◎\" icon=brain") != null);
+    try testing.expect(std.mem.find(u8, rest, "icon=chevron_right") == null);
+    try testing.expect(std.mem.find(u8, rest, "icon=chevron_down") == null);
+    try f.renderer.move_to(f.ctx, "thinking_row");
+    _ = try f.record();
+    const hovered = try f.record();
+    try testing.expect(std.mem.find(u8, hovered, "icon=chevron_right") != null);
+    try click(&f, try label_center(&try f.frame(), "Thought"));
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
+    _ = try f.record();
+    const open = try f.record();
+    try testing.expect(std.mem.find(u8, open, "icon=chevron_down") != null);
+    try testing.expect(std.mem.find(u8, open, "icon=chevron_right") == null);
+}
+
 // reference: src/gui/app_thinking.odin:26-31 (live thought ticks "Thinking for %s" at 1 Hz)
 test "timeline reasoning: a running thought ticks Thinking for Ns at 1 Hz from app wall clock" {
     const App = @import("app.zig").App;
