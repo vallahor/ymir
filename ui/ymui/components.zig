@@ -699,7 +699,10 @@ pub const MeasuredList = struct {
             const key = model.key(model, first);
             const h = cache.cached(key, width) orelse blk: {
                 const measured = @max(@as(f32, 1), model.measure(model, first, width));
-                cache.store(key, width, measured) catch {};
+                cache.store(key, width, measured) catch |err| switch (err) {
+                    error.CacheFull => {},
+                    error.WindowFull, error.InvalidWidth, error.InvalidHeight => unreachable,
+                };
                 break :blk measured;
             };
             const extra = if (first < last) gap else 0;
@@ -718,7 +721,12 @@ pub const MeasuredList = struct {
         count: u32,
         row_ctx: *RowCtx,
         comptime row_key: fn (ctx: *const RowCtx, index: u32) u64,
-        comptime measure_row: fn (user_ctx: *const RowCtx, ctx: *Context, index: u32, width: f32) f32,
+        comptime measure_row: fn (
+            user_ctx: *const RowCtx,
+            ctx: *Context,
+            index: u32,
+            width: f32,
+        ) f32,
         comptime build_row: fn (user_ctx: *RowCtx, index: u32, height: f32) Element,
         options: Options,
     ) Element {
@@ -794,9 +802,8 @@ pub const MeasuredList = struct {
                     .ctx = ctx,
                     .user_ctx = user_ctx,
                 };
-                const measured_bounds: @FieldType(scroll_file.ScrollListOptions, "measured") = if (data.count == 0)
-                    null
-                else blk: {
+                const MeasuredBounds = @FieldType(scroll_file.ScrollListOptions, "measured");
+                const measured_bounds: MeasuredBounds = if (data.count == 0) null else blk: {
                     const last_first = first_ending_at(
                         &st.cache,
                         &adapter.model,
@@ -847,7 +854,13 @@ pub const MeasuredList = struct {
                     const key = adapter.model.key(&adapter.model, end);
                     const h = st.cache.cached(key, vp_w) orelse blk: {
                         const measured = adapter.model.measure(&adapter.model, end, vp_w);
-                        st.cache.store(key, vp_w, measured) catch {};
+                        st.cache.store(key, vp_w, measured) catch |err| switch (err) {
+                            error.CacheFull => {},
+                            error.WindowFull,
+                            error.InvalidWidth,
+                            error.InvalidHeight,
+                            => unreachable,
+                        };
                         break :blk measured;
                     };
                     st.heights[end - first] = h;

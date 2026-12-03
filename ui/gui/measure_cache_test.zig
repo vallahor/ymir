@@ -84,7 +84,8 @@ test "gui measure cache: resize retains sizes, display and font changes invalida
     try std.testing.expectEqual(.hit, (try f.checked(.{}, text)).outcome);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "gui measure cache: equal-length keys that collide never give a false hit" {
     var f = try Fixture.init();
     // One more distinct key than slots forces eviction without relying on a specific hash.
@@ -101,7 +102,8 @@ test "gui measure cache: equal-length keys that collide never give a false hit" 
     try std.testing.expect(misses >= 2);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "gui measure cache: 1024 slots and 256-byte runs cache without bypass" {
     try std.testing.expect(runs.SLOTS >= 512);
     try std.testing.expectEqual(@as(usize, 256), runs.RUN_BYTES_MAX);

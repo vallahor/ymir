@@ -1884,7 +1884,8 @@ test "gui paint: a drawn missing-glyph box counts when the resources take the co
     try std.testing.expectEqual(1, boxes);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "gui paint: placed run cache hits across color changes and evicts after one unused frame" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
@@ -1919,8 +1920,9 @@ test "gui paint: placed run cache hits across color changes and evicts after one
     try std.testing.expectEqual(.miss, fifth.outcome);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
-test "gui paint: placed run cache output is byte-equal to uncached across colors, clips and bypass" {
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "gui paint: placed run cache matches uncached across colors, clips and bypass" {
     var fixture_uncached: Fixture = try .init();
     defer fixture_uncached.deinit();
     var fixture_cached: Fixture = try .init();

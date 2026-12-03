@@ -744,7 +744,8 @@ test "components: exceeding SLOTS_MAX returns error.ElementsFull cleanly" {
     );
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "components: per-Window slot buffer resets per frame and isolates two windows" {
     const TwoView = struct {
         label: []const u8,
@@ -771,7 +772,8 @@ test "components: per-Window slot buffer resets per frame and isolates two windo
     try std.testing.expect(std.mem.find(u8, t_b.recorded(), "\"beta\"") != null);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "components: MeasuredList virtualizes 1000 variable-height rows and scrolls O(visible)" {
     const Feed = struct {
         count: u32 = 1000,
@@ -796,7 +798,8 @@ test "components: MeasuredList virtualizes 1000 variable-height rows and scrolls
 
         fn build_row(f: *@This(), index: u32, height: f32) Element {
             f.built_rows += 1;
-            return div().w_full().h(.{ .fixed = height }).child(elements.fmt_text("row-{d}", .{index}));
+            const label = elements.fmt_text("row-{d}", .{index});
+            return div().w_full().h(.{ .fixed = height }).child(label);
         }
 
         pub fn render(f: *@This(), _: *Window, _: *Cx) Element {

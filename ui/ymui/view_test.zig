@@ -241,7 +241,8 @@ test "ymui view: replayed elements share the element budget with immediate sibli
     try expect_budget(.{ .elements_max = 16 }, error.ElementsFull);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "ymui view: VIEWS_MAX is 32 and nested views match uncached output" {
     try std.testing.expectEqual(@as(usize, 32), view.VIEWS_MAX);
     const Nested = struct {
