@@ -84,6 +84,11 @@ Handler arguments:
 - `timer`: `{seconds}` (0..604800; `res`: `{at}`)
 - `lua`: no effect (`T.run` returns `{PLACE = {TOKEN, ...}}`)
 
+Messages to a live run: list the places that take them in an optional `## Inbox` table
+(`| place | note |`, between `## Places` and `## Transitions`). Then
+`msg{to="net_" .. s.run, place="job", text="..."}` puts the text, as a Lua string, as one token on
+that place. Refused: an unknown run, a place not in the inbox, a full place, a stopped or ended run.
+
 ## Workflow
 
 1. Copy the nearest template from `docs/nets/examples/*.md` and edit it.

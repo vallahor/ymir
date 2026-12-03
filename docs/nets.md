@@ -67,6 +67,7 @@ Do not use a net:
 | `## Purpose` | yes | one paragraph: what the net does and when it ends |
 | `## Limits` | no | a table of the limits that differ from the defaults |
 | `## Places` | yes | the places table |
+| `## Inbox` | no | the places that take messages |
 | `## Transitions` | yes | the transitions table |
 | `## Code` | no | the Lua blocks |
 | `## Notes` | no | free Markdown, kept byte for byte |
@@ -150,6 +151,31 @@ The header is `| place | capacity | note |`, then `|---|---|---|`, then one row 
 - `capacity`: an integer from 1 to 4096, or `-` (no capacity; the token limit still holds).
 - `note`: free text, or `-` for none. A cell holds no `|`.
 
+### The inbox table
+
+```markdown
+| place | note |
+|---|---|
+| job | the job text |
+```
+
+The header is `| place | note |`, then `|---|---|`, then one row per place that takes messages, in
+the order of the places table. A place that is not in the table takes no message.
+
+`msg{to="net_RUN", place="PLACE", text="..."}` puts the text, as a Lua string, as one token on that
+place of the run `RUN` (for example `net_nr_1`). The log gets a `messaged` event. A paused or failed
+run keeps the token until it runs again. The capacity, the `tokens` limit and the `token_bytes`
+limit hold. The refusals:
+
+| Text | When |
+|---|---|
+| `msg: no net run RUN` | no run has this id |
+| `msg: the net run RUN has no inbox place "PLACE"; its inbox places: NAMES` | the place is not in the inbox table (NAMES is `-` when the table is empty) |
+| `msg: the net run RUN refused the token: the place "PLACE" is full (capacity N)` | the place is full; another broken limit gives its own text |
+| `msg: the net run RUN is STATE; it takes no message` | the run is `stopped` or `ended` |
+| `msg to a net needs place=: msg{to="net_RUN", place="P", text="..."}` | no `place` |
+| `msg: place= needs a net address: to="net_<run>"` | a `place` with another address |
+
 ### The transitions table
 
 The header is `| transition | in | out | handler | note |`, then `|---|---|---|---|---|`,
@@ -229,7 +255,8 @@ the file, at most 32, in line order. A net with a refusal does not start.
 | `the place "NAME" is defined twice` | two rows with one place name |
 | `the transition "NAME" is defined twice` | two rows with one transition name |
 | `the capacity must be an integer 1 to 4096, or -` | a bad capacity |
-| `unknown place "NAME"` | an arc names no place |
+| `unknown place "NAME"` | an arc or an inbox row names no place |
+| `the place "NAME" is in the inbox twice` | two inbox rows with one place name |
 | `the place "NAME" is listed twice in one cell; use a weight (NAME*2)` | a repeated arc |
 | `the weight of "NAME*N" must be 2 to 64` | a bad weight |
 | `a transition needs at least one input place` | an empty `in` cell |
@@ -510,11 +537,13 @@ fold of the log. A replay of the log to an event gives the run as it was after t
 | `paused`, `resumed`, `stopped` | the author |
 | `ended` | the final marking |
 | `checkpoint` | the whole marking and the open operations |
+| `messaged` | the inbox place and its new token, the author |
 
 When the events after the last checkpoint reach the limit `history`, the engine writes a
 `checkpoint`. A replay can go back to the oldest checkpoint that the store keeps. On the wire the
 server emits `x-ymir/net.updated` (with `kind` set to the event kind: `started`, `fired`,
-`settled`, `failed`, `edited`, `paused`, `resumed`, `stopped`, `ended`, or `checkpoint`) and serves
+`settled`, `failed`, `edited`, `paused`, `resumed`, `stopped`, `ended`, `checkpoint`, or
+`messaged`) and serves
 `x-ymir/net/list`, `x-ymir/net/get`, `x-ymir/net/edit`, and `x-ymir/net/control` (see
 [wire.md](wire.md)). Host `NetDriver` (`server/src/host/net_driver.zig`) drives timers, worker
 completions, `wait`, and `msg` on the host loop, broadcasts `x-ymir/net.updated` (once per

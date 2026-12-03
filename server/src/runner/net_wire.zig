@@ -370,6 +370,7 @@ fn wire_event_kind(kind: net_store.EventKind) protocol.XNetEventKind {
         .stopped => .stopped,
         .ended => .ended,
         .checkpoint => .checkpoint,
+        .messaged => .messaged,
     };
 }
 
