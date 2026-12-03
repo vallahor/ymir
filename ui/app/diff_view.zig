@@ -1807,66 +1807,41 @@ fn draw_toolbar(
         .totals = totals,
         .part = .all,
     };
+    const bottom_line: ymui.element.Sides = .{ .left = false, .right = false, .top = false };
     if (compact) {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_toolbar_compact",
-            .width = .grow,
-        });
-        defer ymui.column_end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "diff_toolbar",
-            .width = .grow,
-            .height = .{ .fixed = sizes.toolbar },
-            .padding_x = .toolbar_pad,
-            .gap = .sm,
-            .align_y = .center,
-            .border = .thin,
-            .border_sides = .{ .left = false, .right = false, .top = false },
-            .clip_x = true,
-        });
+        const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_toolbar_compact").flex_col().w(.grow));
+        defer column.end(ctx);
+        const first = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
+            .tag("diff_toolbar").border(.thin).border_sides(bottom_line));
         pass.part = .items;
         try mount_toolbar(ctx, &pass);
-        ymui.row_end(ctx);
+        first.end(ctx);
         // The second row has no border (app_panel.odin:330-342).
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "diff_toolbar_row2",
-            .width = .grow,
-            .height = .{ .fixed = sizes.toolbar },
-            .padding_x = .toolbar_pad,
-            .gap = .sm,
-            .align_y = .center,
-            .clip_x = true,
-        });
+        const second = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes)
+            .at(@src()).tag("diff_toolbar_row2"));
         pass.part = .views;
         try mount_toolbar(ctx, &pass);
-        ymui.row_end(ctx);
+        second.end(ctx);
         try tool_tips(view, ctx);
         return !std.meta.eql(before, controls(view));
     }
 
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "diff_toolbar",
-        .width = .grow,
-        .height = .{ .fixed = sizes.toolbar },
-        // The bottom border must not move the single terminal row above its clip.
-        .padding = if (ctx.metrics.unit == .cell) .sm else .none,
-        .padding_x = .toolbar_pad,
-        .gap = if (ctx.metrics.unit == .pixel) .sm else .xs,
-        .align_y = .center,
-        .border = .thin,
-        .border_sides = .{ .left = false, .right = false, .top = false },
-        .reserve_border = ctx.metrics.unit == .cell,
-        .clip_x = true,
-    });
+    const cells = ctx.metrics.unit == .cell;
+    // The bottom border must not move the single terminal row above its clip; in pixels it
+    // takes no room.
+    const row = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
+        .tag("diff_toolbar").py(if (cells) .sm else .none).gap(if (cells) .xs else .sm)
+        .border(.thin).border_sides(bottom_line).overlay_border());
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         try mount_toolbar(ctx, &pass);
     } else {
-        ymui.row_end(ctx);
+        row.end(ctx);
         try tool_tips(view, ctx);
         return false;
     }
-    ymui.row_end(ctx);
+    row.end(ctx);
     try tool_tips(view, ctx);
     return !std.meta.eql(before, controls(view));
 }
