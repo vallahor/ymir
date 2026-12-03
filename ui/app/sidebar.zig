@@ -1924,12 +1924,8 @@ fn search_build(
 
 /// The settings gear at the bottom left: it shows or hides Settings.
 fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "side_foot",
-        .width = .grow,
-        .height = .{ .fixed = sizes.foot },
-        .align_y = .center,
-    });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("side_foot")
+        .flex_row().w(.grow).h(.{ .fixed = sizes.foot }).items_center());
     const button = @min(sizes.foot, sizes.search);
     const look: kit.IconButton.Options = .{
         .shape = .action,
@@ -1940,7 +1936,7 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     if (try kit.IconButton.button(ctx, @src(), .oct_gear, look)) {
         app.toggle_settings_window(ctx);
     }
-    ymui.row_end(ctx);
+    row.end(ctx);
 }
 
 /// The height of a line of the list.
