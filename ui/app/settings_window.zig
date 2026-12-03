@@ -36,6 +36,9 @@ const Location = index.Location;
 const Entry = schema_file.Entry;
 const FieldMenu = @import("field_menu.zig").Menu;
 const Source = std.lang.SourceLocation;
+const elements = ymui.elements;
+const Element = elements.Element;
+const div = elements.div;
 const wire = @import("ymir_client").wire;
 
 pub const StatusFormat = @import("status_format_setting.zig");
@@ -55,6 +58,55 @@ const REVEAL_FRAMES = 3;
 pub const SET_FLASH_MS: u64 = 1600;
 const FLASH_BYTES_MAX = 128;
 const about_file = @import("settings_about.zig");
+
+/// "Settings > PAGE", then Restore defaults (an icon when narrow) and Close.
+const TitleBar = struct {
+    window: *const Window,
+    sizes: Sizes,
+    restore_shown: bool,
+    restore_disabled: bool,
+    pressed: Press = .none,
+
+    const Press = enum(u32) { none, restore, close };
+
+    fn render(bar: *TitleBar, _: *elements.Window, cx: *elements.Cx(TitleBar)) Element {
+        const chevron: ymui.command.Icon = .chevron_right;
+        const title = if (bar.window.schema_page) |page| page.title() else "About";
+        const row = div().tag("settings_header").w_full().h(.{ .fixed = bar.sizes.header })
+            .gap(.sm).px(.md).items_center().bg(.raised)
+            .child(elements.text("Settings").text_color(.muted).whitespace_nowrap())
+            .child(elements.text(chevron.glyph()).icon(chevron).icon_size(.small)
+                .text_color(.muted).whitespace_nowrap())
+            .child(elements.text(title).tag("settings_page").font_bold().whitespace_nowrap())
+            .child(div().w_full().h_full());
+        if (bar.restore_shown) {
+            const restore = if (bar.sizes.narrow)
+                reset_icon_button(cx.window.context())
+            else
+                ymui.components.Button.new("settings_restore").label("Restore defaults");
+            _ = row.child(restore.tag("settings_restore").disabled(bar.restore_disabled)
+                .tab_index(3).on_click(cx.listener_with(press, @backingInt(Press.restore))));
+        }
+        return row.child(ymui.components.Button.new("settings_close").tag("settings_close")
+            .label("Close").tab_index(3)
+            .on_click(cx.listener_with(press, @backingInt(Press.close))));
+    }
+
+    /// The square icon button of `ymui.icon_button`: the icon style, the medium side.
+    fn reset_icon_button(ctx: *const Context) Element {
+        const side = ymui.element.ButtonSize.medium.height(&ctx.metrics);
+        return div().id("settings_restore").style(.icon).focusable().semantic(.button)
+            .accessible_label(@tagName(controls.RESET_ICON))
+            .w(side).h(side).overlay_border().items_center()
+            .justify_center().tooltip_with("Restore defaults", .{ .side = .below })
+            .child(elements.text(controls.RESET_ICON.glyph()).icon(controls.RESET_ICON)
+            .icon_size(.medium).whitespace_nowrap());
+    }
+
+    fn press(bar: *TitleBar, cx: *elements.Cx(TitleBar)) void {
+        bar.pressed = @fromBackingInt(cx.tag());
+    }
+};
 const EMPTY_PAGE = "No settings on this page yet: the server has no keys for it.";
 // src/i18n/i18n.odin:2051 and :2073-2077
 const MODELS_NO_LIST = "The lists are the models of the session on screen: " ++
@@ -653,51 +705,15 @@ pub const Window = struct {
         editing: bool,
         dirty: bool,
     ) Error!bool {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "settings_header",
-            .width = .grow,
-            .height = .{ .fixed = sizes.header },
-            .gap = .sm,
-            .padding_x = .md,
-            .align_y = .center,
-            .fill = .raised,
-        });
-        _ = try ymui.label(ctx, @src(), "Settings", .{ .color = .muted, .wrap = .none });
-        const chevron: ymui.command.Icon = .chevron_right;
-        _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
-            .icon = chevron,
-            .icon_size = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-        const title = if (window.schema_page) |page| page.title() else "About";
-        _ = try ymui.label(ctx, @src(), title, .{
-            .tag = "settings_page",
-            .role = .bold,
-            .wrap = .none,
-        });
-        try ymui.spacer(ctx, @src(), .none);
-        var restore = false;
-        if (window.schema_page != null and !editing and !window.confirm) {
-            const disabled = window.restoring != null or !dirty;
-            restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
-                .tip = "Restore defaults",
-                .tag = "settings_restore",
-                .disabled = disabled,
-                .tab_index = 3,
-            }) else try ymui.button(ctx, @src(), "Restore defaults", .{
-                .tag = "settings_restore",
-                .disabled = disabled,
-                .tab_index = 3,
-            });
-        }
-        const closed = try ymui.button(ctx, @src(), "Close", .{
-            .tag = "settings_close",
-            .tab_index = 3,
-        });
-        ymui.row_end(ctx);
-        if (closed) window.close(ctx, palette);
-        return restore;
+        var bar: TitleBar = .{
+            .window = window,
+            .sizes = sizes,
+            .restore_shown = window.schema_page != null and !editing and !window.confirm,
+            .restore_disabled = window.restoring != null or !dirty,
+        };
+        try elements.mount(ctx, TitleBar, &bar, TitleBar.render);
+        if (bar.pressed == .close) window.close(ctx, palette);
+        return bar.pressed == .restore;
     }
 
     /// Under the title bar after Restore defaults: what will change, then Cancel and Restore.
@@ -957,27 +973,14 @@ pub const Window = struct {
                 ymui.row_end(ctx);
                 continue;
             }
-            const page = line.page;
-            const button = try control(
-                ctx,
-                @src(),
-                if (page) |p| @backingInt(p) else std.enums.values(Page).len,
-                if (page) |p| @tagName(p) else "about",
-                sizes.nav_row,
-                window.schema_page == page,
-            );
-            const icon: ymui.command.Icon = if (page) |p| p.icon() else index.ABOUT_ICON;
-            _ = try ymui.label(ctx, @src(), icon.glyph(), .{
-                .icon = icon,
-                .color = if (window.schema_page == page) .strong else .muted,
-                .wrap = .none,
-            });
-            if (!sizes.narrow) {
-                const title = if (page) |p| p.title() else "About";
-                _ = try ymui.label(ctx, @src(), title, .{ .wrap = .none });
-            }
-            ymui.row_end(ctx);
-            if (button.fired()) window.open_nav(ctx, page);
+            var row: NavRow = .{
+                .page = line.page,
+                .selected = window.schema_page == line.page,
+                .narrow = sizes.narrow,
+                .height = sizes.nav_row,
+            };
+            try elements.mount(ctx, NavRow, &row, NavRow.render);
+            if (row.clicked) window.open_nav(ctx, line.page);
         }
     }
 
@@ -2213,30 +2216,35 @@ fn look(hit: ymui.element.Interaction, selected: bool) ymui.command.ColorToken {
     return if (hit.hovered) .hover else .none;
 }
 
-fn control(
-    ctx: *Context,
-    src: Source,
-    key: u32,
-    tag: []const u8,
-    height: f32,
+/// A page of the nav: its icon, and its title when wide. The chosen page keeps its fill under
+/// the pointer; the keyboard focus shows as the hover fill.
+const NavRow = struct {
+    page: ?Page,
     selected: bool,
-) Error!ymui.element.Interaction {
-    const id = try ctx.make_id(src, .{ .number = key });
-    const hit = try ymui.element.interact(ctx, src, id, .{ .tab_index = 1 });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .semantic = .button,
-        .width = .grow,
-        .height = .{ .fixed = height },
-        .align_y = .center,
-        .gap = .md,
-        .padding_x = .md,
-        .clip_x = true,
-        .fill = look(hit, selected),
-        .radius = if (ctx.metrics.unit == .pixel) .round else .none,
-    });
-    return hit;
-}
+    narrow: bool,
+    height: f32,
+    clicked: bool = false,
+
+    fn render(row: *NavRow, window: *elements.Window, cx: *elements.Cx(NavRow)) Element {
+        const tag = if (row.page) |p| @tagName(p) else "about";
+        const icon: ymui.command.Icon = if (row.page) |p| p.icon() else index.ABOUT_ICON;
+        const hover: elements.Refine = .{ .bg = .hover };
+        const pixel = window.context().metrics.unit == .pixel;
+        const box = div().id(tag).tag(tag).semantic(.button).focusable().tab_index(1).w_full()
+            .h(.{ .fixed = row.height }).items_center().gap(.md).px(.md).overflow_x_hidden()
+            .bg(if (row.selected) .selection else .none).hover(if (row.selected) .{} else hover)
+            .focus(hover).rounded(if (pixel) .round else .none).on_click(cx.listener(click))
+            .child(elements.text(icon.glyph()).icon(icon).whitespace_nowrap()
+            .text_color(if (row.selected) .strong else .muted));
+        if (row.narrow) return box;
+        const title = if (row.page) |p| p.title() else "About";
+        return box.child(elements.text(title).whitespace_nowrap());
+    }
+
+    fn click(row: *NavRow, _: *elements.Cx(NavRow)) void {
+        row.clicked = true;
+    }
+};
 
 fn disclosure(ctx: *Context, palette: *const Palette, at: u32) Error!void {
     const item = palette.catalog.items[at];
