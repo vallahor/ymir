@@ -6,6 +6,7 @@ pub fn build(b: *std.Build) void {
     // Debug is the default because it compiles fastest. Use -Doptimize=ReleaseFast for
     // benchmarks and profiling only.
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug information from the binaries");
     const gui_enabled = b.option(bool, "gui", "Build ymir with SDL3 and its fonts") orelse false;
     const build_id = b.option([]const u8, "build_id", "Build id that the server reports") orelse
         "dev";
@@ -247,6 +248,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("server/src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{.{ .name = "ymir_server", .module = server }},
         }),
     });
@@ -493,6 +495,7 @@ pub fn build(b: *std.Build) void {
         b,
         target,
         optimize,
+        strip,
         test_filters,
         test_step,
         check,
@@ -580,7 +583,10 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
     // A tester release can take a Debug GUI (std's safety checks) with a ReleaseFast server; the
     // GUI's root module sets the mode of its std (and so of Io.Threaded).
     if (options.gui_debug) {
-        if (options.gui_exe) |gui_exe| gui_exe.root_module.optimize = .debug;
+        if (options.gui_exe) |gui_exe| {
+            gui_exe.root_module.optimize = .debug;
+            gui_exe.root_module.strip = false;
+        }
     }
     const channel = b.option(Version.Channel, "release_channel", "Release: the channel of " ++
         "the default version (default nightly)");
@@ -686,6 +692,7 @@ fn add_ui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    strip: ?bool,
     test_filters: []const []const u8,
     test_step: *std.Build.Step,
     check: *std.Build.Step,
@@ -817,6 +824,7 @@ fn add_ui(
         b,
         target,
         optimize,
+        strip,
         test_filters,
         ui_test,
         check,
@@ -857,6 +865,7 @@ fn add_ui(
             .root_source_file = b.path("ui/print_main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{.{ .name = "oneshot", .module = oneshot }},
         });
         b.installArtifact(b.addExecutable(.{ .name = "ymir", .root_module = print_main }));
@@ -913,6 +922,7 @@ fn add_ui(
             .root_source_file = b.path("ui/tui/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{
                 .{ .name = "tui", .module = tui },
                 .{ .name = "ymui", .module = ymui },
@@ -1000,6 +1010,7 @@ fn add_gui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    strip: ?bool,
     test_filters: []const []const u8,
     ui_test: *std.Build.Step,
     check: *std.Build.Step,
@@ -1206,7 +1217,11 @@ fn add_gui(
         // cross builds there. The probes and the tests stay native: they run on the host.
         const sdl_options_windows = .{ .target = target, .optimize = optimize };
         const sdl_windows = b.lazyDependency("sdl", sdl_options_windows) orelse return null;
-        const windows_gui = GuiInstall{ .main_options = main_options, .sdl = sdl_windows };
+        const windows_gui = GuiInstall{
+            .main_options = main_options,
+            .strip = strip,
+            .sdl = sdl_windows,
+        };
         return install_gui(b, gui_step, windows_gui, sdl_host, stb, server_exe, fff_install);
     }
     var cache_options = main_options;
@@ -1292,7 +1307,11 @@ fn add_gui(
     b.step("visual_scene", "Capture the real GUI scene (-Dgui -- OUTPUT_DIR)")
         .dependOn(&scene_run.step);
 
-    const native_gui = GuiInstall{ .main_options = main_options, .sdl = sdl_host };
+    const native_gui = GuiInstall{
+        .main_options = main_options,
+        .strip = strip,
+        .sdl = sdl_host,
+    };
     const exe = install_gui(b, gui_step, native_gui, sdl_host, stb, server_exe, fff_install);
     // `zig build gui_idle -Dgui [-- 5|60 [STDERR_FILE]]`: the idle check of the app window.
     const idle = b.addRunArtifact(tool_exe(b, "gui_idle"));
@@ -1324,13 +1343,13 @@ fn add_gui(
     headless.step.dependOn(gui_step);
     headless.has_side_effects = true;
     headless_step.dependOn(&headless.step);
-    // Only the Windows release takes the GUI from here (add_release).
-    return null;
+    return exe;
 }
 
 /// The ymir module options and the SDL package (built for the target) that it links.
 const GuiInstall = struct {
     main_options: std.Build.Module.CreateOptions,
+    strip: ?bool,
     sdl: *std.Build.Dependency,
 };
 
@@ -1344,7 +1363,9 @@ fn install_gui(
     server_exe: *std.Build.Step.Compile,
     fff_install: ?*std.Build.Step,
 ) *std.Build.Step.Compile {
-    const main = b.createModule(gui_install.main_options);
+    var main_options = gui_install.main_options;
+    main_options.strip = gui_install.strip;
+    const main = b.createModule(main_options);
     main.linkLibrary(gui_install.sdl.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
     // The app runs on the main thread. Windows paths make its Debug frames larger than the
