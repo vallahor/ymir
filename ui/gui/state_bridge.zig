@@ -89,6 +89,9 @@ pub fn restore_with_images(
     for (state.hidden_status) |item| {
         if (item.bytes.len > 0) try screens.state.add_pin(app.gpa, &app.hidden_status, item.bytes);
     }
+    for (state.pinned_sessions) |id| {
+        try screens.state.add_pin(app.gpa, &app.ui_state.pinned_sessions, id.bytes);
+    }
     for (state.projects) |proj| {
         if (proj.bytes.len == 0) continue;
         try screens.state.add_pin(app.gpa, &app.ui_state.projects, proj.bytes);
@@ -286,6 +289,12 @@ pub fn capture(
             try hp.append(arena, .{ .bytes = try arena.dupe(u8, p) });
         }
         next.hidden_projects = hp.items;
+    }
+    {
+        const pins = app.ui_state.pinned_sessions.items;
+        const ids = try arena.alloc(saved.SessionId, pins.len);
+        for (ids, pins) |*id, pin| id.* = .{ .bytes = try arena.dupe(u8, pin) };
+        next.pinned_sessions = ids;
     }
     {
         var projects: std.ArrayList(saved.ProjectId) = .empty;
@@ -628,6 +637,31 @@ test "app GUI state: restore a saved Shadows choice" {
     defer next.deinit();
     try restore(&next, &reopened, "/project");
     try std.testing.expect(!next.shadows);
+}
+
+// reference: src/state/state_test.odin:69 (pinned sessions survive a save and a load) and
+// src/gui/app_state.odin:321 (the pin goes to the saved state).
+test "GUI state: pinned sessions survive a reopen" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var state: State = .{};
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        _ = try screens.state.toggle_pin(gpa, &app.ui_state.pinned_sessions, "/s/1.jsonl");
+        _ = try screens.state.toggle_pin(gpa, &app.ui_state.pinned_sessions, "/s/ção 😀.jsonl");
+        try capture(arena, &state, &app, "/project", 0);
+    }
+    const reopened = try saved.decode(arena, try saved.encode(arena, &state));
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try restore(&app, &reopened, "/project");
+    const pins = app.ui_state.pinned_sessions.items;
+    try std.testing.expectEqual(2, pins.len);
+    try std.testing.expectEqualStrings("/s/1.jsonl", pins[0]);
+    try std.testing.expectEqualStrings("/s/ção 😀.jsonl", pins[1]);
 }
 
 test "GUI state: MRU, pinned worker order and drafts survive switches and reopen" {
