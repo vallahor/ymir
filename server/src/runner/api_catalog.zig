@@ -12,9 +12,6 @@ pub const Listed = struct { id: []const u8, name: []const u8, window: u32 };
 /// The most models of one list: a huge catalog cannot grow the picker without bound.
 pub const LISTED_MAX = 256;
 
-/// The reference's catalog request runs with `max-time = 15`.
-const TIMEOUT_MS: u32 = 15_000;
-
 /// The reference text when a refresh gets no list (src/gui/app_provider_catalogs.odin:28).
 pub const UNAVAILABLE = "Model discovery unavailable. Check the account/key and retry " ++
     "Refresh models. Published Z.ai models remain available as a fallback; access depends " ++
@@ -115,7 +112,7 @@ pub fn fetch(
         .headers = headers,
         .body = null,
         .authorization = try std.mem.concat(arena, u8, &.{ "Bearer ", key }),
-        .timeout_ms = TIMEOUT_MS,
+        .timeout_ms = service.CATALOG_TIMEOUT_MS,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Setup, error.Transport, error.Timeout, error.Limit => return null,

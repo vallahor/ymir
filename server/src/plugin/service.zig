@@ -22,6 +22,10 @@ pub const VERSION: i64 = 1;
 pub const REQUESTS_MAX: u32 = 16;
 /// The most bytes of one request or response body, and of all response bodies together.
 pub const BODY_BYTES_MAX: u32 = 1 << 20;
+/// The deadline of one model list request, a plugin's or the server's own: the reference's
+/// catalog request runs with `max-time = 15` (odin/ymir a0301b53d,
+/// src/provider_meta/catalog.odin:11).
+pub const CATALOG_TIMEOUT_MS: u32 = 15_000;
 pub const PATH_BYTES_MAX: u32 = 8192;
 pub const HEADERS_MAX: u32 = 32;
 /// The most bytes of one request's headers, counted as `name: value\r\n`.
