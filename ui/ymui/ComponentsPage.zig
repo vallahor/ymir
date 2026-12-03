@@ -36,6 +36,7 @@ const Chevron = components.Chevron;
 const Rule = components.Rule;
 const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
+const SideRow = components.SideRow;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -180,7 +181,8 @@ fn section_labels_icons() Element {
     );
 }
 
-/// The kit of list rows: tiles, hover actions, the marks of a folded group and a text link.
+/// The kit of list rows: tiles, hover actions, the marks of a folded group, a text link and
+/// sidebar rows (a hot header, a hot row and a selected row).
 fn section_kit(window: *Window) Element {
     const ctx = window.context();
     const rest_id = ctx.make_id(@src(), .none) catch return .none;
@@ -188,6 +190,9 @@ fn section_kit(window: *Window) Element {
     const card = RaisedCard.new().tag("comp_kit_card").child(CenterRow.new()
         .child(Label.small("RaisedCard, CenterRow:").text_color(.muted))
         .child(FoldSummary.new(.accent, 2)));
+    const head_id = ctx.make_id(@src(), .none) catch return .none;
+    const hot_id = ctx.make_id(@src(), .none) catch return .none;
+    const picked_id = ctx.make_id(@src(), .none) catch return .none;
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
         .child(Label.h3("Kit: list rows")).child(card)
         .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
@@ -219,7 +224,24 @@ fn section_kit(window: *Window) Element {
             .child(Gap.w(16))
             .child(Label.small("Rule:").text_color(.muted))
             .child(div().w(.{ .fixed = 40 }).h(.{ .fixed = 16 }).items_center()
-            .child(Rule.h(1))),
+            .child(Rule.h(1)))
+            .child(Gap.w(16))
+            .child(div().w(.{ .fixed = 120 }).child(SideRow.header(head_id, .{ .id = head_id }, .{
+                .height = 30,
+                .hot = true,
+            }).tag("comp_side_head").child(SideRow.icon(.oct_folder, 16, .text))
+                .child(SideRow.label("ymir", .bold, .strong))))
+            .child(div().w(.{ .fixed = 140 }).child(SideRow.new(hot_id, .{ .id = hot_id }, .{
+                .height = 30,
+                .hot = true,
+            }).tag("comp_side_hot").child(SideRow.icon(.circle, 16, .muted))
+                .child(SideRow.label("Session", .medium, .strong))
+                .child(SideRow.meta("3m", .faint))))
+            .child(div().w(.{ .fixed = 140 }).child(SideRow.new(picked_id, .{ .id = picked_id }, .{
+            .height = 30,
+            .selected = true,
+        }).tag("comp_side_selected").child(SideRow.icon(.circle, 16, .focus))
+            .child(SideRow.label("Open", .medium, .strong)).child(SideRow.meta("now", .faint)))),
     );
 }
 
