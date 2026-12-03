@@ -2384,12 +2384,8 @@ fn draw_session(
     const reason = row_reason(app, index, status, &reason_buf);
     // The icon, the title over its reason, and the rest share the row's vertical center
     // (src/gui/app_sidebar.odin:740-765).
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .fit,
-        .gap = .row_gap,
-        .align_y = .center,
-    });
+    var inner = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+        .w(.grow).h(.fit).gap(.row_gap).items_center());
     const mark = status_icon(status);
     var icon_color = mark.color;
     if (status == .idle and hit.hovered) icon_color = .muted;
@@ -2445,56 +2441,36 @@ fn draw_session(
 
     if (renaming) {
         try side_rename_field(app, ctx, session_id);
-    } else if (reason.len > 0) {
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        const strong = cursor or selected or status == .unread or hit.hovered;
-        _ = try ymui.label(ctx, @src(), shown, .{
-            .role = .medium,
-            .color = if (strong) .strong else .text,
-            .wrap = .none,
-        });
-        var reason_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
-        const first_nl = std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len;
-        const shown_reason = fit_text(ctx, .small, reason[0..first_nl], room, &reason_fit_buf);
-        _ = try ymui.label(ctx, @src(), shown_reason, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-        ymui.column_end(ctx);
     } else {
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         const strong = cursor or selected or status == .unread or hit.hovered;
-        _ = try ymui.label(ctx, @src(), shown, .{
-            .role = .medium,
-            .color = if (strong) .strong else .text,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        const title = elements.text(shown).text_role(.medium)
+            .text_color(if (strong) .strong else .text).whitespace_nowrap();
+        var reason_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
+        if (reason.len > 0) {
+            const first_nl = std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len;
+            const shown_reason = fit_text(ctx, .small, reason[0..first_nl], room, &reason_fit_buf);
+            try inner.lower(ctx, div().flex_col().w(.grow).overflow_x_hidden().child(title)
+                .child(elements.text(shown_reason).text_role(.small).text_color(.muted)
+                .whitespace_nowrap()));
+        } else {
+            try inner.lower(ctx, div().w(.grow).overflow_x_hidden().child(title));
+        }
     }
     if (count > 0) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
-        try ymui.element.box_open(ctx, fold_id, .{
-            .tag = std.mem.print(&fold_tag, "worker_fold_{d}", .{index}) catch unreachable,
-            .semantic = .button,
-            .height = .grow,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), fold_text, .{ .role = .small, .color = .muted });
-        ymui.box_end(ctx);
+        const fold_name = std.mem.print(&fold_tag, "worker_fold_{d}", .{index}) catch unreachable;
+        try inner.lower(ctx, div().with_id(fold_id).tag(fold_name).semantic(.button).h(.grow)
+            .items_center().child(elements.text(fold_text).text_role(.small).text_color(.muted)));
     }
-    if (project_text.len > 0) try row.lower(ctx, kit.SideRow.meta(project_text, .faint));
+    if (project_text.len > 0) try inner.lower(ctx, kit.SideRow.meta(project_text, .faint));
     if (show_detail) {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .{ .fixed = detail_width },
-            .align_x = .end,
-            .align_y = .center,
-        });
+        var detail = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .w(.{ .fixed = detail_width }).justify_end().items_center());
         const active_s = app.sessions.items[index].active_s;
         if (cmd_jump) {
             var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
             const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
-            try row.lower(ctx, kit.SideRow.meta(cmd_text, .faint));
+            try detail.lower(ctx, kit.SideRow.meta(cmd_text, .faint));
         } else if (hit.hovered and ctx.metrics.unit == .pixel and !ungrouped) {
             const pinned = session_pinned(app, index);
             const pin_tip = if (pinned) "Unpin session" else "Pin session";
@@ -2506,15 +2482,15 @@ fn draw_session(
                 .interaction = pin_hit,
             });
         } else if (ungrouped) {
-            try row.lower(ctx, kit.SideRow.meta(status_text, status_color(status)));
+            try detail.lower(ctx, kit.SideRow.meta(status_text, status_color(status)));
         } else if (app.side.now_s > 0 and active_s > 0) {
             var age_buffer: [TAG_BYTES_MAX]u8 = undefined;
             const age = age_short(app.side.now_s - active_s, &age_buffer);
-            try row.lower(ctx, kit.SideRow.meta(age, .faint));
+            try detail.lower(ctx, kit.SideRow.meta(age, .faint));
         }
-        ymui.box_end(ctx);
+        detail.end(ctx);
     }
-    ymui.row_end(ctx);
+    inner.end(ctx);
     try row.lower(ctx, kit.Gap.w(sizes.row_right));
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);
