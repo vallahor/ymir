@@ -115,6 +115,35 @@ pub fn compute(
     compute_into(timeline, live, turn_seen, open, out, 0);
 }
 
+/// Shows each finished turn with a tool row, a notice or a blank reply whole: its routine tools
+/// fold into a compact group row instead of the turn fold (reference:
+/// src/gui/app_compact_live.odin:85-87, 108 and 122, compact_project_into). A settled blank
+/// reply stays dropped and "(empty response)" stays (user decision
+/// turn-fold-keeps-real-replies-visible).
+pub fn clear_tool_turns(timeline: *const Timeline, out: []Fold) void {
+    const count = timeline.row_count();
+    assert(out.len == count);
+    var turns: OpenSet = .empty;
+    for (out, 0..) |fold, index| {
+        const row = timeline.row(@intCast(index));
+        const marks = switch (row.kind) {
+            .tool_call, .command, .file_change, .worker, .notice => true,
+            .agent_message => trim_ws(row.body).len == 0,
+            else => false,
+        };
+        if (marks and fold.turn < ROWS_MAX) turns.set(fold.turn);
+    }
+    for (out, 0..) |*fold, index| {
+        if (fold.turn >= ROWS_MAX or !turns.isSet(fold.turn)) continue;
+        const blank = is_settled_blank_reply(timeline.row(@intCast(index)));
+        fold.* = .{
+            .turn = fold.turn,
+            .hidden = fold.hidden and blank,
+            .empty_response = fold.empty_response,
+        };
+    }
+}
+
 /// Formats a millisecond duration as "<1s", "45s", "15m 50s", or "1h 2m".
 pub fn format_duration(buffer: *[DURATION_BYTES_MAX]u8, ms: i64) []const u8 {
     if (ms < 1000) return "<1s";
@@ -445,6 +474,87 @@ test "turn_fold: folds finished turn work and respects open and live" {
     var f1: [5]Fold = undefined;
     compute(&tl, true, true, &open, &f1);
     try testing.expect(!f1[1].hidden and !f1[2].hidden and !f1[3].hidden and !f1[4].head);
+}
+
+// reference: src/gui/app_compact_live.odin:122: no reference test (rg compact_project_into
+// over a0301b53d tests finds none); the reference headless scripts copy_turn_md.txt:22 and
+// steering_answers_plain.txt:26 show the replies of a finished turn with tools.
+test "turn_fold: a finished turn with tools is shown whole, a turn without tools folds" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tl: Timeline = .init(testing.allocator);
+    defer tl.deinit();
+    try load_snapshot(
+        &tl,
+        arena,
+        TURN_A ++
+            \\,{"id":"u2","kind":"user_message","status":"completed","at":"1970-01-01T00:33:20Z",
+            \\"data":{"text":"think"}},
+            \\{"id":"r2","kind":"reasoning","status":"completed","at":"1970-01-01T00:33:21Z",
+            \\"data":{"text":"hm"}},
+            \\{"id":"a3","kind":"agent_message","status":"completed","at":"1970-01-01T00:33:21Z",
+            \\"data":{"text":"first thought"}},
+            \\{"id":"a4","kind":"agent_message","status":"completed","at":"1970-01-01T00:33:30Z",
+            \\"data":{"text":"answer"}}
+        ,
+    );
+    var open: OpenSet = .empty;
+    var f: [9]Fold = undefined;
+    compute(&tl, false, true, &open, &f);
+    clear_tool_turns(&tl, &f);
+    // Turn 1 (rows 0 to 4) has a tool: nothing hidden, no head.
+    for (f[0..5]) |fold| {
+        try testing.expect(!fold.hidden);
+        try testing.expect(!fold.head);
+        try testing.expectEqual(@as(u32, 1), fold.turn);
+    }
+    // Turn 2 (rows 5 to 8) has no tool: its fold stays.
+    try testing.expect(f[6].hidden and f[7].hidden);
+    try testing.expect(f[8].head and f[8].folded);
+    try testing.expectEqual(@as(u32, 2), f[8].turn);
+}
+
+// no reference test: user-approved difference from a0301b53d (turn fold rule,
+// turn-fold-keeps-real-replies-visible); a turn shown whole still drops a settled blank reply.
+test "turn_fold: a turn with tools shown whole keeps the blank reply rules" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tl: Timeline = .init(testing.allocator);
+    defer tl.deinit();
+    try load_snapshot(
+        &tl,
+        arena,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Audit PRs"}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"bash"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Found two duplicate PRs."}},
+        \\{"id":"a2","kind":"agent_message","status":"completed","data":{"text":"   "}}
+        ,
+    );
+    var open: OpenSet = .empty;
+    var f: [4]Fold = undefined;
+    compute(&tl, false, true, &open, &f);
+    clear_tool_turns(&tl, &f);
+    try testing.expect(!f[1].hidden);
+    try testing.expect(!f[2].hidden and !f[2].head);
+    try testing.expect(f[3].hidden and !f[3].empty_response);
+
+    try load_snapshot(
+        &tl,
+        arena,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Audit PRs"}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"bash"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":""}}
+        ,
+    );
+    var f2: [3]Fold = undefined;
+    compute(&tl, false, true, &open, &f2);
+    clear_tool_turns(&tl, &f2);
+    try testing.expect(!f2[2].hidden and f2[2].empty_response);
 }
 
 // reference: src/agent/fold_test.odin:79

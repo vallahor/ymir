@@ -939,6 +939,54 @@ test "dock strip: a narrow pane cuts the labels with … and keeps each × in it
     try std.testing.expect(tab.x + tab.width <= pane.x + pane.width);
 }
 
+// reference: src/gui/app_panel.odin:84-86 (the Changes tab is closable; its × hides the panel,
+// as Cmd+D does); testdata/headless/terminal_close.txt:17 clicks the second × of the strip.
+test "dock strip: the views tab has a × that hides the panel" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    app.dock_open(.nets, app.dock.find(.views).leaf);
+    _ = try t.settle(ctx, &app);
+    try std.testing.expect(app.panels.shown(.right));
+    const square = try box(ctx, "dock_close_views");
+    try t.click(square.center());
+    _ = try t.settle(ctx, &app);
+    try std.testing.expect(!app.panels.shown(.right));
+    // The panel stays in the tree: Cmd+D shows it again.
+    try std.testing.expect(app.dock.find_opt(.views) != null);
+}
+
+// reference: src/gui/app_surfaces.odin:151 (a terminal tab is titled by term_title,
+// src/gui/app_term.odin:147: "Terminal 2"; its × closes that terminal, surf_close);
+// testdata/headless/terminal_close.txt:15-18.
+test "dock strip: the terminal tab names its terminal and its × closes it" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try app.terminals.open();
+    try app.terminals.open();
+    app.dock_open(.terminal, app.dock.find(.views).leaf);
+    _ = try t.settle(ctx, &app);
+    _ = try drawn(t.recorded(), "text", "\"Terminal 2\"", try box(ctx, "dock_tab_terminal"));
+    try t.click((try box(ctx, "dock_close_terminal")).center());
+    _ = try t.settle(ctx, &app);
+    // Terminal 2 is gone; the panel shows the other terminal.
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(app.terminals.selected.?));
+    _ = try drawn(t.recorded(), "text", "\"Terminal 1\"", try box(ctx, "dock_tab_terminal"));
+    try t.click((try box(ctx, "dock_close_terminal")).center());
+    _ = try t.settle(ctx, &app);
+    try std.testing.expectEqual(null, app.terminals.selected);
+    try std.testing.expectEqual(null, app.dock.find_opt(.terminal));
+}
+
 // no reference test: the reference has no dock panels; user decision 12-02 (supervisor mail
 // 8690): the sidebar's dock panel is named "Explorer".
 test "dock strip: the sidebar's tab reads Explorer" {
