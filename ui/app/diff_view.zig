@@ -1648,6 +1648,7 @@ fn draw_toolbar(
         .controls = before,
         .tests_present = view.tests_count > 0,
         .compact = compact,
+        .loading = view.loading,
         .spin_ms = if (view.loading) ctx.now_ms else 0,
         .stale = view.stale,
     } });

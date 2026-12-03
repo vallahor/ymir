@@ -56,6 +56,16 @@ fn expect_ink(image: Image, rect: Rect, ground: Color) !void {
     try expect(pixels >= DENSITY * DENSITY);
 }
 
+fn expect_no_ink(image: Image, rect: Rect, ground: Color) !void {
+    const left: usize = @intFromFloat(@ceil(rect.x * DENSITY));
+    const top: usize = @intFromFloat(@ceil(rect.y * DENSITY));
+    const right: usize = @intFromFloat((rect.x + rect.width) * DENSITY);
+    const bottom: usize = @intFromFloat((rect.y + rect.height) * DENSITY);
+    for (top..bottom) |y| for (left..right) |x| {
+        try expect(std.mem.eql(u8, image.pixel(@intCast(x), @intCast(y)), &ground));
+    };
+}
+
 /// Check the circular profile, not just the extreme corner. Only the one-device-pixel
 /// antialiasing band can mix the two colors. Use doubled pixel centers for the distance.
 fn expect_radius(image: Image, x: f32, y: f32, points: u32, strip: Color, fill: Color) !void {
@@ -228,11 +238,18 @@ fn check_frame(driver: *Driver, ctx: *Context, app: *App, main: State, worker: S
     try expect(w.contains(close.center()) and label.x + label.width <= close.x);
     try expect_ink(image, label, worker_fill);
     try expect_ink(image, close, worker_fill);
-    // The state square precedes the caption. Stay inside the straight sides
-    // and middle height, so the tab edge or its foot cannot supply the ink.
+    // A plain worker has no role icon before the caption (0b408235, user decision
+    // 2026-12-02); a pinned tab shows its pin there. Stay inside the straight sides
+    // and middle height, so the tab edge or its foot cannot supply ink.
     const lead = w.x + 6;
-    try expect(label.x > lead + 2);
-    try expect_ink(
+    if (app.worker_tab_pinned(0)) {
+        try expect(label.x > lead + 2);
+        try expect_ink(
+            image,
+            .{ .x = lead, .y = w.center().y - 6, .width = label.x - lead - 2, .height = 12 },
+            worker_fill,
+        );
+    } else if (label.x > lead + 2) try expect_no_ink(
         image,
         .{ .x = lead, .y = w.center().y - 6, .width = label.x - lead - 2, .height = 12 },
         worker_fill,
@@ -615,23 +632,30 @@ test "tab paint: Main and a wire worker select, hover, pin and close" {
     const ctx = try Context.create(gpa, .{ .reduce_motion = true });
     defer ctx.destroy(gpa);
     _ = try driver.settle(ctx, &app);
-    // A running worker gets an automatic tab before the user opens it.
-    _ = try box(ctx, "worker_tab_0");
-    try expect(!app.worker_tab_pinned(0));
+    // The reference gives a running worker a tab at once (src/gui/app_workers.odin:662,
+    // wtabs_adopt). User decision 2026-11-22 (lesson 19), applied 2026-12-02: a worker tab
+    // opens only when the user selects the worker.
+    try expect(ctx.find_tag("worker_tab_0") == null);
     try driver.script.click_tag(ctx, "center_plus");
     _ = try driver.settle(ctx, &app);
     try driver.script.click_tag(ctx, "worker_open_0");
     _ = try driver.settle(ctx, &app);
+    try expect(!app.worker_tab_pinned(0));
     try driver.script.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
     try check_frame(&driver, ctx, &app, .idle, .active);
     try driver.script.push(.{ .motion = .{ .position = (try box(ctx, "main_tab")).center() } });
     try check_frame(&driver, ctx, &app, .hover, .active);
+    // Leaving an unpinned tab closes it (user decision 2026-12-02): pin it to keep it.
+    try toggle_pin(&driver, ctx, &app);
+    try expect(app.worker_tab_pinned(0));
     try driver.script.click_tag(ctx, "main_tab");
     try check_frame(&driver, ctx, &app, .active, .idle);
     try driver.script.push(.{ .motion = .{ .position = (try box(ctx, "worker_tab_0")).center() } });
     try check_frame(&driver, ctx, &app, .active, .hover);
     try driver.script.click_tag(ctx, "worker_tab_0");
     try check_frame(&driver, ctx, &app, .idle, .active);
+    try expect(app.worker_tab_pinned(0));
+    try toggle_pin(&driver, ctx, &app);
     try expect(!app.worker_tab_pinned(0));
     try toggle_pin(&driver, ctx, &app);
     try expect(app.worker_tab_pinned(0));
