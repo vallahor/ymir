@@ -2728,6 +2728,7 @@ test "message footer: keep order, gap and icon size at both densities" {
         frame_state.renderer.deinit();
         const metrics = ymui.metrics.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
         frame_state.renderer = .init(gpa, metrics.with_density(density));
+        frame_state.tz_offset_s = 0;
         const arena = frame_state.arena.allocator();
         const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
             \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
@@ -2761,6 +2762,26 @@ test "message footer: keep order, gap and icon size at both densities" {
         const copied = frame_state.renderer.clipboard_text();
         try testing.expectEqualStrings("Time to ship.\n\nReady.", copied);
     }
+}
+
+// reference: src/gui/app_msg_actions.odin:89-91 (the time is local: local_offset_s, then
+// format_hm)
+test "message footer: the time is the local time of the message, not UTC" {
+    var frame_state: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer frame_state.deinit();
+    frame_state.tz_offset_s = -3 * 3600;
+    const arena = frame_state.arena.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\{"id":"u","kind":"user_message","status":"completed",
+        \\"at":"2025-10-29T03:40:22Z","data":{"text":"What time is it?"}}]}
+    , .{ .ignore_unknown_fields = true });
+    try frame_state.timeline.load(arena, snapshot);
+    _ = try frame_state.record();
+    try frame_state.renderer.move_to(frame_state.ctx, "user_bubble");
+    const shown = try frame_state.record();
+    try testing.expect(std.mem.find(u8, shown, "\"00:40\"") != null);
+    try testing.expect(std.mem.find(u8, shown, "\"03:40\"") == null);
 }
 
 fn expect_message_footer(frame_state: *MarkdownFrame, time: []const u8, user: bool) !void {

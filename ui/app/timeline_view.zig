@@ -3953,6 +3953,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         .height = trailing.after - if (last) bottom else 0,
                         .actions = trailing.user_actions,
                         .images = if (last and !fold_next) UserImages.of(options) else null,
+                        .tz_offset_s = options.tz_offset_s,
                     },
                 );
             }
@@ -4114,7 +4115,15 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const card_next = index + 1 < end and view.line_at(index + 1).kind == .card_head;
             const row_end = index + 1 == view.line_starts.items[line.row + 1] or card_next;
             if (row_end and tail.action > 0) {
-                try message_footer(view, timeline, ctx, row, group, tail.action);
+                try message_footer(
+                    view,
+                    timeline,
+                    ctx,
+                    row,
+                    group,
+                    tail.action,
+                    options.tz_offset_s,
+                );
             }
             if (row_end or index + 1 == end) {
                 ymui.column_end(ctx);
@@ -5763,7 +5772,12 @@ fn bubble(
     width: f32,
     top: f32,
     bottom: f32,
-    footer: struct { height: f32, actions: bool, images: ?UserImages },
+    footer: struct {
+        height: f32,
+        actions: bool,
+        images: ?UserImages,
+        tz_offset_s: ?i64,
+    },
 ) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
     assert(ctx.metrics.unit == .pixel);
@@ -5894,7 +5908,9 @@ fn bubble(
         }
     }
     const action = if (footer.actions) ctx.metrics.chat.action_line else 0;
-    if (action > 0) try message_footer(view, null, ctx, row, group, action);
+    if (action > 0) {
+        try message_footer(view, null, ctx, row, group, action, footer.tz_offset_s);
+    }
     try vertical_gap(ctx, @src(), row.index, footer.height - action - images_height);
 }
 
@@ -6036,6 +6052,8 @@ fn message_footer(
     row: RowView,
     group: ymui.Id,
     height: f32,
+    /// Replaces the local timezone offset of the message time (tests).
+    tz_offset_s: ?i64,
 ) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .height = .{ .fixed = height },
@@ -6071,7 +6089,7 @@ fn message_footer(
     const held = ctx.capture == copy or ctx.capture == layers;
     if (!over and !group_hit.ring and !held) return;
     const user = row.kind == .user_message;
-    if (user) try message_time(ctx, row.at_s);
+    if (user) try message_time(ctx, row.at_s, tz_offset_s);
     const hit = try ymui.element.interact(ctx, @src(), copy, .{});
     const copied_copy = copied_active and feedback.?.kind == .copy;
     try ymui.element.box_open(ctx, copy, .{
@@ -6141,12 +6159,16 @@ fn message_footer(
         _ = try ymui.label(ctx, @src(), "Copied", .{ .role = .small, .wrap = .none });
         ctx.wake_at(feedback.?.until_ms, @src());
     }
-    if (!user) try message_time(ctx, row.at_s);
+    if (!user) try message_time(ctx, row.at_s, tz_offset_s);
 }
 
-fn message_time(ctx: *Context, at_s: ?i64) Error!void {
+/// The message's local time "HH:MM"; `tz_offset_s` replaces the local offset.
+/// reference: src/gui/app_msg_actions.odin:89-91 (local_offset_s, then format_hm)
+fn message_time(ctx: *Context, at_s: ?i64, tz_offset_s: ?i64) Error!void {
     if (at_s) |seconds| {
-        const minutes: u16 = @intCast(@mod(@divFloor(seconds, 60), 24 * 60));
+        const offset = tz_offset_s orelse ymir_client.time.local_offset_s(seconds);
+        const local = seconds + offset;
+        const minutes: u16 = @intCast(@mod(@divFloor(local, 60), 24 * 60));
         var buffer: [5]u8 = undefined;
         const time = std.mem.print(&buffer, "{d:0>2}:{d:0>2}", .{
             minutes / 60, minutes % 60,
@@ -7139,7 +7161,9 @@ fn draw_line(
                         .wrap = .none,
                     });
                 }
-                if (row_hot and row.at_s != null) try message_time(ctx, row.at_s);
+                if (row_hot and row.at_s != null) {
+                    try message_time(ctx, row.at_s, draw_options.tz_offset_s);
+                }
                 if (has_counts) {
                     // reference: src/gui/app_tools.odin:483-491 (the counts and their tip)
                     const gap = if (ctx.metrics.unit == .pixel) 6 * rich_scale(ctx) else 1;
