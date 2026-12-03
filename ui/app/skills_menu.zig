@@ -191,13 +191,14 @@ pub const SkillsMenu = struct {
         }
         var hot: ?Hot = null;
         menu.card = try popup_begin(ctx, "skills", box);
-        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .width = .grow });
+        var tree = elements.open(ctx);
+        const body = try tree.begin_free(ctx, div().at(@src()).tag("skills_body").w(.grow));
         const choice = try menu.draw_main(ctx, palette, text, .{
             .width = width - 2 * pad,
             .limit = limit,
             .pixel = true,
         }, &hot);
-        ymui.row_end(ctx);
+        body.end(ctx);
         ymui.Overlay.end(ctx);
         if (hot) |*found| found.column = menu.card;
         menu.sub_card = .none;
