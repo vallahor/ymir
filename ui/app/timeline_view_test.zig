@@ -456,6 +456,8 @@ const MarkdownFrame = struct {
     tz_offset_s: ?i64 = null,
     /// The timeline selection takes the pointer before the draw, as in the app's frame.
     select: bool = false,
+    paths: ?*@import("PathCache.zig") = null,
+    session: ?[]const u8 = null,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -521,6 +523,8 @@ const MarkdownFrame = struct {
             .width = ctx.metrics.size.width,
             .queued = f.queued,
             .tz_offset_s = f.tz_offset_s,
+            .paths = f.paths,
+            .session = f.session,
         });
     }
 
@@ -2326,6 +2330,36 @@ test "markdown web link: a path chip opens only the matching Changes section" {
     try testing.expect(f.changes.files[0].open);
     try testing.expect(!f.changes.files[1].open);
     try testing.expect(f.view.take_web_url() == null);
+}
+
+// reference: src/gui/app_markdown.odin:809 (a code span is a file chip only when
+// md.looks_like_path holds and md_exists finds the file)
+test "markdown: a code span is a file chip only when its file exists" {
+    var paths: @import("PathCache.zig") = .{};
+    defer paths.deinit(gpa);
+    var f = try MarkdownFrame.init("`+/-` `a/b.zig` `src/main.zig`\n\n| x |\n|---|\n| `c/d.zig` |");
+    defer f.deinit();
+    f.paths = &paths;
+    f.session = "s";
+    // No answer yet: every span is inline code with its whole text.
+    const asking = try f.record();
+    try testing.expect(std.mem.find(u8, asking, "\"src/main.zig\"") != null);
+    const batch = try paths.take_batch(f.arena.allocator());
+    try testing.expectEqual(4, batch.len);
+    try paths.receive(gpa, &.{
+        .{ .path = "src/main.zig", .exists = true, .abs = "/p/src/main.zig" },
+        .{ .path = "a/b.zig", .exists = false },
+    });
+    const output = try f.record();
+    // The existing file is a chip with its base name.
+    try testing.expect(std.mem.find(u8, output, "\"main.zig\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"src/main.zig\"") == null);
+    // `+/-` and a path that does not exist stay inline code with their whole text.
+    try testing.expect(std.mem.find(u8, output, "\"+/-\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"a/b.zig\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"b.zig\"") == null);
+    try testing.expect(std.mem.find(u8, output, "\"c/d.zig\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"d.zig\"") == null);
 }
 
 test "markdown web link: blocked targets and image labels stay inert" {
