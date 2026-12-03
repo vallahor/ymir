@@ -25,7 +25,14 @@ pub const Rule = rules.Rule;
 /// The longest expanded path pattern.
 pub const GLOB_BYTES_MAX: u32 = 4096;
 /// The ask timeout when no layer sets `ask_timeout_s`.
-pub const ASK_TIMEOUT_S_DEFAULT: u32 = 600;
+pub const ASK_TIMEOUT_MS_DEFAULT: u32 = 600 * std.time.ms_per_s;
+/// The longest `ask_timeout_s`; a longer value counts as this.
+pub const ASK_TIMEOUT_S_MAX: u32 = 24 * 3600;
+
+/// What a worker that meets an ask does when the next hop is a top session with no live
+/// process (`unattended`): a deny at once (`deny`, the default) or a wait up to the ask
+/// timeout.
+pub const Unattended = enum { deny, wait };
 
 /// The preset base policy on top of the floor (settings key `mode`).
 pub const Mode = enum {
@@ -137,8 +144,10 @@ pub const Policy = struct {
     tmp_glob: []const u8,
     mode: Mode = .auto,
     role: Role = .main,
-    /// The most local `ask_timeout_s`.
-    ask_timeout_s: u32 = ASK_TIMEOUT_S_DEFAULT,
+    /// The most local `ask_timeout_s`, in ms.
+    ask_timeout_ms: u32 = ASK_TIMEOUT_MS_DEFAULT,
+    /// The most local `unattended`.
+    unattended: Unattended = .deny,
     /// The `escalate` entries of every layer that parses, in layer order.
     escalations: []const Escalation = &.{},
     /// The language table of the settings in force, in the policy's arena; null: the built-in
@@ -188,7 +197,8 @@ pub const Policy = struct {
             .roots = roots,
             .workspace_glob = workspace_glob,
             .tmp_glob = tmp_glob,
-            .ask_timeout_s = builder.ask_timeout_s,
+            .ask_timeout_ms = builder.ask_timeout_ms,
+            .unattended = builder.unattended,
             .escalations = builder.escalations.items,
         };
     }
@@ -816,7 +826,8 @@ const Builder = struct {
     kind_ranges: std.EnumArray(Layer, std.EnumArray(Kind, Range)) = .initFill(.initFill(.{})),
     closed: std.EnumSet(Layer) = .empty,
     errors: std.ArrayList([]const u8) = .empty,
-    ask_timeout_s: u32 = ASK_TIMEOUT_S_DEFAULT,
+    ask_timeout_ms: u32 = ASK_TIMEOUT_MS_DEFAULT,
+    unattended: Unattended = .deny,
     escalations: std.ArrayList(Escalation) = .empty,
 
     fn floor(builder: *Builder) std.mem.Allocator.Error!void {
@@ -892,8 +903,21 @@ const Builder = struct {
         const root: Index = @fromBackingInt(0);
         if (document.tag(root) != .object) return error.NotObject;
         if (document.find(root, "ask_timeout_s")) |value| {
-            if (document.tag(value) == .integer and document.integer(value) > 0) {
-                builder.ask_timeout_s = @intCast(@min(document.integer(value), 24 * 3600));
+            // Whole or fractional seconds; a value that is not above 0 sets nothing.
+            const seconds: f64 = switch (document.tag(value)) {
+                .integer, .float => document.number(value),
+                else => 0,
+            };
+            if (seconds > 0) {
+                const capped = @min(seconds, @as(f64, ASK_TIMEOUT_S_MAX));
+                builder.ask_timeout_ms = @intFromFloat(@ceil(capped * std.time.ms_per_s));
+            }
+        }
+        if (document.find(root, "unattended")) |value| {
+            // Any other word is the default: a deny at once.
+            if (document.tag(value) == .string) {
+                const word = document.string(value);
+                builder.unattended = std.meta.stringToEnum(Unattended, word) orelse .deny;
             }
         }
         if (document.find(root, "escalate")) |entries| try builder.parse_escalate(

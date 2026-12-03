@@ -21,9 +21,18 @@ pub const Direction = enum(i8) { backward = -1, none = 0, forward = 1 };
 /// The code word scope at `caret` (an @mention), or null: in it the word keys step code words.
 pub const WordScope = *const fn (text: []const u8, caret: u32) ?Range;
 
-/// The first atomic token (a chip) of `text` that starts at or after `from`, or null. A delete
-/// takes a chip whole, and the caret does not stop inside one.
-pub const Chips = *const fn (text: []const u8, from: u32) ?Range;
+/// The atomic tokens (chips) of a text. A delete takes a chip whole, and the caret does not stop
+/// inside one.
+pub const Chips = struct {
+    /// What `find` reads besides the text (the known tokens); null when it reads nothing else.
+    context: ?*const anyopaque = null,
+    find: *const fn (context: ?*const anyopaque, text: []const u8, from: u32) ?Range,
+
+    /// The first chip of `text` that starts at or after `from`, or null.
+    pub fn next(chips: Chips, text: []const u8, from: u32) ?Range {
+        return chips.find(chips.context, text, from);
+    }
+};
 
 /// The bytes a word step reads on each side of the caret: a longer word ends there.
 pub const WORD_WINDOW: u32 = 4096;
@@ -347,7 +356,7 @@ pub fn snap_to_chip(chips: Chips, text: []const u8, at: u32, direction: Directio
     var from: u32 = 0;
     // Each pass starts after the chip before it.
     for (0..text.len + 1) |_| {
-        const chip = chips(text, from) orelse return at;
+        const chip = chips.next(text, from) orelse return at;
         assert(chip.start >= from and chip.end > chip.start and chip.end <= text.len);
         if (chip.start >= at) return at;
         if (at < chip.end) {

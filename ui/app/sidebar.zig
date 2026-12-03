@@ -23,6 +23,10 @@ const state_file = @import("state.zig");
 const toasts_file = @import("toasts.zig");
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const kit = ymui.components;
+const Element = elements.Element;
+const div = elements.div;
 const ColorToken = ymui.command.ColorToken;
 const Icon = ymui.command.Icon;
 const Rect = ymui.metrics.Rect;
@@ -1713,10 +1717,10 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     });
     // The search row starts as far below the card's top as the list's rows are from its sides.
     const top: f32 = if (cells) 0 else pad + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
-    try gap_box(ctx, @src(), top);
+    try kit.Gap.put_h(ctx, @src(), top);
     try draw_search(app, ctx, sizes, frame.width - 2 * pad);
     const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
-    try gap_box(ctx, @src(), search_gap);
+    try kit.Gap.put_h(ctx, @src(), search_gap);
     const list_height = frame.height - top - search_gap - sizes.search - sizes.foot;
     if (list_height > 0) {
         try draw_list(app, ctx, sizes, .{
@@ -1888,7 +1892,7 @@ fn search_build(
         .align_y = .center,
     });
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    try side_icon(ctx, @src(), sizes.icon_tile, .oct_search, color, null);
+    try kit.IconTile.put(ctx, @src(), .oct_search, sizes.icon_tile, color, null);
     var buffer: [TEXT_BYTES_MAX]u8 = undefined;
     const caption = if (pixels)
         fit_text(ctx, .ui, "Search", @max(0, width - row_min), &buffer)
@@ -1900,15 +1904,30 @@ fn search_build(
     ymui.box_end(ctx);
     const eye: Icon = if (app.side.active_only) .eye_off else .eye;
     const eye_tip = if (app.side.active_only) "Show all sessions" else "Show active sessions only";
-    if (try icon_button_tip(ctx, @src(), eye, sizes.search, "side_active_only", eye_tip)) {
+    const eye_look: kit.IconAction.Look = .{
+        .side = sizes.search,
+        .tag = "side_active_only",
+        .tip = eye_tip,
+    };
+    if (try kit.IconAction.button(ctx, @src(), eye, eye_look)) {
         app.side.active_only = !app.side.active_only;
         app.side.first = 0;
         ctx.refresh(@src());
     }
-    if (try icon_button_tip(ctx, @src(), .folder_plus, sizes.search, "side_open_folder", "Open folder")) {
+    const open_look: kit.IconAction.Look = .{
+        .side = sizes.search,
+        .tag = "side_open_folder",
+        .tip = "Open folder",
+    };
+    if (try kit.IconAction.button(ctx, @src(), .folder_plus, open_look)) {
         if (pixels) app.folder_picker_requested = true;
     }
-    if (try icon_button_tip(ctx, @src(), .square_pen, sizes.search, "side_new_session", "New session")) {
+    const new_look: kit.IconAction.Look = .{
+        .side = sizes.search,
+        .tag = "side_new_session",
+        .tip = "New session",
+    };
+    if (try kit.IconAction.button(ctx, @src(), .square_pen, new_look)) {
         app.intent = .create;
         app.focus = .composer;
     }
@@ -1923,7 +1942,12 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .align_y = .center,
     });
     const button = @min(sizes.foot, sizes.search);
-    if (try icon_button_tip(ctx, @src(), .oct_gear, button, "side_settings", "Settings")) {
+    const look: kit.IconAction.Look = .{
+        .side = button,
+        .tag = "side_settings",
+        .tip = "Settings",
+    };
+    if (try kit.IconAction.button(ctx, @src(), .oct_gear, look)) {
         app.toggle_settings_window(ctx);
     }
     ymui.row_end(ctx);
@@ -2028,9 +2052,11 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
             });
             in_card = true;
         }
-        try draw_line(app, ctx, sizes, item, frame);
+        try draw_line(app, ctx, sizes, item, frame, at);
         if (in_card and item.card_last) {
-            if (item.line != .project and item.line != .loose) try gap_box(ctx, @src(), sizes.card_pad);
+            if (item.line != .project and item.line != .loose) {
+                try kit.Gap.put_h(ctx, @src(), sizes.card_pad);
+            }
             ymui.column_end(ctx);
             in_card = false;
         }
@@ -2040,53 +2066,82 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
 }
 
 /// Dispatch each sidebar line to its renderer (side_item, src/gui/app_sidebar.odin:1220).
-fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) Error!void {
+fn draw_line(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    item: Item,
+    frame: Frame,
+    at: usize,
+) Error!void {
     switch (item.line) {
         .pinned_head => {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .tag = "pinned",
-                .width = .{ .percent = 1 },
-                .height = .{ .fixed = sizes.folder },
-                .gap = .md,
-                .align_y = .center,
-            });
-            try space(ctx, @src(), sizes.row_left);
-            _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{
-                .icon = .oct_pin,
-                .color = .faint,
-                .wrap = .none,
-            });
-            _ = try ymui.label(ctx, @src(), "Pinned", .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
+            var line: PlainLine = .{ .sizes = sizes, .line = .pinned, .at = at };
+            try elements.mount(ctx, PlainLine, &line, PlainLine.render);
         },
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
         .loose => |head| try draw_loose(app, ctx, sizes, head, item.card),
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
         .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
-        .more => |more| try draw_more(app, ctx, sizes, more, item.card),
-        .gap => try gap_box(ctx, @src(), line_height(sizes, item)),
+        .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
+        .gap => try kit.Gap.put_h(ctx, @src(), line_height(sizes, item)),
         .divider => {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .tag = "side_divider",
-                .width = .{ .percent = 1 },
-                .height = .{ .fixed = sizes.divider },
-                .align_y = .center,
-            });
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = .{ .percent = 1 },
-                .height = .{ .fixed = 1 },
-                .fill = .border,
-            });
-            ymui.box_end(ctx);
-            ymui.box_end(ctx);
+            var line: PlainLine = .{ .sizes = sizes, .line = .divider, .at = at };
+            try elements.mount(ctx, PlainLine, &line, PlainLine.render);
         },
     }
 }
+
+/// A line of the list with no state of its own: the Pinned header, a divider, or a project's
+/// Show more and Show less links. `at` is the line's index: it names the line's id.
+const PlainLine = struct {
+    sizes: Sizes,
+    line: union(enum) { pinned, divider, more: struct { more: More, card: bool, less: bool } },
+    at: usize,
+    picked: enum { none, more, less } = .none,
+    name: [TAG_BYTES_MAX]u8 = undefined,
+
+    const Cx = elements.Cx(PlainLine);
+
+    fn render(plain: *PlainLine, _: *elements.Window, cx: *Cx) Element {
+        const s = plain.sizes;
+        const name = std.mem.print(&plain.name, "side_line_{d}", .{plain.at}) catch unreachable;
+        const row = div().id(name).flex_row().w(.{ .percent = 1 }).items_center();
+        switch (plain.line) {
+            .pinned => return row.tag("pinned").h(.{ .fixed = s.folder }).gap(.md)
+                .child(kit.Gap.w(s.row_left))
+                .child(ymui.components.Icon.new(.oct_pin).icon_size(.normal).text_color(.faint))
+                .child(elements.text("Pinned").text_role(.small).text_color(.muted)
+                .whitespace_nowrap()),
+            .divider => return row.tag("side_divider").h(.{ .fixed = s.divider })
+                .child(div().w(.{ .percent = 1 }).h(.{ .fixed = 1 }).bg(.border)),
+            .more => |line| {
+                const more = cx.listener(pick_more);
+                var links = row.h(.{ .fixed = s.more }).gap(.xs)
+                    .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0));
+                if (line.more.count > 0) {
+                    const text = elements.fmt_text("Show {d} more", .{line.more.count});
+                    links = links.child(kit.TextLink.new(text).tag("show_more").on_click(more));
+                } else if (line.more.next_page) {
+                    const text = elements.text("Show more");
+                    links = links.child(kit.TextLink.new(text).tag("show_more").on_click(more));
+                }
+                if (!line.less) return links;
+                const less = kit.TextLink.new(elements.text("Show less")).tag("show_less");
+                return links.child(less.on_click(cx.listener(pick_less)));
+            },
+        }
+    }
+
+    fn pick_more(plain: *PlainLine, _: *Cx) void {
+        plain.picked = .more;
+    }
+
+    fn pick_less(plain: *PlainLine, _: *Cx) void {
+        plain.picked = .less;
+    }
+};
 
 /// Fit a project name, the place that tells it from a project of the same name, and optional
 /// branch, showing a hover tooltip when ellipsized (side_name, src/gui/app_sidebar.odin:643-658).
@@ -2187,43 +2242,39 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         .align_y = .center,
     });
     if (head.depth > 0) {
-        try space(ctx, @src(), @as(f32, @floatFromInt(head.depth)) * sizes.icon_tile);
+        try kit.Gap.put_w(ctx, @src(), @as(f32, @floatFromInt(head.depth)) * sizes.icon_tile);
     }
     const folder_color: ColorToken = if (hot) .text else .muted;
-    try side_icon(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color, null);
+    try kit.IconTile.put(ctx, @src(), .oct_folder, sizes.icon_tile, folder_color, null);
     const name_color: ColorToken = if (card or hot) .strong else .text;
     const name = project_name(app, head.project);
     try side_name(ctx, name, project_place(app, head.project), state.branch.get(), name_color);
     if (hot and ctx.metrics.unit == .pixel and !app.side.cmd_held) {
         const pin_tip = if (head.pinned) "Unpin" else "Pin";
-        if (try icon_button_tip(ctx, @src(), .oct_pin, sizes.icon_tile + 6, "project_pin", pin_tip)) {
+        const side = sizes.icon_tile + 6;
+        const pin_look: kit.IconAction.Look = .{
+            .side = side,
+            .tag = "project_pin",
+            .tip = pin_tip,
+        };
+        if (try kit.IconAction.button(ctx, @src(), .oct_pin, pin_look)) {
             state.pinned = !state.pinned;
             ctx.refresh(@src());
         }
-        if (try icon_button_tip(ctx, @src(), .square_pen, sizes.icon_tile + 6, "project_new", "New session")) {
+        const new_look: kit.IconAction.Look = .{
+            .side = side,
+            .tag = "project_new",
+            .tip = "New session",
+        };
+        if (try kit.IconAction.button(ctx, @src(), .square_pen, new_look)) {
             try new_session_in(app, head.project);
         }
     } else if (head.folded) {
-        if (head.status != .idle) {
-            _ = try ymui.label(ctx, @src(), Icon.circle_dot.glyph(), .{
-                .icon = .circle_dot,
-                .role = .small,
-                .color = status_color(head.status),
-                .wrap = .none,
-            });
-        }
-        if (head.sessions > 0) {
-            var count_buffer: [TAG_BYTES_MAX]u8 = undefined;
-            const count = std.mem.print(&count_buffer, "{d}", .{head.sessions}) catch unreachable;
-            _ = try ymui.label(ctx, @src(), count, .{
-                .role = .small,
-                .color = .faint,
-                .wrap = .none,
-            });
-        }
+        const dot = if (head.status != .idle) status_color(head.status) else .none;
+        try kit.FoldSummary.put(ctx, @src(), dot, head.sessions);
     }
     const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
-    try side_icon(ctx, @src(), sizes.icon_tile, chevron, .faint, null);
+    try kit.IconTile.put(ctx, @src(), chevron, sizes.icon_tile, .faint, null);
     ymui.element.box_end(ctx);
 }
 
@@ -2248,7 +2299,8 @@ fn draw_loose(app: *App, ctx: *Context, sizes: Sizes, head: LooseHead, card: boo
         .radius = .card,
         .align_y = .center,
     });
-    try side_icon(ctx, @src(), sizes.icon_tile, .archive, if (hit.hovered) .muted else .faint, null);
+    const archive_color: ColorToken = if (hit.hovered) .muted else .faint;
+    try kit.IconTile.put(ctx, @src(), .archive, sizes.icon_tile, archive_color, null);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     _ = try ymui.label(ctx, @src(), "No Project", .{
         .role = .ui,
@@ -2257,26 +2309,11 @@ fn draw_loose(app: *App, ctx: *Context, sizes: Sizes, head: LooseHead, card: boo
     });
     ymui.box_end(ctx);
     if (head.folded) {
-        if (head.status != .idle) {
-            _ = try ymui.label(ctx, @src(), Icon.circle_dot.glyph(), .{
-                .icon = .circle_dot,
-                .role = .small,
-                .color = status_color(head.status),
-                .wrap = .none,
-            });
-        }
-        if (head.sessions > 0) {
-            var count_buffer: [TAG_BYTES_MAX]u8 = undefined;
-            const count = std.mem.print(&count_buffer, "{d}", .{head.sessions}) catch unreachable;
-            _ = try ymui.label(ctx, @src(), count, .{
-                .role = .small,
-                .color = .faint,
-                .wrap = .none,
-            });
-        }
+        const dot = if (head.status != .idle) status_color(head.status) else .none;
+        try kit.FoldSummary.put(ctx, @src(), dot, head.sessions);
     }
     const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
-    try side_icon(ctx, @src(), sizes.icon_tile, chevron, .faint, null);
+    try kit.IconTile.put(ctx, @src(), chevron, sizes.icon_tile, .faint, null);
     ymui.element.box_end(ctx);
 }
 
@@ -2415,7 +2452,7 @@ fn draw_session(
         .align_y = .center,
     });
     const left = sizes.row_left + if (card) sizes.card_indent else 0;
-    try space(ctx, @src(), left);
+    try kit.Gap.put_w(ctx, @src(), left);
     const status = row_status(app, index);
     var reason_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const reason = row_reason(app, index, status, &reason_buf);
@@ -2435,11 +2472,11 @@ fn draw_session(
     const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
     if (ctx.metrics.unit == .pixel) {
         const ink = if (tinted) ctx.options.theme.session_current_ink else null;
-        try side_icon(ctx, @src(), sizes.icon_tile, mark.icon, icon_color, ink);
+        try kit.IconTile.put(ctx, @src(), mark.icon, sizes.icon_tile, icon_color, ink);
     } else if (ungrouped and current) {
         _ = try ymui.label(ctx, @src(), app_file.OPEN_MARK, .{ .color = icon_color });
     } else {
-        try side_icon(ctx, @src(), sizes.icon_tile, mark.icon, icon_color, null);
+        try kit.IconTile.put(ctx, @src(), mark.icon, sizes.icon_tile, icon_color, null);
     }
     const status_text = @tagName(app.session_status(index));
     const detail_width = if (ungrouped) ctx.text_size(.small, status_text).width else sizes.age;
@@ -2545,9 +2582,8 @@ fn draw_session(
         } else if (hit.hovered and ctx.metrics.unit == .pixel and !ungrouped) {
             const pinned = session_pinned(app, index);
             const pin_tip = if (pinned) "Unpin session" else "Pin session";
-            try icon_button_box(ctx, @src(), pin_id, pin_hit, .{
-                .icon = .oct_pin,
-                .size = sizes.icon_tile + 4,
+            try kit.IconAction.put(ctx, pin_id, pin_hit, .oct_pin, .{
+                .side = sizes.icon_tile + 4,
                 .tag = "session_pin",
                 .tip = pin_tip,
             });
@@ -2569,7 +2605,7 @@ fn draw_session(
         ymui.box_end(ctx);
     }
     ymui.row_end(ctx);
-    try space(ctx, @src(), sizes.row_right);
+    try kit.Gap.put_w(ctx, @src(), sizes.row_right);
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);
         const why = if (status == .idle)
@@ -2907,23 +2943,6 @@ fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!ymui.Id {
     return arrow;
 }
 
-/// Optically centered square worker badge (worker_square_icon, src/gui/app_sidebar.odin:616-625).
-pub fn worker_square_icon(ctx: *Context, side: f32, color: ColorToken) Error!void {
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = side },
-        .height = .{ .fixed = side },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), Icon.square.glyph(), .{
-        .icon = .square,
-        .icon_size = .small,
-        .color = color,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
-}
-
 fn draw_child(
     app: *App,
     ctx: *Context,
@@ -2993,7 +3012,8 @@ fn draw_child(
     });
     const indent_depth = @min(child.depth, WORKER_INDENT_DEPTH_MAX);
     const depth_indent = @as(f32, @floatFromInt(indent_depth)) * sizes.worker_indent;
-    try space(ctx, @src(), sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0);
+    const worker_left = sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0;
+    try kit.Gap.put_w(ctx, @src(), worker_left);
     // User layout (issue #8979): the arrow takes the middle of the whole two-line row, and the
     // name, the time and the state line sit in a column right of it.
     const arrow = try worker_arrow_icon(ctx, sizes);
@@ -3004,11 +3024,11 @@ fn draw_child(
     // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
     var extra_indent: f32 = 0;
     if (worker_activity.worker_role_icon(role)) |role_ic| {
-        try side_icon(ctx, @src(), sizes.icon_tile, role_ic, col, null);
+        try kit.IconTile.put(ctx, @src(), role_ic, sizes.icon_tile, col, null);
         extra_indent += sizes.icon_tile;
     }
     if (needs_you) {
-        try side_icon(ctx, @src(), sizes.icon_tile, .triangle_alert, .warning, null);
+        try kit.IconTile.put(ctx, @src(), .triangle_alert, sizes.icon_tile, .warning, null);
         extra_indent += sizes.icon_tile;
     }
     var time_buf: [TAG_BYTES_MAX]u8 = undefined;
@@ -3038,16 +3058,13 @@ fn draw_child(
     const raw_title = if (title.len > 0) title else "Unnamed worker";
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
-    try space(ctx, @src(), sizes.worker_title_left);
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), shown_title, .{
-        .role = .small,
-        .color = if (selected or hit.hovered) .strong else .muted,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
-    if (took.len > 0) {
-        _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const ink: ColorToken = if (selected or hit.hovered) .strong else .muted;
+        try tree.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+        try tree.lower(ctx, div().w(.grow).overflow_x_hidden().child(small_text(shown_title, ink)));
+        if (took.len > 0) try tree.lower(ctx, small_text(took, .faint));
     }
     ymui.row_end(ctx);
 
@@ -3104,7 +3121,7 @@ fn draw_child(
         col_width,
     );
     ymui.column_end(ctx);
-    try space(ctx, @src(), sizes.row_right);
+    try kit.Gap.put_w(ctx, @src(), sizes.row_right);
     ymui.box_end(ctx);
 
     // Record hover target for deferred rendering in `sidebar_post` (above other columns).
@@ -3129,41 +3146,26 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
     const session_id = app.session_id(owner);
     const id = try ctx.make_id(@src(), .{ .text = session_id });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    const key_tag = if (btw.oracle) "oracle_row" else "btw_row";
-    try ymui.element.box_open(ctx, id, .{
-        .tag = key_tag,
-        .semantic = .button,
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = sizes.row },
-        .align_y = .center,
-        .fill = if (hit.hovered) .hover else .none,
-        .radius = .round,
-        .clip_x = true,
-    });
-    const st = row_status(app, owner);
-    const color = status_color(st);
+    const color = status_color(row_status(app, owner));
+    const ink: ColorToken = if (hit.hovered) .strong else .muted;
+    const indent = sizes.worker_left + if (card) sizes.card_indent else 0;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var line = try tree.begin(ctx, div().with_id(id).hit(hit)
+        .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button)
+        .w(.{ .percent = 1 }).h(.{ .fixed = sizes.row }).items_center()
+        .bg(if (hit.hovered) .hover else .none).rounded(.round).overflow_x_hidden());
     if (!btw.oracle) {
-        try space(ctx, @src(), sizes.worker_left + if (card) sizes.card_indent else 0);
+        try line.lower(ctx, kit.Gap.w(indent));
         const arrow = try worker_arrow_icon(ctx, sizes);
-        try side_icon(ctx, @src(), sizes.icon_tile, .diamond, color, null);
-        try space(ctx, @src(), sizes.worker_title_left);
-        const btw_title = try ymui.label(ctx, @src(), "/btw", .{
-            .role = .small,
-            .color = if (hit.hovered) .strong else .muted,
-            .wrap = .none,
-        });
-        ctx.align_icon_to_capital(arrow, btw_title);
+        try line.lower(ctx, kit.IconTile.new(.diamond, sizes.icon_tile).text_color(color));
+        try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+        ctx.align_icon_to_capital(arrow, try line.lower_id(ctx, small_text("/btw", ink)));
     } else {
-        try space(ctx, @src(), sizes.worker_left + sizes.worker_arrow + if (card) sizes.card_indent else 0);
-        try side_icon(ctx, @src(), sizes.worker_arrow, .circle, color, null);
-        try space(ctx, @src(), sizes.worker_title_left);
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        _ = try ymui.label(ctx, @src(), "Oracle", .{
-            .role = .small,
-            .color = if (hit.hovered) .strong else .muted,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        try line.lower(ctx, kit.Gap.w(indent + sizes.worker_arrow));
+        try line.lower(ctx, kit.IconTile.new(.circle, sizes.worker_arrow).text_color(color));
+        try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+        try line.lower(ctx, div().w(.grow).overflow_x_hidden().child(small_text("Oracle", ink)));
         const btn_hit = try side_target_button(ctx, hit.hovered, sizes.icon_tile + 2);
         _ = side_target_row(app, ctx, hit, btn_hit, owner, .oracle, session_id, .ymir, true);
         if (hit.hovered and !hit.pressed and !app.side.drag.dragging) {
@@ -3177,8 +3179,8 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
             }
         }
     }
-    try space(ctx, @src(), sizes.row_right);
-    ymui.element.box_end(ctx);
+    try line.lower(ctx, kit.Gap.w(sizes.row_right));
+    line.end(ctx);
 }
 
 fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: u32) Error!void {
@@ -3540,149 +3542,34 @@ pub fn draw_session_menu_card(
 }
 
 /// "Show N more" under a project's rows, and "Show less" once it shows more.
-fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool) Error!void {
+fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at: usize) Error!void {
     const shown_ptr: *u32 = if (more.loose)
         &app.side.loose_shown
     else
         &app.side.projects[more.project].shown;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = if (more.loose) PROJECTS_MAX else more.project },
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = sizes.more },
-        .gap = .xs,
-        .align_y = .center,
-    });
-    try space(ctx, @src(), sizes.more_left + if (card) sizes.card_indent else 0);
-    if (more.count > 0) {
-        var text_buffer: [TAG_BYTES_MAX]u8 = undefined;
-        const text = std.mem.print(&text_buffer, "Show {d} more", .{more.count}) catch unreachable;
-        if (try link(ctx, @src(), text, "show_more")) {
+    var line: PlainLine = .{
+        .sizes = sizes,
+        .line = .{ .more = .{ .more = more, .card = card, .less = shown_ptr.* > 0 } },
+        .at = at,
+    };
+    try elements.mount(ctx, PlainLine, &line, PlainLine.render);
+    switch (line.picked) {
+        .none => {},
+        .more => if (more.count > 0) {
             shown_ptr.* = (if (shown_ptr.* > 0) shown_ptr.* else PROJECT_ROWS) +| PROJECT_MORE;
             ctx.refresh(@src());
-        }
-    } else if (more.next_page) {
-        if (try link(ctx, @src(), "Show more", "show_more")) {
-            if (app.intent == .none) app.intent = .more_sessions;
-        }
-    }
-    if (shown_ptr.* > 0) {
-        if (try link(ctx, @src(), "Show less", "show_less")) {
+        } else if (app.intent == .none) {
+            app.intent = .more_sessions;
+        },
+        .less => {
             shown_ptr.* = 0;
             ctx.refresh(@src());
-        }
+        },
     }
-    ymui.row_end(ctx);
 }
 
-/// A small text button. True on a click.
-fn link(ctx: *Context, src: SourceLocation, text: []const u8, tag: []const u8) Error!bool {
-    const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .semantic = .button,
-        .padding = if (ctx.metrics.unit == .cell) .none else .xs,
-        .fill = if (hit.hovered) .raised else .none,
-        .radius = .round,
-        .align_y = .center,
-    });
-    const color: ColorToken = if (hit.hovered) .strong else .muted;
-    _ = try ymui.label(ctx, src, text, .{ .role = .small, .color = color, .wrap = .none });
-    ymui.element.box_end(ctx);
-    return hit.fired();
-}
-
-/// A square button `size` wide with an icon in its middle and an optional hover tooltip.
-fn icon_button_tip(
-    ctx: *Context,
-    src: SourceLocation,
-    icon: Icon,
-    size: f32,
-    tag: []const u8,
-    tip: []const u8,
-) Error!bool {
-    assert(icon != .none);
-    const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
-    try icon_button_box(ctx, src, id, hit, .{ .icon = icon, .size = size, .tag = tag, .tip = tip });
-    return hit.fired();
-}
-
-const IconButton = struct {
-    icon: Icon,
-    size: f32,
-    tag: []const u8,
-    tip: []const u8,
-};
-
-/// Draws the icon button whose input `hit` was read before its row's.
-fn icon_button_box(
-    ctx: *Context,
-    src: SourceLocation,
-    id: ymui.Id,
-    hit: ymui.element.Interaction,
-    button: IconButton,
-) Error!void {
-    assert(button.icon != .none);
-    try ymui.element.box_open(ctx, id, .{
-        .tag = button.tag,
-        .semantic = .button,
-        .width = .{ .fixed = button.size },
-        .height = .{ .fixed = button.size },
-        .fill = if (hit.hovered) .hover else .none,
-        .radius = .round,
-        .align_x = .center,
-        .align_y = .center,
-    });
-    const color: ColorToken = if (hit.hovered) .strong else .muted;
-    _ = try ymui.label(ctx, src, button.icon.glyph(), .{
-        .icon = button.icon,
-        .icon_size = .medium,
-        .color = color,
-        .wrap = .none,
-    });
-    ymui.element.box_end(ctx);
-    if (hit.hovered and button.tip.len > 0) try ymui.tooltip(ctx, id, button.tip, .above);
-}
-
-/// Centered fixed-square sidebar icon tile (side_icon, src/gui/app_sidebar.odin:584-595).
-/// Note: `.broom` is rendered via the unified icon tile with `.medium` size when requested.
-fn side_icon(
-    ctx: *Context,
-    src: SourceLocation,
-    side: f32,
-    icon: Icon,
-    color: ColorToken,
-    ink_override: ?ymui.command.Rgba,
-) Error!void {
-    _ = try ymui.box_begin(ctx, src, .{
-        .width = .{ .fixed = side },
-        .height = .{ .fixed = side },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
-        .icon = icon,
-        .icon_size = .medium,
-        .color = color,
-        .ink_override = ink_override,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
-}
-
-/// An empty place `width` wide; none for a width of 0.
-fn space(ctx: *Context, src: SourceLocation, width: f32) Error!void {
-    if (width <= 0) return;
-    _ = try ymui.box_begin(ctx, src, .{ .width = .{ .fixed = width } });
-    ymui.box_end(ctx);
-}
-
-/// An empty line `height` high; none for a height of 0.
-fn gap_box(ctx: *Context, src: SourceLocation, height: f32) Error!void {
-    if (height <= 0) return;
-    _ = try ymui.box_begin(ctx, src, .{ .width = .grow, .height = .{ .fixed = height } });
-    ymui.box_end(ctx);
+fn small_text(bytes: []const u8, color: ColorToken) Element {
+    return elements.text(bytes).text_role(.small).text_color(color).whitespace_nowrap();
 }
 
 /// `text` when it fits in `width` in `role`, else its longest start with "…" that fits; whole

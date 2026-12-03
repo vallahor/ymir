@@ -5,9 +5,10 @@ const std = @import("std");
 const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
-const checkbox_file = @import("checkbox.zig");
+const Checkbox = @import("checkbox.zig");
 const Id = @import("id.zig").Id;
 const Testing = @import("testing.zig").Testing;
+const elements = @import("elements.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -18,20 +19,24 @@ const expectEqual = std.testing.expectEqual;
 
 const pixels: Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
 
+const Options = struct {
+    tag: []const u8 = "check",
+    disabled: bool = false,
+    mixed: bool = false,
+    invalid: bool = false,
+};
+
 const Screen = struct {
     checked: *bool,
     toggles: *u32,
-    options: checkbox_file.CheckboxOptions = .{ .tag = "check" },
+    options: Options = .{},
 
     pub fn run(screen: Screen, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{ .tag = "column" });
-        const toggled = try checkbox_file.checkbox(
-            ctx,
-            @src(),
-            "Label",
-            screen.checked,
-            screen.options,
-        );
+        const o = screen.options;
+        const toggled = try Checkbox.new(.none).label("Label").checked(screen.checked)
+            .tag(o.tag).disabled(o.disabled).mixed(o.mixed).invalid(o.invalid)
+            .show(ctx, @src());
         if (toggled) screen.toggles.* += 1;
         component.column_end(ctx);
     }
@@ -52,7 +57,7 @@ const Probe = struct {
         probe.ctx.destroy(gpa);
     }
 
-    fn settle(probe: *Probe, options: checkbox_file.CheckboxOptions) !void {
+    fn settle(probe: *Probe, options: Options) !void {
         const screen: Screen = .{
             .checked = &probe.checked,
             .toggles = &probe.toggles,
@@ -110,7 +115,7 @@ test "ymui checkbox: Space and Enter toggle after Tab, and the ring shows after 
 test "ymui checkbox: a disabled box takes no click and no tab stop" {
     var probe: Probe = try .init(.cells(30, 5));
     defer probe.deinit();
-    const options: checkbox_file.CheckboxOptions = .{ .tag = "check", .disabled = true };
+    const options: Options = .{ .tag = "check", .disabled = true };
     try probe.settle(options);
     try probe.t.click_tag(probe.ctx, "check");
     try probe.settle(options);
@@ -174,4 +179,38 @@ test "ymui checkbox: the geometry in pixels" {
     try expectEqual(16, box.height);
     try expect(probe.recorded_has("rectangle 0,0 16x16 color=accent radius=chip"));
     try expect(probe.recorded_has("icon=check"));
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Checkbox element builder.
+test "ymui checkbox: the element form toggles, runs on_change and draws the same box" {
+    const View = struct {
+        checked: bool = false,
+        changes: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(v: *@This(), _: *elements.Window, cx: *Cx) elements.Element {
+            return elements.div().flex_col().child(
+                Checkbox.new(.none).label("Label").checked(&v.checked).element()
+                    .tag("check")
+                    .on_change(cx.listener(@This().on_change)),
+            );
+        }
+
+        fn on_change(v: *@This(), cx: *Cx) void {
+            if (cx.event() == .changed) v.changes += 1;
+            cx.notify();
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, pixels);
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try t.click_tag(ctx, "check");
+    _ = try t.settle(ctx, root);
+    try expect(view.checked);
+    try expectEqual(1, view.changes);
+    try expect(std.mem.indexOf(u8, t.recorded(), "color=accent radius=chip") != null);
 }

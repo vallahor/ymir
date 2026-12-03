@@ -85,11 +85,51 @@ const TRANSIENT_TEXTS = [_][]const u8{
     "stream ended",  "fetch failed", "unexpected eof", "api_error",
 };
 
-/// The transfer failures (`curl: (N)`, see transport `transfer_text`) that pass.
-const CURL_TRANSIENT_CODES = [_][]const u8{
-    "curl: (6)",  "curl: (7)",  "curl: (16)", "curl: (18)", "curl: (28)",
-    "curl: (35)", "curl: (52)", "curl: (55)", "curl: (56)", "curl: (92)",
+/// The libcurl transfer error codes that pass as transient failures, as in the reference
+/// (`src/agent_core/recover.odin:224-227` at `a0301b53d`).
+pub const TransientCurlCode = enum(u8) {
+    could_not_resolve_host = 6,
+    could_not_connect = 7,
+    http2 = 16,
+    partial_file = 18,
+    operation_timedout = 28,
+    ssl_connect_error = 35,
+    empty_reply = 52,
+    send_error = 55,
+    recv_error = 56,
+    http2_stream = 92,
 };
+
+comptime {
+    assert(@sizeOf(TransientCurlCode) == 1);
+    assert(std.enums.values(TransientCurlCode).len == 10);
+}
+
+const CURL_PREFIX = "curl: (";
+/// The most `curl: (` markers scanned in one failure body.
+const CURL_MARKERS_MAX: u32 = 64;
+
+/// The transient libcurl code named by `curl: (N)` in `lower`, or null.
+pub fn transient_curl_code(lower: []const u8) ?TransientCurlCode {
+    var rest = lower;
+    for (0..CURL_MARKERS_MAX) |_| {
+        const start = std.mem.find(u8, rest, CURL_PREFIX) orelse return null;
+        rest = rest[start + CURL_PREFIX.len ..];
+        assert(rest.len < lower.len);
+        const close = std.mem.findScalar(u8, rest, ')') orelse return null;
+        if (parse_transient_curl_code(rest[0..close])) |code| return code;
+    }
+    return null;
+}
+
+fn parse_transient_curl_code(digits: []const u8) ?TransientCurlCode {
+    if (digits.len == 0 or digits.len > 3 or digits[0] == '0') return null;
+    for (digits) |byte| {
+        if (!std.ascii.isDigit(byte)) return null;
+    }
+    const value = std.fmt.parseInt(u8, digits, 10) catch return null;
+    return std.enums.fromInt(TransientCurlCode, value);
+}
 
 /// The class of an HTTP failure from its status, its body and its limits. A status alone says
 /// little: a 401 can be a passing refusal of a subscription, a 429 a rate limit or a spent plan.
@@ -120,7 +160,7 @@ fn retryable(status: u16, lower: []const u8) bool {
         else => {},
     }
     // libcurl's own transfer failures: DNS, connect, TLS, a connection cut mid-answer.
-    if (has_any(lower, &CURL_TRANSIENT_CODES)) return true;
+    if (transient_curl_code(lower) != null) return true;
     // The request itself is wrong.
     if (status >= 400 and status < 500) return false;
     return has_any(lower, &TRANSIENT_TEXTS);
@@ -569,4 +609,205 @@ test "recover: the error keeps the provider's text and ends with the class" {
         "2025-11-23 12:20 UTC (in 6 min)",
         reset_text(&buffer, now + 400_000, now),
     );
+}
+
+// reference: src/agent_core/recover_test.odin:257
+test "recover: reference retryable cases and transient curl code enum" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ssl_mac = "curl: (56) LibreSSL SSL_read: LibreSSL/3.3.6: " ++
+        "error:1404C3FC:SSL routines:ST_OK:sslv3 alert bad record mac, errno 0";
+    try testing.expectEqual(FailClass.transient, try classify(arena, 429, "", .{}));
+    try testing.expectEqual(
+        FailClass.transient,
+        try classify(arena, 0, "no answer (network?)", .{}),
+    );
+    try testing.expectEqual(
+        FailClass.transient,
+        try classify(arena, 0, "overloaded_error: Overloaded", .{}),
+    );
+    try testing.expectEqual(FailClass.transient, try classify(arena, 200, ssl_mac, .{}));
+    try testing.expectEqual(FailClass.permanent, try classify(arena, 400, "bad request", .{}));
+    try testing.expectEqual(
+        FailClass.permanent,
+        try classify(arena, 0, "prompt is too long: context exceeds the maximum", .{}),
+    );
+    try testing.expectEqual(
+        FailClass.permanent,
+        try classify(arena, 0, "no key for Anthropic", .{}),
+    );
+    try testing.expectEqual(
+        @as(u32, 7000),
+        limits_of_text(429, "HTTP/1.1 429 x\r\nretry-after: 7\r\n\r\n", 0).wait_ms,
+    );
+    try testing.expectEqual(
+        @as(u32, 250),
+        limits_of_text(429, "HTTP/1.1 429 x\r\nretry-after-ms: 250\r\n\r\n", 0).wait_ms,
+    );
+    try testing.expectEqual(
+        @as(u32, 0),
+        limits_of_text(429, "HTTP/1.1 429 x\r\n\r\n", 0).wait_ms,
+    );
+
+    const CurlCase = struct { text: []const u8, expected: TransientCurlCode };
+    const transient_codes = [_]CurlCase{
+        .{ .text = "curl: (6) Could not resolve host", .expected = .could_not_resolve_host },
+        .{ .text = "curl: (7) Failed to connect", .expected = .could_not_connect },
+        .{ .text = "curl: (16) Error in the HTTP2 framing layer", .expected = .http2 },
+        .{ .text = "curl: (18) transfer closed", .expected = .partial_file },
+        .{ .text = "curl: (28) Operation timed out", .expected = .operation_timedout },
+        .{ .text = "curl: (35) TLS connect error", .expected = .ssl_connect_error },
+        .{ .text = "curl: (52) Empty reply from server", .expected = .empty_reply },
+        .{ .text = "curl: (55) Send failure", .expected = .send_error },
+        .{ .text = "curl: (56) Recv failure", .expected = .recv_error },
+        .{ .text = "curl: (92) HTTP/2 stream was not closed cleanly", .expected = .http2_stream },
+    };
+    for (transient_codes) |case| {
+        const lower = try std.ascii.allocLowerString(arena, case.text);
+        try testing.expectEqual(case.expected, transient_curl_code(lower).?);
+        try testing.expectEqual(FailClass.transient, try classify(arena, 0, case.text, .{}));
+        try testing.expectEqual(FailClass.transient, try classify(arena, 200, case.text, .{}));
+    }
+    const non_transient = [_][]const u8{
+        "curl: (1) Received HTTP/0.9 when not allowed",
+        "curl: (22) The requested URL returned error",
+        "curl: (60) SSL certificate problem",
+        "curl: (052) leading zero",
+        "curl: (560) out of range",
+        "curl: (52 unclosed",
+        "curl: () empty",
+    };
+    for (non_transient) |line| {
+        const lower = try std.ascii.allocLowerString(arena, line);
+        try testing.expectEqual(@as(?TransientCurlCode, null), transient_curl_code(lower));
+        try testing.expectEqual(FailClass.permanent, try classify(arena, 0, line, .{}));
+    }
+    try testing.expectEqual(
+        TransientCurlCode.recv_error,
+        transient_curl_code("curl: (1) ignored; curl: (56) recv failure").?,
+    );
+    try testing.expectEqual(
+        TransientCurlCode.empty_reply,
+        transient_curl_code("curl: (foo curl: (52) empty reply").?,
+    );
+}
+
+// reference: src/agent_core/recover_test.odin:547
+test "recover: reference transcript classification cases" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct {
+        status: u16 = 0,
+        body: []const u8,
+        limits: Limits = .{},
+        class: FailClass,
+    };
+    const cases = [_]Case{
+        .{
+            .status = 401,
+            .body = "{\"error\":{\"message\":\"credential validation failed\"}}",
+            .class = .auth,
+        },
+        .{
+            .status = 403,
+            .body = "{\"error\":{\"message\":\"credential validation failed\"}}",
+            .class = .auth,
+        },
+        .{
+            .status = 401,
+            .body = "{\"detail\":\"Provided authentication token is expired. " ++
+                "Please try signing in again.\"}",
+            .class = .auth,
+        },
+        .{
+            .body = "Claude Code login has expired: open Claude Code to renew it, " ++
+                "then retry in ymir",
+            .class = .auth,
+        },
+        .{
+            .body = "No Claude subscription access token found; sign in with Claude Code",
+            .class = .permanent,
+        },
+        .{
+            .body = "no key for Anthropic: connect it in Settings → Providers",
+            .class = .permanent,
+        },
+        .{ .body = "ymir has no client for provider \"fake\"", .class = .permanent },
+        .{
+            .body = "no model is set up: add an API key or sign in in Settings → Providers, " ++
+                "then pick a model",
+            .class = .permanent,
+        },
+        .{
+            .status = 200,
+            .body = "curl: (56) LibreSSL SSL_read: error:1404C3FC:SSL routines:ST_OK:" ++
+                "sslv3 alert bad record mac, errno 0",
+            .class = .transient,
+        },
+        .{
+            .status = 200,
+            .body = "OpenAI stream ended before a terminal response",
+            .class = .transient,
+        },
+        .{ .body = "fetch failed", .class = .transient },
+        .{
+            .status = 529,
+            .body = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"," ++
+                "\"message\":\"Overloaded\"}}",
+            .class = .transient,
+        },
+        .{
+            .status = 429,
+            .body = "{\"error\":{\"type\":\"rate_limit_error\"," ++
+                "\"message\":\"Number of requests has exceeded your rate limit\"}}",
+            .class = .transient,
+        },
+        .{
+            .status = 429,
+            .body = "{\"error\":{\"type\":\"rate_limit_error\"}}",
+            .limits = .{ .limited = true },
+            .class = .quota,
+        },
+        .{
+            .status = 429,
+            .body = "slow down",
+            .limits = .{ .wait_ms = 3_600_000 },
+            .class = .quota,
+        },
+        .{
+            .status = 429,
+            .body = "{\"error\":{\"code\":\"insufficient_quota\"," ++
+                "\"message\":\"You exceeded your current quota\"}}",
+            .class = .quota,
+        },
+        .{
+            .status = 400,
+            .body = "{\"error\":{\"message\":\"Your credit balance is too low to " ++
+                "access the Anthropic API.\"}}",
+            .class = .quota,
+        },
+        .{ .status = 400, .body = "bad request", .class = .permanent },
+        .{
+            .status = 400,
+            .body = "{\"detail\":\"The 'gpt-6:medium' model is not supported when " ++
+                "using Codex with a ChatGPT account.\"}",
+            .class = .permanent,
+        },
+        .{
+            .status = 400,
+            .body = "This content was flagged for possible cybersecurity risk.",
+            .class = .permanent,
+        },
+        .{
+            .status = 400,
+            .body = "prompt is too long: 210000 tokens > 200000 maximum",
+            .class = .permanent,
+        },
+    };
+    for (cases) |case| {
+        const class = try classify(arena, case.status, case.body, case.limits);
+        try testing.expectEqual(case.class, class);
+    }
 }

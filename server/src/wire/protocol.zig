@@ -808,6 +808,7 @@ pub const XNetEventKind = enum {
     stopped,
     ended,
     checkpoint,
+    messaged,
 };
 
 /// The handler of a net transition (docs/nets.md, "Handlers").

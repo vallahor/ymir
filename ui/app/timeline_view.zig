@@ -38,6 +38,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const kit = ymui.components;
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const Images = @import("Images.zig");
@@ -4695,11 +4696,6 @@ fn rich_scale(ctx: *const Context) f32 {
     return ctx.metrics.line / 20;
 }
 
-fn horizontal_gap(ctx: *Context, src: std.lang.SourceLocation, width: f32) Error!void {
-    _ = try ymui.box_begin(ctx, src, .{ .width = .{ .fixed = width } });
-    ymui.box_end(ctx);
-}
-
 /// Copy source lines, not the expanded tabs, wrap pieces or language label.
 fn fence_body(source: []const u8, start: u32) []const u8 {
     var lines: markdown.Lines = .init(source[start..], true);
@@ -4790,7 +4786,7 @@ fn draw_fence(
             .height = .{ .fixed = height },
             .align_y = if (header) .center else .start,
         });
-        try horizontal_gap(ctx, @src(), pad_x);
+        try kit.Gap.put_w(ctx, @src(), pad_x);
         if (header) {
             if (line.fence_icon != .default) {
                 try file_icon_label(ctx, @src(), line.fence_icon);
@@ -5015,7 +5011,7 @@ fn draw_output_box(
             .align_y = .start,
         });
         register_line_selection(view, lane, line, row, revision);
-        try horizontal_gap(ctx, @src(), pad_x);
+        try kit.Gap.put_w(ctx, @src(), pad_x);
         if (line.kind == .no_output) {
             _ = try ymui.label(ctx, @src(), "(no output)", .{
                 .role = .mono,
@@ -5492,7 +5488,7 @@ fn draw_grid(
                 .align_y = .center,
                 .clip_x = true,
             });
-            try horizontal_gap(ctx, @src(), rich.TABLE_PAD_X * scale);
+            try kit.Gap.put_w(ctx, @src(), rich.TABLE_PAD_X * scale);
             if (i == first and initial.kind == .table_head) {
                 try marks.label(ctx, @src(), clip(cell), .{
                     .role = .bold,
@@ -5659,7 +5655,7 @@ const DIFF_BAR_WIDTH: f32 = 2;
 fn diff_lead(ctx: *Context, solid: ColorToken) Error!void {
     if (ctx.metrics.unit != .pixel) {
         try app_file.blank(ctx, @src(), indent(DIFF_DEPTH));
-        return horizontal_gap(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
+        return kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
     }
     const width = DIFF_BAR_WIDTH * rich_scale(ctx);
     const options: ymui.element.BoxOptions = .{
@@ -5678,13 +5674,13 @@ fn diff_lead(ctx: *Context, solid: ColorToken) Error!void {
     ctx.close();
     try app_file.blank(ctx, @src(), indent(DIFF_DEPTH));
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
-    try horizontal_gap(ctx, @src(), @max(gap - width, 0));
+    try kit.Gap.put_w(ctx, @src(), @max(gap - width, 0));
 }
 
 /// The indent of a block line of `row` and the gap after it, before the line's code spans.
 fn code_lead(ctx: *Context, row: RowView) Error!void {
     try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
-    try horizontal_gap(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
+    try kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
 }
 
 /// The text of a line `offset` to the right of its start, from a grapheme start.
@@ -5747,7 +5743,7 @@ fn cell_bubble(
         .radius = .round,
     });
     defer ymui.row_end(ctx);
-    try horizontal_gap(ctx, @src(), inset / 2);
+    try kit.Gap.put_w(ctx, @src(), inset / 2);
     _ = try ymui.column_begin(ctx, @src(), .{});
     for (lines, 0..) |line, at| {
         _ = try ymui.row_begin(ctx, @src(), .{
@@ -5758,7 +5754,7 @@ fn cell_bubble(
         ymui.row_end(ctx);
     }
     ymui.column_end(ctx);
-    try horizontal_gap(ctx, @src(), inset / 2);
+    try kit.Gap.put_w(ctx, @src(), inset / 2);
 }
 
 /// "Steer" over a message sent into the running turn, at the right edge.
@@ -6482,7 +6478,7 @@ fn draw_line(
     // reference: src/gui/app_thinking.odin:47-50 (an open thought: text and strong in the dim
     // colour, at the tools' text indent)
     const thought_body = row.kind == .reasoning and line.kind != .note;
-    if (thought_body) try horizontal_gap(ctx, @src(), thought_indent(ctx));
+    if (thought_body) try kit.Gap.put_w(ctx, @src(), thought_indent(ctx));
     const body_color: ColorToken = if (thought_body) .muted else .text;
     switch (line.kind) {
         // `draw_card` draws the card.
@@ -6643,7 +6639,7 @@ fn draw_line(
                     .height = .grow,
                     .align_y = .center,
                 });
-                try horizontal_gap(ctx, @src(), rich.LIST_MARK_X * scale);
+                try kit.Gap.put_w(ctx, @src(), rich.LIST_MARK_X * scale);
                 const trimmed = std.mem.trimEnd(u8, bullet, " ");
                 if (!line.continued) switch (item.task) {
                     .open, .done => try task_box(ctx, item.task),
@@ -6781,7 +6777,7 @@ fn draw_line(
         .auto_notice_body => {
             var hbuf: [256]u8 = undefined;
             const body = timeline_layout.parse_automatic_notice(part, &.{}, &hbuf).body;
-            try horizontal_gap(ctx, @src(), notice_indent(rich_scale(ctx)));
+            try kit.Gap.put_w(ctx, @src(), notice_indent(rich_scale(ctx)));
             _ = try ymui.label(ctx, @src(), clip(body[line.piece_start..line.piece_end]), .{
                 .role = .small,
                 .color = .faint_text,
@@ -6797,7 +6793,7 @@ fn draw_line(
             }
             const opened = view.notice_open.get(row.index) orelse 0;
             const is_open = opened & bit != 0;
-            try horizontal_gap(ctx, @src(), notice_indent(rich_scale(ctx)));
+            try kit.Gap.put_w(ctx, @src(), notice_indent(rich_scale(ctx)));
             const id = try ctx.make_id(@src(), .{ .number = line.start });
             const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
             try ymui.element.box_open(ctx, id, .{
@@ -7199,7 +7195,7 @@ fn draw_line(
                         .tag = "tool_counts",
                         .gap = .sm,
                     });
-                    try diff_view.counts(ctx, changed.add, changed.del, gap);
+                    try ymui.components.DiffStat.draw(ctx, changed.add, changed.del, gap);
                     ymui.row_end(ctx);
                     try ymui.tooltip(ctx, counts_id, TOOL_COUNT_TIP, .above);
                 }
@@ -7311,9 +7307,9 @@ fn draw_line(
                         .wrap = .none,
                     });
                 } else {
-                    try horizontal_gap(ctx, @src(), ctx.text_size(.mono, " ").width);
+                    try kit.Gap.put_w(ctx, @src(), ctx.text_size(.mono, " ").width);
                 }
-                try horizontal_gap(ctx, @src(), DIFF_SIGN_GAP * rich_scale(ctx));
+                try kit.Gap.put_w(ctx, @src(), DIFF_SIGN_GAP * rich_scale(ctx));
                 from = @max(skipped, 1);
             } else if (ctx.metrics.unit != .pixel) {
                 // The sign in the solid color, while the line shows its start (lesson 127).
@@ -7380,7 +7376,7 @@ fn draw_line(
                 .wrap = .none,
             });
             const pixels = ctx.metrics.unit == .pixel;
-            try horizontal_gap(ctx, @src(), if (pixels) 2 * rich_scale(ctx) else 1);
+            try kit.Gap.put_w(ctx, @src(), if (pixels) 2 * rich_scale(ctx) else 1);
             _ = try ymui.label(ctx, @src(), title, .{ .color = .muted, .wrap = .none });
             ymui.element.box_end(ctx);
             if (hit.fired()) {
@@ -7651,7 +7647,7 @@ fn draw_thought_head(
         // preview starts 6 px after it): the row gap gives the first part.
         if (ctx.metrics.unit == .pixel) {
             const row_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
-            try horizontal_gap(ctx, @src(), @max(0, THOUGHT_PREVIEW_GAP - row_gap));
+            try kit.Gap.put_w(ctx, @src(), @max(0, THOUGHT_PREVIEW_GAP - row_gap));
         }
         var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
         const preview = clip(thinking_preview(&preview_buffer, row.body));
@@ -7726,13 +7722,13 @@ fn text_button(
         .height = .grow,
         .align_y = .center,
     });
-    if (pad_x > 0) try horizontal_gap(ctx, @src(), pad_x);
+    if (pad_x > 0) try kit.Gap.put_w(ctx, @src(), pad_x);
     _ = try ymui.label(ctx, @src(), caption, .{
         .role = .small,
         .color = if (hit.hovered) .text else .faint_text,
         .wrap = .none,
     });
-    if (pad_x > 0) try horizontal_gap(ctx, @src(), pad_x);
+    if (pad_x > 0) try kit.Gap.put_w(ctx, @src(), pad_x);
     ymui.element.box_end(ctx);
     return hit.fired();
 }
@@ -7927,20 +7923,21 @@ fn draw_card(
                 .height = .grow,
                 .align_y = .center,
             });
-            try horizontal_gap(ctx, @src(), pad);
+            try kit.Gap.put_w(ctx, @src(), pad);
             _ = try ymui.label(ctx, @src(), if (open) "▾" else "▸", .{
                 .color = .muted,
                 .wrap = .none,
             });
-            try horizontal_gap(ctx, @src(), if (pixels) 2 * scale else 1);
+            try kit.Gap.put_w(ctx, @src(), if (pixels) 2 * scale else 1);
             var title_bytes: [48]u8 = undefined;
             const title = if (card.files == 1)
                 "1 changed file"
             else
                 std.mem.print(&title_bytes, "{d} changed files", .{card.files}) catch unreachable;
             _ = try ymui.label(ctx, @src(), title, .{ .color = .strong, .wrap = .none });
-            try horizontal_gap(ctx, @src(), if (pixels) 8 * scale else 1);
-            try diff_view.counts(ctx, card.add, card.del, if (pixels) 6 * scale else 1);
+            try kit.Gap.put_w(ctx, @src(), if (pixels) 8 * scale else 1);
+            const gap = if (pixels) 6 * scale else 1;
+            try ymui.components.DiffStat.draw(ctx, card.add, card.del, gap);
             ymui.element.box_end(ctx);
             if (fold.fired()) {
                 try view.toggle_card(gpa, row, card.turn, turn_card.BODY, open);
@@ -7953,7 +7950,7 @@ fn draw_card(
                 view.request_open_diff(card.number, "");
                 ctx.refresh(@src());
             }
-            try horizontal_gap(ctx, @src(), if (pixels) 6 * scale else 1);
+            try kit.Gap.put_w(ctx, @src(), if (pixels) 6 * scale else 1);
             ymui.row_end(ctx);
             continue;
         }
@@ -7973,7 +7970,7 @@ fn draw_card(
             .fill = if (hit.hovered) .hover else .none,
             .radius = .inner,
         });
-        try horizontal_gap(ctx, @src(), if (pixels) (12 + 16 * depth) * scale else 1 + 2 * depth);
+        try kit.Gap.put_w(ctx, @src(), if (pixels) (12 + 16 * depth) * scale else 1 + 2 * depth);
         if (node.is_dir) {
             const folder_open = view.card_fold(card.turn, node.path, false);
             _ = try ymui.label(ctx, @src(), if (folder_open) "▾" else "▸", .{
@@ -7984,15 +7981,15 @@ fn draw_card(
         } else {
             try file_badge(ctx, @src(), node.name);
         }
-        try horizontal_gap(ctx, @src(), if (pixels) 6 * scale else 1);
+        try kit.Gap.put_w(ctx, @src(), if (pixels) 6 * scale else 1);
         _ = try ymui.label(ctx, @src(), node.name, .{
             .role = .small,
             .color = if (node.is_dir) .text else .muted,
             .wrap = .none,
         });
         try ymui.spacer(ctx, @src(), .none);
-        try diff_view.counts(ctx, node.add, node.del, if (pixels) 6 * scale else 1);
-        try horizontal_gap(ctx, @src(), if (pixels) 16 * scale else 1);
+        try ymui.components.DiffStat.draw(ctx, node.add, node.del, if (pixels) 6 * scale else 1);
+        try kit.Gap.put_w(ctx, @src(), if (pixels) 16 * scale else 1);
         ymui.element.box_end(ctx);
         if (hit.fired()) {
             if (node.is_dir) {
@@ -8198,7 +8195,7 @@ fn draw_inline_color(
                 const chip = try chip_begin(ctx, count, file);
                 const pixels = ctx.metrics.unit == .pixel;
                 const pad: f32 = if (file) rich.FILE_PAD else rich.CODE_PAD;
-                if (pixels) try horizontal_gap(ctx, @src(), pad * rich_scale(ctx));
+                if (pixels) try kit.Gap.put_w(ctx, @src(), pad * rich_scale(ctx));
                 if (file) {
                     if (pixels) _ = try ymui.row_begin(ctx, @src(), .{
                         .width = .{ .fixed = rich.FILE_ICON_SLOT * rich_scale(ctx) },
@@ -8214,7 +8211,7 @@ fn draw_inline_color(
                     if (file) std.fs.path.basenamePosix(shown) else shown,
                     options,
                 );
-                if (pixels) try horizontal_gap(ctx, @src(), pad * rich_scale(ctx));
+                if (pixels) try kit.Gap.put_w(ctx, @src(), pad * rich_scale(ctx));
                 ymui.row_end(ctx);
                 continue;
             },

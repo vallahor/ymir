@@ -221,6 +221,67 @@ test "workers pin: the pin is the host's own binary, made once and reused; prune
     _ = try Io.Dir.cwd().statFile(io, pinned, .{});
 }
 
+// reference: src/worker_host/runner_pin_test.odin:13
+// The reference's runner_pin also prunes; here the host calls prune after pin (host/workers.zig).
+test "workers pin: reference test_runner_pin: pin, library, stale folder, reuse, missing source" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [PATH_MAX]u8 = undefined;
+    const root = tmp_path(&root_buffer, &tmp);
+    const sep = std.fs.path.sep_str;
+    try tmp.dir.createDirPath(io, "build");
+    try tmp.dir.createDirPath(io, "workers/bin/oldbuild");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build/ymir-server", .data = "binary v1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "build/" ++ fff.LIBRARY_NAME, .data = "library v1" });
+    const stale_file = "workers/bin/oldbuild/ymir-server";
+    try tmp.dir.writeFile(io, .{ .sub_path = stale_file, .data = "binary v0" });
+    var src_buffer: [PATH_MAX]u8 = undefined;
+    const in_build = "{s}" ++ sep ++ "build" ++ sep ++ "ymir-server";
+    const src = try std.mem.print(&src_buffer, in_build, .{root});
+    var dir_buffer: [PATH_MAX]u8 = undefined;
+    const dir = try std.mem.print(&dir_buffer, "{s}" ++ sep ++ "workers", .{root});
+    var bin_buffer: [PATH_MAX]u8 = undefined;
+    const bin = try std.mem.print(&bin_buffer, "{s}" ++ sep ++ "bin", .{dir});
+
+    const source = try Source.open(io, src);
+    defer source.close(io);
+    var id_buffer: [128]u8 = undefined;
+    const id = try build_id(&id_buffer, DEV_ID, source.image.stat);
+    var buffer: [PATH_MAX]u8 = undefined;
+    const pinned = try pin(source, io, &buffer, dir, src, id, 1);
+    _ = prune(io, dir, id);
+    try testing.expect(std.mem.startsWith(u8, pinned, bin));
+    try testing.expectEqualStrings("ymir-server", std.fs.path.basename(pinned));
+    var content_buffer: [64]u8 = undefined;
+    const got = try Io.Dir.cwd().readFile(io, pinned, &content_buffer);
+    try testing.expectEqualStrings("binary v1", got);
+    var library_buffer: [PATH_MAX]u8 = undefined;
+    const library = try std.mem.print(&library_buffer, "{s}" ++ sep ++ fff.LIBRARY_NAME, .{
+        std.fs.path.dirname(pinned).?,
+    });
+    const got_library = try Io.Dir.cwd().readFile(io, library, &content_buffer);
+    try testing.expectEqualStrings("library v1", got_library);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, stale_file, .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "workers/bin/oldbuild", .{}));
+
+    var again_buffer: [PATH_MAX]u8 = undefined;
+    const again = try pin(source, io, &again_buffer, dir, src, id, 1);
+    _ = prune(io, dir, id);
+    try testing.expectEqualStrings(pinned, again);
+    var folder = try tmp.dir.openDir(io, "workers/bin", .{ .iterate = true });
+    defer folder.close(io);
+    var entries: u32 = 0;
+    var iterator = folder.iterate();
+    while (try iterator.next(io)) |_| entries += 1;
+    try testing.expectEqual(1, entries);
+
+    var none_buffer: [PATH_MAX]u8 = undefined;
+    const in_none = "{s}" ++ sep ++ "build" ++ sep ++ "none";
+    const none = try std.mem.print(&none_buffer, in_none, .{root});
+    try testing.expectError(error.PinFailed, Source.open(io, none));
+}
+
 test "workers pin: the fff library beside the host's binary goes beside the pin" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

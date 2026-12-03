@@ -578,6 +578,101 @@ fn drive(gpa: Allocator, db: store.Db, run: *engine.Run, clock: *i64, effects: [
     return error.TestUnexpectedResult;
 }
 
+/// Runs the example net `name` to its end on fake effect results: each worker passes, each
+/// bash command exits 0 on a clean tree, each msg is delivered. `sent` gets the arguments of
+/// the last msg operation.
+fn run_example(
+    gpa: Allocator,
+    arena: Allocator,
+    db: store.Db,
+    name: []const u8,
+    tokens: []const engine.StartToken,
+    sent: *[]const u8,
+) !engine.Run {
+    const path = try std.fs.path.join(arena, &.{ "docs/nets/examples", name });
+    const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(65536));
+    var run = switch (try engine.start(gpa, arena, db, "R", text, tokens, "sup:s1", START_MS)) {
+        .run => |value| value,
+        .refused, .failed => return error.TestUnexpectedResult,
+    };
+    errdefer run.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+    var steps: u32 = 0;
+    while (steps < 100) : (steps += 1) {
+        began.clearRetainingCapacity();
+        switch (try engine.round(&run, gpa, db, START_MS, &began)) {
+            .ended => return run,
+            .failed, .not_running, .rate_limited => return error.TestUnexpectedResult,
+            .fired, .idle => {},
+        }
+        var index = run.ops.items.len;
+        while (index > 0) {
+            index -= 1;
+            const op = run.ops.items[index];
+            const res = switch (run.handler_of(op)) {
+                .worker => try engine.res_of_record(arena, .{
+                    .outcome = .ok,
+                    .status = .pass,
+                    .run = "yw_fake",
+                    .tip = "c0ffee",
+                    .worktree = "/w",
+                    .dirty = false,
+                    .tail = "nothing blocks",
+                }),
+                .bash => try engine.res_of_record(arena, .{
+                    .outcome = .ok,
+                    .exit_code = 0,
+                    .dirty = false,
+                }),
+                .msg => msg: {
+                    sent.* = try arena.dupe(u8, op.args);
+                    break :msg "{id = 1, state = \"delivered\"}";
+                },
+                else => return error.TestUnexpectedResult,
+            };
+            const settled = try engine.settle(&run, gpa, db, op.number, res, START_MS);
+            try testing.expectEqual(.settled, settled);
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
+// spec: docs/nets/examples/lane-gate-merge.md:7 (it ends in merged or in blocked)
+test "nets engine: the lane-gate-merge and review-fan-out-fan-in examples run to their end" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sent: []const u8 = "";
+    {
+        var t: TestDb = try .init();
+        defer t.deinit();
+        var run = try run_example(gpa, arena, t.db, "lane-gate-merge.md", &.{.{
+            .place = "brief",
+            .token = "{task = \"Fix it.\", gate = \"zig build test\"}",
+        }}, &sent);
+        defer run.deinit(gpa);
+        try expect_tokens(arena, &run, "merged", &.{"{exit = 0, head = \"c0ffee\", tail = \"\"}"});
+        try expect_tokens(arena, &run, "blocked", &.{});
+        try testing.expectEqual(engine.RunState.ended, run.state);
+    }
+    {
+        var t: TestDb = try .init();
+        defer t.deinit();
+        var run = try run_example(gpa, arena, t.db, "review-fan-out-fan-in.md", &.{.{
+            .place = "change",
+            .token = "{head = \"c0ffee\"}",
+        }}, &sent);
+        defer run.deinit(gpa);
+        try testing.expectEqualStrings("{text = \"approve c0ffee\\ndocs: pass: nothing blocks\\n" ++
+            "tests: pass: nothing blocks\\npolicy: pass: nothing blocks\"}", sent);
+        try expect_tokens(arena, &run, "done", &.{"{id = 1, state = \"delivered\"}"});
+        try testing.expectEqual(engine.RunState.ended, run.state);
+    }
+}
+
 fn sorted_done(arena: Allocator, run: *const engine.Run) ![]const []const u8 {
     const tokens = try arena.dupe([]const u8, try tokens_on(arena, run, "done"));
     std.mem.sort([]const u8, tokens, {}, struct {

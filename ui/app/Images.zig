@@ -288,7 +288,7 @@ pub fn ordinal(images: *const Images, text: []const u8, image: ImageId) ?u16 {
     var count: u16 = 0;
     var from: u32 = 0;
     for (0..text.len) |_| {
-        const token = mention.chip_next(text, from) orelse break;
+        const token = images.next_chip(text, from) orelse break;
         from = token.end;
         const id = images.image_id(text[token.start..token.end]) orelse continue;
         const index = std.mem.findScalar(ImageId, seen[0..count], id) orelse index: {
@@ -435,12 +435,31 @@ pub fn draw_chip(
     ymui.box_end(ctx);
 }
 
+/// The first chip of a stored image in `text` that starts at or after `from`. A broken chip or
+/// a chip of another kind before it does not hide it.
+pub fn next_chip(images: *const Images, text: []const u8, from: u32) ?ymui.text_edit.Range {
+    if (images.entries.len == 0) return null;
+    var at = from;
+    // Each pass moves `at` past the first no-break space of a pad.
+    for (0..text.len + 1) |_| {
+        if (at >= text.len) return null;
+        const start: u32 = @intCast(std.mem.findPos(u8, text, at, mention.TOK_PAD) orelse
+            return null);
+        const chip = mention.chip_next(text, start) orelse return null;
+        if (chip.start == start and images.image_id(text[chip.start..chip.end]) != null) {
+            return chip;
+        }
+        at = start + @as(u32, "\u{a0}".len);
+    }
+    return null;
+}
+
 /// A recalled or edited draft can have stored images whose chips are no longer in the text.
 pub fn has_chip(images: *const Images, text: []const u8) bool {
     if (images.entries.len == 0) return false;
     var from: u32 = 0;
     for (0..text.len) |_| {
-        const token = mention.chip_next(text, from) orelse break;
+        const token = images.next_chip(text, from) orelse break;
         if (images.image_id(text[token.start..token.end]) != null) return true;
         from = token.end;
     }
@@ -463,7 +482,7 @@ fn scan(images: *const Images, text: []const u8) ScanError!Scan {
     var result: Scan = .{};
     var from: u32 = 0;
     for (0..text.len) |_| {
-        const token = mention.chip_next(text, from) orelse break;
+        const token = images.next_chip(text, from) orelse break;
         from = token.end;
         const id = images.image_id(text[token.start..token.end]) orelse continue;
         if (result.index_of(id) != null) continue;
@@ -511,7 +530,7 @@ fn numbered(
     var from: u32 = 0;
     var copied: u32 = 0;
     for (0..body.len) |_| {
-        const token = mention.chip_next(body, from) orelse break;
+        const token = images.next_chip(body, from) orelse break;
         from = token.end;
         const id = images.image_id(body[token.start..token.end]) orelse continue;
         const index = scanned.index_of(id).?;
@@ -622,7 +641,7 @@ pub fn draft_text(images: *const Images, arena: Allocator, draft: Draft) Allocat
     var removed: u32 = 0;
     var result: std.ArrayList(u8) = .empty;
     for (0..draft.text.len) |_| {
-        const token = mention.chip_next(draft.text, from) orelse break;
+        const token = images.next_chip(draft.text, from) orelse break;
         from = token.end;
         if (images.image_id(draft.text[token.start..token.end]) == null) continue;
         try result.appendSlice(arena, draft.text[copied..token.start]);

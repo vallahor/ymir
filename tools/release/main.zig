@@ -34,8 +34,10 @@ const BUILD_SECONDS = 3600;
 const GIT_SECONDS = 60;
 /// The most output of a child process that is kept.
 const OUTPUT_BYTES_MAX = 16 << 20;
-/// The tail of a failed build's stderr that the report shows.
-const STDERR_TAIL_BYTES = 4000;
+/// The most bytes from the first `error:` line of a failed build's stderr that the report shows.
+const STDERR_HEAD_BYTES = 3000;
+/// The most bytes of the end of a failed build's stderr that the report shows.
+const STDERR_TAIL_BYTES = 2000;
 const ZON_BYTES_MAX = 1 << 20;
 const NOTICES_BYTES_MAX = 1 << 20;
 const OUT_DEFAULT = "zig-out/release";
@@ -334,7 +336,6 @@ fn run_system(
     std.debug.assert(releases.len > 0);
     const arena = context.arena;
     const options = context.options;
-    const system = releases[0].system;
     const stage = try std.fs.path.join(arena, &.{ options.out, "stage" });
     const argv = try build_argv(context, releases[0], stage);
     if (!options.dry) {
@@ -344,6 +345,29 @@ fn run_system(
         try build(context, argv, report);
         if (report.failures > failures) return 0;
     }
+    const made = try package_system(context, releases, stage, argv, report, packages);
+    if (!options.dry) {
+        Io.Dir.cwd().deleteTree(context.io, stage) catch |err| switch (err) {
+            error.Canceled => |rest| return rest,
+            else => try report.fail("{s}: {t}", .{ stage, err }),
+        };
+    }
+    return made;
+}
+
+/// Resolves, checks and packs each release variant of one system from `stage`.
+fn package_system(
+    context: Context,
+    releases: []const plan.Release,
+    stage: []const u8,
+    argv: []const []const u8,
+    report: *Report,
+    packages: *Packages,
+) (Allocator.Error || Io.Writer.Error || Io.Cancelable)!u32 {
+    std.debug.assert(releases.len > 0);
+    const arena = context.arena;
+    const options = context.options;
+    const system = releases[0].system;
     var made: u32 = 0;
     for (releases) |release| {
         std.debug.assert(release.system.os == system.os and release.system.arch == system.arch);
@@ -352,11 +376,12 @@ fn run_system(
         const folder = try std.fs.path.join(arena, &.{ options.out, name });
         const archive = try arena.print("{s}.zip", .{folder});
         const sums = try std.fs.path.join(arena, &.{ options.out, SUMS_NAME });
-        const files = try resolve(context, release, stage, report, packages);
         if (release.fff and !options.dry and options.all) {
-            const library = fff_source(files);
+            const library = try fff_path(context, release, stage);
+            // A missing library fails the run: a release set without one of its archives is
+            // not a release, and no archive is made without its library.
             if (!exists(context.io, library)) {
-                try report.out.print("skip      {s}: no fff library for {t}-{t} at {s}\n", .{
+                try report.fail("{s}: no fff library for {t}-{t} at {s}", .{
                     name,
                     system.os,
                     system.arch,
@@ -365,6 +390,7 @@ fn run_system(
                 continue;
             }
         }
+        const files = try resolve(context, release, stage, report, packages);
         try check_inputs(context, files, report, packages);
         try print_plan(context, release, name, argv, folder, archive, sums, files, report.out);
         if (options.dry or report.failures > failures) {
@@ -386,12 +412,6 @@ fn run_system(
         };
         made += 1;
     }
-    if (!options.dry) {
-        Io.Dir.cwd().deleteTree(context.io, stage) catch |err| switch (err) {
-            error.Canceled => |rest| return rest,
-            else => try report.fail("{s}: {t}", .{ stage, err }),
-        };
-    }
     return made;
 }
 
@@ -409,6 +429,7 @@ fn build_argv(
         options.zig,
         "build",
         try arena.print("-Doptimize={s}", .{optimize}),
+        "-Dstrip",
         try arena.print("-Dversion={s}", .{context.version}),
         try arena.print("-Dbuild_id={s}", .{context.version}),
         "--prefix",
@@ -447,8 +468,49 @@ fn build(
         else => false,
     };
     if (ok) return;
-    const tail = result.stderr[result.stderr.len -| STDERR_TAIL_BYTES..];
-    try report.fail("zig build: {any}\n{s}", .{ result.term, tail });
+    const part = excerpt(result.stderr);
+    if (part.omitted == 0) {
+        try report.fail("zig build: {any}\n{s}{s}", .{ result.term, part.head, part.tail });
+    } else {
+        try report.fail("zig build: {any}\n{s}\n... {d} bytes left out ...\n{s}", .{
+            result.term,
+            part.head,
+            part.omitted,
+            part.tail,
+        });
+    }
+}
+
+/// The parts of a failed build's stderr that the report shows: a nested build prints its first
+/// error far before its summary, so the head keeps the cause and the tail the summary.
+const Excerpt = struct {
+    /// From the line of the first `error:`, else from the start.
+    head: []const u8,
+    /// The count of stderr bytes that head and tail leave out.
+    omitted: usize,
+    tail: []const u8,
+};
+
+fn excerpt(stderr: []const u8) Excerpt {
+    if (stderr.len <= STDERR_HEAD_BYTES + STDERR_TAIL_BYTES) {
+        return .{ .head = stderr, .omitted = 0, .tail = "" };
+    }
+    const tail_start = stderr.len - STDERR_TAIL_BYTES;
+    const first = std.mem.find(u8, stderr, "error:") orelse 0;
+    const line_start = if (std.mem.findScalarLast(u8, stderr[0..first], '\n')) |newline|
+        newline + 1
+    else
+        0;
+    // A first error inside the tail shows in the tail.
+    const head_start = @min(line_start, tail_start);
+    const head_end = @min(head_start + STDERR_HEAD_BYTES, tail_start);
+    const part: Excerpt = .{
+        .head = stderr[head_start..head_end],
+        .omitted = stderr.len - (head_end - head_start) - STDERR_TAIL_BYTES,
+        .tail = stderr[tail_start..],
+    };
+    std.debug.assert(part.head.len + part.omitted + part.tail.len == stderr.len);
+    return part;
 }
 
 /// The fff library of a release: --fff, else YMIR_FFF_LIB for a release of this machine, else
@@ -462,13 +524,6 @@ fn fff_path(context: Context, release: plan.Release, stage: []const u8) Allocato
         if (context.fff_variable) |path| return path;
     }
     return std.fs.path.join(context.arena, &.{ stage, "bin", plan.fff_name(release.system.os) });
-}
-
-fn fff_source(files: []const Resolved) []const u8 {
-    for (files) |file| {
-        if (file.kind == .fff) return file.path.?;
-    }
-    unreachable;
 }
 
 fn resolve(
@@ -911,6 +966,32 @@ test "release: the archive's line replaces its old line, the other lines stay in
     try testing.expectEqualStrings(c_new ++ "\n", try merge_sums(arena, "", c_new));
 }
 
+// no reference test: `git grep -n -E 'stderr|error:' a0301b53d -- tools/release` finds only
+// otool lines of macos.sh; the reference prints no excerpt of a nested build.
+test "release: a failed build's excerpt keeps the first error line and the tail" {
+    const noise: [6000]u8 = @splat('n');
+    const first = "server/src/a.zig:1:1: error: the first error\n";
+    const padding: [10000]u8 = @splat('m');
+    const end = "build summary: 1/9 steps failed\n";
+    const stderr = &noise ++ "\n" ++ first ++ &padding ++ end;
+    const part = excerpt(stderr);
+    try testing.expect(std.mem.startsWith(u8, part.head, first));
+    try testing.expectEqual(STDERR_HEAD_BYTES, part.head.len);
+    try testing.expect(std.mem.endsWith(u8, part.tail, end));
+    try testing.expectEqual(STDERR_TAIL_BYTES, part.tail.len);
+    try testing.expectEqual(stderr.len - part.head.len - part.tail.len, part.omitted);
+
+    const short = "a.zig:1:1: error: short\n";
+    const whole = excerpt(short);
+    try testing.expectEqualStrings(short, whole.head);
+    try testing.expectEqual(0, whole.omitted);
+    try testing.expectEqualStrings("", whole.tail);
+
+    const plain = excerpt(&padding ++ end);
+    try testing.expectEqualStrings(padding[0..STDERR_HEAD_BYTES], plain.head);
+    try testing.expect(std.mem.endsWith(u8, plain.tail, end));
+}
+
 // no reference test: build tool moved from tools/release.lua; proof:
 // .ymir/local/runs/yw_c98b5339d2124914/dry-lua.txt and dry-zig.txt
 test "release: the arguments, and the pairs that exclude each other" {
@@ -934,4 +1015,87 @@ test "release: the arguments, and the pairs that exclude each other" {
         "tree-sitter-lua",
         licence_name("licenses/tree-sitter-lua-LICENSE.md"),
     );
+}
+
+// no reference test: release packaging is not in the reference app
+// (git grep -n "SHA256SUMS" a0301b53d -- src)
+test "release: release_all fails when a system's fff library is missing" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const stage = try std.fs.path.join(arena, &.{ out_dir, "stage" });
+    try tmp.dir.createDirPath(io, "stage/bin");
+    // A host YMIR_FFF_LIB must not satisfy a cross target's missing library.
+    const host_fff = try std.fs.path.join(arena, &.{ out_dir, "host-fff.dylib" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "host-fff.dylib", .data = "dummy" });
+
+    var out: Io.Writer.Allocating = .init(arena);
+    var report: Report = .{ .out = &out.writer };
+    var packages: Packages = .{ .arena = arena, .io = io };
+    const context: Context = .{
+        .gpa = testing.allocator,
+        .arena = arena,
+        .io = io,
+        .options = .{ .all = true, .dry = false, .out = out_dir },
+        .host = .{ .os = .macos, .arch = .aarch64 },
+        .fff_variable = host_fff,
+        .version = "2026.w49.d4.a1-nightly",
+    };
+    const release: plan.Release = .{
+        .system = .{ .os = .linux, .arch = .x86_64 },
+        .gui = false,
+        .fff = true,
+    };
+    const releases = [_]plan.Release{release};
+    const made = try package_system(context, &releases, stage, &.{"zig"}, &report, &packages);
+
+    try testing.expectEqual(@as(u32, 0), made);
+    try testing.expectEqual(@as(u32, 1), report.failures);
+    try testing.expectEqual(@as(u8, 1), report.finish());
+    const expected_lib = try std.fs.path.join(arena, &.{ stage, "bin", "libfff_c.so" });
+    const expected_line = try arena.print(
+        "FAIL ymir-{s}-linux-x86_64: no fff library for linux-x86_64 at {s}\n",
+        .{ context.version, expected_lib },
+    );
+    try testing.expectEqualStrings(expected_line, out.written());
+    const archive = try std.fs.path.join(arena, &.{
+        out_dir,
+        "ymir-2026.w49.d4.a1-nightly-linux-x86_64.zip",
+    });
+    try testing.expect(!exists(io, archive));
+}
+
+// no reference test: release packaging is not in the reference app
+// (git grep -n "SHA256SUMS" a0301b53d -- src)
+test "release: build_argv strips the release binaries on every target" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const context: Context = .{
+        .gpa = testing.allocator,
+        .arena = arena,
+        .io = testing.io,
+        .options = .{ .out = "out" },
+        .host = .{ .os = .macos, .arch = .aarch64 },
+        .fff_variable = null,
+        .version = "2026.w49.d4.a1-nightly",
+    };
+    for (plan.SYSTEMS) |system| {
+        const release: plan.Release = .{
+            .system = system,
+            .gui = system.os == .windows,
+            .fff = true,
+        };
+        const argv = try build_argv(context, release, "out/stage");
+        var has_strip = false;
+        for (argv) |arg| {
+            if (std.mem.eql(u8, arg, "-Dstrip")) has_strip = true;
+        }
+        try testing.expect(has_strip);
+    }
 }

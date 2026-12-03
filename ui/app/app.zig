@@ -844,8 +844,11 @@ pub const App = struct {
         }
         view.order.clearRetainingCapacity();
         if (current_owner) {
+            // Main comes back when the shown worker tab closes (src/gui/app_workers.odin:835-847).
+            const left = app.diff_view_id();
             app.workers.open_count = 0;
             app.workers.active = null;
+            app.switch_diff_view(left);
             app.order_pending = false;
             if (app.intent == .worker_read) app.intent = .none;
         }
@@ -1084,7 +1087,9 @@ pub const App = struct {
             };
             list.close_tab(app.worker_tab_id(index));
         }
+        const left = app.diff_view_id();
         app.workers.close(index);
+        app.switch_diff_view(left);
     }
 
     pub fn session_count(app: *const App) u32 {
@@ -2063,9 +2068,10 @@ pub const App = struct {
     }
 
     /// The view on screen changed from `left` (a worker tab or the session). Its diff choices
-    /// are kept and the new view's come back. The recorded source is the view's own changes,
-    /// so it loads again; a Git source stays as it is, with no new layout
-    /// (src/gui/app_diff.odin:180-189, src/gui/app_workers.odin:469-472, 835-847).
+    /// are kept and the new view's come back, on every source: the recorded source is the
+    /// view's own changes, and a worker's Git source is its own worktree, so both load again
+    /// (src/gui/app_panel_keep.odin:123-160, src/gui/app_worker_git.odin:75-96,
+    /// src/gui/app_workers.odin:469-472, 835-847).
     fn switch_diff_view(app: *App, left: ?session_views.Id) void {
         const shown = app.diff_view_id() orelse return;
         if (left) |old| {
@@ -2086,7 +2092,6 @@ pub const App = struct {
         else
             .{};
         const pick = if (keep.seen) keep.pick else app.diff.pick;
-        if (!app.diff.no_git and !app.diff.pick.recorded() and !pick.recorded()) return;
         if (keep.seen) {
             app.diff.pick = pick;
             app.diff.turn = keep.turn;
@@ -5008,7 +5013,7 @@ pub const App = struct {
                 }
             };
             const pixel_queue_h: f32 = if (pixels and local != null and queue_lines > 0)
-                local.?.pixel_view_height(ctx, queue_editing)
+                local.?.pixel_view_height(ctx, queue_editing, &app.composer.images)
             else
                 @as(f32, @floatFromInt(queue_lines)) * ctx.metrics.line;
             const pixel_other_h = @as(

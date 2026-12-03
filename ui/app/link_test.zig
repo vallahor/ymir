@@ -1409,29 +1409,92 @@ test "worker diff: each view keeps its own file tab and Diff state over switches
     try testing.expect(app.diff.file_shown);
 }
 
-// reference: src/gui/app_diff.odin:183-186 (project Git sources keep their parked state and stay
-// as they are: no reset and no new layout on a tab switch).
-test "worker diff: a Git source stays as it is over worker tab switches" {
+/// A `vcs/diff` reply of id `id` that lists `paths` (one added line each).
+fn git_reply(comptime id: u32, comptime paths: []const []const u8) []const u8 {
+    comptime var files: []const u8 = "";
+    inline for (paths, 0..) |path, i| {
+        files = files ++ (if (i == 0) "" else ",") ++
+            "{\"path\":\"" ++ path ++ "\",\"status\":\"modified\",\"added\":1}";
+    }
+    return std.fmt.comptimePrint(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"diff\":\"\",\"files\":[{s}]}}}}\n",
+        .{ id, files },
+    );
+}
+
+// reference: src/gui/app_panel_keep.odin:123-160 (panel_keep_save and panel_keep_load run for
+// every tab, Git ones too) and src/gui/app_worker_git.odin:75-96 (a view change asks the worker's
+// own Git source again): session -> A -> session -> A on the Changes source.
+test "worker diff: a Git source loads each view's own changes and gets back its panel choices" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-git-keep",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(comptime git_reply(1, &.{ "root.txt", "b.txt" }) ++
+        git_reply(2, &.{ "a.txt", "w_a.txt" }) ++
+        git_reply(3, &.{ "root.txt", "b.txt" }) ++
+        git_reply(4, &.{ "a.txt", "w_a.txt" }));
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
     try app.workers.update(.{ .session = "wa", .state = "running" });
-    try app.diff.load(&.{ .{ .path = "g1.zig" }, .{ .path = "g2.zig" } }, "main", "HEAD");
     app.diff.pick = .changes;
+    app.panel_show();
+    app.intent = .none;
+    app.diff_pending = true;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(2, app.diff.count);
+    try testing.expectEqualStrings("root.txt", app.diff.path(0));
     app.diff.files[1].open = false;
     app.diff.body.first = 1;
+    // Session -> A: A's own worktree changes, with none of the session's choices.
     app.open_worker(0);
-    try testing.expect(!app.diff_pending);
+    app.toggle_worker_tab_pin(0);
+    app.intent = .none;
+    try testing.expect(app.diff_pending);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqual(.changes, app.diff.pick);
     try testing.expectEqual(2, app.diff.count);
-    try testing.expect(!app.diff.files[1].open);
-    try testing.expectEqual(1, app.diff.body.first);
+    try testing.expectEqualStrings("a.txt", app.diff.path(0));
+    try testing.expect(app.diff.files[1].open);
+    try testing.expectEqual(0, app.diff.body.first);
+    app.diff.files[0].open = false;
+    // A -> session: the session's changes, its closed section and its scroll come back.
     app.activate_worker_tab(null);
-    try testing.expect(!app.diff_pending);
-    try testing.expectEqual(2, app.diff.count);
+    app.intent = .none;
+    try testing.expect(app.diff_pending);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqualStrings("root.txt", app.diff.path(0));
+    try testing.expect(app.diff.files[0].open);
     try testing.expect(!app.diff.files[1].open);
     try testing.expectEqual(1, app.diff.body.first);
+    // Session -> A: A's changes and its closed section come back.
+    app.activate_worker_tab(0);
+    app.intent = .none;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqualStrings("a.txt", app.diff.path(0));
+    try testing.expect(!app.diff.files[0].open);
+    try testing.expect(app.diff.files[1].open);
+    // Each load asked for its own view: the worker's carries its id.
+    var buffer: [8192]u8 = undefined;
+    var reader = peer.reader(testing.io, &buffer);
+    for ([_]bool{ false, true, false, true }) |worker| {
+        const request = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
+        try testing.expect(std.mem.find(u8, request, "\"method\":\"vcs/diff\"") != null);
+        try testing.expectEqual(worker, std.mem.find(u8, request, "\"worker\":\"wa\"") != null);
+    }
 }
 
 // no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference

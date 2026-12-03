@@ -21,7 +21,7 @@ const Counts = struct {
 const Probe = struct {
     renderer: *Renderer,
     cached: bool,
-    cache: @import("measure_cache.zig").Cache = .{},
+    cache: gui.measure_cache.Cache = .{},
     counts: Counts = .{},
     mismatch: bool = false,
 

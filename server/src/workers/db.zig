@@ -1134,6 +1134,18 @@ pub fn bell_ports(db: Db, who: []const u8, out: []u16) Error![]u16 {
     return out[0..count];
 }
 
+/// Whether `pid` holds the only bell rows of `who`. The rows of processes that are gone (a
+/// host that crashed or was killed) are deleted first: they do not count as another holder.
+pub fn bell_alone(db: Db, who: []const u8, pid: i64, liveness: Liveness) Error!bool {
+    _ = try bell_prune(db, liveness);
+    var statement = try db.prepare("SELECT count(*) FROM bell WHERE who = ?1 AND pid != ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, who);
+    try statement.bind_int(2, pid);
+    if (!try statement.step()) return error.BadRow;
+    return statement.column_int(0) == 0;
+}
+
 /// Answers whether a process id is alive (the seam lets tests decide).
 pub const Liveness = struct {
     context: *const anyopaque,
@@ -2369,6 +2381,26 @@ test "workers db: bells by owner, and rows of dead processes are pruned" {
     const liveness: Liveness = .{ .context = undefined, .alive_fn = alive_odd };
     try testing.expectEqual(@as(u32, 1), try bell_prune(t.db, liveness));
     try testing.expectEqualSlices(u16, &.{5001}, try bell_ports(t.db, "yw_a", &ports));
+}
+
+// reference: src/worker_observe/observe_test.odin:82
+// The reference decides the pin prune by scheduler_identity (src/worker_host/scheduler.odin:144):
+// a scheduler row of a process that runs no more is no other live scheduler.
+test "workers db: a scheduler is alone when the other bell rows of its name are of gone processes" {
+    var t = try TestDb.init();
+    defer t.deinit();
+    const liveness: Liveness = .{ .context = undefined, .alive_fn = alive_odd };
+    try bell_put(t.db, 5001, "scheduler", 11);
+    try testing.expect(try bell_alone(t.db, "scheduler", 11, liveness));
+    // A host that was killed left its row: it is no other live scheduler.
+    try bell_put(t.db, 5002, "scheduler", 12);
+    try bell_put(t.db, 5004, "sup:s_1", 13);
+    try testing.expect(try bell_alone(t.db, "scheduler", 11, liveness));
+    var ports: [8]u16 = undefined;
+    try testing.expectEqualSlices(u16, &.{5001}, try bell_ports(t.db, "scheduler", &ports));
+    // Another host that runs: not alone.
+    try bell_put(t.db, 5003, "scheduler", 13);
+    try testing.expect(!try bell_alone(t.db, "scheduler", 11, liveness));
 }
 
 test "workers db: claims live in kv bus; a busy claim waits and its holder gets mail; release grants it" {

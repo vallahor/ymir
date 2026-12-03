@@ -453,6 +453,18 @@ test "nets markdown: every refusal row of docs/nets.md reports its exact text an
     try check_refusal(&covered, "# net x\n\xff\n", &.{
         .{ .line = 0, .kind = .not_utf8, .text = "the file is not UTF-8" },
     });
+    // inbox_twice, and an inbox row that names no place
+    try check_refusal(&covered, "# net x\n\n## Purpose\n\nOk.\n\n## Places\n\n" ++
+        "| place | capacity | note |\n|---|---|---|\n| a | - | - |\n\n" ++
+        "## Inbox\n\n| place | note |\n|---|---|\n" ++
+        "| nope | - |\n" ++ // 17: place_unknown
+        "| a | - |\n" ++ // 18
+        "| a | jobs |\n\n" ++ // 19: inbox_twice
+        "## Transitions\n\n| transition | in | out | handler | note |\n|---|---|---|---|---|\n" ++
+        "| go | a | a | lua | - |\n", &.{
+        .{ .line = 17, .kind = .place_unknown, .text = "unknown place \"nope\"" },
+        .{ .line = 19, .kind = .inbox_twice, .text = "the place \"a\" is in the inbox twice" },
+    });
     // 36. file_long
     const long_file: [markdown.FILE_BYTES_MAX + 1]u8 = @splat('a');
     try check_refusal(&covered, &long_file, &.{
@@ -466,6 +478,58 @@ test "nets markdown: every refusal row of docs/nets.md reports its exact text an
             return error.TestUnexpectedResult;
         }
     }
+}
+
+const INBOX_NET =
+    \\# net inbox
+    \\
+    \\## Purpose
+    \\
+    \\Take jobs by message.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| job | 2 | a job text |
+    \\| idle | - | - |
+    \\| done | - | - |
+    \\
+    \\## Inbox
+    \\
+    \\| place | note |
+    \\|---|---|
+    \\| job | the job text |
+    \\| idle | - |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| finish | job | done | lua | - |
+    \\| rest | idle | done | lua | - |
+    \\
+;
+
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
+// spec: docs/nets.md:66
+test "nets markdown: an inbox table names the places that take messages, in canonical text" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const net = switch (try markdown.parse(arena, INBOX_NET)) {
+        .net => |value| value,
+        .refused => |refusals| {
+            std.debug.print("refused: {s}\n", .{refusals[0].text});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try testing.expectEqualStrings("the job text", net.places[0].inbox.?);
+    try testing.expectEqualStrings("", net.places[1].inbox.?);
+    try testing.expectEqual(null, net.places[2].inbox);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try markdown.print(&net, &out.writer);
+    try testing.expectEqualStrings(INBOX_NET, out.written());
 }
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)

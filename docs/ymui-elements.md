@@ -43,6 +43,15 @@ const Chat = struct {
 - Roots: `elements.mount(ctx, V, view, render)` lowers into the open element (a whole screen, or
   a part inside a begin/end box). `elements.Root(V){ .view = &v }` is a build for
   `renderer.run_frame` and `Testing.settle`.
+- Trees with no view: `var tree = elements.open(ctx); defer tree.close();`, then
+  `tree.lower(ctx, element)` for each part (`lower_id` also gives the root id). The caller reads
+  the input first and gives it to the box: `div().with_id(id).hit(hit)` takes the state looks
+  from `hit` and reads no input. `tree.begin(ctx, box)` keeps a box open after its children, for
+  begin/end calls (a close button) and more `lower` calls; `end(ctx)` closes it.
+- Ids: `.id(name)`, `.key(number)` (a row's key or index, no text) and `.with_id(id)`. A list
+  row keyed by its item keeps its id, its focus and its hover when the order changes.
+- Paint: `.fill_override(rgba)` paints a mixed color in place of the fill token;
+  `.snap_fill_origin()` puts the fill on whole logical points.
 - Components are functions that return a preset element: `Button.new("id")` is
   `div().id("id").style(.subtle).focusable().control(.medium).semantic(.button)`.
 

@@ -15,12 +15,13 @@ const Rect = metrics.Rect;
 const Span = @import("event.zig").Span;
 const assert = std.debug.assert;
 
-pub const VIEWS_MAX = 8;
-const ELEMENTS_MAX = 128;
-const COMMANDS_MAX = 256;
+pub const VIEWS_MAX = 32;
+const ELEMENTS_MAX = 512;
+const COMMANDS_MAX = 1024;
 const TEXT_BYTES_MAX = 16384;
+const NEST_MAX = 8;
 const Slot = enum(u8) { _ };
-const Mode = enum { absent, build, replay, compare };
+const Mode = enum { absent, build, replay, compare, retained };
 const Indexes = struct {
     data: u32,
     stops: u32,
@@ -48,6 +49,7 @@ const Snapshot = struct {
 const Row = struct {
     id: Id = .none,
     source: std.lang.SourceLocation = undefined,
+    parent: ?Slot = null,
     key: u64 = 0,
     valid: bool = false,
     live: bool = false,
@@ -73,8 +75,10 @@ pub const Counts = struct {
 pub const Store = struct {
     rows: []Row,
     boxes: std.AutoHashMapUnmanaged(Id, Rect) = .empty,
-    active: ?Slot = null,
-    closing: ?Slot = null,
+    active_stack: [NEST_MAX]Slot = undefined,
+    active_depth: u8 = 0,
+    closing_stack: [NEST_MAX]Slot = undefined,
+    closing_depth: u8 = 0,
     last_theme: cmd.Theme = .default,
     total: Counts = .{},
 
@@ -99,30 +103,34 @@ pub const Store = struct {
             row.valid = row.valid and row.mode != .absent and !changed;
             row.mode = .absent;
         }
-        store.active = null;
-        store.closing = null;
+        store.active_depth = 0;
+        store.closing_depth = 0;
     }
     pub fn mark_live(store: *Store) void {
-        if (store.active) |slot| store.rows[@backingInt(slot)].live = true;
+        for (store.active_stack[0..store.active_depth]) |slot| {
+            store.rows[@backingInt(slot)].live = true;
+        }
     }
     pub fn wake_at(store: *Store, time: u64, source: std.lang.SourceLocation) void {
-        const slot = store.active orelse return;
-        const row = &store.rows[@backingInt(slot)];
-        if (row.wake) |wake| if (wake.time <= time) return;
-        row.wake = .{ .time = time, .source = source };
+        for (store.active_stack[0..store.active_depth]) |slot| {
+            const row = &store.rows[@backingInt(slot)];
+            if (row.wake) |wake| if (wake.time <= time) continue;
+            row.wake = .{ .time = time, .source = source };
+        }
     }
     pub fn cancel(store: *Store) void {
         for (store.rows) |*row| row.valid = false;
-        store.active = null;
-        store.closing = null;
+        store.active_depth = 0;
+        store.closing_depth = 0;
     }
 };
 
 /// Call immediately after opening the root. Build its children only on true, then call end.
-/// Views do not nest. Oversized recordings never replace immediate frame output.
+/// Nested views are supported up to NEST_MAX depth. Oversized recordings never replace
+/// immediate frame output.
 pub fn begin(ctx: *Context, src: std.lang.SourceLocation, input_hash: u64) context.Error!bool {
     const store = &ctx.views;
-    assert(store.active == null and store.closing == null);
+    assert(store.active_depth < NEST_MAX and store.closing_depth < NEST_MAX);
     const id = ctx.scope.items[ctx.scope.items.len - 1];
     var available: ?usize = null;
     const index = for (store.rows, 0..) |*row, i| {
@@ -141,6 +149,7 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, input_hash: u64) conte
         row.reduce_motion == ctx.reduce_motion and
         std.mem.eql(u16, &row.path, &ctx.tabs.path) and
         std.mem.eql(u16, &row.traps, &ctx.tabs.traps);
+    row.parent = if (store.active_depth > 0) store.active_stack[store.active_depth - 1] else null;
     row.source = src;
     row.key = input_hash;
     row.id = id;
@@ -151,26 +160,40 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, input_hash: u64) conte
     row.reduce_motion = ctx.reduce_motion;
     row.first = .at(ctx);
     row.live = interactive;
-    store.closing = slot;
+    store.closing_stack[store.closing_depth] = slot;
+    store.closing_depth += 1;
     if (clean and !ctx.options.view_compare) {
         row.mode = .replay;
         row.valid = false; // Only a marker reached by the solver can renew the record.
+        retain_descendants(store, slot);
         try replay_declarations(ctx, row, slot);
         if (row.wake) |wake| ctx.wake_at(wake.time, wake.source);
         store.total.replays += 1;
         return false;
     }
     row.wake = null;
-    store.active = slot;
+    store.active_stack[store.active_depth] = slot;
+    store.active_depth += 1;
     row.mode = if (clean) .compare else .build;
     if (!clean) store.total.builds += 1;
     return true;
 }
 
+fn retain_descendants(store: *Store, parent: Slot) void {
+    // Keep nested child snapshots alive while their ancestor replays instead of building.
+    for (store.rows, 0..) |*child, i| {
+        if (child.parent == parent and child.valid and child.mode == .absent) {
+            child.mode = .retained;
+            retain_descendants(store, @fromBackingInt(@as(u8, @intCast(i))));
+        }
+    }
+}
+
 pub fn end(ctx: *Context) void {
-    const slot = ctx.views.active.?;
+    assert(ctx.views.active_depth > 0);
+    ctx.views.active_depth -= 1;
+    const slot = ctx.views.active_stack[ctx.views.active_depth];
     ctx.views.rows[@backingInt(slot)].limit = .at(ctx);
-    ctx.views.active = null;
 }
 
 fn owns_input(row: *const Row, focused: Id, capture_id: Id) bool {
@@ -183,13 +206,15 @@ fn owns_input(row: *const Row, focused: Id, capture_id: Id) bool {
 
 extern fn ymui_clay_intrinsic(id: u32, sizes: *[2]clay.Dimensions, restore: bool) void;
 pub fn closed(ctx: *Context, id: Id) void {
-    const slot = ctx.views.closing orelse return;
+    if (ctx.views.closing_depth == 0) return;
+    const slot = ctx.views.closing_stack[ctx.views.closing_depth - 1];
     const row = &ctx.views.rows[@backingInt(slot)];
     if (row.id != id) return;
-    assert(ctx.views.active == null);
+    assert(ctx.views.active_depth == 0 or
+        ctx.views.active_stack[ctx.views.active_depth - 1] != slot);
     if (ctx.clay_error == null)
         ymui_clay_intrinsic(id.clay_id().id, &row.intrinsic, row.mode == .replay);
-    ctx.views.closing = null;
+    ctx.views.closing_depth -= 1;
 }
 
 fn shift_span(span: Span, from: u32, to: u32) Span {
@@ -294,7 +319,7 @@ fn capture(out: *Snapshot, ctx: *const Context, row: *const Row, box: Rect) bool
         }
         out.data[i] = shift_data(data, first.text, 0);
         out.declarations[i] = ctx.ids.get(data.id) orelse return false;
-        if (ctx.clay_box(data.id)) |target| {
+        if (ctx.box_of(data.id)) |target| {
             out.hits[out.hits_len] = .{ .id = data.id, .box = moved(target, -box.x, -box.y) };
             out.hits_len += 1;
         }

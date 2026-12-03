@@ -43,6 +43,8 @@ pub const EventKind = enum {
     stopped,
     ended,
     checkpoint,
+    /// A msg put a token on an inbox place.
+    messaged,
 };
 
 pub const Event = struct {

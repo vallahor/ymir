@@ -435,29 +435,6 @@ fn extract_commands(arena: std.mem.Allocator, code: []const u8) !Extracted {
     return .{ .code = out.items, .commands = commands.items };
 }
 
-/// Lua's `string.format("%q", text)`.
-fn lua_quote(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try out.append(arena, '"');
-    for (text, 0..) |c, i| {
-        if (c == '"' or c == '\\' or c == '\n') {
-            try out.append(arena, '\\');
-            try out.append(arena, c);
-        } else if (c < 0x20 or c == 0x7f) {
-            const digit_next = i + 1 < text.len and std.ascii.isDigit(text[i + 1]);
-            if (digit_next) {
-                try out.print(arena, "\\{d:0>3}", .{c});
-            } else {
-                try out.print(arena, "\\{d}", .{c});
-            }
-        } else {
-            try out.append(arena, c);
-        }
-    }
-    try out.append(arena, '"');
-    return out.items;
-}
-
 /// A JSON value as text, object keys sorted by their bytes as the script library's
 /// json.encode does.
 fn write_json(arena: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) !void {
@@ -521,7 +498,7 @@ fn call_code(arena: std.mem.Allocator, call: std.json.Value) ![]const u8 {
                 else => try json_text(arena, command),
             } else "";
             return std.mem.concat(arena, u8, &.{
-                "tools.bash{command=", try lua_quote(arena, text), "}",
+                "tools.bash{command=", try common.lua_quote(arena, text), "}",
             });
         },
         .other => return std.mem.concat(arena, u8, &.{

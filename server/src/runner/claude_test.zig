@@ -382,6 +382,8 @@ test "runner claude: lever check ask: an ask becomes an approval and the user's 
     );
 }
 
+// no reference test: git grep -n 'run was stopped' a0301b53d -- 'src/**/*_test.odin'
+// (no hit; the stop path is policy_ask.odin:330 approval_wait).
 test "runner claude: ask stop: an abort ends a worker's open ask at once, as the deny the run was stopped" {
     if (SKIP) return error.SkipZigTest;
     var t = try workers_db.TestDb.init();
@@ -405,7 +407,7 @@ test "runner claude: ask stop: an abort ends a worker's open ask at once, as the
     gate.run = "yw_b";
     gate.asker = .{ .db = t.db };
     // The ask waits up to the default timeout (600 s); the abort comes while it is open.
-    try testing.expectEqual(policy_layers.ASK_TIMEOUT_S_DEFAULT, gate.policy.ask_timeout_s);
+    try testing.expectEqual(policy_layers.ASK_TIMEOUT_MS_DEFAULT, gate.policy.ask_timeout_ms);
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=tool", null);
     defer fixture.deinit();
