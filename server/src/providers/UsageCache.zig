@@ -285,6 +285,9 @@ const FakeReader = struct {
     }
 };
 
+// reference: src/gui/app_usage.odin:29 (no read while the last is younger), :252 (a hold is
+// cut to USAGE_RETRY_MAX_MS) and src/agent/usage_merge_test.odin:100-102 (the 1 h cap, also for
+// a number that would overflow once in ms).
 test "provider usage: TTL uses monotonic time; stale data survives bounded retry backoff" {
     var cache: UsageCache = .empty;
     var fake: FakeReader = .{};
