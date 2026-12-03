@@ -1,7 +1,8 @@
 //! The cleanup of what a run made: its worktree and its branch. One module for the rules,
 //! the git work and the result (the readers use `next` too).
 //!
-//! Rules: a tree goes only after its run ended and its branch is in the base. A dirty tree or
+//! Rules: a tree goes only after its run ended and its branch is in the base. Build outputs
+//! never hold it (`cleanup_artifacts.zig`): git takes ignored files with the tree. A dirty tree or
 //! a branch that is not merged waits: the parent is asked first, at most `CLEANUP_ASKS`
 //! times; then only a person decides (`cleanup_why` starts with `needs you: `). An approval
 //! of the parent or the person removes it. Git never forces: `git worktree remove` and `git branch
@@ -19,6 +20,7 @@ const prep_module = @import("prep.zig");
 const Token = @import("../loop/loop.zig").Token;
 const retained = @import("retained_tree.zig");
 const paths = @import("../platform/paths.zig");
+const artifacts = @import("cleanup_artifacts.zig");
 
 const Run = run_module.Run;
 const Cleanup = run_module.Cleanup;
@@ -36,14 +38,16 @@ pub const CLEAN_MAX = 4;
 pub const CHECK_MS: i64 = 30_000;
 /// The memory of one check: git's argv, environment and captured output.
 const JOB_MEMORY = 4 * OUTPUT_MAX;
-const WHY_MAX = 512;
+const WHY_MAX = prep_module.PATH_MAX + artifacts.HELD_BYTES_MAX + 256;
 
 /// What git says about a run's tree.
 pub const Facts = struct {
     /// The branch is an ancestor of the base.
     merged: bool,
-    /// The tree has changes or files git does not ignore.
+    /// The tree has changes, untracked files or ignored files that are not build outputs.
     dirty: bool,
+    /// The paths that hold the tree (`cleanup_artifacts.tree_work`); "" when it is clean.
+    held: []const u8 = "",
 };
 
 /// The next cleanup step of a run: its state and its `cleanup_why`. No mail goes to the
@@ -53,26 +57,49 @@ pub const Next = struct {
     why: []const u8,
 };
 
-/// The next cleanup step of a run from its row and the facts (pure).
-pub fn next(run: *const Run, facts: Facts) Next {
+/// The next cleanup step of a run from its row and the facts (pure). `buffer` holds the
+/// text of a held tree.
+pub fn next(run: *const Run, facts: Facts, buffer: *[WHY_MAX]u8) Next {
     const same: Next = .{ .cleanup = run.cleanup, .why = run.cleanup_why };
     if (!run.state.terminal() or run.wt_path.len == 0) return same;
     return switch (run.cleanup) {
         .done, .deleted, .none => same,
         // Git never forces: a dirty tree stays even when approved, and a person decides.
         .approved => if (facts.dirty)
-            .{ .cleanup = .approved, .why = Why.NEEDS_YOU ++ "the worktree holds files" }
+            .{
+                .cleanup = .approved,
+                .why = held_text(buffer, Why.NEEDS_YOU, run.wt_path, facts.held),
+            }
         else
             .{ .cleanup = .approved, .why = Why.APPROVED },
         .waiting, .asked => if (!facts.dirty and facts.merged)
             .{ .cleanup = .approved, .why = Why.APPROVED }
         else if (run.cleanup_asks < run_module.CLEANUP_ASKS)
-            .{ .cleanup = .waiting, .why = if (facts.dirty) Why.WAITS ++ "the worktree holds " ++
-                "files" else Why.WAITS ++ "the branch is not merged" }
+            .{ .cleanup = .waiting, .why = if (facts.dirty)
+                held_text(buffer, "", run.wt_path, facts.held)
+            else
+                Why.WAITS ++ "the branch is not merged" }
         else
-            .{ .cleanup = .waiting, .why = if (facts.dirty) Why.NEEDS_YOU ++
-                "the worktree holds files" else Why.NEEDS_YOU ++ "the branch is not merged" },
+            .{ .cleanup = .waiting, .why = if (facts.dirty)
+                held_text(buffer, Why.NEEDS_YOU, run.wt_path, facts.held)
+            else
+                Why.NEEDS_YOU ++ "the branch is not merged" },
     };
+}
+
+/// The hold of a tree with work in it. The prefix is empty while the parent decides.
+/// reference: src/worker_host/cleanup.odin:498 (the text) at a0301b53d.
+fn held_text(
+    buffer: *[WHY_MAX]u8,
+    comptime prefix: []const u8,
+    path: []const u8,
+    held: []const u8,
+) []const u8 {
+    std.debug.assert(path.len <= prep_module.PATH_MAX);
+    std.debug.assert(held.len <= artifacts.HELD_BYTES_MAX);
+    return std.mem.print(buffer, prefix ++ "physical cleanup held: {s} has uncommitted, " ++
+        "untracked or ignored files that are not build outputs ({s}); source acceptance " ++
+        "is separate", .{ path, held }) catch unreachable;
 }
 
 /// Why a sender may not decide a cleanup.
@@ -137,6 +164,7 @@ pub const Outcome = union(enum) {
 const git = retained.git;
 
 /// Reads the facts of a tree (on a pool thread). `base` empty: HEAD of the root.
+/// `held_buffer` holds the paths that hold the tree.
 pub fn facts_of(
     io: Io,
     memory: []u8,
@@ -144,6 +172,7 @@ pub fn facts_of(
     path: []const u8,
     branch: []const u8,
     base: []const u8,
+    held_buffer: *[artifacts.HELD_BYTES_MAX]u8,
 ) !Facts {
     const merged = if (branch.len == 0)
         true
@@ -152,11 +181,9 @@ pub fn facts_of(
             "HEAD"
         else
             base })) == .succeeded;
-    const status = switch (try git(io, memory, path, &.{ "status", "--porcelain", "--untracked-files=all", "--ignored=matching" })) {
-        .succeeded => |stdout| stdout,
-        .failed => return error.GitFailed,
-    };
-    return .{ .merged = merged, .dirty = std.mem.trim(u8, status, " \r\n").len != 0 };
+    const held = (try artifacts.tree_work(io, memory, path, held_buffer)) orelse
+        return error.GitFailed;
+    return .{ .merged = merged, .dirty = held.len != 0, .held = held };
 }
 
 /// Removes an approved tree and its branch, then verifies the removal (on a pool thread).
@@ -234,6 +261,7 @@ const Job = struct {
     base: []const u8 = "",
     error_buffer: [ERROR_MAX]u8 = undefined,
     why_buffer: [WHY_MAX]u8 = undefined,
+    held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined,
     /// The result.
     cleanup: Cleanup = .none,
     why: []const u8 = "",
@@ -573,6 +601,7 @@ fn run_job(context: *anyopaque) void {
         job.path,
         job.branch,
         job.base,
+        &job.held_buffer,
     ) catch |err| switch (err) {
         error.Canceled => {
             job.canceled = true;
@@ -604,7 +633,7 @@ fn run_job(context: *anyopaque) void {
         .cleanup = job.from,
         .cleanup_asks = job.asks,
     };
-    const step = next(&run, facts);
+    const step = next(&run, facts, &job.why_buffer);
     job.cleanup = step.cleanup;
     job.why = step.why;
     if (step.cleanup != .approved or facts.dirty) return;
@@ -1073,33 +1102,36 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
 test "workers cleanup: the next step waits for the end and the merge; the parent is asked, then a person" {
     const clean_merged: Facts = .{ .merged = true, .dirty = false };
     const clean_open: Facts = .{ .merged = false, .dirty = false };
-    const dirty: Facts = .{ .merged = true, .dirty = true };
+    const dirty: Facts = .{ .merged = true, .dirty = true, .held = "a.txt" };
+    var buffer: [WHY_MAX]u8 = undefined;
     var run: Run = .{ .state = .running, .wt_path = "/w/a", .cleanup = .waiting };
-    try testing.expectEqual(Cleanup.waiting, next(&run, clean_merged).cleanup);
+    try testing.expectEqual(Cleanup.waiting, next(&run, clean_merged, &buffer).cleanup);
     run.state = .done;
-    try testing.expectEqual(Cleanup.approved, next(&run, clean_merged).cleanup);
-    try testing.expectEqualStrings("approved: cleaning up", next(&run, clean_merged).why);
+    try testing.expectEqual(Cleanup.approved, next(&run, clean_merged, &buffer).cleanup);
+    try testing.expectEqualStrings("approved: cleaning up", next(&run, clean_merged, &buffer).why);
     // Not merged: it waits for approval; once a retry spent the asks, a person decides.
-    const open = next(&run, clean_open);
+    const open = next(&run, clean_open, &buffer);
     try testing.expectEqual(Cleanup.waiting, open.cleanup);
     try testing.expectEqualStrings(
         "cleanup waits for approval: the branch is not merged",
         open.why,
     );
     run.cleanup_asks = run_module.CLEANUP_ASKS;
-    const after = next(&run, clean_open);
+    const after = next(&run, clean_open, &buffer);
     try testing.expectEqualStrings("needs you: the branch is not merged", after.why);
-    try testing.expectEqualStrings("needs you: the worktree holds files", next(&run, dirty).why);
+    try testing.expectEqualStrings("needs you: physical cleanup held: /w/a has uncommitted, " ++
+        "untracked or ignored files that are not build outputs (a.txt); source acceptance " ++
+        "is separate", next(&run, dirty, &buffer).why);
     // The legacy `asked` value is still read as a wait.
     run.cleanup = .asked;
-    try testing.expectEqual(Cleanup.approved, next(&run, clean_merged).cleanup);
+    try testing.expectEqual(Cleanup.approved, next(&run, clean_merged, &buffer).cleanup);
     run.cleanup = .approved;
-    try testing.expectEqual(Cleanup.approved, next(&run, dirty).cleanup);
+    try testing.expectEqual(Cleanup.approved, next(&run, dirty, &buffer).cleanup);
     run.cleanup = .done;
-    try testing.expectEqual(Cleanup.done, next(&run, clean_merged).cleanup);
+    try testing.expectEqual(Cleanup.done, next(&run, clean_merged, &buffer).cleanup);
     run.wt_path = "";
     run.cleanup = .waiting;
-    try testing.expectEqual(Cleanup.waiting, next(&run, clean_merged).cleanup);
+    try testing.expectEqual(Cleanup.waiting, next(&run, clean_merged, &buffer).cleanup);
 }
 
 test "workers cleanup: the state is JSON text in the run data; none is the empty text" {
@@ -1163,7 +1195,8 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
         root,
         &.{ "worktree", "add", "-q", "-b", "ymir/a", merged_path, "HEAD" },
     )) == .succeeded);
-    const facts = try facts_of(io, memory, root, merged_path, "ymir/a", "");
+    var held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined;
+    const facts = try facts_of(io, memory, root, merged_path, "ymir/a", "", &held_buffer);
     try testing.expect(facts.merged and !facts.dirty);
     try testing.expectEqual(
         Outcome{ .removed = true },
@@ -1180,12 +1213,16 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
         &.{ "worktree", "add", "-q", "-b", "ymir/b", dirty_path, "HEAD" },
     )) == .succeeded);
     try tmp.dir.writeFile(io, .{ .sub_path = "wt_b/new.txt", .data = "work" });
-    const dirty_facts = try facts_of(io, memory, root, dirty_path, "ymir/b", "");
+    const dirty_facts = try facts_of(io, memory, root, dirty_path, "ymir/b", "", &held_buffer);
     try testing.expect(dirty_facts.dirty);
     const run: Run = .{ .state = .done, .wt_path = dirty_path, .cleanup = .waiting };
+    var why_buffer: [WHY_MAX]u8 = undefined;
+    var expected_buffer: [WHY_MAX]u8 = undefined;
     try testing.expectEqualStrings(
-        "cleanup waits for approval: the worktree holds files",
-        next(&run, dirty_facts).why,
+        try std.mem.print(&expected_buffer, "physical cleanup held: {s} has uncommitted, " ++
+            "untracked or ignored files that are not build outputs (new.txt); source " ++
+            "acceptance is separate", .{dirty_path}),
+        next(&run, dirty_facts, &why_buffer).why,
     );
     // Without --force git keeps the dirty tree.
     const outcome = try remove(io, memory, root, dirty_path, "ymir/b", false);
@@ -1196,4 +1233,205 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
         "git worktree remove failed",
     ));
     _ = try Io.Dir.cwd().statFile(io, dirty_path, .{});
+}
+
+/// One merged worker tree with files put in it and in the main checkout (reference fixture:
+/// a repository, a worktree on the branch `worker`, an empty commit merged with --ff-only).
+const DataCase = struct {
+    name: []const u8,
+    /// Tree-relative path, then its bytes ("<elf>" and the like: `test_object`).
+    files: []const []const u8,
+    /// The same in the main checkout.
+    main: []const []const u8 = &.{},
+    exclude: []const u8 = "",
+    /// "" = the tree goes; else a path that must stay and be named in the reason.
+    held: []const u8 = "",
+    /// Stage the files (a tracked change).
+    stage: bool = false,
+};
+
+fn data_put(io: Io, root: Io.Dir, files: []const []const u8) !void {
+    var index: usize = 0;
+    while (index + 1 < files.len) : (index += 2) {
+        if (std.fs.path.dirname(files[index])) |parent| try root.createDirPath(io, parent);
+        var object: [artifacts.TEST_OBJECT_BYTES]u8 = undefined;
+        const value = files[index + 1];
+        const data = if (std.mem.startsWith(u8, value, "<"))
+            artifacts.test_object(std.mem.trim(u8, value, "<>"), &object)
+        else
+            value;
+        try root.writeFile(io, .{ .sub_path = files[index], .data = data });
+    }
+}
+
+fn data_case(io: Io, memory: []u8, case: DataCase) !void {
+    const who = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var repo_buffer: [1024]u8 = undefined;
+    const repo = try std.mem.print(&repo_buffer, "{s}/repo", .{root});
+    var tree_buffer: [1024]u8 = undefined;
+    const tree = try std.mem.print(&tree_buffer, "{s}/tree", .{root});
+    try tmp.dir.createDirPath(io, "repo");
+    _ = try git(io, memory, repo, &.{ "init", "-q" });
+    try testing.expect((try git(io, memory, repo, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
+    try testing.expect((try git(io, memory, repo, &.{
+        "worktree", "add", "-q", "-b", "worker", tree, "HEAD",
+    })) == .succeeded);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/info/exclude", .data = case.exclude });
+    try testing.expect((try git(io, memory, tree, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
+    try testing.expect((try git(io, memory, repo, &.{ "merge", "--ff-only", "-q", "worker" })) ==
+        .succeeded);
+    var tree_dir = try tmp.dir.openDir(io, "tree", .{});
+    defer tree_dir.close(io);
+    var repo_dir = try tmp.dir.openDir(io, "repo", .{});
+    defer repo_dir.close(io);
+    try data_put(io, tree_dir, case.files);
+    try data_put(io, repo_dir, case.main);
+    if (case.stage)
+        try testing.expect((try git(io, memory, tree, &.{ "add", "-A" })) == .succeeded);
+
+    var held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined;
+    const facts = try facts_of(io, memory, repo, tree, "worker", "", &held_buffer);
+    const run: Run = .{
+        .state = .done,
+        .wt_path = tree,
+        .cleanup = .waiting,
+        .cleanup_asks = run_module.CLEANUP_ASKS,
+    };
+    var why_buffer: [WHY_MAX]u8 = undefined;
+    const step = next(&run, facts, &why_buffer);
+    errdefer std.debug.print("{s}: {t} {s}\n", .{ case.name, step.cleanup, step.why });
+    if (case.held.len == 0) {
+        try testing.expectEqual(Cleanup.approved, step.cleanup);
+        try testing.expectEqual(
+            Outcome{ .removed = true },
+            try remove(io, memory, repo, tree, "worker", false),
+        );
+        try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, tree, .{}));
+    } else {
+        try testing.expectEqual(Cleanup.waiting, step.cleanup);
+        _ = try tree_dir.statFile(io, case.held, .{});
+        try testing.expect(std.mem.find(u8, step.why, case.held) != null);
+    }
+}
+
+// reference: src/worker_host/cleanup_data_test.odin:85
+test "workers cleanup: build outputs and copies go with a merged tree; other data holds it" {
+    const io = testing.io;
+    const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
+    defer testing.allocator.free(memory);
+    // 192 KiB: several chunks.
+    const big = try testing.allocator.alloc(u8, 16 * 12 * 1024);
+    defer testing.allocator.free(big);
+    for (0..12 * 1024) |index| @memcpy(big[index * 16 ..][0..16], "0123456789abcdef");
+    const big_changed = try testing.allocator.dupe(u8, big);
+    defer testing.allocator.free(big_changed);
+    big_changed[big_changed.len - 1] = 'X';
+    const big_files = [_][]const u8{ "data/big", big };
+    const big_changed_files = [_][]const u8{ "data/big", big_changed };
+    const cases = [_]DataCase{
+        // F1: an ignored folder is read file by file.
+        .{
+            .name = "ignored-data",
+            .files = &.{ "data/sub/f", "user notes" },
+            .exclude = "data/\n",
+            .held = "data/sub/f",
+        },
+        .{
+            .name = "ignored-copy",
+            .files = &.{ "data/sub/f", "same" },
+            .main = &.{ "data/sub/f", "same" },
+            .exclude = "data/\n",
+        },
+        .{
+            .name = "ignored-outputs",
+            .files = &.{
+                "build/obj/a.o", "<elf>", "build/lib.a", "<ar>", "build/app.exe", "<pe>",
+            },
+            .exclude = "build/\n",
+        },
+        .{
+            .name = "ignored-mixed",
+            .files = &.{ "build/a.o", "<elf>", "build/run.log", "log" },
+            .exclude = "build/\n",
+            .held = "build/run.log",
+        },
+        // build outputs known by name: the linker's debug-symbol bundle (its plist and DWARF
+        // are not objects) and the fake agent's source key; another plist outside a .dSYM
+        // still holds
+        .{
+            .name = "ignored-dsym",
+            .files = &.{
+                "build/ymir.dSYM/Contents/Info.plist",           "<plist/>",
+                "build/ymir.dSYM/Contents/Resources/DWARF/ymir", "dwarf",
+                "build/testkit-fake.key",                        "abc",
+            },
+            .exclude = "build/\n",
+        },
+        .{
+            .name = "ignored-plist",
+            .files = &.{
+                "build/ymir.dSYM/Contents/Info.plist", "<plist/>",
+                "build/Info.plist",                    "<plist/>",
+            },
+            .exclude = "build/\n",
+            .held = "build/Info.plist",
+        },
+        // F2: ignored, "MZ" alone is not a PE.
+        .{
+            .name = "ignored-mz",
+            .files = &.{ "mz.txt", "MZ hello" },
+            .exclude = "mz.txt\n",
+            .held = "mz.txt",
+        },
+        // F3: copies are compared in chunks; one changed byte holds.
+        .{ .name = "big-copy", .files = &big_files, .main = &big_files, .exclude = "data/\n" },
+        .{
+            .name = "big-changed",
+            .files = &big_changed_files,
+            .main = &big_files,
+            .exclude = "data/\n",
+            .held = "data/big",
+        },
+        // F2 and F4: untracked files hold, binaries too.
+        .{ .name = "untracked-mz", .files = &.{ "mz.txt", "MZ hello" }, .held = "mz.txt" },
+        .{ .name = "untracked-lib", .files = &.{ "vendor/lib.a", "<ar>" }, .held = "vendor/lib.a" },
+    };
+    for (cases) |case| try data_case(io, memory, case);
+}
+
+// reference: src/worker_host/cleanup_lifecycle_test.odin:107
+test "workers cleanup: a staged change holds a merged tree" {
+    const io = testing.io;
+    const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
+    defer testing.allocator.free(memory);
+    try data_case(io, memory, .{
+        .name = "staged",
+        .files = &.{ "feature", "unique unfinished feature" },
+        .held = "feature",
+        .stage = true,
+    });
+}
+
+// reference: src/worker_host/cleanup.odin:498
+test "workers cleanup: an unknown ignored file holds a merged tree with the reference text" {
+    const run: Run = .{
+        .state = .done,
+        .wt_path = "/r/tree",
+        .cleanup = .waiting,
+        .cleanup_asks = run_module.CLEANUP_ASKS,
+    };
+    var why_buffer: [WHY_MAX]u8 = undefined;
+    try testing.expectEqualStrings("needs you: physical cleanup held: /r/tree has uncommitted, " ++
+        "untracked or ignored files that are not build outputs (data/sub/f); source " ++
+        "acceptance is separate", next(&run, .{
+        .merged = true,
+        .dirty = true,
+        .held = "data/sub/f",
+    }, &why_buffer).why);
 }

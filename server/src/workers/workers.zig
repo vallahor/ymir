@@ -36,6 +36,7 @@ test {
     _ = Status;
     _ = Push;
     _ = cleanup;
+    _ = @import("cleanup_artifacts.zig");
     _ = wire;
     _ = oracle;
     _ = resume_note;

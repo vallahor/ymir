@@ -5,6 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const Run = @import("run.zig").Run;
 const prep = @import("prep.zig");
+const artifacts = @import("cleanup_artifacts.zig");
 const eql = std.mem.eql;
 
 pub const OUTPUT_BYTES_MAX = 64 * 1024;
@@ -318,8 +319,9 @@ pub fn retain(io: Io, memory: []u8, root: []const u8, run: *const Run, source: *
     return null;
 }
 
-/// Never let Git implicitly discard ignored files or a live artifact transaction. A later
-/// artifact policy may prove a file regeneratable; this check does not guess from its name.
+/// Never let Git implicitly discard work or a live artifact transaction: Git removes ignored
+/// files without asking, and a live process can still write them. Build outputs may go
+/// (`cleanup_artifacts.tree_work`); other ignored files hold.
 pub fn ready_to_remove(io: Io, memory: []u8, saved: *const Run) Error!?Refusal {
     if (try validate(io, memory, saved, .{})) |why| return why;
     var ids: Identities = .{};
@@ -346,8 +348,10 @@ pub fn ready_to_remove(io: Io, memory: []u8, saved: *const Run) Error!?Refusal {
     const branch = (try output(io, memory, path, &.{ "rev-parse", "--abbrev-ref", "HEAD" })) orelse return .source_changed;
     const expected = if (saved.wt_branch.len == 0) "HEAD" else saved.wt_branch;
     if (!eql(u8, line(branch), expected)) return .source_changed;
-    const status = (try output(io, memory, path, &.{ "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching" })) orelse return .source_changed;
-    if (status.len != 0) return .source_changed;
+    var held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined;
+    const held = (try artifacts.tree_work(io, memory, path, &held_buffer)) orelse
+        return .source_changed;
+    if (held.len != 0) return .source_changed;
     return null;
 }
 
