@@ -1,7 +1,7 @@
 //! Spinner: the loader circle that turns, a square of the control height in pixels and one
 //! cell in cells. It takes no events and no tab stop. While shown it asks for its next
 //! animation step; with reduce motion or disabled it stays still. `face` is the one turning
-//! glyph: the loading state of Button and IconButton and a spinning Icon draw it too.
+//! face: the loading state of Button and IconButton and a spinning Icon draw it too.
 
 const std = @import("std");
 const animation = @import("../animation.zig");
@@ -69,25 +69,17 @@ fn lower(ctx: *Context, window: *Window, _: Id, node: Element) Error!void {
     });
 }
 
-/// `icon` at the spin angle now. The loader circle turns in quarters in cells; another icon
-/// turns in pixels only. Still: the start face, and no next step.
-pub fn face(
-    ctx: *Context,
-    src: SourceLocation,
-    icon: command.Icon,
-    period_ms: u32,
-    still: bool,
-) Face {
-    assert(icon != .none);
+/// The face at rest: the first quarter glyph, no turn.
+pub const STILL: Face = .{ .glyph = GLYPHS[0], .rotation = 0 };
+
+/// The spin angle now: the quarter glyph for cells and the turn for pixels. While shown it
+/// asks for the next step; with reduce motion it is still.
+pub fn face(ctx: *Context, src: SourceLocation, period_ms: u32) Face {
     assert(period_ms > 0);
-    const loader = icon == .loader_circle;
-    const motion = !still and (ctx.metrics.unit == .pixel or loader);
-    if (!motion) return .{ .glyph = if (loader) GLYPHS[0] else icon.glyph(), .rotation = 0 };
     const angle = animation.spin_angle(ctx, src, period_ms);
     assert(angle >= 0);
     const quarter: u32 = @intFromFloat(@floor(angle / (std.math.pi / 2.0)));
-    const glyph = if (loader) GLYPHS[@min(quarter, GLYPHS.len - 1)] else icon.glyph();
-    return .{ .glyph = glyph, .rotation = angle };
+    return .{ .glyph = GLYPHS[@min(quarter, GLYPHS.len - 1)], .rotation = angle };
 }
 
 /// The spinner in begin/end code.
@@ -107,8 +99,11 @@ pub fn draw(ctx: *Context, src: SourceLocation, options: Options) Error!void {
         .align_x = .center,
         .align_y = .center,
     });
-    const now = face(ctx, src, options.icon, options.period_ms, options.disabled);
-    _ = try element.label(ctx, src, now.glyph, .{
+    assert(options.icon != .none);
+    const loader = options.icon == .loader_circle;
+    const motion = !options.disabled and (ctx.metrics.unit == .pixel or loader);
+    const now: Face = if (motion) face(ctx, src, options.period_ms) else STILL;
+    _ = try element.label(ctx, src, if (loader) now.glyph else options.icon.glyph(), .{
         .color = if (options.disabled) .faint else options.color,
         .icon = options.icon,
         .rotation = now.rotation,

@@ -262,7 +262,7 @@ pub fn draw(
     const spinning = options.loading or options.spin;
     const draw_icon = if (options.loading) command.Icon.loader_circle else icon;
     const face: ?Spinner.Face = if (spinning)
-        Spinner.face(ctx, @src(), draw_icon, Spinner.PERIOD_MS, false)
+        Spinner.face(ctx, @src(), Spinner.PERIOD_MS)
     else
         null;
     const icon_size: command.IconSize = options.icon_size orelse if (control)
