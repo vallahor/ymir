@@ -63,6 +63,9 @@ layout: ?u64 = null,
 capture: ymui.Id = .none,
 anchor: ?Position = null,
 end: ?Position = null,
+/// How far the dragging pointer is past the list's top (negative) or bottom (positive), in
+/// the frame's unit; 0: inside, or no drag.
+edge: f32 = 0,
 
 /// A session switch invalidates the geometry and both ends. Only the id to release survives.
 pub fn reset(s: *Selection) void {
@@ -395,6 +398,7 @@ pub fn input(
     cursor_pointed: *bool,
     enabled: bool,
 ) Error!void {
+    s.edge = 0;
     if (s.anchor == null and s.capture != .none) s.clear(ctx);
     if (!enabled or ctx.metrics.unit != .pixel or list == .none) {
         s.clear(ctx);
@@ -451,12 +455,18 @@ pub fn input(
                         }
                     } else {
                         s.anchor = at.position;
-                        s.capture = at.box;
-                        ctx.capture_set(at.box);
+                        // The list holds the drag: the pressed line can scroll out of view.
+                        s.capture = list;
+                        ctx.capture_set(list);
                     }
                 } else {
                     if (s.capture == .none) continue;
-                    s.extend(ctx, timeline, lane, mouse.position);
+                    // A release past an edge keeps the end that the drag left there
+                    // (src/gui/app_select.odin:470): a press and release is still a click.
+                    const y = mouse.position.y;
+                    if (y >= lane.box.y and y <= lane.box.y + lane.box.height) {
+                        s.extend(ctx, timeline, lane, mouse.position);
+                    }
                     ctx.capture_release(s.capture);
                     s.capture = .none;
                     if (s.ordered(timeline) == null) {
@@ -496,6 +506,15 @@ pub fn input(
         ctx.handle(event, @src());
         ctx.refresh(@src());
     }
+    // reference: src/gui/app_select.odin:456-468 (past the top or bottom, the drag scrolls that
+    // way each frame, and the end follows the text at that edge)
+    if (s.capture != .none) {
+        const top = lane.box.y;
+        const bottom = lane.box.y + lane.box.height;
+        if (ctx.pointer.y < top) s.edge = ctx.pointer.y - top;
+        if (ctx.pointer.y > bottom) s.edge = ctx.pointer.y - bottom;
+        if (s.edge != 0) s.extend(ctx, timeline, lane, ctx.pointer);
+    }
 }
 
 fn extend(
@@ -505,10 +524,7 @@ fn extend(
     lane: ymui.context.Target,
     p: Point,
 ) void {
-    if (p.y < lane.box.y or p.y > lane.box.y + lane.box.height) {
-        s.end = null;
-        return;
-    }
+    // While dragging, the hit takes a pointer past the top or bottom at that edge.
     const at = s.hit(ctx, timeline, lane.box, p, true) orelse {
         s.end = null;
         return;
