@@ -6132,7 +6132,8 @@ fn message_footer(
     });
     ymui.box_end(ctx);
     if (hit.fired()) {
-        try ctx.copy(copy_text(row));
+        // The reference trims the outer spaces first (app_msg_actions.odin:81-82).
+        try ctx.copy(std.mem.trim(u8, copy_text(row), " \t\r\n\x0b\x0c"));
         view.copied_msg = .{ .row = row.index, .kind = .copy, .until_ms = ctx.now_ms +| COPIED_MS };
         ctx.refresh(@src());
     }
