@@ -393,3 +393,8 @@ test "elements: nested child views and view-local cx.notify dirty only the notif
     try expect_equal(a_before + 1, parent.a.renders);
     try expect_equal(b_before, parent.b.renders);
 }
+
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: Node fits in 128 bytes or less" {
+    try expect(elements.NODE_BYTES <= 128);
+}

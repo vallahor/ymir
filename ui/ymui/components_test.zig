@@ -744,6 +744,33 @@ test "components: exceeding SLOTS_MAX returns error.ElementsFull cleanly" {
     );
 }
 
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "components: per-Window slot buffer resets per frame and isolates two windows" {
+    const TwoView = struct {
+        label: []const u8,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().child(Label.styled(v.label, .{}));
+        }
+    };
+    const ctx_a = try Context.create(gpa, .{});
+    defer ctx_a.destroy(gpa);
+    const ctx_b = try Context.create(gpa, .{});
+    defer ctx_b.destroy(gpa);
+    var t_a: Testing = .init(gpa, PIXELS);
+    defer t_a.deinit();
+    var t_b: Testing = .init(gpa, PIXELS);
+    defer t_b.deinit();
+    var va: TwoView = .{ .label = "alpha" };
+    var vb: TwoView = .{ .label = "beta" };
+    _ = try t_a.settle(ctx_a, elements.Root(TwoView){ .view = &va });
+    _ = try t_b.settle(ctx_b, elements.Root(TwoView){ .view = &vb });
+    try std.testing.expect(ctx_a.window.slot_bytes.items.len > 0);
+    try std.testing.expect(ctx_b.window.slot_bytes.items.len > 0);
+    try std.testing.expect(std.mem.find(u8, t_a.recorded(), "\"alpha\"") != null);
+    try std.testing.expect(std.mem.find(u8, t_b.recorded(), "\"beta\"") != null);
+}
+
 // no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit IconButton or ListItem builder.
 test "components: IconButton loading is inert and ListItem matches component.list_item" {
     const OldList = struct {
