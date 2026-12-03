@@ -2005,41 +2005,31 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
     const id = try ctx.make_id(@src(), .none);
     const first: u32 = @intCast(scroll_first(app, ctx, sizes, id, frame.height));
     app.side.first = first;
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "sessions",
-        .direction = .column,
-        .width = .grow,
-        .height = .{ .fixed = frame.height },
-        .clip_x = true,
-        .clip_y = true,
-    });
+    const list = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).tag("sessions")
+        .flex_col().w(.grow).h(.{ .fixed = frame.height }).overflow_hidden());
+    const pixels = ctx.metrics.unit == .pixel;
     var y: f32 = 0;
-    var in_card = false;
+    var card: ?elements.Tree = null;
     const items = app.side.lines();
     for (items[first..], first..) |item, at| {
         if (y >= frame.height) break;
         y += line_height(sizes, item);
-        if (item.card and !in_card) {
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = @intCast(at) },
-                .width = .{ .percent = 1 },
-                .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
-                .fill = side_card_color(ctx),
-                .radius = if (ctx.metrics.unit == .pixel) .card else .round,
-            });
-            in_card = true;
+        if (item.card and card == null) {
+            card = try elements.open(ctx).begin_and_close(ctx, div().key(at).flex_col()
+                .w(.{ .percent = 1 }).px(if (pixels) .sm else .none).bg(side_card_color(ctx))
+                .rounded(if (pixels) .card else .round));
         }
         try draw_line(app, ctx, sizes, item, frame, at);
-        if (in_card and item.card_last) {
+        if (card != null and item.card_last) {
             if (item.line != .project and item.line != .loose) {
                 try kit.Gap.put_h(ctx, @src(), sizes.card_pad);
             }
-            ymui.column_end(ctx);
-            in_card = false;
+            card.?.end(ctx);
+            card = null;
         }
     }
-    if (in_card) ymui.column_end(ctx);
-    ymui.element.box_end(ctx);
+    if (card) |open_card| open_card.end(ctx);
+    list.end(ctx);
 }
 
 /// Dispatch each sidebar line to its renderer (side_item, src/gui/app_sidebar.odin:1220).
