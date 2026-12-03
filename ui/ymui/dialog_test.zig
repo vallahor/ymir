@@ -164,6 +164,8 @@ test "ymui dialog: an outside press dismisses without activating the page" {
     try probe.focus_is("opener");
 }
 
+// no reference test: the reference ymui has no dialog widget:
+//   git ls-tree -r --name-only a0301b53d src/ymui | grep -i dialog finds no file.
 test "ymui dialog: dismiss options are independent and caller close restores focus" {
     var probe: Probe = try .init(cells);
     defer probe.deinit();

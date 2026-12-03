@@ -1,7 +1,7 @@
 const std = @import("std");
 const context = @import("context.zig");
 const element = @import("element.zig");
-const field = @import("field.zig");
+const Field = @import("field.zig");
 const metrics = @import("metrics.zig");
 const renderer = @import("renderer.zig");
 const Testing = @import("testing.zig").Testing;
@@ -17,19 +17,14 @@ const Screen = struct {
     invalid: bool = false,
     disabled: bool = false,
     fired: bool = false,
-    result: field.Field = undefined,
+    result: Field.Opened = undefined,
 
     pub fn run(screen: *Screen, ctx: *Context) Error!void {
-        screen.result = try field.field_begin(ctx, @src(), .{
-            .key = .{ .number = 1 },
-            .tag = "field",
-            .label = "Name",
-            .required = true,
-            .description = "Public name",
-            .error_text = if (screen.invalid) "Enter a name" else "",
-            .disabled = screen.disabled,
-        });
-        defer field.field_end(ctx);
+        screen.result = try Field.new(.{ .number = 1 }).tag("field").label("Name")
+            .required(true).description("Public name")
+            .error_text(if (screen.invalid) "Enter a name" else "")
+            .disabled(screen.disabled).begin(ctx, @src());
+        defer Field.end(ctx);
         // Use a wrapper to check that the label reaches the control itself.
         _ = try element.box_begin(ctx, @src(), .{});
         defer ctx.close();
@@ -102,6 +97,19 @@ fn expect_geometry(frame_metrics: metrics.Metrics) !void {
     };
     try expect(named);
     try expect(announced);
+}
+
+// no reference test: `git grep -n "Field.new" a0301b53d -- src` finds no chained builder.
+test "ymui field: each builder returns a changed copy" {
+    const base = Field.new(.none).label("Name");
+    const checked = base.required(true).error_text("Enter a name").tag("name");
+    try expect(!base.look.required);
+    try expect_string("", base.look.error_text);
+    try expect_string("", base.look.tag);
+    try expect(checked.look.required);
+    try expect_string("Name", checked.look.label);
+    try expect_string("Enter a name", checked.look.error_text);
+    try expect_string("name", checked.look.tag);
 }
 
 test "ymui field: record the required label, control and notes in cells" {

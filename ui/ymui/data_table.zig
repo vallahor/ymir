@@ -1,5 +1,6 @@
 //! A table with caller-owned column widths, sort order, filters and selection.
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const command = @import("command.zig");
 const element = @import("element.zig");
@@ -158,13 +159,13 @@ pub fn data_table_begin(
     errdefer ctx.close();
     const width = try frame.draw_columns(ctx, columns, state, options, height);
     if (options.filter) |filter| {
-        const edited = try input.text_input(ctx, @src(), filter, .{
-            .tag = options.filter_tag,
-            .accessible_label = "Filter rows",
-            .placeholder = "Filter rows",
-            .disabled = options.disabled,
-            .tab_index = options.tab_index,
-        });
+        const edited = try Input.new(.none).value(filter)
+            .tag(options.filter_tag)
+            .label("Filter rows")
+            .placeholder("Filter rows")
+            .disabled(options.disabled)
+            .tab_index(options.tab_index)
+            .show(ctx, @src());
         frame.result.filter_changed = edited.changed;
     }
     const cursor = switch (frame.selection_mode) {

@@ -86,6 +86,20 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
     std.debug.assert(icon != .none);
     const id = try ctx.make_id(src, options.key);
     const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
+    return icon_button_at(ctx, src, id, hit, icon, options);
+}
+
+/// The icon button of `icon_button` for an id and an interaction that the caller made, as the
+/// element `IconButton.plain` does.
+pub fn icon_button_at(
+    ctx: *Context,
+    src: SourceLocation,
+    id: Id,
+    hit: element.Interaction,
+    icon: command.Icon,
+    options: IconButtonOptions,
+) Error!bool {
+    std.debug.assert(icon != .none);
     const states = hit.states(options.on, options.disabled);
     const resolved = try element.resolve_hover(ctx, src, id, .icon, states);
     const side = element.ButtonSize.medium.height(&ctx.metrics);

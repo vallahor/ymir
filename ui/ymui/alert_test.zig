@@ -29,6 +29,8 @@ fn box(ctx: *context.Context, tag: []const u8) metrics.Rect {
     return ctx.box_of(ctx.find_tag(tag).?).?;
 }
 
+// no reference test: the reference ymui has no alert widget:
+//   git ls-tree -r --name-only a0301b53d src/ymui | grep -i alert finds no file.
 test "ymui alert: four tones record their icon, title and description in cells" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -46,6 +48,8 @@ test "ymui alert: four tones record their icon, title and description in cells" 
     }
 }
 
+// no reference test: the reference ymui has no alert widget:
+//   git ls-tree -r --name-only a0301b53d src/ymui | grep -i alert finds no file.
 test "ymui alert: controls record in pixels; absent controls cannot take focus" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -70,6 +74,8 @@ test "ymui alert: controls record in pixels; absent controls cannot take focus" 
     try equal(.none, ctx.focus);
 }
 
+// no reference test: the reference ymui has no alert widget:
+//   git ls-tree -r --name-only a0301b53d src/ymui | grep -i alert finds no file.
 test "ymui alert: action and close fire on click and keyboard unless disabled" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);

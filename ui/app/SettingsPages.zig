@@ -517,13 +517,12 @@ fn trig_field(ctx: *Context, cs: *ClientSettings, i: usize) Error!void {
         .bytes = &cs.trig_buf[i],
         .len = cs.trig_len[i],
     };
-    const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .key = .{ .number = @intCast(i) },
-        .tag = tag,
-        .accessible_label = "Trigger symbol",
-        .width = .{ .fixed = controls.px(ctx, 56, 4) },
-        .height = .{ .fixed = controls.px(ctx, 28, 1) },
-    });
+    const input = try ymui.Input.new(.{ .number = @intCast(i) }).value(&buffer)
+        .tag(tag)
+        .label("Trigger symbol")
+        .width(.{ .fixed = controls.px(ctx, 56, 4) })
+        .height(.{ .fixed = controls.px(ctx, 28, 1) })
+        .show(ctx, @src());
     cs.trig_field_id[i] = input.id;
     cs.trig_len[i] = buffer.len;
     const typed = buffer.text();

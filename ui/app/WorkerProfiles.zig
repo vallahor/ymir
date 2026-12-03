@@ -432,13 +432,13 @@ fn rename_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
         .bytes = &profiles.name_bytes,
         .len = profiles.name_len,
     };
-    const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "worker_profile_name",
-        .accessible_label = "Name",
-        .enter = .submit,
-        .width = .{ .fixed = controls.px(ctx, 240, 24) },
-        .height = .{ .fixed = controls.px(ctx, 28, 1) },
-    });
+    const input = try ymui.Input.new(.none).value(&buffer)
+        .tag("worker_profile_name")
+        .label("Name")
+        .enter(.submit)
+        .width(.{ .fixed = controls.px(ctx, 240, 24) })
+        .height(.{ .fixed = controls.px(ctx, 28, 1) })
+        .show(ctx, @src());
     profiles.name_len = buffer.len;
     profiles.field = input.id;
     if (profiles.focus_name) {
@@ -953,13 +953,13 @@ fn draw_menu(
         .bytes = &profiles.filter_bytes,
         .len = profiles.filter_len,
     };
-    const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "wk_menu_filter",
-        .accessible_label = "Filter",
-        .placeholder = "Filter",
-        .enter = .submit,
-        .height = .{ .fixed = controls.px(ctx, 26, 1) },
-    });
+    const input = try ymui.Input.new(.none).value(&buffer)
+        .tag("wk_menu_filter")
+        .label("Filter")
+        .placeholder("Filter")
+        .enter(.submit)
+        .height(.{ .fixed = controls.px(ctx, 26, 1) })
+        .show(ctx, @src());
     profiles.field = input.id;
     if (profiles.focus_filter) {
         ctx.focus = input.id;

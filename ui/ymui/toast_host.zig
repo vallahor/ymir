@@ -6,7 +6,7 @@ const element = @import("element.zig");
 const ids = @import("id.zig");
 const layer = @import("layer.zig");
 const metrics = @import("metrics.zig");
-const toast_card = @import("toast_card.zig");
+const toast_card = @import("kit/toast_card.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
@@ -413,14 +413,16 @@ fn draw_message(ctx: *Context, entry: *const Entry) Error!void {
             .wrap = .none,
         });
     }
-    try toast_card.message(ctx, @src(), entry.text[0..entry.text_len]);
+    try toast_card.draw_message(ctx, entry.text[0..entry.text_len]);
 }
+
+const Control = union(enum) { close, action: []const u8 };
 
 // The shared card's buttons take focus. Notice controls are pointer-only instead.
 fn control(
     ctx: *Context,
     src: SourceLocation,
-    kind: toast_card.Control,
+    kind: Control,
     disabled: bool,
 ) Error!bool {
     const id = try ctx.make_id(src, .none);

@@ -51,6 +51,28 @@ const Builder = enum {
     themes_matrix,
     files_tree,
     pull_requests,
+    ymir_workers,
+    worker_link,
+    worker_states,
+    worker_limits,
+    worker_role_icons,
+    plan_running,
+    plan_tab,
+    workers_cleanup_resolve,
+    btw_tabs,
+    worker_reference_chips,
+    worker_waiting_status,
+    worker_review_nest,
+    worker_spawn_hierarchy,
+    tabs_order,
+    tabs_scroll,
+    ymir_worker_model,
+    worker_diff_source,
+    worker_shared_diff_source,
+    workers_cleanup_pending,
+    worker_stats,
+    worker_plan_suite,
+    settings_quota_migrate,
 };
 
 const Uses = struct { builder: Builder, scripts: []const []const u8 };
@@ -59,16 +81,16 @@ const Uses = struct { builder: Builder, scripts: []const []const u8 };
 const USES = [_]Uses{
     .{ .builder = .md_mermaid, .scripts = &.{"md_mermaid"} },
     .{ .builder = .sidebar_dots, .scripts = &.{
-        "sidebar_dots",    "a11y_status",        "host_stale", "qa2_bg_events",
-        "qa_agent_exit",   "vis2_worker_result", "vis3_new",   "vis3_sidebar",
-        "reopen_sessions", "settings_leave",
+        "sidebar_dots",    "a11y_status",        "host_stale",      "qa2_bg_events",
+        "qa_agent_exit",   "vis2_worker_result", "vis3_new",        "vis3_sidebar",
+        "reopen_sessions", "settings_leave",     "workers_cleanup",
     } },
     .{ .builder = .worker_menu, .scripts = &.{
         "menu_covers", "dismiss_workers", "sidebar_reason_arrow",
     } },
     .{ .builder = .sidebar_menus, .scripts = &.{
         "sidebar_menus", "a11y_keys_tips",      "a11y_keys_palette", "sidebar_hide",
-        "wave2_menus",   "wave3_end_shortcuts", "tooltip",
+        "wave2_menus",   "wave3_end_shortcuts", "tooltip",           "a11y_keys_menus",
     } },
     .{ .builder = .btw, .scripts = &.{
         "btw",              "btw_mode",              "oracle", "tabs_follow",
@@ -76,7 +98,7 @@ const USES = [_]Uses{
     } },
     .{ .builder = .view_keep, .scripts = &.{ "view_keep", "draft_image_deleted" } },
     .{ .builder = .memory_release, .scripts = &.{"memory_release"} },
-    .{ .builder = .panel_keep, .scripts = &.{"panel_keep"} },
+    .{ .builder = .panel_keep, .scripts = &.{ "panel_keep", "panel_keep_worker" } },
     .{ .builder = .perf_resize, .scripts = &.{"perf_resize"} },
     .{ .builder = .rail_long, .scripts = &.{"rail_long"} },
     .{ .builder = .sidebar_fold_height, .scripts = &.{"sidebar_fold_height"} },
@@ -95,6 +117,46 @@ const USES = [_]Uses{
         "files_chip", "files_inset", "files_tree", "files_view", "wave1_files_btns",
     } },
     .{ .builder = .pull_requests, .scripts = &.{ "pr_list", "pr_list_keys" } },
+    .{ .builder = .ymir_workers, .scripts = &.{"ymir_workers"} },
+    .{ .builder = .worker_link, .scripts = &.{
+        "worker_link", "automatic_notices", "worker_newer_schema",
+    } },
+    .{ .builder = .worker_states, .scripts = &.{"worker_states"} },
+    .{ .builder = .worker_limits, .scripts = &.{"worker_limits"} },
+    .{ .builder = .worker_role_icons, .scripts = &.{"worker_role_icons"} },
+    .{ .builder = .plan_running, .scripts = &.{"plan_running"} },
+    .{ .builder = .plan_tab, .scripts = &.{"plan_tab"} },
+    .{ .builder = .workers_cleanup_resolve, .scripts = &.{
+        "workers_cleanup_resolve", "modal_covers", "wave2_wcu", "workers_cleanup_modal",
+    } },
+    .{ .builder = .btw_tabs, .scripts = &.{ "btw_tabs", "tab_stops", "wave2_quit" } },
+    .{ .builder = .worker_reference_chips, .scripts = &.{
+        "worker_reference_chips", "complete_reference_chip",
+    } },
+    .{ .builder = .worker_waiting_status, .scripts = &.{
+        "worker_waiting_status",   "worker_role_metadata",  "themes_workers",
+        "sidebar_layout_followup", "worker_chrome_cleanup",
+    } },
+    .{ .builder = .worker_review_nest, .scripts = &.{"worker_review_nest"} },
+    .{ .builder = .worker_spawn_hierarchy, .scripts = &.{"worker_spawn_hierarchy"} },
+    .{ .builder = .tabs_order, .scripts = &.{"tabs_order"} },
+    .{ .builder = .tabs_scroll, .scripts = &.{ "tabs_scroll", "tabs_scroll_reverse" } },
+    .{ .builder = .ymir_worker_model, .scripts = &.{"ymir_worker_model"} },
+    .{ .builder = .worker_diff_source, .scripts = &.{
+        "worker_diff_source", "worker_diff_header",
+    } },
+    .{ .builder = .worker_shared_diff_source, .scripts = &.{"worker_shared_diff_source"} },
+    .{ .builder = .workers_cleanup_pending, .scripts = &.{"workers_cleanup_pending"} },
+    .{ .builder = .worker_stats, .scripts = &.{
+        "worker_stats", "worker_repo_counts", "human_agent_cards",
+    } },
+    .{ .builder = .worker_plan_suite, .scripts = &.{
+        "worker_plan_button",     "worker_plan_popup",    "worker_plan_popup_close",
+        "worker_plan_footer",     "worker_plan_history",  "worker_plan_task_page",
+        "worker_own_plan_button", "worker_assigned_plan", "worker_truthful_progress",
+        "microui_planner",        "worker_detail",        "worker_missing_cards",
+    } },
+    .{ .builder = .settings_quota_migrate, .scripts = &.{"settings_quota_migrate"} },
 };
 
 /// The builder of a script, or null when it has no fixture.
@@ -114,6 +176,10 @@ pub fn names(arena: Allocator) error{OutOfMemory}![]const []const u8 {
     std.mem.sort([]const u8, out.items, {}, common.less);
     return out.items;
 }
+
+/// The `created` times of the worker sessions in the fixtures.
+const AT_NOV_02 = "2026-11-02T10:00:00.000Z";
+const AT_NOV_04 = "2026-11-04T10:00:00.000Z";
 
 /// One session of the host: its wire lines and its counters.
 const Session = struct {
@@ -135,6 +201,104 @@ const Session = struct {
 
 const File = struct { name: []const u8, text: []const u8 };
 
+/// Wire `Usage` (`server/src/wire/protocol.zig`).
+const HostUsage = struct {
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    cost: f64 = 0,
+};
+
+/// Wire `WorkerPlanSummary` (`server/src/wire/protocol.zig:517`).
+const HostWorkerPlanSummary = struct {
+    id: i64,
+    title: []const u8 = "",
+    state: []const u8 = "",
+    step_title: []const u8 = "",
+    step_state: []const u8 = "",
+    steps_total: i64 = 0,
+    steps_done: i64 = 0,
+};
+
+/// Wire `WorkerInfo` (`server/src/wire/protocol.zig:531`).
+const HostWorker = struct {
+    session: []const u8,
+    state: []const u8,
+    plan: ?i64 = null,
+    step: ?i64 = null,
+    model: []const u8 = "",
+    usage: ?HostUsage = null,
+    name: []const u8 = "",
+    task: []const u8 = "",
+    agent: []const u8 = "",
+    role: []const u8 = "",
+    phase: []const u8 = "",
+    reason: []const u8 = "",
+    activity: []const u8 = "",
+    needs_you: bool = false,
+    paused: bool = false,
+    held_by: []const u8 = "",
+    held_reason: []const u8 = "",
+    diff_add: i64 = 0,
+    diff_del: i64 = 0,
+    diff_files: i64 = 0,
+    diff_ready: bool = false,
+    parent_id: []const u8 = "",
+    of: []const u8 = "",
+    depth: i64 = 0,
+    started_ms: i64 = 0,
+    ended_ms: i64 = 0,
+    worktree: []const u8 = "",
+    base: []const u8 = "",
+    result: []const u8 = "",
+    @"error": []const u8 = "",
+    plan_summary: ?HostWorkerPlanSummary = null,
+};
+
+const HostSessionWorkers = struct {
+    session: []const u8,
+    workers: std.ArrayList(HostWorker) = .empty,
+};
+
+const HostPlanStep = struct {
+    step: i64,
+    title: []const u8,
+    state: []const u8 = "todo",
+    worker: ?[]const u8 = null,
+};
+
+const HostPlan = struct {
+    id: i64,
+    title: []const u8,
+    state: []const u8 = "open",
+    steps: []const HostPlanStep = &.{},
+};
+
+const HostWorkerSession = struct {
+    session: []const u8,
+    title: []const u8 = "",
+    display_title: []const u8 = "",
+    display_description: []const u8 = "",
+    lines: []const []const u8 = &.{},
+    missing: bool = false,
+};
+
+const HostWorkerDiff = struct {
+    worker: []const u8,
+    diff: []const u8 = "",
+    worktree: ?[]const u8 = null,
+    base: ?[]const u8 = null,
+    shared: bool = false,
+    removed: bool = false,
+};
+
+const HostCleanupItem = struct {
+    run_id: []const u8,
+    path: []const u8,
+    branch: []const u8 = "",
+};
+
 /// One build: its folder, its sessions and the app's arguments. The caller sets the fields
 /// before `home`; `build` sets the rest. On error.Failed, `message` says why.
 pub const Fixture = struct {
@@ -150,6 +314,11 @@ pub const Fixture = struct {
     home: []const u8 = "",
     tmp: []const u8 = "",
     sessions: std.ArrayList(Session) = .empty,
+    workers_list: std.ArrayList(HostSessionWorkers) = .empty,
+    plans: std.ArrayList(HostPlan) = .empty,
+    worker_sessions: std.ArrayList(HostWorkerSession) = .empty,
+    worker_diffs: std.ArrayList(HostWorkerDiff) = .empty,
+    cleanup_plan: std.ArrayList(HostCleanupItem) = .empty,
     args: std.ArrayList([]const u8) = .empty,
     message: []const u8 = "",
 
@@ -375,14 +544,25 @@ pub const Fixture = struct {
         created: []const u8,
         words: []const []const u8,
     ) Error!void {
-        const a = fx.arena;
         if (fx.sessions.items.len >= SESSIONS_MAX) {
             return fx.die("more than {d} sessions", .{SESSIONS_MAX});
         }
+        const s = try fx.build_session(id, created, words, @intCast(fx.sessions.items.len));
+        try fx.sessions.append(fx.arena, s);
+    }
+
+    fn build_session(
+        fx: *Fixture,
+        id: []const u8,
+        created: []const u8,
+        words: []const []const u8,
+        order: u32,
+    ) Error!Session {
+        const a = fx.arena;
         var s: Session = .{
             .id = id,
             .created = try fx.ms_of(created),
-            .order = @intCast(fx.sessions.items.len),
+            .order = order,
         };
         var first: ?[]const u8 = null;
         var titled = false;
@@ -442,7 +622,232 @@ pub const Fixture = struct {
                 try fx.event(&s, "session.updated", null, null, false, try title_data(a, title));
             }
         }
-        try fx.sessions.append(a, s);
+        return s;
+    }
+
+    fn add_worker(fx: *Fixture, root_session: []const u8, worker: HostWorker) Error!void {
+        for (fx.workers_list.items) |*entry| {
+            if (std.mem.eql(u8, entry.session, root_session)) {
+                try entry.workers.append(fx.arena, worker);
+                return;
+            }
+        }
+        var entry: HostSessionWorkers = .{ .session = root_session };
+        try entry.workers.append(fx.arena, worker);
+        try fx.workers_list.append(fx.arena, entry);
+    }
+
+    const HostRecordedPatch = struct {
+        tool: []const u8,
+        path: []const u8,
+        patch: []const u8,
+    };
+
+    fn add_worker_session(
+        fx: *Fixture,
+        id: []const u8,
+        title: []const u8,
+        display_title: []const u8,
+        display_description: []const u8,
+        created: []const u8,
+        words: []const []const u8,
+    ) Error!void {
+        try fx.add_worker_session_with_patches(
+            id,
+            title,
+            display_title,
+            display_description,
+            created,
+            words,
+            &.{},
+        );
+    }
+
+    fn add_worker_session_with_patches(
+        fx: *Fixture,
+        id: []const u8,
+        title: []const u8,
+        display_title: []const u8,
+        display_description: []const u8,
+        created: []const u8,
+        words: []const []const u8,
+        patches: []const HostRecordedPatch,
+    ) Error!void {
+        var s = try fx.build_session(id, created, words, 0);
+        for (patches) |p| {
+            var data: std.ArrayList(u8) = .empty;
+            try data.appendSlice(fx.arena, "{\"tool\":");
+            try write_string(fx.arena, &data, p.tool);
+            try data.appendSlice(fx.arena, ",\"args\":{\"path\":");
+            try write_string(fx.arena, &data, p.path);
+            try data.appendSlice(fx.arena, "},\"result\":{\"patch\":");
+            try write_string(fx.arena, &data, p.patch);
+            try data.appendSlice(fx.arena, "}}");
+            try fx.item(&s, "tool_call", "completed", data.items);
+        }
+        try fx.worker_sessions.append(fx.arena, .{
+            .session = id,
+            .title = title,
+            .display_title = display_title,
+            .display_description = display_description,
+            .lines = s.lines.items,
+        });
+    }
+
+    fn add_worker_display(
+        fx: *Fixture,
+        id: []const u8,
+        title: []const u8,
+        display_title: []const u8,
+        display_description: []const u8,
+    ) Error!void {
+        try fx.worker_sessions.append(fx.arena, .{
+            .session = id,
+            .title = title,
+            .display_title = display_title,
+            .display_description = display_description,
+            .missing = true,
+        });
+    }
+
+    fn add_plan(fx: *Fixture, plan: HostPlan) Error!void {
+        var copy = plan;
+        copy.steps = try fx.arena.dupe(HostPlanStep, plan.steps);
+        try fx.plans.append(fx.arena, copy);
+    }
+
+    fn add_worker_diff(fx: *Fixture, diff: HostWorkerDiff) Error!void {
+        try fx.worker_diffs.append(fx.arena, diff);
+    }
+
+    fn add_cleanup_item(fx: *Fixture, item_spec: HostCleanupItem) Error!void {
+        try fx.cleanup_plan.append(fx.arena, item_spec);
+    }
+
+    fn write_host_json(fx: *Fixture) Error!void {
+        if (fx.workers_list.items.len == 0 and fx.plans.items.len == 0 and
+            fx.worker_sessions.items.len == 0 and fx.worker_diffs.items.len == 0 and
+            fx.cleanup_plan.items.len == 0) return;
+        const a = fx.arena;
+        var out: std.ArrayList(u8) = .empty;
+        try out.append(a, '{');
+        var first_top = true;
+
+        if (fx.workers_list.items.len > 0) {
+            first_top = false;
+            try out.appendSlice(a, "\"workers_list\":[");
+            for (fx.workers_list.items, 0..) |sw, i| {
+                if (i > 0) try out.append(a, ',');
+                try out.appendSlice(a, "{\"session\":");
+                try write_string(a, &out, sw.session);
+                try out.appendSlice(a, ",\"workers\":[");
+                for (sw.workers.items, 0..) |w, j| {
+                    if (j > 0) try out.append(a, ',');
+                    try out.print(
+                        a,
+                        "{f}",
+                        .{std.json.fmt(w, .{ .emit_null_optional_fields = false })},
+                    );
+                }
+                try out.appendSlice(a, "]}");
+            }
+            try out.append(a, ']');
+        }
+
+        if (fx.plans.items.len > 0) {
+            if (!first_top) try out.append(a, ',');
+            first_top = false;
+            try out.appendSlice(a, "\"plan_read\":{\"plans\":[");
+            for (fx.plans.items, 0..) |plan, i| {
+                if (i > 0) try out.append(a, ',');
+                try out.print(
+                    a,
+                    "{f}",
+                    .{std.json.fmt(plan, .{ .emit_null_optional_fields = false })},
+                );
+            }
+            try out.appendSlice(a, "]}");
+        }
+
+        if (fx.worker_sessions.items.len > 0) {
+            if (!first_top) try out.append(a, ',');
+            first_top = false;
+            try out.appendSlice(a, "\"worker_sessions\":[");
+            for (fx.worker_sessions.items, 0..) |ws, i| {
+                if (i > 0) try out.append(a, ',');
+                try out.appendSlice(a, "{\"session\":");
+                try write_string(a, &out, ws.session);
+                if (ws.title.len > 0) {
+                    try out.appendSlice(a, ",\"title\":");
+                    try write_string(a, &out, ws.title);
+                }
+                if (ws.display_title.len > 0 or ws.display_description.len > 0) {
+                    try out.appendSlice(a, ",\"settings\":[{\"key\":\"x-ymir/state\",\"value\":{");
+                    var has_field = false;
+                    if (ws.display_title.len > 0) {
+                        try out.appendSlice(a, "\"display_title\":");
+                        try write_string(a, &out, ws.display_title);
+                        has_field = true;
+                    }
+                    if (ws.display_description.len > 0) {
+                        if (has_field) try out.append(a, ',');
+                        try out.appendSlice(a, "\"display_description\":");
+                        try write_string(a, &out, ws.display_description);
+                    }
+                    try out.appendSlice(a, "}}]");
+                }
+                if (ws.lines.len > 0) {
+                    try out.appendSlice(a, ",\"lines\":[");
+                    for (ws.lines, 0..) |line, j| {
+                        if (j > 0) try out.append(a, ',');
+                        try write_string(a, &out, line);
+                    }
+                    try out.append(a, ']');
+                }
+                if (ws.missing) try out.appendSlice(a, ",\"missing\":true");
+                try out.append(a, '}');
+            }
+            try out.append(a, ']');
+        }
+
+        if (fx.worker_diffs.items.len > 0) {
+            if (!first_top) try out.append(a, ',');
+            first_top = false;
+            try out.appendSlice(a, "\"worker_diffs\":[");
+            for (fx.worker_diffs.items, 0..) |wd, i| {
+                if (i > 0) try out.append(a, ',');
+                try out.appendSlice(a, "{\"worker\":");
+                try write_string(a, &out, wd.worker);
+                try out.appendSlice(a, ",\"result\":{\"diff\":");
+                try write_string(a, &out, wd.diff);
+                if (wd.worktree) |wt| {
+                    try out.appendSlice(a, ",\"worktree\":");
+                    try write_string(a, &out, wt);
+                }
+                if (wd.base) |b| {
+                    try out.appendSlice(a, ",\"base\":");
+                    try write_string(a, &out, b);
+                }
+                if (wd.shared) try out.appendSlice(a, ",\"shared\":true");
+                if (wd.removed) try out.appendSlice(a, ",\"removed\":true");
+                try out.appendSlice(a, "}}");
+            }
+            try out.append(a, ']');
+        }
+
+        if (fx.cleanup_plan.items.len > 0) {
+            if (!first_top) try out.append(a, ',');
+            first_top = false;
+            try out.appendSlice(a, "\"cleanup_plan\":[");
+            for (fx.cleanup_plan.items, 0..) |item_spec, i| {
+                if (i > 0) try out.append(a, ',');
+                try out.print(a, "{f}", .{std.json.fmt(item_spec, .{})});
+            }
+            try out.append(a, ']');
+        }
+
+        try out.appendSlice(a, "}\n");
+        try fx.write("host.json", out.items);
     }
 
     /// Unix ms of an ISO time (2026-01-01T10:00:00.000Z) or of a number of ms.
@@ -632,6 +1037,7 @@ pub fn build(fx: *Fixture, script: []const u8) Error![]const []const u8 {
         }
     }
     try fx.write_full(try fx.join(&.{ fx.base, "fixture.jsonl" }), text.items);
+    try fx.write_host_json();
     return fx.args.items;
 }
 
@@ -1034,6 +1440,940 @@ const builders = struct {
         });
         if (diff.len == 0) return fx.die("git diff HEAD is empty", .{});
         try fx.write("changes.patch", diff);
+    }
+
+    fn ymir_workers(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("main", "2026-11-02T09:00:00.000Z", &.{});
+        try fx.set_args(&.{ "--session", "main" });
+        try fx.add_worker("main", .{
+            .session = "yw_1",
+            .state = "running",
+            .agent = "researcher",
+            .role = "worker",
+            .parent_id = "sup:main",
+            .depth = 0,
+            .task = "Private execution instructions for yw_1",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_3",
+            .state = "running",
+            .agent = "worker",
+            .role = "worker",
+            .parent_id = "yw_1",
+            .depth = 1,
+            .task = "Private execution instructions for yw_3",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_4",
+            .state = "queued",
+            .agent = "researcher",
+            .role = "worker",
+            .parent_id = "sup:main",
+            .depth = 0,
+            .task = "Private queued instructions",
+        });
+        try fx.add_worker_session("yw_1", "", "Survey the harness", "", AT_NOV_02, &.{
+            "user",  "Survey the harness of agent",
+            "agent", "Found 22 features so far",
+        });
+        try fx.add_worker_display("yw_3", "", "Child of the survey", "");
+        try fx.add_worker_display("yw_4", "", "Waiting in line", "");
+    }
+
+    fn worker_link(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("main", "2026-11-02T09:00:00.000Z", &.{ "title", "Main work" });
+        try fx.set_args(&.{ "--session", "main" });
+        try fx.add_worker("main", .{
+            .session = "yw_0123456789abcdef",
+            .state = "running",
+            .name = "lexer",
+            .agent = "worker",
+            .role = "worker",
+            .parent_id = "sup:main",
+            .task = "Private execution instructions for yw_0123456789abcdef",
+        });
+        try fx.add_worker_session(
+            "yw_0123456789abcdef",
+            "lexer",
+            "Write the lexer",
+            "",
+            "2026-11-02T10:00:00.000Z",
+            &.{
+                "user",  "Write the lexer",
+                "agent", "Tokens done, keywords next",
+            },
+        );
+    }
+
+    fn worker_states(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("main", "2026-11-02T09:00:00.000Z", &.{ "user", "Split the work" });
+        try fx.set_args(&.{ "--session", "main" });
+        try fx.add_worker("main", .{
+            .session = "yw_7",
+            .state = "done",
+            .plan = 7,
+            .step = 1,
+            .agent = "worker",
+            .phase = "done",
+            .reason = "no_report",
+            .parent_id = "sup:main",
+            .result = "Wrote the parser",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_8",
+            .state = "failed",
+            .agent = "worker",
+            .phase = "failed",
+            .reason = "provider",
+            .parent_id = "sup:main",
+            .@"error" = "credential validation failed",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_9",
+            .state = "done",
+            .agent = "worker",
+            .phase = "done",
+            .parent_id = "sup:main",
+            .result = "Answered the question",
+        });
+        try fx.add_worker_display("yw_7", "", "Step without report", "");
+        try fx.add_worker_display("yw_8", "", "Provider refused", "");
+        try fx.add_worker_display("yw_9", "", "Plain answer", "");
+    }
+
+    fn worker_limits(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("main", "2026-11-02T09:00:00.000Z", &.{});
+        try fx.set_args(&.{ "--session", "main" });
+        try fx.add_worker("main", .{
+            .session = "yw_s",
+            .state = "queued",
+            .agent = "worker",
+            .held_by = "session",
+            .held_reason = "at most 2 workers of this session run at once",
+            .parent_id = "sup:main",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_g",
+            .state = "queued",
+            .agent = "worker",
+            .held_by = "global",
+            .held_reason = "at most 3 workers run at once",
+            .parent_id = "sup:main",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_o",
+            .state = "queued",
+            .agent = "worker",
+            .parent_id = "sup:main",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_p",
+            .state = "queued",
+            .agent = "worker",
+            .held_by = "session",
+            .held_reason = "at most 2 workers of this session run at once, and the 4 extra " ++
+                "slots for priority work are taken too",
+            .parent_id = "sup:main",
+        });
+        try fx.add_worker_display("yw_s", "", "Held by the session", "");
+        try fx.add_worker_display("yw_g", "", "Held by everyone", "");
+        try fx.add_worker_display("yw_o", "", "Held long ago", "");
+        try fx.add_worker_display("yw_p", "", "Held with priority", "");
+    }
+
+    fn worker_role_icons(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("icons", "2026-11-04T09:00:00.000Z", &.{ "user", "Compare role icons" });
+        try fx.set_args(&.{ "--session", "icons" });
+        try fx.add_worker("icons", .{
+            .session = "icon-supervisor",
+            .state = "running",
+            .agent = "supervisor",
+            .role = "supervisor",
+            .parent_id = "sup:icons",
+        });
+        try fx.add_worker("icons", .{
+            .session = "icon-worker",
+            .state = "running",
+            .agent = "worker",
+            .role = "worker",
+            .parent_id = "sup:icons",
+        });
+        try fx.add_worker_session("icon-supervisor", "", "Role supervisor", "", AT_NOV_04, &.{
+            "user", "Compare role icons",
+        });
+        try fx.add_worker_session("icon-worker", "", "Role worker", "", AT_NOV_04, &.{
+            "user", "Compare role icons",
+        });
+    }
+
+    fn plan_running(fx: *Fixture, _: []const u8) Error!void {
+        try fx.add_plan(.{
+            .id = 1,
+            .title = "Port the parser",
+            .state = "open",
+            .steps = &.{
+                .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
+                .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = "yw_7" },
+            },
+        });
+    }
+
+    fn plan_tab(fx: *Fixture, _: []const u8) Error!void {
+        try fx.add_plan(.{
+            .id = 1,
+            .title = "Port the parser",
+            .state = "open",
+            .steps = &.{
+                .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
+                .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = "yw_7" },
+                .{ .step = 3, .title = "Wire it in", .state = "todo" },
+            },
+        });
+        try fx.add_plan(.{
+            .id = 2,
+            .title = "Old cleanup",
+            .state = "done",
+            .steps = &.{
+                .{ .step = 1, .title = "Remove old files", .state = "done", .worker = "main" },
+            },
+        });
+    }
+
+    fn workers_cleanup_resolve(fx: *Fixture, script: []const u8) Error!void {
+        const launch = try fx.join(&.{ fx.base, "launch" });
+        const wt3 = try fx.join(&.{ fx.base, "launch-yr3" });
+        try fx.session("lll", "2026-01-01T10:00:00.000Z", &.{ "user", "split the cleanup" });
+        try fx.write(
+            "state.json",
+            try fx.arena.print(
+                "{{\"version\":1,\"projects\":[{f}]}}\n",
+                .{std.json.fmt(launch, .{})},
+            ),
+        );
+        const modal = std.mem.eql(u8, script, "modal_covers");
+        try fx.add_worker("lll", .{
+            .session = "yr_3",
+            .state = "done",
+            .agent = "worker",
+            .phase = "cleanup_waiting",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = try fx.arena.print("- {s} (branch b3) has uncommitted changes", .{wt3}),
+            .parent_id = "sup:lll",
+            .worktree = wt3,
+            .base = "main",
+        });
+        try fx.add_worker("lll", .{
+            .session = "yr_2",
+            .state = "done",
+            .agent = "worker",
+            .phase = "cleanup_waiting",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = "- /nowhere/yr-2 has uncommitted changes",
+            .parent_id = "sup:lll",
+            .base = "main",
+        });
+        try fx.add_worker("lll", .{
+            .session = "yr_1",
+            .state = "done",
+            .agent = "worker",
+            .phase = "cleanup_waiting",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = "- /nowhere/yr-1 (branch b1) has uncommitted changes\n- and a " ++
+                "second line of why",
+            .parent_id = "sup:lll",
+            .base = "main",
+        });
+        if (!modal) {
+            try fx.add_worker_display("yr_1", "", "worker: Tune the parser", "");
+            try fx.add_worker_display("yr_2", "", "worker: Fuzz the lexer", "");
+            try fx.add_worker_display("yr_3", "", "worker: Drop the cache", "");
+        }
+        try fx.add_cleanup_item(.{ .run_id = "yr_1", .path = "/nowhere/yr-1", .branch = "b1" });
+        try fx.add_cleanup_item(.{ .run_id = "yr_2", .path = "/nowhere/yr-2", .branch = "" });
+        try fx.add_cleanup_item(.{ .run_id = "yr_3", .path = wt3, .branch = "b3" });
+    }
+
+    fn btw_tabs(fx: *Fixture, _: []const u8) Error!void {
+        try builders.btw(fx, "btw");
+        try fx.add_worker("main", .{
+            .session = "yw_1",
+            .state = "running",
+            .agent = "worker",
+            .parent_id = "sup:main",
+            .task = "Private execution instructions for yw_1",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_2",
+            .state = "running",
+            .agent = "worker",
+            .parent_id = "sup:main",
+            .task = "Private execution instructions for yw_2",
+        });
+        try fx.add_worker_display("yw_1", "", "Alpha task", "");
+        try fx.add_worker_display("yw_2", "", "Beta task", "");
+    }
+
+    fn worker_reference_chips(fx: *Fixture, _: []const u8) Error!void {
+        try builders.worker_link(fx, "worker_link");
+        try fx.add_worker("main", .{
+            .session = "yw_da91e6f9c88e15b4",
+            .state = "running",
+            .name = "typed-runtime-implementation",
+            .agent = "worker",
+            .role = "supervisor",
+            .parent_id = "sup:main",
+            .task = "Private execution instructions for yw_da91e6f9c88e15b4",
+        });
+        try fx.add_worker_session(
+            "yw_da91e6f9c88e15b4",
+            "typed-runtime-implementation",
+            "Worker reference target",
+            "",
+            "2026-11-02T10:00:00.000Z",
+            &.{
+                "user",  "Worker reference target",
+                "agent", "Stable worker click reached the intended transcript",
+            },
+        );
+    }
+
+    fn worker_waiting_status(fx: *Fixture, script: []const u8) Error!void {
+        try fx.session("waiting_root", "2026-11-06T09:00:00.000Z", &.{
+            "user", "Check worker status presentation",
+        });
+        try fx.set_args(&.{ "--session", "waiting_root" });
+        const is_role = std.mem.eql(u8, script, "worker_role_metadata") or
+            std.mem.eql(u8, script, "themes_workers");
+        const is_followup = std.mem.eql(u8, script, "sidebar_layout_followup") or
+            std.mem.eql(u8, script, "worker_chrome_cleanup");
+        try fx.add_worker("waiting_root", .{
+            .session = "waiting",
+            .state = "done",
+            .name = if (is_followup) "card-diff-finite" else "",
+            .agent = "worker",
+            .role = if (is_role) "supervisor" else "worker",
+            .phase = "cleanup_waiting",
+            .plan = 1,
+            .step = if (is_followup) 3 else null,
+            .diff_add = 12,
+            .diff_del = 3,
+            .diff_files = 1,
+            .diff_ready = true,
+            .parent_id = "sup:waiting_root",
+            .result = if (is_followup) "awaiting cleanup" else "",
+        });
+        try fx.add_worker("waiting_root", .{
+            .session = "running",
+            .state = "sleeping",
+            .agent = "worker",
+            .role = "worker",
+            .parent_id = "sup:waiting_root",
+        });
+        if (is_followup) {
+            try fx.add_worker("waiting_root", .{
+                .session = "failed",
+                .state = "done",
+                .agent = "worker",
+                .role = "worker",
+                .phase = "cleanup_waiting",
+                .plan = 1,
+                .diff_add = 12,
+                .diff_del = 3,
+                .diff_files = 1,
+                .diff_ready = true,
+                .parent_id = "sup:waiting_root",
+            });
+            try fx.add_worker("waiting_root", .{
+                .session = "legacy-own",
+                .state = "done",
+                .name = "automatic-lesson-retrieval",
+                .agent = "worker",
+                .role = "worker",
+                .phase = "cleanup_waiting",
+                .plan = 1,
+                .diff_add = 12,
+                .diff_del = 3,
+                .diff_files = 1,
+                .diff_ready = true,
+                .parent_id = "sup:waiting_root",
+            });
+            try fx.add_worker_display("waiting", "card-diff-finite", "worker: Waiting fixture", "");
+            try fx.add_worker_display("running", "", "worker: Running fixture", "");
+            try fx.add_worker_display("failed", "", "Preserve saved entries", "Keep entries safe.");
+            try fx.add_worker_display("legacy-own", "automatic-lesson-retrieval", "worker: " ++
+                "Waiting fixture", "");
+        } else {
+            try fx.add_worker("waiting_root", .{
+                .session = "failed",
+                .state = "failed",
+                .agent = "worker",
+                .role = "worker",
+                .parent_id = "sup:waiting_root",
+                .@"error" = "Failed fixture",
+            });
+            try fx.add_worker_display("waiting", "", "worker: Waiting fixture", "");
+            try fx.add_worker_display("running", "", "worker: Running fixture", "");
+            try fx.add_worker_display("failed", "", "worker: Failed fixture", "");
+        }
+        try fx.add_plan(.{
+            .id = 1,
+            .title = "Finished plan",
+            .state = "done",
+            .steps = &.{
+                .{ .step = 1, .title = "Read", .state = "done" },
+                .{ .step = 2, .title = "Change", .state = "done" },
+                .{ .step = 3, .title = "Check", .state = "done" },
+            },
+        });
+    }
+
+    fn worker_review_nest(fx: *Fixture, _: []const u8) Error!void {
+        try builders.sidebar_dots(fx, "sidebar_dots");
+        // Top-level rows newest-first (other, then doorbell), reviews oldest-first under doorbell.
+        // The host resolves "doorbell-rereview" to target "yw_d".
+        try fx.add_worker("aaa", .{
+            .session = "yw_o",
+            .state = "running",
+            .name = "other",
+            .agent = "worker",
+            .parent_id = "sup:aaa",
+            .started_ms = 2000,
+        });
+        try fx.add_worker("aaa", .{
+            .session = "yw_d",
+            .state = "running",
+            .name = "doorbell",
+            .agent = "worker",
+            .parent_id = "sup:aaa",
+            .started_ms = 1000,
+        });
+        try fx.add_worker("aaa", .{
+            .session = "yw_r",
+            .state = "running",
+            .name = "doorbell-review",
+            .of = "yw_d",
+            .agent = "worker",
+            .parent_id = "sup:aaa",
+            .started_ms = 3000,
+        });
+        try fx.add_worker("aaa", .{
+            .session = "yw_rr",
+            .state = "running",
+            .name = "doorbell-rereview",
+            .of = "yw_d",
+            .agent = "worker",
+            .parent_id = "sup:aaa",
+            .started_ms = 4000,
+        });
+        try fx.add_worker_display("yw_d", "doorbell", "Build the doorbell", "");
+        try fx.add_worker_display("yw_o", "other", "Another job", "");
+        try fx.add_worker_display("yw_r", "doorbell-review", "Review the doorbell", "");
+        try fx.add_worker_display("yw_rr", "doorbell-rereview", "Look again at the doorbell", "");
+    }
+
+    fn worker_spawn_hierarchy(fx: *Fixture, _: []const u8) Error!void {
+        try builders.worker_review_nest(fx, "worker_review_nest");
+        try fx.add_worker("aaa", .{
+            .session = "yw_child",
+            .state = "running",
+            .name = "child",
+            .agent = "worker",
+            .parent_id = "yw_d",
+            .depth = 1,
+            .started_ms = 5000,
+        });
+        try fx.add_worker("aaa", .{
+            .session = "yw_grand",
+            .state = "running",
+            .name = "leaf",
+            .agent = "worker",
+            .parent_id = "yw_child",
+            .depth = 2,
+            .started_ms = 6000,
+        });
+        try fx.add_worker("aaa", .{
+            .session = "yw_child_review",
+            .state = "running",
+            .name = "check",
+            .of = "yw_child",
+            .agent = "worker",
+            .parent_id = "yw_d",
+            .depth = 2,
+            .started_ms = 7000,
+        });
+        try fx.add_worker_display("yw_child", "child", "Child job", "");
+        try fx.add_worker_display("yw_grand", "leaf", "Leaf job", "");
+        try fx.add_worker_display("yw_child_review", "check", "Check job", "");
+    }
+
+    fn tabs_order(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("icons", "2026-11-04T09:00:00.000Z", &.{ "user", "Compare role icons" });
+        try fx.set_args(&.{ "--session", "icons" });
+        const specs = [_][2][]const u8{
+            .{ "ui_alpha", "Alpha task that runs long" },
+            .{ "ui_bravo", "Bravo task that runs long" },
+            .{ "ui_charlie", "Charlie task that runs long" },
+            .{ "ui_delta", "Delta task that runs long" },
+        };
+        for (specs, 1..) |spec, pos| {
+            try fx.add_worker("icons", .{
+                .session = spec[0],
+                .state = "running",
+                .name = spec[0],
+                .agent = "reviewer",
+                .role = "reviewer",
+                .parent_id = "sup:icons",
+                .started_ms = @intCast(pos),
+            });
+            try fx.add_worker_display(spec[0], spec[0], spec[1], "");
+        }
+    }
+
+    fn tabs_scroll(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("icons", "2026-11-04T09:00:00.000Z", &.{ "user", "Compare role icons" });
+        try fx.set_args(&.{ "--session", "icons" });
+        for (1..8) |n| {
+            const id = try fx.arena.print("del_{d}", .{n});
+            const title = try fx.arena.print("Task number {d} for the strip", .{n});
+            try fx.add_worker("icons", .{
+                .session = id,
+                .state = "running",
+                .name = id,
+                .agent = "reviewer",
+                .role = "reviewer",
+                .parent_id = "sup:icons",
+                .started_ms = @intCast(n),
+            });
+            try fx.add_worker_display(id, id, title, "");
+        }
+    }
+
+    fn ymir_worker_model(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("main", "2026-11-02T09:00:00.000Z", &.{});
+        try fx.set_args(&.{ "--session", "main" });
+        try fx.add_worker("main", .{
+            .session = "yw_1",
+            .state = "sleeping",
+            .agent = "worker",
+            .model = "openai/gpt-5:xhigh",
+            .paused = true,
+            .parent_id = "sup:main",
+        });
+        try fx.add_worker_display("yw_1", "", "Tune the model", "");
+    }
+
+    fn worker_diff_source(fx: *Fixture, script: []const u8) Error!void {
+        try builders.ymir_workers(fx, "ymir_workers");
+        const wt = if (std.mem.eql(u8, script, "worker_diff_header"))
+            "/Users/someuser/projects/odin/ymir-wt/yw_911f8c8d9163ce77"
+        else
+            try fx.join(&.{ fx.base, "tree" });
+        const patch =
+            "diff --git a/worker-only.txt b/worker-only.txt\n" ++
+            "--- a/worker-only.txt\n" ++
+            "+++ b/worker-only.txt\n" ++
+            "@@ -1 +1,2 @@\n" ++
+            " base\n" ++
+            "+worker edit\n";
+        try fx.add_worker_diff(.{
+            .worker = "yw_1",
+            .diff = patch,
+            .worktree = wt,
+            .base = "main",
+        });
+    }
+
+    fn worker_shared_diff_source(fx: *Fixture, _: []const u8) Error!void {
+        const wt = try fx.join(&.{ fx.base, "tree" });
+        try fx.session("main", "2026-01-01T10:00:00.000Z", &.{
+            "user",  "Shared fixture Main",
+            "agent", "Shared fixture ready",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_1",
+            .state = "running",
+            .agent = "researcher",
+            .parent_id = "sup:main",
+            .worktree = wt,
+            .base = "main",
+        });
+        try fx.add_worker("main", .{
+            .session = "yw_3",
+            .state = "running",
+            .agent = "worker",
+            .parent_id = "yw_1",
+            .depth = 1,
+            .worktree = wt,
+            .base = "main",
+        });
+        try fx.add_worker_session("yw_1", "", "Survey the harness", "", AT_NOV_02, &.{
+            "user",  "Survey the harness of agent",
+            "agent", "Found 22 features so far",
+        });
+        try fx.add_worker_session("yw_3", "", "Child of the survey", "", AT_NOV_02, &.{
+            "user",  "Survey the harness of agent",
+            "agent", "Found 22 features so far",
+        });
+        const patch =
+            "diff --git a/worker-only.txt b/worker-only.txt\n" ++
+            "--- a/worker-only.txt\n" ++
+            "+++ b/worker-only.txt\n" ++
+            "@@ -1 +1,2 @@\n" ++
+            " base\n" ++
+            "+worker edit\n";
+        try fx.add_worker_diff(
+            .{ .worker = "yw_1", .diff = patch, .worktree = wt, .base = "main" },
+        );
+        try fx.add_worker_diff(
+            .{ .worker = "yw_3", .diff = patch, .worktree = wt, .base = "main", .shared = true },
+        );
+    }
+
+    fn workers_cleanup_pending(fx: *Fixture, _: []const u8) Error!void {
+        try builders.workers_cleanup_resolve(fx, "workers_cleanup_resolve");
+        try fx.session("mmm", "2025-12-31T10:00:00.000Z", &.{ "user", "bring it back" });
+        const pending_ids = [_][2][]const u8{
+            .{ "pending_review", "done" },
+            .{ "reviewer", "sleeping" },
+            .{ "pending_running", "running" },
+            .{ "pending_child", "done" },
+            .{ "child", "queued" },
+            .{ "pending_parent", "done" },
+            .{ "active_parent", "sleeping" },
+        };
+        for (pending_ids) |spec| {
+            try fx.add_worker("lll", .{
+                .session = spec[0],
+                .state = spec[1],
+                .agent = "worker",
+                .parent_id = if (std.mem.eql(u8, spec[0], "child"))
+                    "pending_child"
+                else if (std.mem.eql(u8, spec[0], "pending_parent"))
+                    "active_parent"
+                else
+                    "sup:lll",
+                .of = if (std.mem.eql(u8, spec[0], "reviewer")) "pending_review" else "",
+            });
+            try fx.add_worker_display(spec[0], "", spec[0], "");
+        }
+        try fx.add_worker("mmm", .{
+            .session = "pending_bring",
+            .state = "done",
+            .agent = "worker",
+            .phase = "cleanup_waiting",
+            .parent_id = "sup:mmm",
+        });
+        try fx.add_worker_display("pending_bring", "", "pending_bring", "");
+    }
+
+    fn worker_stats(fx: *Fixture, script: []const u8) Error!void {
+        try fx.session("ppp", "2026-11-04T09:00:00.000Z", &.{ "user", "Supervise the stats" });
+        try fx.set_args(&.{ "--session", "ppp" });
+        const is_repo_counts = std.mem.eql(u8, script, "worker_repo_counts");
+        const is_human = std.mem.eql(u8, script, "human_agent_cards");
+        try fx.add_worker("ppp", .{
+            .session = "yw_s",
+            .state = "running",
+            .name = if (is_human) "entry-store-slug" else "",
+            .agent = "worker",
+            .model = "claude-subscription/claude-sonnet-4-6:high",
+            .usage = .{ .input = 12345, .output = 1100, .cache_read = 63655, .cost = 0.42 },
+            .plan = 1,
+            .step = 2,
+            .diff_add = if (is_repo_counts) 2 else 0,
+            .diff_del = 0,
+            .diff_files = if (is_repo_counts) 1 else 0,
+            .diff_ready = is_repo_counts,
+            .worktree = if (is_repo_counts) try fx.join(&.{ fx.base, "launch" }) else "",
+            .base = if (is_repo_counts) "main" else "",
+            .parent_id = "sup:ppp",
+            .task = if (is_human) "Protect saved entries during storage " ++
+                "changes." else "Count the stats",
+        });
+        try fx.add_worker("ppp", .{
+            .session = "yw_t",
+            .state = "running",
+            .name = if (is_human) "legacy-review-slug" else "",
+            .agent = if (is_human) "supervisor" else "reviewer",
+            .model = "claude-subscription/claude-haiku-4-5",
+            .usage = .{ .input = 50000, .output = 3000, .cost = 1.23 },
+            .parent_id = "sup:ppp",
+            .task = "Tally the rest",
+        });
+        if (is_repo_counts) {
+            const repo_patch =
+                "diff --git a/new.txt b/new.txt\n" ++
+                "new file mode 100644\n" ++
+                "--- /dev/null\n" ++
+                "+++ b/new.txt\n" ++
+                "@@ -0,0 +1,2 @@\n" ++
+                "+one\n" ++
+                "+two\n";
+            try fx.add_worker_diff(.{
+                .worker = "yw_s",
+                .diff = repo_patch,
+                .worktree = try fx.join(&.{ fx.base, "launch" }),
+                .base = "main",
+            });
+            try fx.write("launch/new.txt", "one\ntwo\n");
+        }
+        if (is_human) {
+            try fx.add_worker_session("yw_s", "entry-store-slug", "Keep entry storage " ++
+                "reliable", "Preserve saved entries when storage changes.", AT_NOV_04, &.{
+                "user",  "Count the stats",
+                "agent", "Counting now",
+            });
+            try fx.add_worker_session("yw_t", "legacy-review-slug", "", "", AT_NOV_04, &.{
+                "user",  "Tally the rest",
+                "agent", "Tallying now",
+            });
+        } else {
+            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
+                "user",  "Count the stats",
+                "agent", "Counting now",
+            });
+            try fx.add_worker_session("yw_t", "", "reviewer: Tally", "", AT_NOV_04, &.{
+                "user",  "Tally the rest",
+                "agent", "Tallying now",
+            });
+        }
+    }
+
+    fn worker_plan_suite(fx: *Fixture, script: []const u8) Error!void {
+        const is_detail = std.mem.eql(u8, script, "worker_detail") or
+            std.mem.eql(u8, script, "worker_missing_cards");
+        const is_assigned = std.mem.eql(u8, script, "worker_assigned_plan");
+        const is_own = std.mem.eql(u8, script, "worker_own_plan_button");
+        const is_task_page = std.mem.eql(u8, script, "worker_plan_task_page");
+        const is_history = std.mem.eql(u8, script, "worker_plan_history");
+        const is_popup = std.mem.eql(u8, script, "worker_plan_popup") or is_history or is_task_page;
+        const is_truthful = std.mem.eql(u8, script, "worker_truthful_progress");
+        const is_microui = std.mem.eql(u8, script, "microui_planner");
+        const is_footer = std.mem.eql(u8, script, "worker_plan_footer");
+
+        try fx.session("ppp", "2026-11-04T09:00:00.000Z", &.{ "user", "Supervise the stats" });
+        try fx.set_args(&.{ "--session", "ppp" });
+        if (is_footer) {
+            try fx.write(
+                "state.json",
+                "{\"version\":1,\"settings\":{\"status_seeded\":true,\"status_format\":" ++
+                    "\"CUSTOM-STATUS-IS-LONG-ENOUGH-TO-FILL-THE-NARROW-FOOTER " ++
+                    "{fill} STATUS-TAIL\"}}\n",
+            );
+        }
+        const plan_id: ?i64 = if (is_assigned or is_own or is_task_page)
+            null
+        else if (is_history)
+            4
+        else
+            1;
+        const step_n: ?i64 = if (is_assigned or is_own or is_task_page) null else 2;
+        try fx.add_worker("ppp", .{
+            .session = "yw_s",
+            .state = "running",
+            .agent = "worker",
+            .role = "worker",
+            .model = "claude-subscription/claude-sonnet-4-6:high",
+            .usage = .{ .input = 12345, .output = 1100, .cache_read = 63655, .cost = 0.42 },
+            .plan = plan_id,
+            .step = step_n,
+            .diff_add = if (is_detail) 4 else 0,
+            .diff_del = if (is_detail) 2 else 0,
+            .diff_files = if (is_detail) 1 else 0,
+            .diff_ready = is_detail,
+            .parent_id = "sup:ppp",
+            .task = "Count the stats",
+        });
+        try fx.add_worker("ppp", .{
+            .session = "yw_t",
+            .state = "running",
+            .agent = "reviewer",
+            .role = "reviewer",
+            .model = "claude-subscription/claude-haiku-4-5",
+            .usage = .{ .input = 50000, .output = 3000, .cost = 1.23 },
+            .parent_id = "sup:ppp",
+            .task = "Tally the rest",
+        });
+        if (is_microui) {
+            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
+                "user",  "Count the stats",
+                "agent", "Counting now",
+                "agent",
+                "[Covered link](https://example.invalid/microui-covered-link)\n\n" ++
+                    "The link is an existing transcript control, not a pilot widget.",
+            });
+        } else if (is_popup) {
+            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
+                "user",  "Count the stats",
+                "agent", "Counting now",
+                "agent",
+                "Chat behind popup row 0\n\nChat behind popup row 1\n\nChat behind " ++
+                    "popup row 2\n\nChat behind popup row 3\n\nChat behind popup row " ++
+                    "4\n\nChat behind popup row 5\n\nChat behind popup row 6\n\nChat " ++
+                    "behind popup row 7\n\nChat behind popup row 8\n\nChat behind " ++
+                    "popup row 9\n\nChat behind popup row 10\n\nChat behind " ++
+                    "popup row 11\n\nChat behind popup row 12\n\nChat " ++
+                    "behind popup row 13\n\nChat behind popup row " ++
+                    "14\n\nChat behind popup row 15\n\nChat behind " ++
+                    "popup row 16\n\nChat behind popup row " ++
+                    "17\n\nChat behind popup row 18\n\nChat " ++
+                    "behind popup row 19",
+            });
+        } else if (is_detail) {
+            const p_write =
+                "--- /dev/null\n" ++
+                "+++ b/src/detail.odin\n" ++
+                "@@ -0,0 +1,2 @@\n" ++
+                "+one\n" ++
+                "+two\n";
+            const p_edit =
+                "--- a/src/other.odin\n" ++
+                "+++ b/src/other.odin\n" ++
+                "@@ -1 +1 @@\n" ++
+                "-old\n" ++
+                "+new\n";
+            const p_rev =
+                "--- a/src/other.odin\n" ++
+                "+++ b/src/other.odin\n" ++
+                "@@ -1 +1 @@\n" ++
+                "-new\n" ++
+                "+old\n";
+            try fx.add_worker_session_with_patches(
+                "yw_s",
+                "",
+                "worker: Count",
+                "",
+                "2026-11-04T10:00:00.000Z",
+                &.{
+                    "user",  "Count the stats",
+                    "agent", "Counting now",
+                },
+                &.{
+                    .{ .tool = "write", .path = "src/detail.odin", .patch = p_write },
+                    .{ .tool = "edit", .path = "src/other.odin", .patch = p_edit },
+                    .{ .tool = "edit", .path = "src/other.odin", .patch = p_rev },
+                },
+            );
+        } else {
+            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
+                "user",  "Count the stats",
+                "agent", "Counting now",
+            });
+        }
+        try fx.add_worker_session("yw_t", "", "reviewer: Tally", "", AT_NOV_04, &.{
+            "user",  "Tally the rest",
+            "agent", "Tallying now",
+        });
+
+        if (is_assigned) {
+            try fx.add_plan(.{
+                .id = 1,
+                .title = "Scoped parent delivery",
+                .state = "open",
+                .steps = &.{
+                    .{
+                        .step = 2,
+                        .title = "Repair saved entries",
+                        .state = "active",
+                        .worker = "yw_s",
+                    },
+                    .{
+                        .step = 3,
+                        .title = "Private sibling task",
+                        .state = "todo",
+                        .worker = "yw_t",
+                    },
+                },
+            });
+            return;
+        }
+        const p1_steps_basic = [_]HostPlanStep{
+            .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
+            .{
+                .step = 2,
+                .title = "Write the new lexer",
+                .state = if (is_truthful) "done" else "active",
+                .worker = "yw_s",
+            },
+            .{ .step = 3, .title = "Wire it in", .state = "todo" },
+        };
+        const p1_steps_popup = [_]HostPlanStep{
+            .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
+            .{
+                .step = 2,
+                .title = "Write the new lexer",
+                .state = "active",
+                .worker = if (is_task_page) null else "yw_s",
+            },
+            .{ .step = 3, .title = "Wire it in", .state = "todo" },
+            .{ .step = 4, .title = "Review popup coverage over the transcript", .state = "todo" },
+            .{ .step = 5, .title = "Check scroll handling", .state = "todo" },
+            .{ .step = 6, .title = "Check a smaller window", .state = "todo" },
+            .{ .step = 7, .title = "Final verification", .state = "todo" },
+        };
+        if (is_history) {
+            try fx.add_plan(.{
+                .id = 4,
+                .title = "Current worker plan",
+                .state = "open",
+                .steps = &.{
+                    .{
+                        .step = 1,
+                        .title = "Active current work",
+                        .state = "active",
+                        .worker = "yw_s",
+                    },
+                },
+            });
+            try fx.add_plan(.{
+                .id = 3,
+                .title = "Completed prior plan",
+                .state = "done",
+                .steps = &.{
+                    .{ .step = 1, .title = "Completed historical work", .state = "done" },
+                },
+            });
+        }
+        if (is_truthful) {
+            try fx.add_plan(.{
+                .id = 3,
+                .title = "Scoped worker detail",
+                .state = "open",
+                .steps = &.{
+                    .{ .step = 1, .title = "Implemented scope", .state = "done", .worker = "yw_s" },
+                    .{ .step = 2, .title = "Deferred scope", .state = "skipped", .worker = "yw_s" },
+                    .{
+                        .step = 3,
+                        .title = "Blocked scope",
+                        .state = "blocked",
+                        .worker = "reviewer",
+                    },
+                    .{ .step = 4, .title = "Remaining scope", .state = "todo" },
+                },
+            });
+        }
+        try fx.add_plan(.{
+            .id = 2,
+            .title = "Current plan B",
+            .state = "open",
+            .steps = &.{
+                .{ .step = 1, .title = "Other current work", .state = "active", .worker = "other" },
+                .{ .step = 2, .title = "Other todo", .state = "todo" },
+            },
+        });
+        try fx.add_plan(.{
+            .id = 1,
+            .title = "Worker plan A",
+            .state = if (is_history) "dropped" else "open",
+            .steps = if (is_popup) &p1_steps_popup else &p1_steps_basic,
+        });
+    }
+
+    fn settings_quota_migrate(fx: *Fixture, _: []const u8) Error!void {
+        try fx.write("state.json", "{\"version\":1,\"settings\":{\"worker_quota_confirm\":0}}\n");
     }
 };
 

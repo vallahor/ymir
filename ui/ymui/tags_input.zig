@@ -1,5 +1,6 @@
 //! A text entry with removable chips. The caller owns the tags and the draft.
 const std = @import("std");
+const Input = @import("input.zig");
 const badges = @import("badge.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -82,13 +83,13 @@ pub fn tags_input(
             ctx.focus = input_id;
         }
     }
-    const entry = try text_input.text_input(ctx, input_src, draft, .{
-        .tag = options.input_tag,
-        .placeholder = options.placeholder,
-        .placeholder_focused = true,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-    });
+    const entry = try Input.new(.none).value(draft)
+        .tag(options.input_tag)
+        .placeholder(options.placeholder)
+        .placeholder_focused(true)
+        .disabled(options.disabled)
+        .tab_index(options.tab_index)
+        .show(ctx, input_src);
     if (entry.submitted) {
         const text = std.mem.trim(u8, draft.text(), " \t\r\n");
         if (tags.count >= options.count_max) {
