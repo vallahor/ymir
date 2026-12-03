@@ -564,11 +564,12 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     if (changes_cleanup) |index| {
         if (scheduler.options.cleaner) |cleaner| {
             if (cleaner.reserves(index)) {
-                // A resume waits for the check; a cleanup decision cannot.
+                // A resume waits for the check; a cleanup decision cannot. A trim decides
+                // nothing: a decision goes on, and its next check waits for the trim.
                 if (msg == .@"resume") {
                     return scheduler.resume_hold(msg.@"resume".run, msg.@"resume".text);
                 }
-                return error.CleanupBusy;
+                if (cleaner.decides(index)) return error.CleanupBusy;
             }
         }
     }

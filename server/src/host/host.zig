@@ -243,7 +243,14 @@ pub const Config = struct {
     state_dir: []const u8 = "",
     /// Where the host writes why it stopped with a failure; null: stderr.
     error_out: ?*std.Io.Writer = null,
+    /// A fixed free-disk reading for the worker cleaner's disk notices; null: the project's
+    /// real volume. A test host never reads the real disk: its notice would reach the
+    /// test's mail (DISK_FREE_TEST_BYTES).
+    disk_free_bytes: ?u64 = if (builtin.is_test) DISK_FREE_TEST_BYTES else null,
 };
+
+/// Plenty free: no disk level below it.
+pub const DISK_FREE_TEST_BYTES: u64 = 1 << 40;
 
 pub const Sub = struct {
     session: []u8,

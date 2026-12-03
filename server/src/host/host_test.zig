@@ -2848,6 +2848,31 @@ test "host: a socket path over the limit fails before listen with the path and i
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, base, .{}));
 }
 
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none);
+// a host test that read the real disk got a disk notice as its first mail.
+test "host workers: a test host reads a fixed disk with plenty free, not the real disk" {
+    var stub: StubStarter = .{};
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1_000 };
+    const config: host.Config = .{
+        .listen_dir = "",
+        .starter = stub.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+    };
+    const build_gate = @import("../harness/build_gate.zig");
+    const free = config.disk_free_bytes orelse return error.RealDisk;
+    try testing.expect(free > 4 * build_gate.WARN_BYTES_DEFAULT);
+    // A test sets a low reading itself; the cleaner gets it, not the real disk.
+    const low: host.Config = .{
+        .listen_dir = "",
+        .starter = stub.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .disk_free_bytes = 14 * build_gate.GIB,
+    };
+    try testing.expectEqual(14 * build_gate.GIB, low.disk_free_bytes.?);
+}
+
 test "host: a second host for the same state folder stops before it listens; the first one holds the lock" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
