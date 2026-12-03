@@ -11,6 +11,9 @@ const std = @import("std");
 const state_file = @import("state.zig");
 const status_format = @import("status_format.zig");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const ymir_client = @import("ymir_client");
 const markdown = @import("markdown.zig");
 
@@ -709,15 +712,16 @@ pub const Status = struct {
         const gap_token: ymui.metrics.Space = if (pixels) .row_gap else .sm;
         const gap: f32 = @floatFromInt(ctx.metrics.space(gap_token));
         const line = ctx.metrics.line;
-        status.row_id = try ymui.row_begin(ctx, @src(), .{
-            .tag = "status",
-            .width = if (ctx.metrics.unit == .pixel) .{ .fixed = width } else .grow,
-            .height = .{ .fixed = line },
-            .gap = gap_token,
-            .align_y = .center,
-            // The center card clips horizontally. Leave the plain 24 px face its full height.
-            .clip_x = more_skills == null,
-        });
+        status.row_id = try ctx.make_id(@src(), .none);
+        const tree = elements.open(ctx);
+        const face = div().with_id(status.row_id).tag("status")
+            .w(if (pixels) .{ .fixed = width } else .grow).h(.{ .fixed = line }).gap(gap_token)
+            .items_center();
+        // The center card clips horizontally. Leave the plain 24 px face its full height.
+        const bar = try tree.begin_and_close(ctx, if (more_skills == null)
+            face.overflow_x_hidden()
+        else
+            face);
         if (running and status.terminal_focused) {
             const glyph = spinner_glyph(ymui.animation.step_at(ctx, @src(), SPIN_MS));
             const spinner: ymui.element.LabelOptions = .{
@@ -833,7 +837,7 @@ pub const Status = struct {
             @max(0, StatusMore.flank(width, line / 20) - 2 * gap),
             status.row_id,
         );
-        ymui.row_end(ctx);
+        bar.end(ctx);
         return if (action == .none) ring_action else action;
     }
 
@@ -859,14 +863,11 @@ pub const Status = struct {
         status.measure_format(ctx, &line, widths, more_skills != null, skills);
         line.collapse(widths);
         line.fit(widths, width);
-        status.row_id = try ymui.row_begin(ctx, @src(), .{
-            .tag = "status",
-            .width = .{ .fixed = width },
-            .height = .{ .fixed = ctx.metrics.line },
-            .align_y = .center,
-            .clip_x = true,
-        });
-        defer ymui.row_end(ctx);
+        status.row_id = try ctx.make_id(@src(), .none);
+        const bar = try elements.open(ctx).begin_and_close(ctx, div().with_id(status.row_id)
+            .tag("status").w(.{ .fixed = width }).h(.{ .fixed = ctx.metrics.line }).items_center()
+            .overflow_x_hidden());
+        defer bar.end(ctx);
         return status.draw_format_parts(ctx, &line, widths, width, skills, running);
     }
 
@@ -955,11 +956,9 @@ pub const Status = struct {
                 else => {},
             }
             if (gap > 0) {
-                _ = try ymui.box_begin(ctx, @src(), .{
-                    .key = .{ .number = index },
-                    .width = .{ .fixed = gap },
-                });
-                ymui.box_end(ctx);
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, kit.Gap.w(gap).key(index));
                 gap = 0;
             }
             if (kind == .usage) {
@@ -1121,13 +1120,10 @@ pub const Status = struct {
         defer ymui.Overlay.end(ctx);
         for (labels[0..count], values[0..count], 0..) |label, value, index| {
             const key: ymui.id.Key = .{ .number = index };
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = key,
-                .width = .grow,
-                .height = .{ .fixed = row_height },
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row_id = try ctx.make_id(@src(), key);
+            const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(row_id).w(.grow)
+                .h(.{ .fixed = row_height }).items_center());
+            defer line.end(ctx);
             _ = try ymui.label(ctx, @src(), label, .{
                 .key = key,
                 .role = .small,
@@ -1137,8 +1133,7 @@ pub const Status = struct {
             try ymui.spacer(ctx, @src(), .none);
             _ = try ymui.label(ctx, @src(), value, .{ .key = key, .color = .text, .wrap = .none });
         }
-        _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = pad } });
-        ymui.box_end(ctx);
+        try kit.Gap.put_h(ctx, @src(), pad);
         const busy = running or status.compact_blocked;
         const can_compress = !status.is_child_backend();
         var compact = false;
@@ -1146,14 +1141,13 @@ pub const Status = struct {
         if (can_compress) {
             const btn_gap = 6 * scale;
             const half = @max(1, (width - 2 * pad - btn_gap) / 2);
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const buttons = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .items_center());
+            defer buttons.end(ctx);
             {
-                _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = half } });
-                defer ymui.box_end(ctx);
+                const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                    .w(.{ .fixed = half }));
+                defer box.end(ctx);
                 compact = try ymui.buttons.button(ctx, @src(), "Compact", .{
                     .tag = "status_ctx_compact",
                     .size = .medium,
@@ -1161,11 +1155,11 @@ pub const Status = struct {
                     .full_width = true,
                 });
             }
-            _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = btn_gap } });
-            ymui.box_end(ctx);
+            try kit.Gap.put_w(ctx, @src(), btn_gap);
             {
-                _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = half } });
-                defer ymui.box_end(ctx);
+                const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                    .w(.{ .fixed = half }));
+                defer box.end(ctx);
                 compress = try ymui.buttons.button(ctx, @src(), "Compress", .{
                     .tag = "status_ctx_compress",
                     .size = .medium,
@@ -1281,8 +1275,7 @@ pub fn draw_context_ring(ctx: *Context, percent: ?f64, text: []const u8) Error!v
             try canvas.arc(center, radius, -std.math.pi / 2.0, sweep, fill);
         }
     }
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = RING_GAP_PX * scale } });
-    ymui.box_end(ctx);
+    try kit.Gap.put_w(ctx, @src(), RING_GAP_PX * scale);
     const label: ymui.element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
     _ = try ymui.label(ctx, @src(), text, label);
 }
