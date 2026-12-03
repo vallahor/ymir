@@ -35,7 +35,7 @@ const Chat = struct {
   `text_role`, `text_sm`, `font_bold`, `whitespace_nowrap`, `hover(Refine)`, `active(Refine)`.
   Text color and role pass down to the texts below.
 - Behavior: `id(name)`, `at(@src())`, `tag`, `style(StyleId)`, `selected`, `disabled`,
-  `focusable`, `tab_index`, `control(ButtonSize)`, `semantic`, `accessible_label`, `label`,
+  `focusable`, `tab_index`, `control(ControlSize)`, `semantic`, `accessible_label`, `label`,
   `overflow_hidden`, `overflow_x_hidden`, `overflow_y_hidden`, `overflow_y_scroll`.
 - Children: `child(Element)`, `children(T, items, row)` with `row: fn (*const T, u32) Element`.
 - Events: `on_click`, `on_hover`, `on_key` take a `Listener` from `cx.listener(f)`, with
