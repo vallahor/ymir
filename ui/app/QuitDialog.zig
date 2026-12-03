@@ -10,6 +10,9 @@ const state_file = @import("state.zig");
 const clip_utf8 = @import("markdown.zig").clip_utf8;
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
+const text = elements.text;
 const QuitWorkers = state_file.QuitWorkers;
 const assert = std.debug.assert;
 
@@ -341,16 +344,13 @@ pub fn draw(
         "1 worker running"
     else
         std.mem.print(&title_buf, "{d} workers running", .{live.len}) catch unreachable;
+    var tree = elements.open(ctx);
+    defer tree.close();
     {
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = inner, .align_y = .center, .gap = .md });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        _ = try ymui.label(ctx, @src(), title, .{
-            .role = .bold,
-            .color = .strong,
-            .tag = "quit_title",
-        });
-        ymui.column_end(ctx);
+        const title_text = text(title).text_role(.bold).text_color(.strong).tag("quit_title");
+        const head = try tree.begin(ctx, div().w(inner).items_center().gap(.md)
+            .child(div().flex_col().w(.grow).overflow_x_hidden().child(title_text)));
+        defer head.end(ctx);
         if (try ymui.icon_button(ctx, @src(), .close, .{
             .tag = "quit_close",
             .tip = "Close (Esc)",
@@ -358,29 +358,17 @@ pub fn draw(
         })) return q.close(ctx);
     }
     {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = inner,
-            .gap = .sm,
-            .padding_top = .toolbar_pad,
-        });
-        defer ymui.column_end(ctx);
-        _ = try ymui.label(
-            ctx,
-            @src(),
+        var body = try tree.begin(ctx, div().flex_col().w(inner).gap(.sm).pt(.toolbar_pad)
+            .text_role(.small).child(text(
             "Stop and save pauses them: their sessions, worktrees and branches stay, " ++
                 "and Resume on a worker goes on later. Keep running lets them finish " ++
                 "in the background.",
-            .{ .role = .small, .color = .muted },
-        );
+        ).text_color(.muted)));
+        defer body.end(ctx);
         for (live, 0..) |wk, idx| {
             if (idx == QUIT_LIST_MAX) {
-                var more_buf: [24]u8 = undefined;
-                const more = std.mem.print(&more_buf, "+{d}", .{live.len - idx}) catch unreachable;
-                _ = try ymui.label(ctx, @src(), more, .{
-                    .key = .{ .number = @intCast(idx) },
-                    .role = .small,
-                    .color = .muted,
-                });
+                const more = elements.fmt_text("+{d}", .{live.len - idx});
+                try body.lower(ctx, more.key(idx).text_color(.muted));
                 break;
             }
             const name = if (wk.name.len > 0) wk.name else wk.id;
@@ -392,40 +380,20 @@ pub fn draw(
                 clip_utf8(model, 48),
                 clip_utf8(what, 128),
             }) catch name;
-            _ = try ymui.label(ctx, @src(), row_text, .{
-                .key = .{ .number = @intCast(idx) },
-                .role = .small,
-            });
+            try body.lower(ctx, text(row_text).key(idx));
         }
         const cost_lines = quit_cost_lines(quit_cost(live));
-        _ = try ymui.label(ctx, @src(), cost_lines.stop(), .{
-            .role = .small,
-            .color = .muted,
-            .tag = "quit_stop_cost",
-        });
-        _ = try ymui.label(ctx, @src(), cost_lines.keep, .{
-            .role = .small,
-            .color = .muted,
-            .tag = "quit_keep_cost",
-        });
+        try body.lower(ctx, text(cost_lines.stop()).text_color(.muted).tag("quit_stop_cost"));
+        try body.lower(ctx, text(cost_lines.keep).text_color(.muted).tag("quit_keep_cost"));
         if (q.phase == .pausing) {
-            _ = try ymui.label(ctx, @src(), "Stopping workers…", .{
-                .role = .small,
-                .color = .warning,
-                .tag = "quit_pausing",
-            });
+            try body.lower(ctx, text("Stopping workers…").text_color(.warning).tag("quit_pausing"));
         }
     }
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = inner,
-        .align_y = .center,
-        .gap = .sm,
-        .padding_top = .md,
-    });
-    defer ymui.row_end(ctx);
+    var actions = try tree.begin(ctx, div().w(inner).items_center().gap(.sm).pt(.md));
+    defer actions.end(ctx);
     _ = try ymui.Checkbox.new(.none).label("Remember").checked(&q.remember)
         .tag("quit_remember").show(ctx, @src());
-    try ymui.spacer(ctx, @src(), .none);
+    try actions.lower(ctx, div().w(.grow).h(.grow));
     // Left to right, as Tab goes: Cancel (0), Keep running (1), Stop and save (2, default).
     if (try draw_button(ctx, "Cancel", "quit_cancel", false, 0)) {
         return q.close(ctx);
