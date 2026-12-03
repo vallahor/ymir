@@ -28,6 +28,8 @@ pub const Toolbar = struct {
     controls: [6]bool,
     tests_present: bool,
     compact: bool,
+    /// Refresh spins: a load waits. The time below is 0 both ways when the clock reads 0.
+    loading: bool,
     /// The time while Refresh spins: each frame draws its next step.
     spin_ms: u64,
     stale: bool,
