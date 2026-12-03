@@ -545,11 +545,19 @@ pub const Element = enum(u32) {
     }
 };
 
-/// The tokens that a state changes; `.none` keeps the token under it.
+/// The tokens that a state changes; `.none` / `null` keeps the token under it.
 pub const Refine = struct {
     bg: ColorToken = .none,
     text: ColorToken = .none,
     border: ColorToken = .none,
+    border_kind: ?BorderKind = null,
+    radius: ?Radius = null,
+    opacity: ?u8 = null,
+
+    fn any(r: Refine) bool {
+        return r.bg != .none or r.text != .none or r.border != .none or
+            r.border_kind != null or r.radius != null or r.opacity != null;
+    }
 };
 
 /// What a listener is called for.
@@ -575,11 +583,16 @@ pub const Widget = struct {
     data: u32,
 };
 
-/// A function of a view type with the view's index in this frame: no closure, no heap.
+/// A function of a view type with the view's index and optional `u32` tag: no closure, no heap.
 pub const Listener = struct {
-    call: *const fn (window: *Window, view: ViewIndex, detail: Detail) void,
+    call: *const fn (window: *Window, view: ViewIndex, detail: Detail, tag: u32) void,
     view: ViewIndex,
+    tag: u32 = 0,
 };
+
+comptime {
+    assert(@sizeOf(Listener) <= 24);
+}
 
 /// The context of a view's render and listeners (gpui's `Context<T>`).
 pub fn Cx(comptime V: type) type {
@@ -589,16 +602,31 @@ pub fn Cx(comptime V: type) type {
         window: *Window,
         view_index: ViewIndex,
         detail: Detail = .none,
+        event_tag: u32 = 0,
 
         /// A listener that calls `f` on this view.
         pub fn listener(cx: *const Self, comptime f: fn (view: *V, cx: *Self) void) Listener {
+            return cx.listener_with(f, 0);
+        }
+
+        /// A listener that calls `f` on this view with `payload_tag` readable via `cx.tag()`.
+        pub fn listener_with(
+            cx: *const Self,
+            comptime f: fn (view: *V, cx: *Self) void,
+            payload_tag: u32,
+        ) Listener {
             const Thunk = struct {
-                fn call(window: *Window, index: ViewIndex, detail: Detail) void {
-                    var inner: Self = .{ .window = window, .view_index = index, .detail = detail };
+                fn call(window: *Window, index: ViewIndex, detail: Detail, payload: u32) void {
+                    var inner: Self = .{
+                        .window = window,
+                        .view_index = index,
+                        .detail = detail,
+                        .event_tag = payload,
+                    };
                     f(window.view_of(V, index), &inner);
                 }
             };
-            return .{ .call = Thunk.call, .view = cx.view_index };
+            return .{ .call = Thunk.call, .view = cx.view_index, .tag = payload_tag };
         }
 
         /// Marks this view dirty so its cached subtree rebuilds; requests a full `redo_frame`
@@ -610,6 +638,11 @@ pub fn Cx(comptime V: type) type {
         /// What the running listener was called for; `.none` during render.
         pub fn event(cx: *const Self) Detail {
             return cx.detail;
+        }
+
+        /// The `u32` payload passed to `listener_with`; 0 for `listener` and during render.
+        pub fn tag(cx: *const Self) u32 {
+            return cx.event_tag;
         }
 
         pub fn view(cx: *const Self) *V {
@@ -1251,7 +1284,7 @@ pub fn mount(
         defer window.dispatching = false;
         for (window.fired.items) |fired| {
             const listener = window.listeners.items[@backingInt(fired.listener)];
-            listener.call(window, listener.view, fired.detail);
+            listener.call(window, listener.view, fired.detail, listener.tag);
         }
     }
 }
@@ -1547,9 +1580,8 @@ fn open_div(
 
     const x = read_extra(window, node);
     const listens = node.click != .none or x.hover_listener != .none or x.key != .none;
-    const looks = node.flags.styled or x.hover.bg != .none or x.hover.text != .none or
-        x.hover.border != .none or x.active.bg != .none or x.active.text != .none or
-        x.active.border != .none;
+    const has_refine = x.hover.any() or x.active.any();
+    const looks = node.flags.styled or has_refine;
     var states: style_file.States = .{
         .on = node.flags.selected,
         .disabled = node.flags.disabled,
@@ -1584,25 +1616,34 @@ fn open_div(
             .border_color = if (resolved.look.border == .none) .border else resolved.look.border,
             .radius = resolved.radius,
         };
-    } else {
-        // The state tokens over the resting ones.
+    }
+    // Apply hover/active refinements over both resting tokens and resolved `.style(StyleId)` looks.
+    if (has_refine and !states.disabled) {
         const refines = [_]struct { on: bool, refine: Refine }{
-            .{ .on = states.hover and !states.disabled, .refine = x.hover },
-            .{ .on = states.active and !states.disabled, .refine = x.active },
+            .{ .on = states.hover, .refine = x.hover },
+            .{ .on = states.active, .refine = x.active },
         };
         for (refines) |item| {
             if (!item.on) continue;
-            if (item.refine.bg != .none) look.fill = item.refine.bg;
+            if (item.refine.bg != .none) {
+                look.fill = item.refine.bg;
+                look.fill_override = null;
+            }
             if (item.refine.border != .none) look.border_color = item.refine.border;
+            if (item.refine.border_kind) |bk| look.border = bk;
+            if (item.refine.radius) |rad| look.radius = rad;
             if (item.refine.text != .none) inherit.color = item.refine.text;
+            if (item.refine.opacity) |op| inherit.opacity = op;
         }
-        if (node.flags.scroll_y) {
-            var options = box_options(ctx, window, node, x, parent_direction);
-            options.fill = look.fill;
-            options.border_color = look.border_color;
-            try open_scroll(ctx, node, id, options);
-            return .{ .id = id, .inherit = inherit, .closes = closes + 2 };
-        }
+    }
+    if (!node.flags.styled and node.flags.scroll_y) {
+        var options = box_options(ctx, window, node, x, parent_direction);
+        options.fill = look.fill;
+        options.border = look.border;
+        options.border_color = look.border_color;
+        options.radius = look.radius;
+        try open_scroll(ctx, node, id, options);
+        return .{ .id = id, .inherit = inherit, .closes = closes + 2 };
     }
     // The box goes straight to the frame, with the declaration that `element.box_open` makes
     // from the same options (the test "elements: the same record as begin/end" holds them equal).

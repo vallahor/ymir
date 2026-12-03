@@ -398,3 +398,103 @@ test "elements: nested child views and view-local cx.notify dirty only the notif
 test "elements: Node fits in 128 bytes or less" {
     try expect(elements.NODE_BYTES <= 128);
 }
+
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: listener_with delivers its u32 tag payload with zero heap allocation" {
+    try expect(@sizeOf(elements.Listener) <= 24);
+    const List = struct {
+        last_tag: u32 = 999,
+        clicks: u32 = 0,
+
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().gap(.xs)
+                .child(elements.Button.new("r0").tag("r0").label("row 0")
+                    .on_click(cx.listener_with(on_row, 0)))
+                .child(elements.Button.new("r1").tag("r1").label("row 1")
+                    .on_click(cx.listener_with(on_row, 1)))
+                .child(elements.Button.new("r2").tag("r2").label("row 2")
+                    .on_click(cx.listener_with(on_row, 42)))
+                .child(elements.Button.new("plain").tag("plain").label("plain")
+                .on_click(cx.listener(on_row)));
+        }
+
+        fn on_row(self: *@This(), cx: *Cx) void {
+            self.clicks += 1;
+            self.last_tag = cx.tag();
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 12));
+    defer t.deinit();
+    var list: List = .{};
+    const root: elements.Root(List) = .{ .view = &list };
+    _ = try t.settle(ctx, root);
+
+    try t.click_tag(ctx, "r2");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), list.clicks);
+    try expect_equal(@as(u32, 42), list.last_tag);
+
+    try t.click_tag(ctx, "r0");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 2), list.clicks);
+    try expect_equal(@as(u32, 0), list.last_tag);
+
+    try t.click_tag(ctx, "plain");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 3), list.clicks);
+    try expect_equal(@as(u32, 0), list.last_tag);
+}
+
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: Refine border_kind, radius and opacity layer over .style(StyleId)" {
+    const StyledHover = struct {
+        disabled: bool = false,
+
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(s: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().gap(.sm)
+                .child(elements.Button.new("styled_btn").tag("styled_btn")
+                .style(.subtle)
+                .disabled(s.disabled)
+                .hover(.{
+                    .bg = .accent,
+                    .border_kind = .thin,
+                    .border = .accent,
+                    .radius = .pill,
+                    .opacity = 160,
+                })
+                .label("Hover me"));
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 300, .height = 120 }, 1));
+    defer t.deinit();
+    var view: StyledHover = .{};
+    const root: elements.Root(StyledHover) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(!has(&t, "color=accent"));
+
+    try t.move_to(ctx, "styled_btn");
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=accent"));
+    try expect(has(&t, "radius=pill"));
+    // Verify opacity applied on the text command inside the hovered styled button.
+    var saw_opacity = false;
+    for (ctx.data.items) |d| {
+        if (d.semantic == .text and d.text_opacity == 160) saw_opacity = true;
+    }
+    try expect(saw_opacity);
+
+    // Negative case: disabled styled element ignores hover refinements.
+    view.disabled = true;
+    _ = try t.settle(ctx, root);
+    try expect(!has(&t, "color=accent"));
+}
