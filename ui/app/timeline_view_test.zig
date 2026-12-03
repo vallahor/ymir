@@ -2721,6 +2721,8 @@ test "markdown web link: blocked targets and image labels stay inert" {
     }
 }
 
+// reference: src/gui/app_msg_actions.odin:60-62 (each button one line high, 8 px apart) and
+// src/gui/app_msg_actions.odin:89-91 (the time beside them)
 test "message footer: keep order, gap and icon size at both densities" {
     for ([_]f32{ 1, 2 }) |density| {
         var frame_state: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };

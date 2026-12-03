@@ -522,8 +522,9 @@ test "palette paint: Skills action and submenu center their ink at both densitie
     }
 }
 
-// User layout (issue #8979) over src/gui/app_sidebar.odin:868-878, where the arrow sits on the
-// first line: the drawn arrow ink takes the middle of the whole two-line worker row.
+// The user layout of issue #8979 wins over the reference, where the arrow sits on the first
+// line: the drawn arrow ink takes the middle of the whole two-line worker row.
+// reference: src/gui/app_sidebar.odin:868-878
 test "sidebar paint: the worker arrow ink centers on the whole row at both densities" {
     for ([_]u8{ 1, 2 }) |density| {
         const scale: f32 = @floatFromInt(density);

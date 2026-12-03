@@ -2837,6 +2837,8 @@ test "app right pane: the terminal form at 150 columns" {
     try expect_golden("right_pane_cells.txt", t.recorded());
 }
 
+// reference: src/gui/app_diff.odin:890-906 (the header's copy button copies the path, shows a
+// check for COPIED_MS, then the copy icon again)
 test "app right pane: a row's buttons copy its path and toggle its section" {
     var app: App = undefined;
     try diff_app(&app);

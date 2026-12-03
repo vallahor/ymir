@@ -285,6 +285,8 @@ fn answer_file_exists(app: *App, scratch: std.mem.Allocator, path: []const u8) !
     try paths.receive(gpa, &.{.{ .path = path, .exists = true, .abs = "/p/src/example.txt" }});
 }
 
+// reference: src/gui/app_markdown.odin:883 (a file chip click opens its target at its line) and
+// src/gui/app_files.odin:484 (the opened file reveals that line)
 test "file preview: a chat chip reveals the requested line without a tree listing" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
