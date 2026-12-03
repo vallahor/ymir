@@ -97,5 +97,7 @@ pub fn codepoint(icon: Icon) u21 {
         .container => 0xe4d5,
         .download => 0xe0b2,
         .image => 0xe0f6,
+        // reference: src/ui/icons.odin:215 (brain)
+        .brain => 0xe3c6,
     };
 }
