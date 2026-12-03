@@ -220,7 +220,6 @@ pub const SessionEntry = struct {
     active_s: i64 = 0,
     /// The session's project: an index of `App.side.projects`.
     project: u8 = 0,
-    pinned: bool = false,
     /// Written since the user last opened it.
     unread: bool = false,
     failed: bool = false,
