@@ -20,6 +20,7 @@ const tips = @import("tooltip.zig");
 const Layer = @import("layer.zig").Layer;
 const view = @import("view.zig");
 const Canvas = @import("canvas.zig");
+const elements = @import("elements.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.ymui);
@@ -342,6 +343,8 @@ pub const Context = struct {
     /// IME's.
     composing_at_begin: bool = false,
     focus_at_begin: Id = .none,
+    /// The element store of `elements.mount`.
+    window: elements.Window,
 
     pub fn create(gpa: std.mem.Allocator, options: Options) error{OutOfMemory}!*Context {
         assert(options.elements_max <= 8192);
@@ -390,6 +393,8 @@ pub const Context = struct {
 
         var views = try view.Store.init(gpa);
         errdefer views.deinit(gpa);
+        var window: elements.Window = try .init(gpa, options.elements_max, elements.TEXT_BYTES_MAX);
+        errdefer window.deinit(gpa);
 
         // Clay can call the error handler from `Clay_Initialize`.
         ctx.clay_error = null;
@@ -426,6 +431,7 @@ pub const Context = struct {
             .layer_ids = layer_ids,
             .occluders = occluders,
             .reduce_motion = options.reduce_motion,
+            .window = window,
         };
         return ctx;
     }
@@ -433,6 +439,7 @@ pub const Context = struct {
     pub fn destroy(ctx: *Context, gpa: std.mem.Allocator) void {
         assert(!ctx.in_frame);
         if (clay.Clay_GetCurrentContext() == ctx.clay_context) clay.Clay_SetCurrentContext(null);
+        ctx.window.deinit(gpa);
         ctx.views.deinit(gpa);
         ctx.occluders.deinit(gpa);
         ctx.layer_ids.deinit(gpa);
