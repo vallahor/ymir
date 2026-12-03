@@ -27,6 +27,8 @@ pub const Error = ymui.context.Error || Allocator.Error;
 const Allocator = std.mem.Allocator;
 const Key = ymui.event.Key;
 const assert = std.debug.assert;
+const elements = ymui.elements;
+const div = elements.div;
 
 /// A single-choice pick shows on its row before the next question replaces it.
 const ADVANCE_MS = 200;
@@ -725,16 +727,13 @@ pub const AskCard = struct {
         const scale: f32 = if (cells) 1 else ctx.metrics.line / 20;
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .text = request_id },
-            .tag = "ask_card",
-            .width = .{ .fixed = width },
-            .gap = .sm,
-            .clip_x = true,
-        });
+        const card_id = try ctx.make_id(@src(), .{ .text = request_id });
+        var card_tree = elements.open(ctx);
+        const card_box = try card_tree.begin_free(ctx, div().with_id(card_id).tag("ask_card")
+            .flex_col().w(.{ .fixed = width }).gap(.sm).overflow_x_hidden());
         try card.draw_header(ctx, q);
         if (card.collapsed) {
-            ymui.column_end(ctx);
+            card_box.end(ctx);
             return null;
         }
         const body_cap = body_height_cap(ctx, scale, cells);
@@ -796,15 +795,11 @@ pub const AskCard = struct {
         }
         // Keep one wrapper tree across scroll transitions so the Other field keeps its id
         // and focus as typed text grows past `body_cap`.
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .key = .{ .number = card.cur },
-            .tag = "ask_body_wrap",
-            .direction = .column,
-            .width = .{ .fixed = width },
-            .height = if (scrolls) .{ .fixed = view_h } else .fit,
-        });
+        var wrap_tree = elements.open(ctx);
+        const wrap = try wrap_tree.begin_free(ctx, div().key(card.cur).tag("ask_body_wrap")
+            .flex_col().w(.{ .fixed = width }).h(if (scrolls) .{ .fixed = view_h } else .fit));
         const body_id = try ctx.make_id(@src(), .{ .number = card.cur });
-        try open_scroll_clip(
+        const body_clip = try open_scroll_clip(
             ctx,
             body_id,
             body_col_id,
@@ -828,7 +823,7 @@ pub const AskCard = struct {
             if (scrolls) card.body_scroll else 0,
             if (scrolls) card.body_scroll + body_cap else content_h + 1,
         );
-        close_scroll_clip(ctx);
+        close_scroll_clip(ctx, body_clip);
         if (scrolls) {
             if (wheel_scroll_box(
                 ctx,
@@ -869,9 +864,9 @@ pub const AskCard = struct {
             }
             try draw_fades(ctx, card.body_scroll, body_cap, content_h, width, scale, cells);
         }
-        ymui.box_end(ctx);
+        wrap.end(ctx);
         if (try card.draw_footer(ctx, q)) |footer| outcome = footer;
-        ymui.column_end(ctx);
+        card_box.end(ctx);
         return outcome;
     }
 
@@ -890,18 +885,13 @@ pub const AskCard = struct {
         vis_top: f32,
         vis_bot: f32,
     ) Error!?Outcome {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = .{ .fixed = width },
-            .gap = .sm,
-        });
+        var body_tree = elements.open(ctx);
+        const body = try body_tree.begin_free(ctx, div().at(@src()).flex_col()
+            .w(.{ .fixed = width }).gap(.sm));
         if (q_full > q_h + 0.5) {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = card.cur },
-                .tag = "ask_q_wrap",
-                .direction = .column,
-                .width = .{ .fixed = width },
-                .height = .{ .fixed = q_h },
-            });
+            var wrap_tree = elements.open(ctx);
+            const wrap = try wrap_tree.begin_free(ctx, div().key(card.cur).tag("ask_q_wrap")
+                .flex_col().w(.{ .fixed = width }).h(.{ .fixed = q_h }));
             const q_view = try ymui.scroll_area.scroll_area_begin(ctx, @src(), .{
                 .key = .{ .number = card.cur },
                 .tag = "ask_q",
@@ -915,7 +905,7 @@ pub const AskCard = struct {
             });
             ymui.scroll_area.scroll_area_end(ctx);
             try draw_fades(ctx, q_view.offset.y, q_h, q_full, width, scale, cells);
-            ymui.box_end(ctx);
+            wrap.end(ctx);
         } else {
             _ = try ymui.label(ctx, @src(), q.question, .{
                 .tag = "ask_question",
@@ -924,15 +914,11 @@ pub const AskCard = struct {
         }
         const note = card.notes[card.cur];
         if (note.len > 0) {
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .tag = "ask_why",
-                .width = .grow,
-                .padding = .sm,
-                .fill = .raised,
-                .radius = .inner,
-            });
-            _ = try ymui.label(ctx, @src(), note, .{ .color = .muted, .wrap = .words });
-            ymui.column_end(ctx);
+            var why_tree = elements.open(ctx);
+            try why_tree.lower(ctx, div().at(@src()).tag("ask_why").flex_col().w(.grow).p(.sm)
+                .bg(.raised).rounded(.inner)
+                .child(elements.text(note).text_color(.muted).wrap(.words)));
+            why_tree.close();
         }
         try card.draw_refs(ctx, q, width, sources);
         try card.draw_related(ctx, width, sources);
@@ -961,7 +947,7 @@ pub const AskCard = struct {
             });
         }
         if (pv_md.len > 0) try draw_preview(ctx, pv_md);
-        ymui.column_end(ctx);
+        body.end(ctx);
         return outcome;
     }
 
@@ -1035,15 +1021,13 @@ pub const AskCard = struct {
 
     /// The title (or `title · question` when collapsed), question dots, and fold chevron.
     fn draw_header(card: *AskCard, ctx: *Context, q: ask.Question) Error!void {
-        const head_id = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_head",
-            .width = .grow,
-            .gap = .xs,
-            .align_y = .center,
-        });
-        var dot_clicked = false;
+        const head_id = try ctx.make_id(@src(), .none);
         const title = if (q.header.len > 0) q.header else TEXT_QUESTION;
-        _ = try ymui.label(ctx, @src(), title, .{ .role = .medium, .wrap = .none });
+        var head_tree = elements.open(ctx);
+        const head = try head_tree.begin_free(ctx, div().with_id(head_id).tag("ask_head")
+            .w(.grow).gap(.xs).items_center()
+            .child(elements.text(title).text_role(.medium).whitespace_nowrap()));
+        var dot_clicked = false;
         if (card.collapsed) {
             var one_buf: [256]u8 = undefined;
             var ow: std.Io.Writer = .fixed(&one_buf);
@@ -1105,27 +1089,18 @@ pub const AskCard = struct {
                 }
             }
         }
-        ymui.row_end(ctx);
+        head.end(ctx);
     }
 
     /// Filter input for questions with `>= ask.FILTER_AT` options (`app_ask.odin:800`).
     fn draw_filter(card: *AskCard, ctx: *Context) Error!void {
-        const filter_row = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_filter_row",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .xs,
-            .align_y = .center,
-            .border = .thin,
-            .border_color = if (card.filter_focused) .focus else .border,
-            .radius = .inner,
-        });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.oct_search.glyph(), .{
-            .icon = .oct_search,
-            .color = .faint_text,
-            .wrap = .none,
-        });
+        const filter_row = try ctx.make_id(@src(), .none);
+        var row_tree = elements.open(ctx);
+        const row = try row_tree.begin_free(ctx, div().with_id(filter_row).tag("ask_filter_row")
+            .w(.grow).px(.sm).py(.xs).gap(.xs).items_center().border(.thin)
+            .border_color(if (card.filter_focused) .focus else .border).rounded(.inner)
+            .child(elements.text(ymui.command.Icon.oct_search.glyph()).icon(.oct_search)
+            .text_color(.faint_text).whitespace_nowrap()));
         var buffer: ymui.text_input.TextBuffer = .{
             .bytes = &card.filter_bytes,
             .len = card.filter_len,
@@ -1140,7 +1115,7 @@ pub const AskCard = struct {
             .placeholder(TEXT_FILTER)
             .embedded(true)
             .show(ctx, @src());
-        ymui.row_end(ctx);
+        row.end(ctx);
         card.focus_filter = null;
         card.filter_len = buffer.len;
         card.filter_focused = typed.focused;
@@ -1155,11 +1130,9 @@ pub const AskCard = struct {
     /// A number question: [−] value [+] and its bounds (`app_ask.odin:812`).
     fn draw_number(card: *AskCard, ctx: *Context, q: ask.Question) Error!void {
         const draft = &card.drafts[card.cur];
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_number",
-            .gap = .sm,
-            .align_y = .center,
-        });
+        var number_tree = elements.open(ctx);
+        const number = try number_tree.begin_free(ctx, div().at(@src()).tag("ask_number")
+            .gap(.sm).items_center());
         const low = draft.number <= q.number_min;
         if (try ymui.Button.wide(ctx, @src(), "−", .{ .disabled = low })) {
             ask.step(q, draft, -1);
@@ -1191,7 +1164,7 @@ pub const AskCard = struct {
                 .wrap = .none,
             });
         }
-        ymui.row_end(ctx);
+        number.end(ctx);
     }
 
     /// The chips of the question's refs, then the Related button, flowed in rows of `width`.
@@ -1204,9 +1177,11 @@ pub const AskCard = struct {
     ) Error!void {
         const gap = ctx.text_size(.small, "x").width;
         const chip_max = chip_width_max(ctx, CHIP_POINTS_MAX);
-        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "ask_refs", .gap = .xs });
-        _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs, .align_y = .center });
+        var refs_tree = elements.open(ctx);
+        const refs = try refs_tree.begin_free(ctx, div().at(@src()).tag("ask_refs").flex_col()
+            .gap(.xs));
         var line: u32 = 0;
+        var row = try chip_row(ctx, line);
         var x: f32 = 0;
         for (q.refs, 0..) |ref, index| {
             var label_bytes: [LABEL_BYTES_MAX]u8 = undefined;
@@ -1214,13 +1189,9 @@ pub const AskCard = struct {
             const chip = try card.chip_of(sources, ref, &label_bytes, &tip_bytes);
             const chip_width = @min(chip_width_of(ctx, chip.label), chip_max, width);
             if (x > 0 and x + chip_width > width) {
-                ymui.row_end(ctx);
+                row.end(ctx);
                 line += 1;
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = line },
-                    .gap = .xs,
-                    .align_y = .center,
-                });
+                row = try chip_row(ctx, line);
                 x = 0;
             }
             try draw_chip(ctx, chip, @intCast(index), chip_max, sources);
@@ -1228,40 +1199,26 @@ pub const AskCard = struct {
         }
         const related_width = chip_width_of(ctx, TEXT_RELATED);
         if (x > 0 and x + related_width > width) {
-            ymui.row_end(ctx);
+            row.end(ctx);
             line += 1;
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = line },
-                .gap = .xs,
-                .align_y = .center,
-            });
+            row = try chip_row(ctx, line);
         }
         const open = card.related_open and card.related_for == card.cur;
-        const button = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_related",
-            // reference: src/gui/app_ask_refs.odin:229 and 239-240: 6 px, the 14 px icon,
-            // 5 px, the label, 8 px.
-            .padding_left = .toolbar_pad,
-            .padding_right = .md,
-            .padding_y = .xs,
-            .gap = .picker_tail,
-            .align_y = .center,
-            .fill = if (open) .raised else .none,
-            .radius = .inner,
-        });
         // A label with an icon draws only the icon, so the word is a label of its own.
         const ink: ymui.command.ColorToken = if (open) .strong else .muted;
+        var button_tree = elements.open(ctx);
         // The icon's text is what a terminal draws in its place.
-        _ = try ymui.label(ctx, @src(), "⌕", .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-            .icon = .search,
-            .icon_size = .medium,
-        });
-        const word: ymui.element.LabelOptions = .{ .role = .small, .color = ink, .wrap = .none };
-        _ = try ymui.label(ctx, @src(), TEXT_RELATED, word);
-        ymui.row_end(ctx);
+        const search = elements.text("⌕").text_role(.small).text_color(.muted)
+            .whitespace_nowrap().icon(.search).icon_size(.medium);
+        const word = elements.text(TEXT_RELATED).text_role(.small).text_color(ink)
+            .whitespace_nowrap();
+        const button = try ctx.make_id(@src(), .none);
+        // reference: src/gui/app_ask_refs.odin:229 and 239-240: 6 px, the 14 px icon,
+        // 5 px, the label, 8 px.
+        try button_tree.lower(ctx, div().with_id(button).tag("ask_related").pl(.toolbar_pad)
+            .pr(.md).py(.xs).gap(.picker_tail).items_center().bg(if (open) .raised else .none)
+            .rounded(.inner).child(search).child(word));
+        button_tree.close();
         try ymui.Tooltip.new(button).text(TEXT_RELATED_TIP).side(.above).show(ctx);
         if (ctx.target_of(button)) |target| {
             if (ymui.element.clicked(ctx, @src(), target)) {
@@ -1273,8 +1230,14 @@ pub const AskCard = struct {
                 }
             }
         }
-        ymui.row_end(ctx);
-        ymui.column_end(ctx);
+        row.end(ctx);
+        refs.end(ctx);
+    }
+
+    /// One row of the flowed ref chips; `line` keys it among the rows of the refs column.
+    fn chip_row(ctx: *Context, line: u32) Error!elements.Tree {
+        var tree = elements.open(ctx);
+        return tree.begin_free(ctx, div().key(line).gap(.xs).items_center());
     }
 
     /// Looks for the question's words, what the model says it knows and the choices.
@@ -1323,32 +1286,16 @@ pub const AskCard = struct {
             const key: ymui.id.Key = .{ .number = index };
             const hit_id = try ctx.make_id(@src(), key);
             const hot = if (ctx.target_of(hit_id)) |target| ctx.hovered(target) else false;
-            try ymui.element.box_open(ctx, hit_id, .{
-                .tag = "ask_related_hit",
-                .direction = .row,
-                .width = .grow,
-                .padding_x = .sm,
-                .gap = .sm,
-                .align_y = .center,
-                .fill = if (hot) .hover else .none,
-                .radius = .inner,
-                .clip_x = true,
-            });
             var who_bytes: [LABEL_BYTES_MAX]u8 = undefined;
             const who = who_text(sources.timeline.row(hit.row), sources, &who_bytes);
-            _ = try ymui.label(ctx, @src(), who, .{
-                .key = key,
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            _ = try ymui.label(ctx, @src(), hit.snippet, .{
-                .key = key,
-                .role = .small,
-                .color = if (hot) .strong else .text,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
+            var hit_tree = elements.open(ctx);
+            try hit_tree.lower(ctx, div().with_id(hit_id).tag("ask_related_hit").w(.grow)
+                .px(.sm).gap(.sm).items_center().bg(if (hot) .hover else .none)
+                .rounded(.inner).overflow_x_hidden()
+                .child(elements.text(who).text_role(.small).text_color(.muted).whitespace_nowrap())
+                .child(elements.text(hit.snippet).text_role(.small)
+                .text_color(if (hot) .strong else .text).whitespace_nowrap()));
+            hit_tree.close();
             const who_w = ctx.text_size(.small, who).width + 5 * char_w;
             const snippet_room = @max(0, width - who_w - 2 * char_w);
             if (ctx.text_size(.small, hit.snippet).width > snippet_room) {
@@ -1519,13 +1466,9 @@ pub const AskCard = struct {
         const rows = shown_count + @intFromBool(q.allow_other);
         if (rows == 0) return null;
         const text_w = layouts_text_w(width, scale, cells);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "ask_options",
-            .width = .grow,
-            .border = .thin,
-            .radius = .inner,
-            .overlay_border = true,
-        });
+        var options_tree = elements.open(ctx);
+        const options_box = try options_tree.begin_free(ctx, div().at(@src()).tag("ask_options")
+            .flex_col().w(.grow).border(.thin).rounded(.inner).overlay_border());
         var prev_sec: []const u8 = "";
         for (shown, 0..) |index, position| {
             const opt = q.options[index];
@@ -1536,30 +1479,18 @@ pub const AskCard = struct {
                 const top = layout.row_tops[position];
                 const rh = layout.row_heights[position];
                 if (top + rh <= vis_top + 0.5 or top >= vis_bot - 0.5) {
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = index },
-                        .width = .grow,
-                        .height = .{ .fixed = rh },
-                    });
-                    ymui.row_end(ctx);
+                    var spacer_tree = elements.open(ctx);
+                    try spacer_tree.lower(ctx, div().key(index).w(.grow).h(.{ .fixed = rh }));
+                    spacer_tree.close();
                     continue;
                 }
             }
             if (new_section) {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = index },
-                    .tag = "ask_section",
-                    .width = .grow,
-                    .padding_x = .md,
-                    .padding_y = .xs,
-                });
-                _ = try ymui.label(ctx, @src(), opt.section, .{
-                    .key = .{ .number = index },
-                    .role = .small,
-                    .color = .faint_text,
-                    .wrap = .none,
-                });
-                ymui.row_end(ctx);
+                var section_tree = elements.open(ctx);
+                try section_tree.lower(ctx, div().key(index).tag("ask_section").w(.grow)
+                    .px(.md).py(.xs).child(elements.text(opt.section).text_role(.small)
+                    .text_color(.faint_text).whitespace_nowrap()));
+                section_tree.close();
             }
             try card.draw_option(ctx, q, @intCast(position), index, text_w, scale, cells, sources);
         }
@@ -1567,7 +1498,7 @@ pub const AskCard = struct {
         if (q.allow_other) {
             outcome = try card.draw_other(ctx, q, shown_count, text_w, sources);
         }
-        ymui.column_end(ctx);
+        options_box.end(ctx);
         return outcome;
     }
 
@@ -1702,14 +1633,10 @@ pub const AskCard = struct {
         sources: *Sources,
     ) Error!?Outcome {
         const draft = &card.drafts[card.cur];
-        const row = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_other",
-            .width = .grow,
-            .padding_x = .md,
-            .padding_y = .sm,
-            .gap = .sm,
-            .align_y = .start,
-        });
+        const row = try ctx.make_id(@src(), .none);
+        var row_tree = elements.open(ctx);
+        const row_box = try row_tree.begin_free(ctx, div().with_id(row).tag("ask_other")
+            .w(.grow).px(.md).py(.sm).gap(.sm).items_start());
         if (count < DIGITS.len) {
             try ymui.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
         }
@@ -1748,7 +1675,7 @@ pub const AskCard = struct {
                 .format = DropCtx.format,
             })
             .show(ctx, @src());
-        ymui.row_end(ctx);
+        row_box.end(ctx);
         card.focus_field = null;
         card.other_id = typed.id;
         card.other_caret = typed.caret;
@@ -1766,12 +1693,9 @@ pub const AskCard = struct {
     /// button.
     fn draw_footer(card: *AskCard, ctx: *Context, q: ask.Question) Error!?Outcome {
         const draft = &card.drafts[card.cur];
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_footer",
-            .width = .grow,
-            .gap = .sm,
-            .align_y = .center,
-        });
+        var footer_tree = elements.open(ctx);
+        const footer = try footer_tree.begin_free(ctx, div().at(@src()).tag("ask_footer")
+            .w(.grow).gap(.sm).items_center());
         if (q.key.len > 0) {
             const remember = &draft.remember;
             _ = try ymui.Checkbox.new(.none).label(TEXT_REMEMBER).checked(remember)
@@ -1810,7 +1734,7 @@ pub const AskCard = struct {
             .disabled = !can,
         };
         if (try ymui.Button.wide(ctx, @src(), label, primary_options)) outcome = card.primary();
-        ymui.row_end(ctx);
+        footer.end(ctx);
         return outcome;
     }
 };
@@ -1941,14 +1865,13 @@ fn open_scroll_clip(
     height: ymui.element.Sizing,
     clip_y: bool,
     offset_y: f32,
-) Error!void {
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .width = .{ .fixed = width },
-        .height = height,
-        .clip_x = true,
-        .clip_y = clip_y,
-    });
+) Error!ScrollClip {
+    var outer_tree = elements.open(ctx);
+    const outer_div = div().with_id(id).tag(tag).w(.{ .fixed = width }).h(height);
+    const outer = try outer_tree.begin_free(ctx, if (clip_y)
+        outer_div.overflow_hidden()
+    else
+        outer_div.overflow_x_hidden());
     const clip_id = try ctx.make_id(@src(), .none);
     var clip = ymui.element.box_declaration(ctx, .{
         .width = .{ .fixed = width },
@@ -1958,17 +1881,19 @@ fn open_scroll_clip(
     });
     clip.clip.child_offset = .{ .x = 0, .y = if (clip_y) -offset_y else 0 };
     try ctx.open(clip_id, clip, .{});
-    try ymui.element.box_open(ctx, content_id, .{
-        .direction = .column,
-        .width = .{ .fixed = width },
-        .height = .fit,
-    });
+    var content_tree = elements.open(ctx);
+    const content = try content_tree.begin_free(ctx, div().with_id(content_id).flex_col()
+        .w(.{ .fixed = width }).h(.fit));
+    return .{ .outer = outer, .content = content };
 }
 
-fn close_scroll_clip(ctx: *Context) void {
+/// The boxes that `open_scroll_clip` opens around the clip box with the scroll offset.
+const ScrollClip = struct { outer: elements.Tree, content: elements.Tree };
+
+fn close_scroll_clip(ctx: *Context, scroll_clip: ScrollClip) void {
+    scroll_clip.content.end(ctx);
     ctx.close();
-    ctx.close();
-    ctx.close();
+    scroll_clip.outer.end(ctx);
 }
 
 fn wheel_scroll_box(
@@ -2097,15 +2022,9 @@ fn draw_fade_edge(
 
 /// Draws the formatted Markdown preview of the active option (`app_ask.odin:542`, `773`).
 fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "ask_preview",
-        .width = .grow,
-        .padding = .sm,
-        .gap = .xs,
-        .fill = .code,
-        .border = .thin,
-        .radius = .inner,
-    });
+    var preview_tree = elements.open(ctx);
+    const preview = try preview_tree.begin_free(ctx, div().at(@src()).tag("ask_preview")
+        .flex_col().w(.grow).p(.sm).gap(.xs).bg(.code).border(.thin).rounded(.inner));
     var lines: markdown.Lines = .init(preview_md, true);
     var drawn: u32 = 0;
     var is_diff = false;
@@ -2153,22 +2072,19 @@ fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
         }
         drawn += 1;
     }
-    ymui.column_end(ctx);
+    preview.end(ctx);
 }
 
 const PreviewTokenKind = enum { plain, keyword, string, number, comment, punct };
 const PreviewToken = struct { end: usize, kind: PreviewTokenKind };
 
 fn draw_code_tokens(ctx: *Context, line: []const u8, line_key: u32) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = line_key },
-        .width = .grow,
-        .gap = .none,
-        .clip_x = true,
-    });
+    var row_tree = elements.open(ctx);
+    const row = try row_tree.begin_free(ctx, div().key(line_key).w(.grow).gap(.none)
+        .overflow_x_hidden());
+    defer row.end(ctx);
     if (line.len == 0) {
         _ = try ymui.label(ctx, @src(), " ", .{ .role = .mono, .wrap = .none });
-        ymui.row_end(ctx);
         return;
     }
     var pos: usize = 0;
@@ -2189,7 +2105,6 @@ fn draw_code_tokens(ctx: *Context, line: []const u8, line_key: u32) Error!void {
         });
         pos = tok.end;
     }
-    ymui.row_end(ctx);
 }
 
 fn next_preview_token(line: []const u8, start: usize) PreviewToken {
@@ -2474,18 +2389,10 @@ fn draw_chip(
         null;
     const id = try ctx.make_id(@src(), .{ .number = key });
     const hot = chip.ok and if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .direction = .row,
-        .width_max = width_max,
-        .padding_x = .sm,
-        .padding_y = .xs,
-        .gap = if (file_icon != null) .file_icon_gap else .none,
-        .align_y = .center,
-        .fill = if (hot) .hover else .raised,
-        .radius = .inner,
-        .clip_x = true,
-    });
+    var chip_tree = elements.open(ctx);
+    const chip_box = try chip_tree.begin_free(ctx, div().with_id(id).tag(tag).max_w(width_max)
+        .px(.sm).py(.xs).gap(if (file_icon != null) .file_icon_gap else .none).items_center()
+        .bg(if (hot) .hover else .raised).rounded(.inner).overflow_x_hidden());
     if (file_icon) |fi| {
         _ = try ymui.label(ctx, @src(), "", .{
             .key = .{ .number = key + 10_000 },
@@ -2502,7 +2409,7 @@ fn draw_chip(
         .wrap = .none,
         .icon = icon,
     });
-    ymui.box_end(ctx);
+    chip_box.end(ctx);
     try ymui.Tooltip.new(id).text(chip.tip).side(.above).show(ctx);
     if (!chip.ok) return;
     const target = ctx.target_of(id) orelse return;

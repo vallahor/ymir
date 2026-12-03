@@ -14,6 +14,9 @@ const Id = ymui.Id;
 const Rect = ymui.metrics.Rect;
 const TextRole = ymui.metrics.TextRole;
 const Writer = std.Io.Writer;
+const elements = ymui.elements;
+const div = elements.div;
+const Gap = ymui.components.Gap;
 
 pub const PlanState = plan_view.PlanState;
 pub const StepState = plan_view.StepState;
@@ -849,11 +852,9 @@ pub fn worker_plan_popup(
     defer ymui.Overlay.end(ctx);
 
     // Header row: [previous] {title} [next]
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .align_y = .center,
-        .gap = .sm,
-    });
+    var header_tree = elements.open(ctx);
+    const header = try header_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
+        .gap(.sm));
     if (try plan_nav_button(
         ctx,
         "plan_popup_prev",
@@ -863,18 +864,11 @@ pub fn worker_plan_popup(
     )) {
         go_older = true;
     }
-    const title_box = try ymui.row_begin(ctx, @src(), .{
-        .tag = "plan_popup_title",
-        .width = .grow,
-        .align_x = .center,
-        .clip_x = true,
-    });
-    _ = try ymui.label(ctx, @src(), c.title, .{
-        .role = .h3,
-        .color = .strong,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    var title_tree = elements.open(ctx);
+    const title_box = try title_tree.lower_id(ctx, div().at(@src()).tag("plan_popup_title")
+        .w(.grow).justify_center().overflow_x_hidden()
+        .child(elements.text(c.title).text_role(.h3).text_color(.strong).whitespace_nowrap()));
+    title_tree.close();
     try ymui.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
     if (try plan_nav_button(
         ctx,
@@ -885,7 +879,7 @@ pub fn worker_plan_popup(
     )) {
         go_newer = true;
     }
-    ymui.row_end(ctx);
+    header.end(ctx);
 
     if ((go_older or go_newer) and at != null) {
         const target = ids.v[if (go_older) at.? + 1 else at.? - 1];
@@ -901,25 +895,11 @@ pub fn worker_plan_popup(
     }
 
     // Meta row: centered meta + Close at the right end.
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .align_y = .center,
-        .gap = .sm,
-    });
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = PLAN_NAV * scale } });
-    ymui.box_end(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "plan_popup_meta",
-        .width = .grow,
-        .align_x = .center,
-        .clip_x = true,
-    });
-    _ = try ymui.label(ctx, @src(), c.meta, .{
-        .role = .small,
-        .color = .muted,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    var meta_tree = elements.open(ctx);
+    const meta_text = div().tag("plan_popup_meta").w(.grow).justify_center().overflow_x_hidden()
+        .child(elements.text(c.meta).text_role(.small).text_color(.muted).whitespace_nowrap());
+    const meta = try meta_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center().gap(.sm)
+        .child(Gap.w(PLAN_NAV * scale)).child(meta_text));
     if (try ymui.IconButton.button(ctx, @src(), .close, .{
         .tag = "worker_plan_close",
         .size = .compact,
@@ -928,7 +908,7 @@ pub fn worker_plan_popup(
         outcome.closed = true;
         outcome.redo_frame = true;
     }
-    ymui.row_end(ctx);
+    meta.end(ctx);
 
     // Auto-scroll to active step once per (owner, page).
     const pitch = plan_popup_pitch(c.line_h.ui, scale);
@@ -953,49 +933,32 @@ pub fn worker_plan_popup(
     });
     defer ymui.scroll_area.scroll_area_end(ctx);
 
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .xs,
-    });
-    defer ymui.column_end(ctx);
-
+    var body_tree = elements.open(ctx);
+    const body = div().flex_col().w(.grow).gap(.xs);
     if (c.summary.len > 0) {
-        for (c.lines.items[c.summary_lines[0]..c.summary_lines[1]], 0..) |lr, li| {
+        for (c.lines.items[c.summary_lines[0]..c.summary_lines[1]]) |lr| {
             const line_text = if (lr.end <= c.summary.len and lr.start <= lr.end)
                 c.summary[lr.start..lr.end]
             else
                 "";
-            _ = try ymui.label(ctx, @src(), if (line_text.len > 0) line_text else " ", .{
-                .key = .{ .number = li },
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
+            _ = body.child(elements.text(if (line_text.len > 0) line_text else " ")
+                .text_role(.small).text_color(.muted).whitespace_nowrap());
         }
     }
+    const column = try body_tree.begin_free(ctx, body);
+    defer column.end(ctx);
 
+    var rows_tree = elements.open(ctx);
+    defer rows_tree.close();
     for (c.rows.items, 0..) |row, ri| {
         const si = plan_view.step_icon(row.state);
-        const row_id = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = ri },
-            .width = .grow,
-            .gap = .sm,
-            .padding_x = .xs,
-            .fill = if (row.assigned) .hover else .none,
-            .radius = .round,
-            .align_y = .center,
-            .clip_x = true,
-        });
-        _ = try ymui.label(ctx, @src(), si.icon.glyph(), .{
-            .icon = si.icon,
-            .color = si.color,
-            .wrap = .none,
-        });
-        _ = try ymui.label(ctx, @src(), row.title, .{
-            .color = if (row.assigned) .accent else .text,
-            .wrap = .none,
-        });
-        ymui.row_end(ctx);
+        const row_id = try rows_tree.lower_id(ctx, div().key(ri).w(.grow).gap(.sm).px(.xs)
+            .bg(if (row.assigned) .hover else .none).rounded(.round).items_center()
+            .overflow_x_hidden()
+            .child(elements.text(si.icon.glyph()).icon(si.icon).text_color(si.color)
+                .whitespace_nowrap())
+            .child(elements.text(row.title).text_color(if (row.assigned) .accent else .text)
+            .whitespace_nowrap()));
         if (row.meta.len > 0) {
             try ymui.Tooltip.new(row_id).text(row.meta).side(.above).show(ctx);
         }
