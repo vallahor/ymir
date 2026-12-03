@@ -949,6 +949,96 @@ test "worker tabs: the bar changes ends without changing content and Back restor
     try testing.expect(ctx.find_tag("prompt") != null);
 }
 
+// reference: src/gui/app_worker_activity_test.odin:224-265 (draw_worker_status_row: usage
+// left in the order ctx, tokens, cost with its hover; the phase centered; the model right with
+// its hover) and src/gui/app_center.odin:124-126 (the row where the composer would be).
+test "worker status row: a worker tab ends in the read-only status row, with no empty box" {
+    for ([_]f32{ 1, 2 }) |scale| {
+        var app: App = .init(testing.allocator);
+        defer app.deinit();
+        try app.set_current("root");
+        try app.workers.update(.{
+            .session = "worker_1",
+            .state = "running",
+            .activity = "thinking",
+            .model = "anthropic/claude-sonnet-4-6",
+            .usage = .{ .input = 1234567, .output = 987654, .cost = 12.3456 },
+        });
+        app.workers.meta[0].ctx_tokens = 55555;
+        app.workers.meta[0].ctx_window = 200000;
+        app.workers.meta[0].thinking.set("high");
+        app.open_worker(0);
+        const ctx = try Context.create(testing.allocator, .{});
+        defer ctx.destroy(testing.allocator);
+        const size: ymui.metrics.Size = .{ .width = 1400, .height = 900 };
+        var t: Testing = .init(testing.allocator, .pixels(size, scale));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        try testing.expect(ctx.find_tag("prompt") == null);
+        try testing.expect(ctx.find_tag("prompt_card") == null);
+        const card = ctx.box_of(ctx.find_tag("center_card").?).?;
+        const timeline = ctx.box_of(ctx.find_tag("timeline") orelse
+            return error.MissingTimeline).?;
+        const row = ctx.box_of(ctx.find_tag("worker_status") orelse
+            return error.MissingStatusRow).?;
+        const usage = ctx.box_of(ctx.find_tag("worker_status_usage").?).?;
+        const activity = ctx.box_of(ctx.find_tag("worker_status_activity").?).?;
+        const model = ctx.box_of(ctx.find_tag("worker_status_model").?).?;
+        // The row sits at the bottom, under the timeline, inside the card.
+        try testing.expect(timeline.y + timeline.height <= row.y + 0.5);
+        try testing.expect(row.y + row.height <= card.y + card.height + 0.5);
+        try testing.expect(card.y + card.height - (row.y + row.height) <= 12 * scale);
+        try testing.expect(usage.x + usage.width <= activity.x + 0.5);
+        try testing.expect(activity.x + activity.width <= model.x + 0.5);
+        try testing.expectApproxEqAbs(row.center().x, activity.center().x, scale);
+        // No empty box: nothing is drawn between the timeline and the card's bottom but the row.
+        var ctx_x: ?f32 = null;
+        var input_x: ?f32 = null;
+        var output_x: ?f32 = null;
+        var cost_x: ?f32 = null;
+        var phase = false;
+        for (ctx.commands.items) |cmd| {
+            if (cmd.z != 0) continue;
+            const below = cmd.box.y >= timeline.y + timeline.height - 0.5 and
+                cmd.box.y < card.y + card.height and
+                cmd.box.x >= card.x and cmd.box.x < card.x + card.width;
+            switch (cmd.kind) {
+                .border, .rectangle => if (below) return error.EmptyBox,
+                .text => |text| {
+                    const bytes = ctx.event_text(text.text);
+                    if (std.mem.eql(u8, bytes, "28% · 55k/200k")) ctx_x = cmd.box.x;
+                    if (std.mem.eql(u8, bytes, "↑1.2M")) input_x = cmd.box.x;
+                    if (std.mem.eql(u8, bytes, "↓987k")) output_x = cmd.box.x;
+                    if (std.mem.eql(u8, bytes, "$12.35")) cost_x = cmd.box.x;
+                    if (std.mem.eql(u8, bytes, "Thinking") and row.contains(cmd.box.center()))
+                        phase = true;
+                },
+                else => {},
+            }
+        }
+        try testing.expect(phase);
+        try testing.expect(ctx_x.? < input_x.? and input_x.? < output_x.?);
+        try testing.expect(output_x.? < cost_x.?);
+        // The hovers: the usage's numbers, then the model and its thinking level.
+        try t.move_to(ctx, "worker_status_usage");
+        _ = try t.settle(ctx, &app);
+        t.clock_ms += 500;
+        _ = try t.settle(ctx, &app);
+        const usage_tip = ctx.tooltip_request orelse return error.MissingTooltip;
+        try testing.expectEqualStrings("Context: 55555 / 200000\nTokens: 2222221\n" ++
+            "Input: 1234567 · Output: 987654\n" ++
+            "Answer cost: reported $12.35 (excludes summaries and keepwarm)", ctx.event_text(
+            usage_tip.text,
+        ));
+        try t.move_to(ctx, "worker_status_model");
+        _ = try t.settle(ctx, &app);
+        t.clock_ms += 500;
+        _ = try t.settle(ctx, &app);
+        const model_tip = ctx.tooltip_request orelse return error.MissingTooltip;
+        try testing.expectEqualStrings("claude-sonnet-4-6 · high", ctx.event_text(model_tip.text));
+    }
+}
+
 test "worker tabs: only the root's fresh updates change the roster; worker input stays local" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

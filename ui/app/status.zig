@@ -1229,37 +1229,41 @@ pub const Status = struct {
 
     fn draw_ring(status: *const Status, ctx: *Context) Error!void {
         var buffer: [PART_BYTES_MAX]u8 = undefined;
-        const scale = ctx.metrics.line / 20;
-        const diameter = RING_PX * scale;
-        const percent = status.context_percent();
-        const color = ring_color(percent);
-        {
-            const canvas = try ymui.canvas_begin(ctx, @src(), .{
-                .tag = "status_ctx_ring",
-                .width = .{ .fixed = diameter },
-                .height = .{ .fixed = diameter },
-            });
-            defer ymui.canvas_end(ctx);
-            const thick = @max(2.5 * scale, 1);
-            const center: ymui.Canvas.Point = .{ .x = diameter / 2, .y = diameter / 2 };
-            const radius = diameter / 2 - thick / 2;
-            const track: ymui.Canvas.LineOptions = .{ .color = .border_focus, .width = thick };
-            try canvas.arc(center, radius, 0, std.math.tau, track);
-            const used = percent orelse 0;
-            if (used > 0) {
-                const fraction: f32 = @floatFromInt(@min(used, 100));
-                // A sliver shows that something is used.
-                const sweep = @max(fraction / 100, 0.04) * std.math.tau;
-                const fill: ymui.Canvas.LineOptions = .{ .color = color, .width = thick };
-                try canvas.arc(center, radius, -std.math.pi / 2.0, sweep, fill);
-            }
-        }
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = RING_GAP_PX * scale } });
-        ymui.box_end(ctx);
-        const label: ymui.element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
-        _ = try ymui.label(ctx, @src(), status.ring_text(&buffer), label);
+        try draw_context_ring(ctx, status.context_percent(), status.ring_text(&buffer));
     }
 };
+
+/// The context ring filled clockwise from 12 o'clock by `percent`, then `text` in its color.
+pub fn draw_context_ring(ctx: *Context, percent: ?i128, text: []const u8) Error!void {
+    const scale = ctx.metrics.line / 20;
+    const diameter = RING_PX * scale;
+    const color = ring_color(percent);
+    {
+        const canvas = try ymui.canvas_begin(ctx, @src(), .{
+            .tag = "status_ctx_ring",
+            .width = .{ .fixed = diameter },
+            .height = .{ .fixed = diameter },
+        });
+        defer ymui.canvas_end(ctx);
+        const thick = @max(2.5 * scale, 1);
+        const center: ymui.Canvas.Point = .{ .x = diameter / 2, .y = diameter / 2 };
+        const radius = diameter / 2 - thick / 2;
+        const track: ymui.Canvas.LineOptions = .{ .color = .border_focus, .width = thick };
+        try canvas.arc(center, radius, 0, std.math.tau, track);
+        const used = percent orelse 0;
+        if (used > 0) {
+            const fraction: f32 = @floatFromInt(@min(used, 100));
+            // A sliver shows that something is used.
+            const sweep = @max(fraction / 100, 0.04) * std.math.tau;
+            const fill: ymui.Canvas.LineOptions = .{ .color = color, .width = thick };
+            try canvas.arc(center, radius, -std.math.pi / 2.0, sweep, fill);
+        }
+    }
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = RING_GAP_PX * scale } });
+    ymui.box_end(ctx);
+    const label: ymui.element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
+    _ = try ymui.label(ctx, @src(), text, label);
+}
 
 /// The ring's diameter and the gap before its text, in logical px at a 20 px line.
 const RING_PX = 13;
