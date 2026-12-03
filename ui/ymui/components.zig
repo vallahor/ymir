@@ -311,6 +311,7 @@ pub const FoldSummary = @import("kit/fold_summary.zig");
 pub const SettingsRow = @import("kit/settings_row.zig");
 pub const SectionHeader = @import("kit/section_header.zig");
 pub const PageColumn = @import("kit/page_column.zig");
+pub const SettingsPage = @import("kit/settings_page.zig");
 
 /// Text input wrapping `ui/ymui/text_input.zig`.
 pub const Input = struct {
