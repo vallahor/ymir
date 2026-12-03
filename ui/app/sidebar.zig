@@ -2119,42 +2119,32 @@ fn side_name(
     branch: []const u8,
     name_color: ColorToken,
 ) Error!void {
-    const row_id = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .label_gap,
-        .align_y = .center,
-        .clip_x = true,
-    });
+    const row_id = try ctx.make_id(@src(), .none);
     const shown_name = if (name.len > 0) name else "Sessions";
-    _ = try ymui.label(ctx, @src(), shown_name, .{
-        .role = .bold,
-        .color = name_color,
-        .wrap = .none,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = div().with_id(row_id).flex_row().w(.grow).gap(.label_gap).items_center()
+        .overflow_x_hidden()
+        .child(elements.text(shown_name).text_role(.bold).text_color(name_color)
+        .whitespace_nowrap());
+    var place_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     if (place.len > 0) {
         // The row's width of the frame before; the first frame shows the whole place.
         const row_width = if (ctx.box_of(row_id)) |box| box.width else 0;
         const room = row_width - ctx.text_size(.bold, shown_name).width -
             ctx.metrics.gap(.label_gap);
-        var place_buffer: [TEXT_BYTES_MAX]u8 = undefined;
         const shown_place = if (row_width > 0)
             fit_text(ctx, .small, place, @max(0, room), &place_buffer)
         else
             place;
-        _ = try ymui.label(ctx, @src(), shown_place, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
+        row = row.child(elements.text(shown_place).text_role(.small).text_color(.muted)
+            .whitespace_nowrap());
     }
     if (branch.len > 0) {
-        _ = try ymui.label(ctx, @src(), branch, .{
-            .role = .small,
-            .color = .faint,
-            .wrap = .none,
-        });
+        row = row.child(elements.text(branch).text_role(.small).text_color(.faint)
+            .whitespace_nowrap());
     }
-    ymui.row_end(ctx);
+    try tree.lower(ctx, row);
     if (ctx.box_of(row_id)) |box| {
         const needed = ctx.text_size(.bold, shown_name).width +
             (if (branch.len > 0) ctx.text_size(.small, branch).width + 8 else 0);
