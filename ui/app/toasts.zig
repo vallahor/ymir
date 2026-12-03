@@ -712,7 +712,7 @@ fn draw_recent_error_row(ctx: *Context, index: u32, err_text: []const u8) Error!
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    if (try ymui.buttons.button(ctx, @src(), "Copy", .{
+    if (try ymui.Button.draw(ctx, @src(), "Copy", .{
         .key = .{ .number = index },
         .tag = "copy_err",
         .variant = .subtle,

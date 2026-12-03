@@ -475,10 +475,10 @@ pub const Card = struct {
                 );
                 _ = deny_r;
                 _ = allow_r;
-                if (try ymui.buttons.button(ctx, @src(), "Decline  Esc", .{ .tag = "dlg_deny" })) {
+                if (try ymui.Button.draw(ctx, @src(), "Decline  Esc", .{ .tag = "dlg_deny" })) {
                     if (answer == null) answer = .{ .confirm = false };
                 }
-                if (try ymui.buttons.button(ctx, @src(), "Approve  Enter", .{
+                if (try ymui.Button.draw(ctx, @src(), "Approve  Enter", .{
                     .tag = "dlg_allow",
                     .variant = .primary,
                 })) {
@@ -507,10 +507,10 @@ pub const Card = struct {
                 );
                 _ = ok_r;
                 _ = cancel_r;
-                if (try ymui.buttons.button(ctx, @src(), "Cancel  Esc", .{ .tag = "dlg_cancel" })) {
+                if (try ymui.Button.draw(ctx, @src(), "Cancel  Esc", .{ .tag = "dlg_cancel" })) {
                     if (answer == null) answer = .cancelled;
                 }
-                if (try ymui.buttons.button(ctx, @src(), submit_label, .{
+                if (try ymui.Button.draw(ctx, @src(), submit_label, .{
                     .tag = "dlg_ok",
                     .variant = .primary,
                 })) {

@@ -1860,7 +1860,7 @@ pub const App = struct {
         _ = try ymui.label(ctx, @src(), "The agent exited", .{ .wrap = .none, .color = .danger });
         ymui.column_end(ctx);
         try ymui.Tooltip.new(text_slot).text("The agent exited").side(.above).show(ctx);
-        const clicked = try ymui.button(ctx, @src(), "Restart", .{ .tag = "ymir_restart" });
+        const clicked = try ymui.Button.wide(ctx, @src(), "Restart", .{ .tag = "ymir_restart" });
         if (ctx.find_tag("ymir_restart")) |restart_id| {
             try ymui.Tooltip.new(restart_id)
                 .text("Start the agent again for this session")
@@ -3785,7 +3785,7 @@ pub const App = struct {
             defer ymui.row_end(ctx);
             const has_plan = app.workers.plan_lengths[worker_idx] > 0;
             const planner_tip: []const u8 = if (has_plan) "planner" else "No current own plan";
-            if (try ymui.button(ctx, @src(), plan_view_file.TEXT_TITLE, .{
+            if (try ymui.Button.wide(ctx, @src(), plan_view_file.TEXT_TITLE, .{
                 .tag = "worker_planner",
                 .on = app.workers.plan_popups[worker_idx],
             })) {
@@ -3839,7 +3839,7 @@ pub const App = struct {
         });
         defer ymui.row_end(ctx);
         if (has_dialog) {
-            if (try ymui.buttons.button(ctx, @src(), answer_label, .{
+            if (try ymui.Button.draw(ctx, @src(), answer_label, .{
                 .tag = "wbar_answer",
                 .variant = .primary,
             })) {
@@ -3847,7 +3847,7 @@ pub const App = struct {
                 ctx.refresh(@src());
             }
         }
-        if (try ymui.button(ctx, @src(), back, .{ .tag = "worker_bar_back" })) {
+        if (try ymui.Button.wide(ctx, @src(), back, .{ .tag = "worker_bar_back" })) {
             app.activate_worker_tab(null);
             ctx.refresh(@src());
         }

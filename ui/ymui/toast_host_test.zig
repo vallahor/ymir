@@ -1,5 +1,6 @@
 //! Test the notices with recorded layout, pointer events and a manual frame clock.
 const std = @import("std");
+const Button = @import("kit/button.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -19,7 +20,7 @@ const Model = struct {
     result: host.Result = .{},
 
     pub fn run(model: *Model, ctx: *context.Context) context.Error!void {
-        _ = try element.button(ctx, @src(), "Page", .{ .tag = "page" });
+        _ = try Button.wide(ctx, @src(), "Page", .{ .tag = "page" });
         model.result = try model.options.show(ctx, @src(), &model.toasts);
     }
 };

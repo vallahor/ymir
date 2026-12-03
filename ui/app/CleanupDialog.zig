@@ -471,9 +471,10 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
             .tag = "wcu_title",
         });
         ymui.column_end(ctx);
-        if (try ymui.icon_button(ctx, @src(), .close, .{
+        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+            .size = .medium,
             .tag = "wcu_close",
-            .tip = "Close (Esc)",
+            .tooltip_text = "Close (Esc)",
             .accessible_label = "Close",
         })) {
             if (!is_busy) {
@@ -693,9 +694,9 @@ fn draw_button(
     ctx: *Context,
     label: []const u8,
     tag: []const u8,
-    variant: ymui.buttons.Variant,
+    variant: ymui.Button.Variant,
 ) ymui.context.Error!bool {
-    return ymui.buttons.button(ctx, @src(), label, .{
+    return ymui.Button.draw(ctx, @src(), label, .{
         .tag = tag,
         .variant = variant,
         .size = .large,

@@ -351,9 +351,10 @@ pub fn draw(
             .tag = "quit_title",
         });
         ymui.column_end(ctx);
-        if (try ymui.icon_button(ctx, @src(), .close, .{
+        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+            .size = .medium,
             .tag = "quit_close",
-            .tip = "Close (Esc)",
+            .tooltip_text = "Close (Esc)",
             .accessible_label = "Close",
         })) return q.close(ctx);
     }
@@ -463,7 +464,7 @@ fn draw_button(
     primary: bool,
     tab_index: u16,
 ) ymui.context.Error!bool {
-    return ymui.buttons.button(ctx, @src(), label, .{
+    return ymui.Button.draw(ctx, @src(), label, .{
         .tag = tag,
         .variant = if (primary) .primary else .secondary,
         .size = .large,

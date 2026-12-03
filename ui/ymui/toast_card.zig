@@ -1,5 +1,7 @@
 //! A single-line notice. The buttons take the full card height; the glyphs do not.
 const std = @import("std");
+const IconButton = @import("kit/icon_button.zig");
+const Button = @import("kit/button.zig");
 const command = @import("command.zig");
 const component = @import("component.zig");
 const context = @import("context.zig");
@@ -49,8 +51,8 @@ pub fn button(
     tag: []const u8,
 ) context.Error!bool {
     if (ctx.metrics.unit == .cell) return switch (control) {
-        .close => component.icon_button(ctx, src, .close, .{ .tag = tag }),
-        .action => |label| element.button(ctx, src, label, .{ .tag = tag, .style = .subtle }),
+        .close => IconButton.button(ctx, src, .close, .{ .size = .medium, .tag = tag }),
+        .action => |label| Button.wide(ctx, src, label, .{ .tag = tag, .variant = .subtle }),
     };
     const id = try ctx.make_id(src, .none);
     const hit = try element.interact(ctx, src, id, .{});

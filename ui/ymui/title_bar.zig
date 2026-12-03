@@ -2,7 +2,8 @@
 //! The kit reports actions only. The host owns the window and its state.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const command = @import("command.zig");
@@ -115,7 +116,7 @@ pub fn breadcrumbs(
                 .color = .strong,
                 .wrap = .none,
             });
-        } else if (try buttons.button(ctx, @src(), crumb.label, .{
+        } else if (try Button.draw(ctx, @src(), crumb.label, .{
             .key = key,
             .tag = crumb.tag,
             .variant = .link,
@@ -145,7 +146,7 @@ pub fn title_bar_end(ctx: *Context, src: SourceLocation, frame: Frame) Error!Act
         .{ .action = .close, .icon = .close, .label = "Close" },
     };
     for (controls) |control| {
-        if (try buttons.icon_only(ctx, @src(), control.icon, .{
+        if (try IconButton.button(ctx, @src(), control.icon, .{
             .key = .{ .number = @backingInt(control.action) },
             .size = .compact,
             .accessible_label = control.label,

@@ -334,7 +334,7 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
             "Refresh",
         )
     else
-        try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
+        try ymui.Button.wide(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
     ymui.row_end(ctx);
     if (refresh) {
         files.menu = null;

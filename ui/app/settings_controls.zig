@@ -425,10 +425,11 @@ pub fn stepper(
         .align_y = .center,
     });
     defer ymui.row_end(ctx);
-    const less = try ymui.icon_button(ctx, @src(), .chevron_down, .{
+    const less = try ymui.IconButton.button(ctx, @src(), .chevron_down, .{
+        .size = .medium,
         .tag = options.less_tag,
         .accessible_label = options.less_label,
-        .tip = options.less_label,
+        .tooltip_text = options.less_label,
         .disabled = !can_down,
     });
     _ = try ymui.box_begin(ctx, @src(), .{
@@ -439,10 +440,11 @@ pub fn stepper(
     });
     _ = try ymui.label(ctx, @src(), value_text, .{ .wrap = .none });
     ymui.box_end(ctx);
-    const more = try ymui.icon_button(ctx, @src(), .chevron_up, .{
+    const more = try ymui.IconButton.button(ctx, @src(), .chevron_up, .{
+        .size = .medium,
         .tag = options.more_tag,
         .accessible_label = options.more_label,
-        .tip = options.more_label,
+        .tooltip_text = options.more_label,
         .disabled = !can_up,
     });
     if (less) return -1;

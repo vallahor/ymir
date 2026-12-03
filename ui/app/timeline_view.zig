@@ -4820,10 +4820,11 @@ fn draw_fence(
                 else
                     fence_body(row.body, key.start);
                 if (btns.show_wrap) {
-                    if (try ymui.icon_button(ctx, wrap_src, .wrap, .{
+                    if (try ymui.IconButton.button(ctx, wrap_src, .wrap, .{
+                        .size = .medium,
                         .tag = "wrap_fence",
                         .on = wrapped,
-                        .tip = if (wrapped) "Disable line wrap" else "Wrap lines",
+                        .tooltip_text = if (wrapped) "Disable line wrap" else "Wrap lines",
                     })) {
                         const next = !wrapped;
                         try view.fence_wrap.put(gpa, key, next);
@@ -4834,9 +4835,10 @@ fn draw_fence(
                     }
                 }
                 if (btns.show_run) {
-                    if (try ymui.icon_button(ctx, run_src, .play, .{
+                    if (try ymui.IconButton.button(ctx, run_src, .play, .{
+                        .size = .medium,
                         .tag = "run_fence",
-                        .tip = "Run in terminal",
+                        .tooltip_text = "Run in terminal",
                     })) {
                         view.request_run(body);
                         ctx.refresh(@src());
@@ -4848,9 +4850,10 @@ fn draw_fence(
                 }
                 if (btns.show_copy) {
                     const icon: ymui.command.Icon = if (copied) .check else .copy;
-                    if (try ymui.icon_button(ctx, copy_src, icon, .{
+                    if (try ymui.IconButton.button(ctx, copy_src, icon, .{
+                        .size = .medium,
                         .tag = "copy_fence",
-                        .tip = if (copied) "" else "Copy code",
+                        .tooltip_text = if (copied) "" else "Copy code",
                     })) {
                         try ctx.copy(body);
                         view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
@@ -6089,7 +6092,7 @@ fn message_footer(
     else
         null;
     if (retry_row) |prompt_row| {
-        if (try ymui.buttons.button(ctx, @src(), "Retry", .{
+        if (try ymui.Button.draw(ctx, @src(), "Retry", .{
             .key = .{ .number = row.index },
             .tag = "retry_turn",
             .variant = .secondary,
@@ -7943,7 +7946,7 @@ fn draw_card(
                 try view.toggle_card(gpa, row, card.turn, turn_card.BODY, open);
                 ctx.refresh(@src());
             }
-            if (try ymui.element.button(ctx, @src(), "Open diff", .{
+            if (try ymui.Button.wide(ctx, @src(), "Open diff", .{
                 .key = .{ .number = i },
                 .tag = "open_diff",
             })) {

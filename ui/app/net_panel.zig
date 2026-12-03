@@ -421,7 +421,7 @@ pub const Panel = struct {
             .{ .state = .ended, .label = "Done", .tag = "net_filter_ended" },
         };
         for (filters, 0..) |choice, idx| {
-            if (try ymui.buttons.button(ctx, @src(), choice.label, .{
+            if (try ymui.Button.draw(ctx, @src(), choice.label, .{
                 .key = .{ .number = idx },
                 .tag = choice.tag,
                 .variant = .subtle,
@@ -436,7 +436,7 @@ pub const Panel = struct {
             }
         }
         try ymui.spacer(ctx, @src(), .none);
-        if (try ymui.buttons.icon_only(ctx, @src(), .refresh, .{
+        if (try ymui.IconButton.button(ctx, @src(), .refresh, .{
             .tag = "net_refresh",
             .accessible_label = "Refresh nets",
             .tooltip_text = "Refresh nets",
@@ -476,7 +476,7 @@ pub const Panel = struct {
             });
             defer ymui.row_end(ctx);
 
-            if (try ymui.buttons.button(ctx, @src(), label, .{
+            if (try ymui.Button.draw(ctx, @src(), label, .{
                 .key = .{ .number = idx },
                 .tag = row_tag,
                 .variant = .subtle,
@@ -575,7 +575,7 @@ pub const Panel = struct {
             action: wire.NetControlAction,
             label: []const u8,
             tag: []const u8,
-            variant: ymui.buttons.Variant,
+            variant: ymui.Button.Variant,
         };
         const items = [_]ControlButton{
             .{ .action = .pause, .label = "Pause", .tag = "net_pause", .variant = .secondary },
@@ -585,7 +585,7 @@ pub const Panel = struct {
         };
         for (items, 0..) |item, idx| {
             const allowed = can_control(detail.state, item.action);
-            if (try ymui.buttons.button(ctx, @src(), item.label, .{
+            if (try ymui.Button.draw(ctx, @src(), item.label, .{
                 .key = .{ .number = idx },
                 .tag = item.tag,
                 .variant = item.variant,
@@ -625,7 +625,7 @@ pub const Panel = struct {
             .{ .tab = .edit, .label = edit_label, .tag = "net_tab_edit" },
         };
         for (specs, 0..) |spec, idx| {
-            if (try ymui.buttons.button(ctx, @src(), spec.label, .{
+            if (try ymui.Button.draw(ctx, @src(), spec.label, .{
                 .key = .{ .number = idx },
                 .tag = spec.tag,
                 .variant = .subtle,
@@ -718,7 +718,7 @@ pub const Panel = struct {
             .gap = .xs,
             .align_y = .center,
         });
-        if (try ymui.buttons.button(ctx, @src(), "Prev", .{
+        if (try ymui.Button.draw(ctx, @src(), "Prev", .{
             .tag = "net_replay_prev",
             .variant = .subtle,
             .size = .compact,
@@ -738,7 +738,7 @@ pub const Panel = struct {
             panel.replay_index = if (scrub_val >= log_count) null else @intCast(scrub_val);
             ctx.refresh(@src());
         }
-        if (try ymui.buttons.button(ctx, @src(), "Next", .{
+        if (try ymui.Button.draw(ctx, @src(), "Next", .{
             .tag = "net_replay_next",
             .variant = .subtle,
             .size = .compact,
@@ -748,7 +748,7 @@ pub const Panel = struct {
             panel.replay_index = if (next_val >= log_count) null else @intCast(next_val);
             ctx.refresh(@src());
         }
-        if (try ymui.buttons.button(ctx, @src(), "Live", .{
+        if (try ymui.Button.draw(ctx, @src(), "Live", .{
             .tag = "net_replay_live",
             .variant = .primary,
             .size = .compact,
@@ -793,7 +793,7 @@ pub const Panel = struct {
                 .key = .{ .number = idx },
                 .tone = kind_look.tone,
             });
-            if (try ymui.buttons.button(ctx, @src(), summary, .{
+            if (try ymui.Button.draw(ctx, @src(), summary, .{
                 .key = .{ .number = idx },
                 .tag = row_tag,
                 .variant = .subtle,
@@ -821,7 +821,7 @@ pub const Panel = struct {
             .gap = .xs,
             .align_y = .center,
         });
-        if (try ymui.buttons.button(ctx, @src(), "Apply edit", .{
+        if (try ymui.Button.draw(ctx, @src(), "Apply edit", .{
             .tag = "net_edit_save",
             .variant = .primary,
             .size = .compact,
@@ -833,7 +833,7 @@ pub const Panel = struct {
             } };
             ctx.refresh(@src());
         }
-        if (try ymui.buttons.button(ctx, @src(), "Revert", .{
+        if (try ymui.Button.draw(ctx, @src(), "Revert", .{
             .tag = "net_edit_revert",
             .variant = .secondary,
             .size = .compact,

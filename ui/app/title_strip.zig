@@ -307,26 +307,18 @@ fn icon_box_id(
     tag: []const u8,
     tip: []const u8,
 ) Error!IconHit {
-    assert(icon != .none);
     const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
-    var resolved = ymui.element.resolve(ctx, .icon, .none, hit.states(on, false));
-    if (ctx.metrics.unit == .pixel and icon != .more) resolved.radius = .inner;
-    try ymui.element.styled_open(ctx, id, resolved, .{
+    const hit = try kit.IconButton.draw(ctx, id, icon, .{
         .tag = tag,
+        .shape = .fixed,
+        .side = size,
         .semantic = .toggle,
-        .width = .{ .fixed = size },
-        .height = .{ .fixed = size },
-        .align_x = .center,
-        .align_y = .center,
+        .radius = if (ctx.metrics.unit == .pixel and icon != .more) .inner else null,
+        .icon_size = .normal,
+        .tooltip_text = tip,
+        .tab = false,
+        .on = on,
     });
-    _ = try ymui.label(ctx, src, icon.glyph(), .{
-        .color = resolved.text(),
-        .icon = icon,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
-    if (hit.hovered and tip.len > 0) try ymui.Tooltip.new(id).text(tip).side(.below).show(ctx);
     return .{ .id = id, .fired = hit.fired() };
 }
 

@@ -239,10 +239,11 @@ pub fn bar(
     };
     var closed = false;
     for (buttons, 0..) |button, i| {
-        const clicked = try ymui.component.icon_button(ctx, @src(), button.icon, .{
+        const clicked = try ymui.IconButton.button(ctx, @src(), button.icon, .{
+            .size = .medium,
             .key = .{ .number = i },
             .tag = button.tag,
-            .tip = button.tip,
+            .tooltip_text = button.tip,
         });
         if (!clicked) continue;
         switch (i) {

@@ -521,7 +521,7 @@ pub const State = struct {
             });
             try ymui.spacer(ctx, @src(), .none);
 
-            if (try ymui.buttons.button(ctx, @src(), Strings.resolve_with_agent, .{
+            if (try ymui.Button.draw(ctx, @src(), Strings.resolve_with_agent, .{
                 .tag = "jj_resolve_agent",
                 .variant = .secondary,
                 .size = .compact,
@@ -588,7 +588,7 @@ pub const State = struct {
             try ymui.spacer(ctx, @src(), .none);
 
             if (!ch.is_immutable()) {
-                if (try ymui.buttons.button(ctx, @src(), Strings.edit, .{
+                if (try ymui.Button.draw(ctx, @src(), Strings.edit, .{
                     .key = .{ .number = idx * 2 },
                     .tag = "jj_stack_edit",
                     .variant = .subtle,
@@ -598,7 +598,7 @@ pub const State = struct {
                     self.pending_action = .{ .edit = ch.id };
                     ctx.refresh(@src());
                 }
-                if (try ymui.buttons.button(ctx, @src(), Strings.abandon, .{
+                if (try ymui.Button.draw(ctx, @src(), Strings.abandon, .{
                     .key = .{ .number = idx * 2 + 1 },
                     .tag = "jj_stack_abandon",
                     .variant = .danger,
@@ -644,7 +644,7 @@ pub const State = struct {
             self.new_bookmark_len = buf.len;
 
             const name = std.mem.trim(u8, buf.text(), " \t\r\n");
-            const clicked = try ymui.buttons.button(ctx, @src(), Strings.create, .{
+            const clicked = try ymui.Button.draw(ctx, @src(), Strings.create, .{
                 .tag = "jj_create_bookmark",
                 .variant = .primary,
                 .size = .compact,
@@ -675,7 +675,7 @@ pub const State = struct {
             });
             defer ymui.column_end(ctx);
 
-            if (try ymui.buttons.button(ctx, @src(), bm.name, .{
+            if (try ymui.Button.draw(ctx, @src(), bm.name, .{
                 .key = .{ .number = idx },
                 .tag = "jj_bookmark_row",
                 .variant = .subtle,
@@ -694,7 +694,7 @@ pub const State = struct {
                 });
                 defer ymui.row_end(ctx);
 
-                if (try ymui.buttons.button(ctx, @src(), Strings.new_on, .{
+                if (try ymui.Button.draw(ctx, @src(), Strings.new_on, .{
                     .key = .{ .number = idx * 3 },
                     .tag = "jj_bm_new_on",
                     .variant = .secondary,
@@ -705,7 +705,7 @@ pub const State = struct {
                     ctx.refresh(@src());
                 }
                 if (!bm.remote) {
-                    if (try ymui.buttons.button(ctx, @src(), Strings.delete, .{
+                    if (try ymui.Button.draw(ctx, @src(), Strings.delete, .{
                         .key = .{ .number = idx * 3 + 1 },
                         .tag = "jj_bm_delete",
                         .variant = .danger,
@@ -716,7 +716,7 @@ pub const State = struct {
                         ctx.refresh(@src());
                     }
                 }
-                if (try ymui.buttons.button(ctx, @src(), Strings.copy_name, .{
+                if (try ymui.Button.draw(ctx, @src(), Strings.copy_name, .{
                     .key = .{ .number = idx * 3 + 2 },
                     .tag = "jj_bm_copy",
                     .variant = .subtle,
@@ -740,7 +740,7 @@ pub const State = struct {
         });
         defer ymui.column_end(ctx);
 
-        if (try ymui.buttons.button(ctx, @src(), Strings.undo_last, .{
+        if (try ymui.Button.draw(ctx, @src(), Strings.undo_last, .{
             .tag = "jj_undo_last",
             .icon = .rotate_ccw,
             .variant = .secondary,
@@ -777,7 +777,7 @@ pub const State = struct {
 
             var label_buf: [192]u8 = undefined;
             const row_label = std.mem.print(&label_buf, "{s}  {s}", .{ op.short, op.subject }) catch op.short;
-            if (try ymui.buttons.button(ctx, @src(), row_label, .{
+            if (try ymui.Button.draw(ctx, @src(), row_label, .{
                 .key = .{ .number = idx },
                 .tag = "jj_op_row",
                 .variant = .subtle,
@@ -796,7 +796,7 @@ pub const State = struct {
                 });
                 defer ymui.row_end(ctx);
 
-                if (try ymui.buttons.button(ctx, @src(), Strings.restore, .{
+                if (try ymui.Button.draw(ctx, @src(), Strings.restore, .{
                     .key = .{ .number = idx * 2 },
                     .tag = "jj_op_restore",
                     .variant = .danger,
@@ -806,7 +806,7 @@ pub const State = struct {
                     self.pending_action = .{ .restore = op.hash };
                     ctx.refresh(@src());
                 }
-                if (try ymui.buttons.button(ctx, @src(), Strings.copy_hash, .{
+                if (try ymui.Button.draw(ctx, @src(), Strings.copy_hash, .{
                     .key = .{ .number = idx * 2 + 1 },
                     .tag = "jj_op_copy",
                     .variant = .subtle,

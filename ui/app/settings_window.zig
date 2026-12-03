@@ -680,18 +680,19 @@ pub const Window = struct {
         var restore = false;
         if (window.schema_page != null and !editing and !window.confirm) {
             const disabled = window.restoring != null or !dirty;
-            restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
-                .tip = "Restore defaults",
+            restore = if (sizes.narrow) try ymui.IconButton.button(ctx, @src(), controls.RESET_ICON, .{
+                .size = .medium,
+                .tooltip_text = "Restore defaults",
                 .tag = "settings_restore",
                 .disabled = disabled,
                 .tab_index = 3,
-            }) else try ymui.button(ctx, @src(), "Restore defaults", .{
+            }) else try ymui.Button.wide(ctx, @src(), "Restore defaults", .{
                 .tag = "settings_restore",
                 .disabled = disabled,
                 .tab_index = 3,
             });
         }
-        const closed = try ymui.button(ctx, @src(), "Close", .{
+        const closed = try ymui.Button.wide(ctx, @src(), "Close", .{
             .tag = "settings_close",
             .tab_index = 3,
         });

@@ -278,12 +278,12 @@ pub const PricesUi = struct {
                 .color = .muted,
                 .wrap = .none,
             });
-            if (try ymui.button(ctx, @src(), CANCEL_LABEL, .{ .tag = "prices_cancel" })) {
+            if (try ymui.Button.wide(ctx, @src(), CANCEL_LABEL, .{ .tag = "prices_cancel" })) {
                 ui_state.request_cancel();
                 ctx.refresh(@src());
             }
         } else if (ui_state.store_writable) {
-            if (try ymui.button(ctx, @src(), UPDATE_LABEL, .{ .tag = "prices_update" })) {
+            if (try ymui.Button.wide(ctx, @src(), UPDATE_LABEL, .{ .tag = "prices_update" })) {
                 started = ui_state.start();
                 ctx.refresh(@src());
             }

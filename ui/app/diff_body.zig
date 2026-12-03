@@ -249,7 +249,7 @@ pub const Body = struct {
         try ctx.open(id, declaration, .{});
         defer ctx.close();
         if (body.comment_open) return body.draw_comment(ctx);
-        if (try ymui.button(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" })) {
+        if (try ymui.Button.wide(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" })) {
             body.comment_open = true;
             body.comment_focus = true;
             ctx.refresh(@src());
@@ -274,12 +274,12 @@ pub const Body = struct {
         body.comment_len = buffer.len;
         _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs });
         defer ymui.row_end(ctx);
-        if (try ymui.button(ctx, @src(), "Cancel", .{ .tag = "diff_comment_cancel" })) {
+        if (try ymui.Button.wide(ctx, @src(), "Cancel", .{ .tag = "diff_comment_cancel" })) {
             body.close_comment();
             ctx.refresh(@src());
             return false;
         }
-        return ymui.button(ctx, @src(), ADD_LABEL, .{ .tag = "diff_comment_add" });
+        return ymui.Button.wide(ctx, @src(), ADD_LABEL, .{ .tag = "diff_comment_add" });
     }
 
     /// Draws the round `+` line-selection marker centred on the gutter separator of the hovered

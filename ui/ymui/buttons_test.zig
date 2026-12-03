@@ -101,12 +101,13 @@ fn record_box(recorded: []const u8, head: []const u8, part: []const u8) ?Rect {
     std.debug.panic("the record has more than {d} lines", .{record_lines_max});
 }
 
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const GalleryKit = @import("gallery_kit.zig");
 
 /// The button under test (`first`) and a plain one after it (`second`).
 const Pair = struct {
-    options: buttons.ButtonOptions = .{},
+    options: Button.Options = .{},
     fired: *u32,
     second_fired: *u32,
 
@@ -114,8 +115,8 @@ const Pair = struct {
         _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
         var options = screen.options;
         options.tag = "first";
-        if (try buttons.button(ctx, @src(), "Save", options)) screen.fired.* += 1;
-        if (try buttons.button(ctx, @src(), "Next", .{ .tag = "second" })) {
+        if (try Button.draw(ctx, @src(), "Save", options)) screen.fired.* += 1;
+        if (try Button.draw(ctx, @src(), "Next", .{ .tag = "second" })) {
             screen.second_fired.* += 1;
         }
         element.box_end(ctx);
@@ -126,7 +127,7 @@ test "ymui buttons: each variant has its style" {
     const expected = [_]@import("style.zig").StyleId{
         .tinted, .filled, .subtle, .danger, .icon, .link,
     };
-    for (std.enums.values(buttons.Variant), expected) |variant, style| {
+    for (std.enums.values(Button.Variant), expected) |variant, style| {
         try std.testing.expectEqual(style, variant.style());
     }
 }
@@ -201,7 +202,7 @@ test "ymui buttons: Enter and Space fire after Tab; other keys do not; Tab moves
 }
 
 test "ymui buttons: disabled and loading take no click and no tab stop" {
-    const cases = [_]buttons.ButtonOptions{ .{ .disabled = true }, .{ .loading = true } };
+    const cases = [_]Button.Options{ .{ .disabled = true }, .{ .loading = true } };
     for (cases) |options| {
         var probe: Probe(Pair) = try .init(cells, .{});
         defer probe.deinit();
@@ -336,7 +337,7 @@ test "ymui buttons: the sizes give the control heights and their side padding" {
         try std.testing.expectEqual(box.center().y, label.center().y);
     }
     // Cells: one line for a frameless variant, three for a framed one.
-    for ([_]buttons.Variant{ .subtle, .secondary }, [_]f32{ 1, 3 }) |variant, height| {
+    for ([_]Button.Variant{ .subtle, .secondary }, [_]f32{ 1, 3 }) |variant, height| {
         var probe: Probe(Pair) = try .init(cells, .{});
         defer probe.deinit();
         var fired: u32 = 0;
@@ -403,7 +404,7 @@ const Square = struct {
 
     pub fn run(screen: Square, ctx: *Context) Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .padding = .sm });
-        if (try buttons.icon_only(ctx, @src(), .settings, .{
+        if (try IconButton.button(ctx, @src(), .settings, .{
             .tag = "gear",
             .disabled = screen.disabled,
             .tooltip_text = "Settings",

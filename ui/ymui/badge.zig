@@ -2,6 +2,7 @@
 //! look; neither takes events or a tab stop.
 
 const std = @import("std");
+const IconButton = @import("kit/icon_button.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
@@ -147,7 +148,7 @@ pub fn tag(ctx: *Context, src: SourceLocation, text: []const u8, options: TagOpt
     defer ctx.close();
     _ = try element.label(ctx, src, text, .{ .role = .small, .color = look.text(), .wrap = .none });
     if (!options.removable) return false;
-    return @import("buttons.zig").icon_only(ctx, src, .close, .{
+    return IconButton.button(ctx, src, .close, .{
         .key = TAG_REMOVE_KEY,
         .tag = options.remove_tag,
         .size = .compact,

@@ -27,7 +27,6 @@ const Menu = components.Menu;
 const Tabs = components.Tabs;
 const Gap = components.Gap;
 const IconTile = components.IconTile;
-const IconAction = components.IconAction;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
 const div = elements.div;
@@ -176,9 +175,7 @@ fn section_labels_icons() Element {
 
 /// The kit of list rows: tiles, hover actions, the marks of a folded group and a text link.
 fn section_kit(window: *Window) Element {
-    const ctx = window.context();
-    const rest_id = ctx.make_id(@src(), .none) catch return .none;
-    const hover_id = ctx.make_id(@src(), .none) catch return .none;
+    _ = window;
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
         .child(Label.h3("Kit: list rows"))
         .child(
@@ -187,9 +184,9 @@ fn section_kit(window: *Window) Element {
             .child(IconTile.new(.oct_folder, 20).text_color(.muted))
             .child(IconTile.new(.square, 20).icon_size(.small).text_color(.accent))
             .child(Gap.w(16))
-            .child(Label.small("IconAction rest, hover:").text_color(.muted))
-            .child(IconAction.new(rest_id, .{ .id = rest_id }, .oct_pin, 24).tooltip("Pin"))
-            .child(IconAction.new(hover_id, .{ .id = hover_id, .hovered = true }, .square_pen, 24))
+            .child(Label.small("IconButton.action:").text_color(.muted))
+            .child(IconButton.action("comp_kit_pin", .oct_pin, 24).tooltip("Pin"))
+            .child(IconButton.action("comp_kit_new", .square_pen, 24))
             .child(Gap.w(16))
             .child(Label.small("FoldSummary:").text_color(.muted))
             .child(FoldSummary.new(.warning, 3))

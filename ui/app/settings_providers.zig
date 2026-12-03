@@ -877,7 +877,7 @@ fn provider_tile(
         .title = provider.name(),
         .description = how,
     });
-    const opened = try ymui.button(ctx, @src(), if (auth != .none) "Manage" else "Connect", .{
+    const opened = try ymui.Button.wide(ctx, @src(), if (auth != .none) "Manage" else "Connect", .{
         .key = .{ .number = index },
         .tag = "provider_open",
     });
@@ -902,7 +902,7 @@ fn custom_tile(ctx: *ymui.Context, providers: *const Providers, connected: bool)
         .title = CUSTOM_TITLE,
         .description = desc,
     });
-    const opened = try ymui.button(ctx, @src(), if (connected) "Manage" else "Connect", .{
+    const opened = try ymui.Button.wide(ctx, @src(), if (connected) "Manage" else "Connect", .{
         .key = .{ .text = "custom" },
         .tag = "provider_custom_open",
     });
@@ -945,7 +945,7 @@ fn prov_field(
 
 /// True when the user goes back to the list.
 fn back_button(ctx: *ymui.Context, providers: *Providers) Error!bool {
-    if (!try ymui.button(ctx, @src(), "← Providers", .{ .tag = "providers_back" })) return false;
+    if (!try ymui.Button.wide(ctx, @src(), "← Providers", .{ .tag = "providers_back" })) return false;
     providers.view = .list;
     providers.clear_editor();
     ctx.focus = .none;
@@ -973,11 +973,11 @@ fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
             .title = "Command",
             .description = cmd,
         });
-        if (try ymui.button(ctx, @src(), "Run in Terminal", .{ .tag = "provider_run" })) {
+        if (try ymui.Button.wide(ctx, @src(), "Run in Terminal", .{ .tag = "provider_run" })) {
             providers.run_cmd_len = copy(&providers.run_cmd_bytes, cmd);
             ctx.refresh(@src());
         }
-        if (try ymui.button(ctx, @src(), "Copy", .{ .tag = "provider_copy" })) {
+        if (try ymui.Button.wide(ctx, @src(), "Copy", .{ .tag = "provider_copy" })) {
             ctx.extras.clipboard = try ctx.add_text(cmd);
             ctx.refresh(@src());
         }
@@ -1053,7 +1053,7 @@ fn custom_form(ctx: *ymui.Context, providers: *Providers) Error!void {
     const ready = providers.custom_name().len > 0 and providers.custom_url().len > 0;
     _ = try controls.settings_row_begin(ctx, @src(), .{ .title = "" });
     try ymui.spacer(ctx, @src(), .none);
-    const save = try ymui.button(ctx, @src(), "Test & save", .{
+    const save = try ymui.Button.wide(ctx, @src(), "Test & save", .{
         .tag = "provider_save",
         .disabled = !ready or providers.asked,
     });
@@ -1069,7 +1069,7 @@ fn custom_form(ctx: *ymui.Context, providers: *Providers) Error!void {
             .title = entry.name(),
             .description = entry.url(),
         });
-        if (try ymui.button(ctx, @src(), "Remove key", .{
+        if (try ymui.Button.wide(ctx, @src(), "Remove key", .{
             .key = .{ .text = entry.name() },
             .tag = "provider_custom_remove",
             .disabled = providers.asked,
@@ -1095,7 +1095,7 @@ fn provider_form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!voi
     if (api_catalog_managed(provider.id()) and auth != .none) {
         const refreshing = providers.models_refreshing == index;
         const label = if (refreshing) "Refreshing models…" else "Refresh models";
-        if (try ymui.button(ctx, @src(), label, .{
+        if (try ymui.Button.wide(ctx, @src(), label, .{
             .tag = "provider_models_refresh",
             .disabled = providers.asked,
         }) and !providers.asked) {
@@ -1150,11 +1150,11 @@ fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) 
     try ymui.spacer(ctx, @src(), .none);
     const empty = providers.key().len == 0;
     const save_label = if (provider.verify) "Verify & save" else "Save";
-    const save = try ymui.button(ctx, @src(), save_label, .{
+    const save = try ymui.Button.wide(ctx, @src(), save_label, .{
         .tag = "provider_save",
         .disabled = empty or providers.asked,
     });
-    const remove = provider.key == .file and try ymui.button(ctx, @src(), "Remove key", .{
+    const remove = provider.key == .file and try ymui.Button.wide(ctx, @src(), "Remove key", .{
         .tag = "provider_remove",
         .disabled = providers.asked,
     });
@@ -1222,15 +1222,15 @@ fn signin_form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void 
     var cancel = false;
     var sign_in = false;
     if (waiting) {
-        cancel = try ymui.button(ctx, @src(), "Cancel", .{
+        cancel = try ymui.Button.wide(ctx, @src(), "Cancel", .{
             .tag = "provider_cancel",
             .disabled = providers.asked,
         });
-    } else sign_in = try ymui.button(ctx, @src(), "Sign in with ChatGPT", .{
+    } else sign_in = try ymui.Button.wide(ctx, @src(), "Sign in with ChatGPT", .{
         .tag = "provider_signin",
         .disabled = providers.asked,
     });
-    const sign_out = provider.key == .file and try ymui.button(ctx, @src(), "Sign out", .{
+    const sign_out = provider.key == .file and try ymui.Button.wide(ctx, @src(), "Sign out", .{
         .tag = "provider_signout",
         .disabled = providers.asked or waiting,
     });

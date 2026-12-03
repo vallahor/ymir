@@ -335,7 +335,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
         const source = std.mem.trim(u8, buffer.text(), " \t\r\n");
         if (idle) {
             const enabled = source.len > 0;
-            const click = try ymui.button(ctx, @src(), "Add", .{
+            const click = try ymui.Button.wide(ctx, @src(), "Add", .{
                 .tag = "skill_install_add",
                 .disabled = !enabled,
             });
@@ -345,7 +345,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 ctx.refresh(@src());
             }
         } else {
-            if (try ymui.button(ctx, @src(), "Cancel", .{ .tag = "skill_install_cancel" })) {
+            if (try ymui.Button.wide(ctx, @src(), "Cancel", .{ .tag = "skill_install_cancel" })) {
                 install.pending_kind = .cancel;
                 ctx.refresh(@src());
             }

@@ -2,7 +2,7 @@
 
 const Form = @This();
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const field = @import("field.zig");
@@ -166,7 +166,7 @@ pub fn form_end(form: *const Form, ctx: *Context, src: SourceLocation, submit: S
         ctx.close();
     }
     const disabled = submit.disabled or form.disabled;
-    const clicked = try buttons.button(ctx, @src(), submit.label, .{
+    const clicked = try Button.draw(ctx, @src(), submit.label, .{
         .tag = submit.tag,
         .variant = .primary,
         .disabled = disabled,

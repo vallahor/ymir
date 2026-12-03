@@ -349,9 +349,9 @@ pub fn draw(ctx: *ymui.Context, pool: *Pool) Error!void {
         "Manage credential pool & failover";
 
     _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
-    if (try ymui.button(ctx, @src(), toggle_label, .{
+    if (try ymui.Button.wide(ctx, @src(), toggle_label, .{
         .tag = "pool_toggle",
-        .style = .subtle,
+        .variant = .subtle,
     })) {
         pool.expanded = !pool.expanded;
         if (pool.expanded and !pool.loaded and !pool.asked and !pool.unsupported) {
@@ -446,20 +446,20 @@ fn draw_slots(ctx: *ymui.Context, pool: *Pool) Error!void {
         defer controls.settings_row_end(ctx);
 
         if (slot.auth_failed) {
-            if (try ymui.button(ctx, @src(), "Clear auth", .{
+            if (try ymui.Button.wide(ctx, @src(), "Clear auth", .{
                 .key = .{ .number = idx },
                 .tag = "pool_slot_clear_auth",
-                .style = .subtle,
+                .variant = .subtle,
                 .disabled = pool.asked,
             })) {
                 pool.ask(.{ .clear_auth = slot_idx });
                 ctx.refresh(@src());
             }
         }
-        if (try ymui.button(ctx, @src(), "Remove", .{
+        if (try ymui.Button.wide(ctx, @src(), "Remove", .{
             .key = .{ .number = idx },
             .tag = "pool_slot_remove",
-            .style = .subtle,
+            .variant = .subtle,
             .disabled = pool.asked,
         })) {
             pool.ask(.{ .remove_slot = slot_idx });
@@ -540,17 +540,17 @@ fn draw_add_slot_form(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 
     _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
-    if (try ymui.button(ctx, @src(), "Add slot", .{
+    if (try ymui.Button.wide(ctx, @src(), "Add slot", .{
         .tag = "pool_add_slot",
-        .style = .filled,
+        .variant = .secondary,
         .disabled = pool.asked,
     })) {
         pool.submit_add_slot();
         ctx.refresh(@src());
     }
-    if (try ymui.button(ctx, @src(), "Import env keys", .{
+    if (try ymui.Button.wide(ctx, @src(), "Import env keys", .{
         .tag = "pool_import_env",
-        .style = .subtle,
+        .variant = .subtle,
         .disabled = pool.asked,
     })) {
         pool.ask(.import_env);
@@ -623,10 +623,10 @@ fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
             });
             defer controls.settings_row_end(ctx);
 
-            if (try ymui.button(ctx, @src(), "Remove", .{
+            if (try ymui.Button.wide(ctx, @src(), "Remove", .{
                 .key = .{ .number = idx },
                 .tag = "pool_rule_remove",
-                .style = .subtle,
+                .variant = .subtle,
                 .disabled = pool.asked,
             })) {
                 pool.ask(.{ .remove_failover = rule_idx });
@@ -698,9 +698,9 @@ fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
         false,
     );
     _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
-    if (try ymui.button(ctx, @src(), "Add rule", .{
+    if (try ymui.Button.wide(ctx, @src(), "Add rule", .{
         .tag = "pool_add_rule",
-        .style = .subtle,
+        .variant = .subtle,
         .disabled = pool.asked,
     })) {
         pool.submit_add_failover();
@@ -815,9 +815,9 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 
     _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
-    if (try ymui.button(ctx, @src(), "Save safety rails", .{
+    if (try ymui.Button.wide(ctx, @src(), "Save safety rails", .{
         .tag = "pool_save_cap",
-        .style = .filled,
+        .variant = .secondary,
         .disabled = pool.asked,
     })) {
         pool.ask(.set_safety_cap);

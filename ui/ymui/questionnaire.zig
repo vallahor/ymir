@@ -1,6 +1,7 @@
 //! A short, caller-controlled sequence of single-choice and free-text questions.
 
 const std = @import("std");
+const Button = @import("kit/button.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const RadioGroup = @import("radio.zig");
@@ -186,21 +187,21 @@ fn draw_actions(
 ) Error!Action {
     _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     defer ctx.close();
-    const back = try element.button(ctx, @src(), "Back", .{
+    const back = try Button.wide(ctx, @src(), "Back", .{
         .tag = options.back_tag,
         .disabled = options.disabled or index == 0,
         .tab_index = options.tab_index,
         .size = .default,
     });
-    const skip = if (allow_skip) try element.button(ctx, @src(), "Skip", .{
+    const skip = if (allow_skip) try Button.wide(ctx, @src(), "Skip", .{
         .tag = options.skip_tag,
         .disabled = options.disabled,
         .tab_index = options.tab_index,
         .size = .default,
     }) else false;
-    const next = try element.button(ctx, @src(), if (last) "Finish" else "Next", .{
+    const next = try Button.wide(ctx, @src(), if (last) "Finish" else "Next", .{
         .tag = options.next_tag,
-        .style = .tinted,
+        .variant = .primary,
         .disabled = options.disabled or !valid,
         .tab_index = options.tab_index,
         .size = .default,

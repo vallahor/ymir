@@ -1,7 +1,7 @@
 //! An explanation and optional action for a view with no content.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -10,7 +10,7 @@ const Key = @import("id.zig").Key;
 pub const Action = struct {
     label: []const u8,
     tag: []const u8 = "",
-    variant: buttons.Variant = .secondary,
+    variant: Button.Variant = .secondary,
 };
 
 pub const Options = struct {
@@ -54,7 +54,7 @@ pub fn empty_state(
         _ = try element.label(ctx, @src(), options.description, .{ .color = .muted });
     }
     const action = options.action orelse return false;
-    return buttons.button(ctx, @src(), action.label, .{
+    return Button.draw(ctx, @src(), action.label, .{
         .tag = action.tag,
         .variant = action.variant,
         .disabled = options.disabled,
