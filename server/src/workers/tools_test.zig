@@ -14,6 +14,7 @@ const planner = @import("planner.zig");
 const requests = @import("requests.zig");
 const Scheduler = @import("scheduler.zig");
 const Coordinator = @import("tools.zig");
+const net_handlers = @import("../nets/handlers.zig");
 
 const Run = run_module.Run;
 
@@ -250,6 +251,54 @@ test "workers tools: a start with a request id starts once and returns the first
     const bad = try rig.coordinator.worker_start(arena, args, .{ .request_id = "a b" });
     try testing.expect(bad.failed);
     try testing.expectEqual(2, rig.scheduler.actor.entries.items.len);
+}
+
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
+// spec: docs/nets.md:457 (a `worker` handler takes `task` and the optional `model` only)
+// spec: docs/nets/examples/lane-gate-merge.md:32 (`work.run` returns `{task = ...}`)
+test "workers tools: a net worker handler starts a run with only task and model" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const record = try net_handlers.worker_start(
+        arena,
+        .{ .gate = .{}, .stop = &rig.stop },
+        &rig.coordinator,
+        .{ .task = "Reply done." },
+        "nr_1.1",
+    );
+    try testing.expectEqualStrings("", record.tail);
+    try testing.expectEqual(net_handlers.Outcome.ok, record.outcome);
+    try testing.expectEqual(net_handlers.WorkerStatus.running, record.status);
+    var buffer: [19]u8 = undefined;
+    const id = run_module.request_run_id(&buffer, "sup:s1", "nr_1.1");
+    try testing.expectEqualStrings(id, record.run);
+    try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
+    try testing.expectEqualStrings(id, rig.scheduler.actor.get(0).id);
+}
+
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
+// spec: docs/nets.md:592 (`stop` cancels the open operations: it ends a worker run)
+test "workers tools: a net stop ends the worker run of an open worker operation" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const record = try net_handlers.worker_start(
+        arena,
+        .{ .gate = .{}, .stop = &rig.stop },
+        &rig.coordinator,
+        .{ .task = "Reply done." },
+        "nr_1.1",
+    );
+    try testing.expectEqual(net_handlers.WorkerStatus.running, record.status);
+    try testing.expect(!rig.scheduler.actor.get(0).state.terminal());
+    try net_handlers.worker_cancel(arena, &rig.coordinator, "nr_1.1");
+    try testing.expectEqual(run_module.State.cancelled, rig.scheduler.actor.get(0).state);
+    // An operation with no run cancels nothing.
+    try net_handlers.worker_cancel(arena, &rig.coordinator, "nr_1.2");
+    try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
 }
 
 // no reference test: git grep -n -i 'request_id\|idempot' a0301b53d -- src/worker_host

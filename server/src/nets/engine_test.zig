@@ -465,6 +465,46 @@ test "nets engine: recovery settles bash as interrupted and gives a worker to it
     try testing.expectEqual(1, run.ops.items.len);
 }
 
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
+// spec: docs/nets.md:592-593 (`stop` settles each open operation as interrupted)
+// spec: docs/nets.md:459 (`cancelled` when the run ended without `done{}`)
+test "nets engine: stop settles each open operation as interrupted" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const tokens = [_]engine.StartToken{
+        .{ .place = "a", .token = "\"x\"" },
+        .{ .place = "c", .token = "\"fix\"" },
+    };
+    var run = try start_run(arena, t.db, "R8s", NET_BASH, &tokens);
+    defer run.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+    try testing.expectEqual(.fired, try engine.round(&run, gpa, t.db, START_MS, &began));
+    try testing.expectEqual(2, run.ops.items.len);
+    try testing.expect(try engine.control(&run, gpa, t.db, .stop, "u", START_MS + 1));
+    try testing.expectEqual(.stopped, run.state);
+    try testing.expectEqual(0, run.ops.items.len);
+    try expect_tokens(arena, &run, "b", &.{
+        "{branch = \"\", dirty = false, exit = -1, failed = 0, kind = \"none\", ms = 0, " ++
+            "outcome = \"interrupted\", passed = 0, run = \"\", skipped = 0, status = \"\", " ++
+            "tail = \"\", tip = \"\", worktree = \"\"}",
+    });
+    try expect_tokens(arena, &run, "d", &.{
+        "{branch = \"\", dirty = false, exit = -1, failed = 0, kind = \"none\", ms = 0, " ++
+            "outcome = \"interrupted\", passed = 0, run = \"\", skipped = 0, " ++
+            "status = \"cancelled\", tail = \"\", tip = \"\", worktree = \"\"}",
+    });
+    // The fold of the log gives the same stopped run.
+    var again = try engine.recover(gpa, t.db, "R8s");
+    defer again.deinit(gpa);
+    try testing.expectEqual(.stopped, again.state);
+    try testing.expectEqual(0, again.ops.items.len);
+}
+
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "nets engine: an edit needs the current digest and keeps places with tokens" {
     const gpa = testing.allocator;
