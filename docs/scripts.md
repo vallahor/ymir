@@ -244,6 +244,7 @@ shell either.
 | `tools/plugin_check.zig` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md); the doc check runs it on the C example | `zig build plugin_check -- DIR` |
 | `tools/gui_pacing_probe.zig` | runs the native frame pacing probe in a private root under `YMIR_SCRATCH` and prints its receipt (docs/metrics/gui-window) | `zig build gui_pacing_probe -Dgui` |
 | `tools/gui_scroll_probe.zig` | runs the native window scroll probe in a private root under `YMIR_SCRATCH`, captures its window before and after a wheel scroll and counts the changed timeline pixels (macOS; docs/metrics/gui-window) | `zig build gui_scroll_probe -Dgui` |
+| `tools/p0_driver.zig` | the P1 process driver: request plus reply, an 8-client fan-out and a 960 KiB settings write and read through a host's socket, in a checked private root (docs/metrics/p0.md) | `zig build p0_driver -Doptimize=ReleaseFast` |
 
 ## Lua tools that move to Zig
 
@@ -263,7 +264,7 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 | hostlink_probe | docs/metrics/p9.md; docs/parity/ledger_harness.tsv | 2026-11-28 | move to Zig |
 | net_ab_bench, net_ab_bench_test | by hand; the test loads the bench as a module | 2026-12-01 | move to Zig; the test becomes Zig tests |
 | net_measure, net_measure_test | by hand; net_ab_bench reads its rules | 2026-11-30 | move to Zig; the test becomes Zig tests |
-| p0_driver | docs/metrics/p0.md | 2026-11-23 | move to Zig |
+| p0_driver | docs/metrics/p0.md | 2026-11-23 | moved: `tools/p0_driver.zig` |
 | p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | delete as dead |
 | payload_anthropic_fake | payload_parity and replay_trace start it | 2026-11-27 | move to Zig, with payload_parity |
 | payload_parity | by hand (parity work) | 2026-11-30 | move to Zig |

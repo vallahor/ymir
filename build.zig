@@ -299,6 +299,14 @@ pub fn build(b: *std.Build) void {
     plugin_check.has_side_effects = true;
     b.step("plugin_check", "Check a plugin package (DIR and its options after --)")
         .dependOn(&plugin_check.step);
+    // `zig build p0_driver -Doptimize=ReleaseFast`: the P1 process driver on this build's
+    // server, which also runs the fake provider (docs/metrics/p0.md).
+    const p0_driver = b.addRunArtifact(tool_exe(b, "p0_driver"));
+    p0_driver.addArtifactArg(exe);
+    p0_driver.addArtifactArg(exe);
+    p0_driver.has_side_effects = true;
+    b.step("p0_driver", "Run the P1 process driver on this build's server")
+        .dependOn(&p0_driver.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1504,14 +1512,36 @@ const TOOL_ROOTS = [_][]const u8{
     "plugin_check",
     "gui_pacing_probe",
     "gui_scroll_probe",
+    "p0_driver",
+};
+
+/// The tools that start a host: they check their private root with shared/safe_root.zig.
+const SAFE_ROOT_TOOLS = [_][]const u8{
+    "p0_driver",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
-    return b.createModule(.{
+    const module = b.createModule(.{
         .root_source_file = b.path(b.fmt("tools/{s}.zig", .{name})),
         .target = b.graph.host,
         .optimize = .Debug,
     });
+    for (SAFE_ROOT_TOOLS) |tool| {
+        if (!std.mem.eql(u8, tool, name)) continue;
+        const state_paths = b.createModule(.{
+            .root_source_file = b.path("shared/state_paths.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        });
+        module.addImport("safe_root", b.createModule(.{
+            .root_source_file = b.path("shared/safe_root.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+        }));
+    }
+    return module;
 }
 
 /// The tool program tools/NAME.zig, built for this machine.
