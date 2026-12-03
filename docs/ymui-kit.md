@@ -67,7 +67,7 @@ ui/app files for the names that `root.zig` exports from the file.
 | slider.zig | `Slider` | 2 | 2 | slider_int 2 |
 | empty_state.zig | done: `kit/empty_state.zig` `EmptyState`; the old file is removed | 1 | 1 | |
 | chart.zig, plot.zig, table.zig, progress.zig | `Chart`, `Plot`, `Table`, `Progress`/`Spinner` | 1, 3, 2, 4 | 1 each | |
-| tabs.zig | `Tabs` | 3 | 0 | |
+| tabs.zig | done: `kit/tabs.zig` `Tabs` (`show`, `.element()`, `panel_begin`, `panel`); the old file and the components wrapper are removed | 3 | 0 | |
 | toggle.zig | `ToggleButton`, `ToggleGroup` | 2 | 0 | |
 | select.zig | `Select`, `Combobox` | 1 | 0 | |
 | settings_row.zig | done: `kit/settings_row.zig` `SettingsRow`, `kit/section_header.zig` `SectionHeader`, `kit/page_column.zig` `PageColumn`; the old file is removed | 2 | 0 | |
@@ -94,6 +94,6 @@ Groups for parallel lanes (no shared files):
 4. dialog.zig + popover.zig + layer.zig + tooltip.zig + toast_card.zig + toast_host.zig + alert.zig
    (overlays).
 5. card.zig + collapsible.zig + tabs.zig + settings_row.zig + settings_page.zig + empty_state.zig
-   (done: all but tabs.zig; `settings_page.zig` is `kit/settings_page.zig` `SettingsPage`)
+   (done; `settings_page.zig` is `kit/settings_page.zig` `SettingsPage`)
    (containers).
 6. The gallery-only files (no ui/app use): move with their gallery page.
