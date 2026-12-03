@@ -95,16 +95,14 @@ pub fn draw(
     stopping: bool,
 ) Error!Action {
     const pixels = ctx.metrics.unit == .pixel;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "composer_footer",
-        .width = .grow,
-        .height = .{ .fixed = height(&ctx.metrics) },
-        .padding_x = if (pixels) .md else .none,
-        .padding_bottom = if (pixels) .md else .none,
-        .gap = if (pixels) .none else .sm,
-        .align_y = .center,
-        .clip_x = true,
-    });
+    const pad: ymui.metrics.Space = if (pixels) .md else .none;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    // The controls mount a view with listeners inside the row: free the builders.
+    const row = try tree.begin_free(ctx, div().tag("composer_footer").w(.grow)
+        .h(.{ .fixed = height(&ctx.metrics) }).px(pad).pb(pad).gap(if (pixels) .none else .sm)
+        .items_center().overflow_x_hidden());
+    defer row.end(ctx);
     var action: Action = .none;
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
     const level = status.thinking_label(&thinking);
@@ -164,7 +162,6 @@ pub fn draw(
             if (result.picked != null) action = .pick_files;
         }
     }
-    ymui.row_end(ctx);
     return action;
 }
 

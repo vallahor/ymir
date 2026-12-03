@@ -833,3 +833,43 @@ test "elements: a tree box kept open around begin/end children as begin/end" {
     try expect(std.mem.find(u8, new, "\"Two\"") != null);
     try std.testing.expectEqualStrings(old, new);
 }
+
+/// A view mounted in a tree box: its listener fires only when the box frees the builders.
+const Around = struct {
+    clicks: u32 = 0,
+
+    pub fn run(around: *Around, ctx: *Context) Error!void {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const box = try tree.begin_free(ctx, div().tag("around").p(.sm));
+        defer box.end(ctx);
+        try elements.mount(ctx, Around, around, render);
+    }
+
+    fn render(around: *Around, window: *Window, cx: *elements.Cx(Around)) Element {
+        _ = around;
+        _ = window;
+        return div().tag("inner").w(.{ .fixed = 5 }).h(.{ .fixed = 1 })
+            .on_click(cx.listener(click));
+    }
+
+    fn click(around: *Around, cx: *elements.Cx(Around)) void {
+        _ = cx;
+        around.clicks += 1;
+    }
+};
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'begin_free' -e 'mount(' a0301b53d -- src/gui` none.
+test "elements: a view mounted in a freed tree box gets its click" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 4));
+    defer t.deinit();
+    var around: Around = .{};
+    _ = try t.settle(ctx, &around);
+    try t.click_tag(ctx, "inner");
+    _ = try t.settle(ctx, &around);
+    try expect_equal(1, around.clicks);
+    try expect_equal(0, ctx.duplicate_ids);
+}
