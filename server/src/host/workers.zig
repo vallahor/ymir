@@ -222,7 +222,9 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .heads = heads,
     };
     const exe = h.config.worker_exe;
-    if (exe.len != 0) project.source = pin_module.Source.open(h.io, exe) catch failed: {
+    // A YMIR_WORKER_AGENT command replaces the binary: there is nothing to pin.
+    const pinned = exe.len != 0 and agent_command(h.config.worker_env) == null;
+    if (pinned) project.source = pin_module.Source.open(h.io, exe) catch failed: {
         pin_failed(exe);
         break :failed null;
     };
@@ -1272,7 +1274,8 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
         source.close(h.io);
         project.source = null;
     }
-    if (project.runner_exe().len == 0) {
+    const agent = agent_command(h.config.worker_env);
+    if (agent == null and project.runner_exe().len == 0) {
         proc.start_failure = .no_binary;
         proc.state = .ended;
         return;
@@ -1313,6 +1316,21 @@ fn session_granted(h: *Host, project: *Project, run: *const Run) ?[]const u8 {
     return null;
 }
 
+/// The environment entry whose command replaces `<exe> --run --worker` (tests): its value split
+/// on spaces.
+const AGENT_ENV = "YMIR_WORKER_AGENT";
+/// The most words of a YMIR_WORKER_AGENT command.
+const AGENT_WORDS_MAX = 64;
+
+/// The YMIR_WORKER_AGENT command of the host's environment; null: none or empty.
+fn agent_command(env: []const []const u8) ?[]const u8 {
+    for (env) |entry| {
+        const value = std.mem.cutPrefix(u8, entry, AGENT_ENV ++ "=") orelse continue;
+        return if (value.len > 0) value else null;
+    }
+    return null;
+}
+
 /// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
 /// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment, and
 /// `YMIR_STATE_DIR` when the host's `--state` named the state root.
@@ -1329,10 +1347,14 @@ fn start_options(
     const cwd = if (run.worktree and
         run.wt_path.len > 0) run.wt_path else if (run.cwd.len > 0) run.cwd else root;
     var argv: std.ArrayList([]const u8) = .empty;
+    if (agent_command(h.config.worker_env)) |command| {
+        var words = std.mem.splitScalar(u8, command, ' ');
+        while (words.next()) |word| {
+            if (argv.items.len >= AGENT_WORDS_MAX) return error.AgentTooLong;
+            try argv.append(arena, word);
+        }
+    } else try argv.appendSlice(arena, &.{ project.runner_exe(), "--run", "--worker" });
     try argv.appendSlice(arena, &.{
-        project.runner_exe(),
-        "--run",
-        "--worker",
         "--session",
         run.id,
         "--cwd",
