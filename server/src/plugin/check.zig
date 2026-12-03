@@ -2,7 +2,7 @@
 //! JSON]]`.
 //! It loads the package in DIR the way the server does, checks that a native entry refuses
 //! another ABI major, registers the plugin, publishes its descriptors beside the built-in
-//! providers, and makes one call when asked. tools/plugin_check.lua runs it.
+//! providers, and makes one call when asked. tools/plugin_check.zig runs it.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;

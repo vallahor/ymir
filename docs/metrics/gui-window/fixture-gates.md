@@ -60,7 +60,7 @@ not with the frozen reference. The [software receipt](scroll-warm-software.txt) 
 passed 29/29: both wheel sizes, all 31 mixed frames and zero copies for unrelated damage.
 The warm wheel copied 45,128 of 73,392 dirty overlap pixels. The separate [native receipt](scroll-warm-window.txt)
 at `a88718d` used `zig build gui_scroll_probe -Dgui -j1 -p OUTPUT`, then `ymir-server script
-tools/gui_scroll_probe.lua /abs/OUTPUT/bin/gui-scroll-probe` on macOS. At 1200 × 680, density 1,
+tools/gui_scroll_probe.lua /abs/OUTPUT/bin/gui-scroll-probe` on macOS (now `tools/gui_scroll_probe.zig`). At 1200 × 680, density 1,
 200% font scale, one wheel advanced present 6 → 7 and changed 66,053/263,040 timeline pixels
 in two captures of the visible window. It did not compare native output against full paint.
 These Debug counts are not timings, GPU draws or scanout. Timing needs a separate quiet slot,
