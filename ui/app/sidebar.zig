@@ -3014,16 +3014,13 @@ fn draw_child(
     const raw_title = if (title.len > 0) title else "Unnamed worker";
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
-    try space(ctx, @src(), sizes.worker_title_left);
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), shown_title, .{
-        .role = .small,
-        .color = if (selected or hit.hovered) .strong else .muted,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
-    if (took.len > 0) {
-        _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const ink: ColorToken = if (selected or hit.hovered) .strong else .muted;
+        try tree.lower(ctx, blank(sizes.worker_title_left));
+        try tree.lower(ctx, div().w(.grow).overflow_x_hidden().child(small_text(shown_title, ink)));
+        if (took.len > 0) try tree.lower(ctx, small_text(took, .faint));
     }
     ymui.row_end(ctx);
 
