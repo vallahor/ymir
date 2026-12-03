@@ -2802,7 +2802,8 @@ test "app right pane: a row's buttons copy its path and toggle its section" {
     try t.click_tag(ctx, "open_1");
     _ = try t.settle(ctx, &app);
     try testing.expect(app.diff.files[1].open);
-    try testing.expectEqual(.files, app.diff.surface);
+    try testing.expectEqual(.diff, app.diff.surface);
+    try testing.expect(app.diff.file_shown);
     try testing.expectEqual(.read_path, app.take_intent());
     try testing.expectEqualStrings("ui/app/toasts.zig", app.files.wanted_path().?);
 }
