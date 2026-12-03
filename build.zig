@@ -334,6 +334,12 @@ pub fn build(b: *std.Build) void {
     reference_tests.addPassthruArgs();
     b.step("reference_tests", "Check the reference lines of changed tests (BASE after --)")
         .dependOn(&reference_tests.step);
+    // `zig build codemode_cases -- REPO REV [OUT]`: the registry cases of codemode_parity from
+    // the reference checkout REPO at REV.
+    const codemode_cases = gate_run(b, "codemode_cases");
+    codemode_cases.addPassthruArgs();
+    b.step("codemode_cases", "Write the registry cases of codemode_parity (REPO REV after --)")
+        .dependOn(&codemode_cases.step);
     // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
     const state_conformance = gate_run(b, "state_conformance");
     state_conformance.addPassthruArgs();
@@ -342,7 +348,7 @@ pub fn build(b: *std.Build) void {
         "Check state conformance between two binaries (-- --writer BIN --reader BIN)",
     ).dependOn(&state_conformance.step);
     // `zig build codemode_parity -Dparity_reference=BIN [-- FILTER...]`: the codemode results of
-    // this binary against the reference ymir-server BIN (tools/codemode_parity.lua).
+    // this binary against the reference ymir-server BIN (tools/gate/codemode_parity.zig).
     const parity_reference = b.option(
         []const u8,
         "parity_reference",
@@ -353,12 +359,10 @@ pub fn build(b: *std.Build) void {
         "Compare codemode results with the reference (-Dparity_reference=BIN)",
     );
     if (parity_reference) |reference| {
-        const codemode_parity = b.addRunArtifact(exe);
-        codemode_parity.setCwd(b.path("."));
-        codemode_parity.addArgs(&.{ "script", "tools/codemode_parity.lua", reference });
+        const codemode_parity = gate_run(b, "codemode_parity");
+        codemode_parity.addArg(reference);
         codemode_parity.addArtifactArg(exe);
         codemode_parity.addPassthruArgs();
-        codemode_parity.has_side_effects = true;
         codemode_parity_step.dependOn(&codemode_parity.step);
     } else {
         const missing = b.addFail("codemode_parity needs -Dparity_reference=BIN");
@@ -1432,6 +1436,8 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "state_conformance",
     "smoke",
     "headless_check",
+    "codemode_cases",
+    "codemode_parity",
 };
 
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1440,12 +1446,13 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    // The state check, the smoke and the headless check guard their private roots like the
-    // servers do.
+    // The state check, the smoke, the headless check and the parity run guard their private
+    // roots (each path they write or remove) like the servers do.
     const state_check = std.mem.eql(u8, name, "state_conformance");
     const smoke = std.mem.eql(u8, name, "smoke");
     const headless = std.mem.eql(u8, name, "headless_check");
-    if (state_check or smoke or headless) {
+    const parity = std.mem.eql(u8, name, "codemode_parity");
+    if (state_check or smoke or headless or parity) {
         const state_paths = b.createModule(.{
             .root_source_file = b.path("shared/state_paths.zig"),
             .target = b.graph.host,
