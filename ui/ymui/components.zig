@@ -37,6 +37,7 @@ pub const Spinner = @import("kit/spinner.zig");
 pub const Toggle = @import("kit/toggle.zig");
 pub const ListRow = @import("kit/list_row.zig");
 pub const Picker = @import("kit/picker.zig");
+pub const Select = @import("kit/select.zig");
 pub const ToastCard = @import("kit/toast_card.zig");
 const Id = id_file.Id;
 const ViewIndex = elements.ViewIndex;

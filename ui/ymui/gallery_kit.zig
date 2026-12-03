@@ -13,7 +13,7 @@ const SectionHeader = @import("kit/section_header.zig");
 const SettingsRow = @import("kit/settings_row.zig");
 const Checkbox = @import("checkbox.zig");
 const RadioGroup = @import("radio.zig");
-const select_file = @import("select.zig");
+const Select = @import("kit/select.zig");
 const text_input = @import("text_input.zig");
 const metrics = @import("metrics.zig");
 const Button = @import("kit/button.zig");
@@ -102,7 +102,7 @@ fruit: u32 = 0,
 fruit_filter_bytes: [32]u8 = undefined,
 fruit_filter_len: u32 = 0,
 locked: u32 = 1,
-choice_selection: select_file.ChoiceSet = plant_choices(&.{ 0, 3 }),
+choice_selection: Select.ChoiceSet = plant_choices(&.{ 0, 3 }),
 choice_query_bytes: [32]u8 = undefined,
 choice_query_len: u32 = 0,
 choice_done: bool = false,
@@ -473,38 +473,31 @@ fn choices(kit: *GalleryKit, ctx: *Context) Error!void {
         .disabled_items(sides_off).show(ctx, @src());
     component.row_end(ctx);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .lg, .align_y = .center });
-    _ = try select_file.select(ctx, @src(), &kit.theme, &THEMES, .{
-        .tag = "select_theme",
-        .accessible_label = "Theme",
-    });
+    _ = try Select.new(&kit.theme, &THEMES).tag("select_theme").accessible_label("Theme")
+        .show(ctx, @src());
     var filter: text_input.TextBuffer = .{
         .bytes = &kit.fruit_filter_bytes,
         .len = kit.fruit_filter_len,
     };
-    _ = try select_file.combobox(ctx, @src(), &kit.fruit, &FRUITS, &filter, .{
-        .tag = "combo_fruit",
-        .accessible_label = "Fruit",
-    });
+    _ = try Select.new(&kit.fruit, &FRUITS).filter(&filter).tag("combo_fruit")
+        .accessible_label("Fruit").show(ctx, @src());
     kit.fruit_filter_len = filter.len;
-    _ = try select_file.select(ctx, @src(), &kit.locked, &THEMES, .{
-        .tag = "select_locked",
-        .accessible_label = "Locked theme",
-        .disabled = true,
-    });
+    _ = try Select.new(&kit.locked, &THEMES).tag("select_locked")
+        .accessible_label("Locked theme").disabled(true).show(ctx, @src());
     component.row_end(ctx);
     try kit.choice_example(ctx);
     try kit.select_example(ctx);
 }
 
 const CHOICE_ITEMS: []const []const u8 = &.{ "Oak", "Pine", "Elm", "Rose", "Aster", "Iris" };
-const CHOICE_GROUPS: []const select_file.ChoiceGroup = &.{
+const CHOICE_GROUPS: []const Select.ChoiceGroup = &.{
     .{ .first = 0, .title = "Trees" },
     .{ .first = 3, .title = "Flowers" },
 };
 
-fn plant_choices(indices: []const u32) select_file.ChoiceSet {
+fn plant_choices(indices: []const u32) Select.ChoiceSet {
     std.debug.assert(indices.len <= CHOICE_ITEMS.len);
-    var result: select_file.ChoiceSet = .empty;
+    var result: Select.ChoiceSet = .empty;
     for (indices) |index| result.set(index);
     return result;
 }
@@ -517,25 +510,17 @@ fn choice_example(kit: *GalleryKit, ctx: *Context) Error!void {
     };
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     const icon_width = ctx.metrics.control_height(.medium);
-    const result = try select_file.combobox_multi(
-        ctx,
-        @src(),
-        &kit.choice_selection,
-        CHOICE_ITEMS,
-        &query,
-        .{
-            .field = .{
-                .tag = "combo_plants",
-                .accessible_label = "Plants",
-                .width = if (ctx.metrics.unit == .pixel) icon_width else null,
-            },
+    const result = try Select.multiple(&kit.choice_selection, CHOICE_ITEMS).filter(&query)
+        .with(.{
+            .tag = "combo_plants",
+            .accessible_label = "Plants",
+            .width = if (ctx.metrics.unit == .pixel) icon_width else null,
             .groups = CHOICE_GROUPS,
             .disabled_items = plant_choices(&.{1}),
             .clearable = true,
             .trigger = choice_trigger,
             .footer_label = "Done",
-        },
-    );
+        }).show(ctx, @src());
     kit.choice_query_len = query.len;
     if (result.changed) kit.choice_done = false;
     if (result.footer_fired) kit.choice_done = true;
@@ -546,7 +531,7 @@ fn choice_example(kit: *GalleryKit, ctx: *Context) Error!void {
     if (kit.choice_done) _ = try element.label(ctx, @src(), "Selection saved", .{});
 }
 
-fn choice_trigger(ctx: *Context, value: select_file.Trigger) Error!void {
+fn choice_trigger(ctx: *Context, value: Select.Trigger) Error!void {
     const icon: @import("command.zig").Icon = .tree;
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .color = value.color,
@@ -558,7 +543,7 @@ fn choice_trigger(ctx: *Context, value: select_file.Trigger) Error!void {
 }
 
 const THEMES = [_][]const u8{ "Dark", "Light", "Dim", "Solarized", "High contrast" };
-const THEME_GROUPS: []const select_file.ChoiceGroup = &.{
+const THEME_GROUPS: []const Select.ChoiceGroup = &.{
     .{ .first = 0, .title = "Standard" },
     .{ .first = 3, .title = "Variants" },
 };
@@ -571,22 +556,20 @@ fn select_example(kit: *GalleryKit, ctx: *Context) Error!void {
         .bytes = &kit.choice_theme_query,
         .len = kit.choice_theme_query_len,
     };
-    var disabled: select_file.ChoiceSet = .empty;
+    var disabled: Select.ChoiceSet = .empty;
     disabled.set(1);
     const icon_width = ctx.metrics.control_height(.medium);
-    _ = try select_file.select_choices(ctx, @src(), &kit.choice_theme, &THEMES, &query, .{
-        .field = .{
-            .tag = "select_search_theme",
-            .accessible_label = "Search themes",
-            .width = if (ctx.metrics.unit == .pixel) icon_width else null,
-        },
+    _ = try Select.new(&kit.choice_theme, &THEMES).filter(&query).with(.{
+        .tag = "select_search_theme",
+        .accessible_label = "Search themes",
+        .width = if (ctx.metrics.unit == .pixel) icon_width else null,
         .groups = THEME_GROUPS,
         .disabled_items = disabled,
         .clearable = true,
         .search_placeholder = "Find a theme",
         .empty_label = "No themes match",
         .trigger = theme_choice_trigger,
-    });
+    }).show(ctx, @src());
     kit.choice_theme_query_len = query.len;
     var bytes: [32]u8 = undefined;
     const value = if (kit.choice_theme < THEMES.len)
@@ -596,7 +579,7 @@ fn select_example(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.label(ctx, @src(), value, .{ .wrap = .none });
 }
 
-fn theme_choice_trigger(ctx: *Context, value: select_file.Trigger) Error!void {
+fn theme_choice_trigger(ctx: *Context, value: Select.Trigger) Error!void {
     const icon: @import("command.zig").Icon = .settings;
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .color = value.color,
