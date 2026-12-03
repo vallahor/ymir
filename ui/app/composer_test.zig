@@ -274,6 +274,17 @@ fn pane_text(frame: *const ymui.Frame, text: []const u8) error{MissingText}!ymui
     return error.MissingText;
 }
 
+/// Answers that `path` is a file of the drawn session, as the server's `x-ymir/fs/exists`
+/// reply does: a code span is a file chip only for a file that exists.
+fn answer_file_exists(app: *App, scratch: std.mem.Allocator, path: []const u8) !void {
+    const paths = &app.paths;
+    paths.forget_misses();
+    const session = paths.session_bytes[0..paths.session_len];
+    _ = try paths.exists(gpa, session, path);
+    _ = try paths.take_batch(scratch);
+    try paths.receive(gpa, &.{.{ .path = path, .exists = true, .abs = "/p/src/example.txt" }});
+}
+
 test "file preview: a chat chip reveals the requested line without a tree listing" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
@@ -288,6 +299,8 @@ test "file preview: a chat chip reveals the requested line without a tree listin
         \\ "data":{"text":"See `src/example.txt:40` for it."}}]}
     , .{ .ignore_unknown_fields = true });
     try app.timeline.load(scratch, snapshot);
+    try screen.settle();
+    try answer_file_exists(app, scratch, "src/example.txt");
     try screen.settle();
     const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
     for (frame.commands) |command| {
@@ -347,6 +360,8 @@ test "file preview: a chat chip opens the file in its own tab beside the Diff ta
     try app.timeline.load(scratch, snapshot);
     const patch = "@@ -1,3 +1,3 @@\n top\n-\told\n+\tnew\n end\n";
     try app.diff.load(&.{.{ .path = "src/entry.zig", .patch = patch }}, "feat", "main");
+    try screen.settle();
+    try answer_file_exists(app, scratch, "src/example.txt");
     try screen.settle();
     try testing.expect(ctx.find_tag("diff_line_1") != null);
     const chat = try ymui.renderer.run_frame(ctx, &screen.t, app);
