@@ -26,6 +26,7 @@ const helpers = @import("../codemode/helpers.zig");
 const ask_card = @import("../runner/ask_card.zig");
 const clock_module = @import("../clock.zig");
 const blocks = @import("blocks.zig");
+const engine = @import("engine.zig");
 
 /// The closed set of handlers (docs/nets.md, "The transitions table").
 pub const Handler = enum { bash, check, worker, msg, ask_user, wait, timer, lua };
@@ -678,6 +679,23 @@ pub fn worker_cancel(
     const found = row orelse return;
     if (found.state.terminal()) return;
     coordinator.cancel_run(arena, id);
+}
+
+/// Ends the worker runs of the open worker operations of `run` before a stop: a stop cancels
+/// the open operations (docs/nets.md, "The whole process"). A run that already ended: none.
+pub fn cancel_open_workers(
+    arena: Allocator,
+    coordinator: *Coordinator,
+    run: *const engine.Run,
+) Allocator.Error!void {
+    switch (run.state) {
+        .stopped, .ended => return,
+        .running, .paused, .failed => {},
+    }
+    for (run.ops.items) |op| {
+        if (op.res.len > 0 or run.handler_of(op) != .worker) continue;
+        try worker_cancel(arena, coordinator, try run.op_id(arena, op.number));
+    }
 }
 
 pub fn worker_end(arena: Allocator, io: Io, run: run_module.Run) Allocator.Error!Record {

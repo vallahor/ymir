@@ -4036,6 +4036,7 @@ fn net_control(
         params,
         author,
         runner.clock.wall_ms(),
+        runner.coordinator,
     ) catch |err| return runner.net_failed(arena, message.id, err);
     switch (outcome) {
         .not_found => return runner.reply_kind(
