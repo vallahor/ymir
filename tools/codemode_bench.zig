@@ -30,7 +30,7 @@ const CHUNKS_TEXT = @embedFile("codemode_bench_chunks.lua");
 const Chunk = struct { name: []const u8, code: []const u8 };
 
 /// The entries `{ name = "NAME", code = [[CODE]] }` of the chunk file, with one newline after
-/// `[[` dropped, as tools/codemode_parity.lua reads them.
+/// `[[` dropped, as tools/gate/codemode_parity.zig reads them.
 fn parse_chunks(arena: std.mem.Allocator, text: []const u8) error{
     OutOfMemory,
     TooManyChunks,

@@ -1484,7 +1484,6 @@ const FIXTURE_NAMES = [_][]const u8{
     "fake_backend",
 };
 
-/// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
 /// The files of tools/gate whose tests `zig build test` runs; each but common is a program.
 const GATE_TEST_ROOTS = [_][]const u8{
     "common",
