@@ -1,10 +1,11 @@
 //! A multiline code editor over caller-owned text. The caller classifies syntax spans.
 const std = @import("std");
+const Input = @import("input.zig");
 const buttons = @import("buttons.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const ids = @import("id.zig");
-const input_group = @import("input_group.zig");
+const InputGroup = @import("input_group.zig");
 const text_input = @import("text_input.zig");
 
 const Context = context.Context;
@@ -80,25 +81,25 @@ pub fn editor(
     else
         null;
     if (query) |field| try search_bar(ctx, buffer, field, search, options);
-    const input = try text_input.text_input(ctx, @src(), buffer, .{
-        .tag = options.input_tag,
-        .accessible_label = options.label,
-        .role = .mono,
-        .multiline = true,
-        .lines = options.lines,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-        .min_line_height = ctx.metrics.line,
-        .undo = options.undo,
-        .code = .{
+    const input = try Input.new(.none).value(buffer)
+        .tag(options.input_tag)
+        .label(options.label)
+        .role(.mono)
+        .multiline(true)
+        .lines(options.lines)
+        .disabled(options.disabled)
+        .tab_index(options.tab_index)
+        .min_line_height(ctx.metrics.line)
+        .undo(options.undo)
+        .code(.{
             .line_numbers = options.line_numbers,
             .current_line = options.current_line,
             .spans = options.spans,
             .folds = options.folds,
             .decorations = options.decorations,
             .match = if (search) |state| state.match else null,
-        },
-    });
+        })
+        .show(ctx, @src());
     if (search) |state| {
         if (input.changed) state.match = null;
     }
@@ -116,12 +117,9 @@ fn search_bar(
     const query_set = query.caret_to != null;
     _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .gap = .md, .align_y = .center });
     defer element.box_end(ctx);
-    const field = try input_group.search_input(ctx, @src(), query, .{
-        .tag = options.search_tag,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-        .input = .{ .placeholder = "Find in code" },
-    });
+    const field = try InputGroup.new(.none).value(query).search().tag(options.search_tag)
+        .disabled(options.disabled).tab_index(options.tab_index)
+        .input(Input.new(.none).placeholder("Find in code")).show(ctx, @src());
     const next = try buttons.button(ctx, @src(), "Next", .{
         .size = .medium,
         .disabled = options.disabled or query.len == 0,

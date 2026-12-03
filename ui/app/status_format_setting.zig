@@ -116,10 +116,10 @@ fn draw_field(setting: *Setting, ctx: *ymui.Context) ymui.context.Error!void {
     _ = try ymui.label(ctx, @src(), "Default", .{ .wrap = .none });
     var next = setting.bytes;
     var buffer: ymui.text_input.TextBuffer = .{ .bytes = &next, .len = setting.len };
-    const edited = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "settings_status_format",
-        .accessible_label = "Default status format",
-    });
+    const edited = try ymui.Input.new(.none).value(&buffer)
+        .tag("settings_status_format")
+        .label("Default status format")
+        .show(ctx, @src());
     if (edited.changed) {
         if (state.status_format_ok(buffer.text())) {
             setting.bytes = next;
