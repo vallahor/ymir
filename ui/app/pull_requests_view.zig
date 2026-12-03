@@ -103,18 +103,13 @@ fn notice(
     body: []const u8,
     action: NoticeAction,
 ) Error!Action {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .grow,
-        .align_x = .center,
-        .align_y = .center,
-        .padding = .lg,
-        .gap = .sm,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .muted });
-    _ = try ymui.label(ctx, @src(), title, .{ .tag = "pr_notice", .role = .bold });
-    if (body.len > 0) _ = try ymui.label(ctx, @src(), body, .{ .color = .muted });
+    var tree = elements.open(ctx);
+    var column = div().at(@src()).flex_col().w(.grow).h(.grow).items_center().justify_center()
+        .p(.lg).gap(.sm).child(elements.text(icon.glyph()).icon(icon).text_color(.muted))
+        .child(elements.text(title).tag("pr_notice").text_role(.bold));
+    if (body.len > 0) column = column.child(elements.text(body).text_color(.muted));
+    const box = try tree.begin_free(ctx, column);
+    defer box.end(ctx);
     if (action == .retry or action == .retry_settings) {
         if (try ymui.buttons.button(ctx, @src(), "Try again", .{
             .tag = "pr_retry",
