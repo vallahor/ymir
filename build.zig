@@ -300,6 +300,12 @@ pub fn build(b: *std.Build) void {
     reference_tests.addPassthruArgs();
     b.step("reference_tests", "Check the reference lines of changed tests (BASE after --)")
         .dependOn(&reference_tests.step);
+    // `zig build codemode_cases -- REPO REV [OUT]`: the registry cases of codemode_parity from
+    // the reference checkout REPO at REV.
+    const codemode_cases = gate_run(b, "codemode_cases");
+    codemode_cases.addPassthruArgs();
+    b.step("codemode_cases", "Write the registry cases of codemode_parity (REPO REV after --)")
+        .dependOn(&codemode_cases.step);
     // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
     const state_conformance = b.addRunArtifact(exe);
     state_conformance.setCwd(b.path("."));
@@ -1444,6 +1450,7 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "doc_check",
     "reference_tests",
     "parity_ledger",
+    "codemode_cases",
 };
 
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {

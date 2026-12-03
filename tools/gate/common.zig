@@ -266,6 +266,78 @@ pub fn is_word(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
+/// json.encode of a string in the script library: '"' and '\\' escaped, \b \f \n \r \t, other
+/// control bytes as \u escapes, each run of invalid UTF-8 bytes as one U+FFFD and every other
+/// code point as it is. The library also escapes the code points that are not printable; the
+/// texts of the gate programs hold none.
+pub fn write_json_string(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
+    try w.writeByte('"');
+    var bad = false;
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            bad = false;
+            i += 1;
+            switch (c) {
+                '"', '\\' => try w.writeAll(&.{ '\\', c }),
+                0x08 => try w.writeAll("\\b"),
+                0x0C => try w.writeAll("\\f"),
+                '\n' => try w.writeAll("\\n"),
+                '\r' => try w.writeAll("\\r"),
+                '\t' => try w.writeAll("\\t"),
+                0x20...'!', '#'...'[', ']'...0x7E => try w.writeByte(c),
+                else => try w.print("\\u{x:0>4}", .{c}),
+            }
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+        const valid = n > 0 and i + n <= s.len and
+            if (std.unicode.utf8Decode(s[i..][0..n])) |_| true else |_| false;
+        if (!valid) {
+            if (!bad) try w.writeAll("\u{FFFD}");
+            bad = true;
+            i += 1;
+            continue;
+        }
+        bad = false;
+        try w.writeAll(s[i..][0..n]);
+        i += n;
+    }
+    try w.writeByte('"');
+}
+
+/// string.format("%q", s) of the script library: '"', '\\' and newline after a backslash, other
+/// control bytes as \DDD (three digits when a digit follows), every other byte as it is.
+pub fn write_lua_quoted(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
+    try w.writeByte('"');
+    for (s, 0..) |c, k| {
+        if (c == '"' or c == '\\' or c == '\n') {
+            try w.writeAll(&.{ '\\', c });
+        } else if (c < 32 or c == 127) {
+            const next_digit = k + 1 < s.len and std.ascii.isDigit(s[k + 1]);
+            if (next_digit) try w.print("\\{d:0>3}", .{c}) else try w.print("\\{d}", .{c});
+        } else {
+            try w.writeByte(c);
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// A JSON string as text, for the values that arena code builds.
+pub fn json_string(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    write_json_string(&aw.writer, s) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+/// The %q text of s, for the values that arena code builds.
+pub fn lua_quoted(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    write_lua_quoted(&aw.writer, s) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
 /// Lines to stdout and stderr. Each stderr write flushes stdout first, so a terminal that shows
 /// both gets them in the order they were written.
 pub const Output = struct {
@@ -298,4 +370,16 @@ test "join and dir_name follow the script library" {
     try std.testing.expectEqualStrings("", it.next().?);
     try std.testing.expectEqualStrings("c", it.next().?);
     try std.testing.expectEqual(null, it.next());
+}
+
+test "json and %q strings follow the script library" {
+    // no reference test: build tool moved from tools/codemode_cases.lua; proof:
+    // codemode_cases-lua.txt vs codemode_cases-zig.txt
+    const gpa = std.testing.allocator;
+    const json = try json_string(gpa, "a\"b\\\n\t\x01·\xff\xfez");
+    defer gpa.free(json);
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\\\n\\t\\u0001·\u{FFFD}z\"", json);
+    const quoted = try lua_quoted(gpa, "a\"\n\x01x\x017\r");
+    defer gpa.free(quoted);
+    try std.testing.expectEqualStrings("\"a\\\"\\\n\\1x\\0017\\13\"", quoted);
 }

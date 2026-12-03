@@ -547,7 +547,7 @@ add("results", "store_reopen", { 'store("durable", {n = 9})\ntext("stored")',
 add("results", "store_budget_runs", { 'for i = 1, 3 do store("a" .. i, string.rep("x", 1000000)) end\ntext("one")',
   'for i = 1, 3 do store("b" .. i, string.rep("x", 1000000)) end\ntext("two")' })
 add("results", "store_budget_replace", { 'for i = 1, 5 do store("a1", string.rep("x", 1000000)) end' })
--- The registry set: the generated cases (tools/codemode_cases.lua writes the file from the reference's registry).
+-- The registry set: the generated cases (`zig build codemode_cases` writes the file from the reference's registry).
 local CASES_FILE = "tools/codemode_cases.jsonl"
 if fs.exists(CASES_FILE) then
   for _, line in ipairs(lines_of(CASES_FILE)) do
