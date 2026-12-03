@@ -326,8 +326,9 @@ pub const SkillsMenu = struct {
             main_width(ctx, palette, skill_count(palette, true), text, menu.removable)
         else
             ctx.text_size(.ui, "x").width * WIDTH_CHARS;
-        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .gap = .sm });
-        defer ymui.row_end(ctx);
+        var tree = elements.open(ctx);
+        const body = try tree.begin_free(ctx, div().at(@src()).tag("skills_body").gap(.sm));
+        defer body.end(ctx);
         var hot: ?Hot = null;
         const choice = try menu.draw_main(ctx, palette, text, .{
             .width = width,
@@ -336,11 +337,10 @@ pub const SkillsMenu = struct {
         }, &hot);
         if (choice) |picked| return picked;
         if (!menu.sub_shown) return null;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "skills_sub",
-            .width = .{ .fixed = width },
-        });
-        defer ymui.column_end(ctx);
+        var sub_tree = elements.open(ctx);
+        const sub = try sub_tree.begin_free(ctx, div().at(@src()).flex_col().tag("skills_sub")
+            .w(.{ .fixed = width }));
+        defer sub.end(ctx);
         return skill_rows(ctx, palette, false, menu.sub_cursor, .{
             .lit = true,
             .limit = ROWS_SHOWN,
