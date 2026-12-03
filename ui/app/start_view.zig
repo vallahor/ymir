@@ -87,26 +87,17 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     std.debug.assert(ctx.metrics.unit == .pixel);
     const status: *const Status = &app.status;
     var action: Action = .none;
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "start_view",
-        .width = .grow,
-        .height = .grow,
-        .align_x = .center,
-        .align_y = .center,
-        .padding = .xl,
-        .gap = .md,
-    });
-    defer ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var view = try tree.begin(ctx, div().at(@src()).tag("start_view").flex_col().size_full()
+        .items_center().justify_center().p(.xl).gap(.md));
+    defer view.end(ctx);
 
     const scale = ctx.metrics.line / 20;
     const inner_width = @min(@max(width - 48 * scale, 280 * scale), 460 * scale);
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "start_view_inner",
-        .width = .{ .fixed = inner_width },
-        .gap = .md,
-        .align_x = .center,
-    });
-    defer ymui.column_end(ctx);
+    var inner = try view.begin(ctx, div().at(@src()).tag("start_view_inner").flex_col()
+        .w(.{ .fixed = inner_width }).gap(.md).items_center());
+    defer inner.end(ctx);
 
     if (app.session_count() == 0 and app.status.model().len == 0 and
         app.palette.providers.providers_none())
@@ -115,12 +106,7 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     }
     if (try draw_recent(ctx, app, inner_width)) |index| action = .{ .open = index };
 
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .sm,
-        .align_x = .center,
-        .align_y = .center,
-    });
+    var chips = try inner.begin(ctx, kit.ButtonBar.new().at(@src()));
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
     const level = status.thinking_label(&thinking);
     const name = status.model_chip_name();
@@ -144,15 +130,10 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     if (try ymui.Button.wide(ctx, @src(), access, .{ .tag = "access", .role = .small })) {
         action = .access;
     }
-    ymui.row_end(ctx);
+    chips.end(ctx);
 
     const prompt = &app.start_worktree;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .sm,
-        .align_x = .center,
-        .align_y = .center,
-    });
+    var starts = try inner.begin(ctx, kit.ButtonBar.new().at(@src()));
     if (try ymui.Button.draw(ctx, @src(), "Start chat", .{
         .tag = "start_chat",
         .variant = .primary,
@@ -167,7 +148,7 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
         prompt.focus_next = prompt.open;
         ctx.refresh(@src());
     }
-    ymui.row_end(ctx);
+    starts.end(ctx);
 
     if (prompt.open) {
         if (try draw_worktree_form(ctx, prompt)) action = .start_worktree;
