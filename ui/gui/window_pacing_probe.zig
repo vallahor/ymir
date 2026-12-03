@@ -1,4 +1,4 @@
-//! Exercise window.run, not a second scheduler. Run via tools/gui_pacing_probe.lua.
+//! Exercise window.run, not a second scheduler. Run via tools/gui_pacing_probe.zig.
 const std = @import("std");
 const c = @import("sdl");
 const gui = @import("gui");
