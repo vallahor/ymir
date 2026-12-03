@@ -62,9 +62,7 @@ pub const Taken = enum(u2) { open = 0, code = 1, model = 2 };
 /// Who wrote an answer.
 pub const By = enum { holder, user, policy };
 
-/// What a worker that meets an ask does when the next hop is a top session with no live
-/// process: a deny at once (`deny`, the default) or a wait up to the ask timeout.
-pub const Unattended = enum { deny, wait };
+pub const Unattended = layers.Unattended;
 
 /// The asked call, as the asker's code writes it.
 pub const Body = struct {
@@ -704,7 +702,8 @@ pub const ForUser = struct {
 
 /// Answers by code the rows `holder` holds: allow gives `allow_once`, deny gives the rule's
 /// why, an ask goes on to the parent (the chain grows). At the top an ask is for the user: the
-/// rows come back for the card. Each row is taken first, so it is answered once. An allow that
+/// rows come back for the card; a top with no user gets it only when the holder's own policy
+/// has `unattended: wait`. Each row is taken first, so it is answered once. An allow that
 /// an `escalate` entry matches goes to the top session's user (`user`) or to the holder's
 /// own model (`parent_model`) instead; a deny stays a deny.
 pub fn serve(db: Db, arena: std.mem.Allocator, now_ms: i64, holder: Holder) Error![]ForUser {
@@ -802,6 +801,22 @@ pub fn serve(db: Db, arena: std.mem.Allocator, now_ms: i64, holder: Holder) Erro
                     );
                     continue;
                 }
+                // The holder's own `unattended` decides whether a top with no user gets it.
+                if (holder.policy.unattended == .deny and
+                    std.mem.startsWith(u8, holder.parent, SESSION_PREFIX) and
+                    !try listening(db, holder.parent))
+                {
+                    _ = try answer(
+                        db,
+                        now_ms,
+                        row.id,
+                        holder.id,
+                        .unattended,
+                        "no user to ask",
+                        .policy,
+                    );
+                    continue;
+                }
                 var next = body;
                 next.chain = try std.mem.concat(arena, []const u8, &.{ body.chain, &.{holder.id} });
                 _ = try pass(db, now_ms, row.id, holder.id, holder.parent, try next.encode(arena));
@@ -848,8 +863,8 @@ pub const Server = struct {
 pub const CardFacts = struct {
     /// The rule of the top's policy that asks; null: none (or an escalate entry sent it).
     rule: ?layers.Verdict,
-    /// The top's `ask_timeout_s`: the longest time a card stays open.
-    timeout_s: u32,
+    /// The top's ask timeout in ms: the longest time a card stays open.
+    timeout_ms: u32,
 };
 
 /// The title of the input that follows a deny on the card.
@@ -1319,6 +1334,48 @@ test "approval: unattended is a deny by default; wait posts the row" {
         Answer.unattended,
         (try reply(db, tree.arena(), id, "top_worker", "n2", .deny)).?.answer,
     );
+}
+
+// reference: src/agent_core/policy_ask.odin:438 (approval_forward: the holder's own
+// `unattended`). no reference test: git grep -n 'approval_forward' a0301b53d --
+// 'src/**/*_test.odin' (no hit).
+test "approval: a holder forwards to a top with no user only when its own policy waits" {
+    var tree: Tree = try .init(false);
+    defer tree.deinit();
+    const db = tree.t.db;
+    const body: Body = .{ .call = "c1", .tool = "bash", .actions = &.{"exec npm publish"} };
+    // The worker waits for a top with no user; the holder's policy does not: a deny at once.
+    var holder_policy = try layers.Policy.load(
+        testing.allocator,
+        &.{PARENT_POLICY},
+        .{ .workspace = "/p", .project = "/p" },
+    );
+    defer holder_policy.deinit();
+    try testing.expectEqual(Unattended.deny, holder_policy.unattended);
+    const id = (try begin(db, tree.arena(), 10, "builder", "n1", body, .wait)).posted;
+    const holder: Holder = .{ .id = "mid", .parent = "sup:s1", .policy = &holder_policy };
+    try testing.expectEqual(0, (try serve(db, tree.arena(), 20, holder)).len);
+    const row = (try get(db, tree.arena(), id)).?;
+    try testing.expectEqualStrings("mid", row.holder);
+    try testing.expectEqual(Answer.unattended, row.answer);
+    try testing.expectEqualStrings(BY_POLICY, row.answered_by);
+    const got = (try reply(db, tree.arena(), id, "builder", "n1", .wait)).?;
+    try testing.expectEqual(Answer.unattended, got.answer);
+    try testing.expectEqualStrings(BY_POLICY, got.by);
+    // The holder's policy waits: the row goes on to the top, which may get a user later.
+    var waiting_policy = try layers.Policy.load(
+        testing.allocator,
+        &.{"{\"unattended\":\"wait\",\"rules\":[{\"ask\":\"exec npm publish *\"}]}"},
+        .{ .workspace = "/p", .project = "/p" },
+    );
+    defer waiting_policy.deinit();
+    const next = (try begin(db, tree.arena(), 30, "builder", "n2", body, .wait)).posted;
+    const waiting: Holder = .{ .id = "mid", .parent = "sup:s1", .policy = &waiting_policy };
+    try testing.expectEqual(0, (try serve(db, tree.arena(), 40, waiting)).len);
+    const passed = (try get(db, tree.arena(), next)).?;
+    try testing.expectEqualStrings("sup:s1", passed.holder);
+    try testing.expectEqual(Answer.none, passed.answer);
+    try testing.expectEqual(null, try reply(db, tree.arena(), next, "builder", "n2", .wait));
 }
 
 test "approval: a holder that ended is a deny at once" {

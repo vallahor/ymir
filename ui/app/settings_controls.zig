@@ -278,8 +278,9 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
     const row_width = if (row_box) |box| box.width else px(ctx, PAGE_WIDTH_MAX, 80);
     const measured = options.control_width orelse
         if (ctx.box_of(control)) |box| box.width else 0;
-    // The choice reads the last layout: a new width needs one more frame to settle.
-    for ([_]f32{ row_width, measured }, 0..) |width, slot| {
+    // The choice reads the last layout: a new width needs one more frame to settle. A new
+    // window width also needs one: the row's box of the last layout has the old width.
+    for ([_]f32{ row_width, measured, ctx.metrics.size.width }, 0..) |width, slot| {
         const last = try ctx.state(f32, id, @intCast(slot), 0);
         if (last.* != width) {
             last.* = width;

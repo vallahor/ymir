@@ -228,7 +228,7 @@ fn state_after(state: RunState, kind: EventKind) RunState {
         .failed => .failed,
         .stopped => .stopped,
         .ended => .ended,
-        .fired, .settled, .edited, .checkpoint => state,
+        .fired, .settled, .edited, .checkpoint, .messaged => state,
     };
 }
 
@@ -346,6 +346,7 @@ fn apply(run: *Run, gpa: Allocator, kind: EventKind, data: Data) Error!void {
             free_op(gpa, run.ops.orderedRemove(index));
             try add_tokens(run, gpa, data.outputs);
         },
+        .messaged => try add_tokens(run, gpa, data.outputs),
         .failed => {
             run.failure = try run.arena_state.allocator().dupe(u8, data.message);
             if (data.number == 0) return;
@@ -1465,6 +1466,40 @@ pub fn control(
         }
     }
     return true;
+}
+
+pub const Put = union(enum) {
+    put,
+    /// The run is stopped or ended.
+    not_live,
+    /// The place is not in the `## Inbox` table.
+    no_inbox,
+    /// The token breaks a limit of the run: the text.
+    refused: []const u8,
+};
+
+/// Puts one token on an inbox place: a message to the run (docs/nets.md, "Inbox"). A paused
+/// or failed run keeps the token until it runs again.
+pub fn put_message(
+    run: *Run,
+    gpa: Allocator,
+    arena: Allocator,
+    db: Db,
+    place: []const u8,
+    token: []const u8,
+    author: []const u8,
+    now_ms: i64,
+) Error!Put {
+    switch (run.state) {
+        .running, .paused, .failed => {},
+        .stopped, .ended => return .not_live,
+    }
+    const which = place_of(&run.net, place) orelse return .no_inbox;
+    if (run.net.places[@backingInt(which)].inbox == null) return .no_inbox;
+    const adding = [_]PlaceToken{.{ .place = place, .token = token }};
+    if (try marking_refusal(run, arena, &adding, &.{}, 0)) |why| return .{ .refused = why };
+    try commit(run, gpa, arena, db, .messaged, .{ .author = author, .outputs = &adding }, now_ms);
+    return .put;
 }
 
 pub const Edited = union(enum) {

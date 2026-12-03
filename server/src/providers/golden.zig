@@ -1507,6 +1507,58 @@ test "providers transport: a provider that accepts and never answers ends at the
     );
 }
 
+// reference: src/agent_core/recover_test.odin:442
+test "providers transport: empty reply (curl 52) on a fresh connection retries and exhausts" {
+    var collector: Collector = .{ .out = .init(testing.allocator) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const recovered: []const fake.Reply = &.{ .close, .{ .recorded = STREAMS[3].bytes } };
+    const ok = try call_fake(
+        recovered,
+        descriptor.find("openai").?,
+        &collector,
+        pace.options(.{}),
+        0,
+    );
+    try testing.expectEqual(2, ok.requests);
+    try testing.expect(ok.bodies_equal);
+    try testing.expectEqualSlices(u32, &.{2000}, pace.waited());
+    try testing.expect(!ok.outcome.failed);
+    try testing.expectEqualStrings(
+        "retry_start 1/4 2000ms transient \"curl: (52) Empty reply from server\"\n" ++
+            STREAMS[3].events ++ "retry_end ok 1 transient\n",
+        collector.out.written(),
+    );
+
+    collector.out.clearRetainingCapacity();
+    pace = .{};
+    const exhausted: [recover.RETRY_MAX + 1]fake.Reply = @splat(.close);
+    const failed = try call_fake(
+        &exhausted,
+        descriptor.find("openai").?,
+        &collector,
+        pace.options(.{}),
+        0,
+    );
+    try testing.expectEqual(recover.RETRY_MAX + 1, failed.requests);
+    try testing.expectEqualSlices(u32, &.{ 2000, 4000, 8000, 16_000 }, pace.waited());
+    try testing.expect(failed.outcome.failed);
+    const end = failed.outcome.end orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(types.FailClass.transient, end.class);
+    try testing.expectEqual(recover.RETRY_MAX, end.tried);
+    try testing.expect(end.exhausted);
+    try testing.expectEqualStrings(
+        "retry_start 1/4 2000ms transient \"curl: (52) Empty reply from server\"\n" ++
+            "retry_start 2/4 4000ms transient \"curl: (52) Empty reply from server\"\n" ++
+            "retry_start 3/4 8000ms transient \"curl: (52) Empty reply from server\"\n" ++
+            "retry_start 4/4 16000ms transient \"curl: (52) Empty reply from server\"\n" ++
+            "retry_end failed 4 transient \"curl: (52) Empty reply from server\"\n" ++
+            "error transient \"curl: (52) Empty reply from server " ++
+            "[transient: gave up after 4 retries]\"\n",
+        collector.out.written(),
+    );
+}
+
 test "providers transport: an attempt past the total time ends as libcurl's timeout" {
     var collector: Collector = .{ .out = .init(testing.allocator) };
     defer collector.out.deinit();

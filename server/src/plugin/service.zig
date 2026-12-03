@@ -35,6 +35,10 @@ pub const KEY_ENV_BYTES_MAX: u32 = 128;
 pub const BASE_BYTES_MAX: u32 = 256;
 pub const TIMEOUT_MS_DEFAULT: u32 = 10_000;
 pub const TIMEOUT_MS_MAX: u32 = 60_000;
+/// A Retry-After wait longer than this is clamped to one hour.
+pub const RETRY_AFTER_MS_MAX: u32 = 3_600_000;
+/// Most bytes of a trimmed Retry-After value accepted by the usage transport.
+const RETRY_AFTER_BYTES_MAX: usize = 64;
 /// The WebSocket envelope limits: messages to send, messages to receive, bytes per message.
 pub const MESSAGES_MAX = 32;
 pub const MESSAGE_BYTES_MAX = 256 << 10;
@@ -879,7 +883,7 @@ pub const HttpTransport = struct {
         const status: u16 = @backingInt(response.head.status);
         if (request.usage_body_bytes_max != null and response.head.status != .ok) {
             const wait = switch (response.head.status) {
-                .too_many_requests => retry_after(&response),
+                .too_many_requests => retry_after(io, &response),
                 else => null,
             };
             return .{ .status = status, .body = "", .retry_after_ms = wait };
@@ -898,18 +902,17 @@ pub const HttpTransport = struct {
         return .{ .status = status, .body = body };
     }
 
-    fn retry_after(response: *const std.http.Client.Response) ?u32 {
+    fn retry_after(io: Io, response: *const std.http.Client.Response) ?u32 {
         var headers = response.head.iterateHeaders();
         for (0..256) |_| {
             const header = headers.next() orelse return null;
             if (!std.ascii.eqlIgnoreCase(header.name, "retry-after")) continue;
-            const digits = header.value;
-            if (digits.len == 0) return null;
-            for (digits) |byte| {
-                if (!std.ascii.isDigit(byte)) return null;
-            }
-            const seconds = std.fmt.parseInt(u32, digits, 10) catch std.math.maxInt(u32);
-            return seconds *| std.time.ms_per_s;
+            const now_ms: i64 = @intCast(@divFloor(
+                Io.Clock.real.now(io).nanoseconds,
+                std.time.ns_per_ms,
+            ));
+            const wait = retry_after_ms(header.value, now_ms);
+            return if (wait > 0) wait else null;
         }
         return null;
     }
@@ -919,6 +922,101 @@ pub const HttpTransport = struct {
         abort.set(io);
     }
 };
+
+const HttpMonth = enum(u4) {
+    Jan = 1,
+    Feb,
+    Mar,
+    Apr,
+    May,
+    Jun,
+    Jul,
+    Aug,
+    Sep,
+    Oct,
+    Nov,
+    Dec,
+};
+
+/// Parses a Retry-After header value (delay seconds or an IMF-fixdate) into milliseconds
+/// from `now_ms`, clamped to `RETRY_AFTER_MS_MAX`. Returns 0 when empty, unreadable or past.
+fn retry_after_ms(value: []const u8, now_ms: i64) u32 {
+    const text = std.mem.trim(u8, value, " \t\r\n");
+    if (text.len == 0 or text.len > RETRY_AFTER_BYTES_MAX) return 0;
+    if (parse_signed_i64(text)) |seconds| {
+        const max_seconds: i64 = RETRY_AFTER_MS_MAX / std.time.ms_per_s;
+        const clamped = std.math.clamp(seconds, 0, max_seconds);
+        return @intCast(clamped * std.time.ms_per_s);
+    }
+    // IMF-fixdate: day-name "," day month year hh:mm:ss "GMT"
+    var fields: [6][]const u8 = undefined;
+    var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    for (&fields) |*slot| {
+        slot.* = tokens.next() orelse return 0;
+    }
+    if (tokens.next() != null) return 0;
+    if (!std.mem.eql(u8, fields[5], "GMT")) return 0;
+    const month = std.meta.stringToEnum(HttpMonth, fields[2]) orelse return 0;
+    const day = parse_digits(u8, fields[1]) orelse return 0;
+    const year = parse_digits(u16, fields[3]) orelse return 0;
+    if (year < 1 or year > 9999) return 0;
+    const days_in_month = std.time.epoch.getDaysInMonth(
+        year,
+        @fromBackingInt(@intCast(@backingInt(month))),
+    );
+    if (day < 1 or day > days_in_month) return 0;
+    var hms: [3][]const u8 = undefined;
+    var parts = std.mem.splitScalar(u8, fields[4], ':');
+    for (&hms) |*slot| {
+        slot.* = parts.next() orelse return 0;
+    }
+    if (parts.next() != null) return 0;
+    const hour = parse_digits(u8, hms[0]) orelse return 0;
+    const minute = parse_digits(u8, hms[1]) orelse return 0;
+    const second = parse_digits(u8, hms[2]) orelse return 0;
+    if (hour > 23 or minute > 59 or second > 59) return 0;
+    const days = days_from_civil(year, @backingInt(month), day);
+    const target_s: i64 = days * std.time.s_per_day +
+        @as(i64, hour) * std.time.s_per_hour +
+        @as(i64, minute) * std.time.s_per_min +
+        @as(i64, second);
+    const delta: i128 = @as(i128, target_s) * std.time.ms_per_s - @as(i128, now_ms);
+    if (delta <= 0) return 0;
+    if (delta >= RETRY_AFTER_MS_MAX) return RETRY_AFTER_MS_MAX;
+    return @intCast(delta);
+}
+
+fn parse_signed_i64(text: []const u8) ?i64 {
+    if (text.len == 0 or text.len > RETRY_AFTER_BYTES_MAX) return null;
+    const digits = if (text[0] == '-' or text[0] == '+') text[1..] else text;
+    if (digits.len == 0) return null;
+    for (digits) |byte| {
+        if (!std.ascii.isDigit(byte)) return null;
+    }
+    return std.fmt.parseInt(i64, text, 10) catch null;
+}
+
+fn parse_digits(comptime Int: type, text: []const u8) ?Int {
+    if (text.len == 0 or text.len > RETRY_AFTER_BYTES_MAX) return null;
+    for (text) |byte| {
+        if (!std.ascii.isDigit(byte)) return null;
+    }
+    return std.fmt.parseUnsigned(Int, text, 10) catch null;
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date. The algorithm is Howard Hinnant's
+/// days_from_civil (https://howardhinnant.github.io/date_algorithms.html), chosen for its
+/// exact integer math with no table.
+fn days_from_civil(year_in: i64, month: i64, day: i64) i64 {
+    const year = if (month <= 2) year_in - 1 else year_in;
+    const era = @divFloor(year, 400);
+    const year_of_era = year - era * 400;
+    const month_index = if (month > 2) month - 3 else month + 9;
+    const day_of_year = @divFloor(153 * month_index + 2, 5) + day - 1;
+    const day_of_era = year_of_era * 365 + @divFloor(year_of_era, 4) -
+        @divFloor(year_of_era, 100) + day_of_year;
+    return era * 146097 + day_of_era - 719468;
+}
 
 const testing = std.testing;
 
@@ -1190,10 +1288,14 @@ test "plugin service: result: a final result over 1 MiB fails" {
     try testing.expectEqualStrings(Failure.response_transform.text(), outcome.text);
 }
 
-/// Answers one request with 302 and records its head.
+/// Answers one request and records its head.
 const FakeServer = struct {
     listener: std.Io.net.Server,
     port: u16,
+    status: std.http.Status = .found,
+    body: []const u8 = "moved",
+    header_name: []const u8 = "location",
+    header_value: []const u8 = "http://127.0.0.1:1/x",
     head: [1024]u8 = undefined,
     head_len: u16 = 0,
 
@@ -1210,10 +1312,10 @@ const FakeServer = struct {
         fake.head_len = @intCast(@min(head.len, fake.head.len));
         @memcpy(fake.head[0..fake.head_len], head[0..fake.head_len]);
         request.respond(
-            "moved",
+            fake.body,
             .{
-                .status = .found,
-                .extra_headers = &.{.{ .name = "location", .value = "http://127.0.0.1:1/x" }},
+                .status = fake.status,
+                .extra_headers = &.{.{ .name = fake.header_name, .value = fake.header_value }},
             },
         ) catch return;
     }
@@ -1252,4 +1354,83 @@ test "plugin service: the http transport adds the credential and does not follow
     try testing.expect(std.mem.startsWith(u8, head, "GET /rest/search?q=a HTTP/1.1"));
     try testing.expect(std.mem.find(u8, head, "authorization: Bearer k1") != null);
     try testing.expect(std.mem.find(u8, head, "X-Test: 1") != null);
+}
+
+// reference: src/agent/usage_merge_test.odin:91 (test_usage_retry_after; std.http parses
+// headers directly, so the curl usage_split cases are omitted and their value is tested).
+test "plugin service: Retry-After accepts seconds and HTTP dates" {
+    const now: i64 = 1445412480000; // Wed, 21 Oct 2015 07:28:00 GMT
+    try testing.expectEqual(@as(u32, 120_000), retry_after_ms("120", now));
+    try testing.expectEqual(@as(u32, 7_000), retry_after_ms(" 7 ", now));
+    try testing.expectEqual(
+        @as(u32, 90_000),
+        retry_after_ms("Wed, 21 Oct 2015 07:29:30 GMT", now),
+    );
+    try testing.expectEqual(
+        @as(u32, 0),
+        retry_after_ms("Wed, 21 Oct 2015 07:20:00 GMT", now),
+    ); // past
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("", now));
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("soon", now));
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("-5", now));
+    // the 1 h cap, also for a number that would overflow once in ms, and for a far date
+    try testing.expectEqual(RETRY_AFTER_MS_MAX, retry_after_ms("7200", now));
+    try testing.expectEqual(RETRY_AFTER_MS_MAX, retry_after_ms("9223372036854775", now));
+    try testing.expectEqual(
+        RETRY_AFTER_MS_MAX,
+        retry_after_ms("Thu, 22 Oct 2015 07:28:00 GMT", now),
+    );
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("%header{retry-after}", now));
+}
+
+// reference: src/agent/usage_merge_test.odin:91 (live HttpTransport 429 Retry-After date
+// using io wall clock; also checks invalid IMF-fixdate fields return 0).
+test "plugin service: the http transport reads Retry-After HTTP dates on 429" {
+    const now: i64 = 1445412480000; // Wed, 21 Oct 2015 07:28:00 GMT
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("Wed, 21 Oct 2015 07:29:30 UTC", now));
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("Wed, 29 Feb 2015 07:29:30 GMT", now));
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("Wed, 21 Foo 2015 07:29:30 GMT", now));
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("Wed, 21 Oct 2015 24:00:00 GMT", now));
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("Wed, 21 Oct 2015 07:29 GMT", now));
+    try testing.expectEqual(@as(u32, 0), retry_after_ms("Wed, 21 Oct 2015 07:29:30 GMT x", now));
+
+    const io = testing.io;
+    const cases = [_]struct { value: []const u8, expected: ?u32 }{
+        .{ .value = "Fri, 31 Dec 2099 23:59:59 GMT", .expected = RETRY_AFTER_MS_MAX },
+        .{ .value = "Wed, 21 Oct 2015 07:20:00 GMT", .expected = null },
+    };
+    for (cases) |case| {
+        var address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var fake: FakeServer = .{
+            .listener = try address.listen(io, .{ .reuse_address = true }),
+            .port = 0,
+            .status = .too_many_requests,
+            .body = "",
+            .header_name = "Retry-After",
+            .header_value = case.value,
+        };
+        defer fake.listener.deinit(io);
+        fake.port = fake.listener.socket.address.getPort();
+        var serving = try io.concurrent(FakeServer.serve, .{ &fake, io });
+        defer serving.cancel(io);
+        var http: HttpTransport = .init(testing.allocator, io);
+        defer http.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const origin = try arena.print("http://127.0.0.1:{d}", .{fake.port});
+        const response = try http.transport().send(arena, .{
+            .method = .GET,
+            .origin = origin,
+            .url = try arena.print("{s}/usage", .{origin}),
+            .headers = &.{},
+            .body = null,
+            .authorization = "Bearer k1",
+            .timeout_ms = 5000,
+            .usage_body_bytes_max = 4096,
+        });
+        serving.await(io);
+        try testing.expectEqual(@as(u16, 429), response.status);
+        try testing.expectEqual(case.expected, response.retry_after_ms);
+    }
 }

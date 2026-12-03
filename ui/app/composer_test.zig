@@ -87,7 +87,7 @@ test "diff selection: Add to prompt puts the exact selected lines in the draft" 
     try testing.expectEqual(.none, screen.app.take_intent());
     const mention = @import("mention.zig");
     try testing.expectEqualStrings(
-        "Keep this " ++ mention.TOK_PAD ++ "entry.zig L2 (old)" ++ mention.TOK_END ++
+        "Keep this " ++ mention.TOK_PAD ++ "entry.zig L2\u{a0}(old)" ++ mention.TOK_END ++
             " explain this ",
         screen.app.composer.text(),
     );
@@ -125,7 +125,7 @@ test "diff selection: the prompt's diff chip draws its file icon in the pad, not
     try screen.settle();
     const recorded = screen.t.recorded();
     // The label keeps the no-break space that holds the chip on one line.
-    try testing.expect(std.mem.find(u8, recorded, "\"entry.zig\u{a0}L2 (old)\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"entry.zig\u{a0}L2\u{a0}(old)\"") != null);
     try testing.expect(std.mem.find(u8, recorded, "icon=file") != null);
     const mention = @import("mention.zig");
     try testing.expect(std.mem.find(u8, recorded, mention.TOK_PAD ++ "entry.zig") == null);
@@ -2000,7 +2000,9 @@ test "composer pixels: the text after a cite chip keeps one gap in every layout"
     const typed = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
     const first = text_box(screen.ctx, "o") orelse return error.MissingText;
     try testing.expectEqual(chip.x, first.x);
-    try testing.expectEqual(empty.y + empty.height, first.y);
+    // The lines with a chip take the chip's pitch, and the text centers in its line
+    // (reference: src/ui/text_area.odin:465, src/gui/app_tokens.odin:341).
+    try testing.expectEqual(chip.y + 1.5 * chip.height, first.y + first.height / 2);
     try testing.expectEqual(first.x + 8, typed.x);
     // A wider card: the text joins the chip's line after the same gap.
     screen.t.frame_metrics = .pixels(.{ .width = 600, .height = 400 }, 1);
@@ -2021,7 +2023,7 @@ test "composer pixels: the text after a cite chip keeps one gap in every layout"
     const next = text_box(screen.ctx, "quando o texto fica longo e quebra") orelse
         return error.MissingText;
     try testing.expectEqual(wide.x, next.x);
-    try testing.expectEqual(wrapped.y + 16, next.y);
+    try testing.expectEqual(wrapped.y + chip.height, next.y);
     try testing.expectEqual(wide.y, (screen.ctx.box_of(wide_id) orelse
         return error.MissingChip).y);
 }

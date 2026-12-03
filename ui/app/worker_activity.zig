@@ -445,7 +445,8 @@ fn draw_worker_usage(ctx: *Context, snapshot: Snapshot) DrawError!void {
     if (snapshot.ctx_window > 0 and snapshot.ctx_tokens > 0) {
         const tokens: f64 = @floatFromInt(snapshot.ctx_tokens);
         const window: f64 = @floatFromInt(snapshot.ctx_window);
-        const percent: i128 = @intFromFloat(@round(100 * tokens / window));
+        const share = 100 * tokens / window;
+        const percent: i128 = @intFromFloat(@round(share));
         var used_buf: [TOKEN_BYTES_MAX]u8 = undefined;
         var window_buf: [TOKEN_BYTES_MAX]u8 = undefined;
         var text_buf: [3 * TOKEN_BYTES_MAX]u8 = undefined;
@@ -454,7 +455,7 @@ fn draw_worker_usage(ctx: *Context, snapshot: Snapshot) DrawError!void {
             fmt_tokens(snapshot.ctx_tokens, &used_buf),
             fmt_tokens(snapshot.ctx_window, &window_buf),
         }) catch unreachable;
-        try status_file.draw_context_ring(ctx, percent, text);
+        try status_file.draw_context_ring(ctx, share, text);
     }
     var count_buf: [TOKEN_BYTES_MAX]u8 = undefined;
     var text_buf: [TOKEN_BYTES_MAX + 4]u8 = undefined;

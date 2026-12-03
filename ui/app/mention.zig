@@ -1199,6 +1199,11 @@ pub fn chip_next(text: []const u8, from: u32) ?Range {
     return null;
 }
 
+/// `chip_next` as a `text_edit.Chips` finder that reads no known tokens.
+pub fn chip_find(_: ?*const anyopaque, text: []const u8, from: u32) ?Range {
+    return chip_next(text, from);
+}
+
 /// The chips of the run: the text each has in the prompt and the text it stands for. They stay
 /// for the whole run: the history and the drafts may bring one back.
 pub const Tokens = struct {
@@ -1314,6 +1319,8 @@ pub const Tokens = struct {
         path: []const u8,
     ) Allocator.Error!?[]const u8 {
         assert(label.len <= LABEL_BYTES_MAX - 8);
+        var spaced_buffer: [LABEL_BYTES_MAX - 8]u8 = undefined;
+        const spaced = no_break_label(&spaced_buffer, label);
         for (tokens.entries.items) |entry| {
             if ((entry.source == .diff) != (lines != null)) continue;
             if (std.mem.eql(u8, tokens.slice(entry.body), body)) return tokens.slice(entry.text);
@@ -1324,10 +1331,11 @@ pub const Tokens = struct {
         var text_buffer: [CHIP_BYTES_MAX]u8 = undefined;
         for (1..TOKENS_MAX + 2) |number| {
             const text = if (number == 1)
-                std.mem.print(&text_buffer, TOK_PAD ++ "{s}" ++ TOK_END, .{label}) catch unreachable
+                std.mem.print(&text_buffer, TOK_PAD ++ "{s}" ++ TOK_END, .{spaced}) catch
+                    unreachable
             else
                 std.mem.print(&text_buffer, TOK_PAD ++ "{s}" ++ NBSP ++ "{d}" ++ TOK_END, .{
-                    label,
+                    spaced,
                     number,
                 }) catch unreachable;
             if (tokens.find(text) != null) continue;
@@ -1364,6 +1372,28 @@ pub const Tokens = struct {
         };
     }
 
+    /// The first chip of the run in `text` that starts at or after `from`: the exact text of a
+    /// known token at a pad; of two at one start the longer wins. A broken chip, or a chip that
+    /// no token of the run has, is text (reference: src/gui/app_tokens.odin:111-130).
+    pub fn next_known(tokens: *const Tokens, text: []const u8, from: u32) ?Range {
+        if (tokens.entries.items.len == 0) return null;
+        var at = from;
+        // Each pass moves `at` past the first no-break space of a pad.
+        for (0..text.len + 1) |_| {
+            if (at >= text.len) return null;
+            const start: u32 = @intCast(std.mem.findPos(u8, text, at, TOK_PAD) orelse return null);
+            var longest: u32 = 0;
+            for (tokens.entries.items) |entry| {
+                const chip = tokens.slice(entry.text);
+                if (chip.len <= longest) continue;
+                if (std.mem.startsWith(u8, text[start..], chip)) longest = @intCast(chip.len);
+            }
+            if (longest > 0) return .{ .start = start, .end = start + longest };
+            at = start + @as(u32, NBSP.len);
+        }
+        return null;
+    }
+
     fn find(tokens: *const Tokens, text: []const u8) ?u32 {
         for (tokens.entries.items, 0..) |entry, index| {
             if (std.mem.eql(u8, tokens.slice(entry.text), text)) return @intCast(index);
@@ -1387,9 +1417,9 @@ pub const Tokens = struct {
         var from: u32 = 0;
         // Each pass passes one chip.
         for (0..text.len + 1) |_| {
-            const chip = chip_next(text, from) orelse break;
+            const chip = tokens.next_known(text, from) orelse break;
             from = chip.end;
-            const token = tokens.find(text[chip.start..chip.end]) orelse continue;
+            const token = tokens.find(text[chip.start..chip.end]).?;
             const ref = std.mem.findScalar(u32, used.items, token) orelse ref: {
                 try used.append(arena, token);
                 try starts.append(arena, .empty);
@@ -1437,6 +1467,22 @@ pub const Tokens = struct {
         return out.items;
     }
 };
+
+/// `label` with each space as a no-break space: a chip never wraps at a space (reference:
+/// src/gui/app_tokens.odin:61). It stops before a code point that does not fit.
+fn no_break_label(buffer: []u8, label: []const u8) []const u8 {
+    var len: usize = 0;
+    var at: usize = 0;
+    while (at < label.len) {
+        const size = @min(std.unicode.utf8ByteSequenceLength(label[at]) catch 1, label.len - at);
+        const unit = if (label[at] == ' ') NBSP else label[at..][0..size];
+        if (unit.len > buffer.len - len) break;
+        @memcpy(buffer[len..][0..unit.len], unit);
+        len += unit.len;
+        at += size;
+    }
+    return buffer[0..len];
+}
 
 /// The label of a chip's text, without its pad and its end.
 pub fn chip_label(text: []const u8) []const u8 {

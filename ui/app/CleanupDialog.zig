@@ -553,10 +553,8 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
             }
             for (k.runs[0..k.run_count], 0..) |*r, i| {
                 if (!one and k.run_count > 1) {
-                    _ = try ymui.checkbox(ctx, @src(), r.label(), &r.selected, .{
-                        .key = .{ .number = @intCast(i) },
-                        .tag = "wcu_run_select",
-                    });
+                    _ = try ymui.Checkbox.new(.{ .number = @intCast(i) }).label(r.label())
+                        .checked(&r.selected).tag("wcu_run_select").show(ctx, @src());
                 } else {
                     _ = try ymui.label(ctx, @src(), r.label(), .{
                         .key = .{ .number = @intCast(i) },

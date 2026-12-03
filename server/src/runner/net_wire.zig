@@ -11,6 +11,7 @@ const nets = @import("../nets/root.zig");
 const net_store = nets.store;
 const engine = nets.engine;
 const handlers = nets.handlers;
+const Coordinator = @import("../workers/tools.zig");
 
 pub const Error = engine.Error;
 
@@ -162,11 +163,16 @@ pub fn control(
     params: protocol.XNetControlParams,
     author: []const u8,
     now_ms: i64,
+    /// Ends the worker runs of the open worker operations on a stop; null: none to end.
+    coordinator: ?*Coordinator,
 ) Error!ControlOutcome {
     assert(params.run.len > 0);
     if (try net_store.get_run(db, arena, params.run) == null) return .not_found;
     var run = try engine.recover(gpa, db, params.run);
     defer run.deinit(gpa);
+    if (params.action == .stop) if (coordinator) |owner| {
+        try handlers.cancel_open_workers(arena, owner, &run);
+    };
     switch (params.action) {
         .pause, .@"resume", .stop => {
             const which: engine.Control = switch (params.action) {
@@ -364,6 +370,7 @@ fn wire_event_kind(kind: net_store.EventKind) protocol.XNetEventKind {
         .stopped => .stopped,
         .ended => .ended,
         .checkpoint => .checkpoint,
+        .messaged => .messaged,
     };
 }
 

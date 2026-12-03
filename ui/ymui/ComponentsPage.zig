@@ -25,6 +25,11 @@ const ListItem = components.ListItem;
 const Popover = components.Popover;
 const Menu = components.Menu;
 const Tabs = components.Tabs;
+const Gap = components.Gap;
+const IconTile = components.IconTile;
+const IconAction = components.IconAction;
+const TextLink = components.TextLink;
+const FoldSummary = components.FoldSummary;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -80,11 +85,11 @@ pub fn draw(page: *Page, ctx: *Context) Error!void {
 }
 
 pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
-    _ = window;
     return div().flex_col().size_full().gap(.md).tag("components_page")
         .child(section_buttons(page, cx))
         .child(section_labels_icons())
         .child(section_icon_buttons(page, cx))
+        .child(section_kit(window))
         .child(section_inputs(page, cx))
         .child(section_lists(page, cx))
         .child(section_overlays_tabs(page, cx));
@@ -166,6 +171,30 @@ fn section_labels_icons() Element {
                 .child(Icon.new(.sparkles).size(.lg).text_color(.accent))
                 .child(Icon.new(.loader_circle).size(.md).spin(true).text_color(.accent)),
         ),
+    );
+}
+
+/// The kit of list rows: tiles, hover actions, the marks of a folded group and a text link.
+fn section_kit(window: *Window) Element {
+    const ctx = window.context();
+    const rest_id = ctx.make_id(@src(), .none) catch return .none;
+    const hover_id = ctx.make_id(@src(), .none) catch return .none;
+    return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
+        .child(Label.h3("Kit: list rows"))
+        .child(
+        div().flex_row().gap(.sm).items_center()
+            .child(Label.small("IconTile:").text_color(.muted))
+            .child(IconTile.new(.oct_folder, 20).text_color(.muted))
+            .child(IconTile.new(.square, 20).icon_size(.small).text_color(.accent))
+            .child(Gap.w(16))
+            .child(Label.small("IconAction rest, hover:").text_color(.muted))
+            .child(IconAction.new(rest_id, .{ .id = rest_id }, .oct_pin, 24).tooltip("Pin"))
+            .child(IconAction.new(hover_id, .{ .id = hover_id, .hovered = true }, .square_pen, 24))
+            .child(Gap.w(16))
+            .child(Label.small("FoldSummary:").text_color(.muted))
+            .child(FoldSummary.new(.warning, 3))
+            .child(Gap.w(16))
+            .child(TextLink.new(elements.text("Show 4 more")).tag("comp_kit_link")),
     );
 }
 

@@ -3,7 +3,6 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const plan_view = @import("plan_view.zig");
-const diff_view = @import("diff_view.zig");
 const worker_activity = @import("worker_activity.zig");
 const worker_tabs = @import("worker_tabs.zig");
 
@@ -138,8 +137,9 @@ pub fn format_detail(
         if (diff.added != 0 or diff.deleted != 0) {
             var add_num: [32]u8 = undefined;
             var del_num: [32]u8 = undefined;
-            const add_s = diff_view.compact_count(&add_num, @intCast(@max(0, diff.added)));
-            const del_s = diff_view.compact_count(&del_num, @intCast(@max(0, diff.deleted)));
+            const DiffStat = ymui.components.DiffStat;
+            const add_s = DiffStat.compact_count(&add_num, @intCast(@max(0, diff.added)));
+            const del_s = DiffStat.compact_count(&del_num, @intCast(@max(0, diff.deleted)));
             added = std.mem.print(&bufs.added, "+{s}", .{add_s}) catch "";
             deleted = std.mem.print(&bufs.deleted, "-{s}", .{del_s}) catch "";
             const marked = worker_shared_counts(diff.shared, added, deleted, &bufs.shared);

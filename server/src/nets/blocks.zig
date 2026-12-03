@@ -67,6 +67,8 @@ pub const Field = struct {
     items: ?[]const []const u8 = null,
     /// The value is a list of strings (keys 1..n, n may be 0): each string in order.
     string_items: ?[]const []const u8 = null,
+    /// The value is a table with a JSON form: its JSON text (a list is an array).
+    json: ?[]const u8 = null,
 };
 
 pub const Returned = struct {
@@ -241,9 +243,12 @@ fn returned_of(
             .int => field.number = @floatFromInt(next.v.u.i),
             .float => field.number = next.v.u.f,
             .string => field.string = try arena.dupe(u8, value.as_str(objects, next.v)),
-            .table => if (try list_of(arena, objects, next.v.u.t)) |list| {
-                field.items = list.items;
-                field.string_items = list.strings;
+            .table => {
+                if (try list_of(arena, objects, next.v.u.t)) |list| {
+                    field.items = list.items;
+                    field.string_items = list.strings;
+                }
+                field.json = try json_of(arena, objects, next.v);
             },
             else => {},
         }
@@ -324,6 +329,71 @@ pub fn literal(
 }
 
 const Entry = struct { key: value.Value, item: value.Value };
+
+/// The JSON text of a value: a list is an array, a table with string keys an object; null:
+/// it has no JSON form (another key, a function, a number that is not finite, too deep).
+fn json_of(
+    arena: Allocator,
+    objects: *const value.Objects,
+    token: value.Value,
+) Allocator.Error!?[]const u8 {
+    var text: Writer.Allocating = .init(arena);
+    const ok = write_json(arena, &text.writer, objects, token, 0) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (!ok) return null;
+    return text.written();
+}
+
+fn write_json(
+    arena: Allocator,
+    w: *Writer,
+    objects: *const value.Objects,
+    token: value.Value,
+    depth: u32,
+) (Writer.Error || Allocator.Error)!bool {
+    switch (token.kind) {
+        .nil, .function, .pending, .thread => return false,
+        .bool => try w.writeAll(if (token.u.b) "true" else "false"),
+        .int => try w.print("{d}", .{token.u.i}),
+        .float => {
+            if (!std.math.isFinite(token.u.f)) return false;
+            try std.json.Stringify.value(token.u.f, .{}, w);
+        },
+        .string => try std.json.Stringify.value(value.as_str(objects, token), .{}, w),
+        .table => {
+            if (depth >= DEPTH_MAX) return false;
+            var entries: std.ArrayList(Entry) = .empty;
+            var key = value.NIL;
+            var count: u32 = 0;
+            while (count < ENTRIES_MAX) : (count += 1) {
+                const next = value.table_next(objects, token.u.t, key) orelse break;
+                if (next.k.kind == .nil) break;
+                key = next.k;
+                switch (next.k.kind) {
+                    .int, .string => {},
+                    else => return false,
+                }
+                try entries.append(arena, .{ .key = next.k, .item = next.v });
+            } else return false;
+            std.mem.sort(Entry, entries.items, objects, entry_before);
+            const list = is_list(entries.items);
+            try w.writeByte(if (list) '[' else '{');
+            for (entries.items, 0..) |entry, index| {
+                if (index > 0) try w.writeByte(',');
+                if (!list) {
+                    if (entry.key.kind != .string) return false;
+                    try std.json.Stringify.value(value.as_str(objects, entry.key), .{}, w);
+                    try w.writeByte(':');
+                }
+                if (!try write_json(arena, w, objects, entry.item, depth + 1)) return false;
+            }
+            try w.writeByte(if (list) ']' else '}');
+        },
+    }
+    return true;
+}
 
 fn write_literal(
     arena: Allocator,

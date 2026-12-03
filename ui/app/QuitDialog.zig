@@ -423,7 +423,8 @@ pub fn draw(
         .padding_top = .md,
     });
     defer ymui.row_end(ctx);
-    _ = try ymui.checkbox(ctx, @src(), "Remember", &q.remember, .{ .tag = "quit_remember" });
+    _ = try ymui.Checkbox.new(.none).label("Remember").checked(&q.remember)
+        .tag("quit_remember").show(ctx, @src());
     try ymui.spacer(ctx, @src(), .none);
     // Left to right, as Tab goes: Cancel (0), Keep running (1), Stop and save (2, default).
     if (try draw_button(ctx, "Cancel", "quit_cancel", false, 0)) {

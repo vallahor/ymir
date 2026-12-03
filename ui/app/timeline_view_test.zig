@@ -3255,16 +3255,15 @@ test "timeline view: finished turn fold shows Show Work, keeps retained replies,
         "\"at\":\"1970-01-01T00:16:40Z\",\"data\":{\"text\":\"Ship it\"}}," ++
         "{\"id\":\"a0\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
         "\"at\":\"1970-01-01T00:16:41Z\",\"data\":{\"text\":\"Checking files.\"}}," ++
-        "{\"id\":\"w1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
-        "\"at\":\"1970-01-01T00:16:42Z\",\"data\":{\"tool\":\"edit\"," ++
-        "\"args\":{\"path\":\"src/a.zig\"}}}," ++
+        "{\"id\":\"w1\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:16:42Z\",\"data\":{\"text\":\"hm\"}}," ++
         "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
         "\"at\":\"1970-01-01T00:25:00Z\",\"data\":{\"text\":" ++
         "\"Closed #25391, #24213, and #16016 as fixed, plus #16252 since it no longer occurs, " ++
         "each with a reason comment; #25623 was already closed, and #25632 is now updated " ++
         "with main merged in at 0a511f7.\"}}," ++
-        "{\"id\":\"w2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
-        "\"at\":\"1970-01-01T00:30:00Z\",\"data\":{\"tool\":\"ymir_wait\"}}," ++
+        "{\"id\":\"w2\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+        "\"at\":\"1970-01-01T00:30:00Z\",\"data\":{\"text\":\"wait\"}}," ++
         "{\"id\":\"a2\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
         "\"at\":\"1970-01-01T00:32:30Z\",\"data\":{\"text\":\"Watching #25632.\"}}" ++
         "]}";
@@ -3300,8 +3299,8 @@ test "timeline view: a live turn folds when turn.completed ends it" {
         \\"data":{"text":"Ship it"}},
         \\{"id":"a0","turn":"t1","kind":"agent_message","status":"completed",
         \\"data":{"text":"Checking files."}},
-        \\{"id":"w1","turn":"t1","kind":"tool_call","status":"completed",
-        \\"data":{"tool":"edit","args":{"path":"src/a.zig"}}},
+        \\{"id":"w1","turn":"t1","kind":"reasoning","status":"completed",
+        \\"data":{"text":"hm"}},
         \\{"id":"a1","turn":"t1","kind":"agent_message","status":"completed",
         \\"data":{"text":"All done."}}]}
     , .{ .ignore_unknown_fields = true });

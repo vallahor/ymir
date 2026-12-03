@@ -11,16 +11,25 @@
 //! verified (the path and the git registry entry
 //! are gone) before the run is saved `done`. The git work runs on a pool thread, like the
 //! start's preparation.
+//!
+//! Each check of an ended run's tree first trims its build folders, merged or not
+//! (`cleanup_artifacts.trim_build_folders`); so does the first sweep after the host start for
+//! a tree that waits for a person. A tree that a live run uses is never trimmed. The sweeps
+//! also watch the free disk and tell the session roots of the live runs once per fall to a
+//! worse level (docs/resource-strategy.md section 3, user decision of 2026-12-03).
 
 const std = @import("std");
 const Io = std.Io;
 const run_module = @import("run.zig");
 const scheduler_module = @import("scheduler.zig");
+const actor_module = @import("actor.zig");
+const db_module = @import("db.zig");
 const prep_module = @import("prep.zig");
 const Token = @import("../loop/loop.zig").Token;
 const retained = @import("retained_tree.zig");
 const paths = @import("../platform/paths.zig");
 const artifacts = @import("cleanup_artifacts.zig");
+const build_gate = @import("../harness/build_gate.zig");
 
 const Run = run_module.Run;
 const Cleanup = run_module.Cleanup;
@@ -39,6 +48,8 @@ pub const CHECK_MS: i64 = 30_000;
 /// The memory of one check: git's argv, environment and captured output.
 const JOB_MEMORY = 4 * OUTPUT_MAX;
 const WHY_MAX = prep_module.PATH_MAX + artifacts.HELD_BYTES_MAX + 256;
+/// Sessions that hear one disk notice.
+const DISK_RECIPIENTS_MAX = 8;
 
 /// What git says about a run's tree.
 pub const Facts = struct {
@@ -237,7 +248,8 @@ pub fn remove(
 
 /// One check of a run's tree on a pool thread; the run's fields are copied in.
 const Job = struct {
-    const Phase = enum { check, remove };
+    /// `trim`: only the build folders of a tree that waits for a person.
+    const Phase = enum { check, remove, trim };
 
     used: bool = false,
     io: Io = undefined,
@@ -257,6 +269,8 @@ const Job = struct {
     asks: u32 = 0,
     /// A person's discard: remove with force, no facts needed.
     force: bool = false,
+    /// No live run uses the tree: its build folders may go.
+    trim: bool = false,
     path_buffer: [prep_module.PATH_MAX]u8 = undefined,
     path: []const u8 = "",
     branch_buffer: [prep_module.PATH_MAX]u8 = undefined,
@@ -287,6 +301,13 @@ pub const Cleaner = struct {
     memory: []u8,
     /// The next sweep; 0: at the next call.
     check_at_ms: i64 = 0,
+    /// The folder whose volume the sweeps watch for the disk notices; "": none.
+    disk_root: []const u8 = "",
+    /// The disk level that the session roots heard last.
+    disk_level: build_gate.Level = .ok,
+    /// The first sweeps after the host start also trim the trees of runs that wait for a
+    /// person; later ones check only the runs whose cleanup git decides.
+    trim_start: bool = true,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -346,25 +367,89 @@ pub const Cleaner = struct {
     pub fn sweep(cleaner: *Cleaner, scheduler: *Scheduler, now_ms: i64) void {
         if (now_ms < cleaner.check_at_ms) return;
         cleaner.check_at_ms = now_ms + CHECK_MS;
+        if (cleaner.disk_root.len != 0) if (build_gate.free_bytes(cleaner.disk_root)) |free| {
+            cleaner.watch_disk(scheduler, free) catch |err| std.log.warn(
+                "workers: the disk notice was not sent: {t}",
+                .{err},
+            );
+        };
         for (scheduler.actor.entries.items, 0..) |*entry, i| {
             const run = &entry.run;
-            if (!run.state.terminal() or run.wt_path.len == 0 or run.needs_you()) continue;
+            if (!run.state.terminal() or run.wt_path.len == 0) continue;
             if (run.retry_at != 0 or run.wt_restoring) continue;
             switch (run.cleanup) {
                 .waiting, .asked, .approved => {},
                 .none, .done, .deleted => continue,
             }
+            const live = tree_live(scheduler, run.wt_path);
+            const phase: Job.Phase = if (run.needs_you()) .trim else .check;
+            if (phase == .trim and (!cleaner.trim_start or live)) continue;
             const index: u32 = @intCast(i);
             if (cleaner.reserves(index)) continue;
             if (cleaner.reserves_artifacts(run.wt_path, run.wt_branch)) continue;
+            // All jobs busy: `trim_start` stays, and the next sweep goes on.
             const slot = for (cleaner.jobs, 0..) |job, s| {
                 if (!job.used) break s;
             } else return;
-            cleaner.begin(@intCast(slot), index, run);
+            cleaner.begin(@intCast(slot), index, run, phase, !live);
         }
+        cleaner.trim_start = false;
     }
 
-    fn begin(cleaner: *Cleaner, slot: u32, index: u32, run: *const Run) void {
+    /// Tells the session roots of the live runs when the disk falls to a worse level: one
+    /// notice per fall, never per sample (resource-strategy.md section 3); a rise sends none.
+    /// With no live run nobody hears it, and the level waits for the next sample.
+    pub fn watch_disk(cleaner: *Cleaner, scheduler: *Scheduler, free: u64) Scheduler.Error!void {
+        const floor = build_gate.FLOOR_BYTES_DEFAULT;
+        const level = build_gate.level_of(cleaner.disk_level, free, floor);
+        if (!build_gate.worse(level, cleaner.disk_level)) {
+            cleaner.disk_level = level;
+            return;
+        }
+        var arena_state: std.heap.ArenaAllocator = .init(cleaner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const text = (try build_gate.level_notice(arena, level, free, floor)).?;
+        var recipients: [DISK_RECIPIENTS_MAX][]const u8 = undefined;
+        var count: u32 = 0;
+        for (scheduler.actor.entries.items, 0..) |*entry, i| {
+            if (entry.run.state.terminal()) continue;
+            const session = scheduler.actor.session_of(@intCast(i));
+            if (session.len == 0) continue;
+            const recipient = try arena.print("{s}{s}", .{ actor_module.SESSION_PREFIX, session });
+            const known = for (recipients[0..count]) |seen| {
+                if (std.mem.eql(u8, seen, recipient)) break true;
+            } else false;
+            if (known) continue;
+            // More sessions than the limit: the first ones hear it.
+            if (count == DISK_RECIPIENTS_MAX) break;
+            recipients[count] = recipient;
+            count += 1;
+        }
+        if (count == 0) return;
+        const critical = level == .critical;
+        for (recipients[0..count]) |recipient| {
+            _ = try db_module.mail_send(scheduler.db, .{
+                .event_kind = if (critical) .urgent else .notice,
+                .priority = if (critical) .interrupt else .first,
+                .sender = db_module.SENDER_YMIR,
+                .recipient = recipient,
+                .text = text,
+                .urgent = critical,
+            }, scheduler.clock.wall_ms());
+            if (scheduler.options.ring) |ring| ring.ring_fn(ring.context, recipient);
+        }
+        cleaner.disk_level = level;
+    }
+
+    fn begin(
+        cleaner: *Cleaner,
+        slot: u32,
+        index: u32,
+        run: *const Run,
+        phase: Job.Phase,
+        trim: bool,
+    ) void {
         const job = &cleaner.jobs[slot];
         if (run.wt_path.len > prep_module.PATH_MAX or run.wt_branch.len > prep_module.PATH_MAX or
             run.wt_base.len > prep_module.PATH_MAX) return;
@@ -373,10 +458,12 @@ pub const Cleaner = struct {
             .io = cleaner.io,
             .index = index,
             .root = cleaner.root,
+            .phase = phase,
             .from = run.cleanup,
             .state = run.state,
             .asks = run.cleanup_asks,
             .force = std.mem.eql(u8, run.cleanup_why, Why.DISCARDING),
+            .trim = trim,
             .memory = cleaner.memory[slot * JOB_MEMORY ..][0..JOB_MEMORY],
         };
         job.path = copy(&job.path_buffer, run.wt_path);
@@ -420,6 +507,8 @@ pub const Cleaner = struct {
             scheduler.resume_release(index);
         };
         if (job.index >= scheduler.actor.entries.items.len or job.canceled) return;
+        // A trim decides nothing about the cleanup.
+        if (job.phase == .trim) return;
         const run = scheduler.actor.get(job.index);
         if (!same_owner(run, &job.before)) {
             cleaner.kick();
@@ -484,6 +573,14 @@ pub const Cleaner = struct {
         return null;
     }
 };
+
+/// A live run works in `path`: nothing in it may be deleted.
+fn tree_live(scheduler: *Scheduler, path: []const u8) bool {
+    for (scheduler.actor.entries.items) |*entry| {
+        if (!entry.run.state.terminal() and std.mem.eql(u8, entry.run.wt_path, path)) return true;
+    }
+    return false;
+}
 
 fn same_owner(current: *const Run, before: *const Run) bool {
     if (current.state != before.state or current.cleanup != before.cleanup or
@@ -561,9 +658,10 @@ fn copy(buffer: []u8, text: []const u8) []const u8 {
 /// Runs on a pool thread: touches only the job, git and the files.
 fn run_job(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
-    if (job.phase == .remove) {
-        remove_retained(job);
-        return;
+    switch (job.phase) {
+        .remove => return remove_retained(job),
+        .trim => return trim_tree(job),
+        .check => {},
     }
     job.cleanup = job.from;
     if (job.force) {
@@ -598,6 +696,8 @@ fn run_job(context: *anyopaque) void {
         }
         return;
     }
+    trim_tree(job);
+    if (job.canceled) return;
     const facts = facts_of(
         job.io,
         job.memory,
@@ -653,6 +753,26 @@ fn run_job(context: *anyopaque) void {
     }
 }
 
+/// Deletes the build folders of the job's tree when no live run uses it. A refusal of the
+/// policy deletes nothing, and the check goes on as before.
+fn trim_tree(job: *Job) void {
+    if (!job.trim) return;
+    var buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
+    const sep = std.fs.path.sep;
+    const worktrees = std.mem.print(&buffer, "{s}{c}.ymir{c}local{c}worktrees", .{
+        job.root, sep, sep, sep,
+    }) catch return;
+    _ = artifacts.trim_build_folders(
+        job.io,
+        job.memory,
+        worktrees,
+        job.path,
+        job.state.terminal(),
+    ) catch |err| switch (err) {
+        error.Canceled => job.canceled = true,
+    };
+}
+
 fn remove_retained(job: *Job) void {
     const saved = job.source.fields(job.branch);
     const refused = retained.ready_to_remove(job.io, job.memory, &saved) catch {
@@ -700,7 +820,6 @@ fn remove_retained(job: *Job) void {
 }
 
 const testing = std.testing;
-const db_module = @import("db.zig");
 const clock_module = @import("../clock.zig");
 const requests = @import("requests.zig");
 const Pool = @import("../loop/pool.zig");
@@ -1450,6 +1569,205 @@ test "workers cleanup: an unknown ignored file holds a merged tree with the refe
         .dirty = true,
         .held = "data/sub/f",
     }, &why_buffer).why);
+}
+
+fn test_scheduler(
+    gpa: std.mem.Allocator,
+    t: *db_module.TestDb,
+    fake: *clock_module.FakeClock,
+) Scheduler {
+    const context = struct {
+        var byte: u8 = 0;
+    };
+    return .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context.byte, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context.byte, .begin_fn = NoRunners.begin },
+    });
+}
+
+/// Starts run `id` of session `sup:s1` in `tree` ("": none) and ends it done.
+fn test_ended_run(s: *Scheduler, id: []const u8, tree: []const u8) !u32 {
+    const gpa = s.gpa;
+    const run: Run = .{ .id = id, .parent = "sup:s1", .task = "t" };
+    const index = try s.start(try run.clone(gpa));
+    if (tree.len != 0) {
+        var branch_buffer: [64]u8 = undefined;
+        try s.actor.get(index).set(gpa, "wt_path", tree);
+        const branch = try std.mem.print(&branch_buffer, "ymir/{s}", .{id});
+        try s.actor.get(index).set(gpa, "wt_branch", branch);
+    }
+    s.actor.get(index).report = .pass;
+    try s.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = "ok" } } });
+    return index;
+}
+
+fn test_folders_gone(io: Io, tree: []const u8) !void {
+    var buffer: [1024]u8 = undefined;
+    for (artifacts.BUILD_FOLDERS) |folder| {
+        const path = try std.mem.print(&buffer, "{s}/{s}", .{ tree, folder });
+        try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, path, .{}));
+    }
+}
+
+// no reference test: user decision docs/resource-strategy.md 4.2 (lesson
+// resource-strategy-approved-disk-guard-and-build-slots-wait-f); the reference has no trim.
+test "workers cleanup: an unmerged ended tree loses its build folders; a live one keeps them" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    try artifacts.test_build_repo(io, memory, root);
+    var ended_buffer: [1024]u8 = undefined;
+    const trees = prep_module.TREES_DIR;
+    const ended = try artifacts.test_build_tree(io, memory, root, trees, "yw_e", &ended_buffer);
+    var shared_buffer: [1024]u8 = undefined;
+    const shared = try artifacts.test_build_tree(io, memory, root, trees, "yw_s", &shared_buffer);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const ended_index = try test_ended_run(&s, "yw_e", ended);
+    _ = try test_ended_run(&s, "yw_s", shared);
+    // A live run works in the tree of the second ended run.
+    const live: Run = .{ .id = "yw_l", .parent = "sup:s1", .task = "t" };
+    const live_index = try s.start(try live.clone(gpa));
+    try s.actor.get(live_index).set(gpa, "wt_path", shared);
+    try testing.expect(!s.actor.get(live_index).state.terminal());
+
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, 2), inline_executor.count);
+    for (inline_executor.tokens[0..2]) |token| try cleaner.finish(&s, token);
+    try test_folders_gone(io, ended);
+    var buffer: [1024]u8 = undefined;
+    for (artifacts.BUILD_FOLDERS) |folder| {
+        const path = try std.mem.print(&buffer, "{s}/{s}", .{ shared, folder });
+        _ = try Io.Dir.cwd().statFile(io, path, .{});
+    }
+    // The tree stays and waits for its approval as before.
+    _ = try Io.Dir.cwd().statFile(io, ended, .{});
+    try testing.expectEqual(Cleanup.waiting, s.actor.get(ended_index).cleanup);
+    try testing.expectEqualStrings(
+        "cleanup waits for approval: the branch is not merged",
+        s.actor.get(ended_index).cleanup_why,
+    );
+}
+
+// no reference test: user decision docs/resource-strategy.md 4.2; the reference has no trim.
+test "workers cleanup: at the host start a tree that waits for a person loses its build folders" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    try artifacts.test_build_repo(io, memory, root);
+    var tree_buffer: [1024]u8 = undefined;
+    const trees = prep_module.TREES_DIR;
+    const tree = try artifacts.test_build_tree(io, memory, root, trees, "yw_p", &tree_buffer);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const index = try test_ended_run(&s, "yw_p", tree);
+    const why = Why.NEEDS_YOU ++ "the branch is not merged";
+    s.actor.get(index).cleanup_asks = run_module.CLEANUP_ASKS;
+    try s.actor.get(index).set(gpa, "cleanup_why", why);
+    try testing.expect(s.actor.get(index).needs_you());
+
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, 1), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[0]);
+    try test_folders_gone(io, tree);
+    try testing.expect(!cleaner.reserves(index));
+    // The trim decides nothing: the run still waits for a person.
+    try testing.expectEqual(Cleanup.waiting, s.actor.get(index).cleanup);
+    try testing.expectEqualStrings(why, s.actor.get(index).cleanup_why);
+    // Later sweeps leave it alone.
+    cleaner.kick();
+    cleaner.sweep(&s, 20);
+    try testing.expectEqual(@as(usize, 1), inline_executor.count);
+}
+
+fn test_disk_mails(
+    t: *db_module.TestDb,
+    recipient: []const u8,
+    urgent: bool,
+    text: []const u8,
+) !void {
+    const mails = try db_module.mail_take(t.db, testing.allocator, recipient, 8);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    if (text.len == 0) return testing.expectEqual(@as(usize, 0), mails.len);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings(text, mails[0].text);
+    try testing.expectEqualStrings(db_module.SENDER_YMIR, mails[0].sender);
+    try testing.expectEqual(urgent, mails[0].urgent);
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none);
+// resource-strategy.md section 3: one mail to the session root per level change.
+test "workers cleanup: a disk notice goes once per fall to the session root of the live runs" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const GIB = build_gate.GIB;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), "/unused", 100);
+    defer cleaner.deinit();
+    // No live run hears it: the level waits for a listener.
+    try cleaner.watch_disk(&s, 14 * GIB);
+    try testing.expectEqual(build_gate.Level.ok, cleaner.disk_level);
+    // A live run of session s1 with a child; an ended run of session s1.
+    _ = try test_ended_run(&s, "yw_c", "");
+    db_module.Mail.free_all(gpa, try db_module.mail_take(t.db, gpa, "sup:s1", 8));
+    const live: Run = .{ .id = "yw_a", .parent = "sup:s1", .task = "t" };
+    _ = try s.start(try live.clone(gpa));
+    const child: Run = .{ .id = "yw_b", .parent = "yw_a", .task = "t" };
+    _ = try s.start(try child.clone(gpa));
+    const warn = "[ymir disk] The disk has 14.0 GiB free, below the warn level of 16.0 GiB. " ++
+        "Builds are refused below 8.0 GiB. Free disk space: delete the build folders of " ++
+        "ended work (.zig-cache, zig-out, zig-pkg).";
+    const critical = "[ymir disk] The disk has 7.0 GiB free, below the build floor of 8.0 GiB. " ++
+        "New builds are refused; running builds go on. Free disk space now: delete the build " ++
+        "folders of ended work (.zig-cache, zig-out, zig-pkg), or report the block.";
+    try cleaner.watch_disk(&s, 20 * GIB);
+    try test_disk_mails(&t, "sup:s1", false, "");
+    try cleaner.watch_disk(&s, 14 * GIB);
+    try test_disk_mails(&t, "sup:s1", false, warn);
+    try test_disk_mails(&t, "yw_a", false, "");
+    // The same level sends nothing, at any sample.
+    for (0..10) |_| try cleaner.watch_disk(&s, 13 * GIB);
+    try test_disk_mails(&t, "sup:s1", false, "");
+    try cleaner.watch_disk(&s, 7 * GIB);
+    try test_disk_mails(&t, "sup:s1", true, critical);
+    // A rise sends nothing; a new fall sends again.
+    try cleaner.watch_disk(&s, 10 * GIB);
+    try cleaner.watch_disk(&s, 13 * GIB);
+    try test_disk_mails(&t, "sup:s1", false, "");
+    try cleaner.watch_disk(&s, 7 * GIB);
+    try test_disk_mails(&t, "sup:s1", true, critical);
 }
 
 const ZIG_OUTPUTS = [_][]const u8{

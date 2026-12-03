@@ -3331,7 +3331,7 @@ fn queue_card_show(runner: *Runner, arena: std.mem.Allocator, now: i64, holder: 
     ));
     card.deny_from.clearRetainingCapacity();
     if (from_head > 1) try card.deny_from.appendSlice(runner.gpa, head.origin);
-    var timeout_ms: i64 = @as(i64, facts.timeout_s) * std.time.ms_per_s;
+    var timeout_ms: i64 = facts.timeout_ms;
     if (earliest > 0) timeout_ms = @min(timeout_ms, earliest - now);
     timeout_ms = @max(timeout_ms, 1);
     card.until_ms = now + timeout_ms;
@@ -4036,6 +4036,7 @@ fn net_control(
         params,
         author,
         runner.clock.wall_ms(),
+        runner.coordinator,
     ) catch |err| return runner.net_failed(arena, message.id, err);
     switch (outcome) {
         .not_found => return runner.reply_kind(
@@ -4559,17 +4560,18 @@ fn stats(runner: *const Runner) protocol.SessionStats {
         .cache_read = cache_read,
         .cache_write = cache_write,
     };
-    if (of.model.len > 0 or saved.has_answers) out.cost_accounting = accounting_read(.{
-        .reported = of.cost + saved.cost.reported,
-        .estimated = of.estimated + saved.cost.estimated,
-        .known = of.reported +| saved.cost.known,
-        .estimates = of.estimates +| saved.cost.estimates,
-        .unknown = of.unknown +| saved.cost.unknown,
-        .input_usd = 0,
-        .output_usd = 0,
-        .cache_read_usd = 0,
-        .cache_write_usd = 0,
-    });
+    if (of.model.len > 0 or saved.has_answers or calls_of(of) > 0)
+        out.cost_accounting = accounting_read(.{
+            .reported = of.cost + saved.cost.reported,
+            .estimated = of.estimated + saved.cost.estimated,
+            .known = of.reported +| saved.cost.known,
+            .estimates = of.estimates +| saved.cost.estimates,
+            .unknown = of.unknown +| saved.cost.unknown,
+            .input_usd = 0,
+            .output_usd = 0,
+            .cache_read_usd = 0,
+            .cache_write_usd = 0,
+        });
     return out;
 }
 

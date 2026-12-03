@@ -32,6 +32,7 @@ const link = @import("link.zig");
 const notes_module = @import("../agent/notes.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const status_push = @import("status_push.zig");
+const nets = @import("../nets/root.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -2245,6 +2246,8 @@ pub const MsgArgs = struct {
     /// A send or call: a repeat with the same request id sends nothing and returns the
     /// mail of the first (docs/nets.md, decision 11); "": none.
     request_id: []const u8 = "",
+    /// The place of a net run that takes the text as a token; `to` is "net_<run>". "": none.
+    place: []const u8 = "",
 };
 
 /// The fields of a direct msg call as it reads them: an unknown field is ignored; a value of
@@ -2711,6 +2714,112 @@ fn outgoing_priority(urgent: bool, kind: db_module.MailKind) db_module.MailPrior
     };
 }
 
+/// The address of a net run: "net_" and the run id.
+const NET_PREFIX = "net_";
+/// The start of a net run's address that routes a msg to the net with no place given.
+const NET_RUN_PREFIX = NET_PREFIX ++ "nr_";
+
+/// msg{to="net_<run>", place, text}: the text, as a Lua string, becomes a token on an inbox
+/// place of the run (docs/nets.md, "Inbox"). The host's driver sees it on the next poke.
+fn msg_net(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
+    if (!std.mem.startsWith(u8, args.to, NET_PREFIX)) return coordinator.refuse(
+        arena,
+        "msg: place= needs a net address: to=\"net_<run>\"",
+        .{},
+    );
+    const id = args.to[NET_PREFIX.len..];
+    if (args.place.len == 0) return coordinator.refuse(
+        arena,
+        "msg to a net needs place=: msg{{to=\"{s}\", place=\"P\", text=\"...\"}}",
+        .{args.to},
+    );
+    const put = coordinator.put_net_token(arena, id, args.place, args.text) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return coordinator.refuse(arena, "msg failed: {t}", .{err}),
+        };
+    return switch (put) {
+        .put => .{
+            .text = try arena.print(
+                "Put a token on place \"{s}\" of net run {s}.",
+                .{ args.place, id },
+            ),
+            .details_json = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .run = id, .place = args.place },
+                .{},
+            ),
+        },
+        .unknown => coordinator.refuse(arena, "msg: no net run {s}", .{id}),
+        .not_live => |state| coordinator.refuse(
+            arena,
+            "msg: the net run {s} is {t}; it takes no message",
+            .{ id, state },
+        ),
+        .no_inbox => |places| coordinator.refuse(
+            arena,
+            "msg: the net run {s} has no inbox place \"{s}\"; its inbox places: {s}",
+            .{ id, args.place, places },
+        ),
+        .refused => |why| coordinator.refuse(
+            arena,
+            "msg: the net run {s} refused the token: {s}",
+            .{ id, why },
+        ),
+    };
+}
+
+const NetPut = union(enum) {
+    put,
+    unknown,
+    /// The state of the run.
+    not_live: nets.store.RunState,
+    /// The inbox places of the run, joined by ", "; "-" when it has none.
+    no_inbox: []const u8,
+    refused: []const u8,
+};
+
+fn put_net_token(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: []const u8,
+    place: []const u8,
+    text: []const u8,
+) nets.engine.Error!NetPut {
+    if (try nets.store.get_run(coordinator.db, arena, id) == null) return .unknown;
+    var run = try nets.engine.recover(arena, coordinator.db, id);
+    defer run.deinit(arena);
+    var token: std.Io.Writer.Allocating = .init(arena);
+    nets.blocks.write_string(&token.writer, text) catch return error.OutOfMemory;
+    const now = coordinator.clock.wall_ms();
+    const author = coordinator.caller.id;
+    return switch (try nets.engine.put_message(
+        &run,
+        arena,
+        arena,
+        coordinator.db,
+        place,
+        token.written(),
+        author,
+        now,
+    )) {
+        .put => .put,
+        .not_live => .{ .not_live = run.state },
+        .refused => |why| .{ .refused = why },
+        .no_inbox => {
+            var names: std.Io.Writer.Allocating = .init(arena);
+            for (run.net.places) |item| {
+                if (item.inbox == null) continue;
+                if (names.written().len > 0) names.writer.writeAll(", ") catch
+                    return error.OutOfMemory;
+                names.writer.writeAll(item.name) catch return error.OutOfMemory;
+            }
+            const list = if (names.written().len > 0) names.written() else "-";
+            return .{ .no_inbox = list };
+        },
+    };
+}
+
 fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
     var to = args.to;
     var asked: ?Call = null;
@@ -2731,6 +2840,9 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         to = asked.?.sender;
     }
     if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});
+    if (args.place.len > 0 or std.mem.startsWith(u8, to, NET_RUN_PREFIX)) {
+        return coordinator.msg_net(arena, args);
+    }
     if (args.request_id.len > 0 and !db_module.request_id_valid(args.request_id))
         return coordinator.refuse(arena, "msg: bad request id", .{});
     // "supervisor" is the caller's parent; a session has none (04: msg recipients).

@@ -718,7 +718,7 @@ fn perform_intent(
     }
     if (app.plan.take_read()) try read_plan(app, client, arena, project);
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
-    try paths_exist(app, client, arena);
+    try paths_exist(app, client, arena, app.current());
     try read_ask_excerpts(app, client, arena);
     try sync_storage_worktrees(app, client, arena, project);
     if (app.palette.providers.take_wanted()) |call| {
@@ -2216,11 +2216,17 @@ fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
     try app.mention.set_paths(app.gpa, query, found.paths);
 }
 
-/// `x-ymir/fs/exists` for the paths the last frame asked about: one batch per frame. A
-/// refusal or a server without the method makes them missing.
-pub fn paths_exist(app: *App, client: *Client, arena: Allocator) Error!void {
+/// `x-ymir/fs/exists` for the paths the last frame asked about: one batch per frame, asked
+/// in `session` (the current one; headless: its Files host session). A refusal or a server
+/// without the method makes them missing.
+pub fn paths_exist(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session_id: ?[]const u8,
+) Error!void {
     app.paths.sync_session(app.current());
-    const session = try arena.dupe(u8, app.current() orelse return);
+    const session = try arena.dupe(u8, session_id orelse return);
     const batch = try app.paths.take_batch(arena);
     if (batch.len == 0) return;
     if (!client.serves(.@"x-ymir/fs/exists")) return app.paths.refuse_asked();

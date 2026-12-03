@@ -756,6 +756,26 @@ pub const Composer = struct {
         return true;
     }
 
+    /// The chips of the draft for the input: the caret skips them, a delete takes one whole, and
+    /// each draws as a chip.
+    pub fn chips(composer: *const Composer) ymui.text_edit.Chips {
+        return .{ .context = composer, .find = chip_find };
+    }
+
+    fn chip_find(
+        context: ?*const anyopaque,
+        draft: []const u8,
+        from: u32,
+    ) ?ymui.text_edit.Range {
+        const composer: *const Composer = @ptrCast(@alignCast(context.?));
+        const known = composer.tokens.next_known(draft, from);
+        const image = composer.images.next_chip(draft, from);
+        const first = known orelse return image;
+        const other = image orelse return first;
+        if (first.start != other.start) return if (first.start < other.start) first else other;
+        return if (first.end >= other.end) first else other;
+    }
+
     fn take_image_remove(composer: *Composer, ctx: *Context, gpa: Allocator) !void {
         const remove = composer.remove_image orelse return;
         composer.remove_image = null;
@@ -1119,7 +1139,9 @@ pub const Composer = struct {
     }
 
     fn min_line_height(composer: *const Composer, ctx: *const Context) f32 {
-        if (ctx.metrics.unit == .pixel and composer.images.has_chip(composer.text())) {
+        // A chip takes the reference line pitch, and the text beside it centers in that line
+        // (reference: src/gui/app_layout.odin:94, src/gui/app_tokens.odin:341).
+        if (ctx.metrics.unit == .pixel and composer.chips().next(composer.text(), 0) != null) {
             return ctx.metrics.chat.body_line;
         }
         return 0;
@@ -1341,7 +1363,7 @@ pub const Composer = struct {
             .min_line_height = composer.min_line_height(ctx),
             .undo = &composer.undo,
             .word_scope = mention_file.word_scope,
-            .chips = mention_file.chip_next,
+            .chips = composer.chips(),
             .chip_hook = .{ .context = composer, .draw = chip_draw },
             .drop_hook = if (options.allow_drop) .{
                 .target_id = card_id,
@@ -1586,4 +1608,73 @@ test "composer: a sent text empties the box; a refused one stays with its reason
     const long: [NOTICE_BYTES_MAX + 10]u8 = @splat('y');
     composer.set_notice(.failure, "{s}", .{&long});
     try testing.expectEqual(NOTICE_BYTES_MAX, composer.notice_len);
+}
+
+// reference: src/gui/app_attach_test.odin:36-57 (test_prompt_tokens: the same body has the
+// same token, the same label takes a number, a chip goes whole, and a chip becomes
+// "[Context #n]" at send)
+test "composer: a diff chip is one token; the same label takes a number" {
+    const gpa = testing.allocator;
+    var composer: Composer = .{};
+    defer composer.deinit(gpa);
+    const lines: @import("diff_selection.zig").LineRange = .{ .first = 3, .last = 4, .old = false };
+    const env = "<diff-ref file=\"a.odin\" lines=\"3-4\">\n+x\n+y\n</diff-ref>";
+    const label = "a.odin L3–4";
+    const tokens = &composer.tokens;
+    const tok = try gpa.dupe(u8, (try tokens.add_diff(gpa, label, env, "a.odin", lines)).?);
+    defer gpa.free(tok);
+    try testing.expectEqualStrings(tok, (try tokens.add_diff(gpa, label, env, "a.odin", lines)).?);
+    const other = (try tokens.add_diff(gpa, label, "<other>", "a.odin", lines)).?;
+    try testing.expect(!std.mem.eql(u8, other, tok));
+    try testing.expect(std.mem.find(u8, other, "\u{a0}2") != null);
+    var text_buffer: [512]u8 = undefined;
+    const s = try std.mem.print(&text_buffer, "see {s} and {s} ok", .{ tok, other });
+    composer.set_text(s);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const sent = try composer.send_text(arena.allocator());
+    try testing.expect(std.mem.startsWith(u8, sent, "see [Context #1] and [Context #2] ok\n\n"));
+    const lo: u32 = 4;
+    const hi: u32 = lo + @as(u32, @intCast(tok.len));
+    const snap = ymui.text_edit.snap_to_chip;
+    try testing.expectEqual(lo, snap(composer.chips(), s, lo + 2, .backward));
+    try testing.expectEqual(hi, snap(composer.chips(), s, lo + 2, .forward));
+    try testing.expectEqual(hi, snap(composer.chips(), s, hi - 1, .none));
+    try testing.expectEqual(2, snap(composer.chips(), s, 2, .backward));
+}
+
+// no reference test: git grep -n -E 'token_spans|composer_snap' a0301b53d -- 'src/*_test.odin'
+// has no broken or foreign chip; the rule is src/gui/app_tokens.odin:111-130 (token_spans:
+// only the exact text of a known token is a chip) and :61 (a label keeps no plain space)
+test "composer: only a known chip is a chip; a broken or foreign one is text" {
+    const gpa = testing.allocator;
+    var composer: Composer = .{};
+    defer composer.deinit(gpa);
+    const lines: @import("diff_selection.zig").LineRange = .{ .first = 2, .last = 2, .old = true };
+    const added = try composer.tokens.add_diff(gpa, "a.zig L2 (old)", "<a>", "src/a.zig", lines);
+    const first = try gpa.dupe(u8, added.?);
+    defer gpa.free(first);
+    // The label keeps no plain space: the chip never wraps at one.
+    try testing.expectEqualStrings(mention_file.TOK_PAD ++ "a.zig\u{a0}L2\u{a0}(old)" ++
+        mention_file.TOK_END, first);
+    const second = (try composer.tokens.add_cite(gpa, "> b")).?;
+    // An edit took the last byte of the first chip's end: the rest is text, and the next chip
+    // is found whole at its own start.
+    var text_buffer: [512]u8 = undefined;
+    const cut = first[0 .. first.len - 1];
+    const broken = try std.mem.print(&text_buffer, "x {s} y {s} z", .{ cut, second });
+    const second_start: u32 = @intCast(std.mem.find(u8, broken, second).?);
+    try testing.expectEqual(ymui.text_edit.Range{
+        .start = second_start,
+        .end = second_start + @as(u32, @intCast(second.len)),
+    }, composer.chips().next(broken, 0).?);
+    // A chip that no token of the run has (a paste from elsewhere) is text.
+    const foreign = "x " ++ mention_file.TOK_PAD ++ "zzz" ++ mention_file.TOK_END ++ " y";
+    try testing.expectEqual(null, composer.chips().next(foreign, 0));
+    // Undo gives the whole chip back: the run keeps its tokens.
+    const whole = try std.mem.print(&text_buffer, "x {s} y", .{first});
+    try testing.expectEqual(ymui.text_edit.Range{
+        .start = 2,
+        .end = 2 + @as(u32, @intCast(first.len)),
+    }, composer.chips().next(whole, 0).?);
 }
