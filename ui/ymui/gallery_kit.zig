@@ -269,7 +269,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
 /// Fields, settings rows and section headers.
 fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     const settings = @import("settings_row.zig");
-    const field = @import("field.zig");
+    const Field = @import("field.zig");
     const input = @import("text_input.zig");
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
@@ -332,14 +332,11 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     try kit.forms_password_field(ctx);
     try kit.forms_textarea(ctx);
     try settings.section_header(ctx, @src(), "Validation", .{});
-    const form_field = try field.field_begin(ctx, @src(), .{
-        .tag = "forms_email_field",
-        .label = "Email",
-        .description = "Use your work address for notifications.",
-        .error_text = if (kit.forms_email_len == 0) "Enter a work email address." else "",
-        .required = true,
-    });
-    defer field.field_end(ctx);
+    const form_field = try Field.new(.none).tag("forms_email_field").label("Email")
+        .description("Use your work address for notifications.")
+        .error_text(if (kit.forms_email_len == 0) "Enter a work email address." else "")
+        .required(true).begin(ctx, @src());
+    defer Field.end(ctx);
     std.debug.assert(kit.forms_email_len <= kit.forms_email.len);
     var buffer: input.TextBuffer = .{ .bytes = &kit.forms_email, .len = kit.forms_email_len };
     const result = try input.text_input(ctx, @src(), &buffer, .{
@@ -1613,11 +1610,8 @@ fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
     name.len = kit.content_name_len;
     var form = try Form.form_begin(ctx, @src(), .{ .label_width = 7 * ctx.metrics.line });
     const invalid = name.len == 0;
-    const row = try form.field_begin(ctx, @src(), .{
-        .label = "Path",
-        .required = true,
-        .error_text = if (invalid) "Enter a path" else "",
-    });
+    const row = try form.field_begin(ctx, @src(), @import("field.zig").new(.none)
+        .label("Path").required(true).error_text(if (invalid) "Enter a path" else ""));
     const result = try groups.input_group(ctx, @src(), &name, .{
         .prefix = .{ .text = "/" },
         .input = .{ .tag = "content_path", .invalid = row.invalid },

@@ -5,7 +5,7 @@ const std = @import("std");
 const buttons = @import("buttons.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
-const field = @import("field.zig");
+const Field = @import("field.zig");
 const ids = @import("id.zig");
 const Span = @import("event.zig").Span;
 
@@ -39,7 +39,7 @@ pub const Options = struct {
     label_width: ?f32 = null,
 };
 
-pub const Field = struct { invalid: bool, disabled: bool };
+pub const Row = struct { invalid: bool, disabled: bool };
 
 pub const Control = struct {
     id: ids.Id,
@@ -78,35 +78,34 @@ pub fn field_begin(
     form: *Form,
     ctx: *Context,
     src: SourceLocation,
-    options: field.FieldOptions,
-) Error!Field {
+    field: Field,
+) Error!Row {
     std.debug.assert(form.active == null);
-    var item = options;
-    item.disabled = options.disabled or form.disabled;
-    const label = try ctx.add_text(item.label);
+    const item = field.disabled(field.look.disabled or form.disabled);
+    const label = try ctx.add_text(item.look.label);
     const invalid = if (form.label_width) |width|
         try horizontal(ctx, src, item, width)
     else
-        (try field.field_begin(ctx, src, item)).invalid;
+        (try item.begin(ctx, src)).invalid;
     std.debug.assert(ctx.data.items.len <= ctx.options.elements_max);
     form.active = .{
         .control_start = @intCast(ctx.data.items.len),
         .label = label,
         .invalid = invalid,
-        .disabled = item.disabled,
+        .disabled = item.look.disabled,
     };
-    return .{ .invalid = invalid, .disabled = item.disabled };
+    return .{ .invalid = invalid, .disabled = item.look.disabled };
 }
 
 fn horizontal(
     ctx: *Context,
     src: SourceLocation,
-    item: field.FieldOptions,
+    item: Field,
     label_width: f32,
 ) Error!bool {
     _ = try element.box_begin(ctx, src, .{
         .key = item.key,
-        .tag = item.tag,
+        .tag = item.look.tag,
         .width = .grow,
         .gap = .md,
         .semantic = .group,
@@ -114,11 +113,10 @@ fn horizontal(
     errdefer ctx.close();
     _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = label_width } });
     defer ctx.close();
-    var label = item;
+    var label = item.tag("");
     label.key = .none;
-    label.tag = "";
-    const opened = try field.field_begin(ctx, @src(), label);
-    field.field_end(ctx);
+    const opened = try label.begin(ctx, @src());
+    Field.end(ctx);
     return opened.invalid;
 }
 
@@ -127,7 +125,7 @@ pub fn field_end(form: *Form, ctx: *Context, src: SourceLocation, control: Contr
     std.debug.assert(control.id != .none);
     const active = form.active.?;
     form.active = null;
-    if (form.label_width == null) field.field_end(ctx) else ctx.close();
+    if (form.label_width == null) Field.end(ctx) else ctx.close();
     std.debug.assert(ctx.data.items.len <= ctx.options.elements_max);
     for (ctx.data.items[active.control_start..]) |*data| {
         if (data.id != control.id) continue;

@@ -6,6 +6,7 @@ const Testing = @import("testing.zig").Testing;
 const gpa = std.testing.allocator;
 const modes = [_]metrics.Metrics{ .cells(60, 30), .pixels(.{ .width = 480, .height = 440 }, 1) };
 const Form = @import("form.zig");
+const Field = @import("field.zig");
 const input = @import("text_input.zig");
 const GalleryKit = @import("gallery_kit.zig");
 
@@ -38,12 +39,8 @@ fn draw_field(
     tag: []const u8,
     invalid: bool,
 ) context.Error!void {
-    const field = try form.field_begin(ctx, @src(), .{
-        .label = label,
-        .key = .{ .text = tag },
-        .required = true,
-        .error_text = if (invalid) "Required" else "",
-    });
+    const field = try form.field_begin(ctx, @src(), Field.new(.{ .text = tag }).label(label)
+        .required(true).error_text(if (invalid) "Required" else ""));
     const result = try input.text_input(ctx, @src(), buffer, .{
         .tag = tag,
         .invalid = field.invalid,
