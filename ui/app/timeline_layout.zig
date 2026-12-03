@@ -10,6 +10,7 @@ const ymui = @import("ymui");
 const Allocator = std.mem.Allocator;
 const elements = ymui.elements;
 const div = elements.div;
+const kit = ymui.components;
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
 const TextRole = ymui.metrics.TextRole;
@@ -371,17 +372,12 @@ pub fn draw_mail_tag(ctx: *Context, sender: []const u8, workers: []const WorkerR
         "Sent by {s} (a worker or another session), not typed by you",
         .{sender},
     ) catch sender;
-    const id = try ymui.row_begin(ctx, @src(), .{
-        .tag = "mail_tag",
-        .gap = .xs,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), text, .{
-        .role = .small,
-        .color = .accent,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    const id = id: {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        break :id try tree.lower_id(ctx, div().at(@src()).tag("mail_tag").gap(.xs).items_center()
+            .child(kit.Label.small(text).text_color(.accent).whitespace_nowrap()));
+    };
     try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
 }
 
