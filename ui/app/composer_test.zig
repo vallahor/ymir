@@ -1867,3 +1867,64 @@ test "app composer: Tab goes from the sidebar to the timeline, to the composer, 
     try testing.expectEqual(app_file.Intent.none, app.take_intent());
     try testing.expectEqualStrings("n", app.composer.text());
 }
+
+/// The box of the first text command that draws exactly `text`.
+fn text_box(ctx: *const Context, text: []const u8) ?ymui.metrics.Rect {
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, text, ctx.event_text(cmd.kind.text.text))) return cmd.box;
+    }
+    return null;
+}
+
+// reference: src/gui/app_tokens.odin:19-20 (TOK_END: the room after the label, the chip ends
+// 2 px before it), src/gui/app_tokens.odin:333-341 (draw_token) and src/ui/widgets.odin:78-118
+// (next_line: the spaces after the cut stay on the line, the next line starts after them).
+test "composer pixels: the text after a cite chip keeps one gap in every layout" {
+    // The card leaves a 340-point wrap width: the chip fits, the chip and a space do not.
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 384, .height = 400 }, 1));
+    defer screen.deinit();
+    _ = try screen.app.composer.append_cite(gpa, "> Posso abrir uma lane para isso", 0);
+    try screen.settle();
+    const chip_id = screen.ctx.find_tag("chip") orelse return error.MissingChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
+    // The chip ends 2 points before the end of its token; the typed space follows.
+    const gap: f32 = 2 + 8;
+    // Empty after the chip: the caret stays on the chip's line, after the gap.
+    const empty = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
+    try testing.expectEqual(chip.x + chip.width + gap, empty.x);
+    const middle = empty.y + empty.height / 2;
+    try testing.expect(chip.y < middle and middle < chip.y + chip.height);
+    // The first character does not fit: it starts the next line at the text's left edge,
+    // with no space before it.
+    try screen.t.write_text("o");
+    try screen.settle();
+    const typed = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
+    const first = text_box(screen.ctx, "o") orelse return error.MissingText;
+    try testing.expectEqual(chip.x, first.x);
+    try testing.expectEqual(empty.y + empty.height, first.y);
+    try testing.expectEqual(first.x + 8, typed.x);
+    // A wider card: the text joins the chip's line after the same gap.
+    screen.t.frame_metrics = .pixels(.{ .width = 600, .height = 400 }, 1);
+    try screen.settle();
+    const wide_id = screen.ctx.find_tag("chip") orelse return error.MissingChip;
+    const wide = screen.ctx.box_of(wide_id) orelse return error.MissingChip;
+    const joined = text_box(screen.ctx, " o") orelse return error.MissingText;
+    try testing.expectEqual(wide.x + wide.width + 2, joined.x);
+    const caret = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
+    try testing.expectEqual(wide.x + wide.width + gap + 8, caret.x);
+    // Typing on wraps the words; the chip's line keeps the gap.
+    try screen.t.write_text(" problema que aparece quando o texto fica longo e quebra");
+    try screen.settle();
+    const wrapped = text_box(screen.ctx, " o problema que aparece ") orelse
+        return error.MissingText;
+    try testing.expectEqual(wide.x + wide.width + 2, wrapped.x);
+    // The space at the break stays on the chip's line; the next line starts at the word.
+    const next = text_box(screen.ctx, "quando o texto fica longo e quebra") orelse
+        return error.MissingText;
+    try testing.expectEqual(wide.x, next.x);
+    try testing.expectEqual(wrapped.y + 16, next.y);
+    try testing.expectEqual(wide.y, (screen.ctx.box_of(wide_id) orelse
+        return error.MissingChip).y);
+}
