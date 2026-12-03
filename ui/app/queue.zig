@@ -1348,22 +1348,16 @@ fn icon_control(
 ) ymui.context.Error!bool {
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{});
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .semantic = .button,
-        .accessible_label = tip,
-        .width = .{ .fixed = ctx.metrics.line },
-        .height = .{ .fixed = ctx.metrics.line },
-        .align_x = .center,
-        .align_y = .center,
-        .fill = if (hit.hovered or hit.focused) .hover else .none,
-    });
+    var tree = elements.open(ctx);
+    const box = try tree.begin_free(ctx, div().with_id(id).tag(tag).semantic(.button)
+        .accessible_label(tip).w(.{ .fixed = ctx.metrics.line }).h(.{ .fixed = ctx.metrics.line })
+        .justify_center().items_center().bg(if (hit.hovered or hit.focused) .hover else .none));
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .color = .muted,
         .wrap = .none,
     });
-    ymui.box_end(ctx);
+    box.end(ctx);
     try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     return hit.fired();
 }
