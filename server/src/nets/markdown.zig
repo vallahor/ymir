@@ -77,6 +77,9 @@ pub const Place = struct {
     capacity: u16 = CAPACITY_NONE,
     /// "": none.
     note: []const u8 = "",
+    /// The place takes messages (`## Inbox`): the note of its inbox row, "" for none; null:
+    /// it takes none.
+    inbox: ?[]const u8 = null,
 };
 
 pub const Arc = struct {
@@ -126,6 +129,7 @@ pub const RefusalKind = enum {
     name_keyword,
     place_twice,
     transition_twice,
+    inbox_twice,
     capacity,
     place_unknown,
     arc_twice,
@@ -175,6 +179,7 @@ const Part = enum(u8) {
     purpose,
     limits,
     places,
+    inbox,
     transitions,
     code,
     notes,
@@ -184,6 +189,7 @@ const Part = enum(u8) {
             .purpose => "Purpose",
             .limits => "Limits",
             .places => "Places",
+            .inbox => "Inbox",
             .transitions => "Transitions",
             .code => "Code",
             .notes => "Notes",
@@ -193,7 +199,7 @@ const Part = enum(u8) {
     fn needed(part: Part) bool {
         return switch (part) {
             .purpose, .places, .transitions => true,
-            .limits, .code, .notes => false,
+            .limits, .inbox, .code, .notes => false,
         };
     }
 };
@@ -202,6 +208,7 @@ const PARTS = std.StaticStringMap(Part).initComptime(.{
     .{ "Purpose", .purpose },
     .{ "Limits", .limits },
     .{ "Places", .places },
+    .{ "Inbox", .inbox },
     .{ "Transitions", .transitions },
     .{ "Code", .code },
     .{ "Notes", .notes },
@@ -227,6 +234,8 @@ const HANDLERS_TEXT = "use bash, check, worker, msg, ask_user, wait, timer or lu
 const PLACES_HEADER = "| place | capacity | note |";
 const TRANSITIONS_HEADER = "| transition | in | out | handler | note |";
 const LIMITS_HEADER = "| limit | value |";
+const INBOX_HEADER = "| place | note |";
+const INBOX_COLUMNS = [_][]const u8{ "place", "note" };
 const PLACES_COLUMNS = [_][]const u8{ "place", "capacity", "note" };
 const TRANSITIONS_COLUMNS = [_][]const u8{ "transition", "in", "out", "handler", "note" };
 const LIMITS_COLUMNS = [_][]const u8{ "limit", "value" };
@@ -344,7 +353,11 @@ const Parser = struct {
             }
             index = switch (part) {
                 .purpose => try parser.read_purpose(index + 1, number),
-                .limits, .places, .transitions => try parser.read_table(part, index + 1, number),
+                .limits, .places, .inbox, .transitions => try parser.read_table(
+                    part,
+                    index + 1,
+                    number,
+                ),
                 .code => try parser.read_code(index + 1),
                 .notes => try parser.read_notes(index + 1),
             };
@@ -399,6 +412,7 @@ const Parser = struct {
         const header, const columns = switch (part) {
             .limits => .{ LIMITS_HEADER, &LIMITS_COLUMNS },
             .places => .{ PLACES_HEADER, &PLACES_COLUMNS },
+            .inbox => .{ INBOX_HEADER, &INBOX_COLUMNS },
             .transitions => .{ TRANSITIONS_HEADER, &TRANSITIONS_COLUMNS },
             .purpose, .code, .notes => unreachable,
         };
@@ -434,6 +448,7 @@ const Parser = struct {
             } else if (row >= 2) switch (part) {
                 .limits => try parser.limit_row(number, cells),
                 .places => try parser.place_row(number, cells),
+                .inbox => try parser.inbox_row(number, cells),
                 .transitions => try parser.transition_row(number, cells),
                 .purpose, .code, .notes => unreachable,
             };
@@ -509,6 +524,21 @@ const Parser = struct {
             .note = note_of(cells[2]),
         });
         try parser.place_lines.append(parser.arena, number);
+    }
+
+    /// A row of `## Inbox`: the place takes messages (docs/nets.md, "The Markdown format").
+    fn inbox_row(parser: *Parser, number: u32, cells: []const []const u8) Error!void {
+        const name = cells[0];
+        const found = parser.place_of(name) orelse {
+            const text = try parser.arena.print("unknown place \"{s}\"", .{name});
+            return parser.refuse(number, .place_unknown, text);
+        };
+        const place = &parser.places.items[@backingInt(found)];
+        if (place.inbox != null) {
+            const text = try parser.arena.print("the place \"{s}\" is in the inbox twice", .{name});
+            return parser.refuse(number, .inbox_twice, text);
+        }
+        place.inbox = note_of(cells[1]);
     }
 
     fn transition_row(parser: *Parser, number: u32, cells: []const []const u8) Error!void {
@@ -905,6 +935,13 @@ pub fn print(net: *const Net, writer: *Writer) Writer.Error!void {
             try writer.print("{d}", .{place.capacity});
         }
         try writer.print(" | {s} |\n", .{cell_text(place.note)});
+    }
+    var inbox_open = false;
+    for (net.places) |place| {
+        const note = place.inbox orelse continue;
+        if (!inbox_open) try writer.writeAll("\n## Inbox\n\n" ++ INBOX_HEADER ++ "\n|---|---|\n");
+        inbox_open = true;
+        try writer.print("| {s} | {s} |\n", .{ place.name, cell_text(note) });
     }
     try writer.writeAll("\n## Transitions\n\n" ++ TRANSITIONS_HEADER ++
         "\n|---|---|---|---|---|\n");

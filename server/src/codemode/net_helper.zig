@@ -442,16 +442,9 @@ fn op_control(
 
     const owner = if (runtime.owner.len > 0) runtime.owner else "codemode";
     const now_ms = current_ms(runtime);
-    if (which == .stop and run.state != .stopped and run.state != .ended) {
-        // A stop ends the worker runs of the open operations (docs/nets.md, "The whole process").
-        if (runtime.coordinator) |coordinator| {
-            for (run.ops.items) |op| {
-                if (op.res.len > 0 or run.handler_of(op) != .worker) continue;
-                const op_id = try run.op_id(ev.arena, op.number);
-                try handlers.worker_cancel(ev.arena, coordinator, op_id);
-            }
-        }
-    }
+    if (which == .stop) if (runtime.coordinator) |coordinator| {
+        try handlers.cancel_open_workers(ev.arena, coordinator, &run);
+    };
     const changed = engine.control(&run, gpa, db, which, owner, now_ms) catch |err|
         return map_engine_error(ev, err, run_id, from_lua);
 

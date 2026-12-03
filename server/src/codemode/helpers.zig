@@ -440,8 +440,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{text}",
     },
     .msg = .{
-        .fields = &.{ "to", "text", "call", "reply", "urgent" },
-        .usage = "msg{to?, text, call?, reply?, urgent?}",
+        .fields = &.{ "to", "text", "call", "reply", "urgent", "place" },
+        .usage = "msg{to?, text, call?, reply?, urgent?, place?}",
         .returns = "{id, state}",
     },
     .query = .{
