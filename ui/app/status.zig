@@ -1317,16 +1317,32 @@ fn skills_chip_label(buffer: *[PART_BYTES_MAX]u8, button: SkillsButton) []const 
 }
 
 fn draw_skills_chip(ctx: *Context, button: SkillsButton) Error!bool {
-    var buffer: [PART_BYTES_MAX]u8 = undefined;
-    const pixels = ctx.metrics.unit == .pixel;
-    return ymui.button(ctx, @src(), skills_chip_label(&buffer, button), .{
-        .tag = "status_skills",
-        .role = if (pixels) .small else .ui,
-        .style = .subtle,
-        .size = .compact,
-        .on = button.open,
-    });
+    var chip: SkillsChip = .{ .button = button };
+    try ymui.elements.mount(ctx, SkillsChip, &chip, SkillsChip.render);
+    return chip.clicked;
 }
+
+/// The "Skills (N)" chip of the status row, in the element API.
+const SkillsChip = struct {
+    button: SkillsButton,
+    clicked: bool = false,
+    buffer: [PART_BYTES_MAX]u8 = undefined,
+
+    const Cx = ymui.elements.Cx(SkillsChip);
+
+    fn render(chip: *SkillsChip, window: *ymui.elements.Window, cx: *Cx) ymui.elements.Element {
+        const pixels = window.context().metrics.unit == .pixel;
+        return ymui.elements.Button.new("status_skills").tag("status_skills").control(.compact)
+            .text_role(if (pixels) .small else .ui).selected(chip.button.open)
+            .label(skills_chip_label(&chip.buffer, chip.button))
+            .on_click(cx.listener(on_click));
+    }
+
+    fn on_click(chip: *SkillsChip, cx: *Cx) void {
+        _ = cx;
+        chip.clicked = true;
+    }
+};
 
 fn format_totals(buffer: *[PART_BYTES_MAX]u8, input: i64, output: i64) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buffer);

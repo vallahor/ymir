@@ -6,9 +6,10 @@
 //! (`w1` holds January 1, a new week starts on each WEEK_START day; not the ISO week, which can
 //! put January 1 in a week of the year before and break the order) and the week day (`d1` is
 //! WEEK_START). LN is the build of that day and channel (a1 ... a9, b1 ... z9), and CHANNEL is
-//! `stable` or `nightly`. An optional `+META` suffix (letters, digits and dots;
-//! tools/release.lua adds `+dirty`) is checked and has no order. build.zig, the server and the
-//! clients use this one parser; tools/release.lua mirrors the formatter.
+//! `stable` or `nightly`. An optional `+META` suffix (letters, digits and dots; a release from
+//! a tree with changes adds `+dirty`) is checked and has no order. build.zig, the release tools
+//! (tools/release), the server and the clients use this one parser; `next_release` gives the
+//! version of a new release.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -43,6 +44,8 @@ pub const BYTES_MAX: u32 = 64;
 pub const DEV = "dev";
 
 pub const Error = error{ BadFormat, BadDate, BadCounter, BadChannel };
+/// The most lines of the tag list that `next_release` reads.
+pub const TAGS_MAX: u32 = 1 << 16;
 
 comptime {
     std.debug.assert(COUNTER_MAX == 233);
@@ -148,6 +151,54 @@ pub fn next_counter(counter: u8) error{CounterOverflow}!u8 {
     std.debug.assert(counter <= COUNTER_MAX);
     if (counter == COUNTER_MAX) return error.CounterOverflow;
     return counter + 1;
+}
+
+/// The version of the UTC day of `epoch_seconds`, build a1.
+pub fn of_day(epoch_seconds: i64, channel: Channel) error{BadDate}!Version {
+    if (epoch_seconds < 0) return error.BadDate;
+    const seconds: std.time.epoch.EpochSeconds = .{ .secs = @intCast(epoch_seconds) };
+    const year_day = seconds.getEpochDay().calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day: u8 = @as(u8, month_day.day_index) + 1;
+    return init(year_day.year, month_day.month.numeric(), day, 0, channel) catch error.BadDate;
+}
+
+/// The version of a new release of `channel` made at `epoch_seconds`: `head_tag` (the output of
+/// `git describe --tags --exact-match`) when it is a release tag of that channel, `v` and a
+/// version without META; else that UTC day with the next free build counter among `tags` (the
+/// output of `git tag --list`, one tag per line).
+pub fn next_release(
+    epoch_seconds: i64,
+    channel: Channel,
+    head_tag: []const u8,
+    tags: []const u8,
+) error{ BadDate, CounterOverflow, TooManyTags }!Version {
+    if (release_tag(std.mem.trim(u8, head_tag, " \t\r\n"), channel)) |version| return version;
+    const today = try of_day(epoch_seconds, channel);
+    var next: u16 = 0;
+    var lines = std.mem.tokenizeAny(u8, tags, "\r\n");
+    var count: u32 = 0;
+    while (lines.next()) |line| {
+        count += 1;
+        if (count > TAGS_MAX) return error.TooManyTags;
+        const version = release_tag(line, channel) orelse continue;
+        if (version.year != today.year) continue;
+        if (version.day_of_year != today.day_of_year) continue;
+        next = @max(next, @as(u16, version.counter) + 1);
+    }
+    if (next > COUNTER_MAX) return error.CounterOverflow;
+    var result = today;
+    result.counter = @intCast(next);
+    return result;
+}
+
+/// The version of a release tag of `channel`: `v` and a version without META.
+fn release_tag(tag: []const u8, channel: Channel) ?Version {
+    const text = std.mem.cutPrefix(u8, tag, "v") orelse return null;
+    if (std.mem.findScalar(u8, text, '+') != null) return null;
+    const version = parse(text) catch return null;
+    if (version.channel != channel) return null;
+    return version;
 }
 
 /// The release order: the date (year, week, week day), then the counter. The channel and
@@ -374,6 +425,35 @@ test "version: a build takes only a later release of its own channel" {
     try testing.expect(!nightly.offers(later_stable));
     try testing.expect(!later_stable.offers(stable));
     try testing.expect(!stable.offers(stable));
+}
+
+// no reference test: build tool moved from tools/release.lua; proof:
+// .ymir/local/runs/yw_c98b5339d2124914/dry-lua.txt and dry-zig.txt
+test "version: a new release takes the tag at HEAD, else the next free counter of the day" {
+    // 2026-12-02 12:00 UTC: 20789 days after 1970-01-01.
+    const noon: i64 = 20789 * 86400 + 12 * 3600;
+    try testing.expectEqual(try init(2026, 12, 2, 0, .nightly), try of_day(noon, .nightly));
+    const tags =
+        \\v2026.w49.d3.a1-nightly
+        \\v2026.w49.d3.a9-nightly
+        \\v2026.w49.d3.c4-stable
+        \\v2026.w49.d2.d1-nightly
+        \\v2026.w49.d3.e1-nightly+dirty
+        \\not-a-tag
+        \\
+    ;
+    try expect_text("2026.w49.d3.b1-nightly", try next_release(noon, .nightly, "", tags));
+    try expect_text("2026.w49.d3.c5-stable", try next_release(noon, .stable, "", tags));
+    try expect_text("2026.w49.d3.a1-stable", try next_release(noon, .stable, "", ""));
+    // The tag at HEAD wins when it is of the channel; a tag of the other channel does not.
+    const head = "v2026.w48.d1.a3-nightly\n";
+    try expect_text("2026.w48.d1.a3-nightly", try next_release(noon, .nightly, head, tags));
+    try expect_text("2026.w49.d3.c5-stable", try next_release(noon, .stable, head, tags));
+    try testing.expectError(
+        error.CounterOverflow,
+        next_release(noon, .stable, "", "v2026.w49.d3.z9-stable"),
+    );
+    try testing.expectError(error.BadDate, of_day(-1, .stable));
 }
 
 // no reference test: git grep -n version a0301b53d -- src (the reference uses a different scheme;

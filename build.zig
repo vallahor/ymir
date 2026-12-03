@@ -11,14 +11,14 @@ pub fn build(b: *std.Build) void {
         "dev";
     // Without -Dversion a build is a local build, `dev`: the same commit gives the same binary,
     // with no date or git call in the build, and `update --check` says that it has no version.
-    // tools/release.lua passes the calendar version (lesson 150).
+    // `zig build release` passes the calendar version (lesson 150).
     const version = b.option([]const u8, "version", "Product version " ++
         "YEAR.MONTH.DAY.wW.dD.LN-CHANNEL (default dev: a local build)") orelse Version.DEV;
     _ = Version.parse_build(version) catch |err| {
         std.process.fatal("-Dversion={s}: {t} (shared/Version.zig)", .{ version, err });
     };
     const release_repo = b.option([]const u8, "release_repo", "GitHub repository (OWNER/REPO) " ++
-        "for update --check (release script default: vallahor/ymir)") orelse "";
+        "for update --check (zig build release default: vallahor/ymir)") orelse "";
     const test_filters = b.option([]const []const u8, "filter", "Run only tests whose name " ++
         "contains this text (repeatable)") orelse &.{};
 
@@ -278,38 +278,77 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "ymir_server", .module = conformance_server }},
         }),
     });
-    const conformance = script_step(b, conformance_exe, "tools/conformance.lua");
+    const conformance = gate_run(b, "conformance");
+    conformance.addArtifactArg(conformance_exe);
     conformance.addPassthruArgs();
     b.step(
         "conformance",
         "Run the script corpus (NAME... after -- limits it)",
     ).dependOn(&conformance.step);
-    const doc_check = script_step(b, exe, "tools/doc_check.lua");
-    // The doc check builds the C plugin example of docs/plugins.md with this zig.
+    const doc_check = gate_run(b, "doc_check");
+    doc_check.addArtifactArg(exe);
+    // The doc check builds the C plugin example of docs/plugins.md with this zig and runs the
+    // plugin check program on it.
     doc_check.addArg(b.graph.zig_exe);
+    doc_check.addArtifactArg(tool_exe(b, "plugin_check"));
     b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
+    // `zig build plugin_check -- DIR [--call OPERATION ...]`: the plugin check on a package.
+    const plugin_check = b.addRunArtifact(tool_exe(b, "plugin_check"));
+    plugin_check.addArtifactArg(exe);
+    plugin_check.addPassthruArgs();
+    plugin_check.has_side_effects = true;
+    b.step("plugin_check", "Check a plugin package (DIR and its options after --)")
+        .dependOn(&plugin_check.step);
+    // `zig build p0_driver -Doptimize=ReleaseFast`: the P1 process driver on this build's
+    // server, which also runs the fake provider (docs/metrics/p0.md).
+    const p0_driver = b.addRunArtifact(tool_exe(b, "p0_driver"));
+    p0_driver.addArtifactArg(exe);
+    p0_driver.addArtifactArg(exe);
+    p0_driver.has_side_effects = true;
+    b.step("p0_driver", "Run the P1 process driver on this build's server")
+        .dependOn(&p0_driver.step);
+    // `zig build bench_arm -- APP_TREE DIR | --clean DIR`: the Zig server arm of the bench
+    // runner. The tool builds the ReleaseFast server itself, with the app's build id.
+    const bench_arm = b.addRunArtifact(tool_exe(b, "bench_arm"));
+    bench_arm.setCwd(b.path("."));
+    bench_arm.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    bench_arm.addPassthruArgs();
+    bench_arm.has_side_effects = true;
+    b.step("bench_arm", "Make a bench arm dir (APP_TREE DIR, or --clean DIR, after --)")
+        .dependOn(&bench_arm.step);
+    // `zig build net_measure -- SESSION_DB [MORE_DB...]`: the deterministic turns of stored
+    // sessions, which a durable net could run without the model.
+    const net_measure = b.addRunArtifact(tool_exe(b, "net_measure"));
+    net_measure.setCwd(b.path("."));
+    net_measure.addPassthruArgs();
+    net_measure.has_side_effects = true;
+    b.step("net_measure", "Measure the deterministic turns of session dbs (paths after --)")
+        .dependOn(&net_measure.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
-    const parity_ledger = script_step(b, exe, "tools/parity_ledger.lua");
+    const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
     b.step("parity_ledger", "Check the parity ledger (--scope AREA,... after --)")
         .dependOn(&parity_ledger.step);
     // `zig build reference_tests -- BASE [REFERENCE_REPO]`: each changed test names its reference.
-    const reference_tests = script_step(b, exe, "tools/reference_tests.lua");
+    const reference_tests = gate_run(b, "reference_tests");
     reference_tests.addPassthruArgs();
     b.step("reference_tests", "Check the reference lines of changed tests (BASE after --)")
         .dependOn(&reference_tests.step);
+    // `zig build codemode_cases -- REPO REV [OUT]`: the registry cases of codemode_parity from
+    // the reference checkout REPO at REV.
+    const codemode_cases = gate_run(b, "codemode_cases");
+    codemode_cases.addPassthruArgs();
+    b.step("codemode_cases", "Write the registry cases of codemode_parity (REPO REV after --)")
+        .dependOn(&codemode_cases.step);
     // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
-    const state_conformance = b.addRunArtifact(exe);
-    state_conformance.setCwd(b.path("."));
-    state_conformance.addArgs(&.{ "script", "tools/state_conformance.lua" });
+    const state_conformance = gate_run(b, "state_conformance");
     state_conformance.addPassthruArgs();
-    state_conformance.has_side_effects = true;
     b.step(
         "state_conformance",
         "Check state conformance between two binaries (-- --writer BIN --reader BIN)",
     ).dependOn(&state_conformance.step);
     // `zig build codemode_parity -Dparity_reference=BIN [-- FILTER...]`: the codemode results of
-    // this binary against the reference ymir-server BIN (tools/codemode_parity.lua).
+    // this binary against the reference ymir-server BIN (tools/gate/codemode_parity.zig).
     const parity_reference = b.option(
         []const u8,
         "parity_reference",
@@ -320,12 +359,10 @@ pub fn build(b: *std.Build) void {
         "Compare codemode results with the reference (-Dparity_reference=BIN)",
     );
     if (parity_reference) |reference| {
-        const codemode_parity = b.addRunArtifact(exe);
-        codemode_parity.setCwd(b.path("."));
-        codemode_parity.addArgs(&.{ "script", "tools/codemode_parity.lua", reference });
+        const codemode_parity = gate_run(b, "codemode_parity");
+        codemode_parity.addArg(reference);
         codemode_parity.addArtifactArg(exe);
         codemode_parity.addPassthruArgs();
-        codemode_parity.has_side_effects = true;
         codemode_parity_step.dependOn(&codemode_parity.step);
     } else {
         const missing = b.addFail("codemode_parity needs -Dparity_reference=BIN");
@@ -333,26 +370,14 @@ pub fn build(b: *std.Build) void {
     }
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
-    const smoke = b.addRunArtifact(exe);
+    const smoke = gate_run(b, "smoke");
     for ([_][]const u8{ "YMIR_SMOKE_ROOT", "YMIR_SCRATCH" }) |key| {
         if (b.graph.environ_map.get(key)) |value| smoke.setEnvironmentVariable(key, value);
     }
-    smoke.setCwd(b.path("."));
-    smoke.addArgs(&.{ "script", "tools/smoke.lua" });
     smoke.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
     smoke.step.dependOn(b.getInstallStep());
-    smoke.has_side_effects = true;
     const smoke_text = "Run the one-shot client in a throwaway project with the fake provider";
     b.step("smoke", smoke_text).dependOn(&smoke.step);
-    // `zig build release_dry`: the release plan for this machine with the inputs of this repository
-    // checked (licence files, packages); it builds and writes nothing.
-    const release_dry = b.addRunArtifact(exe);
-    release_dry.setCwd(b.path("."));
-    release_dry.addArgs(&.{ "script", "tools/release.lua", "--dry", "--zig", b.graph.zig_exe });
-    release_dry.has_side_effects = true;
-    const release_dry_text = "Print the release plan and check its inputs";
-    b.step("release_dry", release_dry_text).dependOn(&release_dry.step);
-
     // The parse bench: the Lua parser alone on the vm_golden scripts (and the files after --).
     const parse_bench_module = b.createModule(.{
         .root_source_file = b.path("server/src/lua/parse_bench.zig"),
@@ -384,6 +409,26 @@ pub fn build(b: *std.Build) void {
     const version_tests = b.addTest(.{ .root_module = version_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(version_tests).step);
     check.dependOn(&b.addTest(.{ .root_module = version_module }).step);
+    for (GATE_TEST_ROOTS) |name| {
+        const module = gate_module(b, name);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            .root_module = module,
+            .filters = test_filters,
+        })).step);
+        check.dependOn(&b.addTest(.{ .root_module = module }).step);
+        if (!std.mem.eql(u8, name, "common")) {
+            check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
+        }
+    }
+    for (TOOL_ROOTS) |name| {
+        const module = tool_module(b, name);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            .root_module = module,
+            .filters = test_filters,
+        })).step);
+        check.dependOn(&b.addTest(.{ .root_module = module }).step);
+        check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
+    }
 
     const gui_exe = add_ui(
         b,
@@ -408,7 +453,17 @@ pub fn build(b: *std.Build) void {
     // A tester release can take a Debug GUI (std's safety checks) with a ReleaseFast server.
     const gui_debug = b.option(bool, "release_gui_debug", "Release: build ymir.exe in Debug " ++
         "(the zip name ends in -debug)") orelse false;
-    add_release(b, target, optimize, version, exe, gui_exe, gui_debug);
+    add_release(b, .{
+        .target = target,
+        .version = version,
+        .gui = gui_enabled,
+        .repo = release_repo,
+        .gui_exe = gui_exe,
+        .gui_debug = gui_debug,
+        .test_filters = test_filters,
+        .test_step = test_step,
+        .check = check,
+    });
 }
 
 /// The step that installs fff, the file finder library that ymir-server loads from beside its
@@ -445,192 +500,102 @@ fn fff_library(b: *std.Build, target: std.Target) ?*std.Build.Step {
     return &b.addInstallBinFile(fff.path(source), installed).step;
 }
 
-/// `zig build release -Dtarget=x86_64-windows|aarch64-windows -Dgui -Doptimize=ReleaseFast
-/// [-Dversion=V]`: the Windows release folder `zig-out/release/ymir-VERSION-windows-ARCH` (the
-/// layout of docs/install.md "The release folder"), its `SHA256SUMS`, the zip beside it and the
-/// zip's line in `zig-out/release/SHA256SUMS`. tools/release/pack.zig, built for this machine,
-/// writes the sums and the zip. The other systems: tools/release.lua for now.
-fn add_release(
-    b: *std.Build,
+/// The inputs of the release steps from build().
+const ReleaseOptions = struct {
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
     version: []const u8,
-    server_exe: *std.Build.Step.Compile,
+    gui: bool,
+    repo: []const u8,
     gui_exe: ?*std.Build.Step.Compile,
     gui_debug: bool,
-) void {
-    const release_step = b.step("release", "Make the Windows release folder and zip " ++
-        "(-Dtarget=ARCH-windows -Dgui -Doptimize=ReleaseFast)");
-    const why: ?[]const u8 = if (target.result.os.tag != .windows)
-        "zig build release makes the Windows release only for now: " ++
-            "-Dtarget=x86_64-windows or -Dtarget=aarch64-windows"
-    else if (gui_exe == null)
-        "the Windows release ships ymir.exe, the GUI: add -Dgui"
-    else if (optimize == .debug)
-        "a release is not a Debug build: add -Doptimize=ReleaseFast"
-    else
-        null;
-    if (why) |text| {
-        release_step.dependOn(&b.addFail(text).step);
-        return;
-    }
-    const arch = @tagName(target.result.cpu.arch);
-    // The GUI's root module sets the mode of its std (and so of Io.Threaded); the imported
-    // modules keep theirs.
-    if (gui_debug) gui_exe.?.root_module.optimize = .debug;
-    const suffix: []const u8 = if (gui_debug) "-debug" else "";
-    const name = b.fmt("ymir-{s}-windows-{s}{s}", .{ version, arch, suffix });
-    const folder = b.fmt("release/{s}", .{name});
-    const files = b.allocator.create(std.ArrayList(*std.Build.Step)) catch @panic("OOM");
-    files.* = .empty;
-    const dest: std.Build.InstallDir = .{ .custom = folder };
-    for ([_]*std.Build.Step.Compile{ server_exe, gui_exe.? }) |artifact| {
-        const install = b.addInstallArtifact(artifact, .{
-            .dest_dir = .{ .override = dest },
-            .pdb_dir = .disabled,
-            .implib_dir = .disabled,
-        });
-        files.append(b.allocator, &install.step) catch @panic("OOM");
-    }
-    const fff_package = switch (target.result.cpu.arch) {
-        .aarch64 => "fff_win32_arm64",
-        else => "fff_win32_x64",
-    };
-    // A null: the build fetches the package and configures again.
-    const fff = b.lazyDependency(fff_package, .{}) orelse return;
-    const sdl = b.lazyDependency("sdl", .{ .target = b.graph.host, .optimize = optimize }) orelse
-        return;
-    const stb = b.lazyDependency("stb", .{}) orelse return;
-    const ghostty = b.dependency("ghostty", .{
-        .target = target,
-        .optimize = optimize,
-        .simd = false,
-    });
-    const ghostty_wuffs = ghostty.builder.lazyDependency("wuffs", .{
-        .target = target,
-        .optimize = optimize,
-    }) orelse return;
-    const wuffs = ghostty_wuffs.builder.lazyDependency("wuffs", .{}) orelse return;
-    const top = [_]struct { std.Build.LazyPath, []const u8 }{
-        .{ fff.path("fff_c.dll"), "libfff_c.dll" },
-        .{ b.path("licenses/fff-LICENSE"), "libfff_c-LICENSE" },
-        .{ b.path("LICENSE"), "LICENSE" },
-        .{ b.path("THIRD_PARTY.md"), "THIRD_PARTY.md" },
-        .{ b.path("docs/testers-windows.md"), "TESTERS.md" },
-        .{ sdl.path("LICENSE.txt"), "licenses/SDL-LICENSE.txt" },
-        .{ stb.path("LICENSE"), "licenses/stb_truetype-LICENSE" },
-        // The GUI links ghostty's wuffs package (the image decoders): MIT or Apache-2.0; ymir
-        // takes MIT. Ghostty's licence covers the package's build files.
-        .{ wuffs.path("LICENSE-MIT"), "licenses/wuffs-LICENSE-MIT" },
-        .{ ghostty.path("LICENSE"), "licenses/ghostty-LICENSE" },
-        // ymir.exe links a patched Io/Threaded.zig of Zig's std (shared/io_threaded.zig).
-        .{ b.path("licenses/zig-LICENSE"), "licenses/zig-LICENSE" },
-    };
-    for (top) |file| {
-        const source, const sub_path = file;
-        add_release_file(b, files, source, b.fmt("{s}/{s}", .{ folder, sub_path }));
-    }
-    for (WINDOWS_RELEASE_LICENSES) |licence| {
-        const source = if (licence.package) |package|
-            b.dependency(package, .{}).path(licence.file)
-        else
-            b.path(licence.file);
-        const extension = std.fs.path.extension(licence.file);
-        const sub_path = b.fmt("{s}/licenses/{s}-LICENSE{s}", .{ folder, licence.name, extension });
-        add_release_file(b, files, source, sub_path);
-    }
-    for (THEME_LICENSES) |licence| {
-        const source = b.path(b.fmt("licenses/{s}", .{licence}));
-        add_release_file(b, files, source, b.fmt("{s}/licenses/{s}", .{ folder, licence }));
-    }
-    const pack = b.addExecutable(.{
-        .name = "release-pack",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/release/pack.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-            .imports = &.{.{
-                .name = "zip_pack",
-                .module = b.createModule(.{
-                    .root_source_file = b.path("server/src/zip_pack.zig"),
-                    .target = b.graph.host,
-                    .optimize = .Debug,
-                }),
-            }},
-        }),
-    });
-    const run = b.addRunArtifact(pack);
-    for ([_][]const u8{ folder, b.fmt("release/{s}.zip", .{name}), "release/SHA256SUMS" }) |path| {
-        run.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = path } });
-    }
-    run.has_side_effects = true;
-    for (files.items) |step| run.step.dependOn(step);
-    release_step.dependOn(&run.step);
-}
-
-fn add_release_file(
-    b: *std.Build,
-    files: *std.ArrayList(*std.Build.Step),
-    source: std.Build.LazyPath,
-    sub_path: []const u8,
-) void {
-    const install = b.addInstallFileWithDir(source, .prefix, sub_path);
-    files.append(b.allocator, &install.step) catch @panic("OOM");
-}
-
-/// A licence file of the Windows release: licenses/NAME-LICENSE.EXT. `package` is a dependency of
-/// build.zig.zon, and `file` a path in it; without one, `file` is a path of this repository. The
-/// names are those of THIRD_PARTY.md and tools/release.lua.
-const ReleaseLicence = struct {
-    name: []const u8,
-    package: ?[]const u8 = null,
-    file: []const u8,
+    test_filters: []const []const u8,
+    test_step: *std.Build.Step,
+    check: *std.Build.Step,
 };
 
-/// The licences of the code that ymir-server.exe and ymir.exe link on Windows; the release adds
-/// the lazy packages (SDL, stb_truetype, wuffs, Ghostty) and the theme palettes.
-const WINDOWS_RELEASE_LICENSES = [_]ReleaseLicence{
-    .{ .name = "tree-sitter", .package = "tree_sitter", .file = "LICENSE" },
-    .{ .name = "tree-sitter-icu", .package = "tree_sitter", .file = "src/unicode/LICENSE" },
-    .{ .name = "tree-sitter-lua", .package = "grammar_lua", .file = "LICENSE.md" },
-    .{ .name = "tree-sitter-d2ca8efb", .package = "grammar_odin", .file = "LICENSE" },
-    .{ .name = "zed-queries-d2ca8efb", .file = "server/src/syntax/queries/odin/LICENSE-zed" },
-    .{ .name = "tree-sitter-go", .package = "grammar_go", .file = "LICENSE" },
-    .{ .name = "tree-sitter-rust", .package = "grammar_rust", .file = "LICENSE" },
-    .{ .name = "tree-sitter-cpp", .package = "grammar_cpp", .file = "LICENSE" },
-    .{ .name = "tree-sitter-java", .package = "grammar_java", .file = "LICENSE" },
-    .{ .name = "tree-sitter-c-sharp", .package = "grammar_csharp", .file = "LICENSE" },
-    .{ .name = "tree-sitter-ruby", .package = "grammar_ruby", .file = "LICENSE" },
-    .{ .name = "tree-sitter-php", .package = "grammar_php", .file = "LICENSE" },
-    .{ .name = "tree-sitter-yaml", .package = "grammar_yaml", .file = "LICENSE" },
-    .{ .name = "tree-sitter-c", .file = "server/vendor/tree_sitter/c/LICENSE" },
-    .{ .name = "tree-sitter-python", .package = "grammar_python", .file = "LICENSE" },
-    .{ .name = "tree-sitter-json", .package = "grammar_json", .file = "LICENSE" },
-    .{ .name = "tree-sitter-markdown", .package = "grammar_markdown", .file = "LICENSE" },
-    .{ .name = "tree-sitter-bash", .package = "grammar_bash", .file = "LICENSE" },
-    .{ .name = "tree-sitter-javascript", .file = "server/vendor/tree_sitter/javascript/LICENSE" },
-    .{ .name = "tree-sitter-typescript", .file = "server/vendor/tree_sitter/typescript/LICENSE" },
-    .{ .name = "tree-sitter-toml", .package = "grammar_toml", .file = "LICENSE" },
-    .{ .name = "tree-sitter-html", .package = "grammar_html", .file = "LICENSE" },
-    .{ .name = "tree-sitter-css", .package = "grammar_css", .file = "LICENSE" },
-    .{ .name = "tree-sitter-dockerfile", .package = "grammar_dockerfile", .file = "LICENSE" },
-    .{ .name = "tree-sitter-make", .package = "grammar_make", .file = "LICENSE" },
-    .{ .name = "tree-sitter-gitignore", .package = "grammar_gitignore", .file = "LICENSE" },
-    .{ .name = "tree-sitter-gitattributes", .package = "grammar_gitattributes", .file = "LICENSE" },
-    .{ .name = "tree-sitter-git-config", .package = "grammar_gitconfig", .file = "LICENSE" },
-    .{
-        .name = "git-firefly-queries",
-        .file = "server/src/syntax/queries/gitignore/LICENSE-git-firefly",
-    },
-    .{ .name = "tree-sitter-zig", .file = "licenses/tree-sitter-zig-LICENSE" },
-    .{ .name = "stb_image", .file = "server/vendor/stb/LICENSE" },
-    .{ .name = "clay", .package = "clay", .file = "LICENSE.md" },
-    .{ .name = "SourceSans3", .file = "ui/gui/fonts/SourceSans3-LICENSE.md" },
-    .{ .name = "SourceCodePro", .file = "ui/gui/fonts/SourceCodePro-LICENSE.md" },
-    .{ .name = "lucide", .file = "ui/gui/icons/LICENSE" },
-    .{ .name = "JetBrains-icons", .file = "ui/gui/icons/LICENSE-jetbrains-icons" },
-    .{ .name = "octicons", .file = "ui/gui/icons/LICENSE-octicons" },
-};
+/// `zig build release`, `release_dry` and `release_all` (docs/release.md): the release tool
+/// (tools/release/main.zig, built for this machine) builds ymir with a nested `zig build` and the
+/// release version, then makes OUT/ymir-VERSION-OS-ARCH[-nofff] (the layout of docs/install.md
+/// "The release folder"), its SHA256SUMS, the zip beside it and the zip's line in OUT/SHA256SUMS.
+fn add_release(b: *std.Build, options: ReleaseOptions) void {
+    // A tester release can take a Debug GUI (std's safety checks) with a ReleaseFast server; the
+    // GUI's root module sets the mode of its std (and so of Io.Threaded).
+    if (options.gui_debug) {
+        if (options.gui_exe) |gui_exe| gui_exe.root_module.optimize = .debug;
+    }
+    const channel = b.option(Version.Channel, "release_channel", "Release: the channel of " ++
+        "the default version (default nightly)");
+    const fff = b.option([]const u8, "release_fff", "Release: the fff library to ship " ++
+        "(default: YMIR_FFF_LIB, else the npm package of the target)");
+    const no_fff = b.option(bool, "release_no_fff", "Release: the variant without the fff " ++
+        "library (the name ends in -nofff)") orelse false;
+    const out = b.option([]const u8, "release_out", "Release: the output folder " ++
+        "(default zig-out/release)");
+    const jobs = b.option(u16, "release_jobs", "Release: -jN for the nested zig build");
+    const debug = b.option(bool, "release_debug", "Release: build Debug, a check of the " ++
+        "release steps, never a release") orelse false;
+
+    const release_module = b.createModule(.{
+        .root_source_file = b.path("tools/release/main.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "zip_pack", .module = b.createModule(.{
+                .root_source_file = b.path("server/src/zip_pack.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+            }) },
+            .{ .name = "Version", .module = b.createModule(.{
+                .root_source_file = b.path("shared/Version.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+            }) },
+        },
+    });
+    const tool = b.addExecutable(.{ .name = "release", .root_module = release_module });
+    const tool_tests = b.addTest(.{
+        .root_module = release_module,
+        .filters = options.test_filters,
+    });
+    options.test_step.dependOn(&b.addRunArtifact(tool_tests).step);
+    options.check.dependOn(&b.addTest(.{ .root_module = release_module }).step);
+
+    const target = options.target.result;
+    const system = b.fmt("{t}-{t}", .{ target.os.tag, target.cpu.arch });
+    const Kind = enum { release, release_dry, release_all };
+    const steps = [_]struct { Kind, []const u8 }{
+        .{ .release, "Make the release folder and zip of -Dtarget (docs/release.md)" },
+        .{ .release_dry, "Print the release plan and check its inputs" },
+        .{ .release_all, "Make the releases of every system, with and without fff" },
+    };
+    for (steps) |entry| {
+        const kind, const description = entry;
+        const run = b.addRunArtifact(tool);
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        run.addArgs(&.{ "--zig", b.graph.zig_exe });
+        if (options.repo.len > 0) run.addArgs(&.{ "--repo", options.repo });
+        switch (kind) {
+            .release => run.addArgs(&.{ "--target", system }),
+            .release_dry => run.addArgs(&.{ "--dry", "--target", system }),
+            .release_all => run.addArg("--all"),
+        }
+        if (kind != .release_all) {
+            if (fff) |path| run.addArgs(&.{ "--fff", path });
+            if (no_fff) run.addArg("--no-fff");
+        }
+        if (!std.mem.eql(u8, options.version, Version.DEV)) {
+            run.addArgs(&.{ "--version", options.version });
+        }
+        if (channel) |value| run.addArgs(&.{ "--channel", @tagName(value) });
+        if (options.gui) run.addArg("--gui");
+        if (options.gui_debug) run.addArg("--gui-debug");
+        if (debug) run.addArg("--debug");
+        if (out) |path| run.addArgs(&.{ "--out", path });
+        if (jobs) |count| run.addArgs(&.{ "--jobs", b.fmt("{d}", .{count}) });
+        b.step(@tagName(kind), description).dependOn(&run.step);
+    }
+}
 
 fn settings_store(
     b: *std.Build,
@@ -691,6 +656,20 @@ fn add_ui(
         &b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step,
     );
     check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
+    // The frame time and allocations of the begin/end API against the element API.
+    const elements_bench = b.addExecutable(.{
+        .name = "elements-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/elements_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ymui", .module = ymui }},
+        }),
+    });
+    const elements_bench_run = b.addRunArtifact(elements_bench);
+    elements_bench_run.addPassthruArgs();
+    b.step("bench_elements", "Run the element API bench (FRAMES and ROWS after --)")
+        .dependOn(&elements_bench_run.step);
 
     // The wire client the TUI and the GUI share. Its tests start the server binary built here
     // as a real host; the check module gets an empty path.
@@ -1206,16 +1185,32 @@ fn add_gui(
     const probe_module = b.createModule(probe_options);
     probe_module.linkLibrary(sdl_host.artifact("SDL3"));
     const probe = b.addExecutable(.{ .name = "gui-scroll-probe", .root_module = probe_module });
-    b.step("gui_scroll_probe", "Install the native window scroll probe (-Dgui)")
-        .dependOn(&b.addInstallArtifact(probe, .{}).step);
+    // tools/gui_scroll_probe.zig runs the probe in a private root under YMIR_SCRATCH.
+    const probe_run = b.addRunArtifact(tool_exe(b, "gui_scroll_probe"));
+    probe_run.addArtifactArg(probe);
+    probe_run.has_side_effects = true;
+    const probe_step = b.step(
+        "gui_scroll_probe",
+        "Install and run the native window scroll probe (-Dgui, macOS, YMIR_SCRATCH set)",
+    );
+    probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+    probe_step.dependOn(&probe_run.step);
 
     var pacing_options = main_options;
     pacing_options.root_source_file = b.path("ui/gui/window_pacing_probe.zig");
     const pacing_module = b.createModule(pacing_options);
     pacing_module.linkLibrary(sdl_host.artifact("SDL3"));
     const pacing = b.addExecutable(.{ .name = "gui-pacing-probe", .root_module = pacing_module });
-    b.step("gui_pacing_probe", "Install the native frame pacing probe (-Dgui)")
-        .dependOn(&b.addInstallArtifact(pacing, .{}).step);
+    // tools/gui_pacing_probe.zig runs the probe in a private root under YMIR_SCRATCH.
+    const pacing_run = b.addRunArtifact(tool_exe(b, "gui_pacing_probe"));
+    pacing_run.addArtifactArg(pacing);
+    pacing_run.has_side_effects = true;
+    const pacing_step = b.step(
+        "gui_pacing_probe",
+        "Install and run the native frame pacing probe (-Dgui, YMIR_SCRATCH set)",
+    );
+    pacing_step.dependOn(&b.addInstallArtifact(pacing, .{}).step);
+    pacing_step.dependOn(&pacing_run.step);
 
     // Run only on request. Use the same modules and SDL library as the GUI.
     var scene_options = main_options;
@@ -1232,6 +1227,14 @@ fn add_gui(
 
     const native_gui = GuiInstall{ .main_options = main_options, .sdl = sdl_host };
     const exe = install_gui(b, gui_step, native_gui, sdl_host, stb, server_exe, fff_install);
+    // `zig build gui_idle -Dgui [-- 5|60 [STDERR_FILE]]`: the idle check of the app window.
+    const idle = b.addRunArtifact(tool_exe(b, "gui_idle"));
+    idle.addArtifactArg(server_exe);
+    idle.addArtifactArg(exe);
+    idle.addPassthruArgs();
+    idle.has_side_effects = true;
+    b.step("gui_idle", "Run the idle and resize check of the app window (-Dgui, macOS)")
+        .dependOn(&idle.step);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     // ymir starts the ymir-server next to it.
@@ -1240,7 +1243,7 @@ fn add_gui(
     run_step.dependOn(&run.step);
     // The headless check runs the scripts on the installed ymir, with the ymir-server next to it
     // for the real-host scripts.
-    const headless = b.addRunArtifact(server_exe);
+    const headless = gate_run(b, "headless_check");
     // Keep the direct script and this step on the same guard. Do not replace an unsafe
     // override with a default. Show the resolved project paths or refusal to the caller.
     for ([_][]const u8{ "YMIR_HEADLESS_ROOT", "YMIR_HEADLESS_REAL", "YMIR_SCRATCH" }) |key| {
@@ -1248,7 +1251,6 @@ fn add_gui(
     }
     headless.stdio = .inherit;
     headless.setCwd(b.path("."));
-    headless.addArgs(&.{ "script", "tools/headless_check.lua" });
     headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
     headless.addPassthruArgs();
     headless.step.dependOn(b.getInstallStep());
@@ -1378,7 +1380,7 @@ fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.Resolve
 }
 
 /// The licences of the theme palettes (ui/ymui/themes.zig), in licenses/: both front ends
-/// install them. tools/release.lua lists them too.
+/// install them. tools/release/plan.zig lists them too.
 /// The main thread stack of the GUI on Windows (reserved; Windows commits it on use).
 const GUI_WINDOWS_STACK_BYTES = 64 << 20;
 
@@ -1424,13 +1426,150 @@ const FIXTURE_NAMES = [_][]const u8{
 };
 
 /// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
-fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *std.Build.Step.Run {
+/// The files of tools/gate whose tests `zig build test` runs; each but common is a program.
+const GATE_TEST_ROOTS = [_][]const u8{
+    "common",
+    "conformance",
+    "doc_check",
+    "reference_tests",
+    "parity_ledger",
+    "state_conformance",
+    "smoke",
+    "headless_check",
+    "codemode_cases",
+    "codemode_parity",
+};
+
+fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path(b.fmt("tools/gate/{s}.zig", .{name})),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    // The state check, the smoke, the headless check and the parity run guard their private
+    // roots (each path they write or remove) like the servers do.
+    const state_check = std.mem.eql(u8, name, "state_conformance");
+    const smoke = std.mem.eql(u8, name, "smoke");
+    const headless = std.mem.eql(u8, name, "headless_check");
+    const parity = std.mem.eql(u8, name, "codemode_parity");
+    if (state_check or smoke or headless or parity) {
+        const state_paths = b.createModule(.{
+            .root_source_file = b.path("shared/state_paths.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        });
+        module.addImport("safe_root", b.createModule(.{
+            .root_source_file = b.path("shared/safe_root.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+        }));
+        module.link_libc = true;
+    }
+    // The smoke drives ymir-tui in a pseudo terminal with the clients' terminal model.
+    if (smoke) {
+        const pty = b.createModule(.{
+            .root_source_file = b.path("shared/pty.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        if (b.graph.host.result.os.tag != .windows) {
+            const ghostty = b.dependency("ghostty", .{
+                .target = b.graph.host,
+                .optimize = .Debug,
+                .simd = false,
+            });
+            pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+        }
+        module.addImport("pty", pty);
+    }
+    // The state check reads the databases.
+    if (state_check) {
+        const sqlite = b.createModule(.{
+            .root_source_file = b.path("shared/sqlite.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        link_sqlite(b, &.{sqlite}, b.graph.host);
+        module.addImport("sqlite", sqlite);
+    }
+    return module;
+}
+
+/// A run of the gate program tools/gate/NAME.zig, built for this machine, from the repository
+/// root. It needs no installed ymir and no ymir-server as a script host.
+fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
+    const exe = b.addExecutable(.{ .name = name, .root_module = gate_module(b, name) });
     const run = b.addRunArtifact(exe);
     run.setCwd(b.path("."));
-    run.addArgs(&.{ "script", file });
-    run.addArtifactArg(exe);
     run.has_side_effects = true;
     return run;
+}
+
+/// The project tool programs tools/NAME.zig: `zig build check` compiles each one with its
+/// tests, and `zig build test` runs the tests.
+const TOOL_ROOTS = [_][]const u8{
+    "plugin_check",
+    "gui_pacing_probe",
+    "gui_scroll_probe",
+    "p0_driver",
+    "gui_idle",
+    "bench_arm",
+    "net_measure",
+};
+
+/// The tools that start a host: they check their private root with shared/safe_root.zig.
+const SAFE_ROOT_TOOLS = [_][]const u8{
+    "p0_driver",
+    "gui_idle",
+};
+
+fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path(b.fmt("tools/{s}.zig", .{name})),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    for (SAFE_ROOT_TOOLS) |tool| {
+        if (!std.mem.eql(u8, tool, name)) continue;
+        const state_paths = b.createModule(.{
+            .root_source_file = b.path("shared/state_paths.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        });
+        module.addImport("safe_root", b.createModule(.{
+            .root_source_file = b.path("shared/safe_root.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+        }));
+    }
+    // The idle check resizes the app window through the macOS AX API.
+    if (std.mem.eql(u8, name, "gui_idle") and b.graph.host.result.os.tag == .macos) {
+        module.linkFramework("ApplicationServices", .{});
+        module.linkFramework("CoreFoundation", .{});
+    }
+    // The net measure reads stored sessions with the server's SQLite module.
+    if (std.mem.eql(u8, name, "net_measure")) {
+        const sqlite = b.createModule(.{
+            .root_source_file = b.path("shared/sqlite.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        link_sqlite(b, &.{sqlite}, b.graph.host);
+        module.addImport("sqlite", sqlite);
+    }
+    return module;
+}
+
+/// The tool program tools/NAME.zig, built for this machine.
+fn tool_exe(b: *std.Build, name: []const u8) *std.Build.Step.Compile {
+    return b.addExecutable(.{ .name = name, .root_module = tool_module(b, name) });
 }
 
 /// A grammar built into the binary: its build.zig.zon dependency, the folder of its
@@ -1616,7 +1755,18 @@ fn link_sqlite(
     target: std.Build.ResolvedTarget,
 ) void {
     if (target.result.os.tag == .macos) {
-        for (modules) |module| module.linkSystemLibrary("sqlite3", .{});
+        // Zig searches the SDK only for the native target. The SDK's libsqlite3.tbd covers
+        // x86_64 and arm64, so a release for the other Mac CPU links the same library.
+        const sdk = if (target.query.isNative())
+            null
+        else
+            std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
+        for (modules) |module| {
+            if (sdk) |path| {
+                module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ path, "usr/lib" }) });
+            }
+            module.linkSystemLibrary("sqlite3", .{});
+        }
         return;
     }
     const source = b.lazyDependency("sqlite", .{}) orelse return;

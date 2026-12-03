@@ -37,7 +37,17 @@ pub const Space = enum(u8) {
 
 /// The height of a control (a button, a field, a row of a menu): 18, 22, 28 and 32 logical
 /// pixels at scale 1, one line in cells.
-pub const ControlSize = enum(u8) { compact, default, medium, large };
+pub const ControlSize = enum(u8) {
+    compact,
+    default,
+    medium,
+    large,
+
+    pub const xs: ControlSize = .compact;
+    pub const sm: ControlSize = .default;
+    pub const md: ControlSize = .medium;
+    pub const lg: ControlSize = .large;
+};
 
 /// A border: none, a thin line, or the focus ring.
 pub const BorderKind = enum(u8) { none, thin, focus, hairline };

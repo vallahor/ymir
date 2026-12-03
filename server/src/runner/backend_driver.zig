@@ -14,7 +14,7 @@
 //!   emits ONE `Output.approval` to `Runner` and blocks until `answer`/`deny`/`abort`.
 //! - Rate limits & subscription cost: `limit` rejected events and turn errors stop the turn
 //!   with the product text (no retry, no account switch). Usage records subscription cost as
-//!   included (`cost = 0`, `reported >= 1`, `unknown = 0`).
+//!   included (`cost = 0`, `unknown = 0`); `reported` counts the updates that carry tokens.
 
 const BackendDriver = @This();
 
@@ -1049,6 +1049,8 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     self.usage_reports += 1;
                 }
                 // Subscription backend: cost is included ($0 known, never reported as unknown).
+                // A context-only update is no model call: counting it as one hides the tokens
+                // that come later, because the runner reports only a change of the call count.
                 self.stats_snapshot = .{
                     .provider = self.desc.id,
                     .model = self.stats_model_buf.items,
@@ -1064,7 +1066,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     .cache_write = @intCast(s.cache_write),
                     .cost = 0,
                     .estimated = 0,
-                    .reported = @max(self.usage_reports, 1),
+                    .reported = self.usage_reports,
                     .estimates = 0,
                     .unknown = 0,
                 };

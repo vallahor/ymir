@@ -1,4 +1,4 @@
--- The script library. arg[1] is the ymir-server binary (tools/conformance.lua passes it).
+-- The script library. arg[1] is the ymir-server binary (zig build conformance passes it).
 local bin = arg[1]
 print("arg", arg[0])
 

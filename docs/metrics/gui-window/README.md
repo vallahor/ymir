@@ -9,12 +9,14 @@ The GUI uses the normal SDL window renderer with VSync interval 1. No GPU trace 
 Use a short private `TMPDIR`, a private `HOME`, `ZIG_LOCAL_CACHE_DIR` and install prefix; `ZIG`
 stands for the absolute path to the Zig executable. Build with `"$ZIG" build -j1 --prefix "$OUT"`.
 `SERVER="$OUT/bin/ymir-server"` and `GUI="$OUT/bin/ymir"` below must be absolute paths.
-The idle script starts a private host, state directory, socket and project. It requires macOS
-Accessibility permission to resize its test process's window. It never activates a window.
+The idle check (`tools/gui_idle.zig`) runs on the server and app of the same build. It starts a
+private host, state directory, socket and project. It requires macOS Accessibility permission to
+resize its test process's window. It never activates a window. STDERR_FILE must be new and
+outside any Git repository.
 
 ```
-"$SERVER" script tools/gui_idle.lua "$SERVER" "$GUI" 5 "$TMPDIR/five-seconds.log"
-"$SERVER" script tools/gui_idle.lua "$SERVER" "$GUI" 60 "$TMPDIR/minute.log"
+"$ZIG" build gui_idle -Dgui -- 5 "$TMPDIR/five-seconds.log"
+"$ZIG" build gui_idle -Dgui -- 60 "$TMPDIR/minute.log"
 "$GUI" --size 960x540 --frames 1 --metrics --fixture ui/gui/testdata/app_fixture.json
 ```
 
@@ -73,7 +75,7 @@ The production gallery loop started 19 background frames with a minimum gap of 3
 stayed hidden for 248 ms, drained an expose, and built and presented **zero** hidden frames.
 The first rebuild started 2 ms after the show request. The loop did not force a frame count.
 `frame_delay` gates both the gallery and host app loops; the probe exercised the gallery loop,
-not a host stream. Reproduce with `gui_pacing_probe -Dgui -j1` and `tools/gui_pacing_probe.lua`.
+not a host stream. Reproduce with `zig build gui_pacing_probe -Dgui -j1` (it runs `tools/gui_pacing_probe.zig`).
 
 The frame gate does not create work: an idle background window still blocks. It delays an
 already-due frame until at least 33 ms after the last present. A hidden or minimized window
@@ -162,8 +164,8 @@ Reproduce the [software counters](scroll-warm-software.txt) with
 size and all 31 mixed-sequence frames also match full paint. When only a tile outside a
 uniform scrolling viewport changed, the renderer made **zero** scratch saves and restores.
 
-For the [real-window counters and hashes](scroll-warm-window.txt), build `gui_scroll_probe`
-with `-Dgui -j1 -p OUTPUT` and follow `tools/gui_scroll_probe.lua` on macOS. The run used
+For the [real-window counters and hashes](scroll-warm-window.txt), run `zig build gui_scroll_probe`
+with `-Dgui -j1` on macOS; it runs `tools/gui_scroll_probe.zig` on the probe. The run used
 `a88718d`, the same renderer and probe as `f292a1c`. An earlier run on an occluded window
 returned identical captures and failed. The passing probe orders only its own window forward,
 without activating it, pumps Cocoa, checks visibility, and captures only that window ID.

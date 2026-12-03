@@ -15598,6 +15598,135 @@ test "runner process: worker starts with antigravity + effort and live-switches 
     try testing.expectEqualStrings("xhigh", claude_driver.config.thinking_level);
 }
 
+// reference: src/worker_host/actor.odin:266 (any runner line is heard: heard_ms = now)
+// reference: src/worker_host/actor.odin:410 (message_end usage adds input, cache and output)
+// The ACP mapping has no reference: the reference has no ACP worker backend.
+test "runner process: an acp worker turn sends its tool and its usage to the host" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var fake_clock: @import("../clock.zig").FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    const session_module = @import("../backend/root.zig").session;
+    const ChildStub = struct {
+        fn start_fn(
+            _: *anyopaque,
+            _: session_module.ChildStartOptions,
+        ) session_module.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+    var stub_ctx: u8 = 0;
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .test_child_ops = .{
+            .ctx = &stub_ctx,
+            .start_fn = ChildStub.start_fn,
+            .write_line_fn = ChildStub.write_fn,
+            .stop_fn = ChildStub.stop_fn,
+        },
+    });
+    defer agy_driver.deinit();
+    try agy_driver.open();
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    );
+    try agy_driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":" ++
+        "\"agy-live\",\"models\":{\"currentModelId\":\"gemini-4-neon\"}}}");
+
+    // In worker mode the runner's own output is dropped: only the worker lines reach the host.
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "yw_agy_live",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .worker = true,
+        .worker_model = "antigravity/gemini-4-neon",
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    var wire_out: std.Io.Writer.Allocating = .init(gpa);
+    defer wire_out.deinit();
+    var sent: u32 = 0;
+    var tool_snapshot: ToolSnapshot = .{};
+    // One pass of drive_worker_turn after each backend line, without the loop wait.
+    const Pump = struct {
+        fn pass(r: *Runner, s: *u32, snapshot: *ToolSnapshot, out: *std.Io.Writer) !void {
+            r.agent_woke();
+            var steps: u32 = 0;
+            while (steps < 32 and r.wants_step()) : (steps += 1) try r.step();
+            try send_calls(r, s, out);
+            if (r.busy()) try snapshot.send(r, out);
+        }
+    };
+    try start_worker_turn(gpa, &runner, "yw_agy_live", "probe codemode");
+    // The worker model sets the session model first (id 3); the prompt is id 4.
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":3,"result":{}}
+    );
+
+    // Lines from server/src/backend/testdata/antigravity/session.jsonl:9-17 (session id cut).
+    const head = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+        "\"sessionId\":\"agy-live\",\"update\":{";
+    try agy_driver.feed_line(head ++
+        "\"sessionUpdate\":\"usage_update\",\"used\":6024,\"size\":1048576}}}");
+    try Pump.pass(&runner, &sent, &tool_snapshot, &wire_out.writer);
+    try agy_driver.feed_line(head ++ "\"sessionUpdate\":\"tool_call\"," ++
+        "\"toolCallId\":\"call_1\",\"name\":\"mcp_ymir_codemode\"," ++
+        "\"args\":{\"code\":\"return 1\"},\"status\":\"in_progress\",\"kind\":\"other\"}}}");
+    try Pump.pass(&runner, &sent, &tool_snapshot, &wire_out.writer);
+    // The host sees the running tool: an activity that keeps the run heard.
+    const running = worker_wire.last_tool(arena, wire_out.written()) orelse
+        return error.MissingTool;
+    try testing.expectEqualStrings("codemode", running.name);
+
+    try agy_driver.feed_line(head ++ "\"sessionUpdate\":\"tool_call_update\"," ++
+        "\"toolCallId\":\"call_1\",\"status\":\"completed\",\"rawOutput\":\"probe_ok\"}}}");
+    try agy_driver.feed_line(head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+        "\"content\":{\"type\":\"text\",\"text\":\"OK\"}}}}");
+    try agy_driver.feed_line(head ++
+        "\"sessionUpdate\":\"usage_update\",\"used\":6119,\"size\":1048576}}}");
+    try agy_driver.feed_line("{\"jsonrpc\":\"2.0\",\"result\":{\"stopReason\":\"end_turn\"," ++
+        "\"usage\":{\"inputTokens\":8168,\"outputTokens\":91,\"cachedReadTokens\":3884," ++
+        "\"cachedWriteTokens\":0,\"thoughtTokens\":54,\"totalTokens\":12143}},\"id\":4}");
+    var passes: u32 = 0;
+    while (passes < 32 and runner.busy()) : (passes += 1) {
+        try Pump.pass(&runner, &sent, &tool_snapshot, &wire_out.writer);
+    }
+    try testing.expect(!runner.busy());
+    try runner.report_calls();
+    try send_calls(&runner, &sent, &wire_out.writer);
+
+    // The run row sums the usage lines: the turn's tokens reach it, as one model call.
+    var total: worker_run_module.Usage = .{};
+    var lines = std.mem.tokenizeScalar(u8, wire_out.written(), '\n');
+    while (lines.next()) |line| {
+        if (worker_wire.parse_usage(line)) |reported| total.add(reported);
+    }
+    try testing.expectEqual(8168, total.input);
+    try testing.expectEqual(91, total.output);
+    try testing.expectEqual(3884, total.cache_read);
+    try testing.expectEqual(0, total.cache_write);
+    try testing.expectEqual(1, total.calls);
+}
+
 // no reference test: the reference's Claude Code route (src/agent/claude.odin:471 at a0301b53d)
 // runs Claude's own tools with no MCP bridge and no system text; the bridge is Zig only.
 test "runner process: a bridged backend gets the native codemode description and system text" {
