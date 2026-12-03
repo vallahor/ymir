@@ -493,7 +493,7 @@ pub const Panel = struct {
                 ctx.refresh(@src());
             }
             const look = state_badge(run.state);
-            try ymui.badge(ctx, @src(), look.label, .{
+            try ymui.Badge.draw(ctx, @src(), look.label, .{
                 .key = .{ .number = idx },
                 .tone = look.tone,
             });
@@ -538,10 +538,10 @@ pub const Panel = struct {
             .wrap = .none,
         });
         const badge = state_badge(detail.state);
-        try ymui.badge(ctx, @src(), badge.label, .{ .tag = "net_state_badge", .tone = badge.tone });
+        try ymui.Badge.draw(ctx, @src(), badge.label, .{ .tag = "net_state_badge", .tone = badge.tone });
         if (panel.state.last_progress) |progress| {
             const p_badge = progress_badge(progress);
-            try ymui.badge(ctx, @src(), p_badge.label, .{
+            try ymui.Badge.draw(ctx, @src(), p_badge.label, .{
                 .tag = "net_progress_badge",
                 .tone = p_badge.tone,
             });
@@ -785,7 +785,7 @@ pub const Panel = struct {
             defer ymui.row_end(ctx);
 
             const kind_look = event_badge(entry.kind);
-            try ymui.badge(ctx, @src(), kind_look.label, .{
+            try ymui.Badge.draw(ctx, @src(), kind_look.label, .{
                 .key = .{ .number = idx },
                 .tone = kind_look.tone,
             });
@@ -981,7 +981,7 @@ fn draw_place_card(
         .accent
     else
         .neutral;
-    try ymui.badge(ctx, @src(), count_text, .{ .tone = tone });
+    try ymui.Badge.draw(ctx, @src(), count_text, .{ .tone = tone });
     if (note.len > 0) {
         _ = try ymui.label(ctx, @src(), note, .{ .role = .small, .color = .muted });
     }
@@ -1039,7 +1039,7 @@ fn draw_transitions(
         });
         _ = try ymui.label(ctx, @src(), tr.name, .{ .role = .bold, .wrap = .none });
         const h_look = handler_badge(tr.handler);
-        try ymui.badge(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
+        try ymui.Badge.draw(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
         var open_for_tr: u32 = 0;
         for (open_ops) |op| {
             if (std.mem.eql(u8, op.transition, tr.name)) open_for_tr += 1;
@@ -1047,7 +1047,7 @@ fn draw_transitions(
         if (open_for_tr > 0) {
             var open_buf: [32]u8 = undefined;
             const open_txt = std.mem.print(&open_buf, "{d} open", .{open_for_tr}) catch "open";
-            try ymui.badge(ctx, @src(), open_txt, .{ .tone = .warning });
+            try ymui.Badge.draw(ctx, @src(), open_txt, .{ .tone = .warning });
         }
         ymui.row_end(ctx);
 
@@ -1084,7 +1084,7 @@ fn draw_open_ops(ctx: *Context, ops: []const nets.OpenOp) Error!void {
         _ = try ymui.label(ctx, @src(), op.id, .{ .role = .mono, .color = .strong, .wrap = .none });
         _ = try ymui.label(ctx, @src(), op.transition, .{ .role = .bold, .wrap = .none });
         const h_look = handler_badge(op.handler);
-        try ymui.badge(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
+        try ymui.Badge.draw(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
         ymui.row_end(ctx);
 
         if (op.args.len > 0) {
@@ -1131,9 +1131,9 @@ fn draw_replay_card(ctx: *Context, snap: nets.ReplaySnapshot) Error!void {
     ) catch "";
     _ = try ymui.label(ctx, @src(), head, .{ .role = .bold, .wrap = .none });
     const s_look = state_badge(snap.state);
-    try ymui.badge(ctx, @src(), s_look.label, .{ .tone = s_look.tone });
+    try ymui.Badge.draw(ctx, @src(), s_look.label, .{ .tone = s_look.tone });
     const k_look = event_badge(snap.kind);
-    try ymui.badge(ctx, @src(), k_look.label, .{ .tone = k_look.tone });
+    try ymui.Badge.draw(ctx, @src(), k_look.label, .{ .tone = k_look.tone });
     ymui.row_end(ctx);
 
     for (snap.places, 0..) |place, idx| {
@@ -1178,7 +1178,7 @@ fn draw_refusals(ctx: *Context, refusals: []const nets.Refusal) Error!void {
         defer ymui.row_end(ctx);
 
         const look = refusal_badge(refusal.kind);
-        try ymui.badge(ctx, @src(), look.label, .{ .tone = look.tone });
+        try ymui.Badge.draw(ctx, @src(), look.label, .{ .tone = look.tone });
         var loc_buf: [32]u8 = undefined;
         const loc = if (refusal.line > 0)
             std.mem.print(&loc_buf, "line {d}", .{refusal.line}) catch "line ?"

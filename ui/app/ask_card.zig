@@ -1606,7 +1606,7 @@ pub const AskCard = struct {
         });
         if (position < DIGITS.len or q.kind == .rank) {
             const place = if (position < DIGITS.len) DIGITS[position..][0..1] else "·";
-            try ymui.kbd(ctx, @src(), place, .{ .key = row_key });
+            try ymui.Kbd.draw(ctx, @src(), place, .{ .key = row_key });
         }
         const opt_layout = measure_option_row(ctx, option, text_w, scale, cells);
         const color: ymui.command.ColorToken = if (on or hot) .strong else .text;
@@ -1658,7 +1658,7 @@ pub const AskCard = struct {
             try draw_chip(ctx, chip, key, chip_max, sources);
         }
         if (option.recommended) {
-            try ymui.badge(ctx, @src(), TEXT_RECOMMENDED, .{
+            try ymui.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
                 .key = row_key,
                 .tag = "ask_recommended",
                 .tone = .accent,
@@ -1754,7 +1754,7 @@ pub const AskCard = struct {
             .gap = .sm,
             .align_y = .start,
         });
-        if (count < DIGITS.len) try ymui.kbd(ctx, @src(), DIGITS[count..][0..1], .{});
+        if (count < DIGITS.len) try ymui.Kbd.draw(ctx, @src(), DIGITS[count..][0..1], .{});
         const measured_lines = field_lines(ctx, draft.text(), text_w);
         const lines: u16 = if (measured_lines > 1)
             @min(OTHER_LINES_MAX, measured_lines + 1)

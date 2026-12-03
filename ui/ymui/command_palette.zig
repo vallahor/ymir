@@ -7,7 +7,7 @@ const input = @import("text_input.zig");
 const lists = @import("list.zig");
 const element = @import("element.zig");
 const event = @import("event.zig");
-const badge = @import("badge.zig");
+const Kbd = @import("kit/kbd.zig");
 const Button = @import("kit/button.zig");
 const id_file = @import("id.zig");
 const Context = context.Context;
@@ -379,7 +379,7 @@ fn draw_command(ctx: *Context, entry: Command, slot: lists.RowSlot) Error!void {
             .wrap = .none,
         });
     }
-    if (entry.shortcut.len > 0) try badge.kbd(ctx, @src(), entry.shortcut, .{});
+    if (entry.shortcut.len > 0) try Kbd.draw(ctx, @src(), entry.shortcut, .{});
 }
 
 test {

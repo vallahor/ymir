@@ -7,6 +7,7 @@ const component = @import("component.zig");
 const IconButton = @import("kit/icon_button.zig");
 const progress = @import("progress.zig");
 const badge = @import("badge.zig");
+const Badge = @import("kit/badge.zig");
 const image = @import("image.zig");
 const Key = @import("id.zig").Key;
 const Space = @import("metrics.zig").Space;
@@ -341,7 +342,7 @@ fn details(
     });
     switch (options.state) {
         .done, .uploading => {},
-        .pending => try badge.badge(ctx, @src(), "Pending", .{ .disabled = options.disabled }),
+        .pending => try Badge.draw(ctx, @src(), "Pending", .{ .disabled = options.disabled }),
         .failed => if (!failed_card(options)) try failed_badge(ctx, options),
     }
 }
@@ -357,7 +358,7 @@ fn failed_status(ctx: *context.Context, options: AttachmentOptions) context.Erro
 }
 
 fn failed_badge(ctx: *context.Context, options: AttachmentOptions) context.Error!void {
-    try badge.badge(ctx, @src(), "Failed", .{
+    try Badge.draw(ctx, @src(), "Failed", .{
         .tag = "attachment_failed",
         .tone = .danger,
         .disabled = options.disabled,
