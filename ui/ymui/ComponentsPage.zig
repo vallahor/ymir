@@ -38,6 +38,7 @@ const Spinner = components.Spinner;
 const Toggle = components.Toggle;
 const RaisedCard = components.RaisedCard;
 const CenterRow = components.CenterRow;
+const ButtonBar = components.ButtonBar;
 const Chevron = components.Chevron;
 const Rule = components.Rule;
 const KeyHint = components.KeyHint;
@@ -196,7 +197,9 @@ fn section_kit(window: *Window) Element {
     const ctx = window.context();
     const card = RaisedCard.new().tag("comp_kit_card").child(CenterRow.new()
         .child(Label.small("RaisedCard, CenterRow:").text_color(.muted))
-        .child(FoldSummary.new(.accent, 2)));
+        .child(FoldSummary.new(.accent, 2))
+        .child(ButtonBar.new().tag("comp_kit_bar").child(Label.small("ButtonBar:"))
+        .child(Label.small("Start chat")).child(Label.small("Start worktree"))));
     const head_id = ctx.make_id(@src(), .none) catch return .none;
     const hot_id = ctx.make_id(@src(), .none) catch return .none;
     const picked_id = ctx.make_id(@src(), .none) catch return .none;

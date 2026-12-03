@@ -20,6 +20,7 @@ const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
 const RaisedCard = components.RaisedCard;
 const CenterRow = components.CenterRow;
+const ButtonBar = components.ButtonBar;
 const Chevron = components.Chevron;
 const Rule = components.Rule;
 const KeyHint = components.KeyHint;
@@ -304,6 +305,36 @@ test "kit: CenterRow fills the width, centers its items and keeps them xs apart"
     try expect_equal(name.x + name.width + gap, tall.x);
     try expect(name.height < tall.height);
     try expect_equal(name.y + name.height / 2, tall.y + tall.height / 2);
+}
+
+const BarView = struct {
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+        return div().w(.{ .fixed = 300 }).h(.{ .fixed = 60 }).tag("parent")
+            .child(ButtonBar.new().tag("bar").child(elements.text("Start"))
+            .child(elements.text("Tall").text_role(.h2)));
+    }
+};
+
+// no reference test: git grep a0301b53d -- src/ has no element ButtonBar; the start view's
+// model and access chips and its Start chat / Start worktree pair sit in the middle, sm apart.
+test "kit: ButtonBar fills the width and keeps its items sm apart in its middle" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: BarView = .{};
+    const root: elements.Root(BarView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const bar = try box_of(ctx, "bar");
+    try expect_equal(try width_of(ctx, "parent"), bar.width);
+    const start = try text_box(&t, "\"Start\"");
+    const tall = try text_box(&t, "\"Tall\"");
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    try expect_equal(start.x + start.width + gap, tall.x);
+    try expect_equal(start.x - bar.x, bar.x + bar.width - (tall.x + tall.width));
+    try expect_equal(start.y + start.height / 2, tall.y + tall.height / 2);
 }
 
 /// Chevrons and rules in begin/end code and as elements, as the timeline and the plan draw them.

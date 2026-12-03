@@ -38,6 +38,7 @@ Counts and lines come from `grep` on the merged base (d227c4ee). Test files are 
 | `OptionRow` | An answer choice: key hint, label and description on one line or stacked, `.selection` fill when picked or keyed, `.hover` under the pointer, strong label when picked or hot; a div that `Tree.begin` keeps open for the caller's chips and badge | ask_card.zig `draw_option` | none |
 | `ShimmerLabel` | A one-line muted caption with a light band that sweeps across it; null band: a still caption | timeline_view.zig tool row (live verb, plan summary; was `shimmer_label`) | `shimmer.shimmer_text` (begin/end, its own clock) |
 | `MenuRow` | A row of a context or action menu | sidebar.zig:2825, 2859, 2869, 3389-3435; diff_view.zig:1510-1573; files_view.zig:385, 662-667; skills_menu.zig:406, 520, 682; plan_view.zig:1277; ctx_menu.zig:648 | `component.list_item`, `component.menu_item` |
+| `ButtonBar` | A full-width row of buttons, sm apart, in its middle on both axes | start_view.zig `draw` (model and access chips; Start chat and Start worktree) | none (`row_begin` with centre alignment) |
 | `EmptyState` | A centred line or two when a list has nothing | ask.zig:214; diff_view.zig:942, 1592; plan_view.zig:31, 1152; tool_row.zig:555, 573; jj_panel.zig:48; pull_requests_view.zig:448; toasts.zig:676 | `empty_state.zig` (one caller) |
 
 Order of work (most call sites in the lane's files first): `Gap`, `IconTile`, `IconAction`,

@@ -242,6 +242,7 @@ pub const Collapsible = @import("kit/collapsible.zig");
 pub const Tabs = @import("kit/tabs.zig");
 pub const RaisedCard = @import("kit/raised_card.zig");
 pub const CenterRow = @import("kit/center_row.zig");
+pub const ButtonBar = @import("kit/button_bar.zig");
 pub const Chevron = @import("kit/chevron.zig");
 pub const Rule = @import("kit/rule.zig");
 pub const KeyHint = @import("kit/key_hint.zig");
