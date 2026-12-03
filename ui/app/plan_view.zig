@@ -1084,25 +1084,17 @@ pub fn draw(
 ) DrawError!DrawAction {
     try view.request_read(gpa, cwd, false);
 
-    const root = try ymui.column_begin(ctx, @src(), .{
-        .tag = "plan_view",
-        .width = .grow,
-        .height = .grow,
-        .clip_x = true,
-        .clip_y = true,
-    });
-    defer ymui.column_end(ctx);
+    const root = try ctx.make_id(@src(), .none);
+    var tree = elements.open(ctx);
+    const root_box = try tree.begin_free(ctx, div().flex_col().with_id(root).tag("plan_view")
+        .w(.grow).h(.grow).overflow_hidden());
+    defer root_box.end(ctx);
 
     const plan = view.cached(view.shown) orelse {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "plan_empty",
-            .width = .grow,
-            .height = .grow,
-            .align_x = .center,
-            .align_y = .center,
-            .padding = .lg,
-        });
-        defer ymui.column_end(ctx);
+        var empty_tree = elements.open(ctx);
+        const empty = try empty_tree.begin_free(ctx, div().flex_col().tag("plan_empty")
+            .w(.grow).h(.grow).items_center().justify_center().p(.lg));
+        defer empty.end(ctx);
         _ = try ymui.components.EmptyState.new(TEXT_NONE)
             .icon(.list_todo)
             .description(TEXT_NONE_BODY)
@@ -1120,33 +1112,15 @@ pub fn draw(
     const copy_w = ctx.text_size(.ui, TEXT_COPY).width + 44;
     const export_w = ctx.text_size(.ui, TEXT_EXPORT).width + 44;
     const title_w = @max(40, width - 2 * pad_x - 2 * gap_x - copy_w - export_w);
-    const header_id = try ymui.row_begin(ctx, @src(), .{
-        .tag = "plan_header",
-        .width = .grow,
-        .padding = .md,
-        .gap = .sm,
-        .align_y = .center,
-    });
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .{ .fixed = title_w },
-        .gap = .xs,
-        .clip_x = true,
-    });
-    const header_title = try gpa.print("P{d} · {s}", .{ plan.id, plan.title });
-    defer gpa.free(header_title);
-    _ = try ymui.label(ctx, @src(), header_title, .{
-        .role = .h3,
-        .color = .strong,
-        .wrap = .none,
-    });
-    const header_meta = try gpa.print("{s} · {s}", .{ plan_state_text(plan.state), prog });
-    defer gpa.free(header_meta);
-    _ = try ymui.label(ctx, @src(), header_meta, .{
-        .role = .small,
-        .color = .faint_text,
-        .wrap = .none,
-    });
-    ymui.column_end(ctx);
+    const header_id = try ctx.make_id(@src(), .none);
+    var header_tree = elements.open(ctx);
+    const title = div().flex_col().w(.{ .fixed = title_w }).gap(.xs).overflow_x_hidden()
+        .child(elements.fmt_text("P{d} · {s}", .{ plan.id, plan.title }).text_role(.h3)
+            .text_color(.strong).whitespace_nowrap())
+        .child(elements.fmt_text("{s} · {s}", .{ plan_state_text(plan.state), prog })
+        .text_role(.small).text_color(.faint_text).whitespace_nowrap());
+    const header = try header_tree.begin_free(ctx, div().with_id(header_id).tag("plan_header")
+        .w(.grow).p(.md).gap(.sm).items_center().child(title));
 
     if (try ymui.buttons.button(ctx, @src(), TEXT_COPY, .{
         .tag = "plan_copy",
@@ -1166,10 +1140,10 @@ pub fn draw(
         view.export_pending = plan.id;
         action = .export_requested;
     }
-    ymui.row_end(ctx);
+    header.end(ctx);
 
     // Hairline border under header bar.
-    try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
+    try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
 
     const content_h = estimate_body_height(ctx, plan, view.others.items.len);
     const pane_w = @max(1, width);
@@ -1185,34 +1159,25 @@ pub fn draw(
     });
     defer ymui.scroll_area.scroll_area_end(ctx);
 
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .padding = .md,
-        .gap = .md,
-    });
-    defer ymui.column_end(ctx);
-
-    _ = try ymui.label(ctx, @src(), prog, .{ .role = .small, .color = .text, .wrap = .words });
     const guidance = try progress_guidance(gpa, plan, 0, "");
     defer gpa.free(guidance);
-    _ = try ymui.label(ctx, @src(), guidance, .{ .role = .small, .color = .muted, .wrap = .words });
+    var body_tree = elements.open(ctx);
+    const body = div().flex_col().w(.grow).p(.md).gap(.md)
+        .child(elements.text(prog).text_role(.small))
+        .child(elements.text(guidance).text_role(.small).text_color(.muted));
     if (plan.summary.len > 0) {
-        _ = try ymui.label(ctx, @src(), plan.summary, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .words,
-        });
+        _ = body.child(elements.text(plan.summary).text_role(.small).text_color(.muted));
     }
+    const column = try body_tree.begin_free(ctx, body);
+    defer column.end(ctx);
 
     try draw_steps(gpa, ctx, plan, 0, false);
 
     if (view.others.items.len > 0) {
-        _ = try ymui.label(ctx, @src(), TEXT_OTHERS, .{
-            .tag = "plan_others",
-            .role = .small,
-            .color = .faint_text,
-            .wrap = .none,
-        });
+        var others_tree = elements.open(ctx);
+        defer others_tree.close();
+        try others_tree.lower(ctx, elements.text(TEXT_OTHERS).tag("plan_others")
+            .text_role(.small).text_color(.faint_text).whitespace_nowrap());
         for (view.others.items) |other_id| {
             const other = view.cached(other_id) orelse continue;
             var tag_buf: [32]u8 = undefined;
