@@ -225,6 +225,13 @@ fn soft_end(
         const next = grapheme_after(ctx, role, text, at, end);
         if (ctx.text_size(role, text[start..next]).width > width) {
             if (at == start) return next;
+            // The spaces after the last glyph that fits stay on its line; the next line
+            // starts at the next word (reference: src/ui/widgets.odin:107-109, next_line).
+            if (text[at] == ' ' or text[at] == '\t') {
+                var after = next;
+                while (after < end and (text[after] == ' ' or text[after] == '\t')) after += 1;
+                return after;
+            }
             return if (word > start) word else at;
         }
         if (text[at] == ' ' or text[at] == '\t') word = next;

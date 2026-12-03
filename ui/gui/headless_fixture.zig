@@ -1,6 +1,6 @@
 //! The fixture of a headless script (`--fixture FILE`): the host's state the script starts from,
 //! as the wire lines a host sends, one message per line. A builder writes the file
-//! (`tools/headless_fixture.lua`). Each line is an event or a server request of the shared
+//! (`tools/gate/headless_fixture.zig`). Each line is an event or a server request of the shared
 //! schema, decoded with the client's decoder; the runner keeps it for its session, which the
 //! sidebar lists and whose timeline replays the lines when it opens. A reply, a message this
 //! client does not know and a line of no session are errors at load: no line is dropped.

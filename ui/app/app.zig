@@ -5006,6 +5006,11 @@ pub const App = struct {
         const pending = &app.pending;
         const images = &app.composer.images;
         const preview = &app.composer.image_preview;
+        const thumbs: queue_file.Thumbs = .{
+            .gpa = app.gpa,
+            .pipeline = &app.images,
+            .images_folded = app.client_settings.images_folded,
+        };
         const has_queue_block = steer_lines > 0 or (local != null and (queue_lines > 0 or recover_lines > 0));
         if (pixels and has_queue_block) {
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
@@ -5022,6 +5027,7 @@ pub const App = struct {
             .none,
             images,
             preview,
+            thumbs,
         );
         if (steer) |action| app.ask(.{ .queue_action = action });
         if (local) |q| {
@@ -5040,6 +5046,7 @@ pub const App = struct {
                 editing,
                 images,
                 preview,
+                thumbs,
             );
             if (action) |picked| {
                 if (picked.kind == .cancel_edit) {
