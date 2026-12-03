@@ -465,9 +465,9 @@ test "nets engine: recovery settles bash as interrupted and gives a worker to it
     try testing.expectEqual(1, run.ops.items.len);
 }
 
-// reference: docs/nets.md:592 (`stop` cancels the open operations, it ends a worker run)
-// reference: docs/nets.md:593 (and settles each with `outcome = "interrupted"`)
-// reference: docs/nets.md:459 (`cancelled` when the run ended without `done{}`)
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
+// spec: docs/nets.md:592-593 (`stop` settles each open operation as interrupted)
+// spec: docs/nets.md:459 (`cancelled` when the run ended without `done{}`)
 test "nets engine: stop settles each open operation as interrupted" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

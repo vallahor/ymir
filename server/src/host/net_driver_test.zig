@@ -737,9 +737,9 @@ test "net_driver: dispatches runner-scoped bash op once per seq to drive_runner 
     try testing.expectEqual(@as(u32, 1), drives.count);
 }
 
-// reference: docs/nets.md:523 (a `worker` operation is driven on the runner loop between turns)
-// reference: docs/nets.md:498 (the run, not the model, owns its state)
-// reference: docs/nets/examples/review-fan-out-fan-in.md:24 (a worker transition after a lua one)
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
+// spec: docs/nets.md:523 (worker ops run on the runner loop), docs/nets.md:498 (the run owns it)
+// spec: docs/nets/examples/review-fan-out-fan-in.md:24 (a worker transition after a lua one)
 test "net_driver: dispatches an unstarted worker op to its runner, not a running one" {
     const gpa = testing.allocator;
     var test_db = try TestDb.init();

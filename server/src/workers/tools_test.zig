@@ -253,8 +253,9 @@ test "workers tools: a start with a request id starts once and returns the first
     try testing.expectEqual(2, rig.scheduler.actor.entries.items.len);
 }
 
-// reference: docs/nets.md:457 (a `worker` handler takes `task` and the optional `model` only)
-// reference: docs/nets/examples/lane-gate-merge.md:32 (`work.run` returns `{task = ...}`)
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
+// spec: docs/nets.md:457 (a `worker` handler takes `task` and the optional `model` only)
+// spec: docs/nets/examples/lane-gate-merge.md:32 (`work.run` returns `{task = ...}`)
 test "workers tools: a net worker handler starts a run with only task and model" {
     var rig: Rig = undefined;
     try rig.init();
@@ -277,7 +278,8 @@ test "workers tools: a net worker handler starts a run with only task and model"
     try testing.expectEqualStrings(id, rig.scheduler.actor.get(0).id);
 }
 
-// reference: docs/nets.md:592 (`stop` cancels the open operations: it ends a worker run)
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
+// spec: docs/nets.md:592 (`stop` cancels the open operations: it ends a worker run)
 test "workers tools: a net stop ends the worker run of an open worker operation" {
     var rig: Rig = undefined;
     try rig.init();
