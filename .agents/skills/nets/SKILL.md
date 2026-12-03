@@ -76,7 +76,8 @@ Always compare typed `res` fields in guards instead of parsing text:
 Handler arguments:
 - `bash`: `{cmd, cwd?, timeout?}` (`timeout` 1..3600s, default 600)
 - `check`: `{paths?}` (list of paths; omit for changed files)
-- `worker`: `{task, model?}`
+- `worker`: `{task, model?, scout?, scout_skip?}`; `scout` is a list of scout recipes as
+  `start{scout=...}` takes them; with neither, the handler gives its own `scout_skip`
 - `msg`: `{text, to?}` (`res`: `{id, state}`)
 - `ask_user`: `{question, choices?}` (`res`: `{answer}`)
 - `wait`: `{runs}` (`res`: `{ended}`)

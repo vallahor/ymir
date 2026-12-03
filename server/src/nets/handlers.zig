@@ -132,6 +132,10 @@ pub const WorkerArgs = struct {
     task: []const u8,
     /// "": the model of the owner session.
     model: []const u8 = "",
+    /// The JSON text of the scout recipes, as start{scout=...} takes them; "": none given.
+    scout: []const u8 = "",
+    /// The reason to skip the scout; "": none given.
+    scout_skip: []const u8 = "",
 };
 
 pub const MsgArgs = struct {
@@ -177,6 +181,8 @@ pub const ArgsRefusal = union(enum) {
         paths,
         task,
         model,
+        scout,
+        scout_skip,
         text,
         to,
         question,
@@ -203,6 +209,8 @@ pub const ArgsRefusal = union(enum) {
                 .paths => "paths must be a list of strings",
                 .task => "task must be a non-empty string",
                 .model => "model must be a string",
+                .scout => "scout must be a list of scout recipes",
+                .scout_skip => "scout_skip must be a string",
                 .text => "text must be a non-empty string",
                 .to => "to must be a string",
                 .question => "question must be a non-empty string",
@@ -277,7 +285,7 @@ pub const Result = union(enum) {
 
 const BashKey = enum { cmd, cwd, timeout };
 const CheckKey = enum { paths };
-const WorkerKey = enum { task, model };
+const WorkerKey = enum { task, model, scout, scout_skip };
 const MsgKey = enum { text, to };
 const AskKey = enum { question, choices };
 const WaitKey = enum { runs };
@@ -343,17 +351,27 @@ fn parse_check_args(fields: []const blocks.Field) ParsedArgs {
 fn parse_worker_args(fields: []const blocks.Field) ParsedArgs {
     var task: ?[]const u8 = null;
     var model: []const u8 = "";
+    var scout: []const u8 = "";
+    var scout_skip: []const u8 = "";
     for (fields) |field| {
         const key = std.meta.stringToEnum(WorkerKey, field.key) orelse
             return .{ .refused = .{ .unknown = field.key } };
         switch (key) {
             .task => task = field.string orelse return .{ .refused = .{ .bad_value = .task } },
             .model => model = field.string orelse return .{ .refused = .{ .bad_value = .model } },
+            .scout => scout = field.json orelse return .{ .refused = .{ .bad_value = .scout } },
+            .scout_skip => scout_skip = field.string orelse
+                return .{ .refused = .{ .bad_value = .scout_skip } },
         }
     }
     const given_task = task orelse return .{ .refused = .{ .bad_value = .task } };
     if (given_task.len == 0) return .{ .refused = .{ .bad_value = .task } };
-    return .{ .args = .{ .worker = .{ .task = given_task, .model = model } } };
+    return .{ .args = .{ .worker = .{
+        .task = given_task,
+        .model = model,
+        .scout = scout,
+        .scout_skip = scout_skip,
+    } } };
 }
 
 fn parse_msg_args(fields: []const blocks.Field) ParsedArgs {
@@ -584,16 +602,29 @@ pub fn worker_start(
     op: []const u8,
 ) Allocator.Error!Record {
     assert(args.task.len > 0);
-    // A net worker takes only `task` and `model` (docs/nets.md, handlers). The start route needs
-    // a scout recipe or a reason to skip it, so the handler gives its own reason.
+    // The start route needs a scout recipe or a reason to skip it. A net gives its own, which
+    // start checks; with neither, the handler gives its own reason (docs/nets.md, handlers).
+    const scout: ?std.json.Value = if (args.scout.len == 0) null else std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args.scout,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .outcome = .refused, .tail = "scout must be a list of scout recipes" },
+    };
+    const scout_skip: ?[]const u8 = if (args.scout_skip.len > 0)
+        args.scout_skip
+    else if (scout == null)
+        try arena.print("started by the net operation {s}; the task is the brief", .{op})
+    else
+        null;
     const call_args = try std.json.Stringify.valueAlloc(arena, .{
         .task = args.task,
         .model = args.model,
-        .scout_skip = try arena.print(
-            "started by the net operation {s}; the task is the brief",
-            .{op},
-        ),
-    }, .{});
+        .scout = scout,
+        .scout_skip = scout_skip,
+    }, .{ .emit_null_optional_fields = false });
     var nested: Nested = undefined;
     nested.init(policy, op);
     switch (try admit(arena, &nested, "start", call_args)) {

@@ -439,7 +439,7 @@ The git fields are `branch`, `tip` and `dirty`.
 |---|---|---|
 | `bash` | `cmd`, `cwd`, `timeout` | `outcome`, `exit`, `kind`, counts, git fields, `ms`, `tail` |
 | `check` | `paths` | `outcome`, `kind`, `failed`, git fields, `ms`, `tail` |
-| `worker` | `task`, `model` | `outcome`, `run`, `status`, `worktree`, git fields, `ms`, `tail` |
+| `worker` | `task`, `model`, `scout`, `scout_skip` | `outcome`, `run`, `status`, `worktree`, git fields, `ms`, `tail` |
 | `msg` | `text`, `to` | `id`, `state` |
 | `ask_user` | `question`, `choices` | `answer` |
 | `wait` | `runs` | `ended` |
@@ -454,8 +454,10 @@ The git fields are `branch`, `tip` and `dirty`.
 - `check`: runs the check tool on `paths` (a list; the default is the changed files). `outcome` is
   `ok` when the check passed; `kind` is `diagnostics` and `failed` is the number of diagnostics;
   `tail` is the first 4096 bytes of the report. With nothing to check, `kind` is `none`.
-- `worker`: starts a worker run with `task` (needed) and the optional `model`, and waits for its
-  end. `status` is the `done{}`
+- `worker`: starts a worker run with `task` (needed), the optional `model`, and the optional
+  `scout` (a list of scout recipes, as `start{scout=...}` takes them) or `scout_skip` (a reason),
+  and waits for its end. `start` checks `scout` and `scout_skip` and refuses both together; with
+  neither, the handler gives its own `scout_skip`. `status` is the `done{}`
   status (`pass`, `issues`, `blocked`), or `failed` or `cancelled` when the run ended without it.
   `outcome` is `ok` only for `pass`; `tail` is the run's summary; the git fields are those of the
   run's checkout.

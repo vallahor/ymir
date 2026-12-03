@@ -278,6 +278,38 @@ test "workers tools: a net worker handler starts a run with only task and model"
     try testing.expectEqualStrings(id, rig.scheduler.actor.get(0).id);
 }
 
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
+// spec: docs/nets.md:457
+test "workers tools: a net worker handler passes its scout or scout_skip on" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const policy: net_handlers.Policy = .{ .gate = .{}, .stop = &rig.stop };
+    const scouted = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
+        .task = "Reply done.",
+        .scout = "[{\"path\":\"src\"}]",
+    }, "nr_1.1");
+    try testing.expectEqualStrings("", scouted.tail);
+    try testing.expectEqual(net_handlers.Outcome.ok, scouted.outcome);
+    const seed = rig.scheduler.actor.get(0).scout_seed;
+    try testing.expect(std.mem.find(u8, seed, "\"path\":\"src\"") != null);
+    const blank = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
+        .task = "Reply done.",
+        .scout_skip = " ",
+    }, "nr_1.2");
+    try testing.expectEqual(net_handlers.Outcome.failed, blank.outcome);
+    try testing.expectEqualStrings("worker: scout_skip must be a nonempty reason", blank.tail);
+    const both = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
+        .task = "Reply done.",
+        .scout = "[{\"path\":\"src\"}]",
+        .scout_skip = "no files",
+    }, "nr_1.3");
+    try testing.expectEqual(net_handlers.Outcome.failed, both.outcome);
+    try testing.expectEqualStrings("worker: choose scout or scout_skip, not both", both.tail);
+    try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
+}
+
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
 // spec: docs/nets.md:592 (`stop` cancels the open operations: it ends a worker run)
 test "workers tools: a net stop ends the worker run of an open worker operation" {
