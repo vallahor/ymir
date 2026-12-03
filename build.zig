@@ -333,6 +333,14 @@ pub fn build(b: *std.Build) void {
     codemode_bench.has_side_effects = true;
     b.step("codemode_bench", "Time the codemode chunks against BASE_BIN (BASE_BIN [REPS] after --)")
         .dependOn(&codemode_bench.step);
+    // `zig build hostlink_probe -- BIN [CASE...]`: real turns of BIN's native agent through its
+    // session host, with a fake provider and a private root under /tmp.
+    const hostlink_probe = b.addRunArtifact(tool_exe(b, "hostlink_probe"));
+    hostlink_probe.setCwd(b.path("."));
+    hostlink_probe.addPassthruArgs();
+    hostlink_probe.has_side_effects = true;
+    b.step("hostlink_probe", "Drive BIN's session host with a fake provider (BIN [CASE...])")
+        .dependOn(&hostlink_probe.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1551,12 +1559,14 @@ const TOOL_ROOTS = [_][]const u8{
     "bench_arm",
     "net_measure",
     "codemode_bench",
+    "hostlink_probe",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
 const SAFE_ROOT_TOOLS = [_][]const u8{
     "p0_driver",
     "gui_idle",
+    "hostlink_probe",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1585,8 +1595,9 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
         module.linkFramework("ApplicationServices", .{});
         module.linkFramework("CoreFoundation", .{});
     }
-    // The net measure reads stored sessions with the server's SQLite module.
-    if (std.mem.eql(u8, name, "net_measure")) {
+    // The net measure reads stored sessions and the host link probe reads project.db with the
+    // server's SQLite module.
+    if (std.mem.eql(u8, name, "net_measure") or std.mem.eql(u8, name, "hostlink_probe")) {
         const sqlite = b.createModule(.{
             .root_source_file = b.path("shared/sqlite.zig"),
             .target = b.graph.host,
