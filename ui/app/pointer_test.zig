@@ -254,10 +254,9 @@ test "app pointer: a press selects a timeline row; a double press or the chevron
     try screen.settle();
     try testing.expect(!screen.app.view.open.isSet(1));
 
-    // A double press on the call's text opens it, and one more closes it.
-    const work = try screen.line_of(2, .work);
-    try screen.press(try screen.timeline_point(work, 0, 4), 1);
-    try screen.settle();
+    // A double press on the call's text opens it, and one more closes it. The call has a failed
+    // call, so it stays out of a group (reference: src/gui/app_compact_live.odin:47-49).
+    try testing.expect(screen.line_of(2, .work) == error.LineNotFound);
     const call = try screen.line_of(2, .tool);
     try screen.press(try screen.timeline_point(call, 0, 6), 1);
     try screen.press(try screen.timeline_point(call, 0, 6), 2);
@@ -314,7 +313,8 @@ test "app pointer: the wheel scrolls the timeline under it, not over the sidebar
     } });
     try screen.settle();
     try screen.settle();
-    const first = end_first - 2;
+    // The press can open the call it hits: the end is taken again.
+    const first = screen.app.view.line_count() - rows - 2;
     var top = first;
     // A blank line has no row to select: the line under it.
     if (screen.app.view.line_at(top).kind == .blank) top += 1;
