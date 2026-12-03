@@ -82,10 +82,10 @@ const Chips = struct {
         _ = try ymui.column_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
         // Both APIs name each chip by its label.
         for (chips.labels[0..chips.count]) |label| {
-            const clicked = try ymui.button(ctx, @src(), label, .{
+            const clicked = try ymui.Button.wide(ctx, @src(), label, .{
                 .key = .{ .text = label },
                 .role = .small,
-                .style = .subtle,
+                .variant = .subtle,
                 .size = .compact,
             });
             if (clicked) chips.clicks += 1;
