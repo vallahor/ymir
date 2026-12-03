@@ -1,103 +1,585 @@
- ymui kit: reusable components
+# ymui kit: reusable components
 
-Lane UK (2026-12-03). The user asked for our own components in the gpui-kit style, used by every
-screen, so one implementation serves each widget and a bug has one place to fix.
+The kit holds our own components in the gpui-kit style. Every screen uses them, so each widget
+has one implementation and a bug has one place to fix. The element API under the kit is in
+[ymui-elements.md](ymui-elements.md).
 
-Rules of the kit:
+## Rules
 
-- One file per component in `ui/ymui/kit/<name>.zig`, re-exported from `ui/ymui/components.zig`.
-- A component is a value with chained methods; `.element()` (or a method that takes the
-  element) gives an `elements.Element`. It allocates nothing: the per-frame nodes of the
-  `Window` hold it.
-- A component draws with `ymui.elements` (div, text) and tokens. It does not wrap an old widget
-  and keep both: when a component replaces an old widget or a hand-drawn copy, its callers move
-  and the old code goes.
-- Pixels stay the same: `ui/app/testdata` and the goldens do not change. Each replaced call
-  site is checked with the frame record of the old and the new code (s1 and s2, rest and hover).
+- One file per component: `ui/ymui/kit/<name>.zig`. One re-export line in
+  `ui/ymui/components.zig` (`pub const Gap = @import("kit/gap.zig");`). `ui/ymui/root.zig`
+  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Spinner` and `Toggle` as
+  `ymui.<Name>`.
+- An element component is a function that returns an `elements.Element`: a preset `div()`, or a
+  `widget` with its own `lower`. Its chain is the `Element` chain, so layout, paint, `tag`,
+  `tooltip` and `on_click` apply to it.
+- A begin/end component is a value with chained setters and a `begin`/`end` pair or a `show`
+  call (`Card`, `Collapsible`, `PageColumn`, `SettingsRow`, `SectionHeader`, `EmptyState`,
+  `SettingsPage`).
+- Many element components also have a begin/end form for screens that are not converted yet:
+  `draw`, `button`, `put`, `put_w`, `put_h`. Both forms share one implementation.
+- A component allocates nothing. The nodes and slots of the frame `Window` hold it.
+- A component draws with `ymui.elements` and theme tokens. It does not wrap an old widget. When
+  it replaces an old widget or a copy drawn by hand, all callers move and the old code goes.
+- Pixels stay the same. `ui/app/testdata` and the goldens do not change. Check each converted
+  call site with the frame record of the old and the new code (s1 and s2, rest and hover).
 
-## 1. Widgets drawn by hand in more than one place in ui/app
+## How to count uses
 
-Counts and lines come from `grep` on the merged base (d227c4ee). Test files are not counted.
+The use counts below come from base `d1110e66`. They count calls `<Name>.<fn>(` in the non-test
+files of `ui/app`:
 
-| Component | Pattern | Call sites (path:line) | Close ymui code today |
+```sh
+n=Button; git grep -n -E "(^|[^A-Za-z0-9_])$n\.[a-z_]+\(" -- 'ui/app/*.zig' ':!*_test.zig' | wc -l
+```
+
+"Gallery" is the place that shows the component: `ui/ymui/ComponentsPage.zig` (element
+components) or `ui/ymui/gallery_kit.zig` (begin/end components).
+
+## Summary
+
+| Component | File | Gallery | ui/app uses |
 |---|---|---|---|
-| `SideRow` | A full-width list row: id read first (`interact`), fixed height, fill `.hover` on hover and `.selection` when selected, radius, centred items, left indent, leading icon tile, label, trailing slot, right-click menu | sidebar.zig:2179 (project), 2263 (No Project), 2392 (session), 2913 (worker), 3080 (/btw, Oracle); start_view.zig:271 (start session row); timeline_view.zig:7964 (turn card file row) | `component.list_item` (fixed look, no trailing slot), `components.ListItem` |
-| `IconTile` | A fixed square box with one icon in its middle (`.icon_size = .medium`) | sidebar.zig:3534 (`side_icon`), 3559 (`side_glyph`), 2879 (`worker_arrow_icon`), 2897 (`worker_square_icon`); timeline_view.zig:6116, 6146 (copy buttons' face); status_more.zig:245; `IconTile.lane`: timeline_view.zig work rows (was `work_icon`) | `components.Icon` (no box) |
-| `IconAction` | A small square button with a hover fill, an icon that goes from muted to strong on hover, and a tooltip | sidebar.zig:3480 (`icon_button_tip`), 3503 (`icon_button_box`); files_view.zig:275 (`icon_button`); composer.zig:1196 (notice close); ImagePipeline.zig:1062 (`img_hide`); ImagePreview.zig:189 (tab close); diff_view.zig:3130 (`square_with`, lane UY8) | `buttons.icon_only`, `components.IconButton` (other look: style `.icon`) |
-| `Gap` | An empty box of a fixed width (or height) | sidebar.zig:3570 (`blank`), 3576 (`space`), 3583 (`gap_box`); diff_view.zig:3195, 3207; sidebar_card.zig:542; title_strip.zig:229; usage_view.zig:340; MarkdownPreview.zig:291; timeline_view.zig `horizontal_gap` | `component.spacer` (grows; not fixed) |
-| `FoldSummary` | A folded group's tail: the status dot of its most urgent item and its item count | sidebar.zig:2239-2255 (project), 2292-2308 (No Project) | `badge.zig` (other look) |
-| `TextLink` | A small text button: padding, round radius, muted text, `.raised` fill and strong text on hover | sidebar.zig:2111 (`link_element`, Show more / Show less); ImagePreview.zig:305 (caption link) | `buttons` `.link` variant (underline look) |
-| `Chevron` | The mark of a fold: chevron_down open, chevron_right shut, muted unless given a color | ask_card.zig (ask_fold); timeline_view.zig (tool row, thought head, work fold); diff_view.zig (file row, group); files_view.zig; git_panel.zig; sidebar.zig (workers) | `components.Icon` (no fold state) |
-| `Rule` | A line filled in `.border`, across a column (`h`) or down a row (`v`); `hairline` is 1 in pixels, 0 in cells | plan_view.zig (step bar, header line), crumb_menu.zig (2), diff_body.zig, palette.zig, skills_menu.zig; not lines: timeline_view.zig `grid_rule` (floating), usage_view.zig (meter track) | `component.divider` (a border side, not a fill) |
-| `RightClick` | Read a right press on a row's target and open its menu | sidebar.zig:2191, 2674, 3126; diff_view.zig:1155; timeline_view.zig:4272; ImagePreview.zig:39; field_menu.zig:63 | none (each site loops `ctx.frame_events()`) |
-| `SmallText` | One-line small label in a colour token | sidebar.zig:3565 (`small_text`), and about 200 `.role = .small, .wrap = .none` labels | `components.Label.small` |
-| `SectionHeader` | A titled header above a group of rows | settings pages (SettingsPages.zig:452, 672, 705, 853; settings_about.zig:156, 181, 192; settings_window.zig:1118, 1129, 1345, 1439, 1486; …), ask_card.zig:1037, diff_view.zig:2462, timeline_view.zig:8716, toasts.zig:673 | done: `kit/section_header.zig` (the old `settings_row.section_header` and `component.section` are removed) |
-| `Card` | A bordered box with radius `.card` | 34 sites, e.g. palette.zig:1454, 1511; queue.zig:944, 1020; timeline_view.zig:4415, 4746, 4969, 7904; skills_menu.zig:446, 895 | `card.zig` (not used by ui/app) |
-| `Chip` / `Badge` | A small pill with a label (and an icon) | composer.zig, mention_chips.zig, prompt_footer.zig, ask_card.zig:1651-1668, diff_view.zig:2645-2804, net_panel.zig, timeline_view.zig:7124, 7982, 8013, 8202 | `badge.zig` (`badge`, `tag`) |
-| `KeyHint` | A key name in a chip cap with mono text (a digit, Cmd+K), faint when disabled; replaces `badge.kbd` | ask_card.zig (option rows through `OptionRow`, Other row); ymui menu.zig (item shortcut), command_palette.zig (entry shortcut), gallery_kit.zig; not caps: palette.zig command row (muted small text), component.menu_item hint (small text), dialogs.zig `button_width` (a width only), git_panel.zig key hints (small text), settings_keyboard.zig `keycap` (other look: `.input` fill, hairline border, sm padding) | none (`badge.kbd` removed) |
-| `OptionRow` | An answer choice: key hint, label and description on one line or stacked, `.selection` fill when picked or keyed, `.hover` under the pointer, strong label when picked or hot; a div that `Tree.begin` keeps open for the caller's chips and badge | ask_card.zig `draw_option` | none |
-| `ShimmerLabel` | A one-line muted caption with a light band that sweeps across it; null band: a still caption | timeline_view.zig tool row (live verb, plan summary; was `shimmer_label`) | `shimmer.shimmer_text` (begin/end, its own clock) |
-| `MenuRow` | A row of a context or action menu | sidebar.zig:2825, 2859, 2869, 3389-3435; diff_view.zig:1510-1573; files_view.zig:385, 662-667; skills_menu.zig:406, 520, 682; plan_view.zig:1277; ctx_menu.zig:648 | `component.list_item`, `component.menu_item` |
-| `EmptyState` | A centred line or two when a list has nothing | ask.zig:214; diff_view.zig:942, 1592; plan_view.zig:31, 1152; tool_row.zig:555, 573; jj_panel.zig:48; pull_requests_view.zig:448; toasts.zig:676 | `empty_state.zig` (one caller) |
+| `Button` | kit/button.zig | ComponentsPage.zig:120 | 189 |
+| `IconButton` | kit/icon_button.zig | ComponentsPage.zig:214, 279, 281 | 44 |
+| `Spinner` | kit/spinner.zig | ComponentsPage.zig:271 | 0 |
+| `Badge` | kit/badge.zig | ComponentsPage.zig:268 | 12 |
+| `Toggle` | kit/toggle.zig | ComponentsPage.zig:272 | 30 |
+| `Clipboard` | kit/clipboard.zig | ComponentsPage.zig:274 | 0 |
+| `KeyHint` | kit/key_hint.zig | ComponentsPage.zig:227 | 1 |
+| `OptionRow` | kit/option_row.zig | ComponentsPage.zig:205 | 1 |
+| `SideRow` | kit/side_row.zig | ComponentsPage.zig:236, 241, 247 | 21 |
+| `TextLine` | kit/text_line.zig | ComponentsPage.zig:252 | 5 |
+| `ShimmerLabel` | kit/shimmer_label.zig | ComponentsPage.zig:254 | 3 |
+| `IconTile` | kit/icon_tile.zig | ComponentsPage.zig:210, 230 | 11 |
+| `Gap` | kit/gap.zig | ComponentsPage.zig:212 | 63 |
+| `Rule` | kit/rule.zig | ComponentsPage.zig:234 | 7 |
+| `Chevron` | kit/chevron.zig | ComponentsPage.zig:223 | 11 |
+| `Card` | kit/card.zig | gallery_kit.zig:1737 | 0 |
+| `RaisedCard` | kit/raised_card.zig | ComponentsPage.zig:197 | 5 |
+| `CenterRow` | kit/center_row.zig | ComponentsPage.zig:197 | 20 |
+| `Collapsible` | kit/collapsible.zig | gallery_kit.zig:1860 | 0 |
+| `Tabs` | kit/tabs.zig | ComponentsPage.zig:431 | 0 |
+| `EmptyState` | kit/empty_state.zig | gallery_kit.zig:1592 | 1 |
+| `SettingsRow` | kit/settings_row.zig | gallery_kit.zig:290 | 182 |
+| `SettingsPage` | kit/settings_page.zig | none | 0 |
+| `PageColumn` | kit/page_column.zig | gallery_kit.zig:285 | 20 |
+| `SectionHeader` | kit/section_header.zig | gallery_kit.zig:288 | 23 |
+| `FoldSummary` | kit/fold_summary.zig | ComponentsPage.zig:199, 218 | 2 |
+| `TextLink` | kit/text_link.zig | ComponentsPage.zig:220 | 3 |
+| `DiffStat` | kit/diff_stat.zig | ComponentsPage.zig:266 | 20 |
+| `ListRow` | kit/list_row.zig | ComponentsPage.zig:286 | 1 |
+| `Picker` | kit/picker.zig | ComponentsPage.zig:283 | 2 |
+| `ToastCard` | kit/toast_card.zig | none | 5 |
 
-Order of work (most call sites in the lane's files first): `Gap`, `IconTile`, `IconAction`,
-`SideRow` with `FoldSummary`, `TextLink`, `RightClick`. `Chip`, `KeyHint`, `Card`,
-`SectionHeader`, `MenuRow` and `EmptyState` touch the files of other lanes (composer, palette,
-settings, diff_view) and come after them.
+`SettingsPage` and `ToastCard` have no gallery entry yet.
 
-## 2. Old ymui widget files
+## Controls
 
-Each old widget gets one implementation in the new style. "ymui files" counts the other non-test
-ymui files that import it (the gallery counts). "ui/app uses" counts `ymui.<name>` in the non-test
-ui/app files for the names that `root.zig` exports from the file.
+### Button
 
-| File | New component | ymui files | ui/app uses | Names used by ui/app |
-|---|---|---|---|---|
-| component.zig | `Row`/`Column` (div), `Spacer`, `Divider`, `ListItem`, `MenuRow`, `Toggle`, `Segmented`, `IconButton` | 20 | 1024 | row_begin 273, row_end 287, column_begin 143, column_end 153, spacer 71, toggle 30, list_item 27, icon_button 13, segmented 13, divider 4 |
-| buttons.zig | `Button`, `IconButton` | 25 | 119 | buttons 118, icon_only 1 |
-| tooltip.zig | `Tooltip` (element `.tooltip`) | 10 | 62 | tooltip 62 |
-| layer.zig | `Layer` (core) | 10 | 68 | layer_begin 25, layer_end 26, layer 17 |
-| text_input.zig | `Input` | 15 | 60 | text_input 60 |
-| scroll.zig, scroll_area.zig | `ScrollArea` | 13, 2 | 35, 8 | |
-| canvas.zig | `Canvas` | 6 | 20 | |
-| badge.zig | `Badge`, `Tag`, `KeyHint` | 9 | 15 | badge 12, kbd 2, badges 1 |
-| dialog.zig | `Dialog`, `Sheet` | 2 | 9 | dialog_begin 5, dialog_end 4 |
-| checkbox.zig | `Checkbox` | 1 | 8 | |
-| menu.zig | `Menu`, `ContextMenu`, `DropdownButton` | 4 | 8 | menus 4, menu 4 |
-| image.zig | `Image` | 4 | 5 | |
-| editor.zig | `Editor` | 1 | 5 | |
-| alert.zig | `Alert` | 1 | 4 | |
-| toast_card.zig | `ToastCard` | 2 | 4 | |
-| slider.zig | `Slider` | 2 | 2 | slider_int 2 |
-| empty_state.zig | done: `kit/empty_state.zig` `EmptyState`; the old file is removed | 1 | 1 | |
-| chart.zig, plot.zig, table.zig, progress.zig | `Chart`, `Plot`, `Table`, `Progress`/`Spinner` | 1, 3, 2, 4 | 1 each | |
-| tabs.zig | done: `kit/tabs.zig` `Tabs` (`show`, `.element()`, `panel_begin`, `panel`); the old file and the components wrapper are removed | 3 | 0 | |
-| toggle.zig | `ToggleButton`, `ToggleGroup` | 2 | 0 | |
-| select.zig | `Select`, `Combobox` | 1 | 0 | |
-| settings_row.zig | done: `kit/settings_row.zig` `SettingsRow`, `kit/section_header.zig` `SectionHeader`, `kit/page_column.zig` `PageColumn`; the old file is removed | 2 | 0 | |
-| card.zig | done: `kit/card.zig` `Card` (the group box is `variant(.group)`); the old file is removed | 1 | 0 | |
-| list.zig, measured_list.zig | `List`, `MeasuredList` | 6, 5 | 0 | |
-| popover.zig | `Popover`, `HoverCard` | 5 | 0 | |
-| radio.zig | `RadioGroup` | 4 | 0 | |
-| field.zig, form.zig, input_group.zig | `Field`, `Form`, `InputGroup` | 2, 1, 3 | 0 | |
-| collapsible.zig | done: `kit/collapsible.zig` `Collapsible` and `Collapsible.accordion`; the old file is removed | 1 | 0 | |
-| sidebar.zig, toolbar.zig, status_bar.zig, title_bar.zig, dock.zig, split.zig | `Sidebar`, `Toolbar`, `StatusBar`, `TitleBar`, `Dock`, `Split` | 1, 1, 1, 1, 1, 2 | 0 | |
-| styled_label.zig | `Label.styled` | 2 | 0 | |
-| attachment.zig, avatar.zig, breadcrumbs.zig, bubble.zig, calendar.zig, carousel.zig, clipboard.zig, color_picker.zig, command_palette.zig, data_table.zig, date_picker.zig, description_list.zig, diff.zig, grid_layout.zig, marker.zig, message.zig, message_scroller.zig, number_input.zig, otp_input.zig, pagination.zig, questionnaire.zig, rating.zig, shimmer.zig, skeleton.zig, stepper.zig, tags_input.zig, text_view.zig, time_field.zig, toast_host.zig, tree.zig | one component each, same name in PascalCase | 1 to 4 | 0 | gallery only |
+A text button with a leading and a trailing icon and a loading spinner. Sizes: compact 18,
+default 22, medium 28, large 32 (`metrics.ControlSize`).
 
-Core files that are not widgets stay as they are: clay, metrics, event, command, id, state,
-context, element (label, box), elements, style, themes, focus, drag, animation, renderer, cells,
-capture, testing, conformance, view, text_wrap, text_edit, text_selection.
+- Chain: `Button.new(name)` (or `primary`, `secondary`, `subtle`, `danger`, `link`), then
+  `.label`, `.icon`, `.trailing_icon`, `.size`, `.variant` (`Button.Variant`), `.loading`,
+  `.selected`, `.disabled`, `.w_full`, `.tooltip`, `.on_click`.
+- Begin/end: `Button.draw(ctx, @src(), text, Button.Options)` returns true when it fired;
+  `Button.wide` is the toolbar inset.
 
-Groups for parallel lanes (no shared files):
+```zig
+// ui/ymui/ComponentsPage.zig:120
+.child(Button.new("b_xs").tag("comp_b_xs").label("Compact 18").size(.xs))
+// ui/app/CleanupDialog.zig:699
+return ymui.Button.draw(ctx, @src(), label, .{
+```
 
-1. component.zig + list.zig + measured_list.zig + menu.zig (rows, lists, menus): most ui/app uses.
-2. buttons.zig + toggle.zig + badge.zig + clipboard.zig (buttons, chips, key hints).
-3. text_input.zig + input_group.zig + field.zig + form.zig + select.zig + checkbox.zig + radio.zig
-   + slider.zig + number_input.zig (inputs).
-4. dialog.zig + popover.zig + layer.zig + tooltip.zig + toast_card.zig + toast_host.zig + alert.zig
-   (overlays).
-5. card.zig + collapsible.zig + tabs.zig + settings_row.zig + settings_page.zig + empty_state.zig
-   (done; `settings_page.zig` is `kit/settings_page.zig` `SettingsPage`)
-   (containers).
-6. The gallery-only files (no ui/app use): move with their gallery page.
+### IconButton
+
+A square button with one icon, an optional tooltip and a loading spinner. The shape
+(`IconButton.Shape`) selects the box:
+
+- `IconButton.new(name, icon)`: `.control`, as high as the control `size`.
+- `IconButton.fixed(name, icon, side)`: `.fixed`, an exact side (a toolbar control).
+- `IconButton.row(name, icon, side)`: `.row`, the action of a list row. No fill at rest, a faint
+  icon that turns to text on hover and to the success color while selected.
+- `IconButton.action(name, icon, side)`: `.action`, a round action shown on a row under the
+  pointer. A muted icon at rest, a strong icon on the hover fill, no tab stop, the tooltip above.
+- Chain: `.size`, `.variant`, `.icon_size`, `.accessible_label`, `.tooltip`, `.selected`,
+  `.disabled`, `.loading`, `.spin`, `.no_tab_stop`, `.on_click`.
+- Begin/end: `IconButton.button(ctx, @src(), icon, IconButton.Options)` with `.shape` and `.side`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:214
+.child(IconButton.action("comp_kit_pin", .oct_pin, 24).tooltip("Pin"))
+// ui/app/sidebar.zig:2229-2235
+const pin_look: kit.IconButton.Options = .{
+    .shape = .action,
+    .side = side,
+    .tag = "project_pin",
+    .tooltip_text = pin_tip,
+};
+if (try kit.IconButton.button(ctx, @src(), .oct_pin, pin_look)) {
+```
+
+### Spinner
+
+The loader circle that turns. It takes no events and no tab stop. `Spinner.face` is the one
+turning face: the loading state of `Button` and `IconButton` and a spinning `Icon` draw it too.
+
+- Chain: `Spinner.new(name)`, `.size`, `.disabled`. Begin/end: `Spinner.draw(ctx, @src(), options)`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:271
+.child(Spinner.new("comp_kit_spinner").size(.md).tag("comp_kit_spinner"))
+```
+
+### Toggle
+
+A switch with a label. A click, Enter or Space flips it.
+
+- Chain: `Toggle.new(name)`, `.label`, `.selected(on)`, `.disabled`, `.on_click` (the listener
+  flips the state).
+- Begin/end: `Toggle.draw(ctx, @src(), label, &on, Toggle.Options)` flips `on` and returns true
+  when it flipped.
+
+```zig
+// ui/ymui/ComponentsPage.zig:272
+.child(Toggle.new("comp_kit_toggle").label("Wrap").selected(true)
+// ui/app/CodeChecks.zig:304
+if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
+```
+
+### Clipboard
+
+A copy button. A click, Enter or Space copies the value and shows the check for a while. The
+UI owns the feedback, not the caller.
+
+- Chain: `Clipboard.new(value)`, `.tag`, `.tooltip`. Begin/end: `Clipboard.draw`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:274
+.child(Clipboard.new("ui/ymui/components.zig").tag("comp_kit_copy")),
+```
+
+### Picker
+
+A picker trigger: its text and a chevron on the subtle look. A click opens the caller's menu.
+The small role takes the caption face.
+
+- Chain: `Picker.new(name)`, `.label`, `.text_role`, `.h`, `.no_tab_stop`, `.on_click`.
+
+```zig
+// ui/app/diff_view.zig:1949-1950
+row = row.child(Picker.new("source").tag("source").label(pass.source).no_tab_stop()
+    .h(.{ .fixed = sizes.label_button }).on_click(cx.listener(toggle_source_menu)));
+```
+
+### TextLink
+
+A small text button (Show more, Show less): muted text, strong text on a raised fill under the
+pointer.
+
+- Chain: `TextLink.new(label_element)`, `.tag`, `.on_click`.
+
+```zig
+// ui/app/sidebar.zig:2114
+links = links.child(kit.TextLink.new(text).tag("show_more").on_click(more));
+```
+
+## Status marks
+
+### Badge
+
+A pill with a short status text and a tone (`.neutral`, `.success`, `.danger`, ...).
+`.neutral` has the chip look. No
+events, no tab stop.
+
+- Chain: `Badge.new(text, tone)`. Begin/end: `Badge.draw(ctx, @src(), text, Badge.Options)`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:268
+.child(Badge.new("Online", .success).tag("comp_kit_badge"))
+// ui/app/ask_card.zig:1617
+try ymui.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
+```
+
+### KeyHint
+
+A key name in a small cap (a digit, Enter, Cmd+K): the chip look with mono text. It replaces
+`badge.kbd` and `Kbd`.
+
+- Chain: `KeyHint.new(name)`, `.disabled` (faint). Begin/end: `KeyHint.put(ctx, @src(), name, look)`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:227
+.child(KeyHint.new("Cmd+K"))
+// ui/app/ask_card.zig:1714
+try ymui.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
+```
+
+### DiffStat
+
+A change count: `+N` in the add color and `-M` in the remove color, in few letters (1.2k). A
+zero total does not show. `DiffStat.signed` and `DiffStat.compact_count` give the same text
+for a width.
+
+- Chain: `DiffStat.new(add, del, gap)`.
+
+```zig
+// ui/app/diff_view.zig:1954
+const stat = DiffStat.new(pass.totals.add, pass.totals.del, m.gap(.sm));
+```
+
+### FoldSummary
+
+The tail of a folded group: a dot in the color of its most urgent row and the count of its rows.
+
+- Chain: `FoldSummary.new(dot, count)`. Begin/end: `FoldSummary.put`.
+
+```zig
+// ui/app/sidebar.zig:2250
+try row.lower(ctx, kit.FoldSummary.new(dot, head.sessions));
+```
+
+### ShimmerLabel
+
+A one-line caption with a light band that sweeps across it, the verb of a running step. A null
+band gives a still caption. Muted and `.ui` unless `text_color` and `text_role` change them.
+
+- Chain: `ShimmerLabel.new(text, sweep)`.
+
+```zig
+// ui/app/timeline_view.zig:4221
+.child(kit.ShimmerLabel.new(caption, live_sweep(ctx, step))));
+```
+
+## Layout pieces
+
+### Gap
+
+An empty box of a fixed size that keeps two siblings apart. Gap 0 gives no box.
+
+- Chain: `Gap.w(width)`, `Gap.h(height)`. Begin/end: `Gap.put_w`, `Gap.put_h`.
+
+```zig
+// ui/app/sidebar.zig:2220
+try row.lower(ctx, kit.Gap.w(@as(f32, @floatFromInt(head.depth)) * sizes.icon_tile));
+// ui/app/files_view.zig:341
+try kit.Gap.put_w(ctx, @src(), indent);
+```
+
+### Rule
+
+A line in the border color, across a column (`h`) or down a row (`v`). `Rule.hairline(ctx)` is
+one pixel in pixels and none in cells.
+
+- Chain: `Rule.h(thickness)`, `Rule.v(thickness)`. Begin/end: `Rule.put_h`, `Rule.put_v`.
+
+```zig
+// ui/app/crumb_menu.zig:313
+try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
+```
+
+### CenterRow
+
+A full-width row whose items sit on one center line, xs apart.
+
+- Chain: `CenterRow.new()`, then `.child(...)`.
+
+```zig
+// ui/app/git_panel.zig:1048
+const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+```
+
+### TextLine
+
+A line of a fixed height across its parent, with one text centered on its cross axis.
+
+- Chain: `TextLine.new(text_element, height)`, `.overflow_x_hidden`, padding.
+
+```zig
+// ui/app/palette.zig:1569
+.child(TextLine.new(name, line_height).overflow_x_hidden())
+```
+
+### IconTile
+
+A fixed square with one icon in its middle: the leading or trailing mark of a list row. The
+color comes from `text_color` (`.text` without one), the glyph size from `icon_size`
+(`.medium` without one).
+
+- Chain: `IconTile.new(icon, side)`, `IconTile.inked(icon, side, rgba)`, `IconTile.lane(icon)`
+  (as tall as its row, the leading mark of a timeline row). Begin/end: `IconTile.put`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:210
+.child(IconTile.new(.oct_folder, 20).text_color(.muted))
+// ui/app/sidebar.zig:1880
+try kit.IconTile.put(ctx, @src(), .oct_search, sizes.icon_tile, color, null);
+```
+
+### Chevron
+
+The mark of a fold: down while open, right while closed, muted unless given a color.
+`Chevron.icon_in(.lucide or .octicon, open)` gives the icon only.
+
+- Chain: `Chevron.new(open)` (an `Icon` element). Begin/end: `Chevron.put(ctx, @src(), open, look)`.
+
+```zig
+// ui/app/diff_view.zig:2413
+.child(icon_cell(pixels, ymui.components.Chevron.new(file.open), sizes.row_icon))
+// ui/app/ask_card.zig:1090
+try ymui.components.Chevron.put(ctx, @src(), !card.collapsed, .{ .tag = "ask_fold" });
+```
+
+## Rows
+
+### SideRow
+
+A row of a sidebar list (a project header, a session, a worker). It shows a pill under the
+pointer and on the selected row. The caller reads the row's input first (`element.interact`),
+so an action in the row takes its click before the row.
+
+- Chain: `SideRow.new(id, hit, look)`, `SideRow.header(id, hit, look)`, children
+  `SideRow.icon(icon, side, color)`, `SideRow.label(text, role, color)`,
+  `SideRow.meta(text, color)`. `SideRow.right_press(ctx, hit)` is the hook of the row's menu.
+
+```zig
+// ui/app/sidebar.zig:2269-2272
+var row = kit.SideRow.header(id, hit, .{ .height = sizes.folder, .hot = hit.hovered })
+    .tag("project_loose").border(drop_line_border(show_drop)).border_color(.accent)
+    .child(kit.SideRow.icon(.archive, sizes.icon_tile, archive_color))
+    .child(kit.SideRow.label("No Project", .ui, name_color));
+```
+
+### ListRow
+
+A list row that holds other elements: the fill, size and insets of its layout methods, a bar on
+its leading edge under the pointer (in pixels) and a click of its own. A press on a child
+control is the control's.
+
+- Chain: `ListRow.new()`, `.key`, `.h`, `.px`, `.bg`, `.child`, `.on_click`.
+
+```zig
+// ui/app/diff_view.zig:2398
+var row = ListRow.new().key(index).tag(frame_tag(window, "file", index))
+```
+
+### OptionRow
+
+One answer choice of a question card: the key hint, the label and the description. A picked or
+keyed row fills in `.selection`, a row under the pointer in `.hover`. The row is a div:
+`Tree.begin` keeps it open for the caller's chips and badges.
+
+- Chain: `OptionRow.new(OptionRow.Look)`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:205
+.child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
+// ui/app/ask_card.zig:1598
+var row = try tree.begin(ctx, ymui.components.OptionRow.new(.{
+```
+
+## Containers
+
+### RaisedCard
+
+A full-width column on the raised fill with a thin round border: one record in a list of
+records.
+
+- Chain: `RaisedCard.new()`, then `.child(...)`.
+
+```zig
+// ui/app/net_panel.zig:907
+const column = try elements.open(ctx).begin_and_close(ctx, kit.RaisedCard.new()
+```
+
+### Card
+
+Framed content: a card with an optional title, body and footer, or a passive titled group frame
+(`variant(.group)`). Begin/end only.
+
+- Chain: `Card.new()`, `.key`, `.tag`, `.title`, `.variant`, `.clickable`, `.disabled`,
+  `.tab_index`, `.width`, then `begin(ctx, @src())` (true when a clickable card fired),
+  `Card.footer_begin`/`footer_end`, `Card.end(ctx)`.
+
+```zig
+// ui/ymui/gallery_kit.zig:1737-1738
+const fired = try Card.new().title("Clickable card").tag("structure_card")
+    .clickable(true).variant(.elevated).begin(ctx, @src());
+```
+
+### Collapsible
+
+A disclosure: a header that toggles the caller's open flag, and a body drawn only while it is
+open. `Collapsible.accordion(flags)` groups headers; in single mode one open header closes the
+others. Begin/end only.
+
+- Chain: `Collapsible.new(title, &open)`, `.tag`, `.size`, `.icons`, `.motion`, then
+  `begin(ctx, @src())` returns `Result{ open, changed }`; `Collapsible.end(ctx)` while open.
+
+```zig
+// ui/ymui/gallery_kit.zig:1860-1865
+const details = try Collapsible.new("Details", &kit.structure_open)
+    .tag("structure_disclosure").motion(.reveal).begin(ctx, @src());
+if (details.open) {
+    _ = try element.label(ctx, @src(), "Extra details go here.", .{});
+    Collapsible.end(ctx);
+}
+```
+
+### Tabs
+
+A scrolling tab strip with one focus stop, and the panel of the selected tab.
+
+- Chain: `Tabs.new(&selected, labels)`, `.variant(.underline / .pill)`, `.disabled_items`,
+  `.closable_items`, `.content`, `.menus`, `.size`.
+- Element: `.element()` and `Tabs.panel(selected, index)`; `on_change` and `on_close` listeners
+  run.
+- Begin/end: `.show(ctx, @src())`, `Tabs.panel_begin`, `Tabs.panel_end`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:431-438
+Tabs.new(&page.tab_selected, &TAB_LABELS)
+    .variant(.underline)
+    .disabled_items(&TAB_DISABLED)
+    .closable_items(&TAB_CLOSABLE)
+    .element().id("comp_tabs").tag("comp_tabs").size(.md),
+...
+Tabs.panel(page.tab_selected, 0).id("tp0")
+```
+
+### EmptyState
+
+What a view with no content shows: an icon, a title, a description and one action. Begin/end
+only.
+
+- Chain: `EmptyState.new(title)`, `.icon`, `.description`, `.action`, `.action_tag`,
+  `.action_variant`, then `show(ctx, @src())` (true when the action fired).
+
+```zig
+// ui/ymui/gallery_kit.zig:1592-1596
+if (try EmptyState.new("No results")
+    .description("No matching items. Try another search.")
+    .action("Restore tag")
+    .action_tag("content_restore")
+    .show(ctx, @src()))
+```
+
+### ToastCard
+
+The notice card: a one-line message, an action and a close button on one row. In pixels it has
+the notice size and a popup shadow.
+
+- Chain: `ToastCard.new(ctx, border)`, children `ToastCard.message(text)`,
+  `ToastCard.action(ctx, name, label)`, `ToastCard.close(ctx, name)`. `ToastCard.width` and
+  `ToastCard.height` give the notice size.
+
+```zig
+// ui/app/toasts.zig:644, 649, 655
+const box = ToastCard.new(ctx, border).key(card.at);
+} else _ = box.child(ToastCard.message(toast.text()));
+_ = box.child(ToastCard.action(ctx, "toast_button", label).on_click(listener));
+```
+
+## Settings
+
+### PageColumn
+
+The column of a Settings page: at most `max_width` wide, centered, with the reference margins.
+The wheel scrolls it; `reveal` scrolls a row into view; `scrolls(false)` leaves the scroll to a
+parent. Begin/end only.
+
+```zig
+// ui/app/InstallSkills.zig:570-571
+_ = try PageColumn.new().begin(c, @src());
+defer PageColumn.end(c);
+```
+
+### SectionHeader
+
+A section title over a rule, with the reference space above and under it. Begin/end only.
+
+```zig
+// ui/app/CodeChecks.zig:281
+try SectionHeader.new("Checkers").tag("checks_head").show(ctx, @src());
+```
+
+### SettingsRow
+
+A Settings row: the title (with a reset icon while the value is not the default) and the wrapped
+description at the left, then the controls between `begin` and `end`. A hairline is under the
+row. Begin/end only.
+
+- Chain: `SettingsRow.new(title)`, `.description`, `.dirty`, `.control_width`, `.control_below`,
+  `.lit`, `.title_tag`, then `begin(ctx, @src())` returns `Row` (`row.reset` when the reset icon
+  fired); `SettingsRow.end(ctx)`.
+
+```zig
+// ui/ymui/gallery_kit.zig:290-296
+const row = try SettingsRow.new("Wrap text")
+    .tag("forms_wrap_row")
+    .description("Wrap long lines so the whole message stays visible. " ++
+        "This applies to messages and previews, but not to terminal output.")
+    .dirty(kit.forms_wrap)
+    .begin(ctx, @src());
+defer SettingsRow.end(ctx);
+```
+
+### SettingsPage
+
+Settings navigation and search: a rail of pages with a search field, and the groups of rows of
+the page. The caller draws the controls and owns their values. Begin/end only. No caller and no
+gallery entry yet.
+
+```zig
+// ui/ymui/kit/settings_page.zig:3
+SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @src())
+```
+
+## Other components in components.zig
+
+`ui/ymui/components.zig` also defines or re-exports these. They are not in `kit/` yet.
+
+| Component | Entry point | Gallery | ui/app uses |
+|---|---|---|---|
+| `Label` | `Label.new`, `ui`, `small`, `mono`, `bold`, `h1`/`h2`/`h3`, `medium`, `muted`, `caption`, `styled` | ComponentsPage.zig:119 | 0 |
+| `Icon` | `Icon.new(icon)`, `Icon.file(file_icon)` | ComponentsPage.zig:182 | 7 |
+| `Input` | `Input.new(key).value(&buffer)` (`input.zig`) | ComponentsPage.zig:337 | 27 |
+| `ListItem` | `ListItem.new(name)`, `ListItem.menu(name, title, hint)` | ComponentsPage.zig:361 | 0 |
+| `List` | `List.new(name)`, `List.virtual(...)` | ComponentsPage.zig:359 | 0 |
+| `MeasuredList` | `MeasuredList.new(...)` | none | 0 |
+| `Popover` | `Popover.new().width(w).element(name, &open, trigger)` | ComponentsPage.zig:401 | 0 |
+| `Menu` | `Menu.new(name, &open, trigger, items, options)` | ComponentsPage.zig:412 | 0 |
+| `Checkbox` | `Checkbox.new(key)` (`checkbox.zig`) | gallery_kit.zig:453 | 8 |
+| `RadioGroup` | `RadioGroup.new(key)` (`radio.zig`) | gallery_kit.zig:467 | 0 |
+| `Slider` | `Slider.new(key)` (`slider.zig`) | gallery_kit.zig:401 | 2 |
+| `NumberInput` | `NumberInput.new(key)` (`number_input.zig`) | gallery_kit.zig:428 | 0 |
+| `Field` | `Field.new(key)` (`field.zig`) | gallery_kit.zig:340 | 0 |
+| `Form` | `Form.new(key)` (`form.zig`) | gallery_kit.zig:1607 | 0 |
+| `InputGroup` | `InputGroup.new(key)` (`input_group.zig`) | gallery_kit.zig:1567 | 0 |
+
+## Removed widgets
+
+These are gone. Use the kit component in the right column.
+
+| Removed | Use |
+|---|---|
+| `buttons.zig` (`buttons.button`, `buttons.icon_only`) | `Button`, `IconButton` |
+| `IconAction` | `IconButton.action` (or `IconButton.Options{ .shape = .action }`) |
+| `badge.kbd`, `Kbd` | `KeyHint` |
+| `progress.spinner` | `Spinner` |
+| `copy_button` | `Clipboard` |
+| `component.toggle` | `Toggle` |
+| `shimmer_label` | `ShimmerLabel` |
+| `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState` |
+
+## Old widgets that stay for now
+
+These old files still draw with the begin/end API. Each gets one kit implementation later, and
+its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
+segmented, divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
+`scroll_area.zig`, `canvas.zig`, `badge.zig`, `dialog.zig`, `menu.zig`, `popover.zig`,
+`image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `select.zig`, `list.zig`,
+`measured_list.zig`, and the gallery-only files.
