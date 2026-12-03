@@ -341,6 +341,15 @@ pub fn build(b: *std.Build) void {
     hostlink_probe.has_side_effects = true;
     b.step("hostlink_probe", "Drive BIN's session host with a fake provider (BIN [CASE...])")
         .dependOn(&hostlink_probe.step);
+
+    // `zig build net_ab_bench -- BIN FAKE_PROVIDER OUT_DIR [SCENARIO...]`: the same tasks with
+    // and without the net helper on BIN, with token, turn and guard deltas.
+    const net_ab_bench = b.addRunArtifact(tool_exe(b, "net_ab_bench"));
+    net_ab_bench.setCwd(b.path("."));
+    net_ab_bench.addPassthruArgs();
+    net_ab_bench.has_side_effects = true;
+    b.step("net_ab_bench", "A/B bench of BIN with and without net (BIN FAKE_PROVIDER OUT_DIR)")
+        .dependOn(&net_ab_bench.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1560,6 +1569,7 @@ const TOOL_ROOTS = [_][]const u8{
     "net_measure",
     "codemode_bench",
     "hostlink_probe",
+    "net_ab_bench",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
@@ -1567,6 +1577,7 @@ const SAFE_ROOT_TOOLS = [_][]const u8{
     "p0_driver",
     "gui_idle",
     "hostlink_probe",
+    "net_ab_bench",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1597,7 +1608,9 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
     }
     // The net measure reads stored sessions and the host link probe reads project.db with the
     // server's SQLite module.
-    if (std.mem.eql(u8, name, "net_measure") or std.mem.eql(u8, name, "hostlink_probe")) {
+    if (std.mem.eql(u8, name, "net_measure") or std.mem.eql(u8, name, "hostlink_probe") or
+        std.mem.eql(u8, name, "net_ab_bench"))
+    {
         const sqlite = b.createModule(.{
             .root_source_file = b.path("shared/sqlite.zig"),
             .target = b.graph.host,

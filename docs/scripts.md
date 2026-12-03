@@ -266,7 +266,7 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 | gui_pacing_probe | docs/metrics/gui-window/README.md; ui/gui/window_pacing_probe.zig | 2026-11-22 | moved: `tools/gui_pacing_probe.zig` |
 | gui_scroll_probe | docs/metrics/gui-window (README.md, fixture-gates.md); ui/gui/window_scroll_probe.zig | 2026-11-22 | moved: `tools/gui_scroll_probe.zig` |
 | hostlink_probe | docs/metrics/p9.md; docs/parity/ledger_harness.tsv | 2026-11-28 | moved: `tools/hostlink_probe.zig`, with `tools/host_link.zig` |
-| net_ab_bench, net_ab_bench_test | by hand; the test loads the bench as a module | 2026-12-01 | move to Zig; the test becomes Zig tests |
+| net_ab_bench, net_ab_bench_test | by hand | 2026-12-01 | moved: `tools/net_ab_bench.zig` (`zig build net_ab_bench`); the test rows are Zig tests in it |
 | net_measure, net_measure_test | by hand; net_ab_bench reads its rules | 2026-11-30 | moved: `tools/net_measure.zig`, with a Zig test |
 | p0_driver | docs/metrics/p0.md | 2026-11-23 | moved: `tools/p0_driver.zig` |
 | p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | delete as dead |
