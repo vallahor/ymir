@@ -285,6 +285,8 @@ test "app pointer: a press selects a timeline row; a double press or the chevron
     try testing.expect(screen.app.view.open.isSet(3));
 }
 
+// reference: src/gui/app_compact_live_test.odin:201-207 (a wheel event goes to the scroll region
+// under the mouse, through the UI's scroll-region ownership)
 test "app pointer: the wheel scrolls the timeline under it, not over the sidebar" {
     var screen: Screen = undefined;
     try screen.init(.cells(120, 10));
