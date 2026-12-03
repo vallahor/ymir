@@ -209,7 +209,8 @@ pub fn refs_drop(pipeline: *ImagePipeline, gpa: Allocator, from: u32) void {
 /// reference: src/gui/app_images.odin:127 (`item_size`)
 pub fn item_size(row: RowView) usize {
     const markers = if (row.kind == .user_message) count_sent_markers(row.body) else 0;
-    return row.body.len + row.title.len + row.subject.len + row.extra.len + markers;
+    return row.body.len + row.title.len + row.subject.len + row.extra.len + markers +
+        row.image_count;
 }
 
 fn count_sent_markers(body: []const u8) u32 {
@@ -292,7 +293,7 @@ pub fn refs_of(
     var src_buf: [SRC_BYTES_MAX]u8 = undefined;
     switch (row.kind) {
         .user_message => {
-            const count = count_sent_markers(row.body);
+            const count = @max(row.image_count, count_sent_markers(row.body));
             const ts_ms: i64 = if (row.at_s) |sec| sec * 1000 else 0;
             var n: u32 = 1;
             while (n <= count) : (n += 1) {
@@ -781,6 +782,80 @@ pub fn dims_trim(pipeline: *ImagePipeline, gpa: Allocator) void {
 /// reference: src/gui/app_images.odin:396 (`img_dims`)
 pub fn dims_of(pipeline: *const ImagePipeline, src: []const u8) ?Dims {
     return pipeline.dims.get(src);
+}
+
+/// The result of `read_next`.
+pub const Read = union(enum) {
+    /// The bytes of `src`, both owned by the caller: it decodes them and calls `complete_load`.
+    ready: Loaded,
+    /// The load ended in the pipeline: the source cannot be read, or its message is not in a
+    /// timeline yet and the pipeline asks for it again later.
+    completed,
+
+    pub const Loaded = struct { src: []u8, bytes: []u8 };
+};
+
+/// Take the next queued load and read its bytes: a file, a `mem:` copy, or a sent image of a
+/// user message in `timelines` ("entry:<id>#<n>"). A sent image whose message is not there yet
+/// is read again with backoff, as the message comes after the send.
+/// reference: src/gui/app_img_load.odin:131 (`img_pump`), src/gui/app_images.odin:401 (`img_read`)
+pub fn read_next(
+    pipeline: *ImagePipeline,
+    gpa: Allocator,
+    io: std.Io,
+    timelines: []const *const Timeline,
+    now_ms: u64,
+) Allocator.Error!?Read {
+    const src = pipeline.take_load_request() orelse return null;
+    var taken = false;
+    defer if (!taken) gpa.free(src);
+    const sent = std.mem.startsWith(u8, src, "entry:") or std.mem.startsWith(u8, src, "ts:");
+    const found = if (sent)
+        read_sent(gpa, src, timelines)
+    else
+        pipeline.read_bytes(io, gpa, src);
+    const maybe_bytes = found catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge, error.Unreadable => {
+            try pipeline.complete_load(gpa, src, .{ .failed = .{ .retryable = false } }, now_ms);
+            return .completed;
+        },
+    };
+    const bytes = maybe_bytes orelse {
+        try pipeline.complete_load(gpa, src, .{ .failed = .{ .retryable = sent } }, now_ms);
+        return .completed;
+    };
+    taken = true;
+    return .{ .ready = .{ .src = src, .bytes = bytes } };
+}
+
+/// The decoded bytes of sent image "entry:<id>#<n>" from the user row `<id>` of `timelines`;
+/// null: no such row or image yet. A "ts:" source names no row: the timeline rows have ids.
+fn read_sent(
+    gpa: Allocator,
+    src: []const u8,
+    timelines: []const *const Timeline,
+) ReadError!?[]u8 {
+    const rest = if (std.mem.startsWith(u8, src, "entry:")) src["entry:".len..] else return null;
+    const hash = std.mem.findScalarLast(u8, rest, '#') orelse return null;
+    const ordinal = std.fmt.parseInt(u32, rest[hash + 1 ..], 10) catch return null;
+    if (ordinal == 0) return null;
+    const id = rest[0..hash];
+    for (timelines) |timeline| {
+        const index = timeline.find(id) orelse continue;
+        const row = timeline.row(index);
+        if (row.kind != .user_message) continue;
+        const data = ymir_client.timeline.user_image(row.images, ordinal) orelse continue;
+        const decoder = std.base64.standard.Decoder;
+        const size = decoder.calcSizeForSlice(data) catch return error.Unreadable;
+        if (size == 0) return error.Unreadable;
+        if (size > FILE_BYTES_MAX) return error.TooLarge;
+        const bytes = try gpa.alloc(u8, size);
+        errdefer gpa.free(bytes);
+        decoder.decode(bytes, data) catch return error.Unreadable;
+        return bytes;
+    }
+    return null;
 }
 
 /// Read bounded image bytes from `mem:` store or a regular local file up to `FILE_BYTES_MAX`.

@@ -233,6 +233,9 @@ pub const Row = struct {
     mention_original_bytes: ?u64 = null,
     /// Number of images attached to a user message.
     image_count: u32 = 0,
+    /// The base64 data of a user message's images, one per line (a line break is not base64):
+    /// the chat shows them from here, as the session keeps them in the item.
+    images: Span = .{},
     /// The code spans of the body, the block and the patch.
     code: Code = .initFill(.{}),
     /// The timeline's revision at the last change of the row: a view keys its cache by it.
@@ -301,6 +304,8 @@ pub const RowView = struct {
     automatic: bool = false,
     mention_original_bytes: ?u64 = null,
     image_count: u32 = 0,
+    /// The base64 data of the images of a user message, one per line (`Row.images`).
+    images: []const u8 = "",
     /// The code spans of `body`, `block` and `patch`.
     body_code: []const CodeSpan,
     block_code: []const CodeSpan,
@@ -478,6 +483,7 @@ pub const Timeline = struct {
             .automatic = data.automatic,
             .mention_original_bytes = data.mention_original_bytes,
             .image_count = data.image_count,
+            .images = timeline.text(data.images),
             .body_code = timeline.code_of(data.code.get(.body)),
             .block_code = timeline.code_of(data.code.get(.block)),
             .patch_code = timeline.code_of(data.code.get(.patch)),
@@ -638,6 +644,7 @@ pub const Timeline = struct {
         data.automatic = false;
         data.mention_original_bytes = null;
         data.image_count = 0;
+        try timeline.set(&data.images, "");
         data.at_s = @import("time.zig").epoch_seconds(item.at);
         data.state = state_of(item.status);
         const detail_old = data.detail;
@@ -650,10 +657,16 @@ pub const Timeline = struct {
                 data.detail = .text;
                 data.automatic = fields.@"x-ymir/notice";
                 data.mention_original_bytes = fields.@"x-ymir/mention-original-bytes";
-                data.image_count = if (fields.images) |imgs|
-                    @intCast(@min(imgs.len, std.math.maxInt(u32)))
-                else
-                    0;
+                const images = fields.images orelse &.{};
+                data.image_count = @intCast(@min(images.len, std.math.maxInt(u32)));
+                if (images.len > 0) {
+                    var joined: std.ArrayList(u8) = .empty;
+                    for (images, 0..) |image, at| {
+                        if (at > 0) try joined.append(scratch, '\n');
+                        try joined.appendSlice(scratch, image.base64);
+                    }
+                    try timeline.set(&data.images, joined.items);
+                }
                 data.steer = !data.automatic and timeline.in_turn(index, data.turn);
             },
             .reasoning => {
@@ -1068,6 +1081,7 @@ pub const Timeline = struct {
             timeline.rows.items(.title),
             timeline.rows.items(.body),
             timeline.rows.items(.extra),
+            timeline.rows.items(.images),
         };
         for (columns) |column| {
             for (column) |*span| move(old, &fresh, span);
@@ -1095,6 +1109,18 @@ pub const Timeline = struct {
         timeline.dead_bytes = 0;
     }
 };
+
+/// The base64 data of image `ordinal` (1-based) of `RowView.images`; null: no such image.
+pub fn user_image(images: []const u8, ordinal: u32) ?[]const u8 {
+    assert(ordinal > 0);
+    if (images.len == 0) return null;
+    var lines = std.mem.splitScalar(u8, images, '\n');
+    var at: u32 = 1;
+    while (lines.next()) |line| : (at += 1) {
+        if (at == ordinal) return line;
+    }
+    return null;
+}
 
 fn move(old: []const u8, fresh: *std.ArrayList(u8), span: *Span) void {
     const start: u32 = @intCast(fresh.items.len);
