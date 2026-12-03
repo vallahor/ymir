@@ -1978,9 +1978,9 @@ fn text_box(ctx: *const Context, text: []const u8) ?ymui.metrics.Rect {
 // 2 px before it), src/gui/app_tokens.odin:333-341 (draw_token) and src/ui/widgets.odin:78-118
 // (next_line: the spaces after the cut stay on the line, the next line starts after them).
 test "composer pixels: the text after a cite chip keeps one gap in every layout" {
-    // The card leaves a 340-point wrap width: the chip fits, the chip and a space do not.
+    // The card leaves a 298-point wrap width: the chip fits, the chip and a space do not.
     var screen: Screen = .{};
-    try screen.init(.pixels(.{ .width = 384, .height = 400 }, 1));
+    try screen.init(.pixels(.{ .width = 342, .height = 400 }, 1));
     defer screen.deinit();
     _ = try screen.app.composer.append_cite(gpa, "> Posso abrir uma lane para isso", 0);
     try screen.settle();
@@ -2005,7 +2005,7 @@ test "composer pixels: the text after a cite chip keeps one gap in every layout"
     try testing.expectEqual(chip.y + 1.5 * chip.height, first.y + first.height / 2);
     try testing.expectEqual(first.x + 8, typed.x);
     // A wider card: the text joins the chip's line after the same gap.
-    screen.t.frame_metrics = .pixels(.{ .width = 600, .height = 400 }, 1);
+    screen.t.frame_metrics = .pixels(.{ .width = 558, .height = 400 }, 1);
     try screen.settle();
     const wide_id = screen.ctx.find_tag("chip") orelse return error.MissingChip;
     const wide = screen.ctx.box_of(wide_id) orelse return error.MissingChip;
