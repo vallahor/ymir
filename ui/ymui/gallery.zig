@@ -10,6 +10,7 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
 const Toggle = @import("kit/toggle.zig");
+const SectionHeader = @import("kit/section_header.zig");
 const layer = @import("layer.zig");
 const elements = @import("elements.zig");
 const toast_card = @import("kit/toast_card.zig");
@@ -100,7 +101,7 @@ pub const Gallery = struct {
             .fill = .background,
         });
         try gallery.title_row(ctx);
-        try component.section(ctx, @src(), "Controls");
+        try SectionHeader.new("Controls").show(ctx, @src());
         try gallery.buttons(ctx);
         if (gallery.drag_demo) try gallery.drag_section(ctx);
         _ = try component.row_begin(ctx, @src(), gallery_row(ctx, 36));

@@ -8,6 +8,9 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
 const Toggle = @import("kit/toggle.zig");
+const PageColumn = @import("kit/page_column.zig");
+const SectionHeader = @import("kit/section_header.zig");
+const SettingsRow = @import("kit/settings_row.zig");
 const Checkbox = @import("checkbox.zig");
 const RadioGroup = @import("radio.zig");
 const select_file = @import("select.zig");
@@ -16,7 +19,7 @@ const metrics = @import("metrics.zig");
 const Button = @import("kit/button.zig");
 const IconButton = @import("kit/icon_button.zig");
 const badges = @import("badge.zig");
-const Kbd = @import("kit/kbd.zig");
+const KeyHint = @import("kit/key_hint.zig");
 const Badge = @import("kit/badge.zig");
 const progress = @import("progress.zig");
 const Spinner = @import("kit/spinner.zig");
@@ -274,25 +277,23 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
 
 /// Fields, settings rows and section headers.
 fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
-    const settings = @import("settings_row.zig");
     const Field = @import("field.zig");
     const input = @import("text_input.zig");
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
     const line = ctx.metrics.control_height(.medium);
-    _ = try settings.page_column_begin(ctx, @src(), .{ .tag = "forms_column" });
-    defer settings.page_column_end(ctx);
+    _ = try PageColumn.new().tag("forms_column").begin(ctx, @src());
+    defer PageColumn.end(ctx);
 
-    try settings.section_header(ctx, @src(), "Preferences", .{});
+    try SectionHeader.new("Preferences").show(ctx, @src());
     {
-        const row = try settings.settings_row_begin(ctx, @src(), .{
-            .tag = "forms_wrap_row",
-            .title = "Wrap text",
-            .description = "Wrap long lines so the whole message stays visible. " ++
-                "This applies to messages and previews, but not to terminal output.",
-            .dirty = kit.forms_wrap,
-        });
-        defer settings.settings_row_end(ctx);
+        const row = try SettingsRow.new("Wrap text")
+            .tag("forms_wrap_row")
+            .description("Wrap long lines so the whole message stays visible. " ++
+                "This applies to messages and previews, but not to terminal output.")
+            .dirty(kit.forms_wrap)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             kit.forms_wrap = false;
             ctx.refresh(@src());
@@ -303,13 +304,12 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     {
         const width: f32 = if (pixel) 240 * scale else 24;
-        _ = try settings.settings_row_begin(ctx, @src(), .{
-            .tag = "forms_name_row",
-            .title = "Display name",
-            .description = "Use this name in shared workspaces.",
-            .control_width = width,
-        });
-        defer settings.settings_row_end(ctx);
+        _ = try SettingsRow.new("Display name")
+            .tag("forms_name_row")
+            .description("Use this name in shared workspaces.")
+            .control_width(width)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         std.debug.assert(kit.forms_name_len <= kit.forms_name.len);
         var buffer: input.TextBuffer = .{ .bytes = &kit.forms_name, .len = kit.forms_name_len };
         _ = try Input.new(.none).value(&buffer)
@@ -322,12 +322,11 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         kit.forms_name_len = buffer.len;
     }
     {
-        _ = try settings.settings_row_begin(ctx, @src(), .{
-            .tag = "forms_density_row",
-            .title = "Density",
-            .description = "Choose how much space each list item uses.",
-        });
-        defer settings.settings_row_end(ctx);
+        _ = try SettingsRow.new("Density")
+            .tag("forms_density_row")
+            .description("Choose how much space each list item uses.")
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         const densities: []const []const u8 = &.{ "Compact", "Default", "Spacious" };
         _ = try component.segmented(ctx, @src(), densities, &kit.forms_density, .{
             .tag = "forms_density",
@@ -337,7 +336,7 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
 
     try kit.forms_password_field(ctx);
     try kit.forms_textarea(ctx);
-    try settings.section_header(ctx, @src(), "Validation", .{});
+    try SectionHeader.new("Validation").show(ctx, @src());
     const form_field = try Field.new(.none).tag("forms_email_field").label("Email")
         .description("Use your work address for notifications.")
         .error_text(if (kit.forms_email_len == 0) "Enter a work email address." else "")
@@ -660,7 +659,7 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
             .tone = tone,
         });
     }
-    try Kbd.draw(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
+    try KeyHint.put(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
     component.row_end(ctx);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     for (std.enums.values(metrics.ControlSize)) |size| {
@@ -1550,7 +1549,7 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     const skeleton = @import("skeleton.zig");
     const descriptions = @import("description_list.zig");
     const toggle = @import("toggle.zig");
-    const empty = @import("empty_state.zig");
+    const EmptyState = @import("kit/empty_state.zig");
 
     _ = try element.box_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
     try skeleton.skeleton(ctx, @src(), .{ .circle = 2 }, .{});
@@ -1590,10 +1589,12 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     ctx.close();
-    if (try empty.empty_state(ctx, @src(), "No results", .{
-        .description = "No matching items. Try another search.",
-        .action = .{ .label = "Restore tag", .tag = "content_restore" },
-    })) {
+    if (try EmptyState.new("No results")
+        .description("No matching items. Try another search.")
+        .action("Restore tag")
+        .action_tag("content_restore")
+        .show(ctx, @src()))
+    {
         kit.content_tag = true;
         ctx.refresh(@src());
     }
@@ -1718,9 +1719,9 @@ fn content_addon_menu(ctx: *Context, state: InputGroup.AddonState) Error!bool {
     return result.picked != null;
 }
 
-const structure_tabs = @import("tabs.zig");
-const structure_disclosure = @import("collapsible.zig");
-const structure_card = @import("card.zig");
+const Tabs = @import("kit/tabs.zig");
+const Collapsible = @import("kit/collapsible.zig");
+const Card = @import("kit/card.zig");
 const structure_alert = @import("alert.zig");
 const structure_scroll = @import("scroll_area.zig");
 const structure_split = @import("split.zig");
@@ -1733,19 +1734,15 @@ fn structure(kit: *GalleryKit, ctx: *Context) Error!void {
         defer component.column_end(ctx);
         try kit.structure_tabs_section(ctx);
         try kit.structure_disclosure_section(ctx);
-        const fired = try structure_card.card_begin(ctx, @src(), .{
-            .title = "Clickable card",
-            .tag = "structure_card",
-            .clickable = true,
-            .variant = .elevated,
-        });
+        const fired = try Card.new().title("Clickable card").tag("structure_card")
+            .clickable(true).variant(.elevated).begin(ctx, @src());
         if (fired) kit.structure_card_on = !kit.structure_card_on;
         const card_text = if (kit.structure_card_on) "Pinned" else "Not pinned";
         _ = try element.label(ctx, @src(), card_text, .{});
-        try structure_card.card_footer_begin(ctx, @src(), .{});
+        try Card.footer_begin(ctx, @src(), .{});
         _ = try element.label(ctx, @src(), "Enter or click to pin.", .{ .role = .small });
-        structure_card.card_footer_end(ctx);
-        structure_card.card_end(ctx);
+        Card.footer_end(ctx);
+        Card.end(ctx);
     }
     {
         _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .gap = .md });
@@ -1767,7 +1764,7 @@ fn structure(kit: *GalleryKit, ctx: *Context) Error!void {
     }
 }
 
-fn structure_tab_folder(ctx: *Context, slot: structure_tabs.SlotContext) Error!void {
+fn structure_tab_folder(ctx: *Context, slot: Tabs.SlotContext) Error!void {
     const icon: @import("command.zig").Icon = .folder;
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .color = slot.color,
@@ -1777,7 +1774,7 @@ fn structure_tab_folder(ctx: *Context, slot: structure_tabs.SlotContext) Error!v
     });
 }
 
-fn structure_tab_changes(ctx: *Context, slot: structure_tabs.SlotContext) Error!void {
+fn structure_tab_changes(ctx: *Context, slot: Tabs.SlotContext) Error!void {
     const pixel = ctx.metrics.unit == .pixel;
     _ = try element.box_begin(ctx, @src(), .{
         .width = .grow,
@@ -1799,15 +1796,15 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
     const count = kit.structure_tabs_count;
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
-    const folder: structure_tabs.Slot = .{
+    const folder: Tabs.Slot = .{
         .width = if (pixel) 12 * scale else 1,
         .draw = structure_tab_folder,
     };
-    const changes: structure_tabs.Slot = .{
+    const changes: Tabs.Slot = .{
         .width = if (pixel) 18 * scale else 1,
         .draw = structure_tab_changes,
     };
-    const content = [_]structure_tabs.Content{
+    const content = [_]Tabs.Content{
         .{ .prefix = folder },                    .{}, .{ .suffix = changes },
         .{ .prefix = folder, .suffix = changes },
     };
@@ -1815,13 +1812,13 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
     const activity = [_]menu.Item{structure_pin_item(kit.structure_pinned[2])};
     const draft = [_]menu.Item{structure_pin_item(kit.structure_pinned[3])};
     const menus = [_][]const menu.Item{ &.{}, &.{}, &activity, &draft };
-    const response = try structure_tabs.tabs(ctx, @src(), &kit.structure_tab, names[0..count], .{
-        .tag = "structure_tabs",
-        .disabled_items = (&[_]bool{ false, true, false, false })[0..count],
-        .closable_items = (&[_]bool{ false, false, false, true })[0..count],
-        .content = content[0..count],
-        .menus = menus[0..count],
-    });
+    const response = try Tabs.new(&kit.structure_tab, names[0..count])
+        .tag("structure_tabs")
+        .disabled_items((&[_]bool{ false, true, false, false })[0..count])
+        .closable_items((&[_]bool{ false, false, false, true })[0..count])
+        .content(content[0..count])
+        .menus(menus[0..count])
+        .show(ctx, @src());
     if (response.menu_pick) |pick| {
         kit.structure_pinned[pick.tab] = !kit.structure_pinned[pick.tab];
         ctx.refresh(@src());
@@ -1832,12 +1829,12 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     for (names[0..kit.structure_tabs_count], 0..) |name, index| {
-        if (try structure_tabs.tab_panel_begin(ctx, @src(), kit.structure_tab, @intCast(index), .{
+        if (try Tabs.panel_begin(ctx, @src(), kit.structure_tab, @intCast(index), .{
             .accessible_label = name,
             .tag = "structure_panel",
         })) {
             _ = try element.label(ctx, @src(), name, .{ .role = .bold });
-            structure_tabs.tab_panel_end(ctx);
+            Tabs.panel_end(ctx);
         }
     }
     const hint = if (kit.structure_pinned[2] and kit.structure_pinned[3] and count == 4)
@@ -1849,10 +1846,10 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
     else
         "Right-click Activity for tab actions.";
     _ = try element.label(ctx, @src(), hint, .{ .role = .small, .color = .muted });
-    _ = try structure_tabs.tabs(ctx, @src(), &kit.structure_pill, &.{ "Day", "Week" }, .{
-        .variant = .pill,
-        .tag = "structure_pills",
-    });
+    _ = try Tabs.new(&kit.structure_pill, &.{ "Day", "Week" })
+        .variant(.pill)
+        .tag("structure_pills")
+        .show(ctx, @src());
 }
 
 fn structure_pin_item(pinned: bool) @import("menu.zig").Item {
@@ -1860,45 +1857,28 @@ fn structure_pin_item(pinned: bool) @import("menu.zig").Item {
 }
 
 fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
-    const details = try structure_disclosure.collapsible_begin(
-        ctx,
-        @src(),
-        "Details",
-        &kit.structure_open,
-        .{ .tag = "structure_disclosure", .motion = .reveal },
-    );
+    const details = try Collapsible.new("Details", &kit.structure_open)
+        .tag("structure_disclosure").motion(.reveal).begin(ctx, @src());
     if (details.open) {
         _ = try element.label(ctx, @src(), "Extra details go here.", .{});
-        structure_disclosure.collapsible_end(ctx);
+        Collapsible.end(ctx);
     }
     const flags = &kit.structure_accordion;
-    const group = try structure_disclosure.accordion_begin(ctx, @src(), flags, .{
-        .bordered = true,
-        .tag = "structure_accordion",
-        .motion = .reveal,
-    });
+    const group = try Collapsible.accordion(flags).bordered(true).tag("structure_accordion")
+        .motion(.reveal).begin(ctx, @src());
     const titles = [_][]const u8{ "Local files", "Shared files" };
     for (titles, flags.*, 0..) |title, open, index| {
-        const body_open = try structure_disclosure.accordion_item_begin(
-            ctx,
-            @src(),
-            &group,
-            @intCast(index),
-            title,
-            open,
-            "",
-        );
-        if (body_open) {
+        if (try group.item(ctx, @src(), @intCast(index), title, open, "")) {
             _ = try element.label(ctx, @src(), "No files yet.", .{});
-            structure_disclosure.collapsible_end(ctx);
+            Collapsible.end(ctx);
         }
     }
-    structure_disclosure.accordion_end(ctx);
+    Collapsible.Accordion.end(ctx);
 }
 
 fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
     const line = ctx.metrics.line;
-    try structure_card.group_box_begin(ctx, @src(), "Scroll in two directions", .{});
+    _ = try Card.new().variant(.group).title("Scroll in two directions").begin(ctx, @src());
     _ = try structure_scroll.scroll_area_begin(ctx, @src(), .{
         .tag = "structure_scroll",
         .height = .{ .fixed = 5 * line },
@@ -1914,7 +1894,7 @@ fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
         });
     }
     structure_scroll.scroll_area_end(ctx);
-    structure_card.group_box_end(ctx);
+    Card.end(ctx);
     const panes = try structure_split.split_begin(ctx, @src(), &kit.structure_ratio, .{
         .tag = "structure_split",
         .divider_tag = "structure_divider",
@@ -2395,7 +2375,7 @@ test "ymui gallery: shell composes four kit components and keeps its state" {
 
 const PanelDiff = @import("diff.zig");
 const PanelDock = @import("dock.zig");
-const PanelSettings = @import("settings_page.zig");
+const PanelSettings = @import("kit/settings_page.zig");
 const PANEL_PATCH = "--- a/welcome.txt\n+++ b/welcome.txt\n@@ -1,5 +1,6 @@\n" ++
     " Getting started\n Create a project\n Open a workspace\n-Use the old command\n" ++
     "+Run the new command\n+Check the result\n Enjoy your work\n";
@@ -2476,7 +2456,7 @@ fn panels_settings(kit: *GalleryKit, ctx: *Context) Error!void {
         .bytes = &kit.panels_query_bytes,
         .len = kit.panels_query_len,
     };
-    const result = try PanelSettings.settings_page(ctx, @src(), &.{
+    const result = try PanelSettings.new(&.{
         .pages = &.{
             .{ .title = "Editor", .icon = .settings, .groups = .{ .end = 1 } },
             .{ .title = "Startup", .icon = .folders, .groups = .{ .first = 1, .end = 2 } },
@@ -2499,9 +2479,9 @@ fn panels_settings(kit: *GalleryKit, ctx: *Context) Error!void {
             .{ .title = "Line numbers", .dirty = !kit.panels_numbers },
             .{ .title = "Restore last project", .dirty = kit.panels_restore },
         },
-    }, &kit.panels_settings_selection, &query, &kit.panels_settings_content, .{
-        .tag = "panels.settings",
-    });
+    }, &kit.panels_settings_selection, &query, &kit.panels_settings_content)
+        .tag("panels.settings")
+        .show(ctx, @src());
     kit.panels_query_len = query.len;
     for (result.slice()) |event| {
         switch (event) {

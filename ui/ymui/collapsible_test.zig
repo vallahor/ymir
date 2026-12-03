@@ -1,5 +1,5 @@
 const std = @import("std");
-const disclosure = @import("collapsible.zig");
+const Collapsible = @import("kit/collapsible.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const metrics = @import("metrics.zig");
@@ -13,9 +13,9 @@ const Screen = struct {
     open: bool = false,
     changed: bool = false,
     disabled: bool = false,
-    icons: ?disclosure.Icons = null,
-    motion: disclosure.Motion = .instant,
-    mode: ?disclosure.Mode = null,
+    icons: ?Collapsible.Icons = null,
+    motion: Collapsible.Motion = .instant,
+    mode: ?Collapsible.Mode = null,
     flags: [2]bool = .{ true, false },
     toggled: ?u32 = null,
 
@@ -23,46 +23,36 @@ const Screen = struct {
         _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .direction = .column });
         defer ctx.close();
         if (screen.mode) |mode| {
-            const group = try disclosure.accordion_begin(ctx, @src(), &screen.flags, .{
-                .mode = mode,
-                .icons = screen.icons,
-                .motion = screen.motion,
-            });
+            var accordion = Collapsible.accordion(&screen.flags).mode(mode).motion(screen.motion);
+            if (screen.icons) |icons| accordion = accordion.icons(icons);
+            const group = try accordion.begin(ctx, @src());
             if (group.toggled) |index| screen.toggled = index;
             const tags = [_][]const u8{ "first", "second" };
             const bodies = [_][]const u8{ "body_one", "body_two" };
             for (tags, bodies, screen.flags, 0..) |tag, body, open, index| {
-                if (try disclosure.accordion_item_begin(
-                    ctx,
-                    @src(),
-                    &group,
-                    @intCast(index),
-                    tag,
-                    open,
-                    tag,
-                )) {
+                if (try group.item(ctx, @src(), @intCast(index), tag, open, tag)) {
                     _ = try element.label(ctx, @src(), body, .{ .tag = body });
-                    disclosure.collapsible_end(ctx);
+                    Collapsible.end(ctx);
                 }
             }
-            disclosure.accordion_end(ctx);
+            Collapsible.Accordion.end(ctx);
             return;
         }
-        const result = try disclosure.collapsible_begin(ctx, @src(), "Details", &screen.open, .{
-            .tag = "header",
-            .disabled = screen.disabled,
-            .icons = screen.icons,
-            .motion = screen.motion,
-        });
+        var details = Collapsible.new("Details", &screen.open).tag("header")
+            .disabled(screen.disabled).motion(screen.motion);
+        if (screen.icons) |icons| details = details.icons(icons);
+        const result = try details.begin(ctx, @src());
         if (result.changed) screen.changed = true;
         if (result.open) {
             _ = try element.label(ctx, @src(), "Body", .{ .tag = "body" });
-            disclosure.collapsible_end(ctx);
+            Collapsible.end(ctx);
         }
         _ = try element.label(ctx, @src(), "After", .{ .tag = "after" });
     }
 };
 
+// no reference test: git grep -n -i "collapsible\|accordion" a0301b53d -- 'src/*_test.odin'
+// finds none; the rules come from the ymui disclosure this replaces
 test "ymui collapsible: closed draws no body; click, Enter and Space toggle in cells" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -86,6 +76,8 @@ test "ymui collapsible: closed draws no body; click, Enter and Space toggle in c
     try expect(ctx.find_tag("body") != null);
 }
 
+// no reference test: git grep -n -i "collapsible\|accordion" a0301b53d -- 'src/*_test.odin'
+// finds none; the rules come from the ymui disclosure this replaces
 test "ymui collapsible: pixel header and body geometry; disabled is inert" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -106,6 +98,8 @@ test "ymui collapsible: pixel header and body geometry; disabled is inert" {
     try equal(.none, ctx.focus);
 }
 
+// no reference test: git grep -n -i "collapsible\|accordion" a0301b53d -- 'src/*_test.odin'
+// finds none; the rules come from the ymui disclosure this replaces
 test "ymui collapsible: single-open and multiple-open accordions share caller flags" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -127,6 +121,8 @@ test "ymui collapsible: single-open and multiple-open accordions share caller fl
     try expect(ctx.find_tag("body_two") != null);
 }
 
+// no reference test: git grep -n -i "collapsible\|accordion" a0301b53d -- 'src/*_test.odin'
+// finds none; the rules come from the ymui disclosure this replaces
 test "ymui disclosure: pixel reveal measures the body and moves the next item" {
     for ([_]bool{ false, true }) |reduced| {
         const ctx = try context.Context.create(gpa, .{ .reduce_motion = reduced });
@@ -168,6 +164,8 @@ test "ymui disclosure: pixel reveal measures the body and moves the next item" {
     }
 }
 
+// no reference test: git grep -n -i "collapsible\|accordion" a0301b53d -- 'src/*_test.odin'
+// finds none; the rules come from the ymui disclosure this replaces
 test "ymui disclosure: an accordion reveals its new panel and closes the previous panel" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -186,6 +184,8 @@ test "ymui disclosure: an accordion reveals its new panel and closes the previou
     try expect(ctx.box_of(panel).?.height > 0);
 }
 
+// no reference test: git grep -n -i "collapsible\|accordion" a0301b53d -- 'src/*_test.odin'
+// finds none; the rules come from the ymui disclosure this replaces
 test "ymui wave8 disclosure: custom icons follow each accordion header" {
     const ctx = try context.Context.create(gpa, .{ .reduce_motion = true });
     defer ctx.destroy(gpa);

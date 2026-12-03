@@ -48,6 +48,36 @@ test "cleanup dialog: open modal blocks session shortcuts and restores them on c
     try testing.expect(!app.cleanup.open);
 }
 
+// reference: src/gui/main.odin:841 (Open_Worker opens wcu_open_worker for a needs_you worker);
+//   git grep wcu_open_worker a0301b53d -- 'src/gui/*_test.odin' finds no test of it.
+test "cleanup dialog: opening a worker whose cleanup waits for you opens the modal" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s1", .title = "Main", .status = .idle }});
+    try app.set_current("s1");
+    try app.workers.update(.{
+        .session = "yw_1",
+        .state = "done",
+        .name = "Tune the parser",
+        .needs_you = true,
+        .result = "needs you: two dirty files",
+    });
+    try app.workers.update(.{ .session = "yw_2", .state = "running", .name = "Drop the cache" });
+
+    app.open_worker(0);
+    try testing.expect(app.cleanup.open);
+    try testing.expectEqual(@as(u32, 1), app.cleanup.run_count);
+    try testing.expectEqualStrings("yw_1", app.cleanup.items()[0].id());
+    try testing.expectEqualStrings("two dirty files", app.cleanup.items()[0].why());
+    try testing.expectEqual(@as(?u32, null), app.active_worker_tab());
+
+    app.cleanup.close();
+    app.open_worker(1);
+    try testing.expect(!app.cleanup.open);
+    try testing.expect(app.active_worker_tab() != null);
+}
+
 // reference: src/gui/app_cleanup.odin:222
 test "cleanup dialog: add_run deduplicates, strips prefix, and filters by project" {
     var k: CleanupDialog = .{};

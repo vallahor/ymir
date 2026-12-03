@@ -18,6 +18,14 @@ const IconTile = components.IconTile;
 const IconButton = components.IconButton;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
+const RaisedCard = components.RaisedCard;
+const CenterRow = components.CenterRow;
+const Chevron = components.Chevron;
+const Rule = components.Rule;
+const KeyHint = components.KeyHint;
+const OptionRow = components.OptionRow;
+const SideRow = components.SideRow;
+const TextLine = components.TextLine;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -147,6 +155,36 @@ test "kit: TextLink pads xs in pixels and none in cells, raised and strong under
     try expect_equal(cell_label.width, try width_of(cells_ctx, "link"));
 }
 
+const TextLineView = struct {
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+        return div().flex_col().w(.{ .fixed = 200 }).tag("col")
+            .child(TextLine.new(elements.text("Ask first"), 30).tag("line"))
+            .child(TextLine.new(elements.text("Plan"), 20).w(.{ .fixed = 40 }).tag("narrow"));
+    }
+};
+
+// no reference test: git grep a0301b53d -- src/ has no element TextLine; the access menu rows
+// of src/gui/app_header.odin center a name and its note in lines of a fixed height.
+test "kit: TextLine fills its parent's width and centers its text in its height" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TextLineView = .{};
+    const root: elements.Root(TextLineView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const line = try box_of(ctx, "line");
+    try expect_equal(@as(f32, 200), line.width);
+    try expect_equal(@as(f32, 30), line.height);
+    const label = try text_box(&t, "\"Ask first\"");
+    try std.testing.expectApproxEqAbs(line.y + (line.height - label.height) / 2, label.y, 1);
+    const narrow = try box_of(ctx, "narrow");
+    try expect_equal(@as(f32, 40), narrow.width);
+    try expect_equal(@as(f32, 20), narrow.height);
+}
+
 /// A row in begin/end code, as a screen draws it.
 const Screen = struct {
     fired: u32 = 0,
@@ -211,4 +249,393 @@ test "kit: FoldSummary shows the dot only for a color and the count only above 0
     _ = try t.settle(ctx, &screen);
     try expect(!line_has(&t, "icon=circle_dot", ""));
     try expect(!line_has(&t, "color=faint \"", "role=small"));
+}
+
+const CardView = struct {
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+        return div().flex_col().w(.grow).tag("col").child(RaisedCard.new().tag("card")
+            .child(CenterRow.new().tag("row").child(elements.text("Name"))
+                .child(elements.text("Tall").text_role(.h2)))
+            .child(elements.text("Body")));
+    }
+};
+
+// no reference test: git grep a0301b53d -- src/ has no element RaisedCard; the Nets place,
+// transition and replay cards (src/gui/app_nets.odin) are raised bordered columns.
+test "kit: RaisedCard is a full-width raised column with a thin border, sm padding, xs gap" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: CardView = .{};
+    const root: elements.Root(CardView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const card = try box_of(ctx, "card");
+    try expect_equal(try width_of(ctx, "col"), card.width);
+    try expect(line_has(&t, "color=raised radius=round", "tag=card"));
+    const pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    const row = try box_of(ctx, "row");
+    try expect_equal(card.x + pad, row.x);
+    const body = try text_box(&t, "\"Body\"");
+    try expect_equal(row.y + row.height + gap, body.y);
+}
+
+// no reference test: git grep a0301b53d -- src/ has no element CenterRow; the Git and Nets
+// bars (src/gui/app_git.odin, src/gui/app_nets.odin) center their items with an xs gap.
+test "kit: CenterRow fills the width, centers its items and keeps them xs apart" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: CardView = .{};
+    const root: elements.Root(CardView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const card = try box_of(ctx, "card");
+    const row = try box_of(ctx, "row");
+    const pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    try expect_equal(card.width - 2 * pad, row.width);
+    const name = try text_box(&t, "\"Name\"");
+    const tall = try text_box(&t, "\"Tall\"");
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    try expect_equal(name.x + name.width + gap, tall.x);
+    try expect(name.height < tall.height);
+    try expect_equal(name.y + name.height / 2, tall.y + tall.height / 2);
+}
+
+/// Chevrons and rules in begin/end code and as elements, as the timeline and the plan draw them.
+const FoldScreen = struct {
+    open: bool = true,
+
+    pub fn run(screen: *FoldScreen, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{
+            .tag = "fold_col",
+            .width = .grow,
+            .direction = .column,
+        });
+        try Chevron.put(ctx, @src(), screen.open, .{ .tag = "fold" });
+        try Chevron.put(ctx, @src(), !screen.open, .{ .color = .faint });
+        try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
+        _ = try element.box_begin(ctx, @src(), .{ .tag = "fold_row", .height = .{ .fixed = 10 } });
+        try Rule.put_v(ctx, @src(), 2);
+        element.box_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, Chevron.new(screen.open).text_color(.accent).tag("fold_el").at(@src()));
+        element.box_end(ctx);
+    }
+};
+
+// no reference test: git grep a0301b53d -- src/ has no element Chevron; the folds of
+// src/gui/app_thinking.odin:35 and src/gui/app_ask.odin:385 draw Chevron_Down open,
+// Chevron_Right shut.
+test "kit: Chevron points down while open and right while shut, muted unless given a color" {
+    const Icon = @import("command.zig").Icon;
+    try expect_equal(Icon.chevron_down, Chevron.icon_of(true));
+    try expect_equal(Icon.chevron_right, Chevron.icon_of(false));
+    try expect_equal(Icon.oct_chevron_down, Chevron.icon_in(.octicon, true));
+    try expect_equal(Icon.oct_chevron_right, Chevron.icon_in(.octicon, false));
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: FoldScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "16x16 role=ui color=muted", "icon=chevron_down tag=fold"));
+    try expect(line_has(&t, "color=faint", "icon=chevron_right"));
+    try expect(line_has(&t, "color=accent", "icon=chevron_down tag=fold_el"));
+    screen.open = false;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "color=muted", "icon=chevron_right tag=fold"));
+    try expect(line_has(&t, "color=faint", "icon=chevron_down"));
+}
+
+// no reference test: git grep a0301b53d -- src/ has no element Rule; the plan view's step bar
+// (src/gui/app_plan.odin:204) and line (src/gui/app_plan.odin:236) are rects in THEME.border.
+test "kit: Rule fills its line in the border color, one pixel thin and none in cells" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: FoldScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    const width = try width_of(ctx, "fold_col");
+    var buffer: [64]u8 = undefined;
+    const across = try std.mem.print(&buffer, "{d}x1 color=border", .{width});
+    try expect(line_has(&t, "rectangle ", across));
+    try expect(line_has(&t, "rectangle ", "2x10 color=border"));
+
+    const cells_ctx = try Context.create(gpa, .{});
+    defer cells_ctx.destroy(gpa);
+    var cells: Testing = .init(gpa, CELLS);
+    defer cells.deinit();
+    _ = try cells.settle(cells_ctx, &screen);
+    try expect_equal(@as(f32, 0), Rule.hairline(cells_ctx));
+    try expect_equal(@as(f32, 1), Rule.hairline(ctx));
+}
+
+/// A timeline row: a lane, then a label, in a row 30 high.
+const LaneScreen = struct {
+    lane: @import("id.zig").Id = .none,
+
+    pub fn run(screen: *LaneScreen, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .tag = "lane_row", .height = .{ .fixed = 30 } });
+        screen.lane = try IconTile.put_lane(ctx, @src(), .brain, .accent);
+        _ = try element.label(ctx, @src(), "Thought", .{});
+        element.box_end(ctx);
+    }
+};
+
+// reference: src/gui/app_thinking.odin:35 (the row's icon lane, a glyph centered in its rows)
+// no reference test: git grep a0301b53d -- src/ has no element for the lane; the timeline rows
+// (src/gui/app_tools.odin) center a 16-point glyph in a 24-point lane.
+test "kit: IconTile.lane is as tall as its row, 1.5 glyphs wide in pixels and one cell in cells" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: LaneScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    const lane = ctx.box_of(screen.lane) orelse return error.TagNotFound;
+    const glyph = try text_box(&t, "icon=brain");
+    try expect_equal(@as(f32, 30), lane.height);
+    try expect_equal(glyph.width * 1.5, lane.width);
+    try expect_equal(lane.x + glyph.width / 4, glyph.x);
+    try expect(line_has(&t, "role=ui color=accent", "icon=brain"));
+
+    const cells_ctx = try Context.create(gpa, .{});
+    defer cells_ctx.destroy(gpa);
+    var cells: Testing = .init(gpa, CELLS);
+    defer cells.deinit();
+    _ = try cells.settle(cells_ctx, &screen);
+    const cell_lane = cells_ctx.box_of(screen.lane) orelse return error.TagNotFound;
+    try expect_equal(@as(f32, 1), cell_lane.width);
+}
+
+/// Key hints and option rows in begin/end code and as elements, as the ask card draws them.
+const OptionScreen = struct {
+    disabled: bool = false,
+    picked: bool = false,
+    keyed: bool = false,
+    hot: bool = false,
+
+    pub fn run(screen: *OptionScreen, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{
+            .tag = "option_col",
+            .width = .grow,
+            .direction = .column,
+        });
+        _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
+        try KeyHint.put(ctx, @src(), "Cmd+K", .{ .tag = "hint", .disabled = screen.disabled });
+        element.box_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, KeyHint.new("Esc").tag("hint_el").at(@src()));
+        try tree.lower(ctx, OptionRow.new(.{
+            .hint = "1",
+            .label = "SQLite",
+            .description = "a file",
+            .picked = screen.picked,
+            .keyed = screen.keyed,
+            .hot = screen.hot,
+        }).tag("one_line").at(@src()));
+        var row = try tree.begin(ctx, OptionRow.new(.{
+            .label = "Postgres",
+            .description = "a server",
+            .one_line = false,
+        }).tag("stacked").at(@src()));
+        _ = try element.label(ctx, @src(), "chip", .{});
+        row.end(ctx);
+        element.box_end(ctx);
+    }
+};
+
+// reference: src/gui/app_settings_nav.odin:490 (keycap: a key name in a small box)
+// no reference test: git -C odin/ymir grep -n 'keycap' a0301b53d -- 'src/gui/*test*' finds none;
+// the cap look and its 44x18 box come from badge_test.zig ("Cmd+K", mono 8 per glyph).
+test "kit: KeyHint is a key name in a chip cap with mono text, faint when disabled" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: OptionScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    const cap = try box_of(ctx, "hint");
+    try expect_equal(@as(f32, 44), cap.width);
+    try expect_equal(@as(f32, 18), cap.height);
+    try expect(line_has(&t, "rectangle ", "color=raised radius=chip tag=hint"));
+    try expect(line_has(&t, "role=mono color=text", "\"Cmd+K\""));
+    try expect(line_has(&t, "border ", "kind=thin radius=chip"));
+    try expect(line_has(&t, "radius=chip tag=hint_el", "rectangle "));
+    try expect(line_has(&t, "role=mono color=text", "\"Esc\""));
+    screen.disabled = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "role=mono color=faint", "\"Cmd+K\""));
+
+    const cells_ctx = try Context.create(gpa, .{});
+    defer cells_ctx.destroy(gpa);
+    var cells: Testing = .init(gpa, CELLS);
+    defer cells.deinit();
+    _ = try cells.settle(cells_ctx, &screen);
+    try expect_equal(@as(f32, 1), (try box_of(cells_ctx, "hint")).height);
+    try expect(!line_has(&cells, "border ", "radius=chip"));
+}
+
+// reference: src/gui/app_ask.odin:474 (the option row: the keycap of its digit, then its text)
+// no reference test: git -C odin/ymir grep -n 'ask_row' a0301b53d -- 'src/gui/*test*' finds
+// none; src/gui/app_ask.odin:626 (ask_row) puts the description inline or under the label.
+test "kit: OptionRow puts its key hint, label and description, filled when picked or hot" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: OptionScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "role=mono color=text", "\"1\""));
+    try expect(line_has(&t, "role=ui color=text", "\"SQLite\""));
+    try expect(line_has(&t, "role=small color=muted", "\"a file\""));
+    try expect(!line_has(&t, "rectangle ", "tag=one_line"));
+    try expect_equal(try width_of(ctx, "option_col"), try width_of(ctx, "one_line"));
+    const label = try text_box(&t, "\"SQLite\"");
+    const description = try text_box(&t, "\"a file\"");
+    try expect(description.x > label.x + label.width);
+    try expect(description.y < label.y + label.height);
+    const hint = try text_box(&t, "\"1\"");
+    try expect(hint.x < label.x);
+    const stacked = try text_box(&t, "\"Postgres\"");
+    const under = try text_box(&t, "\"a server\"");
+    try expect_equal(stacked.x, under.x);
+    try expect(under.y >= stacked.y + stacked.height);
+    const chip = try text_box(&t, "\"chip\"");
+    try expect(chip.x > stacked.x + stacked.width);
+
+    screen.picked = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "color=selection", "tag=one_line"));
+    try expect(line_has(&t, "color=strong", "\"SQLite\""));
+    screen.picked = false;
+    screen.keyed = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "color=selection", "tag=one_line"));
+    try expect(line_has(&t, "role=ui color=text", "\"SQLite\""));
+    screen.keyed = false;
+    screen.hot = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "color=hover", "tag=one_line"));
+    try expect(line_has(&t, "color=strong", "\"SQLite\""));
+}
+
+/// A group header over a row, in the states that the view sets.
+const SideRowView = struct {
+    hot: bool = false,
+    selected: bool = false,
+    cursor: bool = false,
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(view: *@This(), window: *Window, _: *Cx) Element {
+        const ctx = window.context();
+        const head_id = ctx.make_id(@src(), .none) catch return .none;
+        const row_id = ctx.make_id(@src(), .none) catch return .none;
+        const look: SideRow.Look = .{
+            .height = 30,
+            .hot = view.hot,
+            .selected = view.selected,
+            .cursor = view.cursor,
+        };
+        return div().flex_col().w(.{ .fixed = 200 }).tag("list")
+            .child(SideRow.header(head_id, .{ .id = head_id }, .{ .height = 32, .hot = view.hot })
+                .tag("head").child(SideRow.label("ymir", .bold, .text)))
+            .child(SideRow.new(row_id, .{ .id = row_id }, look).tag("row")
+            .child(SideRow.icon(.circle, 16, .muted))
+            .child(SideRow.label("A session title", .medium, .strong))
+            .child(SideRow.meta("3m", .faint)));
+    }
+};
+
+// no reference test: git grep -n -i 'side_row' a0301b53d -- src/ finds nothing; the rows of
+// src/gui/app_sidebar.odin:737 and :972 draw a hover pill, a selection pill and a raised header.
+test "kit: SideRow pills the hot row, the selection over it, and a raised card header" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: SideRowView = .{};
+    const root: elements.Root(SideRowView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const row = try box_of(ctx, "row");
+    try expect_equal(@as(f32, 30), row.height);
+    try expect_equal(@as(f32, 200), row.width);
+    try expect_equal(@as(f32, 32), (try box_of(ctx, "head")).height);
+    try expect(!line_has(&t, "color=hover", "tag=row"));
+    try expect(!line_has(&t, "color=raised", "tag=head"));
+    try expect(line_has(&t, "color=muted", "icon=circle"));
+    try expect(line_has(&t, "color=strong \"A session title\"", "role=medium"));
+    try expect(line_has(&t, "role=small color=faint", "\"3m\""));
+    view.hot = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(line_has(&t, "color=hover radius=round", "tag=row"));
+    try expect(line_has(&t, "color=raised radius=card", "tag=head"));
+    view.cursor = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(line_has(&t, "color=raised radius=round", "tag=row"));
+    view.selected = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(line_has(&t, "color=selection radius=round", "tag=row"));
+}
+
+/// A row in begin/end code that counts the right presses of its menu hook.
+const MenuScreen = struct {
+    presses: u32 = 0,
+    at: metrics.Point = .{ .x = 0, .y = 0 },
+
+    pub fn run(screen: *MenuScreen, ctx: *Context) Error!void {
+        const id = try ctx.make_id(@src(), .none);
+        const hit = try element.interact(ctx, @src(), id, .{ .tab = null });
+        if (SideRow.right_press(ctx, hit)) |point| {
+            screen.presses += 1;
+            screen.at = point;
+        }
+        _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .width = .grow });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, SideRow.new(id, hit, .{ .height = 24 }).tag("menu_row")
+            .child(SideRow.meta("Row", .text)));
+        try tree.lower(ctx, Gap.h(40).tag("below"));
+        element.box_end(ctx);
+    }
+};
+
+// no reference test: git grep -n -i 'side_row' a0301b53d -- src/ finds nothing; the rows of
+// src/gui/app_sidebar.odin:737 and :896 open their menu on a right press in their box.
+test "kit: SideRow right_press takes a right press on the row, not a left one or one outside" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: MenuScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    const center = try Testing.center_of(ctx, "menu_row");
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = center } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = center } });
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 0), screen.presses);
+    const below = try Testing.center_of(ctx, "below");
+    try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = below } });
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 0), screen.presses);
+    try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = center } });
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 1), screen.presses);
+    try expect_equal(center.x, screen.at.x);
+    try expect_equal(center.y, screen.at.y);
 }

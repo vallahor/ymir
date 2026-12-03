@@ -3,6 +3,7 @@ const Wave7Editing = @This();
 const std = @import("std");
 const Button = @import("kit/button.zig");
 const component = @import("component.zig");
+const SectionHeader = @import("kit/section_header.zig");
 const context = @import("context.zig");
 const editor = @import("editor.zig");
 const element = @import("element.zig");
@@ -40,7 +41,7 @@ pub fn draw(page: *Wave7Editing, ctx: *Context) Error!void {
         page.query_len = query.len;
         page.draft_len = draft.len;
     }
-    try component.section(ctx, @src(), "Code editor");
+    try SectionHeader.new("Code editor").show(ctx, @src());
     var syntax: [2]editor.CodeSpan = undefined;
     const spans = sample_spans(source.text(), &syntax);
     const fold = sample_fold(source.text());
@@ -67,7 +68,7 @@ pub fn draw(page: *Wave7Editing, ctx: *Context) Error!void {
         error.EditorLimit, error.InvalidCodeSpan => unreachable,
         else => |context_error| return context_error,
     };
-    try component.section(ctx, @src(), "Tags input");
+    try SectionHeader.new("Tags input").show(ctx, @src());
     _ = try tags_input.tags_input(ctx, @src(), &page.tags, &draft, .{
         .input_tag = "editing-tag",
         .remove_tags = &.{ "editing-remove-first", "editing-remove-second" },

@@ -694,6 +694,17 @@ pub const App = struct {
 
     pub fn open_worker(app: *App, index: u32) void {
         if (index >= app.worker_count()) return;
+        // A worker whose cleanup waits for you opens the cleanup modal, not its tab
+        // (src/gui/main.odin:841).
+        if (app.workers.meta[index].needs_you) {
+            app.cleanup.open_worker(.{
+                .id = app.workers.session_id(index),
+                .label = app.worker_label(index),
+                .result = app.workers.meta[index].result.get(),
+                .needs_you = true,
+            });
+            return;
+        }
         if (app.active_worker_tab()) |cur_tab| {
             if (app.workers.index_at(cur_tab) != index) app.save_active_worker_cache();
         } else if (app.current()) |cur_id| {

@@ -102,7 +102,7 @@ fn record_box(recorded: []const u8, head: []const u8, part: []const u8) ?Rect {
 }
 
 const badges = @import("badge.zig");
-const Kbd = @import("kit/kbd.zig");
+const KeyHint = @import("kit/key_hint.zig");
 const Badge = @import("kit/badge.zig");
 
 const Chips = struct {
@@ -116,7 +116,8 @@ const Chips = struct {
             .tone = .accent,
             .disabled = screen.disabled,
         });
-        try Kbd.draw(ctx, @src(), "Cmd+K", .{ .tag = "kbd", .disabled = screen.disabled });
+        const look: KeyHint.Look = .{ .tag = "kbd", .disabled = screen.disabled };
+        try KeyHint.put(ctx, @src(), "Cmd+K", look);
         element.box_end(ctx);
     }
 };

@@ -14,7 +14,6 @@ const menu_file = @import("menu.zig");
 const metrics = @import("metrics.zig");
 const popover_file = @import("popover.zig");
 const renderer = @import("renderer.zig");
-const tabs_file = @import("tabs.zig");
 const Testing = @import("testing.zig").Testing;
 const text_input = @import("text_input.zig");
 
@@ -37,7 +36,7 @@ const Picker = components.Picker;
 const ListRow = components.ListRow;
 const Spinner = components.Spinner;
 const Badge = components.Badge;
-const Kbd = components.Kbd;
+const KeyHint = components.KeyHint;
 const Toggle = components.Toggle;
 const Clipboard = components.Clipboard;
 const div = elements.div;
@@ -665,18 +664,19 @@ test "components: Tabs switch panels, skip disabled tabs, and report close" {
         pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
             return div().flex_col().w_full().gap(.xs).p(.xs)
                 .child(
-                    Tabs.new("tabs", &v.selected, &LABELS, .{
-                        .variant = .underline,
-                        .disabled_items = &DISABLED,
-                        .closable_items = &CLOSABLE,
-                    })
+                    Tabs.new(&v.selected, &LABELS)
+                        .variant(.underline)
+                        .disabled_items(&DISABLED)
+                        .closable_items(&CLOSABLE)
+                        .element()
+                        .id("tabs")
                         .tag("tabs")
                         .size(.md)
                         .on_change(cx.listener(@This().on_change))
                         .on_close(cx.listener(@This().on_close)),
                 )
-                .child(Tabs.panel("p0", v.selected, 0).child(Label.new("Panel Diff")))
-                .child(Tabs.panel("p2", v.selected, 2).child(Label.new("Panel Log")));
+                .child(Tabs.panel(v.selected, 0).id("p0").child(Label.new("Panel Diff")))
+                .child(Tabs.panel(v.selected, 2).id("p2").child(Label.new("Panel Log")));
         }
 
         fn on_change(v: *@This(), cx: *Cx) void {
@@ -737,7 +737,7 @@ test "components: frames after the first allocate nothing" {
                 .child(Button.new("b").tag("b").label("Go").on_click(cx.listener(@This().hit)))
                 .child(IconButton.new("ib", .refresh).tooltip("Refresh"))
                 .child(Input.new(.none).value(&v.buf).placeholder("x").element().id("in"))
-                .child(Tabs.new("t", &v.tab, &.{ "A", "B" }, .{}))
+                .child(Tabs.new(&v.tab, &.{ "A", "B" }).element().id("t"))
                 .child(Popover.new().element("p", &v.open, Button.new("pt").label("P")));
         }
 
@@ -1202,14 +1202,14 @@ test "components: Spinner records as Spinner.draw in pixels and cells" {
 }
 
 // no reference test: git grep -n "fn div" a0301b53d -- src has 0 hits; the reference app has
-// no element API, so the elements are checked against the begin/end badge and key cap.
-test "components: Badge and Kbd record as Badge.draw and Kbd.draw in pixels and cells" {
+// no element API, so the element is checked against the begin/end badge.
+test "components: Badge records as Badge.draw beside a KeyHint in pixels and cells" {
     const Old = struct {
         pub fn run(_: @This(), ctx: *Context) Error!void {
             _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
             try Badge.draw(ctx, @src(), "Online", .{ .tag = "on", .tone = .success });
             try Badge.draw(ctx, @src(), "Off", .{ .tag = "off", .disabled = true });
-            try Kbd.draw(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
+            try KeyHint.put(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
             element.box_end(ctx);
         }
     };
@@ -1218,7 +1218,7 @@ test "components: Badge and Kbd record as Badge.draw and Kbd.draw in pixels and 
             return div().gap(.sm).p(.sm)
                 .child(Badge.new("Online", .success).tag("on"))
                 .child(Badge.new("Off", .neutral).tag("off").disabled(true))
-                .child(Kbd.new("Cmd+K").tag("kbd"));
+                .child(KeyHint.new("Cmd+K").tag("kbd"));
         }
     };
     for ([2]metrics.Metrics{ PIXELS, CELLS }) |m| {

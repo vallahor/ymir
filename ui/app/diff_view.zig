@@ -2406,12 +2406,11 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
             pass.percent,
         ));
     }
-    const arrow: Icon = if (file.open) .chevron_down else .chevron_right;
     const copied = view.copied == index;
     const gap = if (pixels) m.gap(.sm) else 0;
     const button = sizes.row_button;
     row = row
-        .child(icon_cell(pixels, ymui.components.Icon.new(arrow), sizes.row_icon))
+        .child(icon_cell(pixels, ymui.components.Chevron.new(file.open), sizes.row_icon))
         .child(icon_cell(pixels, ymui.components.Icon.file(file.icon), sizes.row_icon))
         .child(blank(if (pixels) m.gap(.toolbar_pad) else 0))
         .child(row_path(view.path(index), path_color(view, index)))
@@ -2741,8 +2740,7 @@ fn render_tree(pass: *TreePass, window: *elements.Window, cx: *TreeCx) Element {
                 @as(f32, @floatFromInt(@min(node.depth, 4)))));
         }
         if (node.is_dir) {
-            const chev: Icon = if (shut) .chevron_right else .chevron_down;
-            row = row.child(ymui.components.Icon.new(chev).text_role(.small).text_color(.faint)
+            row = row.child(ymui.components.Chevron.new(!shut).text_role(.small).text_color(.faint)
                 .icon_size(.small))
                 .child(elements.text(node_name).text_role(.small).text_color(.muted)
                 .whitespace_nowrap());

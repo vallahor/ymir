@@ -32,11 +32,18 @@ const FoldSummary = components.FoldSummary;
 const Badge = components.Badge;
 const Clipboard = components.Clipboard;
 const DiffStat = components.DiffStat;
-const Kbd = components.Kbd;
 const ListRow = components.ListRow;
 const Picker = components.Picker;
 const Spinner = components.Spinner;
 const Toggle = components.Toggle;
+const RaisedCard = components.RaisedCard;
+const CenterRow = components.CenterRow;
+const Chevron = components.Chevron;
+const Rule = components.Rule;
+const KeyHint = components.KeyHint;
+const OptionRow = components.OptionRow;
+const SideRow = components.SideRow;
+const TextLine = components.TextLine;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -91,12 +98,12 @@ pub fn draw(page: *Page, ctx: *Context) Error!void {
     return elements.mount(ctx, Page, page, Page.render);
 }
 
-pub fn render(page: *Page, _: *Window, cx: *Cx) Element {
+pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
     return div().flex_col().size_full().gap(.md).tag("components_page")
         .child(section_buttons(page, cx))
         .child(section_labels_icons())
         .child(section_icon_buttons(page, cx))
-        .child(section_kit())
+        .child(section_kit(window))
         .child(section_kit_status())
         .child(section_inputs(page, cx))
         .child(section_lists(page, cx))
@@ -182,10 +189,20 @@ fn section_labels_icons() Element {
     );
 }
 
-/// The kit of list rows: tiles, hover actions, the marks of a folded group and a text link.
-fn section_kit() Element {
+/// The kit of list rows: tiles, hover actions, the marks of a folded group, a text link and
+/// sidebar rows (a hot header, a hot row and a selected row).
+fn section_kit(window: *Window) Element {
+    const ctx = window.context();
+    const card = RaisedCard.new().tag("comp_kit_card").child(CenterRow.new()
+        .child(Label.small("RaisedCard, CenterRow:").text_color(.muted))
+        .child(FoldSummary.new(.accent, 2)));
+    const head_id = ctx.make_id(@src(), .none) catch return .none;
+    const hot_id = ctx.make_id(@src(), .none) catch return .none;
+    const picked_id = ctx.make_id(@src(), .none) catch return .none;
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
-        .child(Label.h3("Kit: list rows"))
+        .child(Label.h3("Kit: list rows")).child(card)
+        .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
+        .child(OptionRow.new(.{ .hint = "2", .label = "Postgres", .keyed = true }))
         .child(
         div().flex_row().gap(.sm).items_center()
             .child(Label.small("IconTile:").text_color(.muted))
@@ -199,7 +216,39 @@ fn section_kit() Element {
             .child(Label.small("FoldSummary:").text_color(.muted))
             .child(FoldSummary.new(.warning, 3))
             .child(Gap.w(16))
-            .child(TextLink.new(elements.text("Show 4 more")).tag("comp_kit_link")),
+            .child(TextLink.new(elements.text("Show 4 more")).tag("comp_kit_link"))
+            .child(Gap.w(16))
+            .child(Label.small("Chevron open, shut:").text_color(.muted))
+            .child(Chevron.new(true).text_color(.muted))
+            .child(Chevron.new(false).text_color(.muted))
+            .child(Gap.w(16))
+            .child(Label.small("KeyHint:").text_color(.muted))
+            .child(KeyHint.new("Cmd+K"))
+            .child(Gap.w(16))
+            .child(Label.small("IconTile.lane:").text_color(.muted))
+            .child(div().h(.{ .fixed = 24 }).child(IconTile.lane(.brain).text_color(.accent)))
+            .child(Gap.w(16))
+            .child(Label.small("Rule:").text_color(.muted))
+            .child(div().w(.{ .fixed = 40 }).h(.{ .fixed = 16 }).items_center()
+                .child(Rule.h(1)))
+            .child(Gap.w(16))
+            .child(div().w(.{ .fixed = 120 }).child(SideRow.header(head_id, .{ .id = head_id }, .{
+                .height = 30,
+                .hot = true,
+            }).tag("comp_side_head").child(SideRow.icon(.oct_folder, 16, .text))
+                .child(SideRow.label("ymir", .bold, .strong))))
+            .child(div().w(.{ .fixed = 140 }).child(SideRow.new(hot_id, .{ .id = hot_id }, .{
+                .height = 30,
+                .hot = true,
+            }).tag("comp_side_hot").child(SideRow.icon(.circle, 16, .muted))
+                .child(SideRow.label("Session", .medium, .strong))
+                .child(SideRow.meta("3m", .faint))))
+            .child(div().w(.{ .fixed = 140 }).child(SideRow.new(picked_id, .{ .id = picked_id }, .{
+                .height = 30,
+                .selected = true,
+            }).tag("comp_side_selected").child(SideRow.icon(.circle, 16, .focus))
+                .child(SideRow.label("Open", .medium, .strong)).child(SideRow.meta("now", .faint))))
+            .child(TextLine.new(Label.small("TextLine: a centered line").text_color(.muted), 24)),
     );
 }
 
@@ -215,7 +264,6 @@ fn section_kit_status() Element {
                 .child(Gap.w(16))
                 .child(Badge.new("Online", .success).tag("comp_kit_badge"))
                 .child(Badge.new("Failed", .danger))
-                .child(Kbd.new("Cmd+K"))
                 .child(Gap.w(16))
                 .child(Spinner.new("comp_kit_spinner").size(.md).tag("comp_kit_spinner"))
                 .child(Toggle.new("comp_kit_toggle").label("Wrap").selected(true)
@@ -377,24 +425,23 @@ fn section_overlays_tabs(page: *Page, cx: *Cx) Element {
         div().flex_col().flex_1().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
             .child(Label.h3("Tabs"))
             .child(
-                Tabs.new("comp_tabs", &page.tab_selected, &TAB_LABELS, .{
-                    .variant = .underline,
-                    .disabled_items = &TAB_DISABLED,
-                    .closable_items = &TAB_CLOSABLE,
-                }).tag("comp_tabs").size(.md),
+                Tabs.new(&page.tab_selected, &TAB_LABELS)
+                    .variant(.underline)
+                    .disabled_items(&TAB_DISABLED)
+                    .closable_items(&TAB_CLOSABLE)
+                    .element().id("comp_tabs").tag("comp_tabs").size(.md),
             )
             .child(
-                Tabs.panel("tp0", page.tab_selected, 0)
+                Tabs.panel(page.tab_selected, 0).id("tp0")
                     .child(Label.small("Overview tab content").text_color(.muted)),
             )
             .child(
-                Tabs.panel("tp1", page.tab_selected, 1)
+                Tabs.panel(page.tab_selected, 1).id("tp1")
                     .child(Label.small("States tab content").text_color(.muted)),
             )
             .child(
-            Tabs.new("comp_pills", &page.pill_selected, &PILL_LABELS, .{
-                .variant = .pill,
-            }).size(.sm),
+            Tabs.new(&page.pill_selected, &PILL_LABELS).variant(.pill)
+                .element().id("comp_pills").size(.sm),
         ),
     );
 }

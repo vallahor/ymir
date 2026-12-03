@@ -6,6 +6,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const wire = @import("ymir_client").wire;
 const controls = @import("settings_controls.zig");
+const SettingsRow = ymui.components.SettingsRow;
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
@@ -485,13 +486,12 @@ pub fn draw(
                 .off => 2,
             } else 0;
             const opts = [_][]const u8{ "Inherit", "On", "Off" };
-            const row = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = @as(u64, @backingInt(scope)) * 4 + 0 },
-                .title = title,
-                .description = layer_note,
-                .dirty = at != 0,
-            });
-            defer controls.settings_row_end(ctx);
+            const row = try SettingsRow.new(title)
+                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 0 })
+                .description(layer_note)
+                .dirty(at != 0)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
             if (row.reset and edit == null) {
                 edit = .{ .set = .{ .scope = scope, .key = .sandbox, .value = .inherit } };
             }
@@ -530,12 +530,11 @@ pub fn draw(
             const opts_4 = [_][]const u8{ "Inherit", "On", "Off", "Localhost" };
             const opts_5 = [_][]const u8{ "Inherit", "On", "Off", "Localhost", "Allowlist" };
             const opts: []const []const u8 = if (has_allowlist) &opts_5 else &opts_4;
-            const row = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = @as(u64, @backingInt(scope)) * 4 + 1 },
-                .title = title,
-                .dirty = at != 0,
-            });
-            defer controls.settings_row_end(ctx);
+            const row = try SettingsRow.new(title)
+                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 1 })
+                .dirty(at != 0)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
             if (row.reset and edit == null) {
                 edit = .{ .set = .{ .scope = scope, .key = .sandbox_net, .value = .inherit } };
             }
@@ -572,12 +571,11 @@ pub fn draw(
                 .all => 3,
             } else 0;
             const opts = [_][]const u8{ "Inherit", "Ask", "Read-only", "All" };
-            const row = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = @as(u64, @backingInt(scope)) * 4 + 2 },
-                .title = title,
-                .dirty = at != 0,
-            });
-            defer controls.settings_row_end(ctx);
+            const row = try SettingsRow.new(title)
+                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 2 })
+                .dirty(at != 0)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
             if (row.reset and edit == null) {
                 edit = .{ .set = .{ .scope = scope, .key = .sandbox_bash, .value = .inherit } };
             }
@@ -651,12 +649,11 @@ pub fn draw(
                 ) catch grant.slice(),
             };
             const key_num: u64 = 100 + @as(u64, @backingInt(scope)) * GRANTS_MAX + idx;
-            _ = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = key_num },
-                .title = title,
-                .description = grant_note,
-            });
-            defer controls.settings_row_end(ctx);
+            _ = try SettingsRow.new(title)
+                .key(.{ .number = key_num })
+                .description(grant_note)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
             var tag_buf: [32]u8 = undefined;
             const tag = std.mem.print(
                 &tag_buf,

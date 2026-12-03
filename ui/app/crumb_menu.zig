@@ -310,12 +310,7 @@ pub const Menu = struct {
             });
         }
         if (parent) |p| {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .{ .fixed = if (ctx.metrics.unit == .pixel) 1 else 0 },
-                .fill = .border,
-            });
-            ymui.box_end(ctx);
+            try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
             const p_row = count;
             const pid = try ctx.make_id(@src(), .none);
             const phit = try ymui.element.interact(ctx, @src(), pid, .{ .tab = null });
@@ -429,12 +424,7 @@ pub const Menu = struct {
             if (hit.fired()) return menu.pick_project(ctx, row, entries);
         }
 
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .{ .fixed = if (ctx.metrics.unit == .pixel) 1 else 0 },
-            .fill = .border,
-        });
-        ymui.box_end(ctx);
+        try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
         const new_row: u32 = @intCast(entries.len);
         const nid = try ctx.make_id(@src(), .none);
         const nhit = try ymui.element.interact(ctx, @src(), nid, .{ .tab = null });

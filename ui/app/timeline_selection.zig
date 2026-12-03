@@ -303,51 +303,55 @@ pub fn end_box(s: *const Selection, ctx: *Context, timeline: *const model.Timeli
 
 /// Copies the current selection into `ctx.extras.clipboard`, returning `false` if empty or over
 /// `COPY_BYTES_MAX` without leaving a partial write in `ctx.text`.
+/// The text is what the rows draw: a reply's Markdown marks do not show.
+/// reference: src/gui/app_select.odin:480 (clip_set of sel_text)
 pub fn copy_selected(
     s: *const Selection,
     ctx: *Context,
     timeline: *const model.Timeline,
 ) Error!bool {
-    const first, const last = s.ordered(timeline) orelse return false;
+    // Write into the free capacity of `ctx.text`; only a whole copy takes the bytes.
+    const free = ctx.text.unusedCapacitySlice();
+    var out: std.Io.Writer = .fixed(free[0..@min(free.len, view_file.COPY_BYTES_MAX)]);
+    s.write_text(timeline, &out) catch |err| switch (err) {
+        error.WriteFailed => return false,
+    };
+    const size = out.end;
+    if (size == 0) return false;
+    const start: u32 = @intCast(ctx.text.items.len);
+    ctx.text.items.len += size;
+    ctx.extras.clipboard = .{ .start = start, .len = @intCast(size) };
+    return true;
+}
+
+/// The selected text as the rows draw it, a blank line between two rows' texts: a reply's
+/// Markdown marks do not show.
+/// reference: src/gui/app_select.odin:386-402 (sel_text)
+fn write_text(
+    s: *const Selection,
+    timeline: *const model.Timeline,
+    out: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    const first, const last = s.ordered(timeline) orelse return;
     const first_i = @backingInt(first.row);
     const last_i = @backingInt(last.row);
-    const separator = "\n\n";
-    var size: usize = 0;
-    var pieces: usize = 0;
     var i = first_i;
     while (i <= last_i) : (i += 1) {
         const row = timeline.row(i);
         if (!selectable_kind(row.kind)) continue;
-        const lo: usize = if (i == first_i) first.byte else 0;
-        const hi: usize = if (i == last_i) last.byte else row.body.len;
+        const lo: u32 = if (i == first_i) first.byte else 0;
+        const hi: u32 = if (i == last_i) last.byte else @intCast(row.body.len);
         if (lo >= hi or hi > row.body.len) continue;
-        if (pieces > 0) size += separator.len;
-        size += hi - lo;
-        pieces += 1;
+        const before = out.end;
+        if (before > 0) try out.writeAll("\n\n");
+        const text_start = out.end;
+        if (row.kind == .agent_message) {
+            try markdown.write_plain(row.body, lo, hi, out);
+        } else {
+            try out.writeAll(row.body[lo..hi]);
+        }
+        if (out.end == text_start) out.end = before;
     }
-    if (size == 0 or size > view_file.COPY_BYTES_MAX or
-        size > ctx.text.capacity - ctx.text.items.len)
-    {
-        return false;
-    }
-    var start_offset: ?u32 = null;
-    var written: usize = 0;
-    i = first_i;
-    while (i <= last_i) : (i += 1) {
-        const row = timeline.row(i);
-        if (!selectable_kind(row.kind)) continue;
-        const lo: usize = if (i == first_i) first.byte else 0;
-        const hi: usize = if (i == last_i) last.byte else row.body.len;
-        if (lo >= hi or hi > row.body.len) continue;
-        if (written > 0) _ = try ctx.add_text(separator);
-        const span = try ctx.add_text(row.body[lo..hi]);
-        if (start_offset == null) start_offset = span.start;
-        written += 1;
-    }
-    if (start_offset) |start| {
-        ctx.extras.clipboard = .{ .start = start, .len = @intCast(size) };
-    }
-    return true;
 }
 
 /// The plain text of a selection that a cite takes: at most the composer's cite buffer.
@@ -361,29 +365,9 @@ pub fn write_cite_body(
     timeline: *const model.Timeline,
     out: *std.Io.Writer,
 ) std.Io.Writer.Error!bool {
-    const first, const last = s.ordered(timeline) orelse return false;
-    const first_i = @backingInt(first.row);
-    const last_i = @backingInt(last.row);
     var plain_buffer: [CITE_PLAIN_BYTES_MAX]u8 = undefined;
     var plain: std.Io.Writer = .fixed(&plain_buffer);
-    var i = first_i;
-    while (i <= last_i) : (i += 1) {
-        const row = timeline.row(i);
-        if (!selectable_kind(row.kind)) continue;
-        const lo: u32 = if (i == first_i) first.byte else 0;
-        const hi: u32 = if (i == last_i) last.byte else @intCast(row.body.len);
-        if (lo >= hi or hi > row.body.len) continue;
-        const before = plain.end;
-        // A blank line between two rows' texts.
-        if (before > 0) try plain.writeAll("\n\n");
-        const text_start = plain.end;
-        if (row.kind == .agent_message) {
-            try markdown.write_plain(row.body, lo, hi, &plain);
-        } else {
-            try plain.writeAll(row.body[lo..hi]);
-        }
-        if (plain.end == text_start) plain.end = before;
-    }
+    try s.write_text(timeline, &plain);
     const text = std.mem.trim(u8, plain.buffered(), " \t\r\n");
     if (text.len == 0) return false;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -667,4 +651,46 @@ test "timeline selection: a cite of Markdown quotes the drawn text, not its mark
         "> Plugin openai-codex (CXP) carrega.\n>\n> Provider: dá\n\n",
         w.buffered(),
     );
+}
+
+// reference: src/gui/app_select_test.odin:32-42 (md_plain: the drawn texts, a blank line for
+// a paragraph break, a code block's lines and tabs) and src/gui/app_select.odin:480 (Copy
+// puts sel_text on the clipboard)
+test "timeline selection: copy of Markdown copies the drawn text, not its marks" {
+    const t = std.testing;
+    const ctx = try Context.create(t.allocator, .{});
+    defer ctx.destroy(t.allocator);
+    var timeline: model.Timeline = .init(t.allocator);
+    defer timeline.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const ev =
+        \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"a1",
+        \\"kind":"agent_message","status":"completed",
+        \\"data":{"text":"Some **bold** text\n\n\n\n```\na\n\tb\n```\n"}}}
+    ;
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    _ = try timeline.apply(
+        arena.allocator(),
+        try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(), ev, opts),
+    );
+    const body = timeline.row(0).body;
+    var sel: Selection = .{
+        .anchor = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 0 },
+        .end = .{
+            .row = .of(0),
+            .revision = timeline.row_revision(0),
+            .byte = @intCast(body.len),
+        },
+    };
+    try t.expect(try sel.copy_selected(ctx, &timeline));
+    try t.expectEqualStrings(
+        "Some bold text\n\na\n\tb",
+        ctx.event_text(ctx.extras.clipboard.?),
+    );
+
+    sel.anchor.?.byte = 2;
+    sel.end.?.byte = 9;
+    try t.expect(try sel.copy_selected(ctx, &timeline));
+    try t.expectEqualStrings("me bo", ctx.event_text(ctx.extras.clipboard.?));
 }
