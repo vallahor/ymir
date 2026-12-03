@@ -857,6 +857,8 @@ test "center: tabs, bubble and working line" {
     try testing.expectEqual(list.x + list.width, bubble.x + bubble.width);
     // reference: src/gui/app_working.odin:19 ("Working for %s" of the clock, i18n.odin:840)
     try testing.expect(std.mem.find(u8, t.recorded(), "Working for 0:00") != null);
+    // The script row has a failed nested call, so it is not routine and stays in view, out of
+    // the Show Work fold. reference: src/gui/app_compact_live.odin:47-49
     try expect_golden("center_turn_cells.txt", t.recorded());
     app.timeline.turn_status = .completed;
     _ = try t.settle(ctx, &app);
@@ -1106,11 +1108,10 @@ test "app timeline: messages, a code block, nested tool rows, and Enter opens a 
     _ = try t.settle(ctx, &app);
     try expect_golden("timeline_cells.txt", t.recorded());
 
-    // Up from the end reaches the notice, then the nested call, then its parent.
+    // Up from the end reaches the notice, then the nested call, then its parent. The parent
+    // has a failed call, so it stays out of a group.
+    // reference: src/gui/app_compact_live.odin:47-49
     for (0..3) |_| try t.press_key(.up, .{});
-    try t.press_key(.enter, .{});
-    _ = try t.settle(ctx, &app);
-    try testing.expect(app.view.groups_open.isSet(2));
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(@as(?u32, 2), app.view.cursor);
