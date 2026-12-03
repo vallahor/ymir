@@ -25,9 +25,9 @@ The output folder `OUT/gate-SHA` (SHA: the first 8 hex digits of REV) holds:
 
 | File | Content |
 |---|---|
-| `summary.txt` | one line per step, `STEP exit CODE` (128 plus the number for a signal), `parity not run: pin mismatch` when a pin differs, and `DONE` at the end. A failed clone gives `clone exit CODE` and `DONE`. |
+| `summary.txt` | one line per step, `STEP exit CODE` (128 plus the number for a signal), `parity not run: reference missing` when a reference binary cannot be read, `parity not run: pin mismatch` when a pin differs, and `DONE` at the end. A failed clone gives `clone exit CODE` and `DONE`. |
 | `STEP.log` | the stdout and stderr of the step |
-| `env.txt` | the zig and its version, the revision, the clone folder, the fff library (`(missing)` when it is not there) and one `PATH: OK` or `PATH: FAILED` line per pin |
+| `env.txt` | the zig and its version, the revision, the clone folder, the fff library (`(missing)` when it is not there) and one `PATH: OK`, `PATH: FAILED` or `PATH: FAILED open or read` line per pin |
 | `root` | the clone folder |
 
 The step exits with 0 when every step exits with 0, else with 1. A step has no timeout: the test step takes hours.
@@ -35,7 +35,7 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 | Option | Effect |
 |---|---|
 | `-Dgate_steps=fmt,doc_check` | runs only these steps (names from the list above; default: all) |
-| `-Dgate_reference=BIN` | the reference `ymir-server`; `fake_provider` is beside it. Default: `.ymir/local/runs/yw_3d057929e447a8cb/ref-a0301b53d/ymir-server` in the main checkout |
+| `-Dgate_reference=BIN` | the reference `ymir-server`; `fake_provider` is beside it. Default: `.ymir/local/runs/yw_3d057929e447a8cb/ref-a0301b53d/ymir-server` in the main checkout. A relative path is under the main checkout: the parent of `git rev-parse --git-common-dir` for a lane worktree, or the checkout that `objects/info/alternates` names for a shared clone |
 | `-Dgate_fff=LIB` | the fff library. Default: `YMIR_FFF_LIB`, else `ymir-gate/current/libfff_c.*` in the user cache folder (the preview build below makes it) |
 | `-Dgate_out=DIR` | the folder of `gate-SHA` (default `.ymir/local/runs` in the checkout) |
 | `-Dgate_path=DIRS` | folders put first on `PATH`. Default on macOS: `/opt/homebrew/bin` when it exists, for `rg` |
