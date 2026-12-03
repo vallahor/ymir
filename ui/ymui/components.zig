@@ -423,7 +423,8 @@ fn lower_icon_button_fixed(ctx: *Context, window: *Window, id: Id, node: Element
     const spinning = meta.loading or meta.spin;
     const face: ?progress.SpinFace = if (spinning) progress.spin_face(ctx, @src()) else null;
     const draw_icon = if (meta.loading) command.Icon.loader_circle else meta.icon;
-    const icon_size = meta.icon_size orelse if (draw_icon == .close) .small else .medium;
+    const icon_size: command.IconSize = meta.icon_size orelse
+        if (draw_icon == .close) .small else .medium;
     _ = try element.label(ctx, @src(), if (face) |f| f.glyph else draw_icon.glyph(), .{
         .color = resolved.text(),
         .icon_size = icon_size,
