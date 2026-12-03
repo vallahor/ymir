@@ -1809,6 +1809,47 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
 }
 
+// reference: src/gui/app_lua_display_test.odin:37 (the open input shows the display; the Copy
+// button copies the original script, `c.text`, never `c.shown`)
+test "lua display: an open script shows the server's display and Copy keeps the script" {
+    const display = "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"x=1\"," ++
+        "\"text\":\"x = 1\",\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}";
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"x=1\"}," ++ display ++ ",\"output\":\"done\"",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const open = try f.record();
+    // The header keeps the script's first line; the fence shows the display.
+    try testing.expectEqual(1, std.mem.count(u8, open, "\"x = 1\""));
+    try testing.expectEqual(1, std.mem.count(u8, open, "\"x=1\""));
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
+    try testing.expectEqualStrings("x=1", f.renderer.clipboard_text());
+    // A display of another script is refused: the script shows as it is.
+    const stale = try std.mem.replaceOwned(
+        u8,
+        gpa,
+        display,
+        "\"source\":\"x=1\"",
+        "\"source\":\"x=2\"",
+    );
+    defer gpa.free(stale);
+    const fields = try std.mem.concat(gpa, u8, &.{ "\"args\":{\"code\":\"x=1\"},", stale });
+    defer gpa.free(fields);
+    var g = try MarkdownFrame.init_tool("codemode", fields, "completed");
+    defer g.deinit();
+    try open_group(&g);
+    g.view.set_open(0, true);
+    const raw = try g.record();
+    try testing.expectEqual(2, std.mem.count(u8, raw, "\"x=1\""));
+    try testing.expectEqual(0, std.mem.count(u8, raw, "\"x = 1\""));
+}
+
 /// A frame of a script `t` with `calls` nested read calls `r<n>` (path `f<n>.zig`).
 fn script_card_frame(calls: u32, output: []const u8) !MarkdownFrame {
     var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
