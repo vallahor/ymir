@@ -9,6 +9,8 @@ const ymui = @import("ymui");
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const Icon = ymui.command.Icon;
 const ColorToken = ymui.command.ColorToken;
 const assert = std.debug.assert;
@@ -471,14 +473,9 @@ pub const State = struct {
 
     /// Draws the bare-jj notice when `.jj` has no colocated `.git` (`jj_no_git.txt`).
     pub fn draw_bare_notice(ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_bare_notice",
-            .width = .grow,
-            .padding_x = .md,
-            .padding_y = .md,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const notice = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("jj_bare_notice").w(.grow).p(.md).gap(.sm));
+        defer notice.end(ctx);
 
         _ = try ymui.label(ctx, @src(), Strings.bare_jj_notice, .{
             .tag = "jj_bare_text",
