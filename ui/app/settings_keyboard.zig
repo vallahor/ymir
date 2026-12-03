@@ -80,19 +80,12 @@ pub fn draw_with_send(ctx: *Context, send_key: SendKey) Error!void {
 
 fn keycap(ctx: *Context, key: ymui.id.Key, keys: []const u8) Error!void {
     const pixel = ctx.metrics.unit == .pixel;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = key,
-        .tag = "settings_keycap",
-        .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.compact) } else .fit,
-        .padding_x = .sm,
-        .align_x = .center,
-        .align_y = .center,
-        .fill = .input,
-        .radius = .chip,
-        .border = .hairline,
-    });
-    defer ymui.row_end(ctx);
-    _ = try ymui.label(ctx, @src(), keys, .{ .key = key, .role = .mono, .wrap = .none });
+    var tree = ymui.elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, ymui.elements.div().key(key.number).tag("settings_keycap")
+        .h(if (pixel) .{ .fixed = ctx.metrics.control_height(.compact) } else .fit).px(.sm)
+        .justify_center().items_center().bg(.input).rounded(.chip).border(.hairline)
+        .child(ymui.elements.text(keys).text_role(.mono).whitespace_nowrap()));
 }
 
 /// A shortcut as this system writes it: macOS keeps the glyphs.
