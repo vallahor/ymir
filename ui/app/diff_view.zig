@@ -900,12 +900,10 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     const width = options.width;
     const sizes: Sizes = .of(&ctx.metrics);
     view.loading = options.loading;
-    const pane = try ymui.column_begin(ctx, @src(), .{
-        .tag = "diff_view",
-        .width = .grow,
-        .height = .grow,
-    });
-    const pane_width = if (ctx.box_of(pane)) |box| box.width else sizes.narrow + 1;
+    const pane_id = try ctx.make_id(@src(), .none);
+    const pane = try elements.open(ctx).begin_and_close(ctx, div().with_id(pane_id)
+        .tag("diff_view").flex_col().w(.grow).h(.grow));
+    const pane_width = if (ctx.box_of(pane_id)) |box| box.width else sizes.narrow + 1;
     const action = try panel_strip(view, ctx, sizes, maxed, options.files, options.terminals);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
@@ -913,53 +911,33 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     if (try source_menu(view, ctx, options.turns)) view.wants_refresh = true;
     if (try base_menu(view, ctx)) view.wants_refresh = true;
     if (view.truncated) {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "diff_truncated",
-            .width = .grow,
-            .padding_x = .md,
-            .padding_y = .xs,
-            .fill = .code,
-            .border = .thin,
-            .border_sides = .{ .left = false, .right = false, .top = false },
-        });
-        _ = try ymui.label(
-            ctx,
-            @src(),
-            "This preview exceeds the size limit. Changes shown are incomplete. " ++
-                "Totals include all changes.",
-            .{ .role = .small, .color = .muted },
-        );
-        ymui.row_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().at(@src()).tag("diff_truncated").w(.grow).px(.md).py(.xs)
+            .bg(.code).border(.thin).border_sides(.{ .left = false, .right = false, .top = false })
+            .child(elements.text("This preview exceeds the size limit. " ++
+            "Changes shown are incomplete. Totals include all changes.")
+            .text_role(.small).text_color(.muted)));
     }
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+    const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).h(.grow));
     const visible = view.visible_count();
     const show_empty = view.error_len > 0 or
         (view.source != .pending and visible == 0);
     const files_action: Action = if (show_empty) empty: {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_empty",
-            .width = .grow,
-            .height = .grow,
-            .align_x = .center,
-            .align_y = .center,
-            .padding_x = .md,
-            .gap = .sm,
-        });
-        const icon: Icon = .file_diff;
-        _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
         var empty_buf: [192]u8 = undefined;
-        const msg = empty_state_text(view, &empty_buf);
-        _ = try ymui.label(ctx, @src(), msg, .{
-            .role = .small,
-            .color = if (view.error_len > 0) .danger else .faint,
-        });
-        ymui.column_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().at(@src()).tag("diff_empty").flex_col().w(.grow).h(.grow)
+            .items_center().justify_center().px(.md).gap(.sm)
+            .child(ymui.components.Icon.new(.file_diff).icon_size(.normal).text_color(.faint))
+            .child(elements.text(empty_state_text(view, &empty_buf)).text_role(.small)
+            .text_color(if (view.error_len > 0) .danger else .faint)));
         break :empty .none;
     } else try draw_files(view, ctx, sizes, options);
     if (view.tree and visible > 0) try draw_tree(view, ctx, sizes);
-    ymui.row_end(ctx);
+    body.end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
-    ymui.column_end(ctx);
+    pane.end(ctx);
     if (view.wants_refresh) {
         view.wants_refresh = false;
         return .refresh;
