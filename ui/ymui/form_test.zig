@@ -1,4 +1,5 @@
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
@@ -6,6 +7,7 @@ const Testing = @import("testing.zig").Testing;
 const gpa = std.testing.allocator;
 const modes = [_]metrics.Metrics{ .cells(60, 30), .pixels(.{ .width = 480, .height = 440 }, 1) };
 const Form = @import("form.zig");
+const Field = @import("field.zig");
 const input = @import("text_input.zig");
 const GalleryKit = @import("gallery_kit.zig");
 
@@ -19,14 +21,12 @@ const Screen = struct {
     submits: u32 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        var form = try Form.form_begin(ctx, @src(), .{
-            .tag = "form",
-            .label_width = if (screen.stacked) null else 8 * ctx.metrics.line,
-            .disabled = screen.disabled,
-        });
+        var form = try Form.new(.none).tag("form")
+            .label_width(if (screen.stacked) null else 8 * ctx.metrics.line)
+            .disabled(screen.disabled).begin(ctx, @src());
         try draw_field(ctx, &form, &screen.first, "First", "first", screen.invalid_first);
         try draw_field(ctx, &form, &screen.last, "Last", "last", screen.invalid_last);
-        if (try form.form_end(ctx, @src(), .{ .tag = "submit" })) screen.submits += 1;
+        if (try form.end(ctx, @src(), .{ .tag = "submit" })) screen.submits += 1;
     }
 };
 
@@ -38,18 +38,27 @@ fn draw_field(
     tag: []const u8,
     invalid: bool,
 ) context.Error!void {
-    const field = try form.field_begin(ctx, @src(), .{
-        .label = label,
-        .key = .{ .text = tag },
-        .required = true,
-        .error_text = if (invalid) "Required" else "",
-    });
-    const result = try input.text_input(ctx, @src(), buffer, .{
-        .tag = tag,
-        .invalid = field.invalid,
-        .disabled = field.disabled,
-    });
+    const field = try form.field_begin(ctx, @src(), Field.new(.{ .text = tag }).label(label)
+        .required(true).error_text(if (invalid) "Required" else ""));
+    const result = try Input.new(.none).value(buffer)
+        .tag(tag)
+        .invalid(field.invalid)
+        .disabled(field.disabled)
+        .show(ctx, @src());
     form.field_end(ctx, @src(), .{ .id = result.id, .submitted = result.submitted });
+}
+
+// no reference test: `git grep -n "Form.new" a0301b53d -- src` finds no chained builder.
+test "ymui form: each builder returns a changed copy" {
+    const base = Form.new(.none).tag("form");
+    const wide = base.label_width(40).disabled(true).tab_index(2);
+    try std.testing.expectEqual(null, base.look.label_width);
+    try std.testing.expect(!base.look.disabled);
+    try std.testing.expectEqual(0, base.look.tab_index);
+    try std.testing.expectEqual(40, wide.look.label_width.?);
+    try std.testing.expect(wide.look.disabled);
+    try std.testing.expectEqual(2, wide.look.tab_index);
+    try std.testing.expectEqualStrings("form", wide.look.tag);
 }
 
 test "ymui form: aligns fields and submits from a field or the submit row" {

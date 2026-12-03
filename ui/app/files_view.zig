@@ -65,13 +65,13 @@ const Query = struct {
         focus: ?bool,
     ) Error!ymui.text_input.InputResult {
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &query.bytes, .len = query.len };
-        const result = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-            .tag = tag,
-            .accessible_label = placeholder,
-            .placeholder = placeholder,
-            .placeholder_focused = true,
-            .focus = focus,
-        });
+        const result = try ymui.Input.new(.none).value(&buffer)
+            .tag(tag)
+            .label(placeholder)
+            .placeholder(placeholder)
+            .placeholder_focused(true)
+            .focus(focus)
+            .show(ctx, @src());
         query.len = buffer.len;
         return result;
     }
