@@ -45,7 +45,6 @@ pub const TextRole = metrics.TextRole;
 pub const ColorToken = command.ColorToken;
 pub const StyleId = style_file.StyleId;
 pub const Sizing = element.Sizing;
-pub const ButtonSize = element.ButtonSize;
 pub const ControlSize = metrics.ControlSize;
 pub const Semantic = command.Semantic;
 
@@ -452,7 +451,7 @@ pub const Element = enum(u32) {
     }
     /// The box rules of a button of `size`: its height, its side padding in the frame's unit,
     /// centered content.
-    pub fn control(e: Element, value: ButtonSize) Element {
+    pub fn control(e: Element, value: ControlSize) Element {
         if (node_of(e)) |n| {
             n.control = value;
             n.flags.control = true;
@@ -863,7 +862,7 @@ const Node = struct {
     text_color: ColorToken = .none,
     role: TextRole = .ui,
     style: StyleId = .subtle,
-    control: ButtonSize = .medium,
+    control: ControlSize = .medium,
     wrap: element.Wrap = .words,
     semantic: Semantic = .none,
 };
@@ -1766,7 +1765,7 @@ fn open_div(
         .row => width = .grow,
         .column => height = .grow,
     };
-    if (node.flags.control) height = node.control.height(&ctx.metrics);
+    if (node.flags.control) height = element.control_sizing(&ctx.metrics, node.control);
     if (node.margin.any()) {
         // The margin box takes the place in the parent; the element fills it on a grown axis.
         try element.box_open(ctx, try ctx.make_id(MARGIN_SRC, key), .{
@@ -2044,7 +2043,7 @@ fn box_options(
         options.insets = .{};
         options.padding = if (pixel) .none else .xs;
         options.padding_x = if (pixel) .lg else null;
-        options.height = node.control.height(&ctx.metrics);
+        options.height = element.control_sizing(&ctx.metrics, node.control);
         options.align_x = .center;
         options.align_y = .center;
         options.overlay_border = true;

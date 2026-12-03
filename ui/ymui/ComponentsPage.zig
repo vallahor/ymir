@@ -47,6 +47,7 @@ const TextLine = components.TextLine;
 const TabBody = components.TabBody;
 const FoldEntry = components.FoldEntry;
 const ShimmerLabel = components.ShimmerLabel;
+const Select = components.Select;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -62,6 +63,7 @@ const TAB_LABELS = [_][]const u8{ "Overview", "States", "Disabled", "Notes" };
 const TAB_DISABLED = [_]bool{ false, false, true, false };
 const TAB_CLOSABLE = [_]bool{ false, false, false, true };
 const PILL_LABELS = [_][]const u8{ "All", "Active", "Archived" };
+const SELECT_LABELS = [_][]const u8{ "Targino", "Light", "Dim" };
 
 const VIRTUAL_ROWS = [_]list_file.Row{
     .{ .label = "ui/ymui/elements.zig", .tag = "comp_vr_0" },
@@ -84,6 +86,7 @@ menu_open: bool = false,
 last_menu_pick: ?u32 = null,
 tab_selected: u32 = 0,
 pill_selected: u32 = 0,
+kit_select: u32 = 0,
 
 fn ensure_init(page: *Page) void {
     if (page.initialized) return;
@@ -107,7 +110,7 @@ pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
         .child(section_labels_icons())
         .child(section_icon_buttons(page, cx))
         .child(section_kit(window))
-        .child(section_kit_status())
+        .child(section_kit_status(page))
         .child(section_inputs(page, cx))
         .child(section_lists(page, cx))
         .child(section_overlays_tabs(page, cx));
@@ -263,8 +266,8 @@ fn section_kit(window: *Window) Element {
 }
 
 /// The kit of status marks and small controls: counts, chips, the spinner, the switch, the
-/// copy button, the fixed and row icon buttons, a picker and a list row.
-fn section_kit_status() Element {
+/// copy button, the fixed and row icon buttons, a picker, a select and a list row.
+fn section_kit_status(page: *Page) Element {
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
         .child(Label.h3("Kit: status and small controls"))
         .child(
@@ -288,6 +291,9 @@ fn section_kit_status() Element {
             .child(IconButton.row("comp_kit_row", .close, 20).tooltip("Close").tag("comp_kit_row"))
             .child(Gap.w(16))
             .child(Picker.new("comp_kit_picker").label("main").tag("comp_kit_picker"))
+            .child(Gap.w(16))
+            .child(Select.new(&page.kit_select, &SELECT_LABELS).element().tag("comp_kit_select")
+                .accessible_label("Theme"))
             .child(Gap.w(16))
             .child(
             ListRow.new().tag("comp_kit_list_row").h(.{ .fixed = 24 }).px(.md).bg(.raised)

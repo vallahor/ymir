@@ -29,6 +29,7 @@ const TextLine = components.TextLine;
 const TabBody = components.TabBody;
 const FoldEntry = components.FoldEntry;
 const ShimmerLabel = components.ShimmerLabel;
+const Select = components.Select;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -744,4 +745,46 @@ test "kit: FoldEntry stacks its head and its actions row xs apart; the actions s
     try expect_equal(actions.y, act.y);
     const more = try text_box(&t, "\"More\"");
     try expect_equal(act.x + act.width + gap, more.x);
+}
+
+const FRUITS = [_][]const u8{ "Apple", "Banana", "Cherry" };
+
+const SelectView = struct {
+    selected: u32 = 0,
+    picked: ?u32 = null,
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(view: *@This(), _: *Window, cx: *Cx) Element {
+        return div().flex_col().child(Select.new(&view.selected, &FRUITS).element()
+            .tag("kit_sel").accessible_label("Fruit").on_change(cx.listener(on_change)));
+    }
+
+    fn on_change(view: *@This(), cx: *Cx) void {
+        switch (cx.event()) {
+            .picked => |index| view.picked = index,
+            else => {},
+        }
+    }
+};
+
+// no reference test: the reference (a0301b53d) is not in this checkout to search; the begin/end
+// behavior of the select is in select_test.zig, and the element form has no reference.
+test "kit: Select element opens on a click, picks a row and calls on_change with its index" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(40, 12));
+    defer t.deinit();
+    var view: SelectView = .{};
+    const root: elements.Root(SelectView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(ctx.find_tag("kit_sel.list") == null);
+    try expect(line_has(&t, "text ", "\"Apple\""));
+    try t.click_tag(ctx, "kit_sel");
+    _ = try t.settle(ctx, root);
+    try expect(ctx.find_tag("kit_sel.list") != null);
+    try t.click_tag(ctx, "kit_sel.2");
+    _ = try t.settle(ctx, root);
+    try expect(ctx.find_tag("kit_sel.list") == null);
+    try expect_equal(@as(u32, 2), view.selected);
+    try expect_equal(@as(?u32, 2), view.picked);
 }
