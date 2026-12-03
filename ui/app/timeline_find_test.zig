@@ -362,6 +362,68 @@ test "timeline find: message and tool hits track streamed replacement without hi
     try s.see("1/5");
 }
 
+const chip_items =
+    \\{"id":"a","kind":"agent_message","status":"completed",
+    \\"data":{"text":"a `+/-` b `src/main.zig`"}}
+;
+
+/// The server answers the asked paths: `src/main.zig` exists, the others get no answer.
+fn answer_paths(s: *Screen) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    _ = try s.app.paths.take_batch(arena.allocator());
+    try s.app.paths.receive(t.allocator, &.{
+        .{ .path = "src/main.zig", .exists = true, .abs = "/p/src/main.zig" },
+    });
+    try s.frame();
+}
+
+// no reference test: git grep -n tfind a0301b53d -- 'src/gui/*_test.odin' has no chip case;
+// the find matches the text as drawn: `+/-` names no file, so it draws as inline code.
+test "timeline find file chip: `+/-` matches as the inline code text it draws" {
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ chip_items ++ "]}");
+    defer s.deinit();
+    try answer_paths(&s);
+    try s.see("\"+/-\"");
+    try s.open("+/-");
+    try s.see("1/1");
+}
+
+// no reference test: git grep -n tfind a0301b53d -- 'src/gui/*_test.odin' has no chip case;
+// `-` matches inside the drawn code text "+/-", once.
+test "timeline find file chip: `-` matches once inside the drawn code text `+/-`" {
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ chip_items ++ "]}");
+    defer s.deinit();
+    try answer_paths(&s);
+    try s.open("-");
+    try s.see("1/1");
+}
+
+// no reference test: git grep -n tfind a0301b53d -- 'src/gui/*_test.odin' has no chip case;
+// an existing path draws as a chip with its base name, and the find matches that label only.
+test "timeline find file chip: an existing path matches its chip label" {
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ chip_items ++ "]}");
+    defer s.deinit();
+    try answer_paths(&s);
+    try s.see("\"main.zig\"");
+    try s.open("main.zig");
+    try s.see("1/1");
+}
+
+// no reference test: git grep -n tfind a0301b53d -- 'src/gui/*_test.odin' has no chip case;
+// the chip hides the folder part, so the find does not match it.
+test "timeline find file chip: an existing path does not match its hidden folder" {
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ chip_items ++ "]}");
+    defer s.deinit();
+    try answer_paths(&s);
+    try s.open("src/");
+    try s.see("No results");
+}
+
 test "timeline find: repeated occurrences have separate active and secondary tints" {
     var s: Screen = undefined;
     try s.init(pixels, prefix ++ items ++ "]}");

@@ -3838,7 +3838,7 @@ fn inline_runs(
 
 /// True when `text`, a path span, names a file that `paths` knows to exist; with no cache,
 /// always. reference: src/gui/app_markdown.odin:809 (md_exists of the path before its line)
-fn file_known(paths: ?*const PathCache, text: []const u8) bool {
+pub fn file_known(paths: ?*const PathCache, text: []const u8) bool {
     const cache = paths orelse return true;
     return cache.abs(markdown.split_line(text).path) != null;
 }
@@ -4325,7 +4325,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const outer_tree = try outer_open.begin_and_close(ctx, outer_box);
     defer outer_tree.end(ctx);
     if (view.find.shown) {
-        try Find.bar(view, timeline, ctx);
+        try Find.bar(view, timeline, ctx, options.paths);
         if (view.find.closing) {
             try Find.close(view, ctx);
         } else {

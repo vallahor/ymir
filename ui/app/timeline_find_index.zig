@@ -3,6 +3,7 @@ const std = @import("std");
 const model = @import("ymir_client").timeline;
 const markdown = @import("ymui").markdown;
 const view = @import("timeline_view.zig");
+const PathCache = @import("PathCache.zig");
 
 pub const QUERY_BYTES_MAX = 256;
 pub const HITS_MAX = 256;
@@ -18,6 +19,9 @@ pub const Index = struct {
     capped: bool = false,
     current: HitIndex = .first,
     revision: ?u32 = null,
+    /// The path cache generation of the hits: a new one finds again, because a path span
+    /// draws as a file chip only when its file exists.
+    paths_generation: u32 = 0,
 
     pub fn selected(index: *const Index) ?Hit {
         return if (index.count > 0) index.hits[@backingInt(index.current)] else null;
@@ -29,7 +33,19 @@ pub const Index = struct {
         index.current = @fromBackingInt(@as(u32, @intCast(@mod(next, index.count))));
     }
 
-    pub fn sync(index: *Index, timeline: *const model.Timeline, query: []const u8) bool {
+    /// Finds `query` in the text as drawn; `paths` decides which path spans are file chips
+    /// (null: every path span is a file chip, as the timeline draws them).
+    pub fn sync(
+        index: *Index,
+        timeline: *const model.Timeline,
+        query: []const u8,
+        paths: ?*const PathCache,
+    ) bool {
+        const generation = if (paths) |cache| cache.generation else 0;
+        if (index.paths_generation != generation) {
+            index.paths_generation = generation;
+            index.revision = null;
+        }
         if (index.revision == timeline.revision) return false;
         const old = index.selected();
         var first: u32 = 0;
@@ -49,7 +65,7 @@ pub const Index = struct {
         }
         index.capped = false;
         if (query.len != 0) {
-            var scan: Scan = .init(query);
+            var scan: Scan = .init(query, paths);
             for (first..timeline.row_count()) |i| {
                 scan.row(index, timeline.row(@intCast(i)));
                 if (index.capped) break;
@@ -75,12 +91,13 @@ const Scan = struct {
     prefix: [QUERY_BYTES_MAX]u32 = undefined,
     positions: [QUERY_BYTES_MAX]u32 = undefined,
     len: u32,
+    paths: ?*const PathCache,
     matched: u32 = 0,
     write: u32 = 0,
 
-    fn init(query: []const u8) Scan {
+    fn init(query: []const u8, paths: ?*const PathCache) Scan {
         std.debug.assert(query.len > 0 and query.len <= QUERY_BYTES_MAX);
-        var scan: Scan = .{ .len = @intCast(query.len) };
+        var scan: Scan = .{ .len = @intCast(query.len), .paths = paths };
         var prefix: u32 = 0;
         for (0..query.len) |i| {
             const b = fold(query, i);
@@ -133,7 +150,9 @@ const Scan = struct {
         for (1..view.INLINE_SPANS_MAX) |_| {
             const span = spans.next() orelse return;
             const bytes = spans.bytes(span);
-            const shown = if (span.kind == .path) std.fs.path.basenamePosix(bytes) else bytes;
+            // The same rule as the drawn line: a file chip shows the base name only.
+            const chip = span.kind == .path and view.file_known(scan.paths, bytes);
+            const shown = if (chip) std.fs.path.basenamePosix(bytes) else bytes;
             scan.feed(index, item, shown);
             if (index.capped) return;
         }
