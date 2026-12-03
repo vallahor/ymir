@@ -516,26 +516,18 @@ fn draw_path(
 ) Error!bool {
     const row = try ctx.make_id(@src(), .{ .number = @backingInt(index) });
     const hit = try ymui.element.interact(ctx, @src(), row, .{ .click = false });
-    const states = hit.states(selected, false);
-    const look = try ymui.element.resolve_hover(ctx, @src(), row, .list, states);
     const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
-    try ymui.element.styled_open(ctx, row, look, .{
-        .tag = "files_path",
-        .width = .grow,
-        .height = if (ctx.metrics.unit == .cell) .fit else .{ .fixed = height },
-        .semantic = .tree_item,
-        .accessible_label = files.path(index),
-        .align_y = .center,
-        .gap = .sm,
-        .padding_x = .sm,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
     const icon: ymui.command.Icon = .file;
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = look.text() });
-    _ = try ymui.label(ctx, @src(), name, .{ .color = look.text(), .wrap = .none });
-    if (folder.len > 0) {
-        _ = try ymui.label(ctx, @src(), folder, .{ .color = .muted, .wrap = .none });
-    }
+    var path_row = try tree.begin(ctx, div().with_id(row).hit(hit).style(.list).selected(selected)
+        .tag("files_path").w(.grow)
+        .h(if (ctx.metrics.unit == .cell) .fit else .{ .fixed = height })
+        .semantic(.tree_item).accessible_label(files.path(index)).items_center().gap(.sm)
+        .px(.sm).child(elements.text(icon.glyph()).icon(icon))
+        .child(elements.text(name).whitespace_nowrap())
+        .child(if (folder.len > 0) kit.Label.muted(folder).whitespace_nowrap() else .none));
+    defer path_row.end(ctx);
     const clicked = if (hit.target) |target|
         files.path_pointer(ctx, target, index, options.composer)
     else
