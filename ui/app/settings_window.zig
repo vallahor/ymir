@@ -1627,7 +1627,8 @@ pub const Window = struct {
         var label: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
         var title: [MODEL_LABEL_BYTES_MAX + "Tools for ".len]u8 = undefined;
         const shown = model_label(&label, name, catalog_name(palette, name));
-        const line = try SettingsRow.new(std.mem.print(&title, "Tools for {s}", .{shown}) catch unreachable)
+        const row_title = std.mem.print(&title, "Tools for {s}", .{shown}) catch unreachable;
+        const line = try SettingsRow.new(row_title)
             .key(.{ .text = name })
             .dirty(own != null)
             .begin(ctx, @src());
