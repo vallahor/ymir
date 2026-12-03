@@ -715,17 +715,10 @@ fn draw_fallback_cell(
     opts: *const PageOptions,
 ) Error!void {
     if (role == .main) {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .grow,
-            .padding_left = .sm,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), "The session's model: never switched", .{
-            .role = .small,
-            .color = .faint_text,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().at(@src()).w(.grow).pl(.sm).items_center()
+            .child(head_text("The session's model: never switched").whitespace_nowrap()));
         return;
     }
     const fc: ColorToken = if (fell)
