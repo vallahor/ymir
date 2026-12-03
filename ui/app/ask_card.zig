@@ -1751,12 +1751,9 @@ pub const AskCard = struct {
     /// button.
     fn draw_footer(card: *AskCard, ctx: *Context, q: ask.Question) Error!?Outcome {
         const draft = &card.drafts[card.cur];
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_footer",
-            .width = .grow,
-            .gap = .sm,
-            .align_y = .center,
-        });
+        var footer_tree = elements.open(ctx);
+        const footer = try footer_tree.begin_free(ctx, div().at(@src()).tag("ask_footer")
+            .w(.grow).gap(.sm).items_center());
         if (q.key.len > 0) {
             const remember = &draft.remember;
             _ = try ymui.Checkbox.new(.none).label(TEXT_REMEMBER).checked(remember)
@@ -1793,7 +1790,7 @@ pub const AskCard = struct {
             .disabled = !can,
         };
         if (try ymui.button(ctx, @src(), label, primary_options)) outcome = card.primary();
-        ymui.row_end(ctx);
+        footer.end(ctx);
         return outcome;
     }
 };
