@@ -73,7 +73,7 @@ The production gallery loop started 19 background frames with a minimum gap of 3
 stayed hidden for 248 ms, drained an expose, and built and presented **zero** hidden frames.
 The first rebuild started 2 ms after the show request. The loop did not force a frame count.
 `frame_delay` gates both the gallery and host app loops; the probe exercised the gallery loop,
-not a host stream. Reproduce with `gui_pacing_probe -Dgui -j1` and `tools/gui_pacing_probe.lua`.
+not a host stream. Reproduce with `zig build gui_pacing_probe -Dgui -j1` (it runs `tools/gui_pacing_probe.zig`).
 
 The frame gate does not create work: an idle background window still blocks. It delays an
 already-due frame until at least 33 ms after the last present. A hidden or minimized window

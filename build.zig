@@ -1245,8 +1245,16 @@ fn add_gui(
     const pacing_module = b.createModule(pacing_options);
     pacing_module.linkLibrary(sdl_host.artifact("SDL3"));
     const pacing = b.addExecutable(.{ .name = "gui-pacing-probe", .root_module = pacing_module });
-    b.step("gui_pacing_probe", "Install the native frame pacing probe (-Dgui)")
-        .dependOn(&b.addInstallArtifact(pacing, .{}).step);
+    // tools/gui_pacing_probe.zig runs the probe in a private root under YMIR_SCRATCH.
+    const pacing_run = b.addRunArtifact(tool_exe(b, "gui_pacing_probe"));
+    pacing_run.addArtifactArg(pacing);
+    pacing_run.has_side_effects = true;
+    const pacing_step = b.step(
+        "gui_pacing_probe",
+        "Install and run the native frame pacing probe (-Dgui, YMIR_SCRATCH set)",
+    );
+    pacing_step.dependOn(&b.addInstallArtifact(pacing, .{}).step);
+    pacing_step.dependOn(&pacing_run.step);
 
     // Run only on request. Use the same modules and SDL library as the GUI.
     var scene_options = main_options;
@@ -1486,6 +1494,7 @@ fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
 /// tests, and `zig build test` runs the tests.
 const TOOL_ROOTS = [_][]const u8{
     "plugin_check",
+    "gui_pacing_probe",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {

@@ -1,6 +1,7 @@
 //! Shared parts of the gate programs in tools/gate (conformance, doc_check, reference_tests,
-//! parity_ledger): a child run with a timeout, a file read with a message, a sorted folder list
-//! and line output that keeps stdout and stderr in order.
+//! parity_ledger) and the tool programs in tools/: a child run with a timeout, a file read with a
+//! message, a sorted folder list, a new private folder and line output that keeps stdout and
+//! stderr in order.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -190,6 +191,35 @@ pub fn list_sorted(
 
 pub fn less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
+}
+
+/// The most names that private_root tries before it gives up.
+pub const ROOT_ATTEMPTS_MAX = 16;
+
+/// A new folder BASE/PREFIX.XXXXXX with a random suffix and owner-only rights, as
+/// `mktemp -d BASE/PREFIX.XXXXXX` makes it. BASE must exist.
+pub fn private_root(
+    arena: std.mem.Allocator,
+    io: Io,
+    base: []const u8,
+    prefix: []const u8,
+) error{ OutOfMemory, RootUnavailable }![]u8 {
+    const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for (0..ROOT_ATTEMPTS_MAX) |_| {
+        var bytes: [6]u8 = undefined;
+        io.random(&bytes);
+        var suffix: [6]u8 = undefined;
+        for (&suffix, bytes) |*s, b| s.* = alphabet[b % alphabet.len];
+        const root = try arena.print("{s}/{s}.{s}", .{ base, prefix, &suffix });
+        const owner_only: Io.File.Permissions =
+            if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
+        Io.Dir.cwd().createDir(io, root, owner_only) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return error.RootUnavailable,
+        };
+        return root;
+    }
+    return error.RootUnavailable;
 }
 
 /// path.join of the script library: the parts joined by "/"; an absolute part starts again.
