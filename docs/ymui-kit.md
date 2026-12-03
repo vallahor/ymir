@@ -73,7 +73,7 @@ ui/app files for the names that `root.zig` exports from the file.
 | chart.zig, plot.zig, table.zig, progress.zig | `Chart`, `Plot`, `Table`, `Progress`/`Spinner` | 1, 3, 2, 4 | 1 each | |
 | tabs.zig | done: `kit/tabs.zig` `Tabs` (`show`, `.element()`, `panel_begin`, `panel`); the old file and the components wrapper are removed | 3 | 0 | |
 | toggle.zig | `ToggleButton`, `ToggleGroup` | 2 | 0 | |
-| select.zig | `Select`, `Combobox` | 1 | 0 | |
+| select.zig | done: `kit/select.zig` `Select` (`new`, `multiple`, `.filter` for a combobox, `show`, `.element()`); the old file is removed | 1 | 0 | |
 | settings_row.zig | done: `kit/settings_row.zig` `SettingsRow`, `kit/section_header.zig` `SectionHeader`, `kit/page_column.zig` `PageColumn`; the old file is removed | 2 | 0 | |
 | card.zig | done: `kit/card.zig` `Card` (the group box is `variant(.group)`); the old file is removed | 1 | 0 | |
 | list.zig, measured_list.zig | `List`, `MeasuredList` | 6, 5 | 0 | |
