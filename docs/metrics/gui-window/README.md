@@ -162,8 +162,8 @@ Reproduce the [software counters](scroll-warm-software.txt) with
 size and all 31 mixed-sequence frames also match full paint. When only a tile outside a
 uniform scrolling viewport changed, the renderer made **zero** scratch saves and restores.
 
-For the [real-window counters and hashes](scroll-warm-window.txt), build `gui_scroll_probe`
-with `-Dgui -j1 -p OUTPUT` and follow `tools/gui_scroll_probe.lua` on macOS. The run used
+For the [real-window counters and hashes](scroll-warm-window.txt), run `zig build gui_scroll_probe`
+with `-Dgui -j1` on macOS; it runs `tools/gui_scroll_probe.zig` on the probe. The run used
 `a88718d`, the same renderer and probe as `f292a1c`. An earlier run on an occluded window
 returned identical captures and failed. The passing probe orders only its own window forward,
 without activating it, pumps Cocoa, checks visibility, and captures only that window ID.
