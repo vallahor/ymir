@@ -312,6 +312,8 @@ pub const TextLink = @import("kit/text_link.zig");
 pub const FoldSummary = @import("kit/fold_summary.zig");
 pub const Chevron = @import("kit/chevron.zig");
 pub const Rule = @import("kit/rule.zig");
+pub const KeyHint = @import("kit/key_hint.zig");
+pub const OptionRow = @import("kit/option_row.zig");
 
 pub const Input = @import("input.zig");
 

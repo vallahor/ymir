@@ -97,7 +97,6 @@ pub const select = @import("select.zig").select;
 pub const combobox = @import("select.zig").combobox;
 pub const icon_only = buttons.icon_only;
 pub const badge = badges.badge;
-pub const kbd = badges.kbd;
 pub const spinner = progress.spinner;
 pub const progress_bar = progress.progress_bar;
 pub const progress_ring_begin = progress.progress_ring_begin;
