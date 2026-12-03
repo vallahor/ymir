@@ -3844,7 +3844,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 options,
                 row_hot,
                 if (view.shifted(line)) shift_width else 0,
-                thought_seconds(timeline, line.row),
+                thought_time(timeline, line.row),
             );
             ymui.row_end(ctx);
             break :body b;
@@ -6132,8 +6132,8 @@ fn draw_line(
     draw_options: DrawOptions,
     row_hot: bool,
     offset: f32,
-    /// A thought that ended: how long it took, in seconds; null: unknown.
-    thought_s: ?i64,
+    /// A reasoning row: live, or how long it took.
+    thought: ThoughtTime,
 ) Error!void {
     const diff = draw_options.diff;
     const part = view_part_of(view, line, row);
@@ -6528,11 +6528,11 @@ fn draw_line(
                 const kind_options: ymui.element.LabelOptions = .{ .color = .faint, .wrap = .none };
                 // A running thought reads "Thinking" or "Thinking for 12s" and ticks at 1 Hz; an
                 // ended thought reads "Thought" or "Thought for 12s" (app_thinking.odin:26-31).
-                const done_thinking = row.kind == .reasoning and row.state != .running;
-                const live_thinking = row.kind == .reasoning and row.state == .running;
+                const done_thinking = row.kind == .reasoning and !thought.live;
+                const live_thinking = row.kind == .reasoning and thought.live;
                 var thought_buffer: [THOUGHT_BYTES_MAX]u8 = undefined;
                 const label = if (done_thinking)
-                    thought_label(&thought_buffer, thought_s, false)
+                    thought_label(&thought_buffer, thought.seconds, false)
                 else if (live_thinking) blk: {
                     const live_ms = live_thought_ms(row.at_s, draw_options.now_unix_ms);
                     if (live_ms) |ms| {
@@ -7233,12 +7233,29 @@ fn thinking_preview(buffer: *[PREVIEW_BYTES_MAX]u8, text: []const u8) []const u8
     return trimmed;
 }
 
+/// A reasoning row's time: still live, or how long it took in seconds (null: unknown).
+const ThoughtTime = struct {
+    live: bool = false,
+    seconds: ?i64 = null,
+};
+
+/// A running thought is live only while no row comes after it: an answer or a tool call ends it,
+/// and then it took until that row.
+/// reference: src/agent/adapter.odin:531-544 (think_stop: a call or the text ends the thought)
+fn thought_time(timeline: *const Timeline, index: u32) ThoughtTime {
+    const row = timeline.row(index);
+    if (row.kind != .reasoning) return .{};
+    const last = index + 1 >= timeline.row_count();
+    if (last) return .{ .live = row.state == .running };
+    return .{ .seconds = thought_seconds(timeline, index) };
+}
+
 /// How long the thought at `index` took: until the row after it (the answer or a tool call),
-/// in seconds. Null: not an ended thought, or its time is unknown.
+/// in seconds. Null: its time is unknown.
 /// reference: src/gui/app_thinking.odin:60-65 (thought_ms)
 fn thought_seconds(timeline: *const Timeline, index: u32) ?i64 {
     const row = timeline.row(index);
-    if (row.kind != .reasoning or row.state == .running) return null;
+    assert(row.kind == .reasoning);
     if (index + 1 >= timeline.row_count()) return null;
     const next = timeline.row(index + 1);
     // A user message after it would count the user's time.
