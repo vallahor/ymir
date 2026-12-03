@@ -4,7 +4,7 @@ const buttons = @import("buttons.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const ids = @import("id.zig");
-const input_group = @import("input_group.zig");
+const InputGroup = @import("input_group.zig");
 const text_input = @import("text_input.zig");
 
 const Context = context.Context;
@@ -116,12 +116,9 @@ fn search_bar(
     const query_set = query.caret_to != null;
     _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .gap = .md, .align_y = .center });
     defer element.box_end(ctx);
-    const field = try input_group.search_input(ctx, @src(), query, .{
-        .tag = options.search_tag,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-        .input = .{ .placeholder = "Find in code" },
-    });
+    const field = try InputGroup.new(.none).value(query).search().tag(options.search_tag)
+        .disabled(options.disabled).tab_index(options.tab_index)
+        .input(.{ .placeholder = "Find in code" }).show(ctx, @src());
     const next = try buttons.button(ctx, @src(), "Next", .{
         .size = .medium,
         .disabled = options.disabled or query.len == 0,
