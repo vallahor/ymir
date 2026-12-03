@@ -130,7 +130,7 @@ end
 
 local GOLDEN = "server/src/codemode/testdata/codemode_text/golden.jsonl"
 local VM_GOLDEN = "server/src/codemode/testdata/vm_golden.jsonl"
-local BENCH = "tools/codemode_bench.lua"
+local BENCH = "tools/codemode_bench_chunks.lua"
 -- The prompt of each turn: the fake provider's rule answers a user message that holds it.
 local PROMPT = "YMIR-PARITY-GO"
 local READY_MS = 10000

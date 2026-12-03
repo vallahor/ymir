@@ -16,6 +16,8 @@ pub const LIST_MAX = 100_000;
 pub const RunOptions = struct {
     cwd: ?[]const u8 = null,
     timeout_seconds: ?u32 = null,
+    /// The whole environment of the child; null inherits this process's environment.
+    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 /// The end of a child run. `failure` says why it did not start or did not exit with 0.
@@ -47,6 +49,7 @@ pub fn run(
     const result = std.process.run(arena, io, .{
         .argv = argv,
         .cwd = if (options.cwd) |p| .{ .path = p } else .inherit,
+        .environ_map = options.environ_map,
         .stdout_limit = .limited(OUTPUT_BYTES_MAX),
         .stderr_limit = .limited(OUTPUT_BYTES_MAX),
         .timeout = timeout,
@@ -280,6 +283,29 @@ pub const LineIterator = struct {
         return it.text[start..finish];
     }
 };
+
+/// Lua's `string.format("%q", text)`.
+pub fn lua_quote(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '"');
+    for (text, 0..) |c, i| {
+        if (c == '"' or c == '\\' or c == '\n') {
+            try out.append(arena, '\\');
+            try out.append(arena, c);
+        } else if (c < 0x20 or c == 0x7f) {
+            const digit_next = i + 1 < text.len and std.ascii.isDigit(text[i + 1]);
+            if (digit_next) {
+                try out.print(arena, "\\{d:0>3}", .{c});
+            } else {
+                try out.print(arena, "\\{d}", .{c});
+            }
+        } else {
+            try out.append(arena, c);
+        }
+    }
+    try out.append(arena, '"');
+    return out.items;
+}
 
 /// Lua's %s: space, \t, \n, \v, \f, \r.
 pub fn is_space(c: u8) bool {

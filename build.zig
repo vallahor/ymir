@@ -324,6 +324,15 @@ pub fn build(b: *std.Build) void {
     net_measure.has_side_effects = true;
     b.step("net_measure", "Measure the deterministic turns of session dbs (paths after --)")
         .dependOn(&net_measure.step);
+    // `zig build codemode_bench -Doptimize=ReleaseFast -- BASE_BIN [REPS]`: the codemode chunks
+    // on this build's server and on the BASE_BIN evaluator, timed per process.
+    const codemode_bench = b.addRunArtifact(tool_exe(b, "codemode_bench"));
+    codemode_bench.setCwd(b.path("."));
+    codemode_bench.addArtifactArg(exe);
+    codemode_bench.addPassthruArgs();
+    codemode_bench.has_side_effects = true;
+    b.step("codemode_bench", "Time the codemode chunks against BASE_BIN (BASE_BIN [REPS] after --)")
+        .dependOn(&codemode_bench.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1541,6 +1550,7 @@ const TOOL_ROOTS = [_][]const u8{
     "gui_idle",
     "bench_arm",
     "net_measure",
+    "codemode_bench",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
