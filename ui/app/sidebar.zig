@@ -484,7 +484,8 @@ pub const RowFixture = struct {
     has_oracle: bool = false,
 };
 
-pub const FixtureError = error{ TooManyProjects, TooManyRows, UnknownSession, UnknownProject, BadTime };
+pub const FixtureError = std.mem.Allocator.Error ||
+    error{ TooManyProjects, TooManyRows, UnknownSession, UnknownProject, BadTime };
 
 /// Takes a fixture's projects and rows; the sessions are in the app already.
 pub fn load_fixture(app: *App, fixture: Fixture) FixtureError!void {
@@ -505,7 +506,7 @@ pub fn load_fixture(app: *App, fixture: Fixture) FixtureError!void {
         if (row.project >= side.project_count) return error.UnknownProject;
         const entry = &app.sessions.items[index];
         entry.project = row.project;
-        entry.pinned = row.pinned;
+        if (row.pinned) try state_file.add_pin(app.gpa, &app.ui_state.pinned_sessions, row.id);
         entry.unread = row.unread;
         entry.failed = row.failed;
         entry.set_fail_msg(row.fail_msg);
@@ -693,9 +694,21 @@ pub fn urgency(status: RowStatus) u8 {
     };
 }
 
+/// The session is in the Pinned section: `ui_state.pinned_sessions` is the one list of pins,
+/// and the GUI state saves it (src/gui/app_sidebar.odin:786).
+pub fn session_pinned(app: *const App, index: u32) bool {
+    return state_file.is_pinned(app.ui_state.pinned_sessions.items, app.session_id(index));
+}
+
+/// The menu's Pin and the row's pin button: both toggle the one list
+/// (src/gui/app_state.odin:320).
+fn toggle_pin_session(app: *App, index: u32) std.mem.Allocator.Error!void {
+    _ = try state_file.toggle_pin(app.gpa, &app.ui_state.pinned_sessions, app.session_id(index));
+}
+
 /// Folded project hidden-session urgency (hidden_status, src/gui/app_sidebar.odin:516-521).
 pub fn hidden_status(app: *const App, index: u32, current: ?u32, best: RowStatus) RowStatus {
-    if (current == index or app.sessions.items[index].pinned) return best;
+    if (current == index or session_pinned(app, index)) return best;
     const each = row_status(app, index);
     return if (urgency(each) > urgency(best)) each else best;
 }
@@ -1139,7 +1152,7 @@ fn side_workers(app: *App, owner: u32) []const SideWorker {
             if (!app.worker_listed(owner, idx)) continue;
             const run = app.workers.session_id(idx);
             if (app.find_session(run)) |session| {
-                if (session == owner or app.sessions.items[session].pinned) continue;
+                if (session == owner or session_pinned(app, session)) continue;
             }
             if (all[i].kind == .subagent) {
                 subs[sub_count] = idx;
@@ -1330,14 +1343,6 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     // Merge persisted state + live fixture pins into `merged` (allocated from `arena`).
     for (app.ui_state.pinned_sessions.items) |ps| {
         try merged.pinned_sessions.append(arena, ps);
-    }
-    for (0..count) |index_usize| {
-        const index: u32 = @intCast(index_usize);
-        if (!app.sessions.items[index].pinned) continue;
-        const sid = app.session_id(index);
-        if (!state_file.is_pinned(merged.pinned_sessions.items, sid)) {
-            try merged.pinned_sessions.append(arena, sid);
-        }
     }
     for (app.ui_state.pinned_projects.items) |pp| {
         try merged.pinned_projects.append(arena, pp);
@@ -2356,6 +2361,13 @@ fn draw_session(
             ctx.refresh(@src());
         }
     }
+    // The hover pin button, like the fold target, takes its click before the row.
+    const pin_id = try ctx.make_id(@src(), .{ .text = session_id });
+    const pin_hit = try ymui.element.interact(ctx, @src(), pin_id, .{ .tab = null });
+    if (pin_hit.fired()) {
+        try toggle_pin_session(app, index);
+        ctx.refresh(@src());
+    }
     const renaming = app.side.rename.active_for(session_id);
     // A menu and its input belong to the session, not the slot in the latest listing.
     const id = try ctx.make_id(@src(), .{ .text = session_id });
@@ -2516,19 +2528,14 @@ fn draw_session(
                 .wrap = .none,
             });
         } else if (hit.hovered and ctx.metrics.unit == .pixel and !ungrouped) {
-            const pinned = app.sessions.items[index].pinned;
+            const pinned = session_pinned(app, index);
             const pin_tip = if (pinned) "Unpin session" else "Pin session";
-            if (try icon_button_tip(
-                ctx,
-                @src(),
-                .oct_pin,
-                sizes.icon_tile + 4,
-                "session_pin",
-                pin_tip,
-            )) {
-                app.sessions.items[index].pinned = !pinned;
-                ctx.refresh(@src());
-            }
+            try icon_button_box(ctx, @src(), pin_id, pin_hit, .{
+                .icon = .oct_pin,
+                .size = sizes.icon_tile + 4,
+                .tag = "session_pin",
+                .tip = pin_tip,
+            });
         } else if (ungrouped) {
             _ = try ymui.label(ctx, @src(), status_text, .{
                 .role = .small,
@@ -2820,9 +2827,8 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     }
 }
 
-/// Worker nesting arrow aligned to first-line text ink center
-/// (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
-/// The arrow's id: its caller centers its ink on the capital ink of the row's title.
+/// Worker nesting arrow (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
+/// The arrow's id: its caller places its ink on the title's capitals or on the row's middle.
 fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!ymui.Id {
     _ = try ymui.box_begin(ctx, @src(), .{
         .width = .{ .fixed = sizes.worker_arrow },
@@ -2917,9 +2923,12 @@ fn draw_child(
     const indent_depth = @min(child.depth, WORKER_INDENT_DEPTH_MAX);
     const depth_indent = @as(f32, @floatFromInt(indent_depth)) * sizes.worker_indent;
     try space(ctx, @src(), sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0);
+    // User layout (issue #8979): the arrow takes the middle of the whole two-line row, and the
+    // name, the time and the state line sit in a column right of it.
+    const arrow = try worker_arrow_icon(ctx, sizes);
+    ctx.center_icon_ink(arrow, id);
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
-    const arrow = try worker_arrow_icon(ctx, sizes);
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
     // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
     var extra_indent: f32 = 0;
@@ -2960,13 +2969,11 @@ fn draw_child(
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     try space(ctx, @src(), sizes.worker_title_left);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    const title_id = try ymui.label(ctx, @src(), shown_title, .{
+    _ = try ymui.label(ctx, @src(), shown_title, .{
         .role = .small,
         .color = if (selected or hit.hovered) .strong else .muted,
         .wrap = .none,
     });
-    // The arrow's ink takes the middle of the title's capitals (src/gui/app_sidebar.odin:599-612).
-    ctx.align_icon_to_capital(arrow, title_id);
     ymui.box_end(ctx);
     if (took.len > 0) {
         _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
@@ -2980,7 +2987,9 @@ fn draw_child(
         .needs_you = needs_you,
         .paused = app.side.background.meta[i].paused,
     };
-    const counts: sidebar_detail.DiffCounts = if (current) .{
+    // The worker's transcript counts win; without a read, the host's counts show.
+    const live = if (current) app.worker_diff.shown(run) else null;
+    const counts: sidebar_detail.DiffCounts = if (live) |transcript| transcript else if (current) .{
         .added = app.workers.meta[i].diff_add,
         .deleted = app.workers.meta[i].diff_del,
         .ready = app.workers.meta[i].diff_ready,
@@ -2992,14 +3001,14 @@ fn draw_child(
         .ready = app.side.background.meta[i].diff_ready,
     };
     const progress_text = if (current) app.workers.meta[i].plan_summary.get() else "";
-    const col_width = @max(0, row_width - inset - row_left - sizes.row_right);
+    const col_width = @max(0, row_width - inset - row_left - sizes.worker_arrow - sizes.row_right);
     try sidebar_detail.draw(
         ctx,
         snap,
         counts,
         progress_text,
         col,
-        sizes.worker_arrow + extra_indent + sizes.worker_title_left,
+        extra_indent + sizes.worker_title_left,
         app.spacing.pixels(&ctx.metrics, .run),
         col_width,
     );
@@ -3147,8 +3156,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
             const sid = app.session_id(idx);
             const is_cur = app.is_current(idx);
             const is_open = is_cur or app.find_open(sid) != null;
-            const pinned = app.sessions.items[idx].pinned or
-                state_file.is_pinned(app.ui_state.pinned_sessions.items, sid);
+            const pinned = session_pinned(app, idx);
             break :blk menu.session_rows(.{
                 .is_current = is_cur,
                 .is_open = is_open,
@@ -3246,13 +3254,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
         },
         .toggle_pin_session => {
             if (app.find_session(target_path)) |idx| {
-                const now_pinned = !app.sessions.items[idx].pinned;
-                app.sessions.items[idx].pinned = now_pinned;
-                _ = try state_file.toggle_pin(
-                    app.gpa,
-                    &app.ui_state.pinned_sessions,
-                    target_path,
-                );
+                try toggle_pin_session(app, idx);
                 ctx.refresh(@src());
             }
         },
@@ -3483,26 +3485,45 @@ fn icon_button_tip(
     assert(icon != .none);
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
+    try icon_button_box(ctx, src, id, hit, .{ .icon = icon, .size = size, .tag = tag, .tip = tip });
+    return hit.fired();
+}
+
+const IconButton = struct {
+    icon: Icon,
+    size: f32,
+    tag: []const u8,
+    tip: []const u8,
+};
+
+/// Draws the icon button whose input `hit` was read before its row's.
+fn icon_button_box(
+    ctx: *Context,
+    src: SourceLocation,
+    id: ymui.Id,
+    hit: ymui.element.Interaction,
+    button: IconButton,
+) Error!void {
+    assert(button.icon != .none);
     try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
+        .tag = button.tag,
         .semantic = .button,
-        .width = .{ .fixed = size },
-        .height = .{ .fixed = size },
+        .width = .{ .fixed = button.size },
+        .height = .{ .fixed = button.size },
         .fill = if (hit.hovered) .hover else .none,
         .radius = .round,
         .align_x = .center,
         .align_y = .center,
     });
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    _ = try ymui.label(ctx, src, icon.glyph(), .{
-        .icon = icon,
+    _ = try ymui.label(ctx, src, button.icon.glyph(), .{
+        .icon = button.icon,
         .icon_size = .medium,
         .color = color,
         .wrap = .none,
     });
     ymui.element.box_end(ctx);
-    if (hit.hovered and tip.len > 0) try ymui.tooltip(ctx, id, tip, .above);
-    return hit.fired();
+    if (hit.hovered and button.tip.len > 0) try ymui.tooltip(ctx, id, button.tip, .above);
 }
 
 /// Centered fixed-square sidebar icon tile (side_icon, src/gui/app_sidebar.odin:584-595).

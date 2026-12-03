@@ -1098,6 +1098,8 @@ fn app_loop(
             connection.perform(app, arena, renderer.now_ms());
             if (app.host_status.state != before) pending = .host;
             if (had_host_work and !ymir_app.link.has_pending_work(app)) pending = .intent;
+            // New worker counts draw; a worker behind the read budget gets the next poll.
+            if (app.worker_diff.take_redraw()) pending = .intent;
             // Paths answered by the host: draw again with them.
             if (app.paths.take_changed()) pending = .intent;
             // A started sign-in's page (Settings > Providers) opens in the browser.

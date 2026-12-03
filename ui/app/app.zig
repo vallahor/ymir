@@ -220,7 +220,6 @@ pub const SessionEntry = struct {
     active_s: i64 = 0,
     /// The session's project: an index of `App.side.projects`.
     project: u8 = 0,
-    pinned: bool = false,
     /// Written since the user last opened it.
     unread: bool = false,
     failed: bool = false,
@@ -328,6 +327,8 @@ pub const App = struct {
     prewalk: bool = false,
     /// The worker whose own session fills `worker_timeline`, and how far its read came.
     worker_load: WorkerLoad = .{},
+    /// The live recorded-edit counts of the workers for their sidebar rows.
+    worker_diff: @import("WorkerDiff.zig") = .{},
     /// The timeline of the worker on screen, read only.
     worker_timeline: Timeline,
     worker_view: timeline_view.View = .{},

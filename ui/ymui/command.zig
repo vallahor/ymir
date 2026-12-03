@@ -470,11 +470,13 @@ pub const InkAnchor = union(enum) {
         kind: ?metrics.LabelType = null,
         center: InkCenter = .bands,
     },
+    /// The icon's ink center takes the vertical middle of this box.
+    box: Id,
 };
 
-/// The text ink an icon's ink center matches: the middle between the capital and lowercase
-/// bands, or the middle of a capital letter.
-pub const InkCenter = enum(u1) { bands, capital };
+/// The ink an icon's ink center matches: the middle between the capital and lowercase
+/// bands, the middle of a capital letter, or the middle of the slot itself.
+pub const InkCenter = enum(u2) { bands, capital, middle };
 
 pub const InkSlot = struct {
     /// Offset from the emitted line box so a retained view can move both together.

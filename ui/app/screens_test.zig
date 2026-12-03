@@ -421,6 +421,75 @@ test "sidebar: sections, rows and worker tree" {
     try testing.expect(ctx.find_tag("session_0") != null);
 }
 
+/// The row `index` is in the Pinned section at the top of the sidebar.
+fn pinned_row(app: *const App, index: u32) bool {
+    const lines = app.side.lines();
+    if (lines.len == 0 or lines[0].line != .pinned_head) return false;
+    for (lines[1..]) |entry| {
+        if (entry.line != .session) return false;
+        if (entry.line.session.index == index) return true;
+    }
+    return false;
+}
+
+/// Right-click on the row with `row_tag`, then the menu's Pin or Unpin.
+fn menu_pin(t: *Testing, ctx: *Context, app: *App, row_tag: []const u8) !void {
+    const at = try Testing.center_of(ctx, row_tag);
+    try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = at } });
+    try t.push(.{ .mouse = .{ .button = .right, .action = .release, .position = at } });
+    _ = try t.settle(ctx, app);
+    // Away from the row: its own pin button has the menu row's tag.
+    try t.push(.{ .motion = .{ .position = .{ .x = 1000, .y = 800 } } });
+    _ = try t.settle(ctx, app);
+    try t.click_tag(ctx, "session_pin");
+    _ = try t.settle(ctx, app);
+}
+
+/// The hover pin button of the row with `row_tag`.
+fn button_pin(t: *Testing, ctx: *Context, app: *App, row_tag: []const u8) !void {
+    try t.move_to(ctx, row_tag);
+    _ = try t.settle(ctx, app);
+    try t.click_tag(ctx, "session_pin");
+    _ = try t.settle(ctx, app);
+}
+
+const pin_state = @import("state.zig");
+
+// reference: src/gui/app_ctxmenu.odin:258 (the menu's Pin), src/gui/app_sidebar.odin:787 (the
+// row's pin button) and src/gui/app_state.odin:321: both toggle the one pinned_sessions list.
+test "sidebar: session pin from the menu and the row button, and unpin" {
+    var app: App = undefined;
+    try sections_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const pins = &app.ui_state.pinned_sessions;
+    try testing.expect(pinned_row(&app, 0));
+    try testing.expect(!pinned_row(&app, 2));
+    // The menu's Pin on s_alpha: the Pinned section lists it, the saved list keeps it.
+    try menu_pin(&t, ctx, &app, "session_2");
+    try testing.expect(pinned_row(&app, 2));
+    try testing.expect(pin_state.is_pinned(pins.items, "s_alpha"));
+    // The menu's Unpin on the pinned s_pin: it goes back to its project.
+    try menu_pin(&t, ctx, &app, "session_0");
+    try testing.expect(!pinned_row(&app, 0));
+    try testing.expect(!pin_state.is_pinned(pins.items, "s_pin"));
+    // The row's pin button unpins s_alpha, then pins it again.
+    try button_pin(&t, ctx, &app, "session_2");
+    try testing.expect(!pinned_row(&app, 2));
+    try testing.expect(!pin_state.is_pinned(pins.items, "s_alpha"));
+    try button_pin(&t, ctx, &app, "session_2");
+    try testing.expect(pinned_row(&app, 2));
+    try testing.expect(pin_state.is_pinned(pins.items, "s_alpha"));
+    // The menu's Unpin after the button's Pin.
+    try menu_pin(&t, ctx, &app, "session_2");
+    try testing.expect(!pinned_row(&app, 2));
+    try testing.expectEqual(0, pins.items.len);
+}
+
 test "sidebar: Up and Down follow the drawn rows" {
     var app: App = undefined;
     try sections_app(&app);

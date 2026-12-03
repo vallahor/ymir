@@ -522,6 +522,58 @@ test "palette paint: Skills action and submenu center their ink at both densitie
     }
 }
 
+// User layout (issue #8979) over src/gui/app_sidebar.odin:868-878, where the arrow sits on the
+// first line: the drawn arrow ink takes the middle of the whole two-line worker row.
+test "sidebar paint: the worker arrow ink centers on the whole row at both densities" {
+    for ([_]u8{ 1, 2 }) |density| {
+        const scale: f32 = @floatFromInt(density);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+        try app.set_current("root");
+        try app.workers.update(.{ .session = "child", .state = "failed" });
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        const row = try box(ctx, "child_0_0");
+        var arrow: ?Rect = null;
+        for (ctx.commands.items) |c| {
+            if (c.kind != .text or c.data == .none) continue;
+            const data = ctx.data.items[@backingInt(c.data)];
+            if (data.icon == .corner_down_right and row.contains(c.box.center())) arrow = c.box;
+        }
+        const tile = gui.paint.pixel_rect(arrow orelse return error.MissingArrow, scale);
+        const fill = gui.paint.pixel_rect(row, scale);
+        var image = try driver.inner.capture(gpa);
+        defer image.deinit(gpa);
+        const ground = pixel_at(image, tile.x - 2, fill.y + 1);
+        var first: i32 = fill.y + fill.height;
+        var last: i32 = fill.y - 1;
+        var y = fill.y;
+        while (y < fill.y + fill.height) : (y += 1) {
+            var x = tile.x;
+            while (x < tile.x + tile.width) : (x += 1) {
+                if (std.mem.eql(u8, &pixel_at(image, x, y), &ground)) continue;
+                first = @min(first, y);
+                last = @max(last, y);
+            }
+        }
+        try expect(first <= last);
+        const ink_middle = @as(f32, @floatFromInt(first + last + 1)) / 2;
+        const row_middle = (row.y + row.height / 2) * scale;
+        try std.testing.expectApproxEqAbs(row_middle, ink_middle, 0.5);
+    }
+}
+
 fn pixel_at(image: Image, x: i32, y: i32) Color {
     return image.pixel(@intCast(x), @intCast(y)).*;
 }

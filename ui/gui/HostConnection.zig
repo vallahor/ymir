@@ -154,8 +154,10 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
             connection.follow_folder(app);
             link.sync_limits(app, &connection.client, arena) catch
                 return connection.lost(app, now);
-            link.perform(app, &connection.client, arena, connection.project) catch
-                connection.lost(app, now);
+            if (link.perform(app, &connection.client, arena, connection.project)) |_| {
+                link.poll_worker_diffs(app, &connection.client, arena) catch
+                    connection.lost(app, now);
+            } else |_| connection.lost(app, now);
             connection.follow_folder(app);
         } else {
             _ = app.take_intent();
