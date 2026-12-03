@@ -767,20 +767,11 @@ pub fn bash_tag_info(state: BashTagState) ?BashTag {
 /// Draws the composer border bash tag when `!` or `!!` mode is active.
 pub fn draw_bash_tag(ctx: *Context, state: BashTagState) Error!void {
     const info = bash_tag_info(state) orelse return;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "bash_tag",
-        .padding = .xs,
-        .fill = .surface,
-        .border = .thin,
-        .border_color = info.color,
-        .radius = .pill,
-    });
-    defer ymui.row_end(ctx);
-    _ = try ymui.label(ctx, @src(), info.label, .{
-        .role = .small,
-        .color = info.color,
-        .wrap = .none,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).tag("bash_tag").p(.xs).bg(.surface).border(.thin)
+        .border_color(info.color).rounded(.pill)
+        .child(kit.Label.small(info.label).text_color(info.color).whitespace_nowrap()));
 }
 
 /// Redraw reason buckets counted for the F1 debug overlay (`YMIR_FRAMES`).
