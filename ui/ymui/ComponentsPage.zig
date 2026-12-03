@@ -243,24 +243,18 @@ fn section_inputs(page: *Page, cx: *Cx) Element {
         .child(
         div().flex_row().w_full().gap(.md)
             .child(
-                Input.new("in_plain", &page.input_buf, .{
-                    .placeholder = "Enter text...",
-                    .clear_button = true,
-                })
+                Input.new(.none).value(&page.input_buf).placeholder("Enter text...")
+                    .clear_button(true).element().id("in_plain")
                     .tag("comp_input")
                     .on_change(cx.listener(Page.on_noop)),
             )
             .child(
-                Input.new("in_err", &page.invalid_buf, .{
-                    .placeholder = "Invalid",
-                    .invalid = true,
-                }),
+                Input.new(.none).value(&page.invalid_buf).placeholder("Invalid").invalid(true)
+                    .element().id("in_err"),
             )
             .child(
-            Input.new("in_off", &page.disabled_buf, .{
-                .placeholder = "Disabled",
-                .disabled = true,
-            }),
+            Input.new(.none).value(&page.disabled_buf).placeholder("Disabled").disabled(true)
+                .element().id("in_off"),
         ),
     );
 }

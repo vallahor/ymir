@@ -7,6 +7,7 @@ const context = @import("context.zig");
 const component = @import("component.zig");
 const renderer = @import("renderer.zig");
 const slider_file = @import("slider.zig");
+const Slider = slider_file;
 const Id = @import("id.zig").Id;
 const Testing = @import("testing.zig").Testing;
 
@@ -81,13 +82,11 @@ const Probe = struct {
 const One = struct {
     value: *f32,
     changed: *bool,
-    options: slider_file.SliderOptions = .{},
+    slider: Slider = .new(.none),
 
     pub fn run(screen: One, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{});
-        var options = screen.options;
-        options.tag = "s";
-        screen.changed.* = try slider_file.slider(ctx, @src(), screen.value, options);
+        screen.changed.* = try screen.slider.tag("s").value(screen.value).show(ctx, @src());
         component.column_end(ctx);
     }
 };
@@ -178,16 +177,17 @@ test "ymui slider: every key of a continuous slider" {
     }
 }
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui slider: keys snap to the step and clamp" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();
     var value: f32 = 0.3;
     var changed = false;
-    const screen: One = .{ .value = &value, .changed = &changed, .options = .{
-        .min = -1,
-        .max = 1,
-        .step = 0.25,
-    } };
+    const screen: One = .{
+        .value = &value,
+        .changed = &changed,
+        .slider = Slider.new(.none).min(-1).max(1).step(0.25),
+    };
     try probe.frame(screen);
     // A value off the step snaps to it.
     try std.testing.expectApproxEqAbs(0.25, value, tolerance);
@@ -224,12 +224,17 @@ test "ymui slider: the focus ring shows after Tab only" {
     try std.testing.expect(probe.has("border 72,2 16x16 color=focus"));
 }
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui slider: a disabled slider takes no events and no tab stop" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();
     var value: f32 = 0.5;
     var changed = false;
-    const screen: One = .{ .value = &value, .changed = &changed, .options = .{ .disabled = true } };
+    const screen: One = .{
+        .value = &value,
+        .changed = &changed,
+        .slider = Slider.new(.none).disabled(true),
+    };
     _ = try probe.t.settle(probe.ctx, screen);
     try probe.press(screen, 20);
     try probe.release(screen, 20);
@@ -244,22 +249,21 @@ test "ymui slider: a disabled slider takes no events and no tab stop" {
 
 const Whole = struct {
     value: *i32,
-    options: slider_file.SliderIntOptions,
+    slider: Slider,
 
     pub fn run(screen: Whole, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{});
-        var options = screen.options;
-        options.tag = "s";
-        _ = try slider_file.slider_int(ctx, @src(), screen.value, options);
+        _ = try screen.slider.tag("s").value_int(screen.value).show(ctx, @src());
         component.column_end(ctx);
     }
 };
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui slider_int: steps, keys and the pointer" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();
     var value: i32 = 4;
-    const screen: Whole = .{ .value = &value, .options = .{ .min = 0, .max = 10, .step = 2 } };
+    const screen: Whole = .{ .value = &value, .slider = Slider.new(.none).max(10).step(2) };
     _ = try probe.t.settle(probe.ctx, screen);
     try probe.key(screen, .tab);
     try probe.key(screen, .right);
@@ -281,13 +285,11 @@ test "ymui slider_int: steps, keys and the pointer" {
 const Two = struct {
     low: *f32,
     high: *f32,
-    options: slider_file.RangeSliderOptions = .{ .step = 0.25 },
+    slider: Slider = Slider.new(.none).step(0.25),
 
     pub fn run(screen: Two, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{});
-        var options = screen.options;
-        options.tag = "s";
-        _ = try slider_file.range_slider(ctx, @src(), screen.low, screen.high, options);
+        _ = try screen.slider.tag("s").values(screen.low, screen.high).show(ctx, @src());
         component.column_end(ctx);
     }
 };
@@ -353,12 +355,17 @@ test "ymui range_slider: a press moves the nearer thumb and a drag stops at the 
     try std.testing.expect(!probe.has("color=focus"));
 }
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui range_slider: a disabled range takes no events and no tab stop" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();
     var low: f32 = 0.25;
     var high: f32 = 0.75;
-    const screen: Two = .{ .low = &low, .high = &high, .options = .{ .disabled = true } };
+    const screen: Two = .{
+        .low = &low,
+        .high = &high,
+        .slider = Slider.new(.none).step(0.25).disabled(true),
+    };
     _ = try probe.t.settle(probe.ctx, screen);
     try probe.press(screen, 9);
     try probe.release(screen, 9);
@@ -369,6 +376,7 @@ test "ymui range_slider: a disabled range takes no events and no tab stop" {
     try std.testing.expectApproxEqAbs(0.75, high, tolerance);
 }
 
+// no reference test: `git grep -il slider a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui wave8 slider: a vertical log slider follows height and multiplicative keys" {
     for ([_]Metrics{ .cells(40, 17), pixels }) |frame_metrics| {
         var probe: Probe = try .init(frame_metrics);
@@ -376,13 +384,12 @@ test "ymui wave8 slider: a vertical log slider follows height and multiplicative
         var value: f32 = 10;
         var changed = false;
         const height: f32 = if (frame_metrics.unit == .pixel) 160 else 15;
-        const screen: One = .{ .value = &value, .changed = &changed, .options = .{
-            .min = 1,
-            .max = 100,
-            .scale = .logarithmic,
-            .orientation = .vertical,
-            .height = .{ .fixed = height },
-        } };
+        const screen: One = .{
+            .value = &value,
+            .changed = &changed,
+            .slider = Slider.new(.none).min(1).max(100).logarithmic().vertical()
+                .height(.{ .fixed = height }),
+        };
         _ = try probe.t.settle(probe.ctx, screen);
         const track = try probe.box("s");
         try std.testing.expectEqual(height, track.height);
@@ -399,4 +406,16 @@ test "ymui wave8 slider: a vertical log slider follows height and multiplicative
         try probe.key(screen, .home);
         try std.testing.expectEqual(1, value);
     }
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Slider element builder.
+test "ymui slider: value_int with no step moves by one" {
+    var probe: Probe = try .init(pixels);
+    defer probe.deinit();
+    var value: i32 = 4;
+    const screen: Whole = .{ .value = &value, .slider = Slider.new(.none).max(10) };
+    _ = try probe.t.settle(probe.ctx, screen);
+    try probe.key(screen, .tab);
+    try probe.key(screen, .right);
+    try std.testing.expectEqual(5, value);
 }

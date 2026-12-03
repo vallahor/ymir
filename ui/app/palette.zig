@@ -1631,14 +1631,14 @@ pub const Palette = struct {
             .caret_to = if (palette.model_caret_end) palette.filter_len else null,
         };
         palette.model_caret_end = false;
-        const input = try ymui.text_input.text_input(ctx, @src(), &text_buffer, .{
-            .tag = "palette_filter",
-            .accessible_label = MODEL_PLACEHOLDER,
-            .placeholder = MODEL_PLACEHOLDER,
-            .placeholder_focused = true,
-            .focus = true,
-            .embedded = true,
-        });
+        const input = try ymui.Input.new(.none).value(&text_buffer)
+            .tag("palette_filter")
+            .label(MODEL_PLACEHOLDER)
+            .placeholder(MODEL_PLACEHOLDER)
+            .placeholder_focused(true)
+            .focus(true)
+            .embedded(true)
+            .show(ctx, @src());
         ymui.row_end(ctx);
         palette.filter_len = @intCast(text_buffer.len);
         if (input.changed) {
@@ -1950,15 +1950,15 @@ pub const Palette = struct {
             .len = palette.filter_len,
             .caret_to = if (palette.command_focus) palette.filter_len else null,
         };
-        const input = try ymui.text_input.text_input(ctx, @src(), &text_buffer, .{
-            .tag = "palette_filter",
-            .accessible_label = "Search sessions and actions",
-            .placeholder = SEARCH_HINT,
-            .placeholder_focused = true,
-            .focus = if (palette.command_focus) true else null,
-            .embedded = true,
-            .enter = .submit,
-        });
+        const input = try ymui.Input.new(.none).value(&text_buffer)
+            .tag("palette_filter")
+            .label("Search sessions and actions")
+            .placeholder(SEARCH_HINT)
+            .placeholder_focused(true)
+            .focus(if (palette.command_focus) true else null)
+            .embedded(true)
+            .enter(.submit)
+            .show(ctx, @src());
         _ = try ymui.column_begin(ctx, @src(), .{ .height = .grow, .padding_top = .sm });
         const close_button = try ymui.icon_button(ctx, @src(), .close, .{
             .tag = "palette_close",

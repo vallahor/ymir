@@ -1,6 +1,7 @@
 //! A short, caller-controlled sequence of single-choice and free-text questions.
 
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const RadioGroup = @import("radio.zig");
@@ -157,14 +158,13 @@ fn draw_answer(
             std.debug.assert(answer.len <= ANSWER_BYTES_MAX);
             var buffer: text_input.TextBuffer = .{ .bytes = &answer.bytes, .len = answer.len };
             defer answer.len = buffer.len;
-            const result = try text_input.text_input(ctx, @src(), &buffer, .{
-                .key = key,
-                .tag = options.answer_tag,
-                .accessible_label = question.prompt,
-                .enter = .submit,
-                .tab_index = options.tab_index,
-                .disabled = options.disabled,
-            });
+            const result = try Input.new(key).value(&buffer)
+                .tag(options.answer_tag)
+                .label(question.prompt)
+                .enter(.submit)
+                .tab_index(options.tab_index)
+                .disabled(options.disabled)
+                .show(ctx, @src());
             return .{
                 .answered = std.mem.trim(u8, buffer.text(), " \t\r\n").len > 0,
                 .changed = result.changed,

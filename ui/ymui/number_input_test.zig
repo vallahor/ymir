@@ -8,6 +8,7 @@ const context = @import("context.zig");
 const component = @import("component.zig");
 const renderer = @import("renderer.zig");
 const number_file = @import("number_input.zig");
+const NumberInput = number_file;
 const Id = @import("id.zig").Id;
 const Testing = @import("testing.zig").Testing;
 
@@ -24,13 +25,12 @@ const tolerance = 0.000001;
 const Screen = struct {
     value: *f64,
     changed: *bool,
-    options: number_file.NumberInputOptions = .{ .max = 10 },
+    input: NumberInput = NumberInput.new(.none).max(10),
 
     pub fn run(screen: Screen, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{});
-        var options = screen.options;
-        options.tag = "n";
-        screen.changed.* = try number_file.number_input(ctx, @src(), screen.value, options);
+        const input = screen.input.value(screen.value).tag("n");
+        screen.changed.* = try input.show(ctx, @src());
         component.column_end(ctx);
     }
 };
@@ -217,13 +217,14 @@ test "ymui number_input: a bad text is invalid until it is fixed or Escape resto
     try std.testing.expectApproxEqAbs(5, value, tolerance);
 }
 
+// no reference test: `git grep -il number_input a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui number_input: the step keys in the field" {
     var value: f64 = 5;
     var changed = false;
     var probe: Probe = try .init(pixels, .{
         .value = &value,
         .changed = &changed,
-        .options = .{ .max = 100 },
+        .input = NumberInput.new(.none).max(100),
     });
     defer probe.deinit();
     try probe.click(.field);
@@ -242,13 +243,14 @@ test "ymui number_input: the step keys in the field" {
     try std.testing.expect(probe.has("\"0\""));
 }
 
+// no reference test: `git grep -il number_input a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui number_input: decimals format the value" {
     var value: f64 = 0.25;
     var changed = false;
     var probe: Probe = try .init(pixels, .{
         .value = &value,
         .changed = &changed,
-        .options = .{ .max = 1, .step = 0.05, .decimals = 2 },
+        .input = NumberInput.new(.none).max(1).step(0.05).decimals(2),
     });
     defer probe.deinit();
     try std.testing.expect(probe.has("\"0.25\""));
@@ -263,13 +265,14 @@ test "ymui number_input: decimals format the value" {
     try std.testing.expect(probe.has("\"0.85\""));
 }
 
+// no reference test: `git grep -il number_input a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui number_input: a disabled input takes no events and no tab stop" {
     var value: f64 = 5;
     var changed = false;
     var probe: Probe = try .init(pixels, .{
         .value = &value,
         .changed = &changed,
-        .options = .{ .max = 10, .disabled = true },
+        .input = NumberInput.new(.none).max(10).disabled(true),
     });
     defer probe.deinit();
     try probe.click(.more);
@@ -296,6 +299,20 @@ test "ymui number_input: the focus ring of a button shows after Tab only" {
     try std.testing.expect(probe.has("border 0,0 28x28 color=focus kind=focus radius=group"));
 }
 
+// no reference test: `git grep -n "NumberInput" a0301b53d -- src` finds no chained builder.
+test "ymui number_input: each builder returns a changed copy" {
+    const base = NumberInput.new(.none).max(10);
+    const ratio = base.step(0.5).decimals(1).label("Ratio");
+    try std.testing.expectEqual(10, base.look.max);
+    try std.testing.expectEqual(1, base.look.step);
+    try std.testing.expectEqual(0, base.look.decimals);
+    try std.testing.expectEqualStrings("", base.look.accessible_label);
+    try std.testing.expectEqual(10, ratio.look.max);
+    try std.testing.expectEqual(0.5, ratio.look.step);
+    try std.testing.expectEqual(1, ratio.look.decimals);
+    try std.testing.expectEqualStrings("Ratio", ratio.look.accessible_label);
+}
+
 fn input_step(value: f64, direction: number_file.Direction) f64 {
     if (direction == .decrease) return 2;
     return if (value < 10) 3 else 5;
@@ -311,19 +328,16 @@ fn parse_ratio(text: []const u8) ?f64 {
     return std.fmt.parseFloat(f64, number) catch null;
 }
 
+// no reference test: `git grep -il number_input a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui wave8 number_input: policy sets button and key steps, and a codec round trips" {
     var value: f64 = 8;
     var changed = false;
     var probe: Probe = try .init(pixels, .{
         .value = &value,
         .changed = &changed,
-        .options = .{
-            .step_at = input_step,
-            .codec = .{ .print = print_ratio, .parse = parse_ratio },
-            .prefix = "Mix",
-            .suffix = "wet",
-            .size = .compact,
-        },
+        .input = NumberInput.new(.none).step_at(input_step)
+            .codec(.{ .print = print_ratio, .parse = parse_ratio })
+            .prefix("Mix").suffix("wet").size(.compact),
     });
     defer probe.deinit();
     try std.testing.expectEqual(18, (try probe.bounds()).height);
