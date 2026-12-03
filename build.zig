@@ -11,14 +11,14 @@ pub fn build(b: *std.Build) void {
         "dev";
     // Without -Dversion a build is a local build, `dev`: the same commit gives the same binary,
     // with no date or git call in the build, and `update --check` says that it has no version.
-    // tools/release.lua passes the calendar version (lesson 150).
+    // `zig build release` passes the calendar version (lesson 150).
     const version = b.option([]const u8, "version", "Product version " ++
         "YEAR.MONTH.DAY.wW.dD.LN-CHANNEL (default dev: a local build)") orelse Version.DEV;
     _ = Version.parse_build(version) catch |err| {
         std.process.fatal("-Dversion={s}: {t} (shared/Version.zig)", .{ version, err });
     };
     const release_repo = b.option([]const u8, "release_repo", "GitHub repository (OWNER/REPO) " ++
-        "for update --check (release script default: vallahor/ymir)") orelse "";
+        "for update --check (zig build release default: vallahor/ymir)") orelse "";
     const test_filters = b.option([]const []const u8, "filter", "Run only tests whose name " ++
         "contains this text (repeatable)") orelse &.{};
 
@@ -374,15 +374,6 @@ pub fn build(b: *std.Build) void {
     smoke.step.dependOn(b.getInstallStep());
     const smoke_text = "Run the one-shot client in a throwaway project with the fake provider";
     b.step("smoke", smoke_text).dependOn(&smoke.step);
-    // `zig build release_dry`: the release plan for this machine with the inputs of this repository
-    // checked (licence files, packages); it builds and writes nothing.
-    const release_dry = b.addRunArtifact(exe);
-    release_dry.setCwd(b.path("."));
-    release_dry.addArgs(&.{ "script", "tools/release.lua", "--dry", "--zig", b.graph.zig_exe });
-    release_dry.has_side_effects = true;
-    const release_dry_text = "Print the release plan and check its inputs";
-    b.step("release_dry", release_dry_text).dependOn(&release_dry.step);
-
     // The parse bench: the Lua parser alone on the vm_golden scripts (and the files after --).
     const parse_bench_module = b.createModule(.{
         .root_source_file = b.path("server/src/lua/parse_bench.zig"),
@@ -458,7 +449,17 @@ pub fn build(b: *std.Build) void {
     // A tester release can take a Debug GUI (std's safety checks) with a ReleaseFast server.
     const gui_debug = b.option(bool, "release_gui_debug", "Release: build ymir.exe in Debug " ++
         "(the zip name ends in -debug)") orelse false;
-    add_release(b, target, optimize, version, exe, gui_exe, gui_debug);
+    add_release(b, .{
+        .target = target,
+        .version = version,
+        .gui = gui_enabled,
+        .repo = release_repo,
+        .gui_exe = gui_exe,
+        .gui_debug = gui_debug,
+        .test_filters = test_filters,
+        .test_step = test_step,
+        .check = check,
+    });
 }
 
 /// The step that installs fff, the file finder library that ymir-server loads from beside its
@@ -495,192 +496,99 @@ fn fff_library(b: *std.Build, target: std.Target) ?*std.Build.Step {
     return &b.addInstallBinFile(fff.path(source), installed).step;
 }
 
-/// `zig build release -Dtarget=x86_64-windows|aarch64-windows -Dgui -Doptimize=ReleaseFast
-/// [-Dversion=V]`: the Windows release folder `zig-out/release/ymir-VERSION-windows-ARCH` (the
-/// layout of docs/install.md "The release folder"), its `SHA256SUMS`, the zip beside it and the
-/// zip's line in `zig-out/release/SHA256SUMS`. tools/release/pack.zig, built for this machine,
-/// writes the sums and the zip. The other systems: tools/release.lua for now.
-fn add_release(
-    b: *std.Build,
+/// The inputs of the release steps from build().
+const ReleaseOptions = struct {
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
     version: []const u8,
-    server_exe: *std.Build.Step.Compile,
+    gui: bool,
+    repo: []const u8,
     gui_exe: ?*std.Build.Step.Compile,
     gui_debug: bool,
-) void {
-    const release_step = b.step("release", "Make the Windows release folder and zip " ++
-        "(-Dtarget=ARCH-windows -Dgui -Doptimize=ReleaseFast)");
-    const why: ?[]const u8 = if (target.result.os.tag != .windows)
-        "zig build release makes the Windows release only for now: " ++
-            "-Dtarget=x86_64-windows or -Dtarget=aarch64-windows"
-    else if (gui_exe == null)
-        "the Windows release ships ymir.exe, the GUI: add -Dgui"
-    else if (optimize == .debug)
-        "a release is not a Debug build: add -Doptimize=ReleaseFast"
-    else
-        null;
-    if (why) |text| {
-        release_step.dependOn(&b.addFail(text).step);
-        return;
-    }
-    const arch = @tagName(target.result.cpu.arch);
-    // The GUI's root module sets the mode of its std (and so of Io.Threaded); the imported
-    // modules keep theirs.
-    if (gui_debug) gui_exe.?.root_module.optimize = .debug;
-    const suffix: []const u8 = if (gui_debug) "-debug" else "";
-    const name = b.fmt("ymir-{s}-windows-{s}{s}", .{ version, arch, suffix });
-    const folder = b.fmt("release/{s}", .{name});
-    const files = b.allocator.create(std.ArrayList(*std.Build.Step)) catch @panic("OOM");
-    files.* = .empty;
-    const dest: std.Build.InstallDir = .{ .custom = folder };
-    for ([_]*std.Build.Step.Compile{ server_exe, gui_exe.? }) |artifact| {
-        const install = b.addInstallArtifact(artifact, .{
-            .dest_dir = .{ .override = dest },
-            .pdb_dir = .disabled,
-            .implib_dir = .disabled,
-        });
-        files.append(b.allocator, &install.step) catch @panic("OOM");
-    }
-    const fff_package = switch (target.result.cpu.arch) {
-        .aarch64 => "fff_win32_arm64",
-        else => "fff_win32_x64",
-    };
-    // A null: the build fetches the package and configures again.
-    const fff = b.lazyDependency(fff_package, .{}) orelse return;
-    const sdl = b.lazyDependency("sdl", .{ .target = b.graph.host, .optimize = optimize }) orelse
-        return;
-    const stb = b.lazyDependency("stb", .{}) orelse return;
-    const ghostty = b.dependency("ghostty", .{
-        .target = target,
-        .optimize = optimize,
-        .simd = false,
-    });
-    const ghostty_wuffs = ghostty.builder.lazyDependency("wuffs", .{
-        .target = target,
-        .optimize = optimize,
-    }) orelse return;
-    const wuffs = ghostty_wuffs.builder.lazyDependency("wuffs", .{}) orelse return;
-    const top = [_]struct { std.Build.LazyPath, []const u8 }{
-        .{ fff.path("fff_c.dll"), "libfff_c.dll" },
-        .{ b.path("licenses/fff-LICENSE"), "libfff_c-LICENSE" },
-        .{ b.path("LICENSE"), "LICENSE" },
-        .{ b.path("THIRD_PARTY.md"), "THIRD_PARTY.md" },
-        .{ b.path("docs/testers-windows.md"), "TESTERS.md" },
-        .{ sdl.path("LICENSE.txt"), "licenses/SDL-LICENSE.txt" },
-        .{ stb.path("LICENSE"), "licenses/stb_truetype-LICENSE" },
-        // The GUI links ghostty's wuffs package (the image decoders): MIT or Apache-2.0; ymir
-        // takes MIT. Ghostty's licence covers the package's build files.
-        .{ wuffs.path("LICENSE-MIT"), "licenses/wuffs-LICENSE-MIT" },
-        .{ ghostty.path("LICENSE"), "licenses/ghostty-LICENSE" },
-        // ymir.exe links a patched Io/Threaded.zig of Zig's std (shared/io_threaded.zig).
-        .{ b.path("licenses/zig-LICENSE"), "licenses/zig-LICENSE" },
-    };
-    for (top) |file| {
-        const source, const sub_path = file;
-        add_release_file(b, files, source, b.fmt("{s}/{s}", .{ folder, sub_path }));
-    }
-    for (WINDOWS_RELEASE_LICENSES) |licence| {
-        const source = if (licence.package) |package|
-            b.dependency(package, .{}).path(licence.file)
-        else
-            b.path(licence.file);
-        const extension = std.fs.path.extension(licence.file);
-        const sub_path = b.fmt("{s}/licenses/{s}-LICENSE{s}", .{ folder, licence.name, extension });
-        add_release_file(b, files, source, sub_path);
-    }
-    for (THEME_LICENSES) |licence| {
-        const source = b.path(b.fmt("licenses/{s}", .{licence}));
-        add_release_file(b, files, source, b.fmt("{s}/licenses/{s}", .{ folder, licence }));
-    }
-    const pack = b.addExecutable(.{
-        .name = "release-pack",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/release/pack.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-            .imports = &.{.{
-                .name = "zip_pack",
-                .module = b.createModule(.{
-                    .root_source_file = b.path("server/src/zip_pack.zig"),
-                    .target = b.graph.host,
-                    .optimize = .Debug,
-                }),
-            }},
-        }),
-    });
-    const run = b.addRunArtifact(pack);
-    for ([_][]const u8{ folder, b.fmt("release/{s}.zip", .{name}), "release/SHA256SUMS" }) |path| {
-        run.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = path } });
-    }
-    run.has_side_effects = true;
-    for (files.items) |step| run.step.dependOn(step);
-    release_step.dependOn(&run.step);
-}
-
-fn add_release_file(
-    b: *std.Build,
-    files: *std.ArrayList(*std.Build.Step),
-    source: std.Build.LazyPath,
-    sub_path: []const u8,
-) void {
-    const install = b.addInstallFileWithDir(source, .prefix, sub_path);
-    files.append(b.allocator, &install.step) catch @panic("OOM");
-}
-
-/// A licence file of the Windows release: licenses/NAME-LICENSE.EXT. `package` is a dependency of
-/// build.zig.zon, and `file` a path in it; without one, `file` is a path of this repository. The
-/// names are those of THIRD_PARTY.md and tools/release.lua.
-const ReleaseLicence = struct {
-    name: []const u8,
-    package: ?[]const u8 = null,
-    file: []const u8,
+    test_filters: []const []const u8,
+    test_step: *std.Build.Step,
+    check: *std.Build.Step,
 };
 
-/// The licences of the code that ymir-server.exe and ymir.exe link on Windows; the release adds
-/// the lazy packages (SDL, stb_truetype, wuffs, Ghostty) and the theme palettes.
-const WINDOWS_RELEASE_LICENSES = [_]ReleaseLicence{
-    .{ .name = "tree-sitter", .package = "tree_sitter", .file = "LICENSE" },
-    .{ .name = "tree-sitter-icu", .package = "tree_sitter", .file = "src/unicode/LICENSE" },
-    .{ .name = "tree-sitter-lua", .package = "grammar_lua", .file = "LICENSE.md" },
-    .{ .name = "tree-sitter-d2ca8efb", .package = "grammar_odin", .file = "LICENSE" },
-    .{ .name = "zed-queries-d2ca8efb", .file = "server/src/syntax/queries/odin/LICENSE-zed" },
-    .{ .name = "tree-sitter-go", .package = "grammar_go", .file = "LICENSE" },
-    .{ .name = "tree-sitter-rust", .package = "grammar_rust", .file = "LICENSE" },
-    .{ .name = "tree-sitter-cpp", .package = "grammar_cpp", .file = "LICENSE" },
-    .{ .name = "tree-sitter-java", .package = "grammar_java", .file = "LICENSE" },
-    .{ .name = "tree-sitter-c-sharp", .package = "grammar_csharp", .file = "LICENSE" },
-    .{ .name = "tree-sitter-ruby", .package = "grammar_ruby", .file = "LICENSE" },
-    .{ .name = "tree-sitter-php", .package = "grammar_php", .file = "LICENSE" },
-    .{ .name = "tree-sitter-yaml", .package = "grammar_yaml", .file = "LICENSE" },
-    .{ .name = "tree-sitter-c", .file = "server/vendor/tree_sitter/c/LICENSE" },
-    .{ .name = "tree-sitter-python", .package = "grammar_python", .file = "LICENSE" },
-    .{ .name = "tree-sitter-json", .package = "grammar_json", .file = "LICENSE" },
-    .{ .name = "tree-sitter-markdown", .package = "grammar_markdown", .file = "LICENSE" },
-    .{ .name = "tree-sitter-bash", .package = "grammar_bash", .file = "LICENSE" },
-    .{ .name = "tree-sitter-javascript", .file = "server/vendor/tree_sitter/javascript/LICENSE" },
-    .{ .name = "tree-sitter-typescript", .file = "server/vendor/tree_sitter/typescript/LICENSE" },
-    .{ .name = "tree-sitter-toml", .package = "grammar_toml", .file = "LICENSE" },
-    .{ .name = "tree-sitter-html", .package = "grammar_html", .file = "LICENSE" },
-    .{ .name = "tree-sitter-css", .package = "grammar_css", .file = "LICENSE" },
-    .{ .name = "tree-sitter-dockerfile", .package = "grammar_dockerfile", .file = "LICENSE" },
-    .{ .name = "tree-sitter-make", .package = "grammar_make", .file = "LICENSE" },
-    .{ .name = "tree-sitter-gitignore", .package = "grammar_gitignore", .file = "LICENSE" },
-    .{ .name = "tree-sitter-gitattributes", .package = "grammar_gitattributes", .file = "LICENSE" },
-    .{ .name = "tree-sitter-git-config", .package = "grammar_gitconfig", .file = "LICENSE" },
-    .{
-        .name = "git-firefly-queries",
-        .file = "server/src/syntax/queries/gitignore/LICENSE-git-firefly",
-    },
-    .{ .name = "tree-sitter-zig", .file = "licenses/tree-sitter-zig-LICENSE" },
-    .{ .name = "stb_image", .file = "server/vendor/stb/LICENSE" },
-    .{ .name = "clay", .package = "clay", .file = "LICENSE.md" },
-    .{ .name = "SourceSans3", .file = "ui/gui/fonts/SourceSans3-LICENSE.md" },
-    .{ .name = "SourceCodePro", .file = "ui/gui/fonts/SourceCodePro-LICENSE.md" },
-    .{ .name = "lucide", .file = "ui/gui/icons/LICENSE" },
-    .{ .name = "JetBrains-icons", .file = "ui/gui/icons/LICENSE-jetbrains-icons" },
-    .{ .name = "octicons", .file = "ui/gui/icons/LICENSE-octicons" },
-};
+/// `zig build release`, `release_dry` and `release_all` (docs/release.md): the release tool
+/// (tools/release/main.zig, built for this machine) builds ymir with a nested `zig build` and the
+/// release version, then makes OUT/ymir-VERSION-OS-ARCH[-nofff] (the layout of docs/install.md
+/// "The release folder"), its SHA256SUMS, the zip beside it and the zip's line in OUT/SHA256SUMS.
+fn add_release(b: *std.Build, options: ReleaseOptions) void {
+    // A tester release can take a Debug GUI (std's safety checks) with a ReleaseFast server; the
+    // GUI's root module sets the mode of its std (and so of Io.Threaded).
+    if (options.gui_debug) {
+        if (options.gui_exe) |gui_exe| gui_exe.root_module.optimize = .debug;
+    }
+    const channel = b.option(Version.Channel, "release_channel", "Release: the channel of " ++
+        "the default version (default nightly)");
+    const fff = b.option([]const u8, "release_fff", "Release: the fff library to ship " ++
+        "(default: YMIR_FFF_LIB, else the npm package of the target)");
+    const no_fff = b.option(bool, "release_no_fff", "Release: the variant without the fff " ++
+        "library (the name ends in -nofff)") orelse false;
+    const out = b.option([]const u8, "release_out", "Release: the output folder " ++
+        "(default zig-out/release)");
+    const jobs = b.option(u16, "release_jobs", "Release: -jN for the nested zig build");
+    const debug = b.option(bool, "release_debug", "Release: build Debug, a check of the " ++
+        "release steps, never a release") orelse false;
+
+    const tool_module = b.createModule(.{
+        .root_source_file = b.path("tools/release/main.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "zip_pack", .module = b.createModule(.{
+                .root_source_file = b.path("server/src/zip_pack.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+            }) },
+            .{ .name = "Version", .module = b.createModule(.{
+                .root_source_file = b.path("shared/Version.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+            }) },
+        },
+    });
+    const tool = b.addExecutable(.{ .name = "release", .root_module = tool_module });
+    const tool_tests = b.addTest(.{ .root_module = tool_module, .filters = options.test_filters });
+    options.test_step.dependOn(&b.addRunArtifact(tool_tests).step);
+    options.check.dependOn(&b.addTest(.{ .root_module = tool_module }).step);
+
+    const target = options.target.result;
+    const system = b.fmt("{t}-{t}", .{ target.os.tag, target.cpu.arch });
+    const Kind = enum { release, release_dry, release_all };
+    const steps = [_]struct { Kind, []const u8 }{
+        .{ .release, "Make the release folder and zip of -Dtarget (docs/release.md)" },
+        .{ .release_dry, "Print the release plan and check its inputs" },
+        .{ .release_all, "Make the releases of every system, with and without fff" },
+    };
+    for (steps) |entry| {
+        const kind, const description = entry;
+        const run = b.addRunArtifact(tool);
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        run.addArgs(&.{ "--zig", b.graph.zig_exe });
+        if (options.repo.len > 0) run.addArgs(&.{ "--repo", options.repo });
+        switch (kind) {
+            .release => run.addArgs(&.{ "--target", system }),
+            .release_dry => run.addArgs(&.{ "--dry", "--target", system }),
+            .release_all => run.addArg("--all"),
+        }
+        if (kind != .release_all) {
+            if (fff) |path| run.addArgs(&.{ "--fff", path });
+            if (no_fff) run.addArg("--no-fff");
+        }
+        if (!std.mem.eql(u8, options.version, Version.DEV)) {
+            run.addArgs(&.{ "--version", options.version });
+        }
+        if (channel) |value| run.addArgs(&.{ "--channel", @tagName(value) });
+        if (options.gui) run.addArg("--gui");
+        if (options.gui_debug) run.addArg("--gui-debug");
+        if (debug) run.addArg("--debug");
+        if (out) |path| run.addArgs(&.{ "--out", path });
+        if (jobs) |count| run.addArgs(&.{ "--jobs", b.fmt("{d}", .{count}) });
+        b.step(@tagName(kind), description).dependOn(&run.step);
+    }
+}
 
 fn settings_store(
     b: *std.Build,
@@ -1465,7 +1373,7 @@ fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.Resolve
 }
 
 /// The licences of the theme palettes (ui/ymui/themes.zig), in licenses/: both front ends
-/// install them. tools/release.lua lists them too.
+/// install them. tools/release/plan.zig lists them too.
 /// The main thread stack of the GUI on Windows (reserved; Windows commits it on use).
 const GUI_WINDOWS_STACK_BYTES = 64 << 20;
 
@@ -1837,7 +1745,18 @@ fn link_sqlite(
     target: std.Build.ResolvedTarget,
 ) void {
     if (target.result.os.tag == .macos) {
-        for (modules) |module| module.linkSystemLibrary("sqlite3", .{});
+        // Zig searches the SDK only for the native target. The SDK's libsqlite3.tbd covers
+        // x86_64 and arm64, so a release for the other Mac CPU links the same library.
+        const sdk = if (target.query.isNative())
+            null
+        else
+            std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result);
+        for (modules) |module| {
+            if (sdk) |path| {
+                module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ path, "usr/lib" }) });
+            }
+            module.linkSystemLibrary("sqlite3", .{});
+        }
         return;
     }
     const source = b.lazyDependency("sqlite", .{}) orelse return;

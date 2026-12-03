@@ -13,7 +13,7 @@ This page tells how to get ymir, check it, start it, update it and remove it.
 The OS sandbox needs `/usr/bin/sandbox-exec` on macOS (part of the system) and `/usr/bin/bwrap` on Linux.
 
 On Linux, ymir-server links glibc dynamically, so native plugins (`.so`) load. The Linux releases
-need glibc 2.29 or later: `tools/release.lua` builds them for `x86_64-linux-gnu.2.29` and
+need glibc 2.29 or later: `zig build release` builds them for `x86_64-linux-gnu.2.29` and
 `aarch64-linux-gnu.2.29`, the lowest version their symbols need (`pow` in libm). On glibc 2.28
 (Debian 10) ymir-server stops at the start: "version `GLIBC_2.29' not found". A build from source
 for the native target can need the glibc of the build machine.
@@ -21,19 +21,20 @@ for the native target can need the glibc of the build machine.
 ## The release folder
 
 A release has one archive per system, `ymir-VERSION-OS-ARCH.zip`, and one `SHA256SUMS` with the sha256 of each
-archive. `tools/release.lua` makes them. The archive holds one folder, `ymir-VERSION-OS-ARCH`, with:
+archive. `zig build release` makes them ([release.md](release.md)). The archive holds one folder, `ymir-VERSION-OS-ARCH`, with:
 
 | File | What it is |
 |---|---|
 | `ymir-server` | the server: the host, the runners and the command line tools |
 | `ymir-tui` | the terminal client (not on Windows yet) |
-| `ymir` | runs `ymir -p PROMPT` without a screen; on POSIX it ships by default. A `--gui` release ships the GUI variant and its licences ([gui.md](gui.md)). |
+| `ymir` | runs `ymir -p PROMPT` without a screen; on POSIX it ships by default. A `-Dgui` release ships the GUI variant and its licences ([gui.md](gui.md)). |
 | `libfff_c.dylib`, `libfff_c.so` | the file search library; the server loads it from the folder of its binary |
 | `libfff_c-LICENSE` | the licence of the file search library |
 | `LICENSE`, `THIRD_PARTY.md`, `licenses/` | ymir's licence and the licences of the packages in the binaries |
 | `SHA256SUMS` | the sha256 of every other file |
 
-Without `libfff_c`, the file search uses `rg` when it is on PATH, else its own walk.
+A variant without the file search library, `ymir-VERSION-OS-ARCH-nofff.zip`, has the same files except
+`libfff_c.*` and its licence. Without `libfff_c`, the file search uses `rg` when it is on PATH, else its own walk.
 
 ## Verify the download
 
@@ -89,8 +90,8 @@ zig build -Doptimize=ReleaseFast
 ```
 
 The binaries go to `zig-out/bin`. The first build fetches the packages of `build.zig.zon` into `zig-pkg/`. To make a
-release folder with the checksums and the licences, run `ymir-server script tools/release.lua`
-([docs/scripts.md](scripts.md#project-scripts)). A Windows release, also from another system:
+release folder with the checksums and the licences, run `zig build release -Doptimize=ReleaseFast`
+([release.md](release.md)). A Windows release, also from another system:
 `zig build release -Dtarget=x86_64-windows -Dgui -Doptimize=ReleaseFast` (or `-Dtarget=aarch64-windows`); the folder
 `ymir-VERSION-windows-ARCH`, its zip and `SHA256SUMS` go to `zig-out/release`.
 
@@ -119,7 +120,7 @@ counter. A build takes only a release of its own channel: stable takes stable, n
 nightly. A `dev`
 build has no version to compare. It only reports. A build with no
 repository says so and stops. Source builds name no repository by default. Releases made with
-`tools/release.lua` use `vallahor/ymir` unless `--repo OWNER/REPO` overrides it. The check waits
+`zig build release` use `vallahor/ymir` unless `-Drelease_repo=OWNER/REPO` overrides it. The check waits
 at most 30 s for GitHub.
 
 To install the latest release over this one, run:

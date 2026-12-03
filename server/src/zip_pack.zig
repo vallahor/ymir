@@ -2,7 +2,8 @@
 //! names, every entry has one fixed modification time, and an entry is deflated when that makes
 //! it smaller, else stored. Equal inputs give equal bytes, so the sha256 of an archive is a
 //! property of its files. There is no zip64: an archive stays below 4 GiB. The script library
-//! binds `pack_folder` as `fs.zip` (tools/release.lua); std.zip reads what it writes.
+//! binds `pack_folder` as `fs.zip`, and the release tool (tools/release/main.zig) packs with it;
+//! std.zip reads what it writes.
 
 const std = @import("std");
 const assert = std.debug.assert;
