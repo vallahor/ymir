@@ -172,11 +172,11 @@ not an Odin commit; the commit-time snapshot is not proof of its extraction SHA.
 
 ## Integration
 
-Run from the root with an existing binary (no build):
+Run from the root:
 
 ```
-ymir-server script tools/parity_ledger.lua
-ymir-server script tools/parity_ledger.lua --scope codemode,harness,policy
+zig build parity_ledger
+zig build parity_ledger -- --scope codemode,harness,policy
 ```
 
 The first command checks structure and prints counts. The second must fail until
