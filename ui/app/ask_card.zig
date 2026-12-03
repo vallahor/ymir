@@ -1302,32 +1302,16 @@ pub const AskCard = struct {
             const key: ymui.id.Key = .{ .number = index };
             const hit_id = try ctx.make_id(@src(), key);
             const hot = if (ctx.target_of(hit_id)) |target| ctx.hovered(target) else false;
-            try ymui.element.box_open(ctx, hit_id, .{
-                .tag = "ask_related_hit",
-                .direction = .row,
-                .width = .grow,
-                .padding_x = .sm,
-                .gap = .sm,
-                .align_y = .center,
-                .fill = if (hot) .hover else .none,
-                .radius = .inner,
-                .clip_x = true,
-            });
             var who_bytes: [LABEL_BYTES_MAX]u8 = undefined;
             const who = who_text(sources.timeline.row(hit.row), sources, &who_bytes);
-            _ = try ymui.label(ctx, @src(), who, .{
-                .key = key,
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            _ = try ymui.label(ctx, @src(), hit.snippet, .{
-                .key = key,
-                .role = .small,
-                .color = if (hot) .strong else .text,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
+            var hit_tree = elements.open(ctx);
+            try hit_tree.lower(ctx, div().with_id(hit_id).tag("ask_related_hit").w(.grow)
+                .px(.sm).gap(.sm).items_center().bg(if (hot) .hover else .none)
+                .rounded(.inner).overflow_x_hidden()
+                .child(elements.text(who).text_role(.small).text_color(.muted).whitespace_nowrap())
+                .child(elements.text(hit.snippet).text_role(.small)
+                .text_color(if (hot) .strong else .text).whitespace_nowrap()));
+            hit_tree.close();
             const who_w = ctx.text_size(.small, who).width + 5 * char_w;
             const snippet_room = @max(0, width - who_w - 2 * char_w);
             if (ctx.text_size(.small, hit.snippet).width > snippet_room) {
