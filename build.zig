@@ -316,6 +316,14 @@ pub fn build(b: *std.Build) void {
     bench_arm.has_side_effects = true;
     b.step("bench_arm", "Make a bench arm dir (APP_TREE DIR, or --clean DIR, after --)")
         .dependOn(&bench_arm.step);
+    // `zig build net_measure -- SESSION_DB [MORE_DB...]`: the deterministic turns of stored
+    // sessions, which a durable net could run without the model.
+    const net_measure = b.addRunArtifact(tool_exe(b, "net_measure"));
+    net_measure.setCwd(b.path("."));
+    net_measure.addPassthruArgs();
+    net_measure.has_side_effects = true;
+    b.step("net_measure", "Measure the deterministic turns of session dbs (paths after --)")
+        .dependOn(&net_measure.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1532,6 +1540,7 @@ const TOOL_ROOTS = [_][]const u8{
     "p0_driver",
     "gui_idle",
     "bench_arm",
+    "net_measure",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
@@ -1565,6 +1574,17 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
     if (std.mem.eql(u8, name, "gui_idle") and b.graph.host.result.os.tag == .macos) {
         module.linkFramework("ApplicationServices", .{});
         module.linkFramework("CoreFoundation", .{});
+    }
+    // The net measure reads stored sessions with the server's SQLite module.
+    if (std.mem.eql(u8, name, "net_measure")) {
+        const sqlite = b.createModule(.{
+            .root_source_file = b.path("shared/sqlite.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        link_sqlite(b, &.{sqlite}, b.graph.host);
+        module.addImport("sqlite", sqlite);
     }
     return module;
 }

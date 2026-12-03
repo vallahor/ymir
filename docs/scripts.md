@@ -247,6 +247,7 @@ shell either.
 | `tools/p0_driver.zig` | the P1 process driver: request plus reply, an 8-client fan-out and a 960 KiB settings write and read through a host's socket, in a checked private root (docs/metrics/p0.md) | `zig build p0_driver -Doptimize=ReleaseFast` |
 | `tools/gui_idle.zig` | the idle check of the app window in a checked private root: no build and no present for 5 or 60 s, then one input frame after a 1 px resize (macOS; docs/metrics/gui-window) | `zig build gui_idle -Dgui [-- 5\|60 [STDERR_FILE]]` |
 | `tools/bench_arm.zig` | makes the Zig server arm dir of the bench runner: a shared clone of the app checkout, its build and this server built ReleaseFast with the app's build id; `--clean DIR` removes such a dir | `zig build bench_arm -- APP_TREE DIR` |
+| `tools/net_measure.zig` | reads the agent_message table of stored session dbs read-only and counts the assistant turns that only wait, read a status, reread a log, merge after a green result or repeat an earlier statement: what a durable net could run without the model | `zig build net_measure -- SESSION_DB [MORE_DB...]` |
 
 ## Lua tools that move to Zig
 
@@ -265,7 +266,7 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 | gui_scroll_probe | docs/metrics/gui-window (README.md, fixture-gates.md); ui/gui/window_scroll_probe.zig | 2026-11-22 | moved: `tools/gui_scroll_probe.zig` |
 | hostlink_probe | docs/metrics/p9.md; docs/parity/ledger_harness.tsv | 2026-11-28 | move to Zig |
 | net_ab_bench, net_ab_bench_test | by hand; the test loads the bench as a module | 2026-12-01 | move to Zig; the test becomes Zig tests |
-| net_measure, net_measure_test | by hand; net_ab_bench reads its rules | 2026-11-30 | move to Zig; the test becomes Zig tests |
+| net_measure, net_measure_test | by hand; net_ab_bench reads its rules | 2026-11-30 | moved: `tools/net_measure.zig`, with a Zig test |
 | p0_driver | docs/metrics/p0.md | 2026-11-23 | moved: `tools/p0_driver.zig` |
 | p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | delete as dead |
 | payload_anthropic_fake | payload_parity and replay_trace start it | 2026-11-27 | move to Zig, with payload_parity |
