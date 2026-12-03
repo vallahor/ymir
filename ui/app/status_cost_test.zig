@@ -114,6 +114,7 @@ const FormatScreen = struct {
     action: Status.Action = .none,
     /// Room above the row, for a card that opens upward.
     top: f32 = 0,
+    width: f32 = 600,
 
     pub fn run(screen: *FormatScreen, ctx: *ymui.Context) @import("usage_view.zig").Error!void {
         _ = try ymui.column_begin(ctx, @src(), .{});
@@ -124,7 +125,7 @@ const FormatScreen = struct {
             ctx,
             screen.running,
             null,
-            600,
+            screen.width,
             .empty,
             screen.format,
         );
@@ -192,6 +193,32 @@ test "status ctx: the GUI row draws the ring, the percent and the counts" {
         _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
         const danger = "color=danger \"95% · 95/100\"";
         try testing.expect(std.mem.find(u8, renderer.recorded(), danger) != null);
+    }
+}
+
+// reference: src/gui/app_ctxmeter.odin:37-44 (pen_ring always draws ctx_text after the ring) and
+// src/gui/app_statusrow.odin:36-46 (pen_part, pen_text: the only cut is the row's end).
+// The default format: src/status_fmt/status_fmt.odin:10.
+test "status ctx: a narrow row keeps the percent and the counts after the ring" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    for ([_][]const u8{ "", "{ctx} {tokens} {cost} {fill} {more} {fill} {usage}" }) |format| {
+        var screen: FormatScreen = .{ .format = format, .width = 200 };
+        screen.status.set_stats(.{
+            .context_window = 200_000,
+            .context_tokens = 84_000,
+            .input = 12_000,
+            .output = 3_000,
+            .cost = 1.25,
+        });
+        const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+        const ring_id = ctx.find_tag("status_ctx_ring") orelse return error.MissingRegion;
+        const ring = ctx.box_of(ring_id) orelse return error.MissingBox;
+        const text = try label_box(&frame, "42% · 84k/200k");
+        try testing.expectEqual(ring.x + 13 + 5, text.x);
+        try testing.expectError(error.MissingLabel, label_box(&frame, "42%"));
     }
 }
 
