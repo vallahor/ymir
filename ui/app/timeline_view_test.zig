@@ -936,9 +936,9 @@ test "timeline reasoning: a click opens the whole thought as muted Markdown at t
     const whole = "color=muted \"Check the parser first. Then the tests.\"";
     try testing.expect(std.mem.find(u8, open, whole) != null);
     try testing.expect(std.mem.find(u8, open, "role=bold color=muted \"bold\"") != null);
-    const frame = try f.frame();
-    const head = try label_box(&frame, "Thought");
-    const body = try label_box(&frame, "Check the parser first. Then the tests.");
+    const opened = try f.frame();
+    const head = try label_box(&opened, "Thought");
+    const body = try label_box(&opened, "Check the parser first. Then the tests.");
     try testing.expectEqual(head.x, body.x);
     try click(&f, try label_center(&try f.frame(), "Thought"));
     const again = try f.record();

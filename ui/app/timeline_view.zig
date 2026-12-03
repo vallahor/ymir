@@ -287,6 +287,8 @@ const RowLines = struct {
     count: u32 = 0,
     /// The row's output shows.
     open: bool = false,
+    /// A reasoning row: its open lines are a muted thought with no message footer.
+    thought: bool = false,
     /// The parent row shows the patch: the row shows no diff.
     covered: bool = false,
     /// The row has a patch: its nested rows show no diff.
@@ -1386,6 +1388,7 @@ pub const View = struct {
         const fresh_key: RowLines = .{
             .revision = timeline.row_revision(index),
             .open = openable_row(row) and view.open.isSet(index),
+            .thought = row.kind == .reasoning,
             .covered = parent_shows_patch(timeline, row),
             .patch = row.patch.len > 0,
             .laid = true,
@@ -1649,7 +1652,28 @@ pub const View = struct {
             // reference: src/agent/api_events.odin:149-158 (an open request is a dialog, never a
             // timeline row): the card shows its subject once.
             .request => {},
-            .reasoning,
+            // reference: src/gui/app_thinking.odin:46-52 (open: the thought as Markdown at the
+            // tools' text indent)
+            .reasoning => {
+                _ = try view.add(gpa, .{
+                    .row = row.index,
+                    .kind = .note,
+                    .len = first_line_len(row.body),
+                    .first = true,
+                });
+                if (!entry.open) return;
+                if (std.mem.trim(u8, row.body, " \t\r\n\x0b\x0c").len == 0) return;
+                var thought_layout = layout;
+                const indent_width = if (layout.pixel_scale > 0)
+                    THOUGHT_INDENT * layout.pixel_scale
+                else
+                    measure_width(layout.measure, "  ");
+                thought_layout.width = @max(0, layout.width - indent_width);
+                const body_start = view.cached.items.len;
+                try view.wrap_message(gpa, row, thought_layout);
+                // The head line is the row's first line.
+                if (view.cached.items.len > body_start) view.cached.items[body_start].first = false;
+            },
             .mail,
             .reference,
             .worker,
@@ -2619,7 +2643,7 @@ fn quote_find(text: []const u8) ?struct { lo: usize, hi: usize } {
 
 fn openable(kind: wire.ItemKind) bool {
     return switch (kind) {
-        .tool_call, .command, .file_change, .compaction, .@"x-ymir/custom" => true,
+        .tool_call, .command, .file_change, .compaction, .@"x-ymir/custom", .reasoning => true,
         else => false,
     };
 }
@@ -3190,7 +3214,8 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         },
         .rich_block => b.body = rich_height,
         .table_head, .table_body => b.body += 2 * rich.TABLE_PAD_Y * scale,
-        .note => b.after = s.notice,
+        // reference: src/gui/app_thinking.odin:42-52 (an open thought starts under its head)
+        .note => b.after = if (!last and view.rows.items[line.row].thought) 0 else s.notice,
         .heading => {
             if (line.heading_level <= 3) b.body = s.heading_line[line.heading_level - 1];
         },
@@ -3206,7 +3231,8 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         else => false,
     };
     if (message) {
-        if (!new_row and !line.first and !line.continued and b.body > 0) {
+        const after_head = prev != null and prev.?.kind == .note;
+        if (!new_row and !line.first and !line.continued and b.body > 0 and !after_head) {
             const p = prev.?;
             if (line.kind == .list and p.kind == .list) {
                 b.before = s.item;
@@ -3224,7 +3250,10 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             b.after += rich.FENCE_PAD_Y * scale + hbar_room(line, scale);
         }
         // An input fence ends a tool row, not a message: no message footer under it.
-        if (last and !line.input) {
+        // reference: src/gui/app_thinking.odin:51 (an open thought: 8 px after, no footer)
+        if (last and view.rows.items[line.row].thought) {
+            b.after += 8 * scale;
+        } else if (last and !line.input) {
             b.after += s.reply;
             b.action = s.action_line;
         }
@@ -4239,10 +4268,13 @@ fn list_press(
         const extra_toggle = line.kind == .note and
             (target_row.kind == .compaction or target_row.kind == .@"x-ymir/custom") and
             std.mem.trim(u8, target_row.body, " \t\r\n\x0b\x0c").len > 0;
-        const header = line.kind == .tool or line.kind == .more or extra_toggle;
+        // reference: src/gui/app_thinking.odin:21 (a click on a thinking row toggles it)
+        const thought_toggle = line.kind == .note and target_row.kind == .reasoning;
+        const header = line.kind == .tool or line.kind == .more or extra_toggle or
+            thought_toggle;
         const clicks: u8 = if (header) 1 else 2;
         if (mouse.clicks == clicks and openable_row(target_row)) {
-            if (line.kind != .note or extra_toggle) {
+            if (line.kind != .note or extra_toggle or thought_toggle) {
                 view.set_open(line.row, !view.open.isSet(line.row));
             }
         }
@@ -6109,6 +6141,11 @@ fn draw_line(
     const marks: Marks = if (line.input) .{} else view.marks_of(ctx, row);
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     const site: LinkSite = .{ .view = view, .row = &row };
+    // reference: src/gui/app_thinking.odin:47-50 (an open thought: text and strong in the dim
+    // colour, at the tools' text indent)
+    const thought_body = row.kind == .reasoning and line.kind != .note;
+    if (thought_body) try horizontal_gap(ctx, @src(), thought_indent(ctx));
+    const body_color: ColorToken = if (thought_body) .muted else .text;
     switch (line.kind) {
         // `draw_card` draws the card.
         .blank, .card_head, .card_node => {},
@@ -6208,7 +6245,8 @@ fn draw_line(
         .rich_block, .rich_failure => unreachable, // The list draws these bands directly.
         .quote => {
             _ = try ymui.label(ctx, @src(), "│ ", .{ .color = .faint, .wrap = .none });
-            try draw_inline(marks, ctx, site, diff, part, line.piece_start, line.piece_end);
+            const from = line.piece_start;
+            try draw_inline_color(marks, ctx, site, diff, part, from, line.piece_end, body_color);
         },
         .language => {
             try file_icon_label(ctx, @src(), line.fence_icon);
@@ -6242,12 +6280,15 @@ fn draw_line(
                 ymui.row_end(ctx);
             }
         },
-        .text => try draw_inline(marks, ctx, site, diff, part, line.piece_start, line.piece_end),
+        .text => {
+            const from = line.piece_start;
+            try draw_inline_color(marks, ctx, site, diff, part, from, line.piece_end, body_color);
+        },
         .heading => {
             const heading = markdown.heading_of(part).?;
             const options: ymui.element.LabelOptions = .{
                 .role = heading_role(heading.level),
-                .color = .strong,
+                .color = if (thought_body) .muted else .strong,
                 .wrap = .none,
             };
             try marks.label(ctx, @src(), piece_of(heading.content, line), options);
@@ -6290,7 +6331,7 @@ fn draw_line(
                 item.content,
                 line.piece_start,
                 line.piece_end,
-                if (item.task == .done) .muted else .text,
+                if (item.task == .done) .muted else body_color,
             );
         },
         .code => {
@@ -6504,13 +6545,13 @@ fn draw_line(
                         null;
                     break :blk thought_label(&thought_buffer, live_s, true);
                 } else note_label(row.kind);
-                _ = try ymui.label(ctx, @src(), label, kind_options);
-                var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
-                const shown = if (row.kind == .reasoning)
-                    thinking_preview(&preview_buffer, row.body)
-                else if (part.len > 0) part else row.title;
-                const text = clip(shown);
-                _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
+                if (row.kind == .reasoning) {
+                    try draw_thought_head(view, ctx, row, label, live_thinking);
+                } else {
+                    _ = try ymui.label(ctx, @src(), label, kind_options);
+                    const text = clip(if (part.len > 0) part else row.title);
+                    _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
+                }
             },
         },
         .tool => {
@@ -7148,6 +7189,8 @@ pub const CLOCK_BYTES_MAX = 26;
 /// A running time as "0:12", "12:05" or "1:02:03".
 /// reference: src/gui/app_working.odin:98-102 (`clock`)
 const THOUGHT_BYTES_MAX = 48;
+/// reference: src/gui/app_tools.odin:453 (TOOL_ICON_X: the text of a tool row at 28 logical px)
+const THOUGHT_INDENT = 28;
 const PREVIEW_BYTES_MAX = 512;
 
 /// The first line of a thought as plain text, up to its first sentence's end: no heading,
@@ -7215,6 +7258,59 @@ fn live_thought_ms(at_s: ?i64, now_unix_ms: i64) ?i64 {
 
 /// "Thinking"/"Thought", or with " for " and duration (reference: src/gui/app_thinking.odin:29-31
 /// and src/agent/fold.odin:110-117, format_duration: "12s", "2m 5s", "1h 3m").
+/// The head of a reasoning row: the brain in the tools' icon column, the label, the preview while
+/// closed, the chevron while hovered or open. `list_press` toggles the row on a click.
+/// reference: src/gui/app_thinking.odin:20-43 (thinking_row)
+fn draw_thought_head(
+    view: *View,
+    ctx: *Context,
+    row: RowView,
+    label: []const u8,
+    live: bool,
+) Error!void {
+    const open = view.open.isSet(row.index);
+    const id = try ymui.row_begin(ctx, @src(), .{
+        .tag = "thinking_row",
+        .width = .grow,
+        .height = .grow,
+        .gap = .sm,
+        .align_y = .center,
+    });
+    const hot = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
+    _ = try work_icon(ctx, @src(), .brain, if (live) .accent else .muted);
+    _ = try ymui.label(ctx, @src(), label, .{ .color = if (hot) .text else .faint, .wrap = .none });
+    if (open) {
+        try ymui.spacer(ctx, @src(), .none);
+    } else {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .clip_x = true,
+            .align_y = .center,
+        });
+        var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
+        const preview = clip(thinking_preview(&preview_buffer, row.body));
+        _ = try ymui.label(ctx, @src(), preview, .{ .color = .faint_text, .wrap = .none });
+        ymui.row_end(ctx);
+    }
+    if (hot or open) {
+        const chevron: ymui.command.Icon = if (open) .chevron_down else .chevron_right;
+        _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
+            .icon = chevron,
+            .color = if (hot) .muted else .faint_text,
+            .wrap = .none,
+        });
+    }
+    ymui.row_end(ctx);
+}
+
+/// The x of a reasoning row's label: the icon column (`work_icon`) and the row gap.
+fn thought_indent(ctx: *const Context) f32 {
+    const icon: ymui.command.Icon = .brain;
+    const side = icon.side(&ctx.metrics);
+    const column = if (ctx.metrics.unit == .pixel) side * 1.5 else side;
+    return column + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
+}
+
 fn thought_label(buffer: *[THOUGHT_BYTES_MAX]u8, seconds: ?i64, live: bool) []const u8 {
     const prefix = if (live) "Thinking" else "Thought";
     const s = seconds orelse return prefix;
