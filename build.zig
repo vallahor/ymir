@@ -301,11 +301,8 @@ pub fn build(b: *std.Build) void {
     b.step("reference_tests", "Check the reference lines of changed tests (BASE after --)")
         .dependOn(&reference_tests.step);
     // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
-    const state_conformance = b.addRunArtifact(exe);
-    state_conformance.setCwd(b.path("."));
-    state_conformance.addArgs(&.{ "script", "tools/state_conformance.lua" });
+    const state_conformance = gate_run(b, "state_conformance");
     state_conformance.addPassthruArgs();
-    state_conformance.has_side_effects = true;
     b.step(
         "state_conformance",
         "Check state conformance between two binaries (-- --writer BIN --reader BIN)",
@@ -1444,14 +1441,40 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "doc_check",
     "reference_tests",
     "parity_ledger",
+    "state_conformance",
 };
 
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
-    return b.createModule(.{
+    const module = b.createModule(.{
         .root_source_file = b.path(b.fmt("tools/gate/{s}.zig", .{name})),
         .target = b.graph.host,
         .optimize = .Debug,
     });
+    // The state check reads the databases and guards its private roots like the servers do.
+    if (std.mem.eql(u8, name, "state_conformance")) {
+        const state_paths = b.createModule(.{
+            .root_source_file = b.path("shared/state_paths.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        });
+        module.addImport("safe_root", b.createModule(.{
+            .root_source_file = b.path("shared/safe_root.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+        }));
+        const sqlite = b.createModule(.{
+            .root_source_file = b.path("shared/sqlite.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        link_sqlite(b, &.{sqlite}, b.graph.host);
+        module.addImport("sqlite", sqlite);
+        module.link_libc = true;
+    }
+    return module;
 }
 
 /// A run of the gate program tools/gate/NAME.zig, built for this machine, from the repository
