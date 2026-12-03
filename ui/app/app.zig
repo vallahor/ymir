@@ -1854,10 +1854,13 @@ pub const App = struct {
         const text_slot = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         _ = try ymui.label(ctx, @src(), "The agent exited", .{ .wrap = .none, .color = .danger });
         ymui.column_end(ctx);
-        try ymui.tooltip(ctx, text_slot, "The agent exited", .above);
+        try ymui.Tooltip.new(text_slot).text("The agent exited").side(.above).show(ctx);
         const clicked = try ymui.button(ctx, @src(), "Restart", .{ .tag = "ymir_restart" });
         if (ctx.find_tag("ymir_restart")) |restart_id| {
-            try ymui.tooltip(ctx, restart_id, "Start the agent again for this session", .above);
+            try ymui.Tooltip.new(restart_id)
+                .text("Start the agent again for this session")
+                .side(.above)
+                .show(ctx);
         }
         if (clicked) {
             if (app.find_session(id)) |index| app.ask(.{ .open = index });
@@ -3790,7 +3793,7 @@ pub const App = struct {
                 ctx.refresh(@src());
             }
             if (ctx.find_tag("worker_planner")) |pid| {
-                try ymui.tooltip(ctx, pid, planner_tip, .above);
+                try ymui.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
             }
         }
         const owner = try ymui.row_begin(ctx, @src(), .{
@@ -3822,7 +3825,7 @@ pub const App = struct {
         const tip = std.mem.print(&buf, "{s}\nRuns on its own · {s}", .{
             title, status_str,
         }) catch unreachable;
-        try ymui.tooltip(ctx, owner, tip, .above);
+        try ymui.Tooltip.new(owner).text(tip).side(.above).show(ctx);
 
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .{ .fixed = reserve },
@@ -4808,7 +4811,7 @@ pub const App = struct {
             }
             try app.host_status.draw(ctx);
             if (ctx.find_tag("host_restart")) |restart_id| {
-                try ymui.tooltip(ctx, restart_id, "ymir --host-stop", .above);
+                try ymui.Tooltip.new(restart_id).text("ymir --host-stop").side(.above).show(ctx);
             }
             if (center.notice) try app.draw_notice(ctx, center);
             const picked = try start_view.draw(ctx, app, center.width);
@@ -5135,7 +5138,7 @@ pub const App = struct {
         if (pixels) {
             try app.host_status.draw(ctx);
             if (ctx.find_tag("host_restart")) |restart_id| {
-                try ymui.tooltip(ctx, restart_id, "ymir --host-stop", .above);
+                try ymui.Tooltip.new(restart_id).text("ymir --host-stop").side(.above).show(ctx);
             }
             try app.draw_exited_strip(ctx);
         }
@@ -5482,24 +5485,25 @@ pub const App = struct {
             }
             return;
         }
-        var options: ymui.layer.LayerOptions = switch (popup) {
+        const overlay = ymui.Overlay.new();
+        var options: ymui.Overlay = switch (popup) {
             .none => return,
             .grammars => if (app.grammars.notice())
-                .{ .layer = .menu, .placement = .above }
+                overlay.layer(.menu).placement(.above)
             else
-                .{ .layer = .modal, .placement = .center },
+                overlay.layer(.modal).placement(.center),
             .card => if (ctx.metrics.unit == .pixel)
-                .{ .layer = .modal, .placement = .above }
+                overlay.layer(.modal).placement(.above)
             else
-                .{ .layer = .modal, .placement = .center },
+                overlay.layer(.modal).placement(.center),
             .palette => if (app.palette.from_footer)
                 if (ctx.metrics.unit == .pixel and app.current() == null)
-                    .{ .layer = .menu, .placement = .center, .trap = true }
+                    overlay.layer(.menu).placement(.center).trap(true)
                 else
-                    .{ .layer = .menu, .placement = .above, .trap = true }
+                    overlay.layer(.menu).placement(.above).trap(true)
             else
-                .{ .layer = .modal, .placement = .top },
-            .menu, .mention, .skills => .{ .layer = .menu, .placement = .above },
+                overlay.layer(.modal).placement(.top),
+            .menu, .mention, .skills => overlay.layer(.menu).placement(.above),
         };
         if (popup == .menu and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
             app.menu.place(ctx, &app.palette, &app.status, &options);
@@ -5507,17 +5511,17 @@ pub const App = struct {
         if (popup == .card and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
             if (ctx.find_tag("composer_area")) |area_id| {
                 if (ctx.box_of(area_id)) |box| {
-                    if (box.width > 0) options.card.width = .{ .fixed = box.width };
+                    if (box.width > 0) options.spec.card.width = .{ .fixed = box.width };
                 }
             }
         }
         const command = popup == .palette and app.window_command(ctx);
         if (command) palette_file.Palette.place_command(ctx, &options);
-        options.card.tag = @tagName(popup);
+        options.spec.card.tag = @tagName(popup);
         const card_id = switch (app.popup_style) {
-            .modal => try ymui.layer_begin(ctx, @src(), options),
+            .modal => try options.begin(ctx, @src()),
             .flow => flow: {
-                var card = options.card;
+                var card = options.spec.card;
                 card.width = .grow;
                 break :flow try ymui.box_begin(ctx, @src(), card);
             },
@@ -5623,7 +5627,7 @@ pub const App = struct {
             },
         }
         switch (app.popup_style) {
-            .modal => ymui.layer_end(ctx),
+            .modal => ymui.Overlay.end(ctx),
             .flow => ymui.box_end(ctx),
         }
     }

@@ -2169,7 +2169,7 @@ fn side_name(
         const needed = ctx.text_size(.bold, shown_name).width +
             (if (branch.len > 0) ctx.text_size(.small, branch).width + 8 else 0);
         if (needed > box.width and box.width > 0) {
-            try ymui.tooltip(ctx, row_id, shown_name, .above);
+            try ymui.Tooltip.new(row_id).text(shown_name).side(.above).show(ctx);
         }
     }
 }
@@ -2619,7 +2619,7 @@ fn draw_session(
             title_or_id
         else
             why;
-        if (tip.len > 0) try ymui.tooltip(ctx, id, tip, .beside);
+        if (tip.len > 0) try ymui.Tooltip.new(id).text(tip).side(.beside).show(ctx);
     }
     try session_menu(app, ctx, hit, index);
     ymui.element.box_end(ctx);
@@ -2647,7 +2647,7 @@ fn side_target_button(ctx: *Context, show: bool, size: f32) Error!ymui.element.I
         });
     }
     ymui.element.box_end(ctx);
-    if (hit.hovered) try ymui.tooltip(ctx, id, "Actions", .above);
+    if (hit.hovered) try ymui.Tooltip.new(id).text("Actions").side(.above).show(ctx);
     return hit;
 }
 
@@ -2798,16 +2798,20 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         .x = std.math.clamp(menu.at.x, pad, @max(ctx.metrics.size.width - last.width - pad, pad)),
         .y = std.math.clamp(menu.at.y, pad, @max(ctx.metrics.size.height - last.height - pad, pad)),
     };
-    const layer = try ymui.layer_begin(ctx, @src(), .{ .origin = origin, .trap = true, .card = .{
-        .tag = "target_menu",
-        .direction = .column,
-        .width = .fit,
-        .padding = .sm,
-        .fill = .surface,
-        .border = .thin,
-        .radius = .round,
-    } });
-    defer ymui.layer_end(ctx);
+    const layer = try ymui.Overlay.new()
+        .origin(origin)
+        .trap(true)
+        .card(.{
+            .tag = "target_menu",
+            .direction = .column,
+            .width = .fit,
+            .padding = .sm,
+            .fill = .surface,
+            .border = .thin,
+            .radius = .round,
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     menu.card = layer;
 
     const actions = [_]struct {
@@ -2824,7 +2828,7 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         const tip = sidebar_actions.side_target_tip(&menu.target, &sessions, draft_state, item.act);
         const picked = try ymui.list_item(ctx, src, item.label, .{ .tag = item.tag });
         const item_id = ymui.id.make(layer, src, .none);
-        if (tip.len > 0) try ymui.tooltip(ctx, item_id, tip, .beside);
+        if (tip.len > 0) try ymui.Tooltip.new(item_id).text(tip).side(.beside).show(ctx);
         if (picked) {
             var out_buf: [sidebar_actions.INSERT_BYTES_MAX]u8 = undefined;
             const existing = app.composer.text();
@@ -3371,10 +3375,10 @@ pub fn draw_session_menu_card(
 ) Error!void {
     const can_dismiss = ctx.metrics.unit == .pixel and app.listed_worker_count(index) != 0;
     const width = @min(ctx.metrics.size.width, 8 * ctx.metrics.line);
-    const menu = try ymui.layer_begin(ctx, @src(), .{
-        .origin = origin,
-        .trap = true,
-        .card = .{
+    const menu = try ymui.Overlay.new()
+        .origin(origin)
+        .trap(true)
+        .card(.{
             .tag = "view_menu",
             .direction = .column,
             .width = if (can_dismiss) .{ .fixed = width } else .fit,
@@ -3382,9 +3386,9 @@ pub fn draw_session_menu_card(
             .fill = .surface,
             .border = .thin,
             .radius = .round,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     if (app.turn_runs(index)) {
         if (try ymui.list_item(ctx, @src(), "Stop turn", .{ .tag = "session_stop_turn" })) {
             app.diff.launcher = .closed;
@@ -3438,7 +3442,7 @@ pub fn draw_session_menu_card(
     });
     const id = ymui.id.make(menu, source, .none);
     const tip = "Remove this session's workers from the sidebar and close their tabs";
-    try ymui.tooltip(ctx, id, tip, .beside);
+    try ymui.Tooltip.new(id).text(tip).side(.beside).show(ctx);
     if (dismiss) {
         app.dismiss_workers(index) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -3526,7 +3530,10 @@ fn icon_button_box(
         .wrap = .none,
     });
     ymui.element.box_end(ctx);
-    if (hit.hovered and button.tip.len > 0) try ymui.tooltip(ctx, id, button.tip, .above);
+    if (hit.hovered and button.tip.len > 0) try ymui.Tooltip.new(id)
+        .text(button.tip)
+        .side(.above)
+        .show(ctx);
 }
 
 /// Centered fixed-square sidebar icon tile (side_icon, src/gui/app_sidebar.odin:584-595).

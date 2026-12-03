@@ -41,7 +41,54 @@ pub const Notice = struct {
     placement: ?Placement = null,
 };
 
-pub const ToastHostOptions = struct {
+/// The edge stacks of a queue of notices, chained: `ToastHost.new().placement(.top_right)`,
+/// then `show(ctx, @src(), &toasts)` once per frame.
+pub const ToastHost = struct {
+    options: Options = .{},
+
+    pub fn new() ToastHost {
+        return .{};
+    }
+
+    pub fn key(host: ToastHost, value: ids.Key) ToastHost {
+        var next = host;
+        next.options.key = value;
+        return next;
+    }
+
+    /// Tag on each card. Controls use `toast_action` and `toast_close`.
+    pub fn tag(host: ToastHost, value: []const u8) ToastHost {
+        var next = host;
+        next.options.tag = value;
+        return next;
+    }
+
+    pub fn disabled(host: ToastHost, value: bool) ToastHost {
+        var next = host;
+        next.options.disabled = value;
+        return next;
+    }
+
+    /// Where a notice goes when it does not name its own placement.
+    pub fn placement(host: ToastHost, value: Placement) ToastHost {
+        var next = host;
+        next.options.placement = value;
+        return next;
+    }
+
+    /// Declare after menus and modals so those layers get the first chance to handle Escape.
+    /// Each stack starts with its newest card. Older cards that do not fit still time out.
+    pub fn show(
+        host: ToastHost,
+        ctx: *Context,
+        src: SourceLocation,
+        toasts: *Toasts,
+    ) Error!Result {
+        return draw_host(ctx, src, toasts, host.options);
+    }
+};
+
+const Options = struct {
     key: ids.Key = .none,
     /// Tag on each card. Controls use `toast_action` and `toast_close`.
     tag: []const u8 = "toast",
@@ -118,13 +165,11 @@ pub const Toasts = struct {
     }
 };
 
-/// Declare after menus and modals so those layers get the first chance to handle Escape.
-/// Each stack starts with its newest card. Older cards that do not fit still time out.
-pub fn toast_host(
+fn draw_host(
     ctx: *Context,
     src: SourceLocation,
     toasts: *Toasts,
-    options: ToastHostOptions,
+    options: Options,
 ) Error!Result {
     assert(toasts.count <= TOASTS_MAX);
     if (toasts.count == 0) return .{};
@@ -219,7 +264,7 @@ fn measure_stacks(
     host_id: ids.Id,
     entries: []const Entry,
     reasons: *const [TOASTS_MAX]?CloseCause,
-    options: ToastHostOptions,
+    options: Options,
 ) StackLayout {
     assert(entries.len <= TOASTS_MAX);
     const gap = ctx.metrics.gap(.md);
@@ -325,13 +370,13 @@ fn draw_card(
     origin: metrics.Point,
     disabled: bool,
 ) Error!?CloseCause {
-    const layout_id = try layer.layer_begin(ctx, @src(), .{
-        .layer = .toast,
-        .origin = origin,
-        .occlusion = .except_scroll,
-        .card = card,
-    });
-    defer layer.layer_end(ctx);
+    const layout_id = try layer.Overlay.new()
+        .layer(.toast)
+        .origin(origin)
+        .occlusion(.except_scroll)
+        .card(card)
+        .begin(ctx, @src());
+    defer layer.Overlay.end(ctx);
     if (layout_id != entry.layout_id) ctx.refresh(@src());
     entry.layout_id = layout_id;
     if (ctx.target_of(layout_id)) |target| {

@@ -1079,7 +1079,7 @@ pub const AskCard = struct {
                     index + 1,
                     card.questions.len,
                 }) catch unreachable;
-                try ymui.tooltip(ctx, dot, tip, .above);
+                try ymui.Tooltip.new(dot).text(tip).side(.above).show(ctx);
                 const target = ctx.target_of(dot) orelse continue;
                 if (shown and ymui.element.clicked(ctx, @src(), target)) {
                     card.go_to(@intCast(index));
@@ -1267,7 +1267,7 @@ pub const AskCard = struct {
         const word: ymui.element.LabelOptions = .{ .role = .small, .color = ink, .wrap = .none };
         _ = try ymui.label(ctx, @src(), TEXT_RELATED, word);
         ymui.row_end(ctx);
-        try ymui.tooltip(ctx, button, TEXT_RELATED_TIP, .above);
+        try ymui.Tooltip.new(button).text(TEXT_RELATED_TIP).side(.above).show(ctx);
         if (ctx.target_of(button)) |target| {
             if (ymui.element.clicked(ctx, @src(), target)) {
                 if (open) {
@@ -1357,7 +1357,7 @@ pub const AskCard = struct {
             const who_w = ctx.text_size(.small, who).width + 5 * char_w;
             const snippet_room = @max(0, width - who_w - 2 * char_w);
             if (ctx.text_size(.small, hit.snippet).width > snippet_room) {
-                try ymui.tooltip(ctx, hit_id, hit.snippet, .above);
+                try ymui.Tooltip.new(hit_id).text(hit.snippet).side(.above).show(ctx);
             }
             if (ctx.target_of(hit_id)) |target| {
                 if (ymui.element.clicked(ctx, @src(), target)) sources.goto = hit;
@@ -1665,7 +1665,7 @@ pub const AskCard = struct {
             });
             if (q.recommend_why.len > 0) {
                 if (ctx.find_tag("ask_recommended")) |badge_id| {
-                    try ymui.tooltip(ctx, badge_id, q.recommend_why, .above);
+                    try ymui.Tooltip.new(badge_id).text(q.recommend_why).side(.above).show(ctx);
                 }
             }
         }
@@ -1818,7 +1818,7 @@ pub const AskCard = struct {
             const remember = &draft.remember;
             _ = try ymui.checkbox(ctx, @src(), TEXT_REMEMBER, remember, .{ .tag = "ask_remember" });
             if (ctx.find_tag("ask_remember")) |id| {
-                try ymui.tooltip(ctx, id, TEXT_REMEMBER_TIP, .above);
+                try ymui.Tooltip.new(id).text(TEXT_REMEMBER_TIP).side(.above).show(ctx);
             }
         }
         try ymui.spacer(ctx, @src(), .none);
@@ -1829,7 +1829,10 @@ pub const AskCard = struct {
             draft.text_len = 0;
             outcome = card.primary();
         }
-        if (ctx.find_tag("ask_decide")) |id| try ymui.tooltip(ctx, id, TEXT_DECIDE_TIP, .above);
+        if (ctx.find_tag("ask_decide")) |id| try ymui.Tooltip.new(id)
+            .text(TEXT_DECIDE_TIP)
+            .side(.above)
+            .show(ctx);
         const back = card.next_visible(-1);
         if (back != card.cur) {
             const options: ymui.element.ButtonOptions = .{ .tag = "ask_prev" };
@@ -2539,7 +2542,7 @@ fn draw_chip(
         .icon = icon,
     });
     ymui.box_end(ctx);
-    try ymui.tooltip(ctx, id, chip.tip, .above);
+    try ymui.Tooltip.new(id).text(chip.tip).side(.above).show(ctx);
     if (!chip.ok) return;
     const target = ctx.target_of(id) orelse return;
     if (ymui.element.clicked(ctx, @src(), target)) {

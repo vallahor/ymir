@@ -1073,7 +1073,7 @@ pub fn draw_thumb(
             .wrap = .none,
         });
         ymui.box_end(ctx);
-        try ymui.tooltip(ctx, hide_id, "Hide from chat", .above);
+        try ymui.Tooltip.new(hide_id).text("Hide from chat").side(.above).show(ctx);
         if (hit.fired()) {
             _ = try pipeline.toggle(gpa, false, scope, src);
             ctx.refresh(@src());
@@ -1125,7 +1125,7 @@ pub fn draw_caption(
         "Go to the message where it first appears"
     else
         "First appears in this message";
-    try ymui.tooltip(ctx, id, tip, .above);
+    try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     if (elsewhere and hit.fired()) {
         pipeline.goto_item(named.item);
         ctx.refresh(@src());

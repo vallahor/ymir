@@ -64,11 +64,6 @@ const MeasuredListSlot = struct {
     count: u32,
     options: MeasuredList.Options,
 };
-const PopoverSlot = struct {
-    open_ref: ViewIndex,
-    trigger: Element,
-    options: popover_file.PopoverOptions,
-};
 const MenuSlot = struct {
     open_ref: ViewIndex,
     trigger: Element,
@@ -182,7 +177,10 @@ fn lower_button(ctx: *Context, window: *Window, id: Id, node: Element) Error!voi
         .interaction = hit,
     });
     if (meta.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, id, meta.tooltip_text, meta.tooltip_options);
+        try tooltip_file.Tooltip.new(id)
+            .text(meta.tooltip_text)
+            .with(meta.tooltip_options)
+            .show(ctx);
     }
     try queue_hit_events(ctx, window, meta, id, hit, fired);
 }
@@ -334,7 +332,10 @@ fn lower_icon_button(ctx: *Context, window: *Window, id: Id, node: Element) Erro
             .interaction = hit,
         });
         if (meta.tooltip_text.len > 0) {
-            try tooltip_file.request_with(ctx, id, meta.tooltip_text, meta.tooltip_options);
+            try tooltip_file.Tooltip.new(id)
+                .text(meta.tooltip_text)
+                .with(meta.tooltip_options)
+                .show(ctx);
         }
         try queue_hit_events(ctx, window, meta, id, hit, fired);
         return;
@@ -356,7 +357,10 @@ fn lower_icon_button(ctx: *Context, window: *Window, id: Id, node: Element) Erro
         .overlay_border = true,
     });
     if (meta.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, id, meta.tooltip_text, meta.tooltip_options);
+        try tooltip_file.Tooltip.new(id)
+            .text(meta.tooltip_text)
+            .with(meta.tooltip_options)
+            .show(ctx);
     }
     const icon_size = meta.icon_size orelse progress.icon_size_of(meta.control_size);
     const spinning = meta.loading or meta.spin;
@@ -411,7 +415,10 @@ fn lower_icon_button_fixed(ctx: *Context, window: *Window, id: Id, node: Element
     });
     ctx.close();
     if (meta.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, id, meta.tooltip_text, meta.tooltip_options);
+        try tooltip_file.Tooltip.new(id)
+            .text(meta.tooltip_text)
+            .with(meta.tooltip_options)
+            .show(ctx);
     }
     try queue_hit_events(ctx, window, meta, id, hit, hit.fired());
 }
@@ -490,7 +497,10 @@ fn lower_input(ctx: *Context, window: *Window, id: Id, node: Element) Error!void
         .tab_index = if (meta.tab_index != 0) meta.tab_index else o.tab_index,
     });
     if (meta.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, result.id, meta.tooltip_text, meta.tooltip_options);
+        try tooltip_file.Tooltip.new(result.id)
+            .text(meta.tooltip_text)
+            .with(meta.tooltip_options)
+            .show(ctx);
     }
     if (result.changed and meta.change != .none) {
         try window.queue(meta.change, .{ .changed = true });
@@ -892,46 +902,9 @@ pub const MeasuredList = struct {
     }
 };
 
-/// Anchored popover card wrapping `ui/ymui/popover.zig`. Add body elements with `.child(...)`.
-pub const Popover = struct {
-    pub fn new(
-        name: []const u8,
-        open: *bool,
-        trigger_el: Element,
-        options: popover_file.PopoverOptions,
-    ) Element {
-        const window = elements.active_window();
-        const open_ref = window.add_ref(open) orelse return .none;
-        const index = window.alloc_slot(PopoverSlot, .{
-            .open_ref = open_ref,
-            .trigger = trigger_el,
-            .options = options,
-        }) orelse return .none;
-        return elements.widget(.{ .lower = lower_popover, .data = index }).id(name);
-    }
-};
-
-fn lower_popover(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    const data = window.get_slot(PopoverSlot, window.widget_of(node).data);
-    const open = window.ref_of(bool, data.open_ref);
-    const anchor = if (data.trigger != .none) try window.lower(data.trigger) else id;
-    var options = data.options;
-    options.key = .{ .number = @backingInt(id) };
-    if (meta.tag.len > 0) options.tag = meta.tag;
-    options.disabled = options.disabled or meta.disabled;
-    const res = try popover_file.popover_begin(ctx, @src(), anchor, open, options);
-    if (res.card != null) {
-        defer popover_file.popover_end(ctx);
-        var child_el = window.first_child(node);
-        while (child_el != .none) : (child_el = window.next_of(child_el)) {
-            _ = try window.lower(child_el);
-        }
-    }
-    if (res.closed != null and meta.close != .none) {
-        try window.queue(meta.close, .{ .closed = null });
-    }
-}
+/// Anchored popover card from `ui/ymui/popover.zig`: `Popover.new().element(name, open, trigger)`.
+/// Add body elements with `.child(...)`.
+pub const Popover = popover_file.Popover;
 
 /// Anchored action menu wrapping `ui/ymui/menu.zig`.
 pub const Menu = struct {

@@ -102,9 +102,9 @@ pub const Menu = struct {
             widest = @max(widest, ctx.text_size(.ui, row.label()).width);
         }
         const width = widest + 2 * ctx.metrics.line;
-        menu.card = try ymui.layer_begin(ctx, @src(), .{
-            .placement = .above,
-            .card = .{
+        menu.card = try ymui.Overlay.new()
+            .placement(.above)
+            .card(.{
                 .tag = "field_menu",
                 .direction = .column,
                 .width = .{ .fixed = width },
@@ -112,9 +112,9 @@ pub const Menu = struct {
                 .fill = .surface,
                 .border = .thin,
                 .radius = .round,
-            },
-        });
-        defer ymui.layer_end(ctx);
+            })
+            .begin(ctx, @src());
+        defer ymui.Overlay.end(ctx);
         const start = @min(result.anchor, result.caret);
         const end = @max(result.anchor, result.caret);
         var picked: ?Row = null;

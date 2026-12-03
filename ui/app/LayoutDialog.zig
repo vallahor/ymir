@@ -1,5 +1,5 @@
 //! Modal dialog for saving the current dock tree under a user-chosen name.
-//! Uses the existing modal tokens from `QuitDialog.zig` (`ymui.dialog_begin`, `.compact_height`
+//! Uses the existing modal tokens from `QuitDialog.zig` (`ymui.Dialog`, `.compact_height`
 //! padding, `metrics.line / 20` width scaling, `.strong` title, `.warning` inline validation,
 //! and `ymui.text_input.text_input` from `palette.zig`).
 
@@ -76,14 +76,14 @@ pub fn draw(
     const inner: ymui.element.Sizing = .{
         .fixed = @max(1, width - 2 * metrics.gap(.compact_height)),
     };
-    const result = try ymui.dialog_begin(ctx, @src(), &dialog.open, .{
-        .tag = "layout_save_dialog",
-        .close_on_outside_press = false,
-        .width = width,
-        .padding = .compact_height,
-    });
+    const modal = ymui.Dialog.new()
+        .tag("layout_save_dialog")
+        .close_on_outside_press(false)
+        .width(width)
+        .padding(.compact_height);
+    const result = try modal.begin(ctx, @src(), &dialog.open);
     if (result.card == null) return;
-    defer ymui.dialog_end(ctx);
+    defer modal.end(ctx);
 
     {
         _ = try ymui.row_begin(ctx, @src(), .{

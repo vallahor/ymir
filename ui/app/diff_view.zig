@@ -868,7 +868,10 @@ fn tool_tips(view: *const DiffView, ctx: *Context) Error!void {
     for (std.enums.values(Tool)) |control| {
         const id = view.tool_ids.get(control);
         var buf: [64]u8 = undefined;
-        if (id != .none) try ymui.tooltip(ctx, id, tool_tip(view, control, &buf), .below);
+        if (id != .none) try ymui.Tooltip.new(id)
+            .text(tool_tip(view, control, &buf))
+            .side(.below)
+            .show(ctx);
     }
 }
 
@@ -1159,15 +1162,19 @@ fn worker_menu(
         ctx.refresh(@src());
     };
     if (view.launcher != .worker or view.worker_menu_owner != id) return false;
-    _ = try ymui.layer_begin(ctx, @src(), .{ .placement = .below, .trap = true, .card = .{
-        .tag = "view_menu",
-        .direction = .column,
-        .padding = .sm,
-        .fill = .surface,
-        .border = .thin,
-        .radius = .round,
-    } });
-    defer ymui.layer_end(ctx);
+    _ = try ymui.Overlay.new()
+        .placement(.below)
+        .trap(true)
+        .card(.{
+            .tag = "view_menu",
+            .direction = .column,
+            .padding = .sm,
+            .fill = .surface,
+            .border = .thin,
+            .radius = .round,
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     if (try ymui.list_item(ctx, @src(), if (pinned) "Unpin tab" else "Pin tab", .{
         .tag = "worker_pin",
         .icon = .oct_pin,
@@ -1493,10 +1500,10 @@ fn view_launcher(
         ctx.refresh(@src());
     }
     if (view.launcher != owner) return false;
-    _ = try ymui.layer_begin(ctx, @src(), .{
-        .placement = if (owner == .center) .below else .below_right,
-        .trap = true,
-        .card = .{
+    _ = try ymui.Overlay.new()
+        .placement(if (owner == .center) .below else .below_right)
+        .trap(true)
+        .card(.{
             .tag = "view_menu",
             .direction = .column,
             .width = .{ .fixed = sizes.launcher_width },
@@ -1504,9 +1511,9 @@ fn view_launcher(
             .fill = .surface,
             .border = .thin,
             .radius = .round,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     const picked = try ymui.list_item(ctx, @src(), "Diff", .{
         .tag = "view_diff",
         .icon = .file_diff,
@@ -2168,7 +2175,7 @@ fn draw_worker_source_detail(
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    try ymui.tooltip(ctx, id, if (tip.len > 0) tip else text, .below);
+    try ymui.Tooltip.new(id).text(if (tip.len > 0) tip else text).side(.below).show(ctx);
 }
 
 /// `head → base`: the head branch (dim, cut at `head_max`), an arrow ("vs" in a narrow pane)
@@ -2696,12 +2703,10 @@ fn draw_tree(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
             false,
             "tree_folds",
         );
-        try ymui.tooltip(
-            ctx,
-            folds_btn.id,
-            if (any_dir_open) "Collapse all folders" else "Expand all folders",
-            .below,
-        );
+        try ymui.Tooltip.new(folds_btn.id)
+            .text(if (any_dir_open) "Collapse all folders" else "Expand all folders")
+            .side(.below)
+            .show(ctx);
         if (folds_btn.fired) {
             for (nodes) |node| {
                 if (!node.is_dir) continue;
@@ -2805,7 +2810,7 @@ fn draw_tree(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
                 .wrap = .none,
             });
             ymui.row_end(ctx);
-            try ymui.tooltip(ctx, row, node_path, .below);
+            try ymui.Tooltip.new(row).text(node_path).side(.below).show(ctx);
             // draw_tree (:591): a file row scrolls the list to its section.
             const hit = try ymui.element.interact(ctx, @src(), row, .{ .tab = null });
             if (hit.clicked) {

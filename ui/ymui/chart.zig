@@ -1716,7 +1716,7 @@ fn request_tip(
     const screen = canvas.rect().?;
     const anchor: Rect = .{ .x = screen.x + cursor.x, .y = screen.y + cursor.y };
     if (hovered) {
-        try tooltip.request(ctx, canvas.id, message, .above);
+        try tooltip.Tooltip.new(canvas.id).text(message).side(.above).show(ctx);
         if (ctx.tooltip_request) |*request| {
             if (request.owner == canvas.id) request.box = anchor;
         }

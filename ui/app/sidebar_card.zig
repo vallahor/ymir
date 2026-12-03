@@ -417,9 +417,9 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     const height = chrome + @as(f32, @floatFromInt(count)) * small + progress_height;
     const y = std.math.clamp(row.y, margin, @max(margin, frame.height - margin - height));
 
-    _ = try ymui.layer_begin(ctx, @src(), .{
-        .origin = .{ .x = x, .y = y },
-        .card = .{
+    _ = try ymui.Overlay.new()
+        .origin(.{ .x = x, .y = y })
+        .card(.{
             .tag = "worker_card",
             .direction = .row,
             .width = .{ .fixed = width },
@@ -429,9 +429,9 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
             .border_color = .border_focus,
             .overlay_border = true,
             .radius = .card,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     var card: Card = .{
         .view = view,
         .inner = inner,

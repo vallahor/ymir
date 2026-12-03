@@ -4387,20 +4387,20 @@ fn draw_cite_button(
     );
     var y = end_b.y + end_b.height + pad_y;
     if (y + height > list.y + list.height) y = end_b.y - pad_y - height;
-    _ = try ymui.layer.layer_begin(ctx, @src(), .{
-        .layer = .menu,
-        .origin = .{ .x = x, .y = y },
-        .occlusion = .except_scroll,
-        .shadow = false,
-        .card = .{
+    _ = try ymui.Overlay.new()
+        .layer(.menu)
+        .origin(.{ .x = x, .y = y })
+        .occlusion(.except_scroll)
+        .shadow(false)
+        .card(.{
             .direction = .row,
             .padding = .none,
             .fill = .none,
             .border = .none,
             .radius = .none,
-        },
-    });
-    defer ymui.layer.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     const btn_id = try ctx.make_id(@src(), .none);
     view.selection.add_skip(btn_id);
     const hit = try ymui.element.interact(ctx, @src(), btn_id, .{});
@@ -4620,11 +4620,11 @@ fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
     else
         "Scroll to end";
     const pixels = ctx.metrics.unit == .pixel;
-    _ = try ymui.layer.layer_begin(ctx, @src(), .{
-        .placement = .parent_bottom,
-        .shadow = false,
-        .card = .{ .padding = .none, .padding_bottom = if (pixels) .md else .none },
-    });
+    _ = try ymui.Overlay.new()
+        .placement(.parent_bottom)
+        .shadow(false)
+        .card(.{ .padding = .none, .padding_bottom = if (pixels) .md else .none })
+        .begin(ctx, @src());
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     try ymui.element.box_open(ctx, id, .{
@@ -4651,7 +4651,7 @@ fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
     });
     _ = try ymui.label(ctx, @src(), text, .{ .role = .small, .color = color, .wrap = .none });
     ymui.element.box_end(ctx);
-    ymui.layer.layer_end(ctx);
+    ymui.Overlay.end(ctx);
     return hit.fired();
 }
 
@@ -5772,7 +5772,7 @@ fn steer_tag(ctx: *Context, row: u32) Error!void {
     try icon_label(ctx, @src(), .corner_down_right);
     _ = try ymui.label(ctx, @src(), "Steer", .{ .role = .small, .color = .muted, .wrap = .none });
     ymui.row_end(ctx);
-    try ymui.tooltip(ctx, tag, "Steered the active turn", .above);
+    try ymui.Tooltip.new(tag).text("Steered the active turn").side(.above).show(ctx);
 }
 
 /// Space from the outside of the outline to the text. A cut edge loses the
@@ -5890,7 +5890,7 @@ fn bubble(
         if (src_row != null) {
             tw.writeAll("\n\nClick to go to source") catch {};
         }
-        try ymui.tooltip(ctx, chip_id, tw.buffered(), .above);
+        try ymui.Tooltip.new(chip_id).text(tw.buffered()).side(.above).show(ctx);
         if (hit.fired()) {
             if (src_row) |target_row| {
                 view.point(target_row);
@@ -6159,7 +6159,7 @@ fn message_footer(
                     .wrap = .none,
                 });
                 ymui.box_end(ctx);
-                try ymui.tooltip(ctx, layers, "Copy turn as Markdown", .above);
+                try ymui.Tooltip.new(layers).text("Copy turn as Markdown").side(.above).show(ctx);
                 if (layers_hit.fired()) {
                     var buf: [COPY_BYTES_MAX]u8 = undefined;
                     var w: std.Io.Writer = .fixed(&buf);
@@ -7096,7 +7096,7 @@ fn draw_line(
                         "Open {s}",
                         .{link_who},
                     ) catch "Open worker";
-                    try ymui.tooltip(ctx, link_id, tip, .above);
+                    try ymui.Tooltip.new(link_id).text(tip).side(.above).show(ctx);
                     if (link_hit.fired()) {
                         view.open_worker_index = match.index;
                         ctx.refresh(@src());
@@ -7198,7 +7198,7 @@ fn draw_line(
                     });
                     try diff_view.counts(ctx, changed.add, changed.del, gap);
                     ymui.row_end(ctx);
-                    try ymui.tooltip(ctx, counts_id, TOOL_COUNT_TIP, .above);
+                    try ymui.Tooltip.new(counts_id).text(TOOL_COUNT_TIP).side(.above).show(ctx);
                 }
                 if (row_hot) {
                     const chev: ymui.command.Icon = if (view.open.isSet(row.index))
@@ -8257,7 +8257,7 @@ fn file_chip_action(
 ) Error!void {
     const source = markdown.SourceTarget.parse(text) orelse return;
     view.selection.add_skip(chip);
-    try ymui.tooltip(ctx, chip, source.path, .above);
+    try ymui.Tooltip.new(chip).text(source.path).side(.above).show(ctx);
     const target = ctx.target_of(chip) orelse return;
     if (!ymui.element.clicked(ctx, @src(), target)) return;
     try open_path(view, ctx, diff, chip, source);
@@ -8671,7 +8671,7 @@ fn draw_extra(view: *View, ctx: *Context, row: RowView) Error!void {
         });
     }
     ymui.row_end(ctx);
-    if (compaction) try ymui.tooltip(ctx, id, REDUCTION_TIP, .above);
+    if (compaction) try ymui.Tooltip.new(id).text(REDUCTION_TIP).side(.above).show(ctx);
 }
 
 /// The first nonempty line of a custom row, cut to `HEAD_CODEPOINTS` code points, with no `**`.

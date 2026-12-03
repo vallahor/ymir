@@ -115,19 +115,19 @@ pub const Gallery = struct {
 
     /// A small tree for capture and diff: a typed counter, named controls and a text leaf.
     fn inspection(gallery: *Gallery, ctx: *Context) Error!void {
-        const card = try layer.layer_begin(ctx, @src(), .{
-            .layer = .modal,
-            .placement = .center,
-            .backdrop = true,
-            .card = .{
+        const card = try layer.Overlay.new()
+            .layer(.modal)
+            .placement(.center)
+            .backdrop()
+            .card(.{
                 .semantic = .group,
                 .accessible_label = "Inspection",
                 .tag = "inspection",
                 .direction = .column,
                 .padding = .sm,
                 .fill = .raised,
-            },
-        });
+            })
+            .begin(ctx, @src());
         const count = try ctx.state(u32, card, 0, 0);
         _ = try element.label(ctx, @src(), "Element inspection", .{ .role = .h2 });
         if (try element.button(ctx, @src(), "Increment", .{ .tag = "increment" })) {
@@ -152,7 +152,7 @@ pub const Gallery = struct {
             gallery.inspection_open = false;
             ctx.refresh(@src());
         }
-        layer.layer_end(ctx);
+        layer.Overlay.end(ctx);
     }
 
     fn title_row(gallery: *Gallery, ctx: *Context) Error!void {
@@ -169,9 +169,9 @@ pub const Gallery = struct {
             gallery.act(.open_menu);
         }
         if (gallery.menu_open) {
-            _ = try layer.layer_begin(ctx, @src(), .{
-                .placement = .below,
-                .card = .{
+            _ = try layer.Overlay.new()
+                .placement(.below)
+                .card(.{
                     .tag = "menu_card",
                     .direction = .column,
                     .padding = .sm,
@@ -183,8 +183,8 @@ pub const Gallery = struct {
                         240 * ctx.metrics.line / 20
                     else
                         width_of(ctx, 18) },
-                },
-            });
+                })
+                .begin(ctx, @src());
             if (try component.menu_item(ctx, @src(), "Copy", "Enter", .{ .tag = "copy" })) {
                 gallery.menu_open = false;
                 gallery.act(.copy);
@@ -212,7 +212,7 @@ pub const Gallery = struct {
                 // The menu is already in this layout. Drop it before the inspector settles.
                 ctx.refresh(@src());
             }
-            layer.layer_end(ctx);
+            layer.Overlay.end(ctx);
         }
         element.box_end(ctx);
         if (try component.icon_button(ctx, @src(), .close, .{ .tag = "close" })) gallery.act(.close);
@@ -375,11 +375,11 @@ pub const Gallery = struct {
     fn layers(gallery: *Gallery, ctx: *Context) Error!void {
         if (gallery.toast) {
             const pixel = ctx.metrics.unit == .pixel;
-            _ = try layer.layer_begin(ctx, @src(), .{
-                .layer = .toast,
-                .occlusion = .except_scroll,
-                .placement = .bottom_right,
-                .card = if (pixel) .{ .padding = .xl } else .{
+            _ = try layer.Overlay.new()
+                .layer(.toast)
+                .occlusion(.except_scroll)
+                .placement(.bottom_right)
+                .card(if (pixel) .{ .padding = .xl } else .{
                     .tag = "toast",
                     .gap = .sm,
                     .padding = .xs,
@@ -387,8 +387,8 @@ pub const Gallery = struct {
                     .border = .thin,
                     .radius = .round,
                     .align_y = .center,
-                },
-            });
+                })
+                .begin(ctx, @src());
             if (pixel) {
                 const saved_card = toast_card.pixels(ctx, .none, .border_focus);
                 _ = try element.box_begin(ctx, @src(), saved_card);
@@ -402,16 +402,16 @@ pub const Gallery = struct {
                 ctx.refresh(@src());
             }
             if (pixel) element.box_end(ctx);
-            layer.layer_end(ctx);
+            layer.Overlay.end(ctx);
         }
         if (gallery.modal_open) {
             const pixel = ctx.metrics.unit == .pixel;
             const scale = ctx.metrics.line / 20;
-            _ = try layer.layer_begin(ctx, @src(), .{
-                .layer = .modal,
-                .placement = .center,
-                .backdrop = true,
-                .card = .{
+            _ = try layer.Overlay.new()
+                .layer(.modal)
+                .placement(.center)
+                .backdrop()
+                .card(.{
                     .tag = "modal",
                     .direction = .column,
                     .gap = .sm,
@@ -423,8 +423,8 @@ pub const Gallery = struct {
                     .fill = .surface,
                     .border = .thin,
                     .radius = .card,
-                },
-            });
+                })
+                .begin(ctx, @src());
             _ = try element.label(ctx, @src(), "Discard the changes?", .{ .wrap = .none });
             _ = try component.row_begin(ctx, @src(), .{ .gap = .sm });
             if (try element.button(ctx, @src(), "OK", .{ .tag = "modal_ok" })) {
@@ -436,7 +436,7 @@ pub const Gallery = struct {
                 gallery.act(.modal_cancel);
             }
             component.row_end(ctx);
-            layer.layer_end(ctx);
+            layer.Overlay.end(ctx);
         }
     }
 };

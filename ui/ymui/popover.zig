@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const context = @import("context.zig");
+const elements = @import("elements.zig");
 const id_file = @import("id.zig");
 const layer = @import("layer.zig");
 const metrics = @import("metrics.zig");
@@ -20,7 +21,160 @@ pub const Result = struct {
     opened: bool = false,
 };
 
-pub const PopoverOptions = struct {
+/// A card anchored to a box, chained: `Popover.new().side(.above).tag("card")`, then
+/// `begin(ctx, @src(), anchor, &open)`; if the result has a card, its elements, then
+/// `Popover.end(ctx)`. `hover_card()` opens and closes it on hover. `element` puts it in a
+/// view tree.
+pub const Popover = struct {
+    options: Options = .{},
+    /// Non-null: a hover card with these delays.
+    hover: ?HoverDelays = null,
+
+    pub const HoverDelays = struct {
+        open_ms: u32 = 500,
+        close_ms: u32 = 250,
+    };
+
+    pub fn new() Popover {
+        return .{};
+    }
+
+    pub fn key(popover: Popover, value: id_file.Key) Popover {
+        var next = popover;
+        next.options.key = value;
+        return next;
+    }
+
+    pub fn tag(popover: Popover, value: []const u8) Popover {
+        var next = popover;
+        next.options.tag = value;
+        return next;
+    }
+
+    pub fn disabled(popover: Popover, value: bool) Popover {
+        var next = popover;
+        next.options.disabled = value;
+        return next;
+    }
+
+    pub fn tab_index(popover: Popover, value: u16) Popover {
+        var next = popover;
+        next.options.tab_index = value;
+        return next;
+    }
+
+    pub fn side(popover: Popover, value: Side) Popover {
+        var next = popover;
+        next.options.side = value;
+        return next;
+    }
+
+    /// In frame units. Null: 12 lines wide (28 cells).
+    pub fn width(popover: Popover, value: ?f32) Popover {
+        var next = popover;
+        next.options.width = value;
+        return next;
+    }
+
+    /// In frame units. Null: 5 lines tall.
+    pub fn height(popover: Popover, value: ?f32) Popover {
+        var next = popover;
+        next.options.height = value;
+        return next;
+    }
+
+    pub fn close_on_escape(popover: Popover, value: bool) Popover {
+        var next = popover;
+        next.options.close_on_escape = value;
+        return next;
+    }
+
+    pub fn close_on_outside_press(popover: Popover, value: bool) Popover {
+        var next = popover;
+        next.options.close_on_outside_press = value;
+        return next;
+    }
+
+    /// Open after the pointer rests on the anchor; close after it leaves the anchor and card.
+    pub fn hover_card(popover: Popover, delays: HoverDelays) Popover {
+        var next = popover;
+        next.hover = delays;
+        return next;
+    }
+
+    /// `anchor` is the id of a box or control. If `card` is non-null, call `end`.
+    /// Call even when closed to get the result of a caller's close and to restore focus.
+    pub fn begin(
+        popover: Popover,
+        ctx: *Context,
+        src: SourceLocation,
+        anchor: Id,
+        open: *bool,
+    ) Error!Result {
+        const id = try ctx.make_id(src, popover.options.key);
+        const state = try ctx.state(State, id, 0, .{});
+        if (popover.hover) |delays| {
+            return hover_begin(ctx, src, anchor, open, popover.options, delays, id, state);
+        }
+        return place(ctx, src, anchor, open, popover.options, id, state, false);
+    }
+
+    pub fn end(ctx: *Context) void {
+        layer.Overlay.end(ctx);
+    }
+
+    /// The popover as a view element named `name`, opened by `trigger_el`. Its children are
+    /// the card's body.
+    pub fn element(
+        popover: Popover,
+        name: []const u8,
+        open: *bool,
+        trigger_el: elements.Element,
+    ) elements.Element {
+        const window = elements.active_window();
+        const open_ref = window.add_ref(open) orelse return .none;
+        const index = window.alloc_slot(Slot, .{
+            .open_ref = open_ref,
+            .trigger = trigger_el,
+            .popover = popover,
+        }) orelse return .none;
+        return elements.widget(.{ .lower = lower, .data = index }).id(name);
+    }
+
+    const Slot = struct {
+        open_ref: elements.ViewIndex,
+        trigger: elements.Element,
+        popover: Popover,
+    };
+
+    fn lower(
+        ctx: *Context,
+        window: *elements.Window,
+        id: Id,
+        node: elements.Element,
+    ) Error!void {
+        const meta = window.meta_of(node);
+        const data = window.get_slot(Slot, window.widget_of(node).data);
+        const open = window.ref_of(bool, data.open_ref);
+        const anchor = if (data.trigger != .none) try window.lower(data.trigger) else id;
+        var popover = data.popover.key(.{ .number = @backingInt(id) });
+        if (meta.tag.len > 0) popover.options.tag = meta.tag;
+        popover.options.disabled = popover.options.disabled or meta.disabled;
+        const res = try popover.begin(ctx, @src(), anchor, open);
+        if (res.card != null) {
+            defer end(ctx);
+            var child_el = window.first_child(node);
+            while (child_el != .none) : (child_el = window.next_of(child_el)) {
+                _ = try window.lower(child_el);
+            }
+        }
+        if (res.closed != null and meta.close != .none) {
+            try window.queue(meta.close, .{ .closed = null });
+        }
+    }
+};
+
+const Options = struct {
     key: id_file.Key = .none,
     tag: []const u8 = "",
     disabled: bool = false,
@@ -33,12 +187,6 @@ pub const PopoverOptions = struct {
     close_on_outside_press: bool = true,
 };
 
-pub const HoverCardOptions = struct {
-    card: PopoverOptions = .{},
-    open_delay_ms: u32 = 500,
-    close_delay_ms: u32 = 250,
-};
-
 const State = struct {
     card: Id = .none,
     deadline_ms: ?u64 = null,
@@ -48,31 +196,18 @@ const State = struct {
     opener: Id = .none,
 };
 
-/// `anchor` is the id of a box or control. If `card` is non-null, call `popover_end`.
-/// Call even when closed to get the result of a caller's close and to restore focus.
-pub fn popover_begin(
-    ctx: *Context,
-    src: SourceLocation,
-    anchor: Id,
-    open: *bool,
-    options: PopoverOptions,
-) Error!Result {
-    const id = try ctx.make_id(src, options.key);
-    const state = try ctx.state(State, id, 0, .{});
-    return begin(ctx, src, anchor, open, options, id, state, false);
-}
-
 /// Update `open` after the pointer rests on the anchor, or leaves both the anchor and card.
-pub fn hover_card_begin(
+fn hover_begin(
     ctx: *Context,
     src: SourceLocation,
     anchor: Id,
     open: *bool,
-    options: HoverCardOptions,
+    options: Options,
+    delays: Popover.HoverDelays,
+    id: Id,
+    state: *State,
 ) Error!Result {
-    const id = try ctx.make_id(src, options.card.key);
-    const state = try ctx.state(State, id, 0, .{});
-    if (options.card.disabled or !ctx.support_hover) {
+    if (options.disabled or !ctx.support_hover) {
         state.deadline_ms = null;
         return finish(ctx, src, state, .programmatic);
     }
@@ -88,7 +223,7 @@ pub fn hover_card_begin(
     if (desired != open.*) {
         if (state.opening != desired) state.deadline_ms = null;
         state.opening = desired;
-        const delay = if (desired) options.open_delay_ms else options.close_delay_ms;
+        const delay = if (desired) delays.open_ms else delays.close_ms;
         const deadline = state.deadline_ms orelse ctx.now_ms +| delay;
         state.deadline_ms = deadline;
         if (ctx.now_ms >= deadline) {
@@ -97,7 +232,7 @@ pub fn hover_card_begin(
             if (!desired) return finish(ctx, src, state, .hover_left);
         } else ctx.wake_at(deadline, src);
     } else state.deadline_ms = null;
-    const result = try begin(ctx, src, anchor, open, options.card, id, state, true);
+    const result = try place(ctx, src, anchor, open, options, id, state, true);
     if (result.closed) |cause| {
         state.deadline_ms = null;
         state.muted = cause == .escape or cause == .outside_press;
@@ -105,12 +240,12 @@ pub fn hover_card_begin(
     return result;
 }
 
-fn begin(
+fn place(
     ctx: *Context,
     src: SourceLocation,
     anchor: Id,
     open: *bool,
-    options: PopoverOptions,
+    options: Options,
     id: Id,
     state: *State,
     hover: bool,
@@ -139,11 +274,11 @@ fn begin(
         .height = @min(height, frame.height),
     };
     state.layer = popup_layer(ctx);
-    const card = try layer.layer_begin(ctx, @src(), .{
-        .layer = state.layer,
-        .origin = position(frame, anchor_box, size, options.side),
-        .shadow = true,
-        .card = .{
+    const card = try layer.Overlay.new()
+        .layer(state.layer)
+        .origin(position(frame, anchor_box, size, options.side))
+        .shadow(true)
+        .card(.{
             .key = .{ .number = @backingInt(id) },
             .tag = options.tag,
             .semantic = .group,
@@ -157,9 +292,9 @@ fn begin(
             .radius = .card,
             .clip_x = true,
             .clip_y = true,
-        },
-    });
-    errdefer layer.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    errdefer layer.Overlay.end(ctx);
     if (!hover) _ = try ctx.tab_stop(card, .field, options.tab_index);
     if (opened) {
         state.opener = if (hover) ctx.focus else anchor;
@@ -169,12 +304,6 @@ fn begin(
     state.card = card;
     return .{ .card = card, .opened = opened };
 }
-
-pub fn popover_end(ctx: *Context) void {
-    layer.layer_end(ctx);
-}
-
-pub const hover_card_end = popover_end;
 
 fn finish(ctx: *Context, src: SourceLocation, state: *State, cause: CloseCause) Result {
     if (state.card == .none) return .{};
@@ -192,7 +321,7 @@ fn dismiss(
     src: SourceLocation,
     state: *const State,
     anchor: metrics.Rect,
-    options: PopoverOptions,
+    options: Options,
     hover: bool,
 ) ?CloseCause {
     const card = ctx.box_of(state.card);

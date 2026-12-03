@@ -1101,10 +1101,10 @@ pub const Status = struct {
         const rows_height = @as(f32, @floatFromInt(count)) * row_height;
         const height = rows_height + button_height + 3 * pad;
         const x = std.math.clamp(chip.x - pad, row.x, @max(row.x + row.width - width, row.x));
-        status.context_card = try ymui.layer_begin(ctx, @src(), .{
-            .layer = .menu,
-            .origin = .{ .x = x, .y = row.y - 4 * scale - height },
-            .card = .{
+        status.context_card = try ymui.Overlay.new()
+            .layer(.menu)
+            .origin(.{ .x = x, .y = row.y - 4 * scale - height })
+            .card(.{
                 .tag = "status_ctx_popover",
                 .direction = .column,
                 .width = .{ .fixed = width },
@@ -1118,9 +1118,9 @@ pub const Status = struct {
                 .overlay_border = true,
                 .radius = .card,
                 .fill = .surface,
-            },
-        });
-        defer ymui.layer_end(ctx);
+            })
+            .begin(ctx, @src());
+        defer ymui.Overlay.end(ctx);
         for (labels[0..count], values[0..count], 0..) |label, value, index| {
             const key: ymui.id.Key = .{ .number = index };
             _ = try ymui.row_begin(ctx, @src(), .{
@@ -1175,7 +1175,7 @@ pub const Status = struct {
                 });
             }
             if (ctx.find_tag("status_ctx_compress")) |button| {
-                try ymui.tooltip(ctx, button, COMPRESS_TIP, .above);
+                try ymui.Tooltip.new(button).text(COMPRESS_TIP).side(.above).show(ctx);
             }
         } else {
             compact = try ymui.buttons.button(ctx, @src(), "Compact", .{
@@ -1187,7 +1187,10 @@ pub const Status = struct {
         }
         if (busy) {
             if (ctx.find_tag("status_ctx_compact")) |button| {
-                try ymui.tooltip(ctx, button, "Wait until the run has finished", .above);
+                try ymui.Tooltip.new(button)
+                    .text("Wait until the run has finished")
+                    .side(.above)
+                    .show(ctx);
             }
         }
         if (compress) {

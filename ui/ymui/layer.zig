@@ -44,7 +44,7 @@ pub const Layer = enum(u8) {
 };
 
 /// Where a layer's card goes: on the frame (the first five), or next to its opener (the box
-/// open around `layer_begin`).
+/// open around `Overlay.begin`).
 pub const Placement = enum(u8) {
     center,
     top,
@@ -57,7 +57,80 @@ pub const Placement = enum(u8) {
     parent_bottom,
 };
 
-pub const LayerOptions = struct {
+/// A layer's card, chained: `Overlay.new().placement(.below).card(.{ ... }).begin(ctx, @src())`,
+/// then the card's elements, then `Overlay.end(ctx)`. `begin` returns the card's id.
+pub const Overlay = struct {
+    /// The settings. A caller that places the card from measured boxes may set
+    /// `spec.origin` and `spec.card` after the chain.
+    spec: Spec = .{},
+
+    pub fn new() Overlay {
+        return .{};
+    }
+
+    /// The priority; the default is `.menu`.
+    pub fn layer(overlay: Overlay, value: Layer) Overlay {
+        var next = overlay;
+        next.spec.layer = value;
+        return next;
+    }
+
+    pub fn placement(overlay: Overlay, value: Placement) Overlay {
+        var next = overlay;
+        next.spec.placement = value;
+        return next;
+    }
+
+    /// A dim box over the whole frame under the card; it occludes the whole page.
+    pub fn backdrop(overlay: Overlay) Overlay {
+        var next = overlay;
+        next.spec.backdrop = true;
+        return next;
+    }
+
+    /// Absolute origin of a floating card, for popovers tied to a text caret.
+    pub fn origin(overlay: Overlay, value: ?metrics.Point) Overlay {
+        var next = overlay;
+        next.spec.origin = value;
+        return next;
+    }
+
+    pub fn occlusion(overlay: Overlay, value: context.Occlusion) Overlay {
+        var next = overlay;
+        next.spec.occlusion = value;
+        return next;
+    }
+
+    pub fn shadow(overlay: Overlay, value: bool) Overlay {
+        var next = overlay;
+        next.spec.shadow = value;
+        return next;
+    }
+
+    pub fn trap(overlay: Overlay, value: bool) Overlay {
+        var next = overlay;
+        next.spec.trap = value;
+        return next;
+    }
+
+    /// The card: its key, tag, direction, padding and look.
+    pub fn card(overlay: Overlay, value: element.BoxOptions) Overlay {
+        var next = overlay;
+        next.spec.card = value;
+        return next;
+    }
+
+    /// Opens the layer; the elements until `end` are in its card. Returns the card's id.
+    pub fn begin(overlay: Overlay, ctx: *Context, src: SourceLocation) Error!Id {
+        return open_layer(ctx, src, overlay.spec);
+    }
+
+    pub fn end(ctx: *Context) void {
+        ctx.layer_pop();
+    }
+};
+
+pub const Spec = struct {
     layer: Layer = .menu,
     placement: Placement = .below,
     /// A dim box over the whole frame under the card; it occludes the whole page.
@@ -149,8 +222,7 @@ fn cap_axis(axis: *clay.SizingAxis, extent: f32) void {
     }
 }
 
-/// Opens a layer; the elements until `layer_end` are in its card. Returns the card's id.
-pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Error!Id {
+fn open_layer(ctx: *Context, src: SourceLocation, options: Spec) Error!Id {
     if (options.backdrop) assert(on_frame(options.placement));
     const shadow = options.shadow orelse
         (options.card.popup_shadow or options.layer == .menu or options.layer == .modal);
@@ -243,10 +315,6 @@ pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Er
     errdefer ctx.close();
     try ctx.layer_push(options.layer, backdrop, 2, trap, options.occlusion);
     return id;
-}
-
-pub fn layer_end(ctx: *Context) void {
-    ctx.layer_pop();
 }
 
 fn card_data(

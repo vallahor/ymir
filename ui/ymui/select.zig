@@ -608,10 +608,10 @@ fn draw_list(
     else
         @max(field_width(ctx, options), field_width(ctx, .{}));
     var tag_bytes: [tag_bytes_max]u8 = undefined;
-    const card = try layer.layer_begin(ctx, @src(), .{
-        .layer = .menu,
-        .placement = .below,
-        .card = .{
+    const card = try layer.Overlay.new()
+        .layer(.menu)
+        .placement(.below)
+        .card(.{
             .tag = tag_with(&tag_bytes, options.tag, "list", null),
             .semantic = .menu,
             .direction = .column,
@@ -622,9 +622,9 @@ fn draw_list(
             .border = .thin,
             .border_color = .border,
             .radius = .round,
-        },
-    });
-    defer layer.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer layer.Overlay.end(ctx);
     state.card = card;
     const owner = if (filter != null) state.filter else id;
     // A press in the list keeps the focus where it is.

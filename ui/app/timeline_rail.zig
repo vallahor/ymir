@@ -114,12 +114,12 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
         .width = if (rail.active > 0) HIT_OPEN * scale else hit_w,
         .height = h + 8 * scale,
     };
-    _ = try ymui.layer.layer_begin(ctx, @src(), .{
-        .layer = .menu,
-        .origin = .{ .x = hit.x, .y = hit.y },
-        .shadow = false,
-        .card = .{ .padding = .none, .fill = .none, .border = .none, .radius = .none },
-    });
+    _ = try ymui.Overlay.new()
+        .layer(.menu)
+        .origin(.{ .x = hit.x, .y = hit.y })
+        .shadow(false)
+        .card(.{ .padding = .none, .fill = .none, .border = .none, .radius = .none })
+        .begin(ctx, @src());
     const id = try ctx.make_id(@src(), .none);
     const interaction = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     const free = ctx.capture == .none or ctx.capture == id;
@@ -167,7 +167,7 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
         cursor = @max(cursor, place.y) + place.height;
     }
     ymui.element.box_end(ctx);
-    ymui.layer.layer_end(ctx);
+    ymui.Overlay.end(ctx);
 
     var go: ?u32 = null;
     if (interaction.fired() and in_hit) {
@@ -230,10 +230,10 @@ fn draw_card(
     y = @round(std.math.clamp(y, area.y + 4 * scale, area.y + area.height - card_h - 4 * scale));
     const card: Rect = .{ .x = x, .y = y, .width = w, .height = card_h };
 
-    _ = try ymui.layer.layer_begin(ctx, @src(), .{
-        .layer = .menu,
-        .origin = .{ .x = x, .y = y },
-        .card = .{
+    _ = try ymui.Overlay.new()
+        .layer(.menu)
+        .origin(.{ .x = x, .y = y })
+        .card(.{
             .tag = "rail_card",
             .width = .{ .fixed = w },
             .height = .{ .fixed = card_h },
@@ -244,8 +244,8 @@ fn draw_card(
             .border_color = .border_focus,
             .overlay_border = true,
             .radius = .card,
-        },
-    });
+        })
+        .begin(ctx, @src());
     var fit_bytes: [PREVIEW_BYTES + 3]u8 = undefined;
     const prompt_text = if (prompt.len > 0) prompt else USER_LABEL;
     const title = fit_line(ctx, .medium, prompt_text, text_w, &fit_bytes);
@@ -263,7 +263,7 @@ fn draw_card(
             .height = line_h,
         }, .ui, .muted);
     }
-    ymui.layer.layer_end(ctx);
+    ymui.Overlay.end(ctx);
     return card;
 }
 

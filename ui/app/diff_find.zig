@@ -184,11 +184,11 @@ pub fn bar(
     const height = if (pixels) HEIGHT * scale else ctx.metrics.line;
     const right = if (pixels) 12 * scale else 1;
     const top = if (pixels) 6 * scale else 0;
-    _ = try ymui.layer.layer_begin(ctx, @src(), .{
-        .placement = .top_right,
-        .origin = .{ .x = area.x + area.width - width - right, .y = area.y + top },
-        .occlusion = .block,
-        .card = .{
+    _ = try ymui.Overlay.new()
+        .placement(.top_right)
+        .origin(.{ .x = area.x + area.width - width - right, .y = area.y + top })
+        .occlusion(.block)
+        .card(.{
             .tag = "diff_find",
             .direction = .row,
             .align_y = .center,
@@ -200,8 +200,8 @@ pub fn bar(
             .border_color = .border_focus,
             .radius = .card,
             .popup_shadow = pixels,
-        },
-    });
+        })
+        .begin(ctx, @src());
     const icon: ymui.command.Icon = .oct_search;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
     var buffer: ymui.text_input.TextBuffer = .{ .bytes = &find.query, .len = find.len };
@@ -251,7 +251,7 @@ pub fn bar(
             else => closed = true,
         }
     }
-    ymui.layer.layer_end(ctx);
+    ymui.Overlay.end(ctx);
     if (closed) return find.close(ctx);
     if (find.go) ctx.refresh(@src());
     if (direction != 0) find.step(ctx, direction);

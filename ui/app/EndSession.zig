@@ -150,15 +150,15 @@ pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
     const inner: ymui.element.Sizing = .{
         .fixed = @max(1, width - 2 * metrics.gap(.compact_height)),
     };
-    const result = try ymui.dialog_begin(ctx, @src(), &end.open, .{
-        .tag = "end_session",
-        .close_on_outside_press = false,
-        .width = width,
+    const modal = ymui.Dialog.new()
+        .tag("end_session")
+        .close_on_outside_press(false)
+        .width(width)
         // 18 logical pixels: the inset of the reference's confirmation card.
-        .padding = .compact_height,
-    });
+        .padding(.compact_height);
+    const result = try modal.begin(ctx, @src(), &end.open);
     const card = result.card orelse return;
-    defer ymui.dialog_end(ctx);
+    defer modal.end(ctx);
     const title = if (end.trash) "Move this session to the Trash?" else "End this session?";
     {
         _ = try ymui.row_begin(ctx, @src(), .{ .width = inner, .align_y = .center, .gap = .md });

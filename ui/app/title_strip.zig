@@ -332,7 +332,7 @@ fn icon_box_id(
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    if (hit.hovered and tip.len > 0) try ymui.tooltip(ctx, id, tip, .below);
+    if (hit.hovered and tip.len > 0) try ymui.Tooltip.new(id).text(tip).side(.below).show(ctx);
     return .{ .id = id, .fired = hit.fired() };
 }
 

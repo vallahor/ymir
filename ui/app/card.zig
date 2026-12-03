@@ -136,7 +136,7 @@ pub const Card = struct {
     }
 
     /// The row of the request the card shows, or null. A new request starts the card again
-    /// (`dialog_begin`, src/gui/app_dialogs.odin:132).
+    /// (`Dialog.begin`, src/gui/app_dialogs.odin:132).
     pub fn sync(
         card: *Card,
         gpa: std.mem.Allocator,

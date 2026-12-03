@@ -252,7 +252,7 @@ const LayerEntry = struct {
 
 const OpenLayer = struct {
     previous: Layer,
-    /// The elements that `layer_end` closes: the card, and the backdrop when there is one.
+    /// The elements that `Overlay.end` closes: the card, and the backdrop when there is one.
     closes: u8,
     trap: bool,
 };

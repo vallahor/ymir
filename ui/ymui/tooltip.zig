@@ -96,36 +96,72 @@ const State = struct {
     deadline_ms: u64 = 0,
 };
 
-/// Call while building the control. Its text need not outlive this call.
-pub fn request(ctx: *Context, owner: Id, text: []const u8, side: Side) Error!void {
-    return request_with(ctx, owner, text, .{ .side = side });
-}
-
-pub fn request_styled(
-    ctx: *Context,
+/// The hint of one control, chained: `Tooltip.new(id).text("Copy").side(.above).show(ctx)`.
+/// The window shows the last hint that `show` asks for on a hovered owner.
+pub const Tooltip = struct {
     owner: Id,
-    text: []const u8,
-    side: Side,
-    appearance: Appearance,
-) Error!void {
-    return request_with(ctx, owner, text, .{ .side = side, .appearance = appearance });
-}
+    bytes: []const u8 = "",
+    options: Options = .{},
 
-/// Add a display-only shortcut. The caller still handles the key.
-pub fn request_with(ctx: *Context, owner: Id, text: []const u8, options: Options) Error!void {
-    if (!ctx.support_hover or text.len == 0) return;
-    const target = ctx.target_of(owner) orelse return;
-    if (!ctx.hovered(target)) return;
-    ctx.tooltip_request = .{
-        .appearance = options.appearance,
-        .owner = owner,
-        .box = target.box,
-        .text = try ctx.add_text(text),
-        .side = options.side,
-        .shortcut = options.shortcut,
-        .notation = options.notation,
-    };
-}
+    pub fn new(owner: Id) Tooltip {
+        return .{ .owner = owner };
+    }
+
+    /// The hint; `\n` starts a line. It need not outlive `show`.
+    pub fn text(tip: Tooltip, bytes: []const u8) Tooltip {
+        var next = tip;
+        next.bytes = bytes;
+        return next;
+    }
+
+    pub fn side(tip: Tooltip, value: Side) Tooltip {
+        var next = tip;
+        next.options.side = value;
+        return next;
+    }
+
+    pub fn appearance(tip: Tooltip, value: Appearance) Tooltip {
+        var next = tip;
+        next.options.appearance = value;
+        return next;
+    }
+
+    /// A display-only shortcut beside the hint. The caller still handles the key.
+    pub fn shortcut(tip: Tooltip, value: Shortcut) Tooltip {
+        var next = tip;
+        next.options.shortcut = value;
+        return next;
+    }
+
+    pub fn notation(tip: Tooltip, value: Notation) Tooltip {
+        var next = tip;
+        next.options.notation = value;
+        return next;
+    }
+
+    /// All the options at once, as an element keeps them until its owner has an id.
+    pub fn with(tip: Tooltip, options: Options) Tooltip {
+        var next = tip;
+        next.options = options;
+        return next;
+    }
+
+    /// Call while building the control.
+    pub fn show(tip: Tooltip, ctx: *Context) Error!void {
+        if (!ctx.support_hover or tip.bytes.len == 0) return;
+        const target = ctx.target_of(tip.owner) orelse return;
+        if (!ctx.hovered(target)) return;
+        ctx.tooltip_request = .{
+            .appearance = tip.options.appearance,
+            .owner = tip.owner,
+            .box = target.box,
+            .text = try ctx.add_text(tip.bytes),
+            .side = tip.options.side,
+            .shortcut = tip.options.shortcut,
+            .notation = tip.options.notation,
+        };
+    }
+};
 
 pub fn finish(ctx: *Context) Error!void {
     const key: @import("state.zig").Key = .{ .id = .none, .slot = 1 };
@@ -331,7 +367,7 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
                 .height = .{ .fixed = 20 },
             });
             defer element.box_end(ctx);
-            try request(ctx, id, screen.hint, screen.side);
+            try Tooltip.new(id).text(screen.hint).side(screen.side).show(ctx);
         }
     };
     const long_hint: [800]u8 = @splat('w');
@@ -475,10 +511,11 @@ test "ymui tooltip: a muted shortcut stays beside the hint at both densities" {
                 .height = .{ .fixed = 20 },
             });
             defer ctx.close();
-            try request_with(ctx, id, screen.hint, .{
-                .shortcut = .{ .codepoint = 'c', .mods = .{ .super = true } },
-                .notation = .mac,
-            });
+            try Tooltip.new(id)
+                .text(screen.hint)
+                .shortcut(.{ .codepoint = 'c', .mods = .{ .super = true } })
+                .notation(.mac)
+                .show(ctx);
         }
     };
     const cases = [_]struct { width: f32, hint: []const u8, show_shortcut: bool }{

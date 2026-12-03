@@ -181,7 +181,7 @@ pub fn icon_only(
         .width = .fit,
         .square = true,
     }));
-    try tooltip.request(ctx, id, options.tooltip_text, .below);
+    try tooltip.Tooltip.new(id).text(options.tooltip_text).side(.below).show(ctx);
     _ = try element.label(ctx, src, icon.glyph(), .{
         .color = resolved.text(),
         .opacity = resolved.look.text_opacity,

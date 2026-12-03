@@ -34,7 +34,92 @@ pub const Tone = enum(u8) {
     }
 };
 
-pub const AlertOptions = struct {
+/// An inline status message, chained: `Alert.new(.warning).title("Low disk").description(..)`,
+/// then `show(ctx, @src())`. Only the optional action and close buttons take focus and events.
+pub const Alert = struct {
+    options: Options = .{},
+
+    pub fn new(value: Tone) Alert {
+        return .{ .options = .{ .tone = value } };
+    }
+
+    pub fn key(alert: Alert, value: Key) Alert {
+        var next = alert;
+        next.options.key = value;
+        return next;
+    }
+
+    pub fn tag(alert: Alert, value: []const u8) Alert {
+        var next = alert;
+        next.options.tag = value;
+        return next;
+    }
+
+    pub fn disabled(alert: Alert, value: bool) Alert {
+        var next = alert;
+        next.options.disabled = value;
+        return next;
+    }
+
+    pub fn tab_index(alert: Alert, value: u16) Alert {
+        var next = alert;
+        next.options.tab_index = value;
+        return next;
+    }
+
+    pub fn tone(alert: Alert, value: Tone) Alert {
+        var next = alert;
+        next.options.tone = value;
+        return next;
+    }
+
+    /// The default is the tone's icon; `.none` hides it.
+    pub fn icon(alert: Alert, value: command.Icon) Alert {
+        var next = alert;
+        next.options.icon = value;
+        return next;
+    }
+
+    pub fn title(alert: Alert, value: []const u8) Alert {
+        var next = alert;
+        next.options.title = value;
+        return next;
+    }
+
+    pub fn description(alert: Alert, value: []const u8) Alert {
+        var next = alert;
+        next.options.description = value;
+        return next;
+    }
+
+    /// A link button; `Result.action` reports its click.
+    pub fn action(alert: Alert, label: []const u8, button_tag: []const u8) Alert {
+        var next = alert;
+        next.options.action = label;
+        next.options.action_tag = button_tag;
+        return next;
+    }
+
+    /// A close button; `Result.closed` reports its click.
+    pub fn dismissable(alert: Alert, close_tag: []const u8) Alert {
+        var next = alert;
+        next.options.dismissable = true;
+        next.options.close_tag = close_tag;
+        return next;
+    }
+
+    pub fn width(alert: Alert, value: element.Sizing) Alert {
+        var next = alert;
+        next.options.width = value;
+        return next;
+    }
+
+    pub fn show(alert: Alert, ctx: *Context, src: SourceLocation) Error!Result {
+        return draw(ctx, src, alert.options);
+    }
+};
+
+const Options = struct {
     key: Key = .none,
     tag: []const u8 = "",
     disabled: bool = false,
@@ -53,8 +138,7 @@ pub const AlertOptions = struct {
 
 pub const Result = struct { action: bool = false, closed: bool = false };
 
-/// Draws the alert. Only the optional action and close buttons take focus and events.
-pub fn alert(ctx: *Context, src: SourceLocation, options: AlertOptions) Error!Result {
+fn draw(ctx: *Context, src: SourceLocation, options: Options) Error!Result {
     const id = try ctx.make_id(src, options.key);
     const tone = options.tone.color();
     const icon = options.icon orelse options.tone.icon();

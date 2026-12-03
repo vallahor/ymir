@@ -321,9 +321,9 @@ fn draw_menu(self: *FontSettings, ctx: *Context, field_id: Id, which: Family, w:
     }
     if (self.open != which) return;
     const width = @max(w, controls.px(ctx, MENU_WIDTH_MIN, 26));
-    const opened = try ymui.layer_begin(ctx, menu_src(), .{
-        .placement = .below,
-        .card = .{
+    const opened = try ymui.Overlay.new()
+        .placement(.below)
+        .card(.{
             .tag = "font_menu",
             .direction = .column,
             .padding = .xs,
@@ -333,10 +333,10 @@ fn draw_menu(self: *FontSettings, ctx: *Context, field_id: Id, which: Family, w:
             .border = .thin,
             .border_color = .border_focus,
             .radius = .card,
-        },
-    });
+        })
+        .begin(ctx, menu_src());
     assert(opened == card_id);
-    defer ymui.layer_end(ctx);
+    defer ymui.Overlay.end(ctx);
 
     var buffer: ymui.text_input.TextBuffer = .{
         .bytes = &self.filter_bytes,

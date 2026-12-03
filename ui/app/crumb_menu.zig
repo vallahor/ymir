@@ -242,10 +242,10 @@ pub const Menu = struct {
         );
         const est_h = @as(f32, @floatFromInt(est_rows)) * sizes.chip + 2 * padding;
         const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
-        menu.card = try ymui.layer_begin(ctx, @src(), .{
-            .origin = .{ .x = placed.x, .y = placed.y },
-            .trap = true,
-            .card = .{
+        menu.card = try ymui.Overlay.new()
+            .origin(.{ .x = placed.x, .y = placed.y })
+            .trap(true)
+            .card(.{
                 .tag = "crumb_choices",
                 .direction = .column,
                 .width = .{ .fixed = width },
@@ -253,9 +253,9 @@ pub const Menu = struct {
                 .fill = .surface,
                 .border = .thin,
                 .radius = .round,
-            },
-        });
-        defer ymui.layer_end(ctx);
+            })
+            .begin(ctx, @src());
+        defer ymui.Overlay.end(ctx);
         const count: u32 = @as(u32, workers.count) + 1;
         menu.cursor = @min(menu.cursor, total_items - 1);
         const available = @max(0, placed.height - 2 * padding);
@@ -338,7 +338,10 @@ pub const Menu = struct {
             _ = try ymui.label(ctx, @src(), label, .{ .color = .muted, .wrap = .none });
             ymui.box_end(ctx);
             if (phit.hovered) {
-                try ymui.tooltip(ctx, pid, "Open the session this one was forked from", .above);
+                try ymui.Tooltip.new(pid)
+                    .text("Open the session this one was forked from")
+                    .side(.above)
+                    .show(ctx);
             }
             if (phit.fired()) return menu.pick_worker(ctx, p_row, workers.count, parent);
         }
@@ -366,10 +369,10 @@ pub const Menu = struct {
             @as(usize, if (entries.len > open_n) 1 else 0);
         const est_h = @as(f32, @floatFromInt(entries.len + 1 + heads)) * sizes.chip + 2 * padding;
         const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
-        menu.card = try ymui.layer_begin(ctx, @src(), .{
-            .origin = .{ .x = placed.x, .y = placed.y },
-            .trap = true,
-            .card = .{
+        menu.card = try ymui.Overlay.new()
+            .origin(.{ .x = placed.x, .y = placed.y })
+            .trap(true)
+            .card(.{
                 .tag = "crumb_project_choices",
                 .direction = .column,
                 .width = .{ .fixed = width },
@@ -377,9 +380,9 @@ pub const Menu = struct {
                 .fill = .surface,
                 .border = .thin,
                 .radius = .round,
-            },
-        });
-        defer ymui.layer_end(ctx);
+            })
+            .begin(ctx, @src());
+        defer ymui.Overlay.end(ctx);
 
         menu.cursor = @min(menu.cursor, @as(u32, @intCast(entries.len)));
         for (entries, 0..) |entry, i| {

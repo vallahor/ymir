@@ -828,10 +828,10 @@ pub fn worker_plan_popup(
         }
     }
 
-    _ = try ymui.layer_begin(ctx, @src(), .{
-        .layer = .menu,
-        .origin = .{ .x = pop.x, .y = pop.y },
-        .card = .{
+    _ = try ymui.Overlay.new()
+        .layer(.menu)
+        .origin(.{ .x = pop.x, .y = pop.y })
+        .card(.{
             .tag = "worker_plan_popup",
             .direction = .column,
             .width = .{ .fixed = pop.width },
@@ -844,9 +844,9 @@ pub fn worker_plan_popup(
             .radius = .card,
             .clip_x = true,
             .clip_y = true,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
 
     // Header row: [previous] {title} [next]
     _ = try ymui.row_begin(ctx, @src(), .{
@@ -875,7 +875,7 @@ pub fn worker_plan_popup(
         .wrap = .none,
     });
     ymui.row_end(ctx);
-    try ymui.tooltip(ctx, title_box, c.title, .above);
+    try ymui.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
     if (try plan_nav_button(
         ctx,
         "plan_popup_next",
@@ -997,7 +997,7 @@ pub fn worker_plan_popup(
         });
         ymui.row_end(ctx);
         if (row.meta.len > 0) {
-            try ymui.tooltip(ctx, row_id, row.meta, .above);
+            try ymui.Tooltip.new(row_id).text(row.meta).side(.above).show(ctx);
         }
     }
 

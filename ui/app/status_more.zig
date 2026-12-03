@@ -254,7 +254,7 @@ pub fn draw_at(
     if (trusted) return .trust;
     if (held_fired) return .held_continue;
     if (!open) {
-        if (hit.hovered) try ymui.tooltip(ctx, id, "Skills, plugins", .above);
+        if (hit.hovered) try ymui.Tooltip.new(id).text("Skills, plugins").side(.above).show(ctx);
         return if (hit.fired()) .closed else .none;
     }
     return if (opening) .opened else .none;
@@ -314,7 +314,7 @@ fn draw_held(ctx: *Context, held: Held, free: f32, scale: f32) Error!bool {
     if (hit.hovered) {
         var tip_buf: [HELD_TIP_BYTES_MAX]u8 = undefined;
         const tip = std.mem.print(&tip_buf, HELD_TIP, .{held.items}) catch held.items;
-        try ymui.tooltip(ctx, id, tip, .above);
+        try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     }
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = gap } });
     ymui.box_end(ctx);
@@ -354,7 +354,7 @@ fn draw_trust(ctx: *Context, root: []const u8, free: f32, scale: f32) Error!bool
         var buffer: [TRUST_TIP_BYTES_MAX]u8 = undefined;
         const folder = if (root.len > 0) root else "The working tree";
         const tip = std.mem.print(&buffer, TRUST_TIP, .{folder}) catch folder;
-        try ymui.tooltip(ctx, id, tip, .above);
+        try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     }
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = gap } });
     ymui.box_end(ctx);
@@ -400,11 +400,11 @@ pub fn draw_bar(
     }
     const x_max = @max(row.x, row.x + row.width - width);
     const x = std.math.clamp(anchor.center().x - width / 2, row.x, x_max);
-    menu.card = try ymui.layer_begin(ctx, @src(), .{
-        .origin = .{ .x = x, .y = row.y - (BAR_HEIGHT + BAR_GAP) * scale },
-        .shadow = true,
-        .trap = true,
-        .card = .{
+    menu.card = try ymui.Overlay.new()
+        .origin(.{ .x = x, .y = row.y - (BAR_HEIGHT + BAR_GAP) * scale })
+        .shadow(true)
+        .trap(true)
+        .card(.{
             .tag = "status_more_menu",
             .direction = .row,
             .width = .{ .fixed = width },
@@ -414,9 +414,9 @@ pub fn draw_bar(
             .border = .thin,
             .border_color = .border_focus,
             .radius = .pill,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     menu.list = .none;
     menu.sub_list = .none;
     menu.skill_card = .none;
@@ -462,15 +462,18 @@ pub fn draw_bar(
             .color = if (!usable) .faint else if (hot or selected) .strong else .muted,
             .wrap = .none,
         });
-        if (!usable) try ymui.tooltip(ctx, id, switch (tab) {
-            .skills => if (availability == .loading)
-                "Loading skills…"
-            else
-                "No skills found for this project (Settings → Skills)",
-            .plugins => unreachable,
-            .payload => "Payload inspection is not available in this client",
-            .profiler => "Profiling is not available in this client",
-        }, .above);
+        if (!usable) try ymui.Tooltip.new(id)
+            .text(switch (tab) {
+                .skills => if (availability == .loading)
+                    "Loading skills…"
+                else
+                    "No skills found for this project (Settings → Skills)",
+                .plugins => unreachable,
+                .payload => "Payload inspection is not available in this client",
+                .profiler => "Profiling is not available in this client",
+            })
+            .side(.above)
+            .show(ctx);
         if (tab == .skills and selected) {
             if (ctx.box_of(id)) |chip| {
                 var status_box = row;
@@ -506,12 +509,12 @@ fn draw_plugins(
     const width = @min(row.width, @max(260 * scale, ctx.text_size(.ui, name).width + 24 * scale));
     const height = 28 * scale;
     const gap: f32 = @floatFromInt(ctx.metrics.space(.tab_gap));
-    menu.list = try ymui.layer_begin(ctx, @src(), .{
-        .origin = .{
+    menu.list = try ymui.Overlay.new()
+        .origin(.{
             .x = std.math.clamp(center_x - width / 2, row.x, row.x + (row.width - width)),
             .y = @max(0, bar_top - BAR_GAP * scale - height - 2 * gap),
-        },
-        .card = .{
+        })
+        .card(.{
             .tag = "status_plugins",
             .direction = .column,
             .width = .{ .fixed = width },
@@ -520,9 +523,9 @@ fn draw_plugins(
             .border = .thin,
             .border_color = .border_focus,
             .radius = .card,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{});
     try ymui.element.box_open(ctx, id, .{

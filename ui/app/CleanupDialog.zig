@@ -426,7 +426,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
         .fixed = @max(1, width - 2 * metrics.gap(.compact_height)),
     };
 
-    // In confirm step, Escape returns to the first step before dialog_begin swallows it.
+    // In confirm step, Escape returns to the first step before the dialog swallows it.
     if (k.open and k.confirm and !is_busy) {
         for (ctx.frame_events()) |*ev| {
             if (ev.handled or ev.data != .key) continue;
@@ -440,19 +440,19 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
     }
 
     var modal_open = k.open;
-    const result = try ymui.dialog_begin(ctx, @src(), &modal_open, .{
-        .tag = "cleanup_dialog",
-        .close_on_escape = !is_busy and !k.confirm,
-        .close_on_outside_press = !is_busy,
-        .width = width,
-        .padding = .compact_height,
-    });
+    const modal = ymui.Dialog.new()
+        .tag("cleanup_dialog")
+        .close_on_escape(!is_busy and !k.confirm)
+        .close_on_outside_press(!is_busy)
+        .width(width)
+        .padding(.compact_height);
+    const result = try modal.begin(ctx, @src(), &modal_open);
     if (!modal_open and k.open) {
         k.close();
         return;
     }
     const card = result.card orelse return;
-    defer ymui.dialog_end(ctx);
+    defer modal.end(ctx);
 
     const one = !k.project and k.run_count == 1;
     const title: []const u8 = if (k.confirm)

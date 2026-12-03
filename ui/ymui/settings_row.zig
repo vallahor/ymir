@@ -209,7 +209,7 @@ fn reset_button(ctx: *Context) Error!bool {
         .accessible_label = "Reset",
     });
     defer ctx.close();
-    try tooltip.request(ctx, id, "Reset to default", .below);
+    try tooltip.Tooltip.new(id).text("Reset to default").side(.below).show(ctx);
     const icon: command.Icon = .rotate_ccw;
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .color = .muted,

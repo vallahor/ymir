@@ -934,9 +934,9 @@ fn draw_menu(
     if (profiles.menu == .none) return;
 
     const width = controls.px(ctx, MENU_WIDTH_MIN, 26);
-    const opened = try ymui.layer_begin(ctx, menu_src(), .{
-        .placement = .below,
-        .card = .{
+    const opened = try ymui.Overlay.new()
+        .placement(.below)
+        .card(.{
             .tag = "wk_menu",
             .direction = .column,
             .padding = .xs,
@@ -946,10 +946,10 @@ fn draw_menu(
             .border = .thin,
             .border_color = .border_focus,
             .radius = .card,
-        },
-    });
+        })
+        .begin(ctx, menu_src());
     std.debug.assert(opened == card_id);
-    defer ymui.layer_end(ctx);
+    defer ymui.Overlay.end(ctx);
 
     var buffer: ymui.text_input.TextBuffer = .{
         .bytes = &profiles.filter_bytes,

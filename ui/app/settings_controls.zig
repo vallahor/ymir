@@ -339,7 +339,10 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
             shown_title.text,
             .{ .tag = options.title_tag },
         );
-        if (shown_title.cut) try ymui.tooltip(ctx, title_id, options.title, .below);
+        if (shown_title.cut) try ymui.Tooltip.new(title_id)
+            .text(options.title)
+            .side(.below)
+            .show(ctx);
         if (options.dirty) reset = try reset_button(ctx);
         ctx.close();
         if (options.description.len > 0) {
@@ -512,7 +515,7 @@ fn reset_button(ctx: *Context) Error!bool {
         .border_color = .focus,
         .overlay_border = true,
     });
-    try ymui.tooltip(ctx, id, RESET_TIP, .below);
+    try ymui.Tooltip.new(id).text(RESET_TIP).side(.below).show(ctx);
     _ = try ymui.label(ctx, @src(), RESET_ICON.glyph(), .{
         .icon = RESET_ICON,
         .icon_size = .small,
@@ -822,18 +825,21 @@ fn list(
     const show_filter = ctx.metrics.unit == .pixel or state.filter_len > 0;
     const extra_h = if (show_filter) px(ctx, 36, 2) else px(ctx, 12, 1);
     const placement = select_placement(ctx, field, visible_rows, row_height, extra_h);
-    const card_id = try ymui.layer_begin(ctx, list_src(), .{ .placement = placement, .card = .{
-        .tag = "settings_select_list",
-        .direction = .column,
-        .padding = .xs,
-        .gap = .xs,
-        .width = .{ .fixed = width },
-        .fill = .surface,
-        .border = .thin,
-        .border_color = .border_focus,
-        .radius = .card,
-    } });
-    defer ymui.layer_end(ctx);
+    const card_id = try ymui.Overlay.new()
+        .placement(placement)
+        .card(.{
+            .tag = "settings_select_list",
+            .direction = .column,
+            .padding = .xs,
+            .gap = .xs,
+            .width = .{ .fixed = width },
+            .fill = .surface,
+            .border = .thin,
+            .border_color = .border_focus,
+            .radius = .card,
+        })
+        .begin(ctx, list_src());
+    defer ymui.Overlay.end(ctx);
     state.card = card_id;
     // Keep focus on the opener field when clicking inside the list so release picks the item.
     if (ctx.target_of(card_id)) |target| {

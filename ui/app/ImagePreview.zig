@@ -314,7 +314,7 @@ fn draw_tabs(
             .wrap = .none,
         });
         ymui.box_end(ctx);
-        try ymui.tooltip(ctx, src_id, "Go to its message", .above);
+        try ymui.Tooltip.new(src_id).text("Go to its message").side(.above).show(ctx);
     } else {
         _ = try ymui.label(ctx, @src(), caption, .{
             .role = .small,

@@ -9,20 +9,17 @@ const expect = std.testing.expect;
 const PIXELS: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
 
 const Screen = struct {
-    options: alert.AlertOptions = .{
-        .title = "Status",
-        .description = "More information",
-        .tag = "alert",
-        .action = "Retry",
-        .action_tag = "action",
-        .dismissable = true,
-        .close_tag = "close",
-    },
+    options: alert.Alert = alert.Alert.new(.info)
+        .title("Status")
+        .description("More information")
+        .tag("alert")
+        .action("Retry", "action")
+        .dismissable("close"),
     action: u32 = 0,
     closed: u32 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        const result = try alert.alert(ctx, @src(), screen.options);
+        const result = try screen.options.show(ctx, @src());
         if (result.action) screen.action += 1;
         if (result.closed) screen.closed += 1;
     }
@@ -39,7 +36,7 @@ test "ymui alert: four tones record their icon, title and description in cells" 
     defer recorder.deinit();
     var screen: Screen = .{};
     for ([_]alert.Tone{ .info, .success, .warning, .danger }) |tone| {
-        screen.options.tone = tone;
+        screen.options = screen.options.tone(tone);
         _ = try recorder.settle(ctx, &screen);
         try equal(1, box(ctx, "close").y);
         try equal(5, box(ctx, "action").y);
@@ -61,8 +58,10 @@ test "ymui alert: controls record in pixels; absent controls cannot take focus" 
     try equal(28, box(ctx, "action").x);
     try equal(48, box(ctx, "action").y);
     try expect(std.mem.find(u8, recorder.recorded(), "radius=card") != null);
-    screen.options.dismissable = false;
-    screen.options.action = "";
+    screen.options = alert.Alert.new(.info)
+        .title("Status")
+        .description("More information")
+        .tag("alert");
     _ = try recorder.settle(ctx, &screen);
     try expect(ctx.find_tag("close") == null);
     try expect(ctx.find_tag("action") == null);
@@ -95,7 +94,7 @@ test "ymui alert: action and close fire on click and keyboard unless disabled" {
     _ = try recorder.settle(ctx, &screen);
     try equal(2, screen.action);
     try equal(2, screen.closed);
-    screen.options.disabled = true;
+    screen.options = screen.options.disabled(true);
     try recorder.click_tag(ctx, "action");
     try recorder.click_tag(ctx, "close");
     try recorder.press_key(.tab, .{});

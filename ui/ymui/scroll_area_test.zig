@@ -48,9 +48,9 @@ const Screen = struct {
             .none => _ = try element.label(ctx, @src(), "Marker", .{ .tag = "marker" }),
             .content => try screen.draw_button(ctx),
             .popup => {
-                _ = try layer.layer_begin(ctx, @src(), .{ .placement = .below, .card = .{} });
+                _ = try layer.Overlay.new().placement(.below).card(.{}).begin(ctx, @src());
                 try screen.draw_button(ctx);
-                layer.layer_end(ctx);
+                layer.Overlay.end(ctx);
             },
         }
         area.scroll_area_end(ctx);

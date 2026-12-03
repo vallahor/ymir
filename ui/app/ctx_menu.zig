@@ -617,10 +617,10 @@ pub const CtxMenu = struct {
             ctx.metrics.size.height,
             scale,
         );
-        menu.card_id = try ymui.layer_begin(ctx, @src(), .{
-            .origin = .{ .x = pop.x, .y = pop.y },
-            .trap = true,
-            .card = .{
+        menu.card_id = try ymui.Overlay.new()
+            .origin(.{ .x = pop.x, .y = pop.y })
+            .trap(true)
+            .card(.{
                 .tag = "ctx_menu",
                 .direction = .column,
                 .width = .{ .fixed = pop.width },
@@ -628,9 +628,9 @@ pub const CtxMenu = struct {
                 .fill = .surface,
                 .border = .thin,
                 .radius = .round,
-            },
-        });
-        defer ymui.layer_end(ctx);
+            })
+            .begin(ctx, @src());
+        defer ymui.Overlay.end(ctx);
 
         var picked: ?Action = null;
         for (items, 0..) |item, i| {
@@ -651,7 +651,7 @@ pub const CtxMenu = struct {
             const row_id = ymui.id.make(menu.card_id, row_src, key);
             const tip_text = if (!item.enabled) item.disabled_tip else item.action.tip();
             if (tip_text.len > 0) {
-                try ymui.tooltip(ctx, row_id, tip_text, .beside);
+                try ymui.Tooltip.new(row_id).text(tip_text).side(.beside).show(ctx);
             }
             if (clicked and item.enabled) picked = item.action;
         }
