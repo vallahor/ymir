@@ -1110,22 +1110,13 @@ pub const AskCard = struct {
 
     /// Filter input for questions with `>= ask.FILTER_AT` options (`app_ask.odin:800`).
     fn draw_filter(card: *AskCard, ctx: *Context) Error!void {
-        const filter_row = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ask_filter_row",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .xs,
-            .align_y = .center,
-            .border = .thin,
-            .border_color = if (card.filter_focused) .focus else .border,
-            .radius = .inner,
-        });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.oct_search.glyph(), .{
-            .icon = .oct_search,
-            .color = .faint_text,
-            .wrap = .none,
-        });
+        const filter_row = try ctx.make_id(@src(), .none);
+        var row_tree = elements.open(ctx);
+        const row = try row_tree.begin_free(ctx, div().with_id(filter_row).tag("ask_filter_row")
+            .w(.grow).px(.sm).py(.xs).gap(.xs).items_center().border(.thin)
+            .border_color(if (card.filter_focused) .focus else .border).rounded(.inner)
+            .child(elements.text(ymui.command.Icon.oct_search.glyph()).icon(.oct_search)
+                .text_color(.faint_text).whitespace_nowrap()));
         var buffer: ymui.text_input.TextBuffer = .{
             .bytes = &card.filter_bytes,
             .len = card.filter_len,
@@ -1140,7 +1131,7 @@ pub const AskCard = struct {
             .placeholder(TEXT_FILTER)
             .embedded(true)
             .show(ctx, @src());
-        ymui.row_end(ctx);
+        row.end(ctx);
         card.focus_filter = null;
         card.filter_len = buffer.len;
         card.filter_focused = typed.focused;
