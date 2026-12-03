@@ -513,7 +513,10 @@ test "workers tools: a msg to a net puts its text as a token on an inbox place" 
         .text = "x",
     });
     try testing.expect(no_net.failed);
-    try testing.expectEqualStrings("msg: place= needs a net address: to=\"net_<run>\"", no_net.text);
+    try testing.expectEqualStrings(
+        "msg: place= needs a net address: to=\"net_<run>\"",
+        no_net.text,
+    );
 
     // The script route takes place= too.
     try start_inbox_net(&rig, "nr_2");
@@ -523,14 +526,18 @@ test "workers tools: a msg to a net puts its text as a token on an inbox place" 
 
     var run = try net_engine.recover(testing.allocator, rig.db, "nr_2");
     defer run.deinit(testing.allocator);
-    try testing.expect(try net_engine.control(&run, testing.allocator, rig.db, .stop, "sup:s1", 2_000));
+    const stop = try net_engine.control(&run, testing.allocator, rig.db, .stop, "sup:s1", 2_000);
+    try testing.expect(stop);
     const stopped = try rig.coordinator.helper_msg(arena, .{
         .to = "net_nr_2",
         .place = "job",
         .text = "late",
     });
     try testing.expect(stopped.failed);
-    try testing.expectEqualStrings("msg: the net run nr_2 is stopped; it takes no message", stopped.text);
+    try testing.expectEqualStrings(
+        "msg: the net run nr_2 is stopped; it takes no message",
+        stopped.text,
+    );
 }
 
 // no reference test: git grep -n -i 'request_id\|idempot' a0301b53d -- src/worker_host
