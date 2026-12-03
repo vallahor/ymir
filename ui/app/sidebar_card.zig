@@ -9,10 +9,12 @@ const workers = @import("worker_tabs.zig");
 const worker_activity = @import("worker_activity.zig");
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const Element = elements.Element;
+const div = elements.div;
 const ColorToken = ymui.command.ColorToken;
 const Rect = ymui.metrics.Rect;
 const TextRole = ymui.metrics.TextRole;
-const SourceLocation = std.lang.SourceLocation;
 const Piece = ymui.text_wrap.Piece;
 const Error = app_file.Error;
 
@@ -453,63 +455,20 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
         },
     });
     defer ymui.layer_end(ctx);
-    try space(ctx, @src(), pad);
-    _ = try ymui.column_begin(ctx, @src(), .{ .width = .{ .fixed = inner } });
-    try space(ctx, @src(), pad);
-    try line(ctx, @src(), view.kind, .{ .role = .small, .color = .muted, .center = true }, inner);
-    try line(ctx, @src(), view.title, .{
-        .role = .medium,
-        .color = .strong,
-        .center = true,
-    }, inner);
-    var fit_buffer: [LINE_BYTES_MAX]u8 = undefined;
-    if (view.identity.len > 0) {
-        var identity_buffer: [LINE_BYTES_MAX]u8 = undefined;
-        const identity = inline_text(&identity_buffer, view.identity);
-        const shown = fit(ctx, identity, inner, false, &fit_buffer);
-        try line(ctx, @src(), shown, .{ .role = .small, .color = .faint_text }, inner);
-    }
-    for (0..stats_lines.count) |si| {
-        try line_keyed(
-            ctx,
-            @src(),
-            stats_lines.slice(si),
-            .{ .role = .small, .color = .muted, .center = true },
-            inner,
-            si,
-        );
-    }
-    try line(ctx, @src(), view.metadata, .{
-        .role = .small,
-        .color = view.status_color,
-        .center = true,
-    }, inner);
-    try space(ctx, @src(), gap_run);
-    for (pieces.items[0..count], 0..) |piece, i| {
-        const more = i + 1 == count and count < pieces.items.len;
-        const text = fit(ctx, description[piece.start..piece.end], inner, more, &fit_buffer);
-        try line_keyed(ctx, @src(), text, .{ .role = .small, .color = .text }, inner, i);
-    }
-    if (prog_count > 0) {
-        try space(ctx, @src(), gap_run);
-        for (prog_pieces.items[0..prog_count], 0..) |piece, i| {
-            const more = i + 1 == prog_count and prog_count < prog_pieces.items.len;
-            const text = fit(ctx, view.progress[piece.start..piece.end], inner, more, &fit_buffer);
-            try line_keyed(ctx, @src(), text, .{ .role = .small, .color = .text }, inner, i);
-        }
-    }
-    try space(ctx, @src(), gap_run);
-    var body_buffer: [LINE_BYTES_MAX]u8 = undefined;
-    const body = fit(ctx, joined(&body_buffer, view.heading, view.body), inner, false, &fit_buffer);
-    try line(ctx, @src(), body, .{ .role = .small, .color = view.body_color }, inner);
-    try space(ctx, @src(), gap_reply);
-    try line(ctx, @src(), view.footer, .{
-        .role = .small,
-        .color = .faint_text,
-        .center = true,
-    }, inner);
-    ymui.column_end(ctx);
-    try space(ctx, @src(), pad);
+    var card: Card = .{
+        .view = view,
+        .inner = inner,
+        .pad = pad,
+        .gap_run = gap_run,
+        .gap_reply = gap_reply,
+        .stats = &stats_lines,
+        .description = description,
+        .pieces = pieces.items[0..count],
+        .more = count < pieces.items.len,
+        .progress = prog_pieces.items[0..prog_count],
+        .progress_more = prog_count < prog_pieces.items.len,
+    };
+    try elements.mount(ctx, Card, &card, Card.render);
 }
 
 fn trim_prefix(text: []const u8, prefix: []const u8) []const u8 {
@@ -517,45 +476,95 @@ fn trim_prefix(text: []const u8, prefix: []const u8) []const u8 {
     return text;
 }
 
-const Look = struct { role: TextRole, color: ColorToken, center: bool = false };
+/// The content of one card; the slices live until `mount` returns.
+const Card = struct {
+    view: View,
+    inner: f32,
+    pad: f32,
+    gap_run: f32,
+    gap_reply: f32,
+    stats: *const StatsLines,
+    description: []const u8,
+    pieces: []const Piece,
+    more: bool,
+    progress: []const Piece,
+    progress_more: bool,
 
-/// One line of the card: centered lines are cut with "…" like the others.
-fn line(ctx: *Context, src: SourceLocation, text: []const u8, look: Look, width: f32) Error!void {
-    try line_keyed(ctx, src, text, look, width, 0);
-}
+    fn render(card: *Card, window: *elements.Window, _: *elements.Cx(Card)) Element {
+        const ctx = window.context();
+        const view = &card.view;
+        const inner = card.inner;
+        const column = div().flex_col().w(.{ .fixed = inner })
+            .child(space(card.pad))
+            .child(line(ctx, view.kind, .small, .muted, true, inner))
+            .child(line(ctx, view.title, .medium, .strong, true, inner));
+        var fit_buffer: [LINE_BYTES_MAX]u8 = undefined;
+        if (view.identity.len > 0) {
+            var identity_buffer: [LINE_BYTES_MAX]u8 = undefined;
+            const identity = inline_text(&identity_buffer, view.identity);
+            const shown = fit(ctx, identity, inner, false, &fit_buffer);
+            _ = column.child(line(ctx, shown, .small, .faint_text, false, inner));
+        }
+        for (0..card.stats.count) |index| {
+            _ = column.child(line(ctx, card.stats.slice(index), .small, .muted, true, inner));
+        }
+        _ = column.child(line(ctx, view.metadata, .small, view.status_color, true, inner))
+            .child(space(card.gap_run));
+        wrapped(ctx, column, card.description, card.pieces, card.more, inner);
+        if (card.progress.len > 0) {
+            _ = column.child(space(card.gap_run));
+            wrapped(ctx, column, view.progress, card.progress, card.progress_more, inner);
+        }
+        var body_buffer: [LINE_BYTES_MAX]u8 = undefined;
+        const body_text = joined(&body_buffer, view.heading, view.body);
+        const body = fit(ctx, body_text, inner, false, &fit_buffer);
+        _ = column.child(space(card.gap_run))
+            .child(line(ctx, body, .small, view.body_color, false, inner))
+            .child(space(card.gap_reply))
+            .child(line(ctx, view.footer, .small, .faint_text, true, inner));
+        return div().child(space(card.pad)).child(column).child(space(card.pad));
+    }
+};
 
-fn line_keyed(
-    ctx: *Context,
-    src: SourceLocation,
-    text: []const u8,
-    look: Look,
+/// The wrapped lines of a block; the last one shown ends with "…" when lines follow it.
+fn wrapped(
+    ctx: *const Context,
+    column: Element,
+    bytes: []const u8,
+    pieces: []const Piece,
+    more: bool,
     width: f32,
-    key: usize,
-) Error!void {
+) void {
     var buffer: [LINE_BYTES_MAX]u8 = undefined;
-    const shown = if (look.center) fit_role(ctx, look.role, text, width, &buffer) else text;
-    _ = try ymui.box_begin(ctx, src, .{
-        .key = .{ .number = key },
-        .width = .{ .fixed = width },
-        .align_x = if (look.center) .center else .start,
-        .clip_x = true,
-    });
-    _ = try ymui.label(ctx, @src(), shown, .{
-        .role = look.role,
-        .color = look.color,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
+    for (pieces, 0..) |piece, index| {
+        const last = more and index + 1 == pieces.len;
+        const shown = fit(ctx, bytes[piece.start..piece.end], width, last, &buffer);
+        _ = column.child(line(ctx, shown, .small, .text, false, width));
+    }
 }
 
-/// An empty room `size` wide in a row, or high in a column.
-fn space(ctx: *Context, src: SourceLocation, size: f32) Error!void {
-    if (size <= 0) return;
-    _ = try ymui.box_begin(ctx, src, .{
-        .width = .{ .fixed = size },
-        .height = .{ .fixed = size },
-    });
-    ymui.box_end(ctx);
+/// One line of the card: centered lines are cut with "…" like the others. The text is copied
+/// into the window, so `bytes` may be a buffer of the caller.
+fn line(
+    ctx: *const Context,
+    bytes: []const u8,
+    role: TextRole,
+    color: ColorToken,
+    center: bool,
+    width: f32,
+) Element {
+    var buffer: [LINE_BYTES_MAX]u8 = undefined;
+    const shown = if (center) fit_role(ctx, role, bytes, width, &buffer) else bytes;
+    const box = div().w(.{ .fixed = width }).overflow_x_hidden();
+    if (center) _ = box.justify_center();
+    return box.child(elements.fmt_text("{s}", .{shown}).text_role(role).text_color(color)
+        .whitespace_nowrap());
+}
+
+/// An empty room `size` wide in a row, or high in a column; none for a size of 0.
+fn space(size: f32) Element {
+    if (size <= 0) return .none;
+    return div().w(.{ .fixed = size }).h(.{ .fixed = size });
 }
 
 /// "label: text" on one line, cut at the buffer.

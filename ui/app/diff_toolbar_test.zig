@@ -1,4 +1,5 @@
-//! The Diff toolbar of a worker pane: one row when it fits, two compact rows when it does not.
+//! The Diff toolbar: a worker pane wraps to two compact rows when one row does not fit; the main
+//! pane keeps one row that clips at its edge.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -120,21 +121,25 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
 
 const Pick = enum { all, changes };
 
-// no reference test: src/gui/app_panel_test.odin:14 checks only a worker pane (the compact rule
-// of src/gui/app_panel.odin:282); app_diff_test.odin and app_layout_test.odin have no toolbar.
-test "diff toolbar: a main pane at its minimum and middle widths keeps each control inside" {
+// Compact only when a.worker_id != "" (:282); src/vendor/clay/clay.h:2404-2409: a parent that
+// clips in an axis does not compress its children in that axis. Widths of
+// src/gui/app_diff_readonly_test.odin:81 and DIFF_MIN 360 (src/gui/app_layout.odin:22).
+// reference: src/gui/app_panel.odin:312 (the main pane's one row clips horizontally, :312-329)
+test "diff toolbar: a main pane keeps one clipped row at narrow widths" {
     for ([2]f32{ 1, 2 }) |scale| {
-        for ([3]f32{ 360, 540, 800 }) |width| {
-            for ([2]Pick{ .all, .changes }) |pick| {
-                for ([2]u32{ 0, 3 }) |tests| {
-                    try expect_main_pane(scale, width, pick, tests);
+        for ([2]Pick{ .all, .changes }) |pick| {
+            for ([2]u32{ 0, 3 }) |tests| {
+                const wide = try expect_main_pane(scale, 900, pick, tests, null);
+                for ([4]f32{ 320, 360, 540, 560 }) |width| {
+                    _ = try expect_main_pane(scale, width, pick, tests, wide);
                 }
             }
         }
     }
 }
 
-fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32) !void {
+/// Returns the head box's width; `wide`: that width in a pane where the row fits.
+fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32, wide: ?f32) !f32 {
     var screen: Screen = .{ .view = .{ .gpa = gpa } };
     defer screen.view.clear();
     const view = &screen.view;
@@ -159,65 +164,45 @@ fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32) !void {
     _ = try t.settle(ctx, &screen);
     errdefer std.debug.print("scale {d} width {d} {t} tests {d}\n", .{ scale, width, pick, tests });
 
-    // Each control: a box inside the pane, left of the next one on its row.
+    // One row: each control on the source's row, left of the next one.
+    try testing.expectEqual(null, ctx.find_tag("diff_toolbar_compact"));
+    try testing.expectEqual(null, ctx.find_tag("diff_toolbar_row2"));
     const source = try box_of(ctx, "source");
-    var last: Rect = .{};
+    var last = source;
     const keys = [_][]const u8{
-        "source", "base", "diff_counts", "refresh", "all",  "stacked",
-        "split",  "wrap", "ws",          "tests",   "tree", "panel_max",
+        "base", "diff_counts", "refresh", "all", "stacked", "split", "wrap", "ws", "tests", "tree",
     };
     for (keys) |key| {
         if (std.mem.eql(u8, key, "base") and pick != .changes) continue;
         if (std.mem.eql(u8, key, "tests") and tests == 0) continue;
         errdefer std.debug.print("key {s}\n", .{key});
         const r = try box_of(ctx, key);
-        try testing.expect(r.width > 0 and r.x >= 0 and r.x + r.width <= pane + 1);
-        if (last.height > 0 and last.y == r.y) try testing.expect(last.x + last.width <= r.x);
+        try testing.expectEqual(source.y + source.height / 2, r.y + r.height / 2);
+        try testing.expect(last.x + last.width <= r.x);
         last = r;
     }
-    // Nothing of the strip or the toolbar draws past the pane's right edge.
-    const tree = try box_of(ctx, "tree");
-    var labels: u32 = 0;
-    var lines = std.mem.splitScalar(u8, t.recorded(), '\n');
-    while (lines.next()) |line| {
-        const kind_end = std.mem.findScalar(u8, line, ' ') orelse continue;
-        const kind = line[0..kind_end];
-        const drawn = std.mem.eql(u8, kind, "text") or std.mem.eql(u8, kind, "rectangle") or
-            std.mem.eql(u8, kind, "border");
-        if (!drawn) continue;
-        const r = try parse_box(line[kind_end + 1 ..]);
-        if (r.y >= tree.y + tree.height) continue; // the file rows
-        errdefer std.debug.print("line {s}\n", .{line});
-        try testing.expect(r.x >= 0 and r.x + r.width <= pane + 1);
-        // The source label stays inside its picker.
-        if (r.y >= source.y and r.y < source.y + source.height and r.x >= source.x and
-            r.x < source.x + source.width and std.mem.find(u8, line, " role=ui ") != null)
-        {
-            labels += 1;
-            try testing.expect(r.x + r.width <= source.x + source.width);
-        }
-    }
-    try testing.expectEqual(1, labels);
-    // The source label ellipsizes where the row is short; a wide pane shows it whole.
-    const recorded = t.recorded();
+    // The row clips at the pane's edge; nothing shrinks to fit.
+    const row = try box_of(ctx, "diff_toolbar");
+    try testing.expectEqual(0, row.x);
+    try testing.expectEqual(pane, row.width);
+    const clip = try std.fmt.allocPrint(gpa, "scissor_start 0,{d} {d}x{d}\n", .{
+        row.y, row.width, row.height,
+    });
+    defer gpa.free(clip);
+    try testing.expect(std.mem.find(u8, t.recorded(), clip) != null);
     const whole = if (pick == .changes) "\"Changes\"" else "\"All recorded edits\"";
-    if (width == 800) try testing.expect(std.mem.find(u8, recorded, whole) != null);
-    // The test driver's text advances do not scale: only scale 1 runs short of room.
-    if (width == 360 and pick == .changes and scale == 1) {
-        try testing.expect(std.mem.find(u8, recorded, whole) == null);
-        try testing.expect(std.mem.find(u8, recorded, "\"Chang…\"") != null);
-    }
-    // At the minimum width the controls take clicks.
-    if (width != 360) return;
-    try t.click_tag(ctx, "tree");
-    _ = try t.settle(ctx, &screen);
-    try testing.expect(view.tree);
-    try t.click_tag(ctx, "split");
-    _ = try t.settle(ctx, &screen);
-    try testing.expect(view.split);
+    try testing.expect(std.mem.find(u8, t.recorded(), whole) != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Chang…\"") == null);
+    const head_width = if (pick == .changes) (try box_of(ctx, "head")).width else 0;
+    if (wide) |expected| try testing.expectEqual(expected, head_width);
+    // In the narrowest pane the trailing tree toggle falls past the clip.
+    if (width == 320 and pick == .changes) try testing.expect(last.x + last.width > pane);
+    if (width == 900) try testing.expect(last.x + last.width <= pane);
+    // The source picker keeps its click.
     try t.click_tag(ctx, "source");
     _ = try t.settle(ctx, &screen);
     try testing.expect(view.source_menu);
+    return head_width;
 }
 
 // reference: src/gui/app_panel.odin:312

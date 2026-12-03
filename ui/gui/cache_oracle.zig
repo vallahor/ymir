@@ -20,7 +20,7 @@ const Captures = [stages.len]?gui.png.Image;
 test {
     _ = @import("cache_retry_test.zig");
     _ = @import("cache_measure_app_test.zig");
-    _ = @import("measure_cache_test.zig");
+    _ = gui.measure_cache;
     _ = @import("cache_scroll_test.zig");
     _ = @import("cache_scroll_sequence_test.zig");
     _ = @import("cache_timeline_wheel_test.zig");

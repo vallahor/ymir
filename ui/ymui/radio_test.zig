@@ -6,6 +6,7 @@ const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
 const radio_file = @import("radio.zig");
+const RadioGroup = radio_file;
 const Id = @import("id.zig").Id;
 const Testing = @import("testing.zig").Testing;
 
@@ -23,11 +24,11 @@ const off: []const bool = &.{ false, true, false, false };
 const Screen = struct {
     selected: *u32,
     changes: *u32,
-    options: radio_file.RadioOptions,
+    group: RadioGroup,
 
     pub fn run(screen: Screen, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{});
-        if (try radio_file.radio_group(ctx, @src(), screen.selected, items, screen.options)) {
+        if (try screen.group.items(items).selected(screen.selected).show(ctx, @src())) {
             screen.changes.* += 1;
         }
         component.column_end(ctx);
@@ -39,7 +40,7 @@ const Probe = struct {
     t: Testing,
     selected: u32 = 0,
     changes: u32 = 0,
-    options: radio_file.RadioOptions = .{ .tag = "radio", .disabled_items = off },
+    group: RadioGroup = RadioGroup.new(.none).tag("radio").disabled_items(off),
 
     fn init(frame_metrics: Metrics) !Probe {
         return .{ .ctx = try Context.create(gpa, .{}), .t = .init(gpa, frame_metrics) };
@@ -54,7 +55,7 @@ const Probe = struct {
         const screen: Screen = .{
             .selected = &probe.selected,
             .changes = &probe.changes,
-            .options = probe.options,
+            .group = probe.group,
         };
         _ = try probe.t.settle(probe.ctx, screen);
     }
@@ -126,7 +127,7 @@ test "ymui radio: one tab stop for the group, and the ring after Tab only" {
 test "ymui radio: a disabled group takes no click, no key and no tab stop" {
     var probe: Probe = try .init(.cells(20, 6));
     defer probe.deinit();
-    probe.options.disabled = true;
+    probe.group = probe.group.disabled(true);
     try probe.settle();
     try probe.t.click_tag(probe.ctx, "radio.2");
     try probe.settle();
@@ -176,7 +177,7 @@ test "ymui radio: the geometry in pixels, vertical and horizontal" {
     // A 16 px row and a 2 px gap.
     try expectEqual(first.y + 18, second.y);
     try expectEqual(first.x, second.x);
-    probe.options.orientation = .horizontal;
+    probe.group = probe.group.orientation(.horizontal);
     try probe.settle();
     const left = probe.ctx.box_of(try probe.id_of("radio.0")).?;
     const right = probe.ctx.box_of(try probe.id_of("radio.1")).?;

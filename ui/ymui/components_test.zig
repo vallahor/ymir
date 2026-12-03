@@ -33,6 +33,9 @@ const ListItem = components.ListItem;
 const Popover = components.Popover;
 const Menu = components.Menu;
 const Tabs = components.Tabs;
+const DiffStat = components.DiffStat;
+const Picker = components.Picker;
+const ListRow = components.ListRow;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -744,6 +747,119 @@ test "components: exceeding SLOTS_MAX returns error.ElementsFull cleanly" {
     );
 }
 
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "components: per-Window slot buffer resets per frame and isolates two windows" {
+    const TwoView = struct {
+        label: []const u8,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().child(Label.styled(v.label, .{}));
+        }
+    };
+    const ctx_a = try Context.create(gpa, .{});
+    defer ctx_a.destroy(gpa);
+    const ctx_b = try Context.create(gpa, .{});
+    defer ctx_b.destroy(gpa);
+    var t_a: Testing = .init(gpa, PIXELS);
+    defer t_a.deinit();
+    var t_b: Testing = .init(gpa, PIXELS);
+    defer t_b.deinit();
+    var va: TwoView = .{ .label = "alpha" };
+    var vb: TwoView = .{ .label = "beta" };
+    _ = try t_a.settle(ctx_a, elements.Root(TwoView){ .view = &va });
+    _ = try t_b.settle(ctx_b, elements.Root(TwoView){ .view = &vb });
+    try std.testing.expect(ctx_a.window.slot_bytes.items.len > 0);
+    try std.testing.expect(ctx_b.window.slot_bytes.items.len > 0);
+    try std.testing.expect(std.mem.find(u8, t_a.recorded(), "\"alpha\"") != null);
+    try std.testing.expect(std.mem.find(u8, t_b.recorded(), "\"beta\"") != null);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "components: MeasuredList virtualizes 1000 variable-height rows and scrolls O(visible)" {
+    const Feed = struct {
+        count: u32 = 1000,
+        built_rows: u32 = 0,
+        measured_rows: u32 = 0,
+        state: components.MeasuredList.State = .{},
+
+        pub const Cx = elements.Cx(@This());
+
+        fn row_key(_: *const @This(), index: u32) u64 {
+            return index;
+        }
+
+        fn measure_row(f: *const @This(), _: *Context, index: u32, _: f32) f32 {
+            _ = f;
+            return switch (index % 3) {
+                0 => 20,
+                1 => 30,
+                else => 40,
+            };
+        }
+
+        fn build_row(f: *@This(), index: u32, height: f32) Element {
+            f.built_rows += 1;
+            const label = elements.fmt_text("row-{d}", .{index});
+            return div().w_full().h(.{ .fixed = height }).child(label);
+        }
+
+        pub fn render(f: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().size_full().child(
+                components.MeasuredList.new(
+                    @This(),
+                    "feed",
+                    &f.state,
+                    f.count,
+                    f,
+                    row_key,
+                    measure_row,
+                    build_row,
+                    .{ .height = 200 },
+                ).tag("feed"),
+            );
+        }
+    };
+
+    // Small elements_max (128) proves 1000 rows are truly virtualized and never hit ElementsFull.
+    const ctx = try Context.create(gpa, .{ .elements_max = 128 });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var feed: Feed = .{};
+    const root: elements.Root(Feed) = .{ .view = &feed };
+
+    // Empty list works cleanly.
+    feed.count = 0;
+    _ = try t.settle(ctx, root);
+    try std.testing.expectEqual(@as(u32, 0), feed.built_rows);
+
+    // 1000 variable-height rows: only ~10 visible in 300 px viewport.
+    feed.count = 1000;
+    feed.built_rows = 0;
+    _ = try t.settle(ctx, root);
+    try std.testing.expect(feed.built_rows > 0 and feed.built_rows <= 15);
+    try std.testing.expectEqual(@as(u32, 0), feed.state.last_first);
+    try std.testing.expect(feed.state.last_end <= 15);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"row-0\"") != null);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"row-500\"") == null);
+
+    // Wheel down scrolls visible range forward.
+    const box = ctx.box_of(ctx.find_tag("feed").?).?;
+    feed.built_rows = 0;
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 10 } } });
+    _ = try t.settle(ctx, root);
+    try std.testing.expect(feed.state.last_first > 0);
+    try std.testing.expect(feed.built_rows > 0 and feed.built_rows <= 15);
+
+    // Wheel far down clamps to end so row-999 is visible.
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 5000 } } });
+    _ = try t.settle(ctx, root);
+    try std.testing.expectEqual(@as(u32, 1000), feed.state.last_end);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"row-999\"") != null);
+}
+
 // no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit IconButton or ListItem builder.
 test "components: IconButton loading is inert and ListItem matches component.list_item" {
     const OldList = struct {
@@ -806,6 +922,159 @@ test "components: IconButton loading is inert and ListItem matches component.lis
     try load_t.click_tag(load_ctx, "spin");
     _ = try load_t.settle(load_ctx, load_root);
     try expect_equal(@as(u32, 0), load_view.clicks);
+}
+
+// The count text of the reference's diff rows: src/gui/app_panel.odin (compact_count).
+// no reference test: git grep -n "compact_count" a0301b53d -- src/gui/ has no test of it.
+test "components: DiffStat compacts counts and hides a zero side" {
+    var buffer: [DiffStat.COUNT_BYTES_MAX]u8 = undefined;
+    try std.testing.expectEqualStrings("999", DiffStat.compact_count(&buffer, 999));
+    try std.testing.expectEqualStrings("1k", DiffStat.compact_count(&buffer, 1000));
+    try std.testing.expectEqualStrings("1.2k", DiffStat.compact_count(&buffer, 1234));
+    try std.testing.expectEqualStrings("12k", DiffStat.compact_count(&buffer, 12345));
+    try std.testing.expectEqualStrings("3.4m", DiffStat.compact_count(&buffer, 3_400_000));
+    try std.testing.expectEqualStrings("+1.2k", DiffStat.signed(&buffer, '+', 1234));
+
+    const Stats = struct {
+        add: u64,
+        del: u64,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_row().child(DiffStat.new(v.add, v.del, 4));
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Stats = .{ .add = 12, .del = 3 };
+    const root: elements.Root(Stats) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=success \"+12\""));
+    try expect(has(&t, "color=danger \"-3\""));
+    view = .{ .add = 0, .del = 5 };
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(!has(&t, "\"+0\""));
+    try expect(has(&t, "color=danger \"-5\""));
+    view = .{ .add = 0, .del = 0 };
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(!has(&t, "role=mono"));
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit IconButton row builder.
+test "components: IconButton.fixed takes its side; row has no fill at rest and lights on hover" {
+    const Row = struct {
+        selected: bool = false,
+        clicks: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_row().p(.md).gap(.md)
+                .child(IconButton.fixed("tool", .refresh, 20).tag("tool"))
+                .child(IconButton.row("copy", .copy, 18).tag("copy").selected(v.selected)
+                .on_click(cx.listener(@This().hit)));
+        }
+        fn hit(v: *@This(), _: *Cx) void {
+            v.clicks += 1;
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Row = .{};
+    const root: elements.Root(Row) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const tool = ctx.box_of(ctx.find_tag("tool").?).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 20), tool.width, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), tool.height, 0.01);
+    try expect(!has(&t, "tag=copy"));
+    try expect(has(&t, "color=faint \"⧉\" icon=copy"));
+    try t.push(.{ .motion = .{ .position = try Testing.center_of(ctx, "copy") } });
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=hover radius=chip tag=copy"));
+    try expect(has(&t, "color=text \"⧉\" icon=copy"));
+    try t.click_tag(ctx, "copy");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.clicks);
+    view.selected = true;
+    try t.push(.{ .motion = .{ .position = .{ .x = 470, .y = 230 } } });
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=success \"⧉\" icon=copy"));
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit picker builder.
+test "components: Picker shows its label and a faint chevron and fires on click" {
+    const Pick = struct {
+        opened: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().p(.md).child(Picker.new("base").tag("base").label("main")
+                .text_role(.small).h(.{ .fixed = 22 }).on_click(cx.listener(@This().open)));
+        }
+        fn open(v: *@This(), _: *Cx) void {
+            v.opened += 1;
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Pick = .{};
+    const root: elements.Root(Pick) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "role=small"));
+    try expect(has(&t, "\"main\""));
+    try expect(has(&t, "color=faint \"▾\" icon=chevron_down"));
+    const box = ctx.box_of(ctx.find_tag("base").?).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 22), box.height, 0.01);
+    try t.click_tag(ctx, "base");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.opened);
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit list row builder.
+test "components: ListRow draws a hover bar and leaves a child's click to the child" {
+    const Rows = struct {
+        rows: u32 = 0,
+        copies: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().w_full().child(ListRow.new().id("row").tag("row").flex_row()
+                .w(.grow).h(.{ .fixed = 24 }).px(.md).items_center()
+                .child(elements.text("a.zig"))
+                .child(IconButton.row("copy", .copy, 18).tag("copy")
+                    .on_click(cx.listener(@This().copy)))
+                .on_click(cx.listener(@This().pick)));
+        }
+        fn pick(v: *@This(), _: *Cx) void {
+            v.rows += 1;
+        }
+        fn copy(v: *@This(), _: *Cx) void {
+            v.copies += 1;
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Rows = .{};
+    const root: elements.Root(Rows) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const bar = "rectangle 0,0 3x24 color=text";
+    try expect(!has(&t, bar));
+    try t.push(.{ .motion = .{ .position = .{ .x = 40, .y = 12 } } });
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, bar));
+    try t.click_tag(ctx, "copy");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.copies);
+    try expect_equal(@as(u32, 0), view.rows);
+    try t.click_tag(ctx, "row");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.rows);
 }
 
 // no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit components gallery page.

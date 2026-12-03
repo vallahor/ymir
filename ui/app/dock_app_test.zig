@@ -433,6 +433,46 @@ test "dock split: dragging a vertical dock divider changes the split ratio and s
 }
 
 // no reference test: git grep -n -i "dock_split" a0301b53d -- src/gui in
+// /Users/vallahor/projects/odin/ymir shows no dock split tree (fixed right panel only); the user
+// asked for the window layout to stay over a restart (lane WX, 2026-12-03).
+test "dock layouts: a split and its divider come back after a restart through the state file" {
+    const state_file = @import("state.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ratio: f32 = 0;
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.app.dock.split(.views, f.app.dock.find(.chat).leaf, .bottom);
+        _ = try f.t.settle(f.ctx, &f.app);
+        const chat_rect = f.app.dock_placed.rects[@backingInt(f.app.dock.find(.chat).leaf)];
+        const start: ui.event.Point = .{
+            .x = chat_rect.x + chat_rect.width / 2,
+            .y = chat_rect.y + chat_rect.height + 1,
+        };
+        try drag(&f.t, f.ctx, &f.app, start, .{ .x = start.x, .y = start.y + 100 });
+        ratio = (try parent_split(&f.app, .views)).ratio;
+        try std.testing.expect(ratio > 0.55);
+        try state_file.save(gpa, io, tmp.dir, ".", &f.app.ui_state);
+    }
+    // A new app reads the state file at start, as after a quit.
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.ui_state.deinit(gpa);
+    app.ui_state = try state_file.load(gpa, io, tmp.dir, ".", .{});
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const joint = try parent_split(&app, .views);
+    try std.testing.expectEqual(.vertical, joint.axis);
+    try std.testing.expectEqual(ratio, joint.ratio);
+}
+
+// no reference test: git grep -n -i "dock_split" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows no dock split tree (fixed right panel only).
 test "dock split: dragging a horizontal dock divider in a floating window changes its ratio" {
     var f: Fixture = undefined;

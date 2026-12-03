@@ -104,6 +104,8 @@ pub const BoxOptions = struct {
     reserve_border: bool = true,
     radius: metrics.Radius = .none,
     square_bottom: bool = false,
+    /// Paint this color in place of `fill`; `fill` keeps the semantic role.
+    fill_override: ?command.Rgba = null,
     snap_fill_origin: bool = false,
     join: command.BottomJoin = .none,
     composer_hill: ?command.ComposerHill = null,
@@ -275,7 +277,7 @@ fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba
         .label = try ctx.add_text(options.accessible_label),
         .states = options.states,
         .color = options.fill,
-        .fill_override = fill,
+        .fill_override = fill orelse options.fill_override,
         .border_color = options.border_color,
         .border_override = options.border_override,
         .border_dash = options.border_dash,
