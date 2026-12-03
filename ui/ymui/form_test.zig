@@ -20,14 +20,12 @@ const Screen = struct {
     submits: u32 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        var form = try Form.form_begin(ctx, @src(), .{
-            .tag = "form",
-            .label_width = if (screen.stacked) null else 8 * ctx.metrics.line,
-            .disabled = screen.disabled,
-        });
+        var form = try Form.new(.none).tag("form")
+            .label_width(if (screen.stacked) null else 8 * ctx.metrics.line)
+            .disabled(screen.disabled).begin(ctx, @src());
         try draw_field(ctx, &form, &screen.first, "First", "first", screen.invalid_first);
         try draw_field(ctx, &form, &screen.last, "Last", "last", screen.invalid_last);
-        if (try form.form_end(ctx, @src(), .{ .tag = "submit" })) screen.submits += 1;
+        if (try form.end(ctx, @src(), .{ .tag = "submit" })) screen.submits += 1;
     }
 };
 
@@ -47,6 +45,19 @@ fn draw_field(
         .disabled = field.disabled,
     });
     form.field_end(ctx, @src(), .{ .id = result.id, .submitted = result.submitted });
+}
+
+// no reference test: `git grep -n "Form.new" a0301b53d -- src` finds no chained builder.
+test "ymui form: each builder returns a changed copy" {
+    const base = Form.new(.none).tag("form");
+    const wide = base.label_width(40).disabled(true).tab_index(2);
+    try std.testing.expectEqual(null, base.look.label_width);
+    try std.testing.expect(!base.look.disabled);
+    try std.testing.expectEqual(0, base.look.tab_index);
+    try std.testing.expectEqual(40, wide.look.label_width.?);
+    try std.testing.expect(wide.look.disabled);
+    try std.testing.expectEqual(2, wide.look.tab_index);
+    try std.testing.expectEqualStrings("form", wide.look.tag);
 }
 
 test "ymui form: aligns fields and submits from a field or the submit row" {

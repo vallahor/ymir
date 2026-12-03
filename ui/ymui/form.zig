@@ -1,4 +1,8 @@
-//! A layout and submit scope for fields. Keep this value for one frame only.
+//! A layout and submit scope for fields. Keep this value for one frame only:
+//!
+//! `var form = try Form.new(key).label_width(w).begin(ctx, @src());`, then
+//! `form.field_begin(ctx, @src(), field)` and `form.field_end(...)` per control, then
+//! `form.end(ctx, @src(), .{})`, true on a valid submit.
 
 const Form = @This();
 const std = @import("std");
@@ -13,10 +17,10 @@ const Context = context.Context;
 const Error = context.Error;
 const SourceLocation = std.lang.SourceLocation;
 
-id: ids.Id,
-label_width: ?f32,
-disabled: bool,
-tab_index: u16,
+key: ids.Key = .none,
+look: Look = .{},
+/// Set by `begin`.
+id: ids.Id = .none,
 active: ?Active = null,
 first_invalid: ids.Id = .none,
 enter: bool = false,
@@ -28,8 +32,7 @@ const Active = struct {
     disabled: bool,
 };
 
-pub const Options = struct {
-    key: ids.Key = .none,
+const Look = struct {
     tag: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
@@ -53,24 +56,58 @@ pub const Submit = struct {
     disabled: bool = false,
 };
 
-pub fn form_begin(ctx: *Context, src: SourceLocation, options: Options) Error!Form {
-    if (options.label_width) |width| {
-        std.debug.assert(std.math.isFinite(width) and width > 0);
+pub fn new(key: ids.Key) Form {
+    return .{ .key = key };
+}
+
+pub fn tag(form: Form, name: []const u8) Form {
+    var next = form;
+    next.look.tag = name;
+    return next;
+}
+
+/// Disables every field and the submit button.
+pub fn disabled(form: Form, flag: bool) Form {
+    var next = form;
+    next.look.disabled = flag;
+    return next;
+}
+
+pub fn tab_index(form: Form, index: u16) Form {
+    var next = form;
+    next.look.tab_index = index;
+    return next;
+}
+
+pub fn width(form: Form, sizing: element.Sizing) Form {
+    var next = form;
+    next.look.width = sizing;
+    return next;
+}
+
+/// A leading column of this width for the labels and notes; null stacks them.
+pub fn label_width(form: Form, column: ?f32) Form {
+    var next = form;
+    next.look.label_width = column;
+    return next;
+}
+
+/// Open the form. Keep the result for this frame and close it with `end`.
+pub fn begin(form: Form, ctx: *Context, src: SourceLocation) Error!Form {
+    std.debug.assert(form.id == .none);
+    if (form.look.label_width) |column| {
+        std.debug.assert(std.math.isFinite(column) and column > 0);
     }
-    const id = try element.box_begin(ctx, src, .{
-        .key = options.key,
-        .tag = options.tag,
+    var opened = form;
+    opened.id = try element.box_begin(ctx, src, .{
+        .key = form.key,
+        .tag = form.look.tag,
         .semantic = .group,
         .direction = .column,
-        .width = options.width,
+        .width = form.look.width,
         .gap = .md,
     });
-    return .{
-        .id = id,
-        .label_width = options.label_width,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-    };
+    return opened;
 }
 
 /// Open a row for one control. Pass the returned flags to its options.
@@ -81,10 +118,10 @@ pub fn field_begin(
     field: Field,
 ) Error!Row {
     std.debug.assert(form.active == null);
-    const item = field.disabled(field.look.disabled or form.disabled);
+    const item = field.disabled(field.look.disabled or form.look.disabled);
     const label = try ctx.add_text(item.look.label);
-    const invalid = if (form.label_width) |width|
-        try horizontal(ctx, src, item, width)
+    const invalid = if (form.look.label_width) |column|
+        try horizontal(ctx, src, item, column)
     else
         (try item.begin(ctx, src)).invalid;
     std.debug.assert(ctx.data.items.len <= ctx.options.elements_max);
@@ -101,7 +138,7 @@ fn horizontal(
     ctx: *Context,
     src: SourceLocation,
     item: Field,
-    label_width: f32,
+    column: f32,
 ) Error!bool {
     _ = try element.box_begin(ctx, src, .{
         .key = item.key,
@@ -111,7 +148,7 @@ fn horizontal(
         .semantic = .group,
     });
     errdefer ctx.close();
-    _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = label_width } });
+    _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = column } });
     defer ctx.close();
     var label = item.tag("");
     label.key = .none;
@@ -125,7 +162,7 @@ pub fn field_end(form: *Form, ctx: *Context, src: SourceLocation, control: Contr
     std.debug.assert(control.id != .none);
     const active = form.active.?;
     form.active = null;
-    if (form.label_width == null) Field.end(ctx) else ctx.close();
+    if (form.look.label_width == null) Field.end(ctx) else ctx.close();
     std.debug.assert(ctx.data.items.len <= ctx.options.elements_max);
     for (ctx.data.items[active.control_start..]) |*data| {
         if (data.id != control.id) continue;
@@ -153,24 +190,24 @@ fn take_enter(ctx: *Context, src: SourceLocation, control: ids.Id) bool {
 }
 
 /// Draw and close the submit row. An invalid submit moves focus instead of returning true.
-pub fn form_end(form: *const Form, ctx: *Context, src: SourceLocation, submit: Submit) Error!bool {
+pub fn end(form: *const Form, ctx: *Context, src: SourceLocation, submit: Submit) Error!bool {
     std.debug.assert(form.active == null);
     std.debug.assert(ctx.scope.items[ctx.scope.items.len - 1] == form.id);
     defer ctx.close();
     _ = try element.box_begin(ctx, src, .{ .width = .grow, .gap = .md });
     defer ctx.close();
-    if (form.label_width) |width| {
-        _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = width } });
+    if (form.look.label_width) |column| {
+        _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = column } });
         ctx.close();
     }
-    const disabled = submit.disabled or form.disabled;
+    const off = submit.disabled or form.look.disabled;
     const clicked = try buttons.button(ctx, @src(), submit.label, .{
         .tag = submit.tag,
         .variant = .primary,
-        .disabled = disabled,
-        .tab_index = form.tab_index,
+        .disabled = off,
+        .tab_index = form.look.tab_index,
     });
-    if (disabled or !(clicked or form.enter)) return false;
+    if (off or !(clicked or form.enter)) return false;
     if (form.first_invalid == .none) return true;
     ctx.focus_from_keyboard(form.first_invalid, src);
     return false;
