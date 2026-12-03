@@ -843,8 +843,11 @@ pub const App = struct {
         }
         view.order.clearRetainingCapacity();
         if (current_owner) {
+            // Main comes back when the shown worker tab closes (src/gui/app_workers.odin:835-847).
+            const left = app.diff_view_id();
             app.workers.open_count = 0;
             app.workers.active = null;
+            app.switch_diff_view(left);
             app.order_pending = false;
             if (app.intent == .worker_read) app.intent = .none;
         }
@@ -1073,7 +1076,9 @@ pub const App = struct {
             };
             list.close_tab(app.worker_tab_id(index));
         }
+        const left = app.diff_view_id();
         app.workers.close(index);
+        app.switch_diff_view(left);
     }
 
     pub fn session_count(app: *const App) u32 {

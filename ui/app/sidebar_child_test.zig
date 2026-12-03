@@ -515,6 +515,8 @@ test "dismiss workers: the menu hides only this owner's rows and tabs, not its r
     try T.expect(s.shown("worker_tab_1"));
     try T.expect(s.shown("worker_bar_title"));
     try T.expectEqual(.worker_read, s.app.take_intent());
+    // The view changed: its own diff loads (src/gui/app_worker_git.odin:89-96, worker_git_ensure).
+    try T.expectEqual(.load_diff, s.app.take_intent());
     const revision = s.app.timeline.revision;
 
     try s.open_menu("session_0");
@@ -545,7 +547,10 @@ test "dismiss workers: the menu hides only this owner's rows and tabs, not its r
     try T.expectEqual(2, s.app.worker_count());
     try T.expectEqual(.running, s.app.workers.states[0]);
     try T.expectEqual(.done, s.app.workers.states[1]);
-    // The menu must not send an interrupt, a worker cancel, or any other command.
+    // The menu must not send an interrupt, a worker cancel, or any other command. Main is
+    // on screen again: its own diff loads (src/gui/app_panel_keep.odin:141-160, then
+    // src/gui/app_worker_git.odin:75-96).
+    try T.expectEqual(.load_diff, s.app.take_intent());
     try T.expectEqual(.none, s.app.take_intent());
     try s.open_menu("session_0");
     try T.expect(!s.shown("session_dismiss_workers"));
@@ -564,6 +569,8 @@ test "dismiss workers: a background owner loses its parked tabs without changing
     try s.load_workers(&.{RUNNING});
     try s.click("child_0_0");
     try T.expectEqual(.worker_read, s.app.take_intent());
+    // The view changed: its own diff loads (src/gui/app_worker_git.odin:89-96, worker_git_ensure).
+    try T.expectEqual(.load_diff, s.app.take_intent());
     try s.dismiss("session_1");
     try T.expect(!s.shown("child_1_0"));
     try T.expect(s.shown("child_0_0"));
@@ -794,6 +801,8 @@ test "worker tabs: the running roster adds no tab and keeps the selected tab's f
     try s.click("child_0_1");
     try T.expectEqualStrings("review", s.app.worker_tab_id(s.app.active_worker_tab().?));
     try T.expectEqual(.worker_read, s.app.take_intent());
+    // The view changed: its own diff loads (src/gui/app_worker_git.odin:89-96, worker_git_ensure).
+    try T.expectEqual(.load_diff, s.app.take_intent());
     try s.worker_update("{\"session\":\"second\",\"state\":\"running\"}");
     try T.expectEqual(1, s.app.worker_tab_count());
     try T.expectEqualStrings("review", s.app.worker_tab_id(s.app.active_worker_tab().?));
