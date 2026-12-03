@@ -4740,7 +4740,11 @@ fn provider_usage(
     const provider = if (std.mem.findScalar(u8, prefix, '/')) |slash| blk: {
         if (slash + 1 == model.len) break :blk "";
         break :blk model[0..slash];
-    } else "";
+    } else if (model.len == 0 and runner.backend == .@"claude-code")
+        // As in shown_model: with no model yet Claude runs its default on Claude Code's login.
+        claude_module.PROVIDER
+    else
+        "";
     const view = runner.usage_cache.pull(reader, .{
         .project_root = runner.root,
         .session = runner.session_id,

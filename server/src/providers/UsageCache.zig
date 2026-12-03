@@ -5,10 +5,17 @@ const Clock = @import("../clock.zig").Clock;
 const Snapshot = @import("UsageSnapshot.zig");
 
 pub const PROVIDER_BYTES_MAX = 64;
-pub const TTL_MS = 30_000;
+/// A read every 30 minutes; none while the last good or refused read is younger. The Claude
+/// endpoint answers 429 to bursts (reference: src/gui/app_usage.odin:22-29).
+pub const TTL_MS = 30 * 60_000;
 pub const READ_TIMEOUT_MS = 2_000;
-pub const BACKOFF_MS_MIN = 1_000;
-pub const BACKOFF_MS_MAX = 300_000;
+/// After a 429, a 5xx or no answer: no read for the server's Retry-After, else for the
+/// backoff, doubling per failure in a row; each hold is cut to HOLD_MS_MIN..RETRY_MS_MAX
+/// (reference: src/gui/app_usage.odin:30-33, 252-256).
+pub const BACKOFF_MS_MIN = 60_000;
+pub const BACKOFF_MS_MAX = 600_000;
+pub const HOLD_MS_MIN = 10_000;
+pub const RETRY_MS_MAX = 3_600_000;
 
 pub const ProviderId = enum(u32) { _ };
 pub const CredentialGeneration = enum(u64) { _ };
@@ -75,6 +82,8 @@ const Entry = struct {
     key: Key,
     last_good: ?Snapshot = null,
     fresh_until_ns: u64 = 0,
+    /// No read before this: the next timed read, or the end of a hold.
+    due_at_ns: u64 = 0,
     retry_at_ns: u64 = 0,
     backoff_ms: u32 = BACKOFF_MS_MIN,
     flight: ?Flight = null,
@@ -100,7 +109,7 @@ fn select(cache: *UsageCache, key: ?Key) void {
 
 fn begin(cache: *UsageCache, now_ns: u64) ?Flight {
     const entry = if (cache.entry) |*entry| entry else return null;
-    if (entry.flight != null or now_ns < entry.retry_at_ns or now_ns < entry.fresh_until_ns)
+    if (entry.flight != null or now_ns < entry.retry_at_ns or now_ns < entry.due_at_ns)
         return null;
     cache.serial += 1;
     const flight: Flight = .{
@@ -122,6 +131,7 @@ fn finish(cache: *UsageCache, flight: Flight, now_ns: u64, result: Outcome) void
         .ready => |snapshot| {
             entry.last_good = snapshot;
             entry.fresh_until_ns = after_ms(now_ns, TTL_MS);
+            entry.due_at_ns = entry.fresh_until_ns;
             entry.retry_at_ns = 0;
             entry.backoff_ms = BACKOFF_MS_MIN;
             entry.failure = .none;
@@ -129,12 +139,25 @@ fn finish(cache: *UsageCache, flight: Flight, now_ns: u64, result: Outcome) void
         },
         .failed => |failed| {
             entry.status = failed.status;
-            entry.failure = if (failed.retry_after_ms > 0 or failed.status == 429)
+            entry.failure = if (failed.retry_after_ms > 0 or failed.status == 429 or
+                failed.status >= 500)
                 .limited
             else if (failed.status != 0) .refused else .no_answer;
-            const delay_ms = @min(BACKOFF_MS_MAX, @max(entry.backoff_ms, failed.retry_after_ms));
-            entry.retry_at_ns = after_ms(now_ns, delay_ms);
-            entry.backoff_ms = @min(BACKOFF_MS_MAX, entry.backoff_ms * 2);
+            switch (entry.failure) {
+                .limited, .no_answer => {
+                    const wait_ms = if (failed.retry_after_ms > 0)
+                        failed.retry_after_ms
+                    else
+                        entry.backoff_ms;
+                    const hold_ms = std.math.clamp(wait_ms, HOLD_MS_MIN, RETRY_MS_MAX);
+                    entry.retry_at_ns = after_ms(now_ns, hold_ms);
+                    entry.due_at_ns = entry.retry_at_ns;
+                    entry.backoff_ms = @min(BACKOFF_MS_MAX, entry.backoff_ms * 2);
+                },
+                // A refused read holds nothing; the next timed read comes as after a good one.
+                .refused => entry.due_at_ns = after_ms(now_ns, TTL_MS),
+                .none => unreachable,
+            }
         },
         .canceled => unreachable,
     }
@@ -147,7 +170,7 @@ fn after_ms(now_ns: u64, delay_ms: u32) u64 {
 fn view(cache: *const UsageCache, now_ns: u64) View {
     const entry = if (cache.entry) |*entry| entry else return .{};
     const held_ns = if (now_ns < entry.retry_at_ns) entry.retry_at_ns - now_ns else 0;
-    const retry_in_ms = std.math.cast(u32, held_ns / std.time.ns_per_ms) orelse BACKOFF_MS_MAX;
+    const retry_in_ms = std.math.cast(u32, held_ns / std.time.ns_per_ms) orelse RETRY_MS_MAX;
     const snapshot = entry.last_good orelse return .{
         .authorized = true,
         .failure = entry.failure,
@@ -279,7 +302,7 @@ test "provider usage: TTL uses monotonic time; stale data survives bounded retry
     try testing.expectEqual(0, stale.snapshot.?.rows[0].data.balance.amount);
     try testing.expectEqual(2, fake.calls);
     fake.result = FakeReader.good;
-    fake.clock.advance_ns((BACKOFF_MS_MAX - 1) * std.time.ns_per_ms);
+    fake.clock.advance_ns((RETRY_MS_MAX - 1) * std.time.ns_per_ms);
     try testing.expectEqual(State.stale, fake.pull_fake(&cache).state);
     try testing.expectEqual(2, fake.calls);
     fake.clock.advance_ns(std.time.ns_per_ms);
@@ -357,6 +380,72 @@ test "provider usage: isolate provider, credential and plugin generations" {
     try testing.expectEqual(8, fake.calls);
 }
 
+// reference: src/gui/app_usage.odin:28-29 (a timed read every 30 min, none while the last
+// read is younger) and src/gui/app_usage_test.odin:230-240 (test_usage_poll_ok); a refused read
+// (HTTP 401) holds nothing and the next timed read comes 30 min later (app_usage.odin:182).
+test "provider usage: one read per 30 minutes, also after a refused read" {
+    try testing.expectEqual(30 * 60_000, TTL_MS);
+    var cache: UsageCache = .empty;
+    var fake: FakeReader = .{};
+    try testing.expectEqual(State.fresh, fake.pull_fake(&cache).state);
+    fake.clock.advance_ns(60_000 * std.time.ns_per_ms);
+    try testing.expectEqual(State.fresh, fake.pull_fake(&cache).state);
+    try testing.expectEqual(1, fake.calls);
+    fake.clock.advance_ns((@as(u64, TTL_MS) -| 60_001) * std.time.ns_per_ms);
+    _ = fake.pull_fake(&cache);
+    try testing.expectEqual(1, fake.calls);
+    fake.clock.advance_ns(std.time.ns_per_ms);
+    fake.result = .{ .refused = 401 };
+    const refused = fake.pull_fake(&cache);
+    try testing.expectEqual(2, fake.calls);
+    try testing.expectEqual(Failure.refused, refused.failure);
+    try testing.expectEqual(0, refused.retry_in_ms);
+    fake.result = FakeReader.good;
+    fake.clock.advance_ns((TTL_MS - 1) * std.time.ns_per_ms);
+    try testing.expectEqual(State.stale, fake.pull_fake(&cache).state);
+    try testing.expectEqual(2, fake.calls);
+    fake.clock.advance_ns(std.time.ns_per_ms);
+    try testing.expectEqual(State.fresh, fake.pull_fake(&cache).state);
+    try testing.expectEqual(3, fake.calls);
+}
+
+// reference: src/gui/app_usage.odin:245-257 (a 429 waits its Retry-After, cut to 10 s..1 h;
+// without one 60 s, doubling per failure in a row up to 10 min) and :258-260 (the last good
+// windows stay, stale, while the reads are held).
+test "provider usage: a 429 waits its retry-after and keeps the last reading" {
+    var cache: UsageCache = .empty;
+    var fake: FakeReader = .{};
+    _ = fake.pull_fake(&cache);
+    fake.clock.advance_ns(TTL_MS * std.time.ns_per_ms);
+    fake.result = .{ .retry_after_ms = 120_000 };
+    const limited = fake.pull_fake(&cache);
+    try testing.expectEqual(State.stale, limited.state);
+    try testing.expectEqual(1000, limited.snapshot.?.updated_at_ms);
+    try testing.expectEqual(Failure.limited, limited.failure);
+    try testing.expectEqual(120_000, limited.retry_in_ms);
+    fake.clock.advance_ns(119_999 * std.time.ns_per_ms);
+    const held = fake.pull_fake(&cache);
+    try testing.expectEqual(1000, held.snapshot.?.updated_at_ms);
+    try testing.expectEqual(2, fake.calls);
+    fake.clock.advance_ns(std.time.ns_per_ms);
+    fake.result = .{ .retry_after_ms = 0 };
+    try testing.expectEqual(120_000, fake.pull_fake(&cache).retry_in_ms);
+    try testing.expectEqual(3, fake.calls);
+    fake.clock.advance_ns(120_000 * std.time.ns_per_ms);
+    fake.result = .{ .retry_after_ms = 5_000 };
+    try testing.expectEqual(10_000, fake.pull_fake(&cache).retry_in_ms);
+    fake.clock.advance_ns(10_000 * std.time.ns_per_ms);
+    fake.result = .{ .retry_after_ms = 7_200_000 };
+    try testing.expectEqual(3_600_000, fake.pull_fake(&cache).retry_in_ms);
+    fake.clock.advance_ns(3_600_000 * std.time.ns_per_ms);
+    fake.result = .{ .refused = 503 };
+    const down = fake.pull_fake(&cache);
+    try testing.expectEqual(Failure.limited, down.failure);
+    try testing.expectEqual(BACKOFF_MS_MAX, down.retry_in_ms);
+    try testing.expectEqual(1000, down.snapshot.?.updated_at_ms);
+    try testing.expectEqual(6, fake.calls);
+}
+
 test "provider usage: a failed read says why, and how long its hold lasts" {
     // reference: src/gui/app_usage.odin:245-257 (a 429 or 5xx holds the reads; no answer is a
     // failure) and 514-524 (the popover's note gives the hold's time left).
@@ -366,19 +455,19 @@ test "provider usage: a failed read says why, and how long its hold lasts" {
     try testing.expectEqual(Failure.none, good.failure);
     try testing.expectEqual(0, good.retry_in_ms);
     fake.clock.advance_ns(TTL_MS * std.time.ns_per_ms);
-    fake.result = .{ .retry_after_ms = 5_000 };
+    fake.result = .{ .retry_after_ms = 20_000 };
     const limited = fake.pull_fake(&cache);
     try testing.expectEqual(State.stale, limited.state);
     try testing.expectEqual(Failure.limited, limited.failure);
-    try testing.expectEqual(5_000, limited.retry_in_ms);
+    try testing.expectEqual(20_000, limited.retry_in_ms);
     fake.clock.advance_ns(2_000 * std.time.ns_per_ms);
-    try testing.expectEqual(3_000, fake.pull_fake(&cache).retry_in_ms);
-    fake.clock.advance_ns(3_000 * std.time.ns_per_ms);
+    try testing.expectEqual(18_000, fake.pull_fake(&cache).retry_in_ms);
+    fake.clock.advance_ns(18_000 * std.time.ns_per_ms);
     fake.result = error.Unavailable;
     const silent = fake.pull_fake(&cache);
     try testing.expectEqual(Failure.no_answer, silent.failure);
-    try testing.expectEqual(2_000, silent.retry_in_ms);
-    fake.clock.advance_ns(2_000 * std.time.ns_per_ms);
+    try testing.expectEqual(2 * BACKOFF_MS_MIN, silent.retry_in_ms);
+    fake.clock.advance_ns(2 * BACKOFF_MS_MIN * std.time.ns_per_ms);
     fake.result = FakeReader.good;
     const again = fake.pull_fake(&cache);
     try testing.expectEqual(State.fresh, again.state);
