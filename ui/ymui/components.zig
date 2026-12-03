@@ -31,6 +31,7 @@ const Element = elements.Element;
 
 pub const Badge = @import("kit/badge.zig");
 pub const Button = @import("kit/button.zig");
+pub const Clipboard = @import("kit/clipboard.zig");
 pub const DiffStat = @import("kit/diff_stat.zig");
 pub const IconButton = @import("kit/icon_button.zig");
 pub const Kbd = @import("kit/kbd.zig");

@@ -1,7 +1,7 @@
 //! Key-value rows. A value may have its own copy button.
 
 const std = @import("std");
-const clipboard = @import("clipboard.zig");
+const Clipboard = @import("kit/clipboard.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const Key = @import("id.zig").Key;
@@ -84,7 +84,7 @@ fn draw_row(
     defer ctx.close();
     _ = try element.label(ctx, @src(), row.value, .{});
     if (row.copy) |copy| {
-        _ = try clipboard.copy_button(ctx, @src(), row.value, .{
+        _ = try Clipboard.draw(ctx, @src(), row.value, .{
             .tag = copy.tag,
             .label = copy.accessible_label,
             .disabled = options.disabled,
