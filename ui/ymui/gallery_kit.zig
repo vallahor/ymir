@@ -1581,7 +1581,7 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     const descriptions = @import("description_list.zig");
     const groups = @import("input_group.zig");
     const toggle = @import("toggle.zig");
-    const empty = @import("empty_state.zig");
+    const EmptyState = @import("kit/empty_state.zig");
 
     _ = try element.box_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
     try skeleton.skeleton(ctx, @src(), .{ .circle = 2 }, .{});
@@ -1622,10 +1622,12 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     ctx.close();
-    if (try empty.empty_state(ctx, @src(), "No results", .{
-        .description = "No matching items. Try another search.",
-        .action = .{ .label = "Restore tag", .tag = "content_restore" },
-    })) {
+    if (try EmptyState.new("No results")
+        .description("No matching items. Try another search.")
+        .action("Restore tag")
+        .action_tag("content_restore")
+        .show(ctx, @src()))
+    {
         kit.content_tag = true;
         ctx.refresh(@src());
     }
