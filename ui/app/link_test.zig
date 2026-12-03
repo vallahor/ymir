@@ -1072,6 +1072,8 @@ test "worker diff: a worker tab lists the worker's own recorded edits, not the r
     , options);
     try app.timeline.load(scratch, root);
     try app.workers.update(.{ .session = "w", .state = "running" });
+    // The root's own view lists its recorded edits; that choice comes back on Main.
+    app.diff.pick = .all;
     app.open_worker(0);
     const own = try std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, scratch,
         \\{"snapshot_seq":2,"session":{"id":"w","status":"running","last_seq":2},"items":[
@@ -1110,6 +1112,154 @@ test "worker diff: a worker tab lists the worker's own recorded edits, not the r
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqual(1, app.diff.count);
     try testing.expectEqualStrings("root.zig", app.diff.path(0));
+}
+
+/// A snapshot of session `id` whose one turn edits each of `paths` (one changed line each).
+fn edits_snapshot(
+    scratch: std.mem.Allocator,
+    id: []const u8,
+    paths: []const []const u8,
+) !ymir_client.wire.Snapshot {
+    var out: std.Io.Writer.Allocating = .init(scratch);
+    const w = &out.writer;
+    try w.print("{{\"snapshot_seq\":2,\"session\":{{\"id\":\"{s}\",\"status\":\"idle\"," ++
+        "\"last_seq\":2}},\"items\":[{{\"id\":\"u\",\"turn\":\"t1\",\"kind\":\"user_message\"," ++
+        "\"status\":\"completed\",\"data\":{{\"text\":\"go\"}}}}", .{id});
+    for (paths, 0..) |path, i| {
+        try w.print(",{{\"id\":\"f{d}\",\"turn\":\"t1\",\"kind\":\"file_change\"," ++
+            "\"status\":\"completed\"," ++
+            "\"data\":{{\"path\":\"{s}\",\"kind\":\"modify\",\"diff\":\"--- a/{s}\\n" ++
+            "+++ b/{s}\\n@@ -1 +1 @@\\n-a\\n+b\"}}}}", .{ i, path, path, path });
+    }
+    try w.writeAll("]}");
+    return std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, scratch, out.written(), .{
+        .ignore_unknown_fields = true,
+    });
+}
+
+// reference: src/gui/app_diff.odin:180-189 (diff_view_switch: the Session source is the view's
+// own changes) and src/gui/app_panel_keep.odin:123-160 (panel_keep_save and panel_keep_load,
+// per worker id): session -> A -> B -> A -> session -> B.
+test "worker diff: each view lists its own changes and gets back its own panel choices" {
+    const gpa = testing.allocator;
+    var client: Client = try .init(gpa, testing.io, .{ .name = "worker-diff-keep" });
+    defer client.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.timeline.load(scratch, try edits_snapshot(scratch, "root", &.{ "r1.zig", "r2.zig" }));
+    try app.workers.update(.{ .session = "wa", .state = "running" });
+    try app.workers.update(.{ .session = "wb", .state = "running" });
+    app.diff.pick = .all;
+    app.panel_show();
+    app.intent = .none;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(2, app.diff.count);
+    try testing.expectEqualStrings("r1.zig", app.diff.path(0));
+    // The session's own choices: a closed section, a picked file, a scroll and a selection.
+    const selection: @FieldType(@TypeOf(app.diff.body), "selection") = .{
+        .file = 1,
+        .anchor = .{ .row = 1, .byte = 0 },
+        .end = .{ .row = 2, .byte = 1 },
+        .lines = true,
+        .dragging = false,
+    };
+    app.diff.files[0].open = false;
+    app.diff.picked_file = 1;
+    app.diff.body.first = 3;
+    app.diff.body.selection = selection;
+    // Session -> A: the worker's own changes, with none of the session's choices.
+    app.open_worker(0);
+    app.toggle_worker_tab_pin(0);
+    try app.worker_timeline.load(scratch, try edits_snapshot(scratch, "wa", &.{
+        "a1.zig", "a2.zig", "a3.zig",
+    }));
+    app.set_worker_load("wa", .ready);
+    app.intent = .none;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(3, app.diff.count);
+    try testing.expectEqualStrings("a1.zig", app.diff.path(0));
+    try testing.expect(app.diff.files[0].open);
+    try testing.expectEqual(null, app.diff.picked_file);
+    try testing.expectEqual(0, app.diff.body.first);
+    try testing.expectEqual(null, app.diff.body.selection);
+    app.diff.files[2].open = false;
+    app.diff.body.first = 2;
+    // A -> B: B's own changes; B picks its turn 1.
+    app.open_worker(1);
+    app.toggle_worker_tab_pin(1);
+    try app.worker_timeline.load(scratch, try edits_snapshot(scratch, "wb", &.{"b1.zig"}));
+    app.set_worker_load("wb", .ready);
+    app.intent = .none;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(1, app.diff.count);
+    try testing.expectEqualStrings("b1.zig", app.diff.path(0));
+    try testing.expect(app.diff.files[0].open);
+    app.diff.pick = .turn;
+    app.diff.turn = 1;
+    app.diff_pending = true;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(1, app.diff.count);
+    app.diff.files[0].open = false;
+    // B -> A: A's changes, its closed section and its scroll come back.
+    app.activate_worker_tab(0);
+    app.intent = .none;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(3, app.diff.count);
+    try testing.expectEqualStrings("a1.zig", app.diff.path(0));
+    try testing.expectEqual(.all, app.diff.pick);
+    try testing.expect(app.diff.files[0].open);
+    try testing.expect(!app.diff.files[2].open);
+    try testing.expectEqual(2, app.diff.body.first);
+    // A -> session: the session's changes and all its choices come back.
+    app.activate_worker_tab(null);
+    app.intent = .none;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(2, app.diff.count);
+    try testing.expectEqualStrings("r1.zig", app.diff.path(0));
+    try testing.expectEqual(.all, app.diff.pick);
+    try testing.expect(!app.diff.files[0].open);
+    try testing.expect(app.diff.files[1].open);
+    try testing.expectEqual(1, app.diff.picked_file);
+    try testing.expectEqual(3, app.diff.body.first);
+    try testing.expectEqual(selection, app.diff.body.selection);
+    // Session -> B: B's turn and its closed section come back.
+    app.activate_worker_tab(1);
+    app.intent = .none;
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(1, app.diff.count);
+    try testing.expectEqualStrings("b1.zig", app.diff.path(0));
+    try testing.expectEqual(.turn, app.diff.pick);
+    try testing.expectEqual(1, app.diff.turn);
+    try testing.expect(!app.diff.files[0].open);
+}
+
+// reference: src/gui/app_diff.odin:183-186 (project Git sources keep their parked state and stay
+// as they are: no reset and no new layout on a tab switch).
+test "worker diff: a Git source stays as it is over worker tab switches" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "wa", .state = "running" });
+    try app.diff.load(&.{ .{ .path = "g1.zig" }, .{ .path = "g2.zig" } }, "main", "HEAD");
+    app.diff.pick = .changes;
+    app.diff.files[1].open = false;
+    app.diff.body.first = 1;
+    app.open_worker(0);
+    try testing.expect(!app.diff_pending);
+    try testing.expectEqual(.changes, app.diff.pick);
+    try testing.expectEqual(2, app.diff.count);
+    try testing.expect(!app.diff.files[1].open);
+    try testing.expectEqual(1, app.diff.body.first);
+    app.activate_worker_tab(null);
+    try testing.expect(!app.diff_pending);
+    try testing.expectEqual(2, app.diff.count);
+    try testing.expect(!app.diff.files[1].open);
+    try testing.expectEqual(1, app.diff.body.first);
 }
 
 // no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference

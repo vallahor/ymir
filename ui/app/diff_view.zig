@@ -221,6 +221,9 @@ pub const PanelKeep = struct {
     scroll: f32 = 0,
     scroll_h: f32 = 0,
     scroll_x: f32 = 0,
+    /// The list's top row (`Body.first`) and its line selection: the view's own scroll.
+    first: u32 = 0,
+    selection: @FieldType(body_file.Body, "selection") = null,
 };
 
 /// Which git streams have answered for a parked project (`src/gui/app_panel_keep.odin:87-91`).
@@ -775,6 +778,26 @@ pub const DiffView = struct {
         }
         keep.scroll = scroll;
         keep.scroll_h = scroll_h;
+        keep.first = view.body.first;
+        keep.selection = view.body.selection;
+    }
+
+    /// Puts a view's kept choices back on the files of its source, after they loaded: the
+    /// open sections, the picked file, the scroll and the selection (`d.put`,
+    /// src/gui/app_panel_keep.odin:159).
+    pub fn put_keep(view: *DiffView, keep: *const PanelKeep) void {
+        assert(keep.seen);
+        if (keep.open_count == view.count) {
+            for (view.files[0..view.count], keep.open_mask[0..view.count]) |*file, open| {
+                file.open = open;
+            }
+        }
+        view.picked_file = null;
+        if (keep.picked_file) |file| if (file < view.count) {
+            view.picked_file = file;
+        };
+        view.body.first = keep.first;
+        view.body.selection = keep.selection;
     }
 
     /// Restores DiffView browsing state from `keep` (`src/gui/app_panel_keep.odin:141-165`).
