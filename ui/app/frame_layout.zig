@@ -8,6 +8,9 @@ const std = @import("std");
 const ymui = @import("ymui");
 const dock = @import("dock.zig");
 
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const Context = ymui.Context;
 const Metrics = ymui.Metrics;
 const ColorToken = ymui.command.ColorToken;
@@ -711,19 +714,15 @@ pub fn dot_rect(cx: f32, cy: f32, diameter: f32) ymui.metrics.Rect {
 /// Draws a filled circular marker with diameter `diameter`.
 pub fn dot(
     ctx: *Context,
-    src: std.lang.SourceLocation,
+    comptime src: std.lang.SourceLocation,
     diameter: f32,
     color: ColorToken,
 ) Error!void {
     const d = @max(diameter, 1);
-    _ = try ymui.box_begin(ctx, src, .{
-        .tag = "dot",
-        .width = .{ .fixed = d },
-        .height = .{ .fixed = d },
-        .fill = color,
-        .radius = .pill,
-    });
-    ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(src).tag("dot").w(.{ .fixed = d }).h(.{ .fixed = d }).bg(color)
+        .rounded(.pill));
 }
 
 /// State inputs for the composer border bash tag (`!` / `!!`).
