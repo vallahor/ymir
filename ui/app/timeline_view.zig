@@ -7256,8 +7256,6 @@ fn live_thought_ms(at_s: ?i64, now_unix_ms: i64) ?i64 {
     return @max(now_unix_ms - start_s * 1000, 0);
 }
 
-/// "Thinking"/"Thought", or with " for " and duration (reference: src/gui/app_thinking.odin:29-31
-/// and src/agent/fold.odin:110-117, format_duration: "12s", "2m 5s", "1h 3m").
 /// The head of a reasoning row: the brain in the tools' icon column, the label, the preview while
 /// closed, the chevron while hovered or open. `list_press` toggles the row on a click.
 /// reference: src/gui/app_thinking.odin:20-43 (thinking_row)
@@ -7311,6 +7309,8 @@ fn thought_indent(ctx: *const Context) f32 {
     return column + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
 }
 
+/// "Thinking"/"Thought", or with " for " and duration (reference: src/gui/app_thinking.odin:29-31
+/// and src/agent/fold.odin:110-117, format_duration: "12s", "2m 5s", "1h 3m").
 fn thought_label(buffer: *[THOUGHT_BYTES_MAX]u8, seconds: ?i64, live: bool) []const u8 {
     const prefix = if (live) "Thinking" else "Thought";
     const s = seconds orelse return prefix;
