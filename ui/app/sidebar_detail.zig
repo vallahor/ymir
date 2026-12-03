@@ -236,12 +236,13 @@ const Line = struct {
         if (detail.added.len == 0 and detail.deleted.len == 0) return row;
         const counts = div().items_center().tooltip_with(line.count_tip, .{ .side = .above });
         if (detail.added.len > 0) {
-            _ = counts.child(stat(detail.added, if (line.ready) .diff_add else .muted));
+            // The add and remove inks (reference THEME.add / THEME.del), not the diff line fills.
+            _ = counts.child(stat(detail.added, if (line.ready) .success else .muted));
         }
         if (detail.added.len > 0 and detail.deleted.len > 0 and line.gap_run > 0) {
             _ = counts.child(div().w(.{ .fixed = line.gap_run }));
         }
-        if (detail.deleted.len > 0) _ = counts.child(stat(detail.deleted, .diff_remove));
+        if (detail.deleted.len > 0) _ = counts.child(stat(detail.deleted, .danger));
         return row.child(counts);
     }
 
