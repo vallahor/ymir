@@ -11,6 +11,9 @@ const App = @import("app.zig").App;
 const sidebar = @import("sidebar.zig");
 const timeline_layout = @import("timeline_layout.zig");
 
+const elements = ymui.elements;
+const kit = ymui.components;
+const div = elements.div;
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 const Status = status_file.Status;
@@ -244,23 +247,21 @@ fn draw_recent(ctx: *Context, app: *const App, width: f32) Error!?u32 {
     for (app.sessions.items, 0..) |entry, i| {
         if (entry.active_s > app.sessions.items[last].active_s) last = @intCast(i);
     }
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var continue_row = try tree.begin(ctx, div().at(@src()).w(.grow).justify_center());
     if (try ymui.Button.draw(ctx, @src(), "Continue last", .{ .tag = "continue_last" })) {
         opened = last;
     }
-    ymui.row_end(ctx);
+    continue_row.end(ctx);
     const scale = ctx.metrics.line / 20;
     const list_width = @min(width, RECENT_WIDTH_MAX * scale);
     const inset = ctx.metrics.gap(.sm);
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "start_recent",
-        .width = .{ .fixed = list_width },
-        .gap = .xs,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .padding_left = .sm });
-    _ = try ymui.label(ctx, @src(), "Recent sessions", .{ .role = .small, .color = .faint });
-    ymui.row_end(ctx);
+    var list = try tree.begin(ctx, div().at(@src()).tag("start_recent").flex_col()
+        .w(.{ .fixed = list_width }).gap(.xs));
+    defer list.end(ctx);
+    try list.lower(ctx, div().w(.grow).pl(.sm)
+        .child(elements.text("Recent sessions").text_role(.small).text_color(.faint)));
     for (0..@min(count, EMPTY_RECENT)) |i| {
         const index: u32 = @intCast(i);
         const id = try ctx.make_id(@src(), .{ .number = index });
@@ -268,17 +269,6 @@ fn draw_recent(ctx: *Context, app: *const App, width: f32) Error!?u32 {
         if (hit.clicked) opened = index;
         var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
         const tag = std.mem.print(&tag_buffer, "start_session_{d}", .{index}) catch unreachable;
-        try ymui.element.box_open(ctx, id, .{
-            .tag = tag,
-            .semantic = .button,
-            .width = .grow,
-            .height = .{ .fixed = PALETTE_ROW * scale },
-            .gap = .sm,
-            .insets = .{ .left = .sm, .right = .sm },
-            .fill = if (hit.hovered) .hover else .none,
-            .radius = .card,
-            .align_y = .center,
-        });
         const active_s = app.sessions.items[index].active_s;
         var age_buffer: [AGE_BYTES_MAX]u8 = undefined;
         const age: []const u8 = if (app.side.now_s > 0 and active_s > 0)
@@ -288,24 +278,15 @@ fn draw_recent(ctx: *Context, app: *const App, width: f32) Error!?u32 {
         // The title takes the row but its insets and the age with its gap, cut with "…".
         var room = list_width - 2 * inset;
         if (age.len > 0) room -= ctx.text_size(.small, age).width + ctx.metrics.gap(.sm);
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         const title = app.session_title(index);
         var title_buffer: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
         const named = if (title.len > 0) title else "New session";
         const shown = sidebar.fit_text(ctx, .ui, named, @max(0, room), &title_buffer);
-        _ = try ymui.label(ctx, @src(), shown, .{
-            .color = .text,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
-        if (age.len > 0) {
-            _ = try ymui.label(ctx, @src(), age, .{
-                .role = .small,
-                .color = .faint,
-                .wrap = .none,
-            });
-        }
-        ymui.element.box_end(ctx);
+        try list.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
+            .h(.{ .fixed = PALETTE_ROW * scale }).gap(.sm).px(.sm)
+            .bg(if (hit.hovered) .hover else .none).rounded(.card).items_center()
+            .child(kit.SideRow.label(shown, .ui, .text))
+            .child(if (age.len > 0) kit.SideRow.meta(age, .faint) else .none));
     }
     return opened;
 }
