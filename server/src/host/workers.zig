@@ -25,6 +25,7 @@ const Child = @import("../process/child.zig");
 const proc_tree = @import("../process/proc_tree.zig");
 const paths = @import("../platform/paths.zig");
 const pin_module = @import("../workers/pin.zig");
+const lifeline = @import("../platform/lifeline.zig");
 const cleanup_module = @import("../workers/cleanup.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const protocol = @import("../wire/protocol.zig");
@@ -316,7 +317,7 @@ fn open_db(
 
 /// Pins the worker runner binary in `<root>/.ymir/local/bin/<build id>/`, so a worker that
 /// starts after a rebuild still runs this host's build. A failure writes one stderr line and
-/// leaves the unpinned path. With no other host on project.db, the older pins are removed.
+/// leaves the unpinned path. With no other live host on project.db, the older pins are removed.
 fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
     project.exe_len = 0;
     const exe = h.config.worker_exe;
@@ -343,13 +344,24 @@ fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
     ) catch return pin_failed(exe);
     project.exe_len = @intCast(pinned.len);
     if (h.bell == null) return;
-    var ports_buffer: [2]u16 = undefined;
-    const ports = db_module.bell_ports(
+    // A killed host leaves its bell row: only a host that still runs keeps its pin.
+    const liveness: db_module.Liveness = .{ .context = &h.io, .alive_fn = process_alive };
+    const alone = db_module.bell_alone(
         project.db,
         requests.SCHEDULER_BELL,
-        &ports_buffer,
+        own_pid(),
+        liveness,
     ) catch return;
-    if (ports.len == 1) _ = pin_module.prune(h.io, workers_dir, id);
+    if (alone) _ = pin_module.prune(h.io, workers_dir, id);
+}
+
+/// A pid of 0 or less is not known (a host row on Windows): it counts as alive, so its
+/// row stays.
+fn process_alive(context: *const anyopaque, pid: i64) bool {
+    const io: *const std.Io = @ptrCast(@alignCast(context));
+    const number = std.math.cast(i32, pid) orelse return false;
+    if (number <= 0) return true;
+    return lifeline.alive(io.*, .{ .pid = number });
 }
 
 fn pin_failed(exe: []const u8) void {
