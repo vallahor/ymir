@@ -1735,12 +1735,12 @@ fn command_icon_side(ctx: *const Context, size: ymui.command.IconSize) f32 {
 /// Keeps the head of `text` with "…" so that it fits in `max_width`, at a UTF-8 boundary.
 fn clip_head_utf8(
     ctx: *const Context,
+    kind: ymui.metrics.LabelType,
     text: []const u8,
     max_width: f32,
-    buffer: *[SOURCE_LABEL_BYTES_MAX + ELLIPSIS.len]u8,
+    buffer: []u8,
 ) []const u8 {
-    assert(text.len <= SOURCE_LABEL_BYTES_MAX);
-    const kind: ymui.metrics.LabelType = .{ .role = .ui, .style = .body };
+    assert(text.len + ELLIPSIS.len <= buffer.len);
     const m = &ctx.metrics;
     if (m.text_width(ctx.label_size(kind, text).width) <= max_width) return text;
     var lo: usize = 0;
@@ -1784,7 +1784,8 @@ fn draw_toolbar(
     const fit = toolbar_fit(view, ctx, sizes, pane_width, source_label(&label_buffer, view));
     const compact = fit.compact;
     var fit_buffer: [SOURCE_LABEL_BYTES_MAX + ELLIPSIS.len]u8 = undefined;
-    const source = clip_head_utf8(ctx, fit.source, fit.source_room, &fit_buffer);
+    const body: ymui.metrics.LabelType = .{ .role = .ui, .style = .body };
+    const source = clip_head_utf8(ctx, body, fit.source, fit.source_room, &fit_buffer);
     const key = view_key.hash(.{ .toolbar = .{
         .source = source,
         .width = width,
@@ -2129,7 +2130,12 @@ fn draw_branches(
         .width = .{ .fixed = head_width },
         .clip_x = true,
     });
-    _ = try ymui.label(ctx, @src(), view.head(), .{
+    // The head ellipsizes in its box (src/gui/app_panel.odin:361-362, label_ellipsis).
+    var head_buffer: [BRANCH_BYTES_MAX + ELLIPSIS.len]u8 = undefined;
+    const caption: ymui.metrics.LabelType = .{ .role = .small, .style = .caption };
+    const room = head_width - ctx.metrics.gap(.label_overhang);
+    const head = clip_head_utf8(ctx, caption, view.head(), room, &head_buffer);
+    if (head.len > ELLIPSIS.len) _ = try ymui.label(ctx, @src(), head, .{
         .role = .small,
         .type_style = .caption,
         .color = .muted,

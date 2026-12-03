@@ -141,7 +141,11 @@ fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32) !void {
     const files = [_]diff_view.FileInput{.{ .path = "fixture.zig", .add = 377, .del = 8 }};
     switch (pick) {
         .all => try view.load(&files, "", ""),
-        .changes => try view.load(&files, "feature/a-rather-long-branch-name-for-the-panel", "main"),
+        .changes => try view.load(
+            &files,
+            "feature/a-rather-long-branch-name-for-the-panel",
+            "main",
+        ),
     }
     view.pick = if (pick == .changes) .changes else .all;
     view.tests_count = tests;
@@ -159,8 +163,8 @@ fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32) !void {
     const source = try box_of(ctx, "source");
     var last: Rect = .{};
     const keys = [_][]const u8{
-        "source", "base",  "diff_counts", "refresh", "all",  "stacked",
-        "split",  "wrap",  "ws",          "tests",   "tree", "panel_max",
+        "source", "base", "diff_counts", "refresh", "all",  "stacked",
+        "split",  "wrap", "ws",          "tests",   "tree", "panel_max",
     };
     for (keys) |key| {
         if (std.mem.eql(u8, key, "base") and pick != .changes) continue;
@@ -198,7 +202,8 @@ fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32) !void {
     const recorded = t.recorded();
     const whole = if (pick == .changes) "\"Changes\"" else "\"All recorded edits\"";
     if (width == 800) try testing.expect(std.mem.find(u8, recorded, whole) != null);
-    if (width == 360 and pick == .changes) {
+    // The test driver's text advances do not scale: only scale 1 runs short of room.
+    if (width == 360 and pick == .changes and scale == 1) {
         try testing.expect(std.mem.find(u8, recorded, whole) == null);
         try testing.expect(std.mem.find(u8, recorded, "\"Chang…\"") != null);
     }
