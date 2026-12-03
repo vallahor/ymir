@@ -336,7 +336,6 @@ fn run_system(
     std.debug.assert(releases.len > 0);
     const arena = context.arena;
     const options = context.options;
-    const system = releases[0].system;
     const stage = try std.fs.path.join(arena, &.{ options.out, "stage" });
     const argv = try build_argv(context, releases[0], stage);
     if (!options.dry) {
@@ -346,6 +345,29 @@ fn run_system(
         try build(context, argv, report);
         if (report.failures > failures) return 0;
     }
+    const made = try package_system(context, releases, stage, argv, report, packages);
+    if (!options.dry) {
+        Io.Dir.cwd().deleteTree(context.io, stage) catch |err| switch (err) {
+            error.Canceled => |rest| return rest,
+            else => try report.fail("{s}: {t}", .{ stage, err }),
+        };
+    }
+    return made;
+}
+
+/// Resolves, checks and packs each release variant of one system from `stage`.
+fn package_system(
+    context: Context,
+    releases: []const plan.Release,
+    stage: []const u8,
+    argv: []const []const u8,
+    report: *Report,
+    packages: *Packages,
+) (Allocator.Error || Io.Writer.Error || Io.Cancelable)!u32 {
+    std.debug.assert(releases.len > 0);
+    const arena = context.arena;
+    const options = context.options;
+    const system = releases[0].system;
     var made: u32 = 0;
     for (releases) |release| {
         std.debug.assert(release.system.os == system.os and release.system.arch == system.arch);
@@ -354,9 +376,8 @@ fn run_system(
         const folder = try std.fs.path.join(arena, &.{ options.out, name });
         const archive = try arena.print("{s}.zip", .{folder});
         const sums = try std.fs.path.join(arena, &.{ options.out, SUMS_NAME });
-        const files = try resolve(context, release, stage, report, packages);
         if (release.fff and !options.dry and options.all) {
-            const library = fff_source(files);
+            const library = try fff_path(context, release, stage);
             // A missing library fails the run: a release set without one of its archives is
             // not a release, and no archive is made without its library.
             if (!exists(context.io, library)) {
@@ -369,6 +390,7 @@ fn run_system(
                 continue;
             }
         }
+        const files = try resolve(context, release, stage, report, packages);
         try check_inputs(context, files, report, packages);
         try print_plan(context, release, name, argv, folder, archive, sums, files, report.out);
         if (options.dry or report.failures > failures) {
@@ -390,12 +412,6 @@ fn run_system(
         };
         made += 1;
     }
-    if (!options.dry) {
-        Io.Dir.cwd().deleteTree(context.io, stage) catch |err| switch (err) {
-            error.Canceled => |rest| return rest,
-            else => try report.fail("{s}: {t}", .{ stage, err }),
-        };
-    }
     return made;
 }
 
@@ -413,6 +429,7 @@ fn build_argv(
         options.zig,
         "build",
         try arena.print("-Doptimize={s}", .{optimize}),
+        "-Dstrip",
         try arena.print("-Dversion={s}", .{context.version}),
         try arena.print("-Dbuild_id={s}", .{context.version}),
         "--prefix",
@@ -507,13 +524,6 @@ fn fff_path(context: Context, release: plan.Release, stage: []const u8) Allocato
         if (context.fff_variable) |path| return path;
     }
     return std.fs.path.join(context.arena, &.{ stage, "bin", plan.fff_name(release.system.os) });
-}
-
-fn fff_source(files: []const Resolved) []const u8 {
-    for (files) |file| {
-        if (file.kind == .fff) return file.path.?;
-    }
-    unreachable;
 }
 
 fn resolve(
@@ -1005,4 +1015,87 @@ test "release: the arguments, and the pairs that exclude each other" {
         "tree-sitter-lua",
         licence_name("licenses/tree-sitter-lua-LICENSE.md"),
     );
+}
+
+// no reference test: release packaging is not in the reference app
+// (git grep -n "SHA256SUMS" a0301b53d -- src)
+test "release: release_all fails when a system's fff library is missing" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const stage = try std.fs.path.join(arena, &.{ out_dir, "stage" });
+    try tmp.dir.createDirPath(io, "stage/bin");
+    // A host YMIR_FFF_LIB must not satisfy a cross target's missing library.
+    const host_fff = try std.fs.path.join(arena, &.{ out_dir, "host-fff.dylib" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "host-fff.dylib", .data = "dummy" });
+
+    var out: Io.Writer.Allocating = .init(arena);
+    var report: Report = .{ .out = &out.writer };
+    var packages: Packages = .{ .arena = arena, .io = io };
+    const context: Context = .{
+        .gpa = testing.allocator,
+        .arena = arena,
+        .io = io,
+        .options = .{ .all = true, .dry = false, .out = out_dir },
+        .host = .{ .os = .macos, .arch = .aarch64 },
+        .fff_variable = host_fff,
+        .version = "2026.w49.d4.a1-nightly",
+    };
+    const release: plan.Release = .{
+        .system = .{ .os = .linux, .arch = .x86_64 },
+        .gui = false,
+        .fff = true,
+    };
+    const releases = [_]plan.Release{release};
+    const made = try package_system(context, &releases, stage, &.{"zig"}, &report, &packages);
+
+    try testing.expectEqual(@as(u32, 0), made);
+    try testing.expectEqual(@as(u32, 1), report.failures);
+    try testing.expectEqual(@as(u8, 1), report.finish());
+    const expected_lib = try std.fs.path.join(arena, &.{ stage, "bin", "libfff_c.so" });
+    const expected_line = try arena.print(
+        "FAIL ymir-{s}-linux-x86_64: no fff library for linux-x86_64 at {s}\n",
+        .{ context.version, expected_lib },
+    );
+    try testing.expectEqualStrings(expected_line, out.written());
+    const archive = try std.fs.path.join(arena, &.{
+        out_dir,
+        "ymir-2026.w49.d4.a1-nightly-linux-x86_64.zip",
+    });
+    try testing.expect(!exists(io, archive));
+}
+
+// no reference test: release packaging is not in the reference app
+// (git grep -n "SHA256SUMS" a0301b53d -- src)
+test "release: build_argv strips the release binaries on every target" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const context: Context = .{
+        .gpa = testing.allocator,
+        .arena = arena,
+        .io = testing.io,
+        .options = .{ .out = "out" },
+        .host = .{ .os = .macos, .arch = .aarch64 },
+        .fff_variable = null,
+        .version = "2026.w49.d4.a1-nightly",
+    };
+    for (plan.SYSTEMS) |system| {
+        const release: plan.Release = .{
+            .system = system,
+            .gui = system.os == .windows,
+            .fff = true,
+        };
+        const argv = try build_argv(context, release, "out/stage");
+        var has_strip = false;
+        for (argv) |arg| {
+            if (std.mem.eql(u8, arg, "-Dstrip")) has_strip = true;
+        }
+        try testing.expect(has_strip);
+    }
 }
