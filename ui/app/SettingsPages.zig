@@ -248,17 +248,15 @@ pub fn draw_appearance_layout(ctx: *Context, cs: *ClientSettings) Error!void {
 }
 
 pub fn draw_appearance_scale(ctx: *Context, cs: *ClientSettings, contrast: *i32) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .lg,
-        .align_y = .center,
-        .padding_y = .xs,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    const scale_row = try tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.lg).items_center()
+        .py(.xs));
+    defer scale_row.end(ctx);
     {
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
-        defer ymui.row_end(ctx);
-        _ = try ymui.label(ctx, @src(), "Interface size", .{ .wrap = .none });
+        var row_tree = elements.open(ctx);
+        const row = try row_tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.sm)
+            .items_center().child(elements.text("Interface size").whitespace_nowrap()));
+        defer row.end(ctx);
         try ymui.spacer(ctx, @src(), .none);
         var buf: [16]u8 = undefined;
         const label = std.mem.print(&buf, "{d}%", .{cs.ui_scale}) catch unreachable;
@@ -285,9 +283,10 @@ pub fn draw_appearance_scale(ctx: *Context, cs: *ClientSettings, contrast: *i32)
         }
     }
     {
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
-        defer ymui.row_end(ctx);
-        _ = try ymui.label(ctx, @src(), "Contrast", .{ .wrap = .none });
+        var row_tree = elements.open(ctx);
+        const row = try row_tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.sm)
+            .items_center().child(elements.text("Contrast").whitespace_nowrap()));
+        defer row.end(ctx);
         try ymui.spacer(ctx, @src(), .none);
         var buf: [16]u8 = undefined;
         const label = std.mem.print(&buf, "{d}%", .{contrast.*}) catch unreachable;
