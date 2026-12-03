@@ -796,6 +796,7 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
         try app.take_git_diff(files.files);
     }
     app.diff.probe_source = false;
+    app.put_diff_keep();
 }
 
 /// The session's recorded edits for the picked source: all of them, the newest turn's
@@ -823,6 +824,7 @@ fn load_recorded(app: *App, arena: Allocator) Error!void {
     ) else &.{};
     try app.diff.load_ordered(recorded, "", "");
     app.diff.source = .recorded;
+    app.put_diff_keep();
     app.use_recorded_source();
 }
 
