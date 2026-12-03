@@ -578,6 +578,8 @@ test "dismiss workers: a background owner loses its parked tabs without changing
     try T.expectEqual(.running, s.app.workers.states[0]);
 }
 
+// reference: src/gui/app_workers_dismiss_test.odin:105
+//   (test_dismissed_running_worker_stays_dismissed)
 test "dismiss workers: running and ambiguous failures stay hidden until a known end" {
     var s = try Screen.init();
     defer s.deinit();
@@ -626,6 +628,8 @@ test "dismiss workers: full rosters drop absent ended entries, but hold live ent
     try T.expectEqual(.worker_read, s.app.take_intent());
 }
 
+// no reference test: git grep -n -i -E 'sweep.*(tab|view|select)|(tab|view|select).*sweep'
+//   a0301b53d -- 'src/gui/*_test.odin'
 test "dismiss workers: cleanup waits for the transcript to close and skips live runs" {
     var s = try Screen.init();
     defer s.deinit();

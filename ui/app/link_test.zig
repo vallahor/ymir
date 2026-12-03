@@ -864,6 +864,8 @@ test "queue controls: the active composer sends the selected turn mode" {
     try testing.expectEqual(.none, app.take_intent());
 }
 
+// no reference test: git grep -n -i -E 'wtab_pin|pinned|wtab_preview' a0301b53d --
+//   'src/gui/*_test.odin'
 test "worker tabs: snapshot, preview, pin, resync and close follow session ids" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -914,6 +916,8 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     try testing.expectEqualStrings("s_2", app.current().?);
 }
 
+// no reference test: git grep -n -i -E 'wbar|bar_bottom|worker_bar' a0301b53d --
+//   'src/gui/*_test.odin'
 test "worker tabs: the bar changes ends without changing content and Back restores Main" {
     var app: App = .init(testing.allocator);
     defer app.deinit();

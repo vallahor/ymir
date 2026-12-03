@@ -620,6 +620,8 @@ test "diff patch: more than 2048 rows over several files load, and each file kee
     }
 }
 
+// no reference test: git grep -n -i -E 'TooManyRows|InvalidPatch|InvalidSpan|ROWS_MAX|rows_max'
+//   a0301b53d -- src/diff src/gui
 test "diff patch: refused loads retain the previous rows" {
     var s: Store = .{};
     defer s.deinit(testing.allocator);
