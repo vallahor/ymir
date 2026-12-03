@@ -980,24 +980,18 @@ fn tab_opening(ctx: *Context) Error!void {
 
 pub fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
     const outline = tab_outline(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = tag,
-        .width = .grow,
-        .height = .{ .fixed = sizes.strip },
-        .fill = if (ctx.metrics.unit == .pixel) .tab_bar else .none,
-        .border = if (outline) .hairline else .none,
-        .border_color = .tab_outline,
-        .border_sides = .{ .left = false, .top = false, .right = false },
-        .overlay_border = true,
-        .align_y = .end,
-    });
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .{ .fixed = sizes.tab_height },
-        .gap = .tab_gap,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var strip = try tree.begin(ctx, div().at(@src()).tag(tag).w(.grow)
+        .h(.{ .fixed = sizes.strip }).bg(if (ctx.metrics.unit == .pixel) .tab_bar else .none)
+        .border(if (outline) .hairline else .none).border_color(.tab_outline)
+        .border_sides(.{ .left = false, .top = false, .right = false }).overlay_border()
+        .items_end());
+    _ = try strip.begin(ctx, div().at(@src()).w(.grow).h(.{ .fixed = sizes.tab_height })
+        .gap(.tab_gap));
 }
 
+/// Closes the two rows of `strip_begin`.
 pub fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
     ymui.row_end(ctx);
