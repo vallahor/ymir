@@ -41,6 +41,7 @@ const cap = @import("cap.zig");
 const CleanScanner = @import("model_text.zig").CleanScanner;
 const secret_mask = @import("../agent/secret_mask.zig");
 const status = @import("status.zig");
+const build_gate_module = @import("build_gate.zig");
 pub const group_records = @import("../process/group_records.zig");
 const home_secrets = @import("../platform/secrets.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
@@ -73,6 +74,8 @@ secret_generation: u32 = 0,
 spill_dir: []const u8,
 /// See `Options.scratch`.
 scratch: []const u8 = "",
+/// See `Options.build_gate`.
+build_gate: build_gate_module.Config = .{},
 spill_run: u64,
 spill_number: u64 = 0,
 secrets: ?*secret_mask.Known,
@@ -1248,6 +1251,9 @@ pub const Options = struct {
     spill_run: u64 = 0,
     /// The session's scratch folder, exported to each bash call as `YMIR_SCRATCH`; "": none.
     scratch: []const u8 = "",
+    /// The disk floor and the host's build slots of heavy build commands; the slots folder
+    /// must outlive the thread.
+    build_gate: build_gate_module.Config = .{},
     /// The secret values masked in each spill file besides the shapes; null: the shapes only.
     /// Must outlive the thread.
     secrets: ?*secret_mask.Known = null,
@@ -1298,6 +1304,7 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .env_memory = .init(options.gpa),
         .spill_dir = options.spill_dir,
         .scratch = options.scratch,
+        .build_gate = options.build_gate,
         .records_dir = options.records_dir,
         .spill_run = options.spill_run,
         .secrets = options.secrets,

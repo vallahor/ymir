@@ -1,0 +1,336 @@
+//! The disk floor and the build slots of a heavy build command (`zig build`, `zig build-exe`,
+//! `zig test`). Parallel workers each kept a build cache of 2 to 12 GiB and built at the same
+//! time, and free disk fell from 19 to 7 GiB. docs/resource-strategy.md (26151b2d), sections 2
+//! and 3, gives the values: 2 `build` slots, no new build below 8 GiB free.
+//!
+//! Before a heavy build starts: free disk under the floor refuses it, and no command runs. Then
+//! the build takes one of the host's slots: an exclusive record lock on `slot-N.lock` in the
+//! slots folder, which every runner process of the host shares. While all slots are held, the
+//! call waits and its status says so. A waiter holds no slot (lesson 130), and a record lock
+//! ends with its process, so a killed holder frees its slot (the dead-holder deadlock of the
+//! gate-hold lesson). The caller releases the slot when the build ends, also when it fails.
+//!
+// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n -i -E
+// "disk|statfs|free_bytes" a0301b53d -- src (no disk guard or build slot; resource-strategy.md
+// section 6 says the same).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const Io = std.Io;
+const FileLock = @import("../platform/file_lock.zig");
+const status = @import("status.zig");
+
+pub const GIB: u64 = 1 << 30;
+/// resource-strategy.md section 3: the `hold` level, no new build below 8 GiB free.
+pub const FLOOR_BYTES_DEFAULT: u64 = 8 * GIB;
+/// resource-strategy.md section 2: the `build` resource, 2 concurrent builds.
+pub const SLOTS_DEFAULT: u32 = 2;
+pub const SLOTS_MAX: u32 = 16;
+/// The wait between two looks at the slots.
+pub const POLL_MS: u32 = 200;
+
+pub const Config = struct {
+    /// The folder of the slot lock files, shared by the host's runners; "": no slots.
+    slots_dir: []const u8 = "",
+    slots: u32 = SLOTS_DEFAULT,
+    /// 0: no floor.
+    floor_bytes: u64 = FLOOR_BYTES_DEFAULT,
+};
+
+/// A held build slot; `release` frees it.
+pub const Slot = struct {
+    lock: FileLock,
+
+    pub fn release(slot: *Slot, io: Io) void {
+        slot.lock.release(io);
+        slot.* = undefined;
+    }
+};
+
+/// True when the command runs a Zig build or test: `zig` as a word, then `build`, `build-*`
+/// or `test`. A match in a quoted text or a comment counts too: the safer side holds a slot.
+pub fn is_heavy(command: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.findPos(u8, command, from, "zig")) |at| {
+        from = at + "zig".len;
+        if (at > 0 and is_word(command[at - 1])) continue;
+        const rest = command[from..];
+        const verb = std.mem.trimStart(u8, rest, " \t");
+        if (verb.len == rest.len) continue;
+        if (starts_word(verb, "build", true) or starts_word(verb, "test", false)) return true;
+    }
+    return false;
+}
+
+fn is_word(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
+}
+
+fn starts_word(text: []const u8, word: []const u8, dash: bool) bool {
+    if (!std.mem.startsWith(u8, text, word)) return false;
+    if (text.len == word.len) return true;
+    const next = text[word.len];
+    if (dash and next == '-') return true;
+    return !is_word(next);
+}
+
+/// The refusal of a heavy build when the volume of `free` bytes is under `floor`; null: the
+/// build may run.
+pub fn floor_refusal(
+    arena: std.mem.Allocator,
+    free: u64,
+    floor: u64,
+) error{OutOfMemory}!?[]const u8 {
+    if (free >= floor) return null;
+    return try arena.print(
+        "Refused: the disk has {d:.1} GiB free, below the build floor of {d:.1} GiB. " ++
+            "No command ran. Free disk space first: delete the build folders of ended work " ++
+            "(.zig-cache, zig-out), or report the block. Then run the build again.",
+        .{ gib(free), gib(floor) },
+    );
+}
+
+/// The refusal of a heavy build that waited `wait_ms` for a slot.
+pub fn wait_refusal(
+    arena: std.mem.Allocator,
+    slots: u32,
+    wait_ms: u64,
+) error{OutOfMemory}![]const u8 {
+    return arena.print(
+        "Refused: no build slot became free in {d} s ({d}/{d} held). No command ran. " ++
+            "Run the build again when another build ends.",
+        .{ @divFloor(wait_ms, std.time.ms_per_s), slots, slots },
+    );
+}
+
+fn gib(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(GIB));
+}
+
+/// The bytes free for the user on the volume of `path`; null: not measured (no such path, an
+/// unsupported system). Unmeasured disk does not refuse a build.
+pub fn free_bytes(path: []const u8) ?u64 {
+    if (Statvfs == void) return null;
+    var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len == 0 or path.len > std.fs.max_path_bytes) return null;
+    @memcpy(buffer[0..path.len], path);
+    buffer[path.len] = 0;
+    var facts: Statvfs = undefined;
+    if (statvfs(buffer[0..path.len :0], &facts) != 0) return null;
+    return std.math.mul(u64, facts.bavail, facts.frsize) catch std.math.maxInt(u64);
+}
+
+/// The head of `struct statvfs` (the C library's); `rest` covers the fields after it.
+const Statvfs = switch (builtin.os.tag) {
+    .linux => if (@sizeOf(c_ulong) == 8) extern struct {
+        bsize: c_ulong,
+        frsize: c_ulong,
+        blocks: u64,
+        bfree: u64,
+        bavail: u64,
+        rest: [16]u64,
+    } else void,
+    .macos => extern struct {
+        bsize: c_ulong,
+        frsize: c_ulong,
+        blocks: c_uint,
+        bfree: c_uint,
+        bavail: c_uint,
+        rest: [16]u64,
+    },
+    else => void,
+};
+
+extern "c" fn statvfs(path: [*:0]const u8, facts: *Statvfs) c_int;
+
+pub const Taken = union(enum) {
+    slot: Slot,
+    /// No slots folder, or it does not open: the build runs without a slot.
+    unlimited,
+    stopped,
+    timed_out,
+};
+
+/// Takes a free slot. While all are held, publishes one wait line on `observer` and looks
+/// again each POLL_MS, until `stop` or `wait_ms`.
+pub fn take(
+    io: Io,
+    config: Config,
+    stop: *const std.atomic.Value(bool),
+    wait_ms: u64,
+    observer: ?status.Observer,
+) Taken {
+    if (config.slots_dir.len == 0) return .unlimited;
+    assert(config.slots > 0 and config.slots <= SLOTS_MAX);
+    const start = Io.Timestamp.now(io, .awake);
+    var shown = false;
+    // Each pass is one look at every slot; `wait_ms` bounds the loop.
+    while (true) {
+        switch (try_take(io, config)) {
+            .slot => |slot| return .{ .slot = slot },
+            .unavailable => return .unlimited,
+            .busy => {},
+        }
+        if (stop.load(.acquire)) return .stopped;
+        if (!shown) if (observer) |seen| {
+            var line_buffer: [64]u8 = undefined;
+            const line = std.mem.print(&line_buffer, "waiting: build ({d}/{d} held)", .{
+                config.slots, config.slots,
+            }) catch unreachable;
+            seen.publish(seen.context, line);
+        };
+        shown = true;
+        const waited: u64 = @intCast(@max(0, start.untilNow(io, .awake).toMilliseconds()));
+        if (waited >= wait_ms) return .timed_out;
+        io.sleep(.fromMilliseconds(POLL_MS), .awake) catch return .stopped;
+    }
+}
+
+const Try = union(enum) { slot: Slot, busy, unavailable };
+
+fn try_take(io: Io, config: Config) Try {
+    Io.Dir.cwd().createDirPath(io, config.slots_dir) catch return .unavailable;
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for (0..config.slots) |index| {
+        const path = std.mem.print(&path_buffer, "{s}{c}slot-{d}.lock", .{
+            config.slots_dir, std.fs.path.sep, index,
+        }) catch return .unavailable;
+        if (FileLock.acquire(io, path, 0)) |lock| {
+            return .{ .slot = .{ .lock = lock } };
+        } else |err| switch (err) {
+            error.Timeout => {},
+            error.Unavailable => return .unavailable,
+        }
+    }
+    return .busy;
+}
+
+const testing = std.testing;
+
+fn test_config(arena: std.mem.Allocator, tmp: *testing.TmpDir) !Config {
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    return .{ .slots_dir = try std.fs.path.join(arena, &.{ base, "slots" }), .slots = 2 };
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
+test "build gate: heavy commands are Zig builds and tests" {
+    try testing.expect(is_heavy("zig build -j2"));
+    try testing.expect(is_heavy("cd server && zig build test -Dfilter=x"));
+    try testing.expect(is_heavy("/opt/zig/zig  test a.zig"));
+    try testing.expect(is_heavy("zig build-exe main.zig"));
+    try testing.expect(is_heavy("make;zig build"));
+    try testing.expect(!is_heavy("echo hi"));
+    try testing.expect(!is_heavy("zig fmt --check ."));
+    try testing.expect(!is_heavy("zig version"));
+    try testing.expect(!is_heavy("ls zig-out/build"));
+    try testing.expect(!is_heavy("cat notzig build"));
+    try testing.expect(!is_heavy("zig testing"));
+    try testing.expect(!is_heavy("zig"));
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
+test "build gate: free disk under the floor refuses the build with both amounts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text = (try floor_refusal(arena.allocator(), 7 * GIB, FLOOR_BYTES_DEFAULT)).?;
+    try testing.expectEqualStrings(
+        "Refused: the disk has 7.0 GiB free, below the build floor of 8.0 GiB. " ++
+            "No command ran. Free disk space first: delete the build folders of ended work " ++
+            "(.zig-cache, zig-out), or report the block. Then run the build again.",
+        text,
+    );
+    try testing.expectEqual(null, try floor_refusal(arena.allocator(), 8 * GIB, 8 * GIB));
+    try testing.expectEqual(null, try floor_refusal(arena.allocator(), 0, 0));
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
+test "build gate: free bytes of a real folder are measured" {
+    if (Statvfs == void) return error.SkipZigTest;
+    try testing.expect(free_bytes("/").? > 0);
+    try testing.expectEqual(null, free_bytes("/nonexistent-ymir-folder/x"));
+}
+
+const Waiter = struct {
+    config: Config,
+    stop: std.atomic.Value(bool) = .init(false),
+    taken: std.atomic.Value(bool) = .init(false),
+    result: Taken = .unlimited,
+    lines: u32 = 0,
+
+    fn publish(context: *anyopaque, line: []const u8) void {
+        const waiter: *Waiter = @ptrCast(@alignCast(context));
+        if (std.mem.eql(u8, line, "waiting: build (2/2 held)")) waiter.lines += 1;
+    }
+
+    fn run(waiter: *Waiter) void {
+        waiter.result = take(testing.io, waiter.config, &waiter.stop, 30_000, .{
+            .context = waiter,
+            .publish = publish,
+        });
+        waiter.taken.store(true, .release);
+    }
+};
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
+test "build gate: a third build waits while two hold the slots, then takes the freed one" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const config = try test_config(arena.allocator(), &tmp);
+    const never: std.atomic.Value(bool) = .init(false);
+    var first = take(io, config, &never, 0, null).slot;
+    var second = take(io, config, &never, 0, null).slot;
+    // All slots held: a look with no wait time ends at once.
+    try testing.expect(take(io, config, &never, 0, null) == .timed_out);
+    var waiter: Waiter = .{ .config = config };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    try io.sleep(.fromMilliseconds(3 * POLL_MS), .awake);
+    try testing.expect(!waiter.taken.load(.acquire));
+    first.release(io);
+    thread.join();
+    try testing.expect(waiter.result == .slot);
+    try testing.expectEqual(1, waiter.lines);
+    // The waiter took the freed slot; none is left.
+    try testing.expect(take(io, config, &never, 0, null) == .timed_out);
+    waiter.result.slot.release(io);
+    second.release(io);
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
+test "build gate: waiters hold no slot, a stop ends a wait, no folder means no limit" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const config = try test_config(arena.allocator(), &tmp);
+    const never: std.atomic.Value(bool) = .init(false);
+    var first = take(io, config, &never, 0, null).slot;
+    var second = take(io, config, &never, 0, null).slot;
+    // Two waiters while all slots are held (lesson 130): one release lets one in, not none.
+    var waiters: [2]Waiter = .{ .{ .config = config }, .{ .config = config } };
+    var threads: [2]std.Thread = undefined;
+    for (&threads, &waiters) |*thread, *waiter| {
+        thread.* = try std.Thread.spawn(.{}, Waiter.run, .{waiter});
+    }
+    first.release(io);
+    var taken_count: u32 = 0;
+    // Each pass waits one poll; the bound is the waiters' own time limit.
+    for (0..150) |_| {
+        taken_count = @intFromBool(waiters[0].taken.load(.acquire)) +
+            @intFromBool(waiters[1].taken.load(.acquire));
+        if (taken_count > 0) break;
+        try io.sleep(.fromMilliseconds(POLL_MS), .awake);
+    }
+    try testing.expectEqual(1, taken_count);
+    const late: u32 = if (waiters[0].taken.load(.acquire)) 1 else 0;
+    waiters[late].stop.store(true, .release);
+    for (threads) |thread| thread.join();
+    try testing.expect(waiters[late].result == .stopped);
+    waiters[1 - late].result.slot.release(io);
+    second.release(io);
+    try testing.expect(take(io, .{}, &never, 0, null) == .unlimited);
+}

@@ -10,6 +10,7 @@ const Io = std.Io;
 const Harness = @import("harness.zig");
 const catalog = @import("catalog.zig");
 const outcome = @import("outcome.zig");
+const build_gate = @import("build_gate.zig");
 const cap_module = @import("cap.zig");
 const bash_module = @import("bash.zig");
 const agent_tools = @import("agent_tools.zig");
@@ -195,6 +196,107 @@ test "harness bash tool status: progress is separate from output" {
     try testing.expect(path.len > 0);
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, path, .{}));
     try testing.expect(std.mem.find(u8, result.text, "checks 1/3") == null);
+}
+
+// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n -i -E
+// "disk|statfs|free_bytes" a0301b53d -- src finds no disk guard or build slot.
+test "harness bash build gate: a build frees its slot when it ends or fails" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const base = try fixture.tmp.dir.realPathFileAlloc(io, ".", arena);
+    const gate: build_gate.Config = .{
+        .slots_dir = try std.fs.path.join(arena, &.{ base, "slots" }),
+        .slots = 1,
+        .floor_bytes = 0,
+    };
+    fixture.harness.procs.build_gate = gate;
+    const never: std.atomic.Value(bool) = .init(false);
+    const failed = fixture.bash(
+        \\{"command":"exit 3 # zig build"}
+    );
+    try testing.expect(failed.failed);
+    var after_fail = build_gate.take(io, gate, &never, 0, null).slot;
+    after_fail.release(io);
+    const passed = fixture.bash(
+        \\{"command":"echo built # zig build"}
+    );
+    try testing.expect(!passed.failed);
+    try testing.expectEqualStrings("built\n", passed.text);
+    var after_pass = build_gate.take(io, gate, &never, 0, null).slot;
+    after_pass.release(io);
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
+test "harness bash build gate: a held slot holds builds, not other commands" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const base = try fixture.tmp.dir.realPathFileAlloc(io, ".", arena);
+    const gate: build_gate.Config = .{
+        .slots_dir = try std.fs.path.join(arena, &.{ base, "slots" }),
+        .slots = 1,
+        .floor_bytes = 0,
+    };
+    fixture.harness.procs.build_gate = gate;
+    const never: std.atomic.Value(bool) = .init(false);
+    var held = build_gate.take(io, gate, &never, 0, null).slot;
+    defer held.release(io);
+    // Not a build: it runs at once.
+    const plain = fixture.bash(
+        \\{"command":"echo hi"}
+    );
+    try testing.expect(!plain.failed);
+    try testing.expectEqualStrings("hi\n", plain.text);
+    // A build waits for its time limit, then is refused and does not run.
+    const held_build = fixture.bash(
+        \\{"command":"touch ran # zig build","timeout":1}
+    );
+    try testing.expect(held_build.failed);
+    try testing.expectEqualStrings(
+        "Refused: no build slot became free in 1 s (1/1 held). No command ran. " ++
+            "Run the build again when another build ends.",
+        held_build.text,
+    );
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "root/ran", .{}));
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
+test "harness bash build gate: free disk under the floor refuses a build and a check" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    // No real volume has this much free: every build is under the floor.
+    fixture.harness.procs.build_gate = .{ .floor_bytes = std.math.maxInt(u64) };
+    const refused = fixture.bash(
+        \\{"command":"touch ran # zig build"}
+    );
+    try testing.expect(refused.failed);
+    try testing.expect(std.mem.startsWith(u8, refused.text, "Refused: the disk has "));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        refused.text,
+        " GiB. No command ran. Free disk space first: delete the build folders of ended work " ++
+            "(.zig-cache, zig-out), or report the block. Then run the build again.",
+    ));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "root/ran", .{}));
+    const check_result = try fixture.check("touch ran # zig build test", 5, &fixture.no_stop);
+    try testing.expectEqual(outcome.State.not_started, check_result.state);
+    try testing.expect(std.mem.startsWith(u8, check_result.report, "Refused: the disk has "));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "root/ran", .{}));
+    // Not a build: the floor does not apply.
+    const plain = fixture.bash(
+        \\{"command":"echo hi"}
+    );
+    try testing.expectEqualStrings("hi\n", plain.text);
 }
 
 // Occupy every ordinary slot so the next model call uses a fresh shell.
