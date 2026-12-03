@@ -1863,28 +1863,25 @@ fn search_build(
 ) Error!void {
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "side_search",
-        .semantic = .button,
-        .insets = if (pixels) .{ .left = .row_gap, .right = .md } else .{},
-        .width = .grow,
-        .height = .{ .fixed = sizes.search },
-        .gap = .md,
-        .fill = if (hit.hovered) .hover else if (pixels) ctx.options.theme.title_fill else .none,
-        .radius = .round,
-        .align_y = .center,
-    });
+    const fill: ColorToken = if (hit.hovered)
+        .hover
+    else if (pixels) ctx.options.theme.title_fill else .none;
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    try kit.IconTile.put(ctx, @src(), .oct_search, sizes.icon_tile, color, null);
     var buffer: [TEXT_BYTES_MAX]u8 = undefined;
     const caption = if (pixels)
         fit_text(ctx, .ui, "Search", @max(0, width - row_min), &buffer)
     else
         "Search";
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var field = div().with_id(id).tag("side_search").semantic(.button).flex_row().w(.grow)
+        .h(.{ .fixed = sizes.search }).gap(.md).bg(fill).rounded(.round).items_center()
+        .child(kit.IconTile.new(.oct_search, sizes.icon_tile).text_color(color));
+    if (pixels) field = field.pl(.row_gap).pr(.md);
     if (caption.len > 0) {
-        _ = try ymui.label(ctx, @src(), caption, .{ .color = color, .wrap = .none });
+        field = field.child(elements.text(caption).text_color(color).whitespace_nowrap());
     }
-    ymui.box_end(ctx);
+    try tree.lower(ctx, field);
     const eye: Icon = if (app.side.active_only) .eye_off else .eye;
     const eye_tip = if (app.side.active_only) "Show all sessions" else "Show active sessions only";
     const eye_look: kit.IconButton.Options = .{
