@@ -792,6 +792,11 @@ const NAME_SRC = name_src();
 const MARGIN_SRC = margin_src();
 const SCROLL_SRC = scroll_src();
 
+fn position_at(position: u32) SourceLocation {
+    var src = POSITION_SRC;
+    src.column = position;
+    return src;
+}
 fn position_src() SourceLocation {
     return @src();
 }
@@ -829,7 +834,8 @@ const Open = struct {
 
 fn src_and_key(node: *const Node, position: u32) struct { SourceLocation, Key } {
     return switch (node.name) {
-        .position => .{ POSITION_SRC, .{ .number = position } },
+        // The position goes in the column: one hash input less than a number key.
+        .position => .{ position_at(position), .none },
         .text => |name| .{ NAME_SRC, .{ .text = name } },
         .src => |location| .{ location.*, .none },
     };
