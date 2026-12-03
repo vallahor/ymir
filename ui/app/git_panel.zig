@@ -1039,8 +1039,8 @@ pub const Panel = struct {
     }
 
     fn draw_status_tab(panel: *Panel, ctx: *Context) Error!void {
-        const status_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_status_tab").w(.grow).p(.sm).gap(.sm));
+        const status_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_status_tab"));
         defer status_tab.end(ctx);
 
         // Changes header + Stage all / Unstage all
