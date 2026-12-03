@@ -1,10 +1,9 @@
 //! The components on top of the elements: flex rows and columns, a spacer, an icon button, a
-//! list item, a toggle, a divider and a segmented control. Each takes `@src()` first, tokens and
+//! list item, a checkbox, a divider and a segmented control. Each takes `@src()` first, tokens and
 //! a style; it reads its events before it draws (`element.interact`), and a tab stop shows the
 //! focus ring after Tab only.
 
 const std = @import("std");
-const metrics = @import("metrics.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
@@ -68,61 +67,6 @@ pub fn divider(ctx: *Context, src: SourceLocation, options: DividerOptions) Erro
         },
     });
     element.box_end(ctx);
-}
-
-pub const IconButtonOptions = struct {
-    tip: []const u8 = "",
-    accessible_label: ?[]const u8 = null,
-    align_x: element.Align = .center,
-    key: Key = .none,
-    tag: []const u8 = "",
-    on: bool = false,
-    disabled: bool = false,
-    tab_index: u16 = 0,
-};
-
-/// A button with an icon and no frame. True on a click or on Enter or Space.
-pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, options: IconButtonOptions) Error!bool {
-    std.debug.assert(icon != .none);
-    const id = try ctx.make_id(src, options.key);
-    const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
-    return icon_button_at(ctx, src, id, hit, icon, options);
-}
-
-/// The icon button of `icon_button` for an id and an interaction that the caller made, as the
-/// element `IconButton.plain` does.
-pub fn icon_button_at(
-    ctx: *Context,
-    src: SourceLocation,
-    id: Id,
-    hit: element.Interaction,
-    icon: command.Icon,
-    options: IconButtonOptions,
-) Error!bool {
-    std.debug.assert(icon != .none);
-    const states = hit.states(options.on, options.disabled);
-    const resolved = try element.resolve_hover(ctx, src, id, .icon, states);
-    const side = element.ButtonSize.medium.height(&ctx.metrics);
-    try element.styled_open(ctx, id, resolved, .{
-        .width = side,
-        .height = side,
-        .align_x = options.align_x,
-        .align_y = .center,
-        .overlay_border = true,
-        .tag = options.tag,
-        .semantic = .button,
-        .accessible_label = options.accessible_label orelse @tagName(icon),
-    });
-    try @import("tooltip.zig").Tooltip.new(id).text(options.tip).side(.below).show(ctx);
-    _ = try element.label(ctx, src, icon.glyph(), .{
-        .color = resolved.text(),
-        .mods = resolved.focus_mark(&ctx.metrics),
-        .icon = icon,
-        .icon_size = .medium,
-        .wrap = .none,
-    });
-    ctx.close();
-    return hit.fired();
 }
 
 pub const ListItemOptions = struct {
@@ -211,15 +155,11 @@ fn item(
     return hit.fired();
 }
 
-pub const ToggleOptions = struct {
+pub const CheckboxOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
-    /// The switch uses these options. The checkbox keeps its own geometry.
-    label_placement: enum(u8) { before, after } = .after,
-    size: metrics.ControlSize = .default,
-    hint: []const u8 = "",
 };
 
 /// A checked setting: its box and label share one pointer and keyboard target.
@@ -228,7 +168,7 @@ pub fn checkbox(
     src: SourceLocation,
     text: []const u8,
     on: *bool,
-    options: ToggleOptions,
+    options: CheckboxOptions,
 ) Error!bool {
     const id = try ctx.make_id(src, options.key);
     const hit = try element.interact(ctx, src, id, .{
@@ -275,85 +215,6 @@ pub fn checkbox(
     });
     ctx.close();
     return hit.fired();
-}
-
-/// A switch with a label. A click, Enter or Space flips `on`; true when it flipped.
-pub fn toggle(
-    ctx: *Context,
-    src: SourceLocation,
-    text: []const u8,
-    on: *bool,
-    options: ToggleOptions,
-) Error!bool {
-    const id = try ctx.make_id(src, options.key);
-    const hit = try element.interact(ctx, src, id, .{
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-    });
-    const flipped = hit.fired();
-    if (flipped) on.* = !on.*;
-    var row = element.resolve(ctx, .subtle, .xs, hit.states(false, options.disabled));
-    // The track paints the checked look; the switch owns the checked state.
-    row.states.on = on.*;
-    try element.styled_open(ctx, id, row, .{
-        .overlay_border = true,
-        .align_y = .center,
-        .gap = .md,
-        .tag = options.tag,
-        .semantic = .toggle,
-        .accessible_label = text,
-    });
-    if (options.hint.len > 0) try @import("tooltip.zig").Tooltip.new(id)
-        .text(options.hint)
-        .side(.below)
-        .show(ctx);
-    if (options.label_placement == .before) try switch_label(ctx, src, text, row);
-    const track = element.resolve(ctx, .toggle, .none, .{
-        .hover = hit.hovered,
-        .on = on.*,
-        .disabled = options.disabled,
-    });
-    const track_id = try ctx.make_id(src, .{ .text = "track" });
-    const pixel = ctx.metrics.unit == .pixel;
-    const scale = ctx.metrics.line / 20;
-    const height: f32 = switch (options.size) {
-        .compact => 16,
-        .default => 20,
-        .medium => 24,
-        .large => 28,
-    };
-    try element.styled_open(ctx, track_id, track, .{
-        .width = .{ .fixed = if (pixel) (2 * height - 4) * scale else 2 },
-        .height = .{ .fixed = if (pixel) height * scale else 1 },
-        .padding = .xs,
-        .align_x = if (on.*) .end else .start,
-        .align_y = .center,
-    });
-    const knob: element.Sizing = .{ .fixed = if (pixel) (height - 4) * scale else 1 };
-    _ = try element.box_begin(ctx, @src(), .{
-        .width = knob,
-        .height = knob,
-        .radius = .card,
-        .fill = if (options.disabled) .faint else .strong,
-    });
-    ctx.close();
-    ctx.close();
-    if (options.label_placement == .after) try switch_label(ctx, src, text, row);
-    ctx.close();
-    return flipped;
-}
-
-fn switch_label(
-    ctx: *Context,
-    src: SourceLocation,
-    text: []const u8,
-    row: element.Resolved,
-) Error!void {
-    _ = try element.label(ctx, src, text, .{
-        .color = row.text(),
-        .mods = row.focus_mark(&ctx.metrics),
-        .wrap = .none,
-    });
 }
 
 pub const SegmentedOptions = struct {

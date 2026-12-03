@@ -1,6 +1,7 @@
 //! An inline status message. The caller decides whether a close request hides it.
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -183,7 +184,7 @@ fn draw(ctx: *Context, src: SourceLocation, options: Options) Error!Result {
             if (title orelse description) |line| ctx.align_icon_to_label(mark, line);
         }
         if (options.action.len > 0) {
-            result.action = try buttons.button(ctx, @src(), options.action, .{
+            result.action = try Button.draw(ctx, @src(), options.action, .{
                 .tag = options.action_tag,
                 .variant = .link,
                 .size = .compact,
@@ -192,7 +193,7 @@ fn draw(ctx: *Context, src: SourceLocation, options: Options) Error!Result {
             });
         }
     }
-    if (options.dismissable) result.closed = try buttons.icon_only(ctx, @src(), .close, .{
+    if (options.dismissable) result.closed = try IconButton.button(ctx, @src(), .close, .{
         .tag = options.close_tag,
         .accessible_label = "Dismiss alert",
         .size = .compact,

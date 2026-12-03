@@ -1,6 +1,6 @@
 const std = @import("std");
 const toolbar = @import("toolbar.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const metrics = @import("metrics.zig");
@@ -38,7 +38,7 @@ const Screen = struct {
             screen.count += 1;
         }
         toolbar.toolbar_end(ctx);
-        _ = try buttons.button(ctx, @src(), "After", .{ .tag = "after" });
+        _ = try Button.draw(ctx, @src(), "After", .{ .tag = "after" });
     }
 };
 

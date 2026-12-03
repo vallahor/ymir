@@ -4,9 +4,10 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const bubble = @import("bubble.zig");
 const badge = @import("badge.zig");
+const Badge = @import("kit/badge.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -135,7 +136,7 @@ pub fn message_end(ctx: *Context, frame: Frame) Error!?u32 {
         .align_y = .center,
     });
     defer element.box_end(ctx);
-    if (options.status != .none) try badge.badge(ctx, @src(), options.status.caption(), .{
+    if (options.status != .none) try Badge.draw(ctx, @src(), options.status.caption(), .{
         .tone = switch (options.status) {
             .none, .sent => .neutral,
             .sending => .accent,
@@ -163,7 +164,7 @@ fn footer_actions(ctx: *Context, frame: Frame, footer: id_file.Id) Error!?u32 {
     if (!visible) return null;
     var picked: ?u32 = null;
     for (actions, 0..) |action, index| {
-        if (try buttons.button(ctx, src, action.label, .{
+        if (try Button.draw(ctx, src, action.label, .{
             .key = .{ .number = index },
             .tag = action.tag,
             .variant = .subtle,

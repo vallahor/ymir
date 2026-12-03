@@ -414,7 +414,7 @@ pub const Panel = struct {
             .{ .state = .ended, .label = "Done", .tag = "net_filter_ended" },
         };
         for (filters, 0..) |choice, idx| {
-            if (try ymui.buttons.button(ctx, @src(), choice.label, .{
+            if (try ymui.Button.draw(ctx, @src(), choice.label, .{
                 .key = .{ .number = idx },
                 .tag = choice.tag,
                 .variant = .subtle,
@@ -429,7 +429,7 @@ pub const Panel = struct {
             }
         }
         try ymui.spacer(ctx, @src(), .none);
-        if (try ymui.buttons.icon_only(ctx, @src(), .refresh, .{
+        if (try ymui.IconButton.button(ctx, @src(), .refresh, .{
             .tag = "net_refresh",
             .accessible_label = "Refresh nets",
             .tooltip_text = "Refresh nets",
@@ -462,7 +462,7 @@ pub const Panel = struct {
                 .with_id(row_id));
             defer row.end(ctx);
 
-            if (try ymui.buttons.button(ctx, @src(), label, .{
+            if (try ymui.Button.draw(ctx, @src(), label, .{
                 .key = .{ .number = idx },
                 .tag = row_tag,
                 .variant = .subtle,
@@ -479,7 +479,7 @@ pub const Panel = struct {
                 ctx.refresh(@src());
             }
             const look = state_badge(run.state);
-            try ymui.badge(ctx, @src(), look.label, .{
+            try ymui.Badge.draw(ctx, @src(), look.label, .{
                 .key = .{ .number = idx },
                 .tone = look.tone,
             });
@@ -518,10 +518,10 @@ pub const Panel = struct {
             .wrap = .none,
         });
         const badge = state_badge(detail.state);
-        try ymui.badge(ctx, @src(), badge.label, .{ .tag = "net_state_badge", .tone = badge.tone });
+        try ymui.Badge.draw(ctx, @src(), badge.label, .{ .tag = "net_state_badge", .tone = badge.tone });
         if (panel.state.last_progress) |progress| {
             const p_badge = progress_badge(progress);
-            try ymui.badge(ctx, @src(), p_badge.label, .{
+            try ymui.Badge.draw(ctx, @src(), p_badge.label, .{
                 .tag = "net_progress_badge",
                 .tone = p_badge.tone,
             });
@@ -549,7 +549,7 @@ pub const Panel = struct {
             action: wire.NetControlAction,
             label: []const u8,
             tag: []const u8,
-            variant: ymui.buttons.Variant,
+            variant: ymui.Button.Variant,
         };
         const items = [_]ControlButton{
             .{ .action = .pause, .label = "Pause", .tag = "net_pause", .variant = .secondary },
@@ -559,7 +559,7 @@ pub const Panel = struct {
         };
         for (items, 0..) |item, idx| {
             const allowed = can_control(detail.state, item.action);
-            if (try ymui.buttons.button(ctx, @src(), item.label, .{
+            if (try ymui.Button.draw(ctx, @src(), item.label, .{
                 .key = .{ .number = idx },
                 .tag = item.tag,
                 .variant = item.variant,
@@ -593,7 +593,7 @@ pub const Panel = struct {
             .{ .tab = .edit, .label = edit_label, .tag = "net_tab_edit" },
         };
         for (specs, 0..) |spec, idx| {
-            if (try ymui.buttons.button(ctx, @src(), spec.label, .{
+            if (try ymui.Button.draw(ctx, @src(), spec.label, .{
                 .key = .{ .number = idx },
                 .tag = spec.tag,
                 .variant = .subtle,
@@ -682,7 +682,7 @@ pub const Panel = struct {
 
         const replay_bar = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
             .at(@src()).tag("net_replay_bar"));
-        if (try ymui.buttons.button(ctx, @src(), "Prev", .{
+        if (try ymui.Button.draw(ctx, @src(), "Prev", .{
             .tag = "net_replay_prev",
             .variant = .subtle,
             .size = .compact,
@@ -698,7 +698,7 @@ pub const Panel = struct {
             panel.replay_index = if (scrub_val >= log_count) null else @intCast(scrub_val);
             ctx.refresh(@src());
         }
-        if (try ymui.buttons.button(ctx, @src(), "Next", .{
+        if (try ymui.Button.draw(ctx, @src(), "Next", .{
             .tag = "net_replay_next",
             .variant = .subtle,
             .size = .compact,
@@ -708,7 +708,7 @@ pub const Panel = struct {
             panel.replay_index = if (next_val >= log_count) null else @intCast(next_val);
             ctx.refresh(@src());
         }
-        if (try ymui.buttons.button(ctx, @src(), "Live", .{
+        if (try ymui.Button.draw(ctx, @src(), "Live", .{
             .tag = "net_replay_live",
             .variant = .primary,
             .size = .compact,
@@ -746,11 +746,11 @@ pub const Panel = struct {
             defer row.end(ctx);
 
             const kind_look = event_badge(entry.kind);
-            try ymui.badge(ctx, @src(), kind_look.label, .{
+            try ymui.Badge.draw(ctx, @src(), kind_look.label, .{
                 .key = .{ .number = idx },
                 .tone = kind_look.tone,
             });
-            if (try ymui.buttons.button(ctx, @src(), summary, .{
+            if (try ymui.Button.draw(ctx, @src(), summary, .{
                 .key = .{ .number = idx },
                 .tag = row_tag,
                 .variant = .subtle,
@@ -774,7 +774,7 @@ pub const Panel = struct {
 
         const edit_bar = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src())
             .tag("net_edit_bar"));
-        if (try ymui.buttons.button(ctx, @src(), "Apply edit", .{
+        if (try ymui.Button.draw(ctx, @src(), "Apply edit", .{
             .tag = "net_edit_save",
             .variant = .primary,
             .size = .compact,
@@ -786,7 +786,7 @@ pub const Panel = struct {
             } };
             ctx.refresh(@src());
         }
-        if (try ymui.buttons.button(ctx, @src(), "Revert", .{
+        if (try ymui.Button.draw(ctx, @src(), "Revert", .{
             .tag = "net_edit_revert",
             .variant = .secondary,
             .size = .compact,
@@ -921,7 +921,7 @@ fn draw_place_card(
         .accent
     else
         .neutral;
-    try ymui.badge(ctx, @src(), count_text, .{ .tone = tone });
+    try ymui.Badge.draw(ctx, @src(), count_text, .{ .tone = tone });
     if (note.len > 0) {
         _ = try ymui.label(ctx, @src(), note, .{ .role = .small, .color = .muted });
     }
@@ -969,7 +969,7 @@ fn draw_transitions(
             .at(@src()));
         _ = try ymui.label(ctx, @src(), tr.name, .{ .role = .bold, .wrap = .none });
         const h_look = handler_badge(tr.handler);
-        try ymui.badge(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
+        try ymui.Badge.draw(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
         var open_for_tr: u32 = 0;
         for (open_ops) |op| {
             if (std.mem.eql(u8, op.transition, tr.name)) open_for_tr += 1;
@@ -977,7 +977,7 @@ fn draw_transitions(
         if (open_for_tr > 0) {
             var open_buf: [32]u8 = undefined;
             const open_txt = std.mem.print(&open_buf, "{d} open", .{open_for_tr}) catch "open";
-            try ymui.badge(ctx, @src(), open_txt, .{ .tone = .warning });
+            try ymui.Badge.draw(ctx, @src(), open_txt, .{ .tone = .warning });
         }
         title_row.end(ctx);
 
@@ -1004,7 +1004,7 @@ fn draw_open_ops(ctx: *Context, ops: []const nets.OpenOp) Error!void {
         _ = try ymui.label(ctx, @src(), op.id, .{ .role = .mono, .color = .strong, .wrap = .none });
         _ = try ymui.label(ctx, @src(), op.transition, .{ .role = .bold, .wrap = .none });
         const h_look = handler_badge(op.handler);
-        try ymui.badge(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
+        try ymui.Badge.draw(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
         title_row.end(ctx);
 
         if (op.args.len > 0) {
@@ -1040,9 +1040,9 @@ fn draw_replay_card(ctx: *Context, snap: nets.ReplaySnapshot) Error!void {
     ) catch "";
     _ = try ymui.label(ctx, @src(), head, .{ .role = .bold, .wrap = .none });
     const s_look = state_badge(snap.state);
-    try ymui.badge(ctx, @src(), s_look.label, .{ .tone = s_look.tone });
+    try ymui.Badge.draw(ctx, @src(), s_look.label, .{ .tone = s_look.tone });
     const k_look = event_badge(snap.kind);
-    try ymui.badge(ctx, @src(), k_look.label, .{ .tone = k_look.tone });
+    try ymui.Badge.draw(ctx, @src(), k_look.label, .{ .tone = k_look.tone });
     title_row.end(ctx);
 
     for (snap.places, 0..) |place, idx| {
@@ -1077,7 +1077,7 @@ fn draw_refusals(ctx: *Context, refusals: []const nets.Refusal) Error!void {
         defer row.end(ctx);
 
         const look = refusal_badge(refusal.kind);
-        try ymui.badge(ctx, @src(), look.label, .{ .tone = look.tone });
+        try ymui.Badge.draw(ctx, @src(), look.label, .{ .tone = look.tone });
         var loc_buf: [32]u8 = undefined;
         const loc = if (refusal.line > 0)
             std.mem.print(&loc_buf, "line {d}", .{refusal.line}) catch "line ?"

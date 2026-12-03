@@ -126,7 +126,7 @@ pub fn draw(
     _ = try ymui.label(ctx, @src(), "Image", .{});
     try ymui.spacer(ctx, @src(), .none);
     _ = try ymui.label(ctx, @src(), "Fit", .{ .role = .small });
-    if (try ymui.button(ctx, @src(), "Close", .{ .style = .subtle })) {
+    if (try ymui.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
         preview.shown = false;
         ctx.refresh(@src());
     }
@@ -202,7 +202,7 @@ fn draw_tabs(
         ymui.box_end(ctx);
     }
     try ymui.spacer(ctx, @src(), .none);
-    if (try ymui.button(ctx, @src(), "Close", .{ .style = .subtle })) {
+    if (try ymui.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
         preview.shown = false;
         pipeline.panel_on = false;
         ctx.refresh(@src());
@@ -322,7 +322,7 @@ fn draw_tabs(
         });
     }
     try ymui.spacer(ctx, @src(), .none);
-    if (try ymui.button(ctx, @src(), "Fit", .{ .style = .subtle })) {
+    if (try ymui.Button.wide(ctx, @src(), "Fit", .{ .variant = .subtle })) {
         pipeline.zoom = 0;
         pipeline.at_x = 0;
         pipeline.at_y = 0;

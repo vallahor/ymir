@@ -5,8 +5,9 @@
 const InputGroup = @This();
 
 const std = @import("std");
+const IconButton = @import("kit/icon_button.zig");
+const button_kit = @import("kit/button.zig");
 const Input = @import("input.zig");
-const buttons = @import("buttons.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -41,7 +42,7 @@ pub const Button = struct {
     face: @import("toggle.zig").Face,
     tag: []const u8 = "",
     size: @import("metrics.zig").ControlSize = .compact,
-    variant: ?buttons.Variant = null,
+    variant: ?button_kit.Variant = null,
     disabled: bool = false,
 };
 
@@ -339,14 +340,14 @@ fn addon(ctx: *Context, src: SourceLocation, face: Addon, state: AddonState) Err
             return !state.disabled and fired;
         },
         .button => |button| return switch (button.face) {
-            .text => |text| buttons.button(ctx, src, text, .{
+            .text => |text| button_kit.draw(ctx, src, text, .{
                 .tag = button.tag,
                 .size = button.size,
                 .variant = button.variant orelse .secondary,
                 .disabled = state.disabled or button.disabled,
                 .tab_index = state.tab_index,
             }),
-            .icon => |icon| buttons.icon_only(ctx, src, icon.glyph, .{
+            .icon => |icon| IconButton.button(ctx, src, icon.glyph, .{
                 .tag = button.tag,
                 .size = button.size,
                 .variant = button.variant orelse .icon,

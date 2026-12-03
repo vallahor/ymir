@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const badges = @import("badge.zig");
+const Badge = @import("kit/badge.zig");
 const command = @import("command.zig");
 const component = @import("component.zig");
 const context = @import("context.zig");
@@ -212,7 +213,7 @@ pub fn sidebar_item(
             });
             ctx.align_icon_to_label(icon, title);
         }
-        if (options.badge.len > 0) try badges.badge(ctx, @src(), options.badge, .{
+        if (options.badge.len > 0) try Badge.draw(ctx, @src(), options.badge, .{
             .tone = options.badge_tone,
             .disabled = disabled,
         });

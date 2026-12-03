@@ -4,7 +4,7 @@ const std = @import("std");
 const calendar_file = @import("calendar.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const time_field = @import("time_field.zig");
 const popover = @import("popover.zig");
 const metrics = @import("metrics.zig");
@@ -439,7 +439,7 @@ fn draw_presets(
             value.valid() and options.calendar.allows(value.date)
         else
             options.calendar.allows(value);
-        if (try buttons.button(ctx, @src(), preset.label, .{
+        if (try Button.draw(ctx, @src(), preset.label, .{
             .key = .{ .number = index },
             .tag = preset.tag,
             .variant = .subtle,

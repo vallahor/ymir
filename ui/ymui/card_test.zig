@@ -2,7 +2,7 @@ const std = @import("std");
 const Card = @import("kit/card.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
 
@@ -32,7 +32,7 @@ const Screen = struct {
         _ = try Card.new().variant(.group).title("Group").tag("group").begin(ctx, @src());
         _ = try element.label(ctx, @src(), "Group content", .{});
         Card.end(ctx);
-        _ = try buttons.button(ctx, @src(), "Next", .{ .tag = "next" });
+        _ = try Button.draw(ctx, @src(), "Next", .{ .tag = "next" });
         ctx.close();
     }
 };

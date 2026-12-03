@@ -1,7 +1,7 @@
 const std = @import("std");
 const palette = @import("command_palette.zig");
 const context = @import("context.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const event = @import("event.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
@@ -47,7 +47,7 @@ const Screen = struct {
     backed: bool = false,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        if (try buttons.button(ctx, @src(), "Open", .{ .tag = "open" })) screen.open = true;
+        if (try Button.draw(ctx, @src(), "Open", .{ .tag = "open" })) screen.open = true;
         const state = &screen.state;
         const result = try palette.command_palette(ctx, @src(), &screen.open, state, COMMANDS, .{
             .tag = "palette",

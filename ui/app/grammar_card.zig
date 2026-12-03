@@ -397,10 +397,10 @@ pub const GrammarCard = struct {
                     if (!installable and (button.choice == .all or button.choice == .choose)) {
                         continue;
                     }
-                    const pressed = try ymui.button(ctx, @src(), button.text, .{
+                    const pressed = try ymui.Button.wide(ctx, @src(), button.text, .{
                         .key = .{ .number = @backingInt(button.choice) },
                         .tag = button.tag,
-                        .style = if (button.choice == .all) .filled else .subtle,
+                        .variant = if (button.choice == .all) .secondary else .subtle,
                     });
                     // One answer per frame: the first pressed button's.
                     if (pressed and answer == null and card.mode == .offer) {
@@ -409,7 +409,7 @@ pub const GrammarCard = struct {
                 }
             },
             .progress => {
-                if (try ymui.button(ctx, @src(), "Close", .{ .tag = "grammar_close" })) {
+                if (try ymui.Button.wide(ctx, @src(), "Close", .{ .tag = "grammar_close" })) {
                     card.mode = .hidden;
                 }
             },

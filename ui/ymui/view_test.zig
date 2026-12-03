@@ -1,5 +1,6 @@
 //! Black-box tests of a retained row. The reference builds the same children without a view.
 const std = @import("std");
+const Button = @import("kit/button.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
 const element = @import("element.zig");
@@ -31,7 +32,7 @@ const Row = struct {
             defer if (row.retained) view.end(ctx);
             row.builds += 1;
             _ = try element.label(ctx, @src(), row.title, .{ .tag = "caption" });
-            if (try element.button(ctx, @src(), "Open", .{ .tag = "open" })) row.clicks += 1;
+            if (try Button.wide(ctx, @src(), "Open", .{ .tag = "open" })) row.clicks += 1;
         }
         component.row_end(ctx);
         _ = try element.label(ctx, @src(), "After the row", .{});

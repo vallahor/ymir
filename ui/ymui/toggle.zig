@@ -1,7 +1,8 @@
 //! Text or icon buttons with an on look, alone or in a group.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -22,7 +23,7 @@ pub const Options = struct {
     tag: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
-    variant: buttons.Variant = .subtle,
+    variant: Button.Variant = .subtle,
     size: metrics.ControlSize = .default,
 };
 
@@ -109,7 +110,7 @@ pub fn toggle_group(
 
 fn draw(ctx: *Context, src: SourceLocation, face: Face, on: bool, options: Options) Error!bool {
     return switch (face) {
-        .text => |label| buttons.button(ctx, src, label, .{
+        .text => |label| Button.draw(ctx, src, label, .{
             .key = options.key,
             .tag = options.tag,
             .disabled = options.disabled,
@@ -118,7 +119,7 @@ fn draw(ctx: *Context, src: SourceLocation, face: Face, on: bool, options: Optio
             .size = options.size,
             .on = on,
         }),
-        .icon => |icon| buttons.icon_only(ctx, src, icon.glyph, .{
+        .icon => |icon| IconButton.button(ctx, src, icon.glyph, .{
             .key = options.key,
             .tag = options.tag,
             .disabled = options.disabled,

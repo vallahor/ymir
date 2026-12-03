@@ -1161,7 +1161,7 @@ pub const AskCard = struct {
             .align_y = .center,
         });
         const low = draft.number <= q.number_min;
-        if (try ymui.button(ctx, @src(), "−", .{ .disabled = low })) {
+        if (try ymui.Button.wide(ctx, @src(), "−", .{ .disabled = low })) {
             ask.step(q, draft, -1);
             ctx.refresh(@src());
         }
@@ -1171,7 +1171,7 @@ pub const AskCard = struct {
             _ = try ymui.label(ctx, @src(), value, .{ .role = .medium, .wrap = .none });
         }
         const high = draft.number >= q.number_max;
-        if (try ymui.button(ctx, @src(), "+", .{ .disabled = high })) {
+        if (try ymui.Button.wide(ctx, @src(), "+", .{ .disabled = high })) {
             ask.step(q, draft, 1);
             ctx.refresh(@src());
         }
@@ -1614,7 +1614,7 @@ pub const AskCard = struct {
             try draw_chip(ctx, chip, key, chip_max, sources);
         }
         if (option.recommended) {
-            try ymui.badge(ctx, @src(), TEXT_RECOMMENDED, .{
+            try ymui.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
                 .key = row_key,
                 .tag = "ask_recommended",
                 .tone = .accent,
@@ -1626,12 +1626,12 @@ pub const AskCard = struct {
             }
         }
         if (q.kind == .rank) {
-            if (try ymui.button(ctx, @src(), "↑", .{ .key = row_key, .size = .compact })) {
+            if (try ymui.Button.wide(ctx, @src(), "↑", .{ .key = row_key, .size = .compact })) {
                 ask.move(draft, position, position -| 1);
                 card.hi = index;
                 card.sync_shown();
             }
-            if (try ymui.button(ctx, @src(), "↓", .{ .key = row_key, .size = .compact })) {
+            if (try ymui.Button.wide(ctx, @src(), "↓", .{ .key = row_key, .size = .compact })) {
                 ask.move(draft, position, @min(position + 1, q.options.len - 1));
                 card.hi = index;
                 card.sync_shown();
@@ -1782,8 +1782,10 @@ pub const AskCard = struct {
         }
         try ymui.spacer(ctx, @src(), .none);
         var outcome: ?Outcome = null;
-        if (try ymui.button(ctx, @src(), TEXT_CANCEL, .{ .tag = "ask_cancel" })) outcome = .cancel;
-        if (try ymui.button(ctx, @src(), TEXT_DECIDE, .{ .tag = "ask_decide" })) {
+        if (try ymui.Button.wide(ctx, @src(), TEXT_CANCEL, .{
+            .tag = "ask_cancel",
+        })) outcome = .cancel;
+        if (try ymui.Button.wide(ctx, @src(), TEXT_DECIDE, .{ .tag = "ask_decide" })) {
             draft.delegated = true;
             draft.text_len = 0;
             outcome = card.primary();
@@ -1794,20 +1796,20 @@ pub const AskCard = struct {
             .show(ctx);
         const back = card.next_visible(-1);
         if (back != card.cur) {
-            const options: ymui.element.ButtonOptions = .{ .tag = "ask_prev" };
-            if (try ymui.button(ctx, @src(), TEXT_PREVIOUS, options)) card.go_to(back);
+            const options: ymui.Button.Options = .{ .tag = "ask_prev" };
+            if (try ymui.Button.wide(ctx, @src(), TEXT_PREVIOUS, options)) card.go_to(back);
         }
         const last = card.next_visible(1) == card.cur;
         const label = if (!last)
             TEXT_NEXT
         else if (card.questions.len > 1) TEXT_SUBMIT_ALL else TEXT_SUBMIT;
         const can = ask.answered(q, &card.drafts[card.cur]);
-        const primary_options: ymui.element.ButtonOptions = .{
+        const primary_options: ymui.Button.Options = .{
             .tag = "ask_next",
-            .style = .filled,
+            .variant = .secondary,
             .disabled = !can,
         };
-        if (try ymui.button(ctx, @src(), label, primary_options)) outcome = card.primary();
+        if (try ymui.Button.wide(ctx, @src(), label, primary_options)) outcome = card.primary();
         ymui.row_end(ctx);
         return outcome;
     }

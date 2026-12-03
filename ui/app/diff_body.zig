@@ -279,8 +279,8 @@ pub const Body = struct {
         // (reference: src/gui/app_diff_sel.odin:216-218).
         _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs });
         defer ymui.row_end(ctx);
-        const add = try ymui.button(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" });
-        const now = try ymui.button(ctx, @src(), NOW_LABEL, .{ .tag = "diff_selection_now" });
+        const add = try ymui.Button.wide(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" });
+        const now = try ymui.Button.wide(ctx, @src(), NOW_LABEL, .{ .tag = "diff_selection_now" });
         if (add or now) {
             body.comment_open = true;
             body.comment_now = now;
@@ -360,7 +360,7 @@ pub const Body = struct {
             .wrap = .none,
         });
         ymui.box_end(ctx);
-        if (try ymui.buttons.button(ctx, @src(), CANCEL_LABEL, .{
+        if (try ymui.Button.draw(ctx, @src(), CANCEL_LABEL, .{
             .tag = "diff_comment_cancel",
             .variant = .subtle,
             .size = .medium,
@@ -373,7 +373,7 @@ pub const Body = struct {
         for (order) |pick| {
             const send = pick == .send;
             const primary = send == body.comment_now;
-            if (try ymui.buttons.button(ctx, @src(), if (send) NOW_LABEL else ADD_LABEL, .{
+            if (try ymui.Button.draw(ctx, @src(), if (send) NOW_LABEL else ADD_LABEL, .{
                 .key = .{ .number = @backingInt(pick) },
                 .tag = if (send) "diff_comment_send" else "diff_comment_add",
                 .variant = if (primary) .primary else .secondary,

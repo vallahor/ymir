@@ -1,7 +1,7 @@
 //! A multiline code editor over caller-owned text. The caller classifies syntax spans.
 const std = @import("std");
+const Button = @import("kit/button.zig");
 const Input = @import("input.zig");
-const buttons = @import("buttons.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const ids = @import("id.zig");
@@ -120,7 +120,7 @@ fn search_bar(
     const field = try InputGroup.new(.none).value(query).search().tag(options.search_tag)
         .disabled(options.disabled).tab_index(options.tab_index)
         .input(Input.new(.none).placeholder("Find in code")).show(ctx, @src());
-    const next = try buttons.button(ctx, @src(), "Next", .{
+    const next = try Button.draw(ctx, @src(), "Next", .{
         .size = .medium,
         .disabled = options.disabled or query.len == 0,
         .tag = options.next_tag,

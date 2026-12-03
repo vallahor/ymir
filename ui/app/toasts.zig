@@ -691,7 +691,7 @@ fn draw_recent_error_row(ctx: *Context, index: u32, err_text: []const u8) Error!
         .gap(.md).items_center().bg(.surface).border(.thin).border_color(.border).rounded(.round)
         .child(div().w(.grow).overflow_x_hidden().child(text)));
     defer row.end(ctx);
-    if (try ymui.buttons.button(ctx, @src(), "Copy", .{
+    if (try ymui.Button.draw(ctx, @src(), "Copy", .{
         .key = .{ .number = index },
         .tag = "copy_err",
         .variant = .subtle,

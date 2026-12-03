@@ -586,59 +586,6 @@ pub const ButtonSize = enum(u8) {
     }
 };
 
-pub const ButtonOptions = struct {
-    key: Key = .none,
-    tag: []const u8 = "",
-    role: metrics.TextRole = .ui,
-    style: StyleId = .subtle,
-    size: ButtonSize = .medium,
-    icon: command.Icon = .none,
-    /// The chosen look (a pressed toolbar button).
-    on: bool = false,
-    disabled: bool = false,
-    tab_index: u16 = 0,
-};
-
-/// A box with a label in the look of its style. True on a click (a left press and its release
-/// on it, in one frame or in two) and on Enter or Space while it holds the focus.
-pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: ButtonOptions) Error!bool {
-    const id = try ctx.make_id(src, options.key);
-    const hit = try interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
-    const states = hit.states(options.on, options.disabled);
-    const resolved = try resolve_hover(ctx, src, id, options.style, states);
-    const pixel = ctx.metrics.unit == .pixel;
-    try styled_open(ctx, id, resolved, .{
-        .padding = if (pixel) .none else .xs,
-        .padding_x = if (pixel) .lg else null,
-        .height = options.size.height(&ctx.metrics),
-        .align_x = .center,
-        .align_y = .center,
-        .overlay_border = true,
-        .gap = .toolbar_pad,
-        .tag = options.tag,
-        .semantic = .button,
-        .accessible_label = text,
-    });
-    if (options.icon != .none) {
-        _ = try label(ctx, @src(), options.icon.glyph(), .{
-            .color = resolved.text(),
-            .opacity = resolved.look.text_opacity,
-            .icon = options.icon,
-            .icon_size = .medium,
-            .wrap = .none,
-        });
-    }
-    _ = try label(ctx, src, text, .{
-        .role = options.role,
-        .color = resolved.text(),
-        .opacity = resolved.look.text_opacity,
-        .mods = resolved.focus_mark(&ctx.metrics),
-        .wrap = .none,
-    });
-    ctx.close();
-    return hit.fired();
-}
-
 /// Takes the left presses and releases of `target` in time order; true when a release ends a
 /// press inside the target's visible box. The press takes the capture (G4); the focus comes
 /// from the focus event before it (G3).

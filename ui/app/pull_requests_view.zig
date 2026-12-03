@@ -24,7 +24,7 @@ pub fn tabs(state: *PullRequests, ctx: *Ctx) Error!void {
     for (state.tabs[0..state.tabs_len]) |number| {
         var buffer: [16]u8 = undefined;
         const text = std.mem.print(&buffer, "#{d}", .{@backingInt(number)}) catch unreachable;
-        if (try ymui.buttons.button(ctx, @src(), text, .{
+        if (try ymui.Button.draw(ctx, @src(), text, .{
             .variant = .subtle,
             .on = state.selected == number,
             .size = .compact,
@@ -34,7 +34,7 @@ pub fn tabs(state: *PullRequests, ctx: *Ctx) Error!void {
             ctx.refresh(@src());
         }
     }
-    if (state.selected != null and try ymui.buttons.icon_only(ctx, @src(), .close, .{
+    if (state.selected != null and try ymui.IconButton.button(ctx, @src(), .close, .{
         .tooltip_text = "Close pull request",
         .accessible_label = "Close pull request",
     })) {
@@ -120,13 +120,13 @@ fn notice(
     _ = try ymui.label(ctx, @src(), title, .{ .tag = "pr_notice", .role = .bold });
     if (body.len > 0) _ = try ymui.label(ctx, @src(), body, .{ .color = .muted });
     if (action == .retry or action == .retry_settings) {
-        if (try ymui.buttons.button(ctx, @src(), "Try again", .{
+        if (try ymui.Button.draw(ctx, @src(), "Try again", .{
             .tag = "pr_retry",
             .variant = .primary,
         })) return .retry;
     }
     if (action == .settings or action == .retry_settings) {
-        if (try ymui.buttons.button(ctx, @src(), "Open Settings", .{ .tag = "pr_settings" })) {
+        if (try ymui.Button.draw(ctx, @src(), "Open Settings", .{ .tag = "pr_settings" })) {
             return .settings;
         }
     }
@@ -160,7 +160,7 @@ fn toolbar(ctx: *Ctx, src: std.lang.SourceLocation, height: f32) Error!void {
 }
 
 fn refresh(state: *PullRequests, ctx: *Ctx, request: gh.Request) Error!void {
-    if (try ymui.buttons.icon_only(ctx, @src(), if (state.busy()) .loader_circle else .refresh, .{
+    if (try ymui.IconButton.button(ctx, @src(), if (state.busy()) .loader_circle else .refresh, .{
         .tag = "pr_refresh",
         .accessible_label = "Refresh",
         .tooltip_text = "Refresh",
@@ -174,7 +174,7 @@ fn refresh(state: *PullRequests, ctx: *Ctx, request: gh.Request) Error!void {
 fn who_filters(state: *PullRequests, ctx: *Ctx) Error!void {
     const names: [3][]const u8 = .{ "Anyone", "Mine", "Review requested" };
     inline for (std.enums.values(gh.Who), names) |who, label| {
-        if (try ymui.buttons.button(ctx, @src(), label, .{
+        if (try ymui.Button.draw(ctx, @src(), label, .{
             .key = .{ .number = @backingInt(who) },
             .tag = "pr_" ++ @tagName(who),
             .variant = .subtle,
@@ -193,7 +193,7 @@ fn filters(state: *PullRequests, ctx: *Ctx, width: f32, height: f32) Error!f32 {
     const names: [3][]const u8 = .{ "Open", "Closed", "All" };
     try toolbar(ctx, @src(), bar);
     inline for (std.enums.values(gh.StateFilter), names) |filter, label| {
-        if (try ymui.buttons.button(ctx, @src(), label, .{
+        if (try ymui.Button.draw(ctx, @src(), label, .{
             .key = .{ .number = @backingInt(filter) },
             .tag = "pr_" ++ @tagName(filter),
             .variant = .subtle,
@@ -336,7 +336,7 @@ fn detail_bar(
         if (std.mem.print(&name, "{s}/{s}", .{ detail.repo.owner, detail.repo.name })) |label| {
             _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted });
         } else |_| {}
-        if (try ymui.buttons.button(ctx, @src(), "Open on GitHub", .{
+        if (try ymui.Button.draw(ctx, @src(), "Open on GitHub", .{
             .variant = .subtle,
             .size = .compact,
             .trailing_icon = .arrow_right,
@@ -350,7 +350,7 @@ fn detail_bar(
         defer ymui.row_end(ctx);
         _ = try ymui.label(ctx, @src(), NO_TOKEN, .{ .role = .small, .color = .muted });
         try ymui.spacer(ctx, @src(), .none);
-        if (try ymui.buttons.button(ctx, @src(), "Open Settings", .{
+        if (try ymui.Button.draw(ctx, @src(), "Open Settings", .{
             .variant = .subtle,
             .size = .compact,
             .tag = "pr_settings",
@@ -399,7 +399,7 @@ fn detail_sections(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!voi
         std.mem.print(&files_bytes, "Files {d}", .{detail.files.len}) catch unreachable,
     };
     for (std.enums.values(PullRequests.Section), names) |section, name| {
-        if (try ymui.buttons.button(ctx, @src(), name, .{
+        if (try ymui.Button.draw(ctx, @src(), name, .{
             .variant = .subtle,
             .on = section == state.section,
             .size = .compact,
@@ -478,7 +478,7 @@ fn files(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!void {
         if (patch.len == 0) {
             _ = try ymui.label(ctx, @src(), label, .{ .key = .{ .number = at } });
         } else {
-            if (try ymui.buttons.button(ctx, @src(), label, .{
+            if (try ymui.Button.draw(ctx, @src(), label, .{
                 .variant = .subtle,
                 .key = .{ .number = at },
                 .full_width = true,

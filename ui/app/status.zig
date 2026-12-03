@@ -1148,7 +1148,7 @@ pub const Status = struct {
                 const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                     .w(.{ .fixed = half }));
                 defer box.end(ctx);
-                compact = try ymui.buttons.button(ctx, @src(), "Compact", .{
+                compact = try ymui.Button.draw(ctx, @src(), "Compact", .{
                     .tag = "status_ctx_compact",
                     .size = .medium,
                     .disabled = busy,
@@ -1160,7 +1160,7 @@ pub const Status = struct {
                 const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                     .w(.{ .fixed = half }));
                 defer box.end(ctx);
-                compress = try ymui.buttons.button(ctx, @src(), "Compress", .{
+                compress = try ymui.Button.draw(ctx, @src(), "Compress", .{
                     .tag = "status_ctx_compress",
                     .size = .medium,
                     .full_width = true,
@@ -1170,7 +1170,7 @@ pub const Status = struct {
                 try ymui.Tooltip.new(button).text(COMPRESS_TIP).side(.above).show(ctx);
             }
         } else {
-            compact = try ymui.buttons.button(ctx, @src(), "Compact", .{
+            compact = try ymui.Button.draw(ctx, @src(), "Compact", .{
                 .tag = "status_ctx_compact",
                 .size = .medium,
                 .disabled = busy,

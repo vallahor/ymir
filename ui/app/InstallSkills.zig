@@ -337,7 +337,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
         const source = std.mem.trim(u8, buffer.text(), " \t\r\n");
         if (idle) {
             const enabled = source.len > 0;
-            const click = try ymui.button(ctx, @src(), "Add", .{
+            const click = try ymui.Button.wide(ctx, @src(), "Add", .{
                 .tag = "skill_install_add",
                 .disabled = !enabled,
             });
@@ -347,7 +347,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 ctx.refresh(@src());
             }
         } else {
-            if (try ymui.button(ctx, @src(), "Cancel", .{ .tag = "skill_install_cancel" })) {
+            if (try ymui.Button.wide(ctx, @src(), "Cancel", .{ .tag = "skill_install_cancel" })) {
                 install.pending_kind = .cancel;
                 ctx.refresh(@src());
             }
@@ -447,7 +447,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 }
                 if (idle) {
                     var on = !src.disabled;
-                    if (try ymui.toggle(ctx, @src(), "", &on, .{
+                    if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
                         .key = .{ .number = @intCast(idx) },
                         .tag = "skill_group_on",
                     })) {
@@ -471,7 +471,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 _ = try SettingsRow.new(sub_title).key(.{ .text = sub_title }).begin(ctx, @src());
                 if (idle) {
                     var sub_on = !src.is_sub_off(sub);
-                    if (try ymui.toggle(ctx, @src(), "", &sub_on, .{
+                    if (try ymui.Toggle.draw(ctx, @src(), "", &sub_on, .{
                         .key = .{ .number = @intCast(idx * 1024 + sub_idx) },
                         .tag = "skill_sub_on",
                     })) {

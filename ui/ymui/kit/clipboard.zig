@@ -1,12 +1,16 @@
-//! A copy button with feedback owned by the UI, not the caller.
+//! Clipboard: a copy button with feedback owned by the UI, not the caller. A click, Enter or
+//! Space copies the value and shows the check for a while. `Clipboard.new(path).tag("copy")`:
+//! the element copies its label text.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
-const Icon = @import("command.zig").Icon;
-const context = @import("context.zig");
-const element = @import("element.zig");
-const Key = @import("id.zig").Key;
-const metrics = @import("metrics.zig");
+const Button = @import("button.zig");
+const IconButton = @import("icon_button.zig");
+const Icon = @import("../command.zig").Icon;
+const context = @import("../context.zig");
+const element = @import("../element.zig");
+const Key = @import("../id.zig").Key;
+const metrics = @import("../metrics.zig");
+const elements = @import("../elements.zig");
 
 const FEEDBACK_MS = 1_500;
 const FEEDBACK_SLOT = 1;
@@ -23,8 +27,28 @@ pub const Options = struct {
     copied_label: []const u8 = "Copied",
 };
 
-/// Requests a clipboard write on activation. A new copy restarts the feedback time.
-pub fn copy_button(
+/// `value` is the text to copy.
+pub fn new(value: []const u8) elements.Element {
+    return elements.widget(.{ .lower = lower, .data = 0 }).label(value);
+}
+
+fn lower(
+    ctx: *context.Context,
+    window: *elements.Window,
+    _: @import("../id.zig").Id,
+    node: elements.Element,
+) context.Error!void {
+    const meta = window.meta_of(node);
+    _ = try draw(ctx, @src(), meta.label, .{
+        .tag = meta.tag,
+        .disabled = meta.disabled,
+        .tab_index = meta.tab_index,
+        .size = if (meta.control_size_set) meta.control_size else .compact,
+    });
+}
+
+/// Requests a clipboard write on activation, in begin/end code. A new copy restarts the feedback time.
+pub fn draw(
     ctx: *context.Context,
     src: std.lang.SourceLocation,
     value: []const u8,
@@ -38,7 +62,7 @@ pub fn copy_button(
     const icon: Icon = if (copied) .check else .copy;
     const button_src = @src();
     const fired = if (options.show_label and label.len != 0)
-        try buttons.button(ctx, button_src, label, .{
+        try Button.draw(ctx, button_src, label, .{
             .tag = options.tag,
             .size = options.size,
             .variant = .subtle,
@@ -47,7 +71,7 @@ pub fn copy_button(
             .tab_index = options.tab_index,
         })
     else
-        try buttons.icon_only(ctx, button_src, icon, .{
+        try IconButton.button(ctx, button_src, icon, .{
             .tag = options.tag,
             .size = options.size,
             .accessible_label = label,

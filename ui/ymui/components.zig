@@ -5,7 +5,6 @@
 //! allocate nothing.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
 const command = @import("command.zig");
 const component = @import("component.zig");
 const context = @import("context.zig");
@@ -29,8 +28,13 @@ const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
 
+pub const Badge = @import("kit/badge.zig");
+pub const Button = @import("kit/button.zig");
+pub const Clipboard = @import("kit/clipboard.zig");
 pub const DiffStat = @import("kit/diff_stat.zig");
 pub const IconButton = @import("kit/icon_button.zig");
+pub const Spinner = @import("kit/spinner.zig");
+pub const Toggle = @import("kit/toggle.zig");
 pub const ListRow = @import("kit/list_row.zig");
 pub const Picker = @import("kit/picker.zig");
 pub const ToastCard = @import("kit/toast_card.zig");
@@ -77,18 +81,6 @@ const MenuSlot = struct {
     options: menu_file.MenuOptions,
 };
 
-pub fn variant_of(style_id: style_file.StyleId) buttons.Variant {
-    return switch (style_id) {
-        .tinted => .primary,
-        .filled => .secondary,
-        .subtle => .subtle,
-        .danger => .danger,
-        .icon => .icon,
-        .link => .link,
-        else => .secondary,
-    };
-}
-
 /// Queues the click, hover and key listeners of a widget that read its own input `hit`.
 pub fn queue_hit_events(
     ctx: *Context,
@@ -119,68 +111,6 @@ pub fn queue_hit_events(
             try window.queue(meta.key, .{ .key = key_ev });
         }
     }
-}
-
-/// Text button wrapping `buttons.button`. Sizes: Compact 18 / Default 22 / Medium 28 / Large 32.
-pub const Button = struct {
-    pub fn new(name: []const u8) Element {
-        return elements.widget(.{ .lower = lower_button, .data = 0 })
-            .id(name)
-            .style(.filled)
-            .size(.default)
-            .focusable()
-            .semantic(.button);
-    }
-
-    pub fn primary(name: []const u8) Element {
-        return new(name).primary();
-    }
-
-    pub fn secondary(name: []const u8) Element {
-        return new(name).secondary();
-    }
-
-    pub fn subtle(name: []const u8) Element {
-        return new(name).subtle();
-    }
-
-    pub fn danger(name: []const u8) Element {
-        return new(name).danger();
-    }
-
-    pub fn link(name: []const u8) Element {
-        return new(name).link();
-    }
-};
-
-fn lower_button(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    const inert = meta.disabled or meta.loading;
-    const hit = try element.interact(ctx, @src(), id, .{
-        .tab = if (meta.no_tab_stop) null else .stop,
-        .disabled = inert,
-        .tab_index = meta.tab_index,
-    });
-    const fired = try buttons.button(ctx, @src(), meta.label, .{
-        .tag = meta.tag,
-        .variant = variant_of(meta.style),
-        .size = meta.control_size,
-        .icon = meta.icon,
-        .trailing_icon = meta.trailing_icon,
-        .loading = meta.loading,
-        .on = meta.selected,
-        .disabled = meta.disabled,
-        .full_width = meta.width == .grow,
-        .tab_index = meta.tab_index,
-        .interaction = hit,
-    });
-    if (meta.tooltip_text.len > 0) {
-        try tooltip_file.Tooltip.new(id)
-            .text(meta.tooltip_text)
-            .with(meta.tooltip_options)
-            .show(ctx);
-    }
-    try queue_hit_events(ctx, window, meta, id, hit, fired);
 }
 
 /// Text roles and styled labels wrapping `element.label` and `styled_label.label`.
@@ -271,7 +201,10 @@ fn lower_icon(ctx: *Context, window: *Window, id: Id, node: Element) Error!void 
     const meta = window.meta_of(node);
     assert(meta.icon != .none);
     const icon_size = meta.icon_size orelse progress.icon_size_of(meta.control_size);
-    const face: ?progress.SpinFace = if (meta.spin) progress.spin_face(ctx, @src()) else null;
+    const face: ?Spinner.Face = if (meta.spin)
+        Spinner.face(ctx, @src(), Spinner.PERIOD_MS)
+    else
+        null;
     const glyph = if (face) |f| f.glyph else meta.icon.glyph();
     const rot = if (face) |f| f.rotation else meta.rotation;
     const file_data = window.widget_of(node).data;
@@ -297,7 +230,6 @@ fn lower_icon(ctx: *Context, window: *Window, id: Id, node: Element) Error!void 
 // The kit: one component per file in `kit/`.
 pub const Gap = @import("kit/gap.zig");
 pub const IconTile = @import("kit/icon_tile.zig");
-pub const IconAction = @import("kit/icon_action.zig");
 pub const TextLink = @import("kit/text_link.zig");
 pub const FoldSummary = @import("kit/fold_summary.zig");
 pub const SettingsRow = @import("kit/settings_row.zig");

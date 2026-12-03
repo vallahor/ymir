@@ -23,11 +23,11 @@ pub fn draw(state: *PullRequests, ctx: *Context) Error!void {
     _ = try ymui.label(ctx, @src(), status, .{ .color = .muted });
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
     const submit = try credential(state, ctx);
-    const test_clicked = try ymui.buttons.button(ctx, @src(), "Test", .{
+    const test_clicked = try ymui.Button.draw(ctx, @src(), "Test", .{
         .tag = "github_test",
         .loading = state.busy(),
     });
-    const remove = source == .keychain and try ymui.buttons.button(ctx, @src(), "Remove", .{
+    const remove = source == .keychain and try ymui.Button.draw(ctx, @src(), "Remove", .{
         .tag = "github_remove",
         .disabled = state.busy(),
     });

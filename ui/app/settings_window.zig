@@ -84,7 +84,7 @@ const TitleBar = struct {
             .child(div().w_full().h_full());
         if (bar.restore_shown) {
             const restore = if (bar.sizes.narrow)
-                ymui.components.IconButton.plain("settings_restore", SettingsRow.RESET_ICON)
+                ymui.components.IconButton.new("settings_restore", SettingsRow.RESET_ICON).size(.md)
                     .tooltip_with("Restore defaults", .{ .side = .below })
             else
                 ymui.components.Button.new("settings_restore").label("Restore defaults");
@@ -1302,7 +1302,7 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         if (row.reset) enabled.* = true;
-        _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "chat_rich_blocks" });
+        _ = try ymui.Toggle.draw(ctx, @src(), "", enabled, .{ .tag = "chat_rich_blocks" });
     }
 
     fn shadows_row(ctx: *Context, enabled: *bool) Error!void {
@@ -1312,7 +1312,7 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         if (row.reset) enabled.* = true;
-        _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "shadows" });
+        _ = try ymui.Toggle.draw(ctx, @src(), "", enabled, .{ .tag = "shadows" });
     }
 
     fn reduce_motion_row(ctx: *Context, motion: *Motion) Error!void {
@@ -1323,7 +1323,7 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         if (row.reset) motion.enabled = motion.system_default;
-        _ = try ymui.toggle(ctx, @src(), "", &motion.enabled, .{ .tag = "reduce_motion" });
+        _ = try ymui.Toggle.draw(ctx, @src(), "", &motion.enabled, .{ .tag = "reduce_motion" });
         // The title and description also activate the switch. Its own control and the reset
         // take presses first. Only the switch is a tab stop.
         if (ctx.target_of(row.id)) |target| {
@@ -1714,7 +1714,7 @@ pub const Window = struct {
             .toggle => {
                 const value = entry.value() orelse entry.default() orelse "false";
                 var on = std.mem.eql(u8, value, "true");
-                if (try ymui.toggle(ctx, @src(), "", &on, .{ .tag = key })) {
+                if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{ .tag = key })) {
                     return .{ .chosen = .{ .toggle = .{ .entry = row, .on = on } } };
                 }
                 return null;
@@ -1770,7 +1770,7 @@ pub const Window = struct {
         const on_at = value_index(values, "on");
         if (values.len == 2 and on_at != null and current != null) {
             var on = current.? == on_at.?;
-            if (!try ymui.toggle(ctx, @src(), "", &on, .{ .tag = entry.key() })) return null;
+            if (!try ymui.Toggle.draw(ctx, @src(), "", &on, .{ .tag = entry.key() })) return null;
             const next: u8 = @intCast(if (on) on_at.? else 1 - on_at.?);
             return .{ .chosen = .{ .setting = .{ .setting = known, .value = next } } };
         }
@@ -1867,7 +1867,7 @@ pub const Window = struct {
             .dirty(client.reopen_default)
             .begin(ctx, @src());
         var reopen_own = !client.reopen_default;
-        const flipped = try ymui.toggle(ctx, @src(), "", &reopen_own, .{
+        const flipped = try ymui.Toggle.draw(ctx, @src(), "", &reopen_own, .{
             .tag = "model_reopen",
         });
         SettingsRow.end(ctx);

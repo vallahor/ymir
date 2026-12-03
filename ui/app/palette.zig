@@ -1884,7 +1884,8 @@ pub const Palette = struct {
             .show(ctx, @src());
         var close_tree = elements.open(ctx);
         const close_box = try close_tree.begin_free(ctx, div().flex_col().h(.grow).pt(.sm));
-        const close_button = try ymui.icon_button(ctx, @src(), .close, .{
+        const close_button = try ymui.IconButton.button(ctx, @src(), .close, .{
+            .size = .medium,
             .tag = "palette_close",
             .accessible_label = "Close command palette",
             .tab_index = 1,
@@ -2491,7 +2492,7 @@ fn draw_thinking(ctx: *Context, status: *const Status, width: f32) Error!?Action
         var line = try tree.begin(ctx, div().key(row));
         defer line.end(ctx);
         for (levels[row..@min(row + limit, index)]) |level| {
-            if (try ymui.button(ctx, @src(), @tagName(level), .{
+            if (try ymui.Button.wide(ctx, @src(), @tagName(level), .{
                 .key = .{ .number = @backingInt(level) },
                 .role = .small,
                 .size = .compact,

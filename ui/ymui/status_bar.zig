@@ -1,7 +1,7 @@
 //! A fixed-height status bar. The side regions share the space around the center.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const component = @import("component.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -113,7 +113,7 @@ pub fn status_button(
     label: []const u8,
     options: ButtonOptions,
 ) Error!bool {
-    return buttons.button(ctx, src, label, .{
+    return Button.draw(ctx, src, label, .{
         .key = options.key,
         .tag = options.tag,
         .variant = .subtle,

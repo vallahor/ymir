@@ -294,7 +294,7 @@ pub fn draw_more(
     tag: []const u8,
 ) ymui.context.Error!bool {
     if (scroll_offset.* >= content_h - viewport_h - 0.5) return false;
-    const clicked = try ymui.buttons.button(ctx, @src(), "more ▾", .{
+    const clicked = try ymui.Button.draw(ctx, @src(), "more ▾", .{
         .tag = tag,
         .variant = .subtle,
         .size = .compact,

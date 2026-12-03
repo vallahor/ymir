@@ -128,12 +128,12 @@ pub const State = struct {
         const text = if (offer_install)
             std.mem.print(&install_label, "Install {s}", .{state.latest.text()}) catch unreachable
         else if (state.busy) "Checking…" else "Check for updates";
-        const clicked = try ymui.button(ctx, @src(), text, .{
+        const clicked = try ymui.Button.wide(ctx, @src(), text, .{
             .tag = if (offer_install) "fff_install" else "fff_check",
             .disabled = state.busy or state.unavailable,
         });
         if (clicked) state.request(ctx, if (offer_install) .install else .check);
-        if (state.installed and try ymui.button(ctx, @src(), "Use previous", .{
+        if (state.installed and try ymui.Button.wide(ctx, @src(), "Use previous", .{
             .tag = "fff_previous",
             .disabled = state.busy or state.unavailable,
         })) state.request(ctx, .previous);

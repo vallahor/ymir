@@ -3,6 +3,7 @@
 //! filter of a combobox, the row limit, and the geometry in cells and pixels.
 
 const std = @import("std");
+const Button = @import("kit/button.zig");
 const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
@@ -50,7 +51,7 @@ const Screen = struct {
         else
             try select_file.select(ctx, @src(), selected, screen.items, screen.options);
         if (changed) screen.changes.* += 1;
-        if (screen.next) _ = try element.button(ctx, @src(), "next", .{ .tag = "next" });
+        if (screen.next) _ = try Button.wide(ctx, @src(), "next", .{ .tag = "next" });
         component.column_end(ctx);
     }
 };
