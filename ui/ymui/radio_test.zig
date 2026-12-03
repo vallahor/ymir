@@ -124,6 +124,7 @@ test "ymui radio: one tab stop for the group, and the ring after Tab only" {
     try expectEqual(0, probe.selected);
 }
 
+// no reference test: `git grep -il radio a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui radio: a disabled group takes no click, no key and no tab stop" {
     var probe: Probe = try .init(.cells(20, 6));
     defer probe.deinit();
@@ -166,6 +167,7 @@ test "ymui radio: the geometry in cells" {
     try expectEqual(4, group.height);
 }
 
+// no reference test: `git grep -il radio a0301b53d -- 'src/*_test.odin'` finds none.
 test "ymui radio: the geometry in pixels, vertical and horizontal" {
     var probe: Probe = try .init(pixels);
     defer probe.deinit();

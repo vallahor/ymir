@@ -447,6 +447,8 @@ fn token_chips(_: ?*const anyopaque, text: []const u8, from: u32) ?text_edit.Ran
     return .{ .start = start, .end = start + @as(u32, TOKEN.len) };
 }
 
+// no reference test: `git grep -il chip a0301b53d -- 'src/ui/*_test.odin'` finds none;
+// the nearest, src/ui/edit_test.odin:477, snaps by a proc over plain text, not chips.
 test "ymui text keys: a token goes whole, and the caret does not stop in it" {
     const harness = try Harness.create();
     defer harness.destroy();
@@ -462,6 +464,8 @@ test "ymui text keys: a token goes whole, and the caret does not stop in it" {
     try harness.expect_marked("x |");
 }
 
+// no reference test: `git grep -n -i disabled a0301b53d -- 'src/ui/*_test.odin'` finds only
+// the style colors in src/ui/style_test.odin:10.
 test "ymui field: a disabled input with text settles" {
     const Screen = struct {
         buffer: *text_input.TextBuffer,
@@ -485,6 +489,8 @@ test "ymui field: a disabled input with text settles" {
     try testing.expectEqual(null, frame.refresh);
 }
 
+// no reference test: `git grep -n -i inset a0301b53d -- 'src/ui/*_test.odin'` finds only
+// the rect helper in src/ui/ui_test.odin:347.
 test "ymui field: the side inset scales without moving the vertical inset or IME anchor" {
     const Screen = struct {
         focused: bool,
