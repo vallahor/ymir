@@ -15,7 +15,6 @@ const menu_file = @import("menu.zig");
 const metrics = @import("metrics.zig");
 const popover_file = @import("popover.zig");
 const renderer = @import("renderer.zig");
-const tabs_file = @import("tabs.zig");
 const Testing = @import("testing.zig").Testing;
 const text_input = @import("text_input.zig");
 
@@ -657,18 +656,19 @@ test "components: Tabs switch panels, skip disabled tabs, and report close" {
         pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
             return div().flex_col().w_full().gap(.xs).p(.xs)
                 .child(
-                    Tabs.new("tabs", &v.selected, &LABELS, .{
-                        .variant = .underline,
-                        .disabled_items = &DISABLED,
-                        .closable_items = &CLOSABLE,
-                    })
+                    Tabs.new(&v.selected, &LABELS)
+                        .variant(.underline)
+                        .disabled_items(&DISABLED)
+                        .closable_items(&CLOSABLE)
+                        .element()
+                        .id("tabs")
                         .tag("tabs")
                         .size(.md)
                         .on_change(cx.listener(@This().on_change))
                         .on_close(cx.listener(@This().on_close)),
                 )
-                .child(Tabs.panel("p0", v.selected, 0).child(Label.new("Panel Diff")))
-                .child(Tabs.panel("p2", v.selected, 2).child(Label.new("Panel Log")));
+                .child(Tabs.panel(v.selected, 0).id("p0").child(Label.new("Panel Diff")))
+                .child(Tabs.panel(v.selected, 2).id("p2").child(Label.new("Panel Log")));
         }
 
         fn on_change(v: *@This(), cx: *Cx) void {
@@ -729,7 +729,7 @@ test "components: frames after the first allocate nothing" {
                 .child(Button.new("b").tag("b").label("Go").on_click(cx.listener(@This().hit)))
                 .child(IconButton.new("ib", .refresh).tooltip("Refresh"))
                 .child(Input.new(.none).value(&v.buf).placeholder("x").element().id("in"))
-                .child(Tabs.new("t", &v.tab, &.{ "A", "B" }, .{}))
+                .child(Tabs.new(&v.tab, &.{ "A", "B" }).element().id("t"))
                 .child(Popover.new().element("p", &v.open, Button.new("pt").label("P")));
         }
 

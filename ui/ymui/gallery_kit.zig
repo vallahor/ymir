@@ -1714,7 +1714,7 @@ fn content_addon_menu(ctx: *Context, state: InputGroup.AddonState) Error!bool {
     return result.picked != null;
 }
 
-const structure_tabs = @import("tabs.zig");
+const Tabs = @import("kit/tabs.zig");
 const Collapsible = @import("kit/collapsible.zig");
 const Card = @import("kit/card.zig");
 const structure_alert = @import("alert.zig");
@@ -1759,7 +1759,7 @@ fn structure(kit: *GalleryKit, ctx: *Context) Error!void {
     }
 }
 
-fn structure_tab_folder(ctx: *Context, slot: structure_tabs.SlotContext) Error!void {
+fn structure_tab_folder(ctx: *Context, slot: Tabs.SlotContext) Error!void {
     const icon: @import("command.zig").Icon = .folder;
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .color = slot.color,
@@ -1769,7 +1769,7 @@ fn structure_tab_folder(ctx: *Context, slot: structure_tabs.SlotContext) Error!v
     });
 }
 
-fn structure_tab_changes(ctx: *Context, slot: structure_tabs.SlotContext) Error!void {
+fn structure_tab_changes(ctx: *Context, slot: Tabs.SlotContext) Error!void {
     const pixel = ctx.metrics.unit == .pixel;
     _ = try element.box_begin(ctx, @src(), .{
         .width = .grow,
@@ -1791,15 +1791,15 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
     const count = kit.structure_tabs_count;
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
-    const folder: structure_tabs.Slot = .{
+    const folder: Tabs.Slot = .{
         .width = if (pixel) 12 * scale else 1,
         .draw = structure_tab_folder,
     };
-    const changes: structure_tabs.Slot = .{
+    const changes: Tabs.Slot = .{
         .width = if (pixel) 18 * scale else 1,
         .draw = structure_tab_changes,
     };
-    const content = [_]structure_tabs.Content{
+    const content = [_]Tabs.Content{
         .{ .prefix = folder },                    .{}, .{ .suffix = changes },
         .{ .prefix = folder, .suffix = changes },
     };
@@ -1807,13 +1807,13 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
     const activity = [_]menu.Item{structure_pin_item(kit.structure_pinned[2])};
     const draft = [_]menu.Item{structure_pin_item(kit.structure_pinned[3])};
     const menus = [_][]const menu.Item{ &.{}, &.{}, &activity, &draft };
-    const response = try structure_tabs.tabs(ctx, @src(), &kit.structure_tab, names[0..count], .{
-        .tag = "structure_tabs",
-        .disabled_items = (&[_]bool{ false, true, false, false })[0..count],
-        .closable_items = (&[_]bool{ false, false, false, true })[0..count],
-        .content = content[0..count],
-        .menus = menus[0..count],
-    });
+    const response = try Tabs.new(&kit.structure_tab, names[0..count])
+        .tag("structure_tabs")
+        .disabled_items((&[_]bool{ false, true, false, false })[0..count])
+        .closable_items((&[_]bool{ false, false, false, true })[0..count])
+        .content(content[0..count])
+        .menus(menus[0..count])
+        .show(ctx, @src());
     if (response.menu_pick) |pick| {
         kit.structure_pinned[pick.tab] = !kit.structure_pinned[pick.tab];
         ctx.refresh(@src());
@@ -1824,12 +1824,12 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     for (names[0..kit.structure_tabs_count], 0..) |name, index| {
-        if (try structure_tabs.tab_panel_begin(ctx, @src(), kit.structure_tab, @intCast(index), .{
+        if (try Tabs.panel_begin(ctx, @src(), kit.structure_tab, @intCast(index), .{
             .accessible_label = name,
             .tag = "structure_panel",
         })) {
             _ = try element.label(ctx, @src(), name, .{ .role = .bold });
-            structure_tabs.tab_panel_end(ctx);
+            Tabs.panel_end(ctx);
         }
     }
     const hint = if (kit.structure_pinned[2] and kit.structure_pinned[3] and count == 4)
@@ -1841,10 +1841,10 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
     else
         "Right-click Activity for tab actions.";
     _ = try element.label(ctx, @src(), hint, .{ .role = .small, .color = .muted });
-    _ = try structure_tabs.tabs(ctx, @src(), &kit.structure_pill, &.{ "Day", "Week" }, .{
-        .variant = .pill,
-        .tag = "structure_pills",
-    });
+    _ = try Tabs.new(&kit.structure_pill, &.{ "Day", "Week" })
+        .variant(.pill)
+        .tag("structure_pills")
+        .show(ctx, @src());
 }
 
 fn structure_pin_item(pinned: bool) @import("menu.zig").Item {

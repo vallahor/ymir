@@ -1,5 +1,5 @@
 const std = @import("std");
-const tabs = @import("tabs.zig");
+const Tabs = @import("kit/tabs.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const metrics = @import("metrics.zig");
@@ -16,27 +16,39 @@ const Screen = struct {
     selected: u32 = 0,
     changes: u32 = 0,
     closed: ?u32 = null,
-    menu_pick: ?tabs.MenuPick = null,
-    options: tabs.TabsOptions = .{
-        .tag = "tabs",
-        .disabled_items = &.{ false, true, false },
-        .closable_items = &.{ false, true, true },
-    },
+    menu_pick: ?Tabs.MenuPick = null,
+    options: Look = .{},
+
+    /// The chained options that a test changes between frames.
+    const Look = struct {
+        variant: Tabs.Variant = .underline,
+        width: element.Sizing = .grow,
+        disabled_items: []const bool = &.{ false, true, false },
+        closable_items: []const bool = &.{ false, true, true },
+        content: ?[]const Tabs.Content = null,
+        menus: ?[]const []const menu.Item = null,
+    };
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .width = .grow });
         defer ctx.close();
         const labels = [_][]const u8{ "One", "Two", "Three" };
-        const result = try tabs.tabs(ctx, @src(), &screen.selected, &labels, screen.options);
+        const look = screen.options;
+        var strip = Tabs.new(&screen.selected, &labels).tag("tabs").variant(look.variant)
+            .width(look.width).disabled_items(look.disabled_items)
+            .closable_items(look.closable_items);
+        if (look.content) |slots| strip = strip.content(slots);
+        if (look.menus) |lists| strip = strip.menus(lists);
+        const result = try strip.show(ctx, @src());
         if (result.changed) screen.changes += 1;
         if (result.closed) |index| screen.closed = index;
         if (result.menu_pick) |pick| screen.menu_pick = pick;
         for (labels, 0..) |label, index| {
-            if (try tabs.tab_panel_begin(ctx, @src(), screen.selected, @intCast(index), .{
+            if (try Tabs.panel_begin(ctx, @src(), screen.selected, @intCast(index), .{
                 .tag = if (index == 0) "first_panel" else "other_panel",
             })) {
                 _ = try element.label(ctx, @src(), label, .{ .tag = "panel_text" });
-                tabs.tab_panel_end(ctx);
+                Tabs.panel_end(ctx);
             }
         }
     }
@@ -89,6 +101,8 @@ const Probe = struct {
     }
 };
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: the underline and only the selected panel record in cells" {
     var probe: Probe = try .init(.cells(24, 6));
     defer probe.deinit();
@@ -105,6 +119,8 @@ test "ymui tabs: the underline and only the selected panel record in cells" {
     try expectEqual(1, (try probe.box("other_panel")).y);
 }
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: underline and pill geometry in pixels and a stable keyboard ring" {
     var probe: Probe = try .init(PIXELS);
     defer probe.deinit();
@@ -122,6 +138,8 @@ test "ymui tabs: underline and pill geometry in pixels and a stable keyboard rin
     try expect(!probe.recorded("rectangle 0,26 40x2 color=accent"));
 }
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: one focus stop, wrapping arrows, Home and End skip disabled tabs" {
     var probe: Probe = try .init(.cells(24, 6));
     defer probe.deinit();
@@ -145,6 +163,8 @@ test "ymui tabs: one focus stop, wrapping arrows, Home and End skip disabled tab
     try expectEqual(5, probe.screen.changes);
 }
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: close requests do not select, and a disabled item takes neither action" {
     var probe: Probe = try .init(.cells(24, 6));
     defer probe.deinit();
@@ -165,6 +185,8 @@ test "ymui tabs: close requests do not select, and a disabled item takes neither
     try expectEqual(2, probe.screen.selected);
 }
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: wheel scrolls the clipped strip and keyboard selection reveals a tab" {
     var probe: Probe = try .init(.cells(24, 6));
     defer probe.deinit();
@@ -189,7 +211,7 @@ test "ymui tabs: wheel scrolls the clipped strip and keyboard selection reveals 
     try expectEqual(0, (try probe.box("tabs.0")).x);
 }
 
-fn slot_label(ctx: *context.Context, slot: tabs.SlotContext) context.Error!void {
+fn slot_label(ctx: *context.Context, slot: Tabs.SlotContext) context.Error!void {
     const tag: []const u8, const text: []const u8 = switch (slot.position) {
         .prefix => .{ "rich_prefix", "P" },
         .suffix => .{ "rich_suffix", "S" },
@@ -216,14 +238,16 @@ fn expect_slot_layout(probe: *Probe, plain: metrics.Rect, prefix: f32, suffix: f
     try expectEqual(start.center().y, end.center().y);
 }
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: rich content fits around the label and shares its tab action" {
     for ([_]f32{ 1, 2 }) |density| {
         var probe: Probe = try .init(PIXELS.with_density(density));
         defer probe.deinit();
         try probe.settle();
         const plain = try probe.box("tabs.2");
-        const prefix: tabs.Slot = .{ .width = 12, .draw = slot_label };
-        const suffix: tabs.Slot = .{ .width = 16, .draw = slot_label };
+        const prefix: Tabs.Slot = .{ .width = 12, .draw = slot_label };
+        const suffix: Tabs.Slot = .{ .width = 16, .draw = slot_label };
         probe.screen.options.content = &.{ .{}, .{}, .{ .prefix = prefix, .suffix = suffix } };
         try probe.settle();
         try expect_slot_layout(&probe, plain, prefix.width, suffix.width);
@@ -255,6 +279,8 @@ fn expect_no_tab_action(probe: *const Probe) !void {
     try expectEqual(null, probe.screen.closed);
 }
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: tab menus isolate selection and Close at both densities" {
     for ([_]f32{ 1, 2 }) |density| {
         var probe: Probe = try .init(PIXELS.with_density(density));
@@ -273,7 +299,7 @@ test "ymui tabs: tab menus isolate selection and Close at both densities" {
         try expect(pin.y >= tab.y);
         try expect_no_tab_action(&probe);
         try probe.click("pin_tab");
-        try expectEqual(tabs.MenuPick{ .tab = 2, .item = 0 }, probe.screen.menu_pick.?);
+        try expectEqual(Tabs.MenuPick{ .tab = 2, .item = 0 }, probe.screen.menu_pick.?);
         try expect_no_tab_action(&probe);
         try expect(probe.ctx.find_tag("pin_tab") == null);
         try expectEqual(probe.ctx.find_tag("tabs").?, probe.ctx.focus);
@@ -292,6 +318,8 @@ test "ymui tabs: tab menus isolate selection and Close at both densities" {
     }
 }
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: keyboard opens the focused tab menu and restores strip focus" {
     var probe: Probe = try .init(PIXELS);
     defer probe.deinit();
@@ -308,10 +336,12 @@ test "ymui tabs: keyboard opens the focused tab menu and restores strip focus" {
     try probe.testing.press_key(.f10, .{ .shift = true });
     try probe.settle();
     try probe.key(.enter);
-    try expectEqual(tabs.MenuPick{ .tab = 0, .item = 0 }, probe.screen.menu_pick.?);
+    try expectEqual(Tabs.MenuPick{ .tab = 0, .item = 0 }, probe.screen.menu_pick.?);
     try expect_no_tab_action(&probe);
 }
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: clipped tabs do not open a menu" {
     var probe: Probe = try .init(PIXELS);
     defer probe.deinit();
@@ -325,6 +355,8 @@ test "ymui tabs: clipped tabs do not open a menu" {
     try expect_no_tab_action(&probe);
 }
 
+// no reference test: git grep -n 'tab strip\|tabs' a0301b53d -- src/ui finds only the tab stops
+// of src/ui/tab.odin, no tab strip widget.
 test "ymui tabs: an entirely disabled strip does not take focus" {
     var probe: Probe = try .init(.cells(24, 6));
     defer probe.deinit();
