@@ -9,6 +9,9 @@ const ImagePreview = @import("ImagePreview.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const Allocator = std.mem.Allocator;
 const Piece = ymui.text_wrap.Piece;
+const elements = ymui.elements;
+const div = elements.div;
+const Gap = ymui.components.Gap;
 pub const ROWS_MAX: u32 = 64;
 const GROUP_LIMIT = 3;
 pub const QUEUE_BUBBLE_LINES: u32 = 6;
@@ -799,12 +802,10 @@ pub const Queue = struct {
             QUEUE_THUMB_H,
         );
         if (!emit) return height;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(q.keys[i]) + 6 * ROWS_MAX },
-            .tag = "queue_thumbs",
-            .width = .grow,
-            .height = .{ .fixed = height },
-        });
+        const thumbs_id = try ctx.make_id(@src(), .{ .number = @backingInt(q.keys[i]) + 6 * ROWS_MAX });
+        var thumbs_tree = elements.open(ctx);
+        const thumbs_box = try thumbs_tree.begin_free(ctx, div().with_id(thumbs_id)
+            .tag("queue_thumbs").flex_col().w(.grow).h(.{ .fixed = height }));
         _ = try pipeline.draw_row(
             thumbs.gpa,
             ctx,
@@ -814,7 +815,7 @@ pub const Queue = struct {
             q.width,
             QUEUE_THUMB_H,
         );
-        ymui.column_end(ctx);
+        thumbs_box.end(ctx);
         return height;
     }
 
