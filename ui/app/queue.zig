@@ -611,20 +611,16 @@ pub const Queue = struct {
             const count = q.visible_lines(i);
             if (cursor >= window.first) {
                 if (gap > 0 and i > 0 and cursor > window.first) {
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = i },
-                        .height = .{ .fixed = gap },
-                    });
-                    ymui.row_end(ctx);
+                    const gap_id = try ctx.make_id(@src(), .{ .number = i });
+                    var gap_tree = elements.open(ctx);
+                    try gap_tree.lower(ctx, div().with_id(gap_id).h(.{ .fixed = gap }));
+                    gap_tree.close();
                 }
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = @backingInt(key) },
-                    .height = .{ .fixed = ctx.metrics.line },
-                    .width = .grow,
-                    .gap = .sm,
-                    .fill = .surface,
-                    .clip_x = true,
-                });
+                const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                var row_tree = elements.open(ctx);
+                const row = try row_tree.begin_free(ctx, div().with_id(row_id)
+                    .h(.{ .fixed = ctx.metrics.line }).w(.grow).gap(.sm).bg(.surface)
+                    .overflow_x_hidden());
                 const steer = q.modes[i] == .steer;
                 _ = try ymui.label(ctx, @src(), if (steer) "Steer" else "Queued", .{
                     .role = .small,
@@ -672,21 +668,19 @@ pub const Queue = struct {
                         ctx.refresh(@src());
                     }
                 }
-                ymui.row_end(ctx);
+                row.end(ctx);
             }
             cursor += 1;
             const start = @min(count, window.first -| cursor);
             const end = @min(count, window.end -| cursor);
             for (start..end) |j| {
                 const piece = q.pieces.items[range.at + j];
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = range.at + j },
-                    .height = .{ .fixed = ctx.metrics.line },
-                    .width = .grow,
-                    .fill = .surface,
-                });
+                const line_id = try ctx.make_id(@src(), .{ .number = range.at + j });
+                var line_tree = elements.open(ctx);
+                const line_row = try line_tree.begin_free(ctx, div().with_id(line_id)
+                    .h(.{ .fixed = ctx.metrics.line }).w(.grow).bg(.surface));
                 try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
-                ymui.row_end(ctx);
+                line_row.end(ctx);
             }
             cursor += count;
         }
@@ -802,7 +796,8 @@ pub const Queue = struct {
             QUEUE_THUMB_H,
         );
         if (!emit) return height;
-        const thumbs_id = try ctx.make_id(@src(), .{ .number = @backingInt(q.keys[i]) + 6 * ROWS_MAX });
+        const thumbs_key = @backingInt(q.keys[i]) + 6 * ROWS_MAX;
+        const thumbs_id = try ctx.make_id(@src(), .{ .number = thumbs_key });
         var thumbs_tree = elements.open(ctx);
         const thumbs_box = try thumbs_tree.begin_free(ctx, div().with_id(thumbs_id)
             .tag("queue_thumbs").flex_col().w(.grow).h(.{ .fixed = height }));
