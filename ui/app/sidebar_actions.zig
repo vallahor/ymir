@@ -44,6 +44,8 @@ pub const TargetMenu = struct {
     target: SideTarget = .{},
     /// The card of the last frame: a press outside it closes the menu.
     card: ymui.Id = .none,
+    /// Keyboard-highlighted row index when navigating with arrows/Home/End.
+    hi: ?u8 = null,
 
     /// Release the menu's target identity and close it.
     pub fn clear(menu: *TargetMenu) void {
@@ -51,6 +53,7 @@ pub const TargetMenu = struct {
         menu.open = false;
         menu.at = .{ .x = 0, .y = 0 };
         menu.card = .none;
+        menu.hi = null;
     }
 };
 

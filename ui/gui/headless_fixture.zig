@@ -10,13 +10,67 @@ const ymir_client = @import("ymir_client");
 
 const Allocator = std.mem.Allocator;
 const Message = ymir_client.Message;
+const wire = ymir_client.wire;
 
 /// The largest fixture file.
 pub const FILE_BYTES_MAX = 64 << 20;
 /// The most lines of one fixture file.
 pub const LINES_MAX = 1_000_000;
+/// The largest sibling `host.json` file.
+pub const HOST_BYTES_MAX = 16 << 20;
 
 pub const Error = error{ OutOfMemory, BadMessage, Reply, UnknownMessage, NoSession };
+
+/// One root session's `workers/list` reply (`wire.WorkersListResult` keyed by session).
+pub const SessionWorkers = struct {
+    session: []const u8,
+    workers: []const wire.WorkerInfo = &.{},
+};
+
+/// One worker session's `session/read` and `subscribe` replay data.
+pub const WorkerSession = struct {
+    session: []const u8,
+    title: []const u8 = "",
+    settings: []const wire.SettingValue = &.{},
+    /// Wire JSON-RPC event lines for the worker's timeline (`decode_line` format).
+    lines: []const []const u8 = &.{},
+    /// When true, `subscribe` fails with `not_found` so the tab shows its missing state.
+    missing: bool = false,
+};
+
+/// One worker's `vcs/diff` reply (`wire.VcsDiffResult` keyed by worker session id).
+pub const WorkerDiffReply = struct {
+    worker: []const u8,
+    result: wire.VcsDiffResult,
+};
+
+/// Sibling `host.json` beside `--fixture FILE`: scripted replies for worker and planner host
+/// queries, using the wire structs from `server/src/wire/protocol.zig` / `ui/client/wire.zig`.
+pub const HostState = struct {
+    workers_list: []const SessionWorkers = &.{},
+    plan_read: wire.PlanReadResult = .{},
+    worker_sessions: []const WorkerSession = &.{},
+    worker_diffs: []const WorkerDiffReply = &.{},
+    cleanup_plan: []const wire.XWorkerCleanupPlanItem = &.{},
+    /// When set, `workers/set_model` refuses with this error text instead of applying.
+    set_model_error: []const u8 = "",
+    /// When set, `workers/resume` refuses with this error text instead of resuming.
+    resume_error: []const u8 = "",
+};
+
+/// Parses a `host.json` payload into `HostState`. Caller owns the returned `std.json.Parsed`.
+pub fn parse_host_state(
+    gpa: Allocator,
+    bytes: []const u8,
+) (Allocator.Error || error{BadHostState})!std.json.Parsed(HostState) {
+    return std.json.parseFromSlice(HostState, gpa, bytes, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = false,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.BadHostState,
+    };
+}
 
 /// One line of a fixture: the session it is for and its message.
 pub const Line = struct {
@@ -78,4 +132,76 @@ test "headless fixture: a reply, an unknown message and a line of no session are
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"","type":"turn.started","data":{}}}
     , &unknown));
     try std.testing.expectError(error.BadMessage, decode_line(arena, "not json", &unknown));
+}
+
+test "headless fixture: host.json decodes workers, plans, sessions, diffs, cleanup" {
+    const raw =
+        \\{
+        \\  "workers_list": [{
+        \\    "session": "main",
+        \\    "workers": [{
+        \\      "session": "yw_1",
+        \\      "state": "running",
+        \\      "name": "lexer",
+        \\      "agent": "worker",
+        \\      "role": "worker",
+        \\      "plan": 1,
+        \\      "step": 2,
+        \\      "diff_add": 4,
+        \\      "diff_del": 2,
+        \\      "diff_files": 1,
+        \\      "diff_ready": true,
+        \\      "plan_summary": {"id": 1, "title": "Port", "state": "open",
+        \\        "steps_total": 3, "steps_done": 1}
+        \\    }]
+        \\  }],
+        \\  "plan_read": {
+        \\    "plans": [{
+        \\      "id": 1,
+        \\      "title": "Port the parser",
+        \\      "state": "open",
+        \\      "steps": [
+        \\        {"step": 1, "title": "Read", "state": "done", "worker": "main"},
+        \\        {"step": 2, "title": "Write", "state": "active", "worker": "yw_1"}
+        \\      ]
+        \\    }]
+        \\  },
+        \\  "worker_sessions": [{
+        \\    "session": "yw_1",
+        \\    "title": "lexer",
+        \\    "settings": [{"key": "x-ymir/state", "value": {"display_title": "Write the lexer"}}],
+        \\    "lines": ["{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":1,\"session\":\"yw_1\",\"type\":\"item.completed\",\"data\":{\"id\":\"i1\",\"kind\":\"assistant_message\",\"text\":\"ok\"}}}"]
+        \\  }],
+        \\  "worker_diffs": [{
+        \\    "worker": "yw_1",
+        \\    "result": {"diff": "", "worktree": "/tmp/wt", "base": "main", "shared": false}
+        \\  }],
+        \\  "cleanup_plan": [{"run_id": "yw_1", "path": "/tmp/wt", "branch": "b1"}]
+        \\}
+    ;
+    var parsed = try parse_host_state(std.testing.allocator, raw);
+    defer parsed.deinit();
+    const state = parsed.value;
+    try std.testing.expectEqual(@as(usize, 1), state.workers_list.len);
+    try std.testing.expectEqualStrings("main", state.workers_list[0].session);
+    try std.testing.expectEqualStrings("yw_1", state.workers_list[0].workers[0].session);
+    try std.testing.expectEqual(@as(i64, 4), state.workers_list[0].workers[0].diff_add);
+    try std.testing.expectEqual(@as(usize, 1), state.plan_read.plans.len);
+    try std.testing.expectEqual(@as(usize, 2), state.plan_read.plans[0].steps.len);
+    try std.testing.expectEqual(@as(usize, 1), state.worker_sessions.len);
+    try std.testing.expectEqual(@as(usize, 1), state.worker_diffs.len);
+    try std.testing.expectEqualStrings("main", state.worker_diffs[0].result.base.?);
+    try std.testing.expectEqual(@as(usize, 1), state.cleanup_plan.len);
+    try std.testing.expectEqualStrings("b1", state.cleanup_plan[0].branch);
+}
+
+test "headless fixture: host.json rejects unknown fields and bad json" {
+    try std.testing.expectError(
+        error.BadHostState,
+        parse_host_state(std.testing.allocator, "{\"unknown_field\":1}"),
+    );
+    try std.testing.expectError(
+        error.BadHostState,
+        parse_host_state(std.testing.allocator, "not json"),
+    );
 }

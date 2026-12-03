@@ -8103,6 +8103,7 @@ const LinkSite = struct {
         const id = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = key } });
         _ = try ymui.label(ctx, @src(), shown, options);
         ymui.row_end(ctx);
+        try ymui.tooltip(ctx, id, url.bytes, .above);
         var target = ctx.target_of(id) orelse return;
         target.clip = ctx.box_of(site.view.last_list) orelse return;
         if (site.column != .none) {

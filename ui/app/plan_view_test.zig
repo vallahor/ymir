@@ -401,3 +401,60 @@ test "plan view: opens from add-view menu, renders empty and populated states, c
     try s.char_key('p');
     try testing.expectEqual(.plan, s.app.dock.leaf(s.app.dock.find(.plan).leaf).?.shown());
 }
+
+// reference: src/gui/app_plan_progress.odin:17-84 (worker_progress_text, worker_progress_detail)
+test "plan_view: worker_progress_text_buf and worker_progress_detail_buf match reference" {
+    var pv: plan_view.PlanView = .{};
+    defer pv.deinit(gpa);
+
+    const p1_steps = [_]wire.PlanStep{
+        .{ .step = 1, .title = "Read", .state = .done, .worker = "main" },
+        .{
+            .step = 2,
+            .title = "Write",
+            .state = .done,
+            .worker = "yw_s",
+            .brief = "Review pending.",
+        },
+        .{ .step = 3, .title = "Wire", .state = .todo },
+    };
+    const p3_steps = [_]wire.PlanStep{
+        .{ .step = 1, .title = "Impl", .state = .done, .worker = "yw_s" },
+        .{ .step = 2, .title = "Remaining", .state = .todo },
+    };
+    const wire_plans = [_]wire.Plan{
+        .{ .id = 3, .title = "Own plan", .session = "yw_s", .state = .open, .steps = &p3_steps },
+        .{ .id = 1, .title = "Parent plan", .session = "ppp", .state = .open, .steps = &p1_steps },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    _ = try pv.apply_wire(
+        gpa,
+        arena_state.allocator(),
+        "/project",
+        null,
+        .{ .plans = &wire_plans },
+    );
+
+    var owned_buf: [16]i64 = undefined;
+    const owned = pv.owned_plans_for("yw_s", &owned_buf);
+    try testing.expectEqual(@as(i64, 3), owned.active);
+    try testing.expectEqual(@as(usize, 1), owned.all.len);
+
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Parent plan P1 · scope unknown",
+        plan_view.worker_progress_text_buf(&pv, 1, 0, 0, "waiting", &buf),
+    );
+    try testing.expectEqualStrings(
+        "Assigned step 2: done",
+        plan_view.worker_progress_text_buf(&pv, 1, 2, 3, "yw_s", &buf),
+    );
+    var detail_buf: [1024]u8 = undefined;
+    const detail = plan_view.worker_progress_detail_buf(&pv, 1, 2, 3, "yw_s", &detail_buf);
+    try testing.expect(std.mem.find(u8, detail, "Assigned step 2: done · Parent plan P1") != null);
+    try testing.expect(
+        std.mem.find(u8, detail, "Next / boundary: step 2 (done). Owner: yw_s.") != null,
+    );
+    try testing.expect(std.mem.find(u8, detail, "no eligible owned step") != null);
+}

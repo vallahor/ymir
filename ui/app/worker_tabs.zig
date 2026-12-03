@@ -52,10 +52,14 @@ pub const Error = error{ TooManyWorkers, InvalidWorker };
 /// How far the read of a worker's own timeline came.
 pub const Load = enum { loading, ready, failed, missing };
 
+// reference: src/i18n/i18n.odin:905-908
 const QUEUED_NOTE = "Queued: at most {d} workers run at once; it starts when one of them ends";
-const QUEUED_SESSION_NOTE = "Queued: this session already has {d} workers running; it starts when one ends";
-const QUEUED_EXTRA_NOTE = "Queued: at most {d} workers (+{d} extra) run at once; it starts when one ends";
-const QUEUED_SESSION_EXTRA_NOTE = "Queued: this session already has {d} workers (+{d} extra) running; it starts when one ends";
+const QUEUED_SESSION_NOTE = "Queued: at most {d} workers of this session run at once; " ++
+    "it starts when one of them ends";
+const QUEUED_EXTRA_NOTE = "Queued: at most {d} workers run at once, and the {d} extra slots " ++
+    "for priority work are taken too; it starts when one of them ends";
+const QUEUED_SESSION_EXTRA_NOTE = "Queued: at most {d} workers of this session run at once, " ++
+    "and the {d} extra slots for priority work are taken too; it starts when one of them ends";
 pub const EMPTY_TEXT_BYTES_MAX = QUEUED_SESSION_EXTRA_NOTE.len + 32;
 
 /// Why the timeline of the worker on screen has no rows; `state` null: no worker is on screen.
@@ -143,6 +147,9 @@ pub const Meta = struct {
     cleanup: worker_activity.CleanupPhase = .none,
     needs_you: bool = false,
     paused: bool = false,
+    held_session: bool = false,
+    held_max: i32 = 0,
+    held_extra: i32 = 0,
     diff_add: i32 = 0,
     diff_del: i32 = 0,
     diff_files: i32 = 0,
@@ -163,6 +170,7 @@ pub const Meta = struct {
     thinking: InlineText(THINKING_BYTES_MAX) = .{},
     of: InlineText(ID_MAX) = .{},
     parent_id: InlineText(ID_MAX) = .{},
+    task: InlineText(RESULT_BYTES_MAX) = .{},
     result: InlineText(RESULT_BYTES_MAX) = .{},
     plan_summary: InlineText(PLAN_SUMMARY_BYTES_MAX) = .{},
     plan_done: u32 = 0,
@@ -173,6 +181,7 @@ pub const Meta = struct {
     pub fn from_wire(data: wire.WorkerInfo) Meta {
         var meta: Meta = .{
             .role = worker_activity.WorkerRole.parse(data.role),
+            .specialty = worker_activity.WorkerSpecialty.parse(data.specialty),
             .activity = worker_activity.Activity.parse(data.activity),
             .reason = worker_activity.Reason.parse(data.reason),
             .cleanup = parse_cleanup_phase(data.phase),
@@ -194,14 +203,28 @@ pub const Meta = struct {
         if (data.model.len > 0) meta.model.set(data.model);
         if (data.of.len > 0) meta.of.set(data.of);
         if (data.parent_id.len > 0) meta.parent_id.set(data.parent_id);
-        const body = if (data.@"error".len > 0) data.@"error" else data.result;
+        if (data.task.len > 0) meta.task.set(data.task);
+        if (std.mem.eql(u8, data.held_by, "session")) meta.held_session = true;
+        if (data.held_reason.len > 0 and !data.needs_you) {
+            parse_held_counts(data.held_reason, &meta.held_max, &meta.held_extra);
+        }
+        const body = if (data.@"error".len > 0)
+            data.@"error"
+        else if (data.result.len > 0)
+            data.result
+        else if (data.needs_you)
+            data.held_reason
+        else
+            "";
         if (body.len > 0) meta.result.set(body);
         if (data.usage) |u| {
             meta.input = u.input;
             meta.output = u.output;
             meta.cost = u.cost;
             if (u.cost > 0) meta.cost_kind = .reported;
-            meta.ctx_tokens = u.input + u.cache_read;
+            meta.ctx_tokens = if (data.ctx_tokens > 0) data.ctx_tokens else u.input + u.cache_read;
+        } else if (data.ctx_tokens > 0) {
+            meta.ctx_tokens = data.ctx_tokens;
         }
         if (data.plan_summary) |ps| {
             meta.plan_done = @intCast(@max(ps.steps_done, 0));
@@ -224,6 +247,7 @@ pub const Meta = struct {
             .state = state,
             .role = self.role,
             .specialty = self.specialty,
+            .agent = self.agent.get(),
             .activity = self.activity,
             .reason = self.reason,
             .cleanup = self.cleanup,
@@ -240,6 +264,29 @@ pub const Meta = struct {
         };
     }
 };
+
+/// Extract up to two positive integer counts (`held_max` and optional `held_extra`) from a
+/// wire `held_reason` string.
+fn parse_held_counts(reason: []const u8, held_max: *i32, held_extra: *i32) void {
+    var i: usize = 0;
+    var found: u8 = 0;
+    while (i < reason.len and found < 2) {
+        if (!std.ascii.isDigit(reason[i])) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < reason.len and std.ascii.isDigit(reason[i])) i += 1;
+        const n = std.fmt.parseInt(i32, reason[start..i], 10) catch continue;
+        if (n <= 0) continue;
+        if (found == 0) {
+            held_max.* = n;
+        } else {
+            held_extra.* = n;
+        }
+        found += 1;
+    }
+}
 
 fn parse_cleanup_phase(phase: []const u8) worker_activity.CleanupPhase {
     if (phase.len == 0) return .none;
@@ -1335,4 +1382,40 @@ test "worker_tabs: dismissals clear held state when failed run records ended_ms"
     try tabs.update(.{ .session = "yw_fail", .state = "running" });
     dismissals.update(&tabs, tabs.find("yw_fail").?);
     try testing.expect(!dismissals.hidden("yw_fail"));
+}
+
+// reference: src/i18n/i18n.odin:905-908, src/gui/app_workers.odin:339-345 (worker_empty_text)
+test "worker_tabs: empty_text_held notes and Meta keeps agent, specialty, ctx" {
+    var buf: [EMPTY_TEXT_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Queued: 2 workers running in this session; starts when a slot frees.",
+        empty_text_held(&buf, .queued, .loading, 2, true, 0),
+    );
+    try testing.expectEqualStrings(
+        "Queued: 3 workers running (1 over the limit); starts when a slot frees.",
+        empty_text_held(&buf, .queued, .loading, 3, false, 1),
+    );
+    try testing.expectEqualStrings(
+        "Queued: 2 workers running in this session (1 over the limit); starts when a slot frees.",
+        empty_text_held(&buf, .queued, .loading, 2, true, 1),
+    );
+    const meta = Meta.from_wire(.{
+        .session = "yw_1",
+        .state = "running",
+        .agent = "worker",
+        .role = "supervisor",
+        .specialty = "review",
+        .ctx_tokens = 20_000,
+        .usage = .{ .input = 50_000, .output = 3_000, .cost = 1.23 },
+        .held_by = "session",
+        .held_reason = "2 workers running (1 over the limit)",
+    });
+    try testing.expect(meta.held_session);
+    try testing.expectEqual(@as(i32, 2), meta.held_max);
+    try testing.expectEqual(@as(i32, 1), meta.held_extra);
+    try testing.expectEqual(@as(i64, 20_000), meta.ctx_tokens);
+    const snap = meta.snapshot(.running);
+    try testing.expectEqualStrings("worker", snap.agent);
+    try testing.expectEqual(worker_activity.WorkerRole.supervisor, snap.role);
+    try testing.expectEqual(worker_activity.WorkerSpecialty.review, snap.specialty);
 }

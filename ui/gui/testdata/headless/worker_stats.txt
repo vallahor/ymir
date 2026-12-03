@@ -17,7 +17,10 @@ key esc
 wait 300
 # yw_s's card: model · cost · ctx · tokens under its header
 wait "worker: Count" 8000
-move "=worker: Count" #2
+# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
+# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
+# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
+move "=worker: Count"
 advance 1500
 wait "claude-sonnet-4-6 · reported $0.42 · ctx 8%" 3000
 expect "12k in / 1.1k out"
@@ -25,24 +28,24 @@ expect "12k in / 1.1k out"
 expect "=worker"
 expect "=worker: Count"
 expect "=Running"
-# Geometry selectors use literal text, not click's '=' syntax. The card title is third after tab/sidebar.
-expect-gap "worker" "worker: Count" 4 1 3
+# Geometry selectors use literal text, not click's '=' syntax. Without an auto-opened tab, the card title is second after the sidebar row.
+expect-gap "worker" "worker: Count" 4 1 2
 # Public title and stable ID are separate rows; retain the same maximum gap for each adjacent row.
 expect "=yw_s"
-expect-gap "worker: Count" "yw_s" 4 3 1
+expect-gap "worker: Count" "yw_s" 4 2 1
 expect-gap "yw_s" "claude-sonnet-4-6" 4
 expect-not "$1.23"
 expect-not "haiku"
 shot build/headless-shots/worker_stats-wstats_card.png 0 100 720 260 scale 1
 # yw_t's card: its own
-move "=reviewer: Tally" #2
+move "=reviewer: Tally"
 wait "claude-haiku-4-5 · reported $1.23 · ctx 10%" 3000
 expect "50k in / 3k out"
 expect-not "$0.42"
 expect-not "sonnet"
 # the worker views: the status row where the composer would be, read-only; the session's own fields left out
-wait "=worker: Count" #2 5000
-click "=worker: Count" #2
+wait "=worker: Count" 5000
+click "=worker: Count"
 # Full worker stats need the center width, not the open Diff panel.
 key cmd+d
 wait "Counting now" 5000
@@ -59,7 +62,7 @@ expect-not "Fake Model"
 expect-not "$1.23"
 expect-not "=↑50k"
 shot build/headless-shots/worker_stats-wstats_row.png 260 780 1140 120 scale 1
-click "=reviewer: Tally" #2
+click "=reviewer: Tally"
 wait "Tallying now" 5000
 expect "claude-haiku-4-5"
 expect "10% · 20k/200k"

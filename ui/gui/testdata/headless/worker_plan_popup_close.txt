@@ -1,9 +1,11 @@
 size 900 600
 density 1
 wait "Supervise the stats" 5000
+# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
+# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
+# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
 wait "worker: Count" 8000
-wait "=worker: Count" #2 5000
-click "=worker: Count" #2
+click "=worker: Count"
 wait "planner" 8000
 click "planner"
 wait "P1 · open"
@@ -16,13 +18,13 @@ click "planner"
 expect-not "P1 · open"
 click "planner"
 expect "P1 · open"
-# Outside click dismisses, then reopens from the same shared generation.
-click 880 100
+# Outside click dismisses, then reopens from the same shared generation (y=300 clears Zig's worker bar).
+click 880 300
 expect-not "P1 · open"
 click "planner"
 expect "P1 · open"
-# Source-bound dump: two tab X icons precede the popup X (900x600, density 1).
-click "<X>" #3
+# Zig has one opened worker tab X before the popup X (user decision 2026-12-02: click-to-open worker tabs).
+click "<X>" #2
 expect-not "P1 · open"
 click "planner"
 expect "P1 · open"
@@ -30,8 +32,7 @@ expect "P1 · open"
 click "Back to main"
 expect-not "P1 · open"
 wait "worker: Count" 8000
-wait "=worker: Count" #2 5000
-click "=worker: Count" #2
+click "=worker: Count"
 wait "planner" 8000
 click "planner"
 expect "P1 · open"

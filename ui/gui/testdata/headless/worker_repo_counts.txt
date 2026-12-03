@@ -3,8 +3,11 @@ size 1700 900
 wait "Supervise the stats" 8000
 wait "=+2" 8000
 expect-not "=+0"
-wait "=worker: Count" #2 5000
-click "=worker: Count" #2
+# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
+# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
+# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
+wait "=worker: Count" 5000
+click "=worker: Count"
 wait "Counting now"
 expect "=+2"
 click "=Worktree changes"
