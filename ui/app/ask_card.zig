@@ -1508,13 +1508,9 @@ pub const AskCard = struct {
         const rows = shown_count + @intFromBool(q.allow_other);
         if (rows == 0) return null;
         const text_w = layouts_text_w(width, scale, cells);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "ask_options",
-            .width = .grow,
-            .border = .thin,
-            .radius = .inner,
-            .overlay_border = true,
-        });
+        var options_tree = elements.open(ctx);
+        const options_box = try options_tree.begin_free(ctx, div().at(@src()).tag("ask_options")
+            .flex_col().w(.grow).border(.thin).rounded(.inner).overlay_border());
         var prev_sec: []const u8 = "";
         for (shown, 0..) |index, position| {
             const opt = q.options[index];
@@ -1525,30 +1521,18 @@ pub const AskCard = struct {
                 const top = layout.row_tops[position];
                 const rh = layout.row_heights[position];
                 if (top + rh <= vis_top + 0.5 or top >= vis_bot - 0.5) {
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = index },
-                        .width = .grow,
-                        .height = .{ .fixed = rh },
-                    });
-                    ymui.row_end(ctx);
+                    var spacer_tree = elements.open(ctx);
+                    try spacer_tree.lower(ctx, div().key(index).w(.grow).h(.{ .fixed = rh }));
+                    spacer_tree.close();
                     continue;
                 }
             }
             if (new_section) {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = index },
-                    .tag = "ask_section",
-                    .width = .grow,
-                    .padding_x = .md,
-                    .padding_y = .xs,
-                });
-                _ = try ymui.label(ctx, @src(), opt.section, .{
-                    .key = .{ .number = index },
-                    .role = .small,
-                    .color = .faint_text,
-                    .wrap = .none,
-                });
-                ymui.row_end(ctx);
+                var section_tree = elements.open(ctx);
+                try section_tree.lower(ctx, div().key(index).tag("ask_section").w(.grow)
+                    .px(.md).py(.xs).child(elements.text(opt.section).text_role(.small)
+                    .text_color(.faint_text).whitespace_nowrap()));
+                section_tree.close();
             }
             try card.draw_option(ctx, q, @intCast(position), index, text_w, scale, cells, sources);
         }
@@ -1556,7 +1540,7 @@ pub const AskCard = struct {
         if (q.allow_other) {
             outcome = try card.draw_other(ctx, q, shown_count, text_w, sources);
         }
-        ymui.column_end(ctx);
+        options_box.end(ctx);
         return outcome;
     }
 
