@@ -5,6 +5,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const controls = @import("settings_controls.zig");
+const PageColumn = ymui.components.PageColumn;
 
 const wire = ymir_client.wire;
 const nets = ymir_client.nets;
@@ -639,11 +640,11 @@ pub const Panel = struct {
     }
 
     fn draw_graph_tab(panel: *Panel, ctx: *Context, detail: *const nets.RunDetail) Error!void {
-        _ = try controls.page_column_begin(ctx, @src(), .{
-            .tag = "net_graph_view",
-            .key = .{ .text = detail.run },
-        });
-        defer controls.page_column_end(ctx);
+        _ = try PageColumn.new()
+            .tag("net_graph_view")
+            .key(.{ .text = detail.run })
+            .begin(ctx, @src());
+        defer PageColumn.end(ctx);
 
         if (detail.purpose.len > 0) {
             _ = try ymui.label(ctx, @src(), detail.purpose, .{ .color = .muted });
@@ -698,11 +699,11 @@ pub const Panel = struct {
     }
 
     fn draw_history_tab(panel: *Panel, ctx: *Context, detail: *const nets.RunDetail) Error!void {
-        _ = try controls.page_column_begin(ctx, @src(), .{
-            .tag = "net_history_view",
-            .key = .{ .text = detail.run },
-        });
-        defer controls.page_column_end(ctx);
+        _ = try PageColumn.new()
+            .tag("net_history_view")
+            .key(.{ .text = detail.run })
+            .begin(ctx, @src());
+        defer PageColumn.end(ctx);
 
         if (detail.log.len == 0) {
             _ = try ymui.label(ctx, @src(), "No log entries recorded yet.", .{ .color = .muted });
@@ -809,11 +810,11 @@ pub const Panel = struct {
 
     fn draw_edit_tab(panel: *Panel, ctx: *Context, detail: *const nets.RunDetail) Error!void {
         try panel.ensure_editor_storage();
-        _ = try controls.page_column_begin(ctx, @src(), .{
-            .tag = "net_edit_view",
-            .key = .{ .text = detail.run },
-        });
-        defer controls.page_column_end(ctx);
+        _ = try PageColumn.new()
+            .tag("net_edit_view")
+            .key(.{ .text = detail.run })
+            .begin(ctx, @src());
+        defer PageColumn.end(ctx);
 
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "net_edit_bar",

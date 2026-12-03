@@ -9,7 +9,9 @@ const Rect = @import("metrics.zig").Rect;
 const input_group = @import("input_group.zig");
 const scroll = @import("scroll.zig");
 const scroll_area = @import("scroll_area.zig");
-const settings_row = @import("settings_row.zig");
+const PageColumn = @import("kit/page_column.zig");
+const SectionHeader = @import("kit/section_header.zig");
+const SettingsRow = @import("kit/settings_row.zig");
 const TextBuffer = @import("text_input.zig").TextBuffer;
 const Context = context.Context;
 const Error = context.Error;
@@ -308,8 +310,8 @@ fn detail(
         old_height.* = height;
         ctx.refresh(@src());
     }
-    _ = try settings_row.page_column_begin(ctx, @src(), .{});
-    defer settings_row.page_column_end(ctx);
+    _ = try PageColumn.new().scrolls(false).begin(ctx, @src());
+    defer PageColumn.end(ctx);
     _ = try element.label(ctx, @src(), page.title, .{ .role = .h2 });
     var visible: std.StaticBitSet(ITEMS_MAX) = .full;
     if (matches) |list| {
@@ -360,7 +362,7 @@ fn draw_group(
         .gap = .sm,
     });
     defer ctx.close();
-    try settings_row.section_header(ctx, @src(), group.title, .{});
+    try SectionHeader.new(group.title).show(ctx, @src());
     if (group.description.len > 0) {
         _ = try element.label(ctx, @src(), group.description, .{ .color = .muted, .role = .small });
     }
@@ -368,15 +370,14 @@ fn draw_group(
         if (!visible.isSet(index)) continue;
         var bytes: TagBuffer = undefined;
         const item = &model.items[index];
-        const row = try settings_row.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = index },
-            .tag = tag(&bytes, options.tag, "item", @intCast(index)),
-            .title = item.title,
-            .description = item.description,
-            .dirty = item.dirty and !options.disabled,
-            .control_width = item.control_width,
-        });
-        defer settings_row.settings_row_end(ctx);
+        const row = try SettingsRow.new(item.title)
+            .key(.{ .number = index })
+            .tag(tag(&bytes, options.tag, "item", @intCast(index)))
+            .description(item.description)
+            .dirty(item.dirty and !options.disabled)
+            .control_width(item.control_width)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) result.append(.{ .reset = @intCast(index) });
         try content.draw(content, ctx, @intCast(index), options.disabled);
     }

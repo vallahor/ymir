@@ -5,6 +5,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
@@ -59,14 +61,11 @@ pub fn draw(ctx: *Context) Error!void {
 pub fn draw_with_send(ctx: *Context, send_key: SendKey) Error!void {
     for (GROUPS, 0..) |group, group_index| {
         const section: u32 = @intCast(group_index);
-        try controls.section_header(ctx, @src(), group.title, .{ .key = .{ .number = section } });
+        try SectionHeader.new(group.title).key(.{ .number = section }).show(ctx, @src());
         for (group.keys, 0..) |shortcut, index| {
             const key: ymui.id.Key = .{ .number = section * 100 + @as(u32, @intCast(index)) };
-            _ = try controls.settings_row_begin(ctx, @src(), .{
-                .key = key,
-                .title = shortcut.label,
-            });
-            defer controls.settings_row_end(ctx);
+            _ = try SettingsRow.new(shortcut.label).key(key).begin(ctx, @src());
+            defer SettingsRow.end(ctx);
             const raw = if (group_index == 2) switch (index) {
                 0 => if (send_key == .cmd_enter) "⌘↩" else "↩",
                 1 => if (send_key == .cmd_enter) "⌘⇧↩" else "⌘↩",

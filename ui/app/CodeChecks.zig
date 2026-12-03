@@ -4,6 +4,8 @@ const CodeChecks = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
@@ -276,7 +278,7 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
         .color = .muted,
     });
 
-    try controls.section_header(ctx, @src(), "Checkers", .{ .tag = "checks_head" });
+    try SectionHeader.new("Checkers").tag("checks_head").show(ctx, @src());
     for (self.checks, 0..) |*ch, idx| {
         var cmd_buf: [CMD_BYTES_MAX]u8 = undefined;
         const cmd_text = join_cmd(&cmd_buf, ch.run);
@@ -291,12 +293,11 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
             cmd_text;
 
         const base_key: u64 = @as(u64, @intCast(idx)) * 2;
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = base_key },
-            .title = ch.id,
-            .description = desc,
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new(ch.id)
+            .key(.{ .number = base_key })
+            .description(desc)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         var tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "ck_on_{s}", .{ch.id}) catch "ck_on";
         var on = ch.enabled;
@@ -326,12 +327,11 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
                 .{fmt_cmd},
             ) catch fmt_cmd;
 
-            _ = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = base_key + 1 },
-                .title = fmt_title,
-                .description = fmt_desc,
-            });
-            defer controls.settings_row_end(ctx);
+            _ = try SettingsRow.new(fmt_title)
+                .key(.{ .number = base_key + 1 })
+                .description(fmt_desc)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
             var fmt_tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
             const fmt_tag = std.mem.print(&fmt_tag_buf, "ck_fmt_{s}", .{ch.id}) catch "ck_fmt";
             var fmt_on = ch.format_on;
@@ -346,7 +346,7 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
         }
     }
 
-    try controls.section_header(ctx, @src(), "Language servers", .{ .tag = "servers_head" });
+    try SectionHeader.new("Language servers").tag("servers_head").show(ctx, @src());
     for (self.servers, 0..) |*srv, idx| {
         var cmd_buf: [CMD_BYTES_MAX]u8 = undefined;
         const cmd_text = join_cmd(&cmd_buf, srv.command);
@@ -363,12 +363,11 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
         var title_buf: [ID_BYTES_MAX + 16]u8 = undefined;
         const title = std.mem.print(&title_buf, "{s} (lsp)", .{srv.id}) catch srv.id;
         const key_num: u64 = 10_000 + @as(u64, @intCast(idx));
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = key_num },
-            .title = title,
-            .description = desc,
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new(title)
+            .key(.{ .number = key_num })
+            .description(desc)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         var tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "ck_srv_{s}", .{srv.id}) catch "ck_srv";
         var on = srv.enabled;

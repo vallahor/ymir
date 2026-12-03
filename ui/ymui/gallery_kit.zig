@@ -6,6 +6,9 @@ const std = @import("std");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
+const PageColumn = @import("kit/page_column.zig");
+const SectionHeader = @import("kit/section_header.zig");
+const SettingsRow = @import("kit/settings_row.zig");
 const Checkbox = @import("checkbox.zig");
 const RadioGroup = @import("radio.zig");
 const select_file = @import("select.zig");
@@ -268,25 +271,23 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
 
 /// Fields, settings rows and section headers.
 fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
-    const settings = @import("settings_row.zig");
     const field = @import("field.zig");
     const input = @import("text_input.zig");
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
     const line = ctx.metrics.control_height(.medium);
-    _ = try settings.page_column_begin(ctx, @src(), .{ .tag = "forms_column" });
-    defer settings.page_column_end(ctx);
+    _ = try PageColumn.new().tag("forms_column").begin(ctx, @src());
+    defer PageColumn.end(ctx);
 
-    try settings.section_header(ctx, @src(), "Preferences", .{});
+    try SectionHeader.new("Preferences").show(ctx, @src());
     {
-        const row = try settings.settings_row_begin(ctx, @src(), .{
-            .tag = "forms_wrap_row",
-            .title = "Wrap text",
-            .description = "Wrap long lines so the whole message stays visible. " ++
-                "This applies to messages and previews, but not to terminal output.",
-            .dirty = kit.forms_wrap,
-        });
-        defer settings.settings_row_end(ctx);
+        const row = try SettingsRow.new("Wrap text")
+            .tag("forms_wrap_row")
+            .description("Wrap long lines so the whole message stays visible. " ++
+                "This applies to messages and previews, but not to terminal output.")
+            .dirty(kit.forms_wrap)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             kit.forms_wrap = false;
             ctx.refresh(@src());
@@ -297,13 +298,12 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     {
         const width: f32 = if (pixel) 240 * scale else 24;
-        _ = try settings.settings_row_begin(ctx, @src(), .{
-            .tag = "forms_name_row",
-            .title = "Display name",
-            .description = "Use this name in shared workspaces.",
-            .control_width = width,
-        });
-        defer settings.settings_row_end(ctx);
+        _ = try SettingsRow.new("Display name")
+            .tag("forms_name_row")
+            .description("Use this name in shared workspaces.")
+            .control_width(width)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         std.debug.assert(kit.forms_name_len <= kit.forms_name.len);
         var buffer: input.TextBuffer = .{ .bytes = &kit.forms_name, .len = kit.forms_name_len };
         _ = try input.text_input(ctx, @src(), &buffer, .{
@@ -316,12 +316,11 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         kit.forms_name_len = buffer.len;
     }
     {
-        _ = try settings.settings_row_begin(ctx, @src(), .{
-            .tag = "forms_density_row",
-            .title = "Density",
-            .description = "Choose how much space each list item uses.",
-        });
-        defer settings.settings_row_end(ctx);
+        _ = try SettingsRow.new("Density")
+            .tag("forms_density_row")
+            .description("Choose how much space each list item uses.")
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         const densities: []const []const u8 = &.{ "Compact", "Default", "Spacious" };
         _ = try component.segmented(ctx, @src(), densities, &kit.forms_density, .{
             .tag = "forms_density",
@@ -331,7 +330,7 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
 
     try kit.forms_password_field(ctx);
     try kit.forms_textarea(ctx);
-    try settings.section_header(ctx, @src(), "Validation", .{});
+    try SectionHeader.new("Validation").show(ctx, @src());
     const form_field = try field.field_begin(ctx, @src(), .{
         .tag = "forms_email_field",
         .label = "Email",

@@ -2,6 +2,8 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 const WindowThemes = @import("WindowThemes.zig");
 const presets = @import("theme_presets.zig");
 const Part = WindowThemes.Part;
@@ -16,7 +18,7 @@ pub fn draw(
     select: *controls.Select,
     themes: *WindowThemes,
 ) Error!void {
-    try controls.section_header(ctx, @src(), "Themes", .{});
+    try SectionHeader.new("Themes").show(ctx, @src());
     try row(ctx, select, themes, .interface);
     try row(ctx, select, themes, .code);
     if (try ymui.button(ctx, @src(), "Reload themes", .{ .disabled = themes.io == null })) {
@@ -45,12 +47,11 @@ fn row(
         .code => .{ "Code theme", "theme_code" },
     };
     const current = themes.selected.get(part);
-    const line = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .number = @backingInt(part) },
-        .title = tags[0],
-        .dirty = current != .inherit,
-    });
-    defer controls.settings_row_end(ctx);
+    const line = try SettingsRow.new(tags[0])
+        .key(.{ .number = @backingInt(part) })
+        .dirty(current != .inherit)
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     const Selection = WindowThemes.Selection;
     var labels: [ITEMS_MAX][]const u8 = undefined;
     var choices: [ITEMS_MAX]Selection = undefined;

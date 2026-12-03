@@ -7,6 +7,9 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const controls = @import("settings_controls.zig");
+const PageColumn = ymui.components.PageColumn;
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 
 const wire = ymir_client.wire;
 const TextBuffer = ymui.text_input.TextBuffer;
@@ -367,9 +370,7 @@ pub fn draw(ctx: *ymui.Context, pool: *Pool) Error!void {
         pool.ask(.list);
     }
 
-    try controls.section_header(ctx, @src(), "Credential pool & failover", .{
-        .tag = "pool_section",
-    });
+    try SectionHeader.new("Credential pool & failover").tag("pool_section").show(ctx, @src());
 
     if (pool.unsupported) {
         try controls.note(ctx, @src(), UNSUPPORTED_NOTE, .{
@@ -438,12 +439,11 @@ fn draw_slots(ctx: *ymui.Context, pool: *Pool) Error!void {
             },
         ) catch slot.provider();
 
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = idx },
-            .title = slot.id(),
-            .description = desc,
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new(slot.id())
+            .key(.{ .number = idx })
+            .description(desc)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
 
         if (slot.auth_failed) {
             if (try ymui.button(ctx, @src(), "Clear auth", .{
@@ -560,12 +560,11 @@ fn draw_add_slot_form(ctx: *ymui.Context, pool: *Pool) Error!void {
 }
 
 fn draw_slot_kind_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .text = "pool_slot_kind" },
-        .title = "Kind",
-        .description = "Authentication backing type for this slot",
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new("Kind")
+        .key(.{ .text = "pool_slot_kind" })
+        .description("Authentication backing type for this slot")
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
 
     const kinds = [_]wire.PoolSlotKind{ .api_key, .oauth_token, .cli_account };
     for (kinds, 0..) |kind, idx| {
@@ -616,12 +615,11 @@ fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
                 },
             ) catch rule.model();
 
-            _ = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .title = title,
-                .description = desc,
-            });
-            defer controls.settings_row_end(ctx);
+            _ = try SettingsRow.new(title)
+                .key(.{ .number = idx })
+                .description(desc)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
 
             if (try ymui.button(ctx, @src(), "Remove", .{
                 .key = .{ .number = idx },
@@ -710,12 +708,11 @@ fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
 }
 
 fn draw_rule_scope_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .text = "pool_rule_scope" },
-        .title = "Scope",
-        .description = "Rule match level (slot, batch, or model_effort)",
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new("Scope")
+        .key(.{ .text = "pool_rule_scope" })
+        .description("Rule match level (slot, batch, or model_effort)")
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
 
     const scopes = [_]wire.PoolScopeKind{ .slot, .batch, .model_effort };
     for (scopes, 0..) |scope, idx| {
@@ -731,12 +728,11 @@ fn draw_rule_scope_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
 }
 
 fn draw_rule_effort_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .text = "pool_rule_effort" },
-        .title = "Target effort",
-        .description = "Effort ceiling for this fallback target",
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new("Target effort")
+        .key(.{ .text = "pool_rule_effort" })
+        .description("Effort ceiling for this fallback target")
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
 
     const efforts = [_]wire.PoolEffort{ .low, .medium, .high, .xhigh };
     for (efforts, 0..) |effort, idx| {
@@ -758,12 +754,11 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
     });
 
     {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .text = "pool_cap_max_effort" },
-            .title = "Max effort",
-            .description = "Hard effort ceiling enforced across all failover and Net routing",
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new("Max effort")
+            .key(.{ .text = "pool_cap_max_effort" })
+            .description("Hard effort ceiling enforced across all failover and Net routing")
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
 
         const efforts = [_]wire.PoolEffort{ .low, .medium, .high, .xhigh };
         for (efforts, 0..) |effort, idx| {
@@ -779,12 +774,11 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 
     {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .text = "pool_cap_provider_esc" },
-            .title = "Allow provider escalation",
-            .description = "Allow failover to cross to another provider (off by default)",
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new("Allow provider escalation")
+            .key(.{ .text = "pool_cap_provider_esc" })
+            .description("Allow failover to cross to another provider (off by default)")
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
 
         const label = if (pool.allow_provider_escalation) "On" else "Off";
         _ = try ymui.toggle(
@@ -797,12 +791,11 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 
     {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .text = "pool_cap_cross_tier" },
-            .title = "Allow cross-tier model escalation",
-            .description = "Allow failover to a higher model tier (off by default)",
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new("Allow cross-tier model escalation")
+            .key(.{ .text = "pool_cap_cross_tier" })
+            .description("Allow failover to a higher model tier (off by default)")
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
 
         const label = if (pool.allow_cross_tier_model_escalation) "On" else "Off";
         _ = try ymui.toggle(
@@ -838,12 +831,8 @@ fn pool_field(
     hint: []const u8,
     mask: bool,
 ) Error!bool {
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .text = tag },
-        .title = title,
-        .description = note,
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new(title).key(.{ .text = tag }).description(note).begin(ctx, @src());
+    defer SettingsRow.end(ctx);
 
     var buffer: TextBuffer = .{ .bytes = bytes, .len = len.* };
     const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
@@ -865,10 +854,8 @@ const PoolProbe = struct {
     pool: *Pool,
 
     pub fn run(probe: PoolProbe, ctx: *ymui.Context) Error!void {
-        _ = try controls.page_column_begin(ctx, @src(), .{
-            .max_width = controls.PAGE_WIDTH_MAX,
-        });
-        defer controls.page_column_end(ctx);
+        _ = try PageColumn.new().max_width(controls.PAGE_WIDTH_MAX).begin(ctx, @src());
+        defer PageColumn.end(ctx);
         try draw(ctx, probe.pool);
     }
 };

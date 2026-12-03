@@ -2,6 +2,8 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 const Spacing = @import("spacing.zig");
 const FontSettings = @import("FontSettings.zig");
 const Context = ymui.Context;
@@ -23,7 +25,7 @@ pub fn draw(
     ui_font: *i32,
     code_font: *i32,
 ) Error!void {
-    try controls.section_header(ctx, @src(), "Fonts", .{});
+    try SectionHeader.new("Fonts").show(ctx, @src());
     try fonts.draw_field(ctx, .ui);
     try number_row(ctx, @src(), .none, "Interface font size", "pt", ui_font, .{
         .default = Spacing.UI_FONT_DEFAULT,
@@ -69,13 +71,12 @@ pub fn draw(
 
 fn scale_row(ctx: *Context, value: *i32) Error!void {
     const initial = value.*;
-    const row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Spacing",
-        .description = "Scale all vertical gaps in the chat. Set each gap below.",
-        .dirty = initial != Spacing.DEFAULT.scale,
-        .control_below = true,
-    });
-    defer controls.settings_row_end(ctx);
+    const row = try SettingsRow.new("Spacing")
+        .description("Scale all vertical gaps in the chat. Set each gap below.")
+        .dirty(initial != Spacing.DEFAULT.scale)
+        .control_below(true)
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (row.reset) value.* = Spacing.DEFAULT.scale;
     _ = try ymui.slider_int(ctx, @src(), value, .{
         .tag = "spacing_scale",
@@ -101,14 +102,13 @@ fn number_row(
 ) Error!void {
     const initial = value.*;
     const scale = ctx.metrics.line / 20;
-    const row = try controls.settings_row_begin(ctx, source, .{
-        .key = key,
-        .title = title,
-        .description = range.description,
-        .dirty = initial != range.default,
-        .control_width = STEPPER_WIDTH * scale,
-    });
-    defer controls.settings_row_end(ctx);
+    const row = try SettingsRow.new(title)
+        .key(key)
+        .description(range.description)
+        .dirty(initial != range.default)
+        .control_width(STEPPER_WIDTH * scale)
+        .begin(ctx, source);
+    defer SettingsRow.end(ctx);
     if (row.reset) value.* = range.default;
     const less = if (range.interface_font)
         try ymui.icon_button(ctx, @src(), .chevron_down, .{
