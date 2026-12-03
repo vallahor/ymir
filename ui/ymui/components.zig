@@ -299,6 +299,15 @@ pub const IconButton = struct {
             .semantic(.button);
     }
 
+    /// The frameless icon button of `component.icon_button`: the icon style, the medium side.
+    pub fn plain(name: []const u8, icon: command.Icon) Element {
+        return elements.widget(.{ .lower = lower_plain_icon_button, .data = 0 })
+            .id(name)
+            .icon(icon)
+            .focusable()
+            .semantic(.button);
+    }
+
     /// Square icon button with an exact pixel side (e.g. a compact toolbar control).
     pub fn fixed(name: []const u8, icon: command.Icon, px_size: f32) Element {
         const window = elements.active_window();
@@ -375,6 +384,26 @@ fn lower_icon_button(ctx: *Context, window: *Window, id: Id, node: Element) Erro
     });
     ctx.close();
     try queue_hit_events(ctx, window, meta, id, hit, hit.fired());
+}
+
+fn lower_plain_icon_button(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
+    const meta = window.meta_of(node);
+    const hit = try element.interact(ctx, @src(), id, .{
+        .tab = if (meta.no_tab_stop) null else .stop,
+        .disabled = meta.disabled,
+        .tab_index = meta.tab_index,
+    });
+    const fired = try component.icon_button_at(ctx, @src(), id, hit, meta.icon, .{
+        .accessible_label = if (meta.label.len > 0) meta.label else null,
+        .tag = meta.tag,
+        .on = meta.selected,
+        .disabled = meta.disabled,
+        .tab_index = meta.tab_index,
+    });
+    if (meta.tooltip_text.len > 0) {
+        try tooltip_file.request_with(ctx, id, meta.tooltip_text, meta.tooltip_options);
+    }
+    try queue_hit_events(ctx, window, meta, id, hit, fired);
 }
 
 fn lower_icon_button_fixed(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
