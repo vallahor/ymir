@@ -503,3 +503,42 @@ test "elements: Refine border_kind, radius and opacity layer over .style(StyleId
     _ = try t.settle(ctx, root);
     try expect(!has(&t, "color=accent"));
 }
+
+const Inert = struct {
+    keep_hover: bool,
+
+    const Cx = elements.Cx(Inert);
+
+    fn render(inert: *Inert, window: *Window, cx: *Cx) Element {
+        _ = window;
+        _ = cx;
+        const off = div().id("off").tag("off").w(.{ .fixed = 6 }).text_color(.muted)
+            .hover(.{ .bg = .hover, .text = .strong }).disabled(true)
+            .child(text("x").icon(.mic));
+        if (inert.keep_hover) _ = off.hover_when_disabled();
+        return div().p(.sm).child(off);
+    }
+
+    pub fn run(inert: *Inert, ctx: *Context) Error!void {
+        return elements.mount(ctx, Inert, inert, render);
+    }
+};
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: hover_when_disabled keeps the hover look; a text with an icon draws it" {
+    for ([_]bool{ false, true }) |keep_hover| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .cells(30, 6));
+        defer t.deinit();
+        var inert: Inert = .{ .keep_hover = keep_hover };
+        _ = try t.settle(ctx, &inert);
+        try expect(has(&t, "role=ui color=muted \"x\" icon=mic"));
+        try t.move_to(ctx, "off");
+        _ = try t.settle(ctx, &inert);
+        try expect_equal(keep_hover, has(&t, "color=hover"));
+        try expect_equal(keep_hover, has(&t, "role=ui color=strong \"x\" icon=mic"));
+        try expect_equal(!keep_hover, has(&t, "role=ui color=muted \"x\" icon=mic"));
+    }
+}
