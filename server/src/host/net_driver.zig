@@ -392,7 +392,8 @@ pub const Driver = struct {
             );
         }
 
-        if (run.state == .running and owner.len > 0 and has_open_runner_op(&run)) {
+        const runner_op = has_open_runner_op(meta_arena_state.allocator(), db, &run, owner);
+        if (run.state == .running and owner.len > 0 and runner_op) {
             self.maybe_dispatch_runner(project_index, owner, run_id, run.seq);
         } else {
             self.clear_dispatched(run_id);
@@ -800,11 +801,21 @@ fn host_drive_runner(
     return false;
 }
 
-fn has_open_runner_op(run: *const engine.Run) bool {
+/// True when an open op needs the owner's runner: a `bash` or `check`, or a `worker` with no run
+/// yet (the runner loop starts it; docs/nets.md, the net log). A worker that runs settles here.
+fn has_open_runner_op(scratch: Allocator, db: Db, run: *const engine.Run, owner: []const u8) bool {
     for (run.ops.items) |op| {
         if (op.res.len > 0) continue;
         switch (run.handler_of(op)) {
             .bash, .check => return true,
+            .worker => {
+                // A failed lookup dispatches: the runner's start finds the run by its request id.
+                const op_id = run.op_id(scratch, op.number) catch return true;
+                var id_buf: [19]u8 = undefined;
+                const expected_run_id = run_module.request_run_id(&id_buf, owner, op_id);
+                const row = workers_db.run_get(db, scratch, expected_run_id) catch return true;
+                if (row == null) return true;
+            },
             else => {},
         }
     }
