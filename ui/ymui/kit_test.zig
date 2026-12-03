@@ -162,8 +162,6 @@ const Screen = struct {
             .side = 24,
             .tag = "pin",
             .tooltip_text = "Pin",
-            .tooltip_options = .{ .side = .above },
-            .tab = false,
         };
         if (try IconButton.button(ctx, @src(), .oct_pin, look)) screen.fired += 1;
         try FoldSummary.put(ctx, @src(), screen.dot, screen.count);
