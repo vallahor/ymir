@@ -30,6 +30,8 @@ const IconTile = components.IconTile;
 const IconAction = components.IconAction;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
+const RaisedCard = components.RaisedCard;
+const CenterRow = components.CenterRow;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -179,8 +181,11 @@ fn section_kit(window: *Window) Element {
     const ctx = window.context();
     const rest_id = ctx.make_id(@src(), .none) catch return .none;
     const hover_id = ctx.make_id(@src(), .none) catch return .none;
+    const card = RaisedCard.new().tag("comp_kit_card").child(CenterRow.new()
+        .child(Label.small("RaisedCard, CenterRow:").text_color(.muted))
+        .child(FoldSummary.new(.accent, 2)));
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
-        .child(Label.h3("Kit: list rows"))
+        .child(Label.h3("Kit: list rows")).child(card)
         .child(
         div().flex_row().gap(.sm).items_center()
             .child(Label.small("IconTile:").text_color(.muted))
