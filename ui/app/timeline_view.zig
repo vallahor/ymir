@@ -482,8 +482,10 @@ pub const View = struct {
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Self-contained timeline context menu (image chips and text selection).
     ctx_menu: ctx_menu.CtxMenu = .{},
-    /// Per-row expanded image attachment mask (up to `Images.COUNT_MAX` per row).
-    expanded_images: std.bit_set.Static(timeline_file.ROWS_MAX * Images.COUNT_MAX) = .empty,
+    /// Per user row with images: the height of its images shown under the bubble, in pixels.
+    user_images_heights: std.AutoHashMapUnmanaged(u32, f32) = .empty,
+    /// The inputs of the last `user_images_heights` measure: a new one measures again.
+    user_images_key: u64 = 0,
     /// Pending image path to open in panel when requested from image context menu.
     open_image_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
     open_image_len: u16 = 0,
@@ -878,6 +880,7 @@ pub const View = struct {
         view.tool_outs.deinit(gpa);
         view.user_folds.deinit(gpa);
         view.notice_open.deinit(gpa);
+        view.user_images_heights.deinit(gpa);
         view.session_seen.deinit(gpa);
         view.rail.users.deinit(gpa);
         view.fence_wrap.deinit(gpa);
@@ -913,7 +916,8 @@ pub const View = struct {
         view.notice_open.clearRetainingCapacity();
         view.notice_details_open = .empty;
         view.ctx_menu.destroy();
-        view.expanded_images = .empty;
+        view.user_images_heights.clearRetainingCapacity();
+        view.user_images_key = 0;
         view.open_image_len = 0;
         view.unseen_at = null;
         view.unseen_since_s = 0;
@@ -1939,6 +1943,51 @@ pub const View = struct {
             try view.add_pieces(gpa, layout.measure, base, content, runs, width);
         }
         return true;
+    }
+
+    /// The height of the images under user row `row` (0: none shown).
+    fn user_images_height(view: *const View, row: u32) f32 {
+        return view.user_images_heights.get(row) orelse 0;
+    }
+
+    /// Measures the images under each user row with images again when an input changed: the
+    /// images shown or loaded, the rows, the column width or the line height.
+    fn measure_user_images(
+        view: *View,
+        gpa: Allocator,
+        ctx: *Context,
+        timeline: *const Timeline,
+        images: UserImages,
+    ) Error!void {
+        var hasher: std.hash.Wyhash = .init(0);
+        hasher.update(std.mem.asBytes(&images.pipeline.ver));
+        hasher.update(std.mem.asBytes(&timeline.revision));
+        hasher.update(std.mem.asBytes(&timeline.rows.len));
+        hasher.update(std.mem.asBytes(&view.wrap_width));
+        hasher.update(std.mem.asBytes(&ctx.metrics.line));
+        hasher.update(&.{ @intFromBool(images.folded), @intFromBool(images.worker) });
+        const inputs = hasher.final();
+        if (inputs == view.user_images_key) return;
+        view.user_images_key = inputs;
+        var changed = false;
+        const counts = timeline.rows.items(.image_count);
+        const kinds = timeline.rows.items(.kind);
+        for (counts, kinds, 0..) |image_count, kind, index| {
+            const row_index: u32 = @intCast(index);
+            const old = view.user_images_height(row_index);
+            const height = if (kind == .user_message and image_count > 0)
+                try user_images(gpa, ctx, images, timeline.row(row_index), false, view.wrap_width)
+            else
+                0;
+            if (height == old) continue;
+            changed = true;
+            if (height > 0) {
+                try view.user_images_heights.put(gpa, row_index, height);
+            } else {
+                _ = view.user_images_heights.remove(row_index);
+            }
+        }
+        if (changed) view.invalidate_offset(0);
     }
 
     fn invalidate_offset(view: *View, line: u32) void {
@@ -3041,7 +3090,88 @@ pub const DrawOptions = struct {
     rail_hidden: bool = false,
     /// A fixed time zone offset for the notice times; null: the local offset.
     tz_offset_s: ?i64 = null,
+    /// The image loader and cache: the sent images of the user messages show under their
+    /// bubbles; null: no images.
+    images: ?*ImagePipeline = null,
+    /// Settings > Show images in the chat is off: an image shows only once the user shows it.
+    images_folded: bool = false,
+    /// The view is a worker's: its images keep their own shown state.
+    worker_view: bool = false,
 };
+
+/// What `user_images` needs of the draw options.
+const UserImages = struct {
+    pipeline: *ImagePipeline,
+    folded: bool,
+    worker: bool,
+
+    fn of(options: DrawOptions) ?UserImages {
+        const pipeline = options.images orelse return null;
+        return .{
+            .pipeline = pipeline,
+            .folded = options.images_folded,
+            .worker = options.worker_view,
+        };
+    }
+};
+
+/// The sent images of user row `row` shown in the chat, right-aligned under its bubble in a
+/// column `width` wide: their height (drawn when `emit`).
+/// reference: src/gui/app_layout.odin:1125-1132 (`user_images`)
+fn user_images(
+    gpa: Allocator,
+    ctx: *Context,
+    images: UserImages,
+    row: RowView,
+    emit: bool,
+    width: f32,
+) Error!f32 {
+    const pipeline = images.pipeline;
+    if (!pipeline.any_shown(images.folded)) return 0;
+    const scope = ImagePipeline.scope_of(row.index, images.worker);
+    const ts_ms: i64 = if (row.at_s) |sec| sec * 1000 else 0;
+    var src_bytes: [Images.COUNT_MAX][CHIP_SRC_BYTES_MAX]u8 = undefined;
+    var srcs: [Images.COUNT_MAX][]const u8 = undefined;
+    var count: usize = 0;
+    for (0..@min(row.image_count, Images.COUNT_MAX)) |at| {
+        const ordinal: u32 = @intCast(at + 1);
+        const src = ImagePipeline.user_src(&src_bytes[count], row.id, ts_ms, ordinal) orelse break;
+        if (!pipeline.is_shown(images.folded, scope, src)) continue;
+        srcs[count] = src;
+        count += 1;
+    }
+    if (count == 0) return 0;
+    return pipeline.draw_row(
+        gpa,
+        ctx,
+        scope,
+        srcs[0..count],
+        emit,
+        width,
+        ImagePipeline.THUMB_HEIGHT_MAX,
+    );
+}
+
+/// Draws the images of `user_images` in a box of their measured `height`, so the drawn rows
+/// keep the heights that the bands counted.
+fn draw_user_images(
+    gpa: Allocator,
+    ctx: *Context,
+    images: UserImages,
+    row: RowView,
+    width: f32,
+    height: f32,
+) Error!void {
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .key = .{ .number = row.index },
+        .tag = "user_images",
+        .width = .{ .percent = 1 },
+        .height = .{ .fixed = height },
+        .align_x = .end,
+    });
+    defer ymui.column_end(ctx);
+    _ = try user_images(gpa, ctx, images, row, true, width);
+}
 
 const Band = struct {
     before: f32 = 0,
@@ -3116,14 +3246,15 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
                     const another = index + 2 < n and view.line_at(index + 2).kind == .user;
                     b.user_actions = !another;
                     const gap = if (another) s.own_neighbor else s.action_line + s.footer;
-                    b.after = bubble_edge(ctx, true) + gap;
+                    b.after = bubble_edge(ctx, true) + gap + view.user_images_height(line.row);
                 }
             }
             return b;
         },
         .user_fold => {
             b.body = s.action_line;
-            b.after = s.footer;
+            // reference: src/gui/app_layout.odin:649 (the images under the fold buttons)
+            b.after = s.footer + view.user_images_height(line.row);
             return b;
         },
         // reference: src/gui/app_notices.odin:58-86 (a Small line each; the notice gap after)
@@ -3471,6 +3602,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         null;
     const measured_rows = !cells or view.rich_count > 0;
     if (measured_rows) view.update_pixel_chat(ctx, options.spacing);
+    if (!cells) {
+        if (UserImages.of(options)) |images| {
+            try view.measure_user_images(gpa, ctx, timeline, images);
+        }
+    }
     // Put a find hit one-third down the viewport (`app_find.odin:298-309`) so context above it
     // shows.
     const find_top: ?u32 = if (find_target) |target_line|
@@ -3625,6 +3761,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const last = offset == entry.count or
                 view.cached.items[entry.start + offset].kind != .user;
             const lines = view.cached.items[entry.start + start .. entry.start + offset];
+            // A fold bar after the bubble draws the images under its buttons.
+            const fold_next = offset < entry.count and
+                view.cached.items[entry.start + offset].kind == .user_fold;
             if (!cells and line.first and
                 timeline_layout.should_draw_unseen(line.row, view.unseen_at))
             {
@@ -3664,6 +3803,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     .{
                         .height = trailing.after - if (last) bottom else 0,
                         .actions = trailing.user_actions,
+                        .images = if (last and !fold_next) UserImages.of(options) else null,
                     },
                 );
             }
@@ -3836,7 +3976,16 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         const fence = !cells and (line.kind == .code or line.kind == .language);
         const out_box = !cells and (line.kind == .output or line.kind == .no_output);
         const padding = if (fence or out_box) fence_bottom(view, ctx, index) else 0;
-        try vertical_gap(ctx, @src(), index, tail.after - padding);
+        var images_height: f32 = 0;
+        if (!cells and line.kind == .user_fold) {
+            if (UserImages.of(options)) |images| {
+                images_height = view.user_images_height(line.row);
+                if (images_height > 0) {
+                    try draw_user_images(gpa, ctx, images, row, view.wrap_width, images_height);
+                }
+            }
+        }
+        try vertical_gap(ctx, @src(), index, tail.after - padding - images_height);
     }
     if (running and window.end > end) {
         const since = view.working_since_ms.?;
@@ -5429,7 +5578,7 @@ fn bubble(
     width: f32,
     top: f32,
     bottom: f32,
-    footer: struct { height: f32, actions: bool },
+    footer: struct { height: f32, actions: bool, images: ?UserImages },
 ) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
     assert(ctx.metrics.unit == .pixel);
@@ -5550,35 +5699,18 @@ fn bubble(
     try vertical_gap(ctx, @src(), row.index, bottom - border);
     ymui.column_end(ctx);
 
-    // The expanded image previews of the inline markers of the message.
-    if (Images.sent_marker(row.body, 0) != null) {
-        var img_srcs: [Images.COUNT_MAX][]const u8 = undefined;
-        var img_labels: [Images.COUNT_MAX][9]u8 = undefined;
-        var img_mask: [Images.COUNT_MAX]bool = @splat(false);
-        var img_count: usize = 0;
-        var scan: u32 = 0;
-        while (img_count < Images.COUNT_MAX) {
-            const m = Images.sent_marker(row.body, scan) orelse break;
-            img_srcs[img_count] = m.label(&img_labels[img_count]);
-            const bit = @as(usize, row.index) * Images.COUNT_MAX + img_count;
-            img_mask[img_count] = view.expanded_images.isSet(bit);
-            img_count += 1;
-            scan = m.end;
-        }
-        if (img_count > 0) {
-            var shown_buf: [Images.COUNT_MAX][]const u8 = undefined;
-            const shown = timeline_layout.filter_shown_images(
-                img_srcs[0..img_count],
-                img_mask[0..img_count],
-                &shown_buf,
-            );
-            if (shown.len > 0) _ = try timeline_layout.draw_user_images(ctx, shown);
+    // reference: src/gui/app_layout.odin:649 (the shown images under the bubble, then the row
+    // of the time and the actions)
+    var images_height: f32 = 0;
+    if (footer.images) |images| {
+        images_height = view.user_images_height(row.index);
+        if (images_height > 0) {
+            try draw_user_images(gpa, ctx, images, row, view.wrap_width, images_height);
         }
     }
-
     const action = if (footer.actions) ctx.metrics.chat.action_line else 0;
     if (action > 0) try message_footer(view, null, ctx, row, group, action);
-    try vertical_gap(ctx, @src(), row.index, footer.height - action);
+    try vertical_gap(ctx, @src(), row.index, footer.height - action - images_height);
 }
 
 const TurnSpan = struct { start: u32, end: u32, last: bool };

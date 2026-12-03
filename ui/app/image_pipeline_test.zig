@@ -422,6 +422,153 @@ test "image pipeline: headless ImagePreview tab view and goto_item scrolls timel
     try testing.expect(app.composer.image_preview.shown);
 }
 
+/// The 1x1 PNG of src/gui/app_images_test.odin:154, as base64.
+const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhg" ++
+    "GAWjR9awAAAABJRU5ErkJggg==";
+
+// reference: src/gui/app_images_test.odin:12 (test_image_sources_and_chat_toggle; Zig decodes
+// webp, so its img_is_path("x.webp") line does not apply)
+test "image pipeline: image sources and chat toggle" {
+    try testing.expect(ImagePipeline.is_image_path("/a/b.PNG"));
+    try testing.expect(ImagePipeline.is_image_path("x.jpeg"));
+    try testing.expect(!ImagePipeline.is_image_path("notes.md"));
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("entry:e1#2", ImagePipeline.user_src(&buf, "e1", 5, 2).?);
+    try testing.expectEqualStrings(
+        "ts:1761700000001#1",
+        ImagePipeline.user_src(&buf, "", 1761700000001, 1).?,
+    );
+    const gpa = testing.allocator;
+    var pipe: ImagePipeline = .empty;
+    defer pipe.deinit(gpa);
+    // Settings → Show images in the chat off: chips until shown one by one.
+    try testing.expect(!pipe.is_shown(true, 3, "/x.png"));
+    _ = try pipe.toggle(gpa, true, 3, "/x.png");
+    try testing.expect(pipe.is_shown(true, 3, "/x.png"));
+    try testing.expect(!pipe.is_shown(true, 4, "/x.png")); // under another item: not shown
+    const v = pipe.ver;
+    _ = try pipe.toggle(gpa, true, 3, "/x.png");
+    try testing.expect(!pipe.is_shown(true, 3, "/x.png"));
+    try testing.expect(pipe.ver > v); // the chat lays out again
+    // On (the default): shown until hidden.
+    try testing.expect(pipe.is_shown(false, 4, "/x.png"));
+    _ = try pipe.toggle(gpa, false, 4, "/x.png");
+    try testing.expect(!pipe.is_shown(false, 4, "/x.png"));
+}
+
+// reference: src/gui/app_images_test.odin:69 (test_image_names_number_first_appearances; the
+// path cache says which paths exist, where the reference looks at a temporary folder)
+test "image pipeline: image names number first appearances" {
+    const gpa = testing.allocator;
+    const path = "/tmp/ymir-img-ref/ymir_img_ref_test.png";
+    var paths: PathCache = .{};
+    defer paths.deinit(gpa);
+    try seed_path(&paths, gpa, "ymir_img_ref_test.png", path);
+    try seed_path(&paths, gpa, path, path);
+    const items =
+        "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"\",\"images\":[" ++
+        "{\"mime_type\":\"image/png\",\"base64\":\"" ++ PNG_BASE64 ++ "\"}," ++
+        "{\"mime_type\":\"image/png\",\"base64\":\"" ++ PNG_BASE64 ++ "\"}]}}," ++
+        "{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"data\":{\"tool\":\"read\",\"args\":{\"path\":\"/gone/shot.png\"}}}," ++
+        "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Saved `ymir_img_ref_test.png` (and /nope/x.png)\"}}," ++
+        "{\"id\":\"a2\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"again: " ++ path ++ ":3\"}}";
+    var tl: Timeline = .init(gpa);
+    defer tl.deinit();
+    try load_snapshot(&tl, gpa, items);
+    var pipe: ImagePipeline = .empty;
+    defer pipe.deinit(gpa);
+    try pipe.refs_update(gpa, 1, 1, &tl, &paths);
+    try testing.expectEqual(@as(usize, 4), pipe.refs.items.len);
+    var name_buf: [128]u8 = undefined;
+    const second = pipe.image_name(&name_buf, "entry:u1#2") orelse return error.NoName;
+    try testing.expectEqualStrings("Image 2", second.name);
+    try testing.expectEqual(@as(u32, 0), second.item);
+    const tool = pipe.image_name(&name_buf, "tool:t1") orelse return error.NoName;
+    try testing.expectEqualStrings("Image 3 · shot.png", tool.name);
+    try testing.expectEqual(@as(u32, 1), tool.item);
+    const file = pipe.image_name(&name_buf, path) orelse return error.NoName;
+    try testing.expectEqualStrings("Image 4 · ymir_img_ref_test.png", file.name);
+    try testing.expectEqual(@as(u32, 2), file.item); // first in item 2, not 3
+    try testing.expectEqual(null, pipe.image_name(&name_buf, "/nope/x.png"));
+    // A new item: read on from the last one.
+    try load_snapshot(&tl, gpa, items ++ ",{\"id\":\"u2\",\"kind\":\"user_message\"," ++
+        "\"status\":\"completed\",\"data\":{\"text\":\"\",\"images\":[{\"mime_type\":" ++
+        "\"image/png\",\"base64\":\"" ++ PNG_BASE64 ++ "\"}]}}");
+    try pipe.refs_update(gpa, 1, 1, &tl, &paths);
+    const fifth = pipe.image_name(&name_buf, "entry:u2#1") orelse return error.NoName;
+    try testing.expectEqualStrings("Image 5", fifth.name);
+    try testing.expectEqual(@as(u32, 4), fifth.item);
+}
+
+// reference: src/gui/app_images_test.odin:112 (test_images_load_off_the_ui_thread; the window
+// thread registers the bytes, so a source it cannot read completes in `read_next`)
+test "image pipeline: images load off the UI thread" {
+    const gpa = testing.allocator;
+    var pipe: ImagePipeline = .empty;
+    defer pipe.deinit(gpa);
+    var tl: Timeline = .init(gpa);
+    defer tl.deinit();
+    const src = "/nonexistent/x.png";
+    try testing.expect(!pipe.thumb_size(src, 1000, ImagePipeline.THUMB_HEIGHT_MAX, 1, 16).known);
+    try testing.expect((try pipe.get(gpa, src, 0)).loading);
+    const gen = pipe.dims_gen;
+    try testing.expectEqual(
+        ImagePipeline.Read.completed,
+        (try pipe.read_next(gpa, testing.io, &.{&tl}, 0)) orelse return error.NoLoad,
+    );
+    try testing.expect(pipe.dims_gen > gen);
+    try testing.expectEqual(ImagePipeline.Dims.unreadable, pipe.dims_of(src).?);
+    try testing.expect(!(try pipe.get(gpa, src, 0)).loading);
+}
+
+// reference: src/gui/app_images_test.odin:134
+// (test_a_just_sent_image_is_read_again_until_it_is_in_the_transcript; the client reads a sent
+// image from its timeline row, which a wire row names by its id)
+test "image pipeline: a just sent image is read again until it is in the transcript" {
+    const gpa = testing.allocator;
+    var pipe: ImagePipeline = .empty;
+    defer pipe.deinit(gpa);
+    var tl: Timeline = .init(gpa);
+    defer tl.deinit();
+    var buf: [32]u8 = undefined;
+    const src = ImagePipeline.user_src(&buf, "u1", 123, 1).?;
+    try testing.expect((try pipe.get(gpa, src, 1000)).loading);
+    try testing.expectEqual(
+        ImagePipeline.Read.completed,
+        (try pipe.read_next(gpa, testing.io, &.{&tl}, 1000)) orelse return error.NoLoad,
+    );
+    // Not "can't open": still waiting for the item to come.
+    try testing.expectEqual(null, pipe.dims_of(src));
+    const waiting = try pipe.get(gpa, src, 1000);
+    try testing.expect(waiting.retry_at_ms > 1000 and !waiting.loading);
+    try load_snapshot(&tl, gpa, "{\"id\":\"u1\",\"kind\":\"user_message\"," ++
+        "\"status\":\"completed\",\"data\":{\"text\":\"\",\"images\":[" ++
+        "{\"mime_type\":\"image/png\",\"base64\":\"" ++
+        PNG_BASE64 ++ "\"}]}}");
+    try testing.expect((try pipe.get(gpa, src, waiting.retry_at_ms)).loading); // asked again
+    const read = (try pipe.read_next(gpa, testing.io, &.{&tl}, waiting.retry_at_ms)) orelse
+        return error.NoLoad;
+    const loaded = switch (read) {
+        .ready => |loaded| loaded,
+        .completed => return error.NotRead,
+    };
+    defer gpa.free(loaded.src);
+    defer gpa.free(loaded.bytes);
+    try testing.expectEqualStrings(src, loaded.src);
+    var png: [128]u8 = undefined;
+    const png_len = try std.base64.standard.Decoder.calcSizeForSlice(PNG_BASE64);
+    try std.base64.standard.Decoder.decode(png[0..png_len], PNG_BASE64);
+    try testing.expectEqualSlices(u8, png[0..png_len], loaded.bytes);
+    // Found (no renderer in a test: no texture, but no more asking).
+    try pipe.complete_load(gpa, src, .{ .failed = .{ .retryable = false } }, waiting.retry_at_ms);
+    try testing.expect(pipe.dims_of(src) != null);
+    try testing.expectEqual(@as(u64, 0), (try pipe.get(gpa, src, waiting.retry_at_ms)).retry_at_ms);
+}
+
 // reference: src/gui/app_images.odin:401
 test "image pipeline: read_bytes reads mem store and regular local files" {
     const gpa = testing.allocator;
