@@ -1031,16 +1031,19 @@ const Runner = struct {
         if (string_listed(runner.resolved_cleanup.items, info.session)) {
             out.needs_you = false;
             out.phase = "done";
-            if (std.mem.eql(u8, out.held_by, "user")) {
-                out.held_by = "";
-                out.held_reason = "";
+            switch (ymir_app.worker_activity.HeldBy.parse(out.held_by)) {
+                .user => {
+                    out.held_by = "";
+                    out.held_reason = "";
+                },
+                .none, .global, .session, .tree, .limit, .lock => {},
             }
         }
         if (string_listed(runner.paused_workers.items, info.session)) {
-            out.state = "sleeping";
+            out.state = @tagName(ymir_app.worker_tabs.State.sleeping);
             out.paused = true;
         } else if (string_listed(runner.resumed_workers.items, info.session)) {
-            out.state = "running";
+            out.state = @tagName(ymir_app.worker_tabs.State.running);
             out.paused = false;
         }
         for (runner.worker_models.items) |entry| {
