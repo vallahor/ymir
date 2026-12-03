@@ -4977,7 +4977,7 @@ pub const App = struct {
                 }
             };
             const pixel_queue_h: f32 = if (pixels and local != null and queue_lines > 0)
-                local.?.pixel_view_height(ctx, queue_editing)
+                local.?.pixel_view_height(ctx, queue_editing, &app.composer.images)
             else
                 @as(f32, @floatFromInt(queue_lines)) * ctx.metrics.line;
             const pixel_other_h = @as(
