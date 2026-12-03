@@ -147,6 +147,7 @@ tabs_scroll_reverse: workers fixture runs; fails at line 8: not drawn: "Reverse 
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 themes_targino_source: the headless runner has no expect-fill command (line 15)
+themes_workers: the Interface theme control reads "Server theme", the reference "Classic (default)" (line 11); open user question
 thinking: does not draw "0 tools" (line 12)
 tool_output: drawn 1 times, want none (line 16)
 tooltip: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)

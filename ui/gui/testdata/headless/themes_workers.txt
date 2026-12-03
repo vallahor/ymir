@@ -9,9 +9,7 @@ shot build/headless-shots/themes-workers-amp.png 0 30 1390 900 scale 0.75
 click "<Oct_Gear>"
 click "=Appearance"
 wait "=Interface theme"
-# Zig default Interface theme control reads "Server theme" when inheriting the default
-# Catppuccin Mocha theme (ui/app/settings_themes.zig:57).
-click "=Server theme"
+click "=Classic (default)"
 wait "=Targino"
 click "=Targino"
 click "<Oct_Gear>"
