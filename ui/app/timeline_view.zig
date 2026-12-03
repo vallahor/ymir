@@ -33,8 +33,8 @@
 //! wheel) moves these lines too: a wheel unit is one Left or Right.
 //!
 //! The pointer: a press on a line puts the cursor on its row; a press on a tool row's line, on
-//! the count of its hidden lines or on its chevron, or a double press on its other lines, opens
-//! or closes the row's output. The wheel scrolls the list.
+//! or on its chevron, or a double press on its other lines, opens or closes the row's output;
+//! a press on the count of a diff's hidden lines shows them, and the row stays closed. The wheel scrolls the list.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -369,6 +369,8 @@ pub const View = struct {
     output_wrap_set: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Native codemode rows currently showing their executed form instead of the script.
     input_executed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// Closed tool rows whose whole patch or diff shows: a click on its hidden-line count.
+    diff_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Bounded cache of ANSI-parsed, tab-expanded tool outputs (`app_tools.odin:45`).
     tool_outs: tool_row.ToolOuts = .{},
     tool_outs_reset: bool = false,
@@ -908,6 +910,7 @@ pub const View = struct {
         view.turn_folds_open = .empty;
         view.output_wrap_set = .empty;
         view.input_executed = .empty;
+        view.diff_full = .empty;
         view.tool_outs_reset = true;
         view.user_folds.clear();
         view.notice_open.clearRetainingCapacity();
@@ -960,10 +963,12 @@ pub const View = struct {
         view.check_from = CHECK_NONE;
     }
 
-    /// Shows or hides the output of `row` from the next frame.
+    /// Shows or hides the output of `row` from the next frame. Closed, the row folds its
+    /// patch again.
     pub fn set_open(view: *View, row: u32, value: bool) void {
         assert(row < timeline_file.ROWS_MAX);
         view.open.setValue(row, value);
+        if (!value) view.diff_full.unset(row);
         view.check_from = @min(view.check_from, row);
     }
 
@@ -1043,12 +1048,13 @@ pub const View = struct {
         };
     }
 
-    /// The Show all, Wrap, and executed-input flags of tool `row`, as bits.
+    /// The Show all, Wrap, executed-input and whole-diff flags of tool `row`, as bits.
     fn output_flags(view: *const View, row: u32, default_wrap: bool) u8 {
         const full: u8 = @intFromBool(view.output_full.isSet(row));
         const wrap: u8 = @intFromBool(view.out_wraps(row, default_wrap));
         const exec: u8 = @intFromBool(view.input_executed.isSet(row));
-        return full | (wrap << 1) | (exec << 2);
+        const diff: u8 = @intFromBool(view.diff_full.isSet(row));
+        return full | (wrap << 1) | (exec << 2) | (diff << 3);
     }
 
     /// Whether call `index` of script `script` shows its line: open, while the script's
@@ -1700,8 +1706,10 @@ pub const View = struct {
                 if (!try view.add(gpa, line)) return false;
             }
         }
+        // A click on the count of hidden lines shows the whole diff, not the open row.
+        const diff_open = entry.open or view.diff_full.isSet(row.index);
         if (!entry.covered) {
-            if (!try view.add_patch(gpa, row, entry.open)) return false;
+            if (!try view.add_patch(gpa, row, diff_open)) return false;
         }
         // reference: src/gui/app_layout.odin:737-738 (expanded ask_user: Q and A pairs)
         if (entry.open and row.detail == .tool and row.detail.tool.verb == .ask_user and
@@ -1712,7 +1720,7 @@ pub const View = struct {
         if (entry.open) {
             if (!try view.add_input(gpa, row, layout)) return false;
         }
-        if (!try view.add_block(gpa, row, entry.open, entry.covered)) return false;
+        if (!try view.add_block(gpa, row, diff_open, entry.covered)) return false;
         if (is_script(row)) {
             try view.add_script(gpa, timeline, row, layout, entry.open);
             return true;
@@ -4239,7 +4247,16 @@ fn list_press(
         const extra_toggle = line.kind == .note and
             (target_row.kind == .compaction or target_row.kind == .@"x-ymir/custom") and
             std.mem.trim(u8, target_row.body, " \t\r\n\x0b\x0c").len > 0;
-        const header = line.kind == .tool or line.kind == .more or extra_toggle;
+        if (line.kind == .more) {
+            // The count of a diff's hidden lines shows them; the row stays as it was.
+            if (mouse.clicks == 1) {
+                view.diff_full.set(line.row);
+                view.check_from = @min(view.check_from, line.row);
+            }
+            ctx.refresh(@src());
+            continue;
+        }
+        const header = line.kind == .tool or extra_toggle;
         const clicks: u8 = if (header) 1 else 2;
         if (mouse.clicks == clicks and openable_row(target_row)) {
             if (line.kind != .note or extra_toggle) {
@@ -5240,13 +5257,13 @@ fn block_role(kind: LineKind) ymui.metrics.TextRole {
 fn lead_width(ctx: *Context, line: Line, row: RowView) f32 {
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     return switch (line.kind) {
-        .output,
+        .output => ctx.text_size(.ui, indent(depth_of(row) + 1)).width + gap,
         .diff_add,
         .diff_remove,
         .diff_context,
         .diff_meta,
         .patch_path,
-        => ctx.text_size(.ui, indent(depth_of(row) + 1)).width + gap + sign_gap(ctx, line, row),
+        => ctx.text_size(.ui, indent(DIFF_DEPTH)).width + gap + sign_gap(ctx, line, row),
         else => 0,
     };
 }
@@ -5283,14 +5300,22 @@ fn diff_ink(ctx: *const Context, solid: ColorToken) ?ymui.command.Rgba {
     };
 }
 
+/// The indent depth of every inline diff line, whatever the depth of its tool row: each diff
+/// draws its bar, sign and code at one x, as the Diff panel draws each row from one gutter
+/// (reference: src/gui/app_diff.odin:1054-1064).
+const DIFF_DEPTH: u8 = 1;
+
 /// The width of the solid bar at the left edge of a diff line, in logical px (lesson 127).
 const DIFF_BAR_WIDTH: f32 = 2;
 
 /// The lead of a diff line: in pixels, a bar in `solid` at the line's left edge (none: an
 /// empty bar of the same width), then the indent and a gap less the bar, so that the code
 /// starts where the code of the other block lines starts.
-fn diff_lead(ctx: *Context, row: RowView, solid: ColorToken) Error!void {
-    if (ctx.metrics.unit != .pixel) return code_lead(ctx, row);
+fn diff_lead(ctx: *Context, solid: ColorToken) Error!void {
+    if (ctx.metrics.unit != .pixel) {
+        try app_file.blank(ctx, @src(), indent(DIFF_DEPTH));
+        return horizontal_gap(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
+    }
     const width = DIFF_BAR_WIDTH * rich_scale(ctx);
     const options: ymui.element.BoxOptions = .{
         .width = .{ .fixed = width },
@@ -5306,7 +5331,7 @@ fn diff_lead(ctx: *Context, row: RowView, solid: ColorToken) Error!void {
         .border = .none,
     }, options);
     ctx.close();
-    try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+    try app_file.blank(ctx, @src(), indent(DIFF_DEPTH));
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     try horizontal_gap(ctx, @src(), @max(gap - width, 0));
 }
@@ -6917,7 +6942,7 @@ fn draw_line(
                 .diff_remove => .danger,
                 else => .none,
             };
-            try diff_lead(ctx, row, solid);
+            try diff_lead(ctx, solid);
             var from = skipped;
             if (signed_column(ctx, line.kind, text)) {
                 // In pixels the sign keeps its own column, also while the line moves sideways,
@@ -6956,7 +6981,7 @@ fn draw_line(
             }
         },
         .diff_meta => {
-            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            try app_file.blank(ctx, @src(), indent(DIFF_DEPTH));
             const options: ymui.element.LabelOptions = .{
                 .role = .mono,
                 .color = .faint,
@@ -6965,7 +6990,7 @@ fn draw_line(
             _ = try ymui.label(ctx, @src(), visible, options);
         },
         .patch_path => {
-            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            try app_file.blank(ctx, @src(), indent(DIFF_DEPTH));
             const options: ymui.element.LabelOptions = .{
                 .role = .bold,
                 .color = .strong,

@@ -95,16 +95,16 @@ text 228,390.75 42x14 role=small color=muted "Edited"
 text 274,390.75 35x14 role=small color=faint_text "a.zig"
 rectangle 188,408.5 586x21.5 color=diff_remove radius=none
 rectangle 188,408.5 2x21.5 color=danger radius=none
-text 224,408.5 8x16 role=mono color=danger "-"
-text 240,408.5 8x16 role=mono color=text "x"
+text 208,408.5 8x16 role=mono color=danger "-"
+text 224,408.5 8x16 role=mono color=text "x"
 rectangle 188,430 586x21.5 color=diff_add radius=none
 rectangle 188,430 2x21.5 color=success radius=none
-text 224,430 8x16 role=mono color=success "+"
-text 240,430 8x16 role=mono color=text "y"
+text 208,430 8x16 role=mono color=success "+"
+text 224,430 8x16 role=mono color=text "y"
 rectangle 188,451.5 586x21.5 color=diff_add radius=none
 rectangle 188,451.5 2x21.5 color=success radius=none
-text 224,451.5 8x16 role=mono color=success "+"
-text 240,451.5 8x16 role=mono color=text "z"
+text 208,451.5 8x16 role=mono color=success "+"
+text 224,451.5 8x16 role=mono color=text "z"
 text 208,482.25 8x16 role=ui color=muted "▾"
 text 218,482.25 48x16 role=ui color=muted "Output"
 scissor_start 188,503.5 586x43.5
