@@ -4177,6 +4177,24 @@ pub const App = struct {
         }
     }
 
+    const TERMINAL_TITLE_BYTES_MAX = 24;
+
+    /// A terminal panel is named by its terminal, as a terminal tab is ("Terminal 2",
+    /// reference: src/gui/app_surfaces.odin:151 and src/gui/app_term.odin:147); another panel
+    /// by its kind.
+    fn dock_label(
+        app: *const App,
+        item: dock_file.Item,
+        buffer: *[TERMINAL_TITLE_BYTES_MAX]u8,
+    ) []const u8 {
+        if (item == .terminal) {
+            if (app.terminals.selected) |id| {
+                return std.mem.print(buffer, "Terminal {d}", .{@backingInt(id)}) catch unreachable;
+            }
+        }
+        return item.label();
+    }
+
     /// The tabs of a stack of more than one panel: a click shows one, a drag moves it.
     /// The tab strip of leaf `node`, `width` wide: each panel is a tab like the Diff tab (icon,
     /// label cut with "…" to its share of the width, × of an optional panel). False when a ×
@@ -4200,14 +4218,23 @@ pub const App = struct {
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
             app.dock_handles.set(item, id);
             var label_buffer: [64]u8 = undefined;
+            var title_buffer: [TERMINAL_TITLE_BYTES_MAX]u8 = undefined;
             const action = try diff_view.center_tab(&app.diff, ctx, sizes, .{
                 .id = id,
                 .tag = switch (item) {
                     inline else => |each| "dock_tab_" ++ @tagName(each),
                 },
-                .label = sidebar.fit_text(ctx, .small, item.label(), room, &label_buffer),
+                .label = sidebar.fit_text(
+                    ctx,
+                    .small,
+                    app.dock_label(item, &title_buffer),
+                    room,
+                    &label_buffer,
+                ),
                 .icon = dock_icon(item),
-                .close_tag = if (!item.optional()) "" else switch (item) {
+                // The views tab closes as the Changes tab does (reference:
+                // src/gui/app_panel.odin:84-86): its × hides the panel and keeps it docked.
+                .close_tag = if (!item.optional() and item != .views) "" else switch (item) {
                     inline else => |each| "dock_close_" ++ @tagName(each),
                 },
                 .active = slot == stack.active,
@@ -4226,7 +4253,17 @@ pub const App = struct {
                     picked = @intCast(slot);
                 },
                 .close => {
-                    app.dock_close(item);
+                    switch (item) {
+                        .views => app.toggle_side(.right),
+                        // The terminal tab names one terminal: its × closes that terminal
+                        // (reference: src/gui/app_panel.odin:99, surf_close), and the panel
+                        // with the last one.
+                        .terminal => if (app.terminals.selected) |terminal| {
+                            app.terminals.close(app.gpa, terminal);
+                            if (app.terminals.selected == null) app.dock_close(item);
+                        } else app.dock_close(item),
+                        else => app.dock_close(item),
+                    }
                     ctx.refresh(@src());
                     return false;
                 },
