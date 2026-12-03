@@ -19,6 +19,8 @@ pub const Title = struct {
 pub const Toolbar = struct {
     source: []const u8,
     width: f32,
+    /// The head branch's box: it shrinks in a narrow pane.
+    head_width: f32,
     narrow: bool,
     head: []const u8,
     base: []const u8,

@@ -118,6 +118,103 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
     if (compact) try testing.expect(std.mem.find(u8, t.recorded(), "tag=diff_toolbar\n") != null);
 }
 
+const Pick = enum { all, changes };
+
+// no reference test: src/gui/app_panel_test.odin:14 checks only a worker pane (the compact rule
+// of src/gui/app_panel.odin:282); app_diff_test.odin and app_layout_test.odin have no toolbar.
+test "diff toolbar: a main pane at its minimum and middle widths keeps each control inside" {
+    for ([2]f32{ 1, 2 }) |scale| {
+        for ([3]f32{ 360, 540, 800 }) |width| {
+            for ([2]Pick{ .all, .changes }) |pick| {
+                for ([2]u32{ 0, 3 }) |tests| {
+                    try expect_main_pane(scale, width, pick, tests);
+                }
+            }
+        }
+    }
+}
+
+fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32) !void {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    const view = &screen.view;
+    const files = [_]diff_view.FileInput{.{ .path = "fixture.zig", .add = 377, .del = 8 }};
+    switch (pick) {
+        .all => try view.load(&files, "", ""),
+        .changes => try view.load(&files, "feature/a-rather-long-branch-name-for-the-panel", "main"),
+    }
+    view.pick = if (pick == .changes) .changes else .all;
+    view.tests_count = tests;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const pane = width * scale;
+    var t: Testing = .init(gpa, .pixels(.{ .width = pane, .height = 300 * scale }, scale));
+    defer t.deinit();
+    _ = try t.settle(ctx, &screen);
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    errdefer std.debug.print("scale {d} width {d} {t} tests {d}\n", .{ scale, width, pick, tests });
+
+    // Each control: a box inside the pane, left of the next one on its row.
+    const source = try box_of(ctx, "source");
+    var last: Rect = .{};
+    const keys = [_][]const u8{
+        "source", "base",  "diff_counts", "refresh", "all",  "stacked",
+        "split",  "wrap",  "ws",          "tests",   "tree", "panel_max",
+    };
+    for (keys) |key| {
+        if (std.mem.eql(u8, key, "base") and pick != .changes) continue;
+        if (std.mem.eql(u8, key, "tests") and tests == 0) continue;
+        errdefer std.debug.print("key {s}\n", .{key});
+        const r = try box_of(ctx, key);
+        try testing.expect(r.width > 0 and r.x >= 0 and r.x + r.width <= pane + 1);
+        if (last.height > 0 and last.y == r.y) try testing.expect(last.x + last.width <= r.x);
+        last = r;
+    }
+    // Nothing of the strip or the toolbar draws past the pane's right edge.
+    const tree = try box_of(ctx, "tree");
+    var labels: u32 = 0;
+    var lines = std.mem.splitScalar(u8, t.recorded(), '\n');
+    while (lines.next()) |line| {
+        const kind_end = std.mem.findScalar(u8, line, ' ') orelse continue;
+        const kind = line[0..kind_end];
+        const drawn = std.mem.eql(u8, kind, "text") or std.mem.eql(u8, kind, "rectangle") or
+            std.mem.eql(u8, kind, "border");
+        if (!drawn) continue;
+        const r = try parse_box(line[kind_end + 1 ..]);
+        if (r.y >= tree.y + tree.height) continue; // the file rows
+        errdefer std.debug.print("line {s}\n", .{line});
+        try testing.expect(r.x >= 0 and r.x + r.width <= pane + 1);
+        // The source label stays inside its picker.
+        if (r.y >= source.y and r.y < source.y + source.height and r.x >= source.x and
+            r.x < source.x + source.width and std.mem.find(u8, line, " role=ui ") != null)
+        {
+            labels += 1;
+            try testing.expect(r.x + r.width <= source.x + source.width);
+        }
+    }
+    try testing.expectEqual(1, labels);
+    // The source label ellipsizes where the row is short; a wide pane shows it whole.
+    const recorded = t.recorded();
+    const whole = if (pick == .changes) "\"Changes\"" else "\"All recorded edits\"";
+    if (width == 800) try testing.expect(std.mem.find(u8, recorded, whole) != null);
+    if (width == 360 and pick == .changes) {
+        try testing.expect(std.mem.find(u8, recorded, whole) == null);
+        try testing.expect(std.mem.find(u8, recorded, "\"Chang…\"") != null);
+    }
+    // At the minimum width the controls take clicks.
+    if (width != 360) return;
+    try t.click_tag(ctx, "tree");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.tree);
+    try t.click_tag(ctx, "split");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.split);
+    try t.click_tag(ctx, "source");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.source_menu);
+}
+
 /// The `x,y wxh` box at the start of a recorded command.
 fn parse_box(bytes: []const u8) !Rect {
     const head = bytes[0 .. std.mem.findScalar(u8, bytes, ' ') orelse return error.BadBox];
