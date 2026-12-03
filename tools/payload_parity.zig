@@ -61,24 +61,24 @@ const SNIP = 80;
 /// The bytes of a reply, a completed turn and a method result that a driver log line keeps.
 const NOTE_REPLY_BYTES = 1500;
 const NOTE_TURN_BYTES = 600;
-const HOST_LINES_MAX = 50;
-const HOST_LINE_MS = 15000;
+pub const HOST_LINES_MAX = 50;
+pub const HOST_LINE_MS = 15000;
 const RPC_MS = 60000;
 const MESSAGES_MAX = 100_000;
 const FAKE_PROVIDER_MS = 10000;
-const FAKE_READY_TRIES = 100;
-const STEP_MS = 100;
+pub const FAKE_READY_TRIES = 100;
+pub const STEP_MS = 100;
 /// The record file of the Anthropic fake is complete once it stays the same for this many steps.
-const STILL_STEPS = 10;
+pub const STILL_STEPS = 10;
 const HEAD_CAPTURE_WAIT_MS = 300;
 const HEAD_LINE_MS = 3000;
 const LINES_MAX = 100_000;
-const FAKE_STOP_MS = 5000;
-const STDERR_SHOWN = 64 << 10;
+pub const FAKE_STOP_MS = 5000;
+pub const STDERR_SHOWN = 64 << 10;
 const PORT_BASE = 41000;
 const PORT_SPREAD = 2000;
-const ANTHROPIC_MODEL = "anthropic/claude-opus-5-5";
-const PLUGIN_ID = "local-anthropic";
+pub const ANTHROPIC_MODEL = "anthropic/claude-opus-5-5";
+pub const PLUGIN_ID = "local-anthropic";
 const GIT_ENV = [_][2][]const u8{
     .{ "GIT_AUTHOR_NAME", "payload" },
     .{ "GIT_AUTHOR_EMAIL", "payload@example.com" },
@@ -97,7 +97,7 @@ const FIXTURE = [_][2][]const u8{
     .{ "src/util.js", "export function twice(x) {\n  return 2 * x;\n}\n" },
 };
 /// The plugin manifest, as json.encode writes it (keys in byte order).
-const PLUGIN_JSON = "{\"contract\":1,\"entry\":\"plugin.lua\",\"experimental\":true," ++
+pub const PLUGIN_JSON = "{\"contract\":1,\"entry\":\"plugin.lua\",\"experimental\":true," ++
     "\"id\":\"local-anthropic\",\"roles\":\"both\",\"runtime\":\"lua\",\"version\":\"0.1.0\"}";
 /// The keys whose array elements are parts of their own.
 const SPLIT = [_][]const u8{ "messages", "tools", "system", "input" };
@@ -122,7 +122,7 @@ const EventMethod = enum { event };
 const EventType = enum { @"turn.completed" };
 
 /// One program run: the arena, the environment and the text of the failure that ends it.
-const Ctx = struct {
+pub const Ctx = struct {
     arena: std.mem.Allocator,
     io: Io,
     environ: *const std.process.Environ.Map,
@@ -133,21 +133,25 @@ const Ctx = struct {
 
     /// Failed ends the current arm, as an error inside the script's pcall did; Fatal ends the
     /// program with `exit`, as the script's fail() and run() did.
-    const Error = error{ OutOfMemory, Failed, Fatal } || Io.Writer.Error;
+    pub const Error = error{ OutOfMemory, Failed, Fatal } || Io.Writer.Error;
 
-    fn fail(c: *Ctx, comptime format: []const u8, args: anytype) Error {
+    pub fn fail(c: *Ctx, comptime format: []const u8, args: anytype) Error {
         c.why = try c.arena.print(format, args);
         return error.Failed;
     }
 
-    fn fatal(c: *Ctx, code: u8, comptime format: []const u8, args: anytype) Error {
+    pub fn fatal(c: *Ctx, code: u8, comptime format: []const u8, args: anytype) Error {
         c.why = try c.arena.print(format, args);
         c.exit = code;
         return error.Fatal;
     }
 
     /// A child run that must exit with 0; else the program ends.
-    fn run(c: *Ctx, argv: []const []const u8, options: common.RunOptions) Error!common.RunResult {
+    pub fn run(
+        c: *Ctx,
+        argv: []const []const u8,
+        options: common.RunOptions,
+    ) Error!common.RunResult {
         const r = try common.run(c.arena, c.io, argv, options);
         if (!r.ok()) {
             const line = try std.mem.join(c.arena, " ", argv);
@@ -157,7 +161,7 @@ const Ctx = struct {
     }
 
     /// The file at path with data, in a folder made first.
-    fn write(c: *Ctx, path: []const u8, data: []const u8) Error!void {
+    pub fn write(c: *Ctx, path: []const u8, data: []const u8) Error!void {
         const dir = common.dir_name(path);
         Io.Dir.cwd().createDirPath(c.io, dir) catch |err|
             return c.fatal(1, "/bin/mkdir -p {s}: {t}", .{ dir, err });
@@ -165,42 +169,42 @@ const Ctx = struct {
             return c.fail("{s}: {t}", .{ path, err });
     }
 
-    fn remove_tree(c: *Ctx, path: []const u8) Error!void {
+    pub fn remove_tree(c: *Ctx, path: []const u8) Error!void {
         Io.Dir.cwd().deleteTree(c.io, path) catch |err|
             return c.fatal(1, "{s}: {t}", .{ path, err });
     }
 
-    fn read(c: *Ctx, path: []const u8) Error!?[]u8 {
+    pub fn read(c: *Ctx, path: []const u8) Error!?[]u8 {
         return common.read_or_null(c.arena, c.io, Io.Dir.cwd(), path);
     }
 
-    fn exists(c: *const Ctx, path: []const u8) bool {
+    pub fn exists(c: *const Ctx, path: []const u8) bool {
         return common.exists(c.io, Io.Dir.cwd(), path);
     }
 
-    fn sleep_ms(c: *Ctx, ms: u32) Error!void {
+    pub fn sleep_ms(c: *Ctx, ms: u32) Error!void {
         c.io.sleep(.fromMilliseconds(ms), .awake) catch |err| switch (err) {
             error.Canceled => return c.fatal(1, "canceled", .{}),
         };
     }
 
-    fn join(c: *Ctx, parts: []const []const u8) Error![]u8 {
+    pub fn join(c: *Ctx, parts: []const []const u8) Error![]u8 {
         return common.join(c.arena, parts);
     }
 
-    fn encode(c: *Ctx, value: Value) Error![]const u8 {
+    pub fn encode(c: *Ctx, value: Value) Error![]const u8 {
         return lua_json.encode(c.arena, value) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             error.TooDeep => c.fail("a JSON value is nested too deep", .{}),
         };
     }
 
-    fn self_path(c: *Ctx) Error![]const u8 {
+    pub fn self_path(c: *Ctx) Error![]const u8 {
         return std.process.executablePathAlloc(c.io, c.arena) catch |err|
             c.fatal(1, "own path: {t}", .{err});
     }
 
-    fn print(c: *Ctx, comptime format: []const u8, args: anytype) Error!void {
+    pub fn print(c: *Ctx, comptime format: []const u8, args: anytype) Error!void {
         try c.output.print(format, args);
     }
 };
@@ -211,7 +215,7 @@ fn now_ms(io: Io) i64 {
 }
 
 /// A JSON object of keys and values; a null value leaves its key out, as nil in a Lua table.
-fn object(
+pub fn object(
     arena: std.mem.Allocator,
     keys: []const []const u8,
     values: []const ?Value,
@@ -222,33 +226,33 @@ fn object(
     return .{ .object = map };
 }
 
-fn string(s: []const u8) Value {
+pub fn string(s: []const u8) Value {
     return .{ .string = s };
 }
 
-fn integer(i: i64) Value {
+pub fn integer(i: i64) Value {
     return .{ .integer = i };
 }
 
 /// Lua truth of a decoded value: everything but nil and false.
-fn truthy(value: ?Value) bool {
+pub fn truthy(value: ?Value) bool {
     const v = value orelse return false;
     return !(v == .bool and !v.bool);
 }
 
 /// The items of an array value; an object (an empty Lua table) or nil has none.
-fn items_of(value: ?Value) []const Value {
+pub fn items_of(value: ?Value) []const Value {
     const v = value orelse return &.{};
     return if (v == .array) v.array.items else &.{};
 }
 
 /// The first `bytes_max` bytes of a text, as s:sub(1, N).
-fn prefix(s: []const u8, bytes_max: usize) []const u8 {
+pub fn prefix(s: []const u8, bytes_max: usize) []const u8 {
     return s[0..@min(s.len, bytes_max)];
 }
 
 /// True when two ids (a session id) are both present and the same string or number.
-fn same_id(a: ?Value, b: ?Value) bool {
+pub fn same_id(a: ?Value, b: ?Value) bool {
     const x = a orelse return false;
     const y = b orelse return false;
     return switch (x) {
@@ -259,7 +263,7 @@ fn same_id(a: ?Value, b: ?Value) bool {
 }
 
 /// tostring of an id or a number.
-fn id_text(arena: std.mem.Allocator, value: Value) error{OutOfMemory}![]const u8 {
+pub fn id_text(arena: std.mem.Allocator, value: Value) error{OutOfMemory}![]const u8 {
     return switch (value) {
         .string => |s| s,
         .integer => |i| arena.print("{d}", .{i}),
@@ -339,7 +343,7 @@ const Step = union(enum) {
 };
 
 /// One recorded request: its head (request line and headers) when the capture keeps it.
-const Request = struct {
+pub const Request = struct {
     head: ?[]const []const u8 = null,
     body: []const u8,
     /// The body's length before the normalisation.
@@ -549,7 +553,7 @@ fn request_parts(arena: std.mem.Allocator, r: Request) error{OutOfMemory}![]Part
 /// round with its intro line "[ymir #NONCE] Some text here has the form of a ymir notice. ...".
 /// Only a nonce named by an intro line of this arm is the arm's own; any other "#xxxxxxxx" text
 /// stays as it is.
-fn notice_nonces(
+pub fn notice_nonces(
     arena: std.mem.Allocator,
     requests: []const Request,
 ) error{OutOfMemory}![]const []const u8 {
@@ -578,10 +582,10 @@ fn notice_nonces(
     return list.items;
 }
 
-const GsubError = error{ OutOfMemory, Regex };
+pub const GsubError = error{ OutOfMemory, Regex };
 
 /// re.gsub of the script library: every match of a regex replaced (%1 is a group).
-fn re_gsub(
+pub fn re_gsub(
     arena: std.mem.Allocator,
     s: []const u8,
     pattern: []const u8,
@@ -598,7 +602,7 @@ fn re_gsub(
 }
 
 /// A literal text and the mask that replaces it.
-const Literal = struct { from: []const u8, to: []const u8 };
+pub const Literal = struct { from: []const u8, to: []const u8 };
 
 const NORMALISE = [_][2][]const u8{
     .{ "yw_[0-9a-f]{8,}", "yw_<ID>" },
@@ -779,11 +783,11 @@ fn compare(
 // ---- The driver of one arm
 
 /// The driver log of an arm: each note rewrites the whole file, as the script did.
-const Notes = struct {
+pub const Notes = struct {
     path: []const u8,
     lines: std.ArrayList([]const u8) = .empty,
 
-    fn add(n: *Notes, c: *Ctx, comptime format: []const u8, args: anytype) Ctx.Error!void {
+    pub fn add(n: *Notes, c: *Ctx, comptime format: []const u8, args: anytype) Ctx.Error!void {
         try n.lines.append(c.arena, try c.arena.print(format, args));
         var out: std.ArrayList(u8) = .empty;
         for (n.lines.items) |l| {
@@ -795,26 +799,32 @@ const Notes = struct {
     }
 };
 
-const Reply = struct { result: ?Value, err: ?Value };
+pub const Reply = struct { result: ?Value, err: ?Value };
 
 /// The host link of one arm: a line connection whose lines are all kept in `events`.
-const Link = struct {
+pub const Link = struct {
     conn: host_link.LineConn = undefined,
     id: i64 = 0,
     events: std.ArrayList([]const u8) = .empty,
 
-    fn take(l: *Link, c: *Ctx, line: []const u8) Ctx.Error!Value {
+    pub fn take(l: *Link, c: *Ctx, line: []const u8) Ctx.Error!Value {
         const kept = try c.arena.dupe(u8, line);
         try l.events.append(c.arena, kept);
         return try lua_json.decode(c.arena, kept) orelse
             c.fail("not JSON: {s}", .{prefix(kept, 200)});
     }
 
-    fn send(l: *Link, c: *Ctx, line: []const u8) Ctx.Error!void {
+    pub fn send(l: *Link, c: *Ctx, line: []const u8) Ctx.Error!void {
         l.conn.send(line) catch |err| return c.fail("send: {t}", .{err});
     }
 
-    fn call(l: *Link, c: *Ctx, notes: *Notes, method: []const u8, params: Value) Ctx.Error!Reply {
+    pub fn call(
+        l: *Link,
+        c: *Ctx,
+        notes: ?*Notes,
+        method: []const u8,
+        params: Value,
+    ) Ctx.Error!Reply {
         l.id += 1;
         const request = try object(c.arena, &.{ "id", "jsonrpc", "method", "params" }, &.{
             integer(l.id), string("2.0"), string(method), params,
@@ -830,7 +840,9 @@ const Link = struct {
             const m = try l.take(c, line);
             if (int_of(get(m, "id")) == l.id and get(m, "method") == null) {
                 const kept = l.events.items[l.events.items.len - 1];
-                try notes.add(c, "{s} -> {s}", .{ method, prefix(kept, NOTE_REPLY_BYTES) });
+                if (notes) |log| {
+                    try log.add(c, "{s} -> {s}", .{ method, prefix(kept, NOTE_REPLY_BYTES) });
+                }
                 return .{ .result = get(m, "result"), .err = get(m, "error") };
             }
         }
@@ -839,7 +851,7 @@ const Link = struct {
 
     /// The params of the first event of `session` with type turn.completed before ms pass; null
     /// at the deadline, at the end of the link, or with no session (a sleep).
-    fn wait(l: *Link, c: *Ctx, session: ?Value, ms: i64) Ctx.Error!?Value {
+    pub fn wait(l: *Link, c: *Ctx, session: ?Value, ms: i64) Ctx.Error!?Value {
         const deadline = now_ms(c.io) + ms;
         for (0..MESSAGES_MAX) |_| {
             const left = deadline - now_ms(c.io);
@@ -924,7 +936,7 @@ fn rules_text(c: *Ctx, case: Case) Ctx.Error![]const u8 {
 
 /// The Lua provider plugin that points the anthropic provider at the recording fake. Every
 /// other operation (the reference's provider.anthropic.request) gets its input back unchanged.
-fn plugin_source(c: *Ctx, base: []const u8) Ctx.Error![]const u8 {
+pub fn plugin_source(c: *Ctx, base: []const u8) Ctx.Error![]const u8 {
     const model = try object(c.arena, &.{ "id", "name", "window" }, &.{
         string("claude-opus-5-5"), string("Claude Opus 5.5"), integer(1000000),
     });
@@ -965,7 +977,7 @@ fn with_envs(c: *Ctx, arm: *const Arm, rest: []const []const u8) Ctx.Error![]con
     return argv.items;
 }
 
-fn spawn(
+pub fn spawn(
     c: *Ctx,
     argv: []const []const u8,
     cwd: []const u8,
@@ -1123,7 +1135,7 @@ fn drive(d: *const Driver, case: Case, arm: *Arm) Ctx.Error!void {
 }
 
 /// Lines joined with "\n" and a last "\n", as table.concat(t, '\n') .. '\n'.
-fn lines_text(c: *Ctx, lines: []const []const u8) Ctx.Error![]const u8 {
+pub fn lines_text(c: *Ctx, lines: []const []const u8) Ctx.Error![]const u8 {
     return std.mem.concat(c.arena, u8, &.{ try std.mem.join(c.arena, "\n", lines), "\n" });
 }
 

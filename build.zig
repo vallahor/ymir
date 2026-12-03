@@ -374,6 +374,15 @@ pub fn build(b: *std.Build) void {
     payload_parity.has_side_effects = true;
     b.step("payload_parity", "Compare the provider requests of two servers on the payload cases")
         .dependOn(&payload_parity.step);
+    // `zig build replay_trace -- REF_BIN ZIG_BIN FAKE_PROVIDER MESSAGES_JSONL BASE_REPO OUT
+    // [ZIG_BIN_2] [--reps N] [--probe DIR] [--turn-s S]`: one recorded session replayed on both
+    // servers through the Anthropic fake.
+    const replay_trace = b.addRunArtifact(tool_exe(b, "replay_trace"));
+    replay_trace.setCwd(b.path("."));
+    replay_trace.addPassthruArgs();
+    replay_trace.has_side_effects = true;
+    b.step("replay_trace", "Replay a recorded session on two servers and compare each call")
+        .dependOn(&replay_trace.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1597,6 +1606,7 @@ const TOOL_ROOTS = [_][]const u8{
     "bench",
     "backend_conformance",
     "payload_parity",
+    "replay_trace",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
@@ -1666,8 +1676,8 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
         link_sqlite(b, &.{sqlite}, b.graph.host);
         module.addImport("sqlite", sqlite);
     }
-    // The payload parity normalises request bodies with the server's regex engine.
-    if (std.mem.eql(u8, name, "payload_parity")) {
+    // The payload parity and the replay trace normalise texts with the server's regex engine.
+    if (std.mem.eql(u8, name, "payload_parity") or std.mem.eql(u8, name, "replay_trace")) {
         module.addImport("regex", b.createModule(.{
             .root_source_file = b.path("server/src/regex/call.zig"),
             .target = b.graph.host,
