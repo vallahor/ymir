@@ -29,7 +29,7 @@ Counts and lines come from `grep` on the merged base (d227c4ee). Test files are 
 | `TextLink` | A small text button: padding, round radius, muted text, `.raised` fill and strong text on hover | sidebar.zig:2111 (`link_element`, Show more / Show less); ImagePreview.zig:305 (caption link) | `buttons` `.link` variant (underline look) |
 | `RightClick` | Read a right press on a row's target and open its menu | sidebar.zig:2191, 2674, 3126; diff_view.zig:1155; timeline_view.zig:4272; ImagePreview.zig:39; field_menu.zig:63 | none (each site loops `ctx.frame_events()`) |
 | `SmallText` | One-line small label in a colour token | sidebar.zig:3565 (`small_text`), and about 200 `.role = .small, .wrap = .none` labels | `components.Label.small` |
-| `SectionHeader` | A titled header above a group of rows | settings pages (SettingsPages.zig:452, 672, 705, 853; settings_about.zig:156, 181, 192; settings_window.zig:1118, 1129, 1345, 1439, 1486; …), ask_card.zig:1037, diff_view.zig:2462, timeline_view.zig:8716, toasts.zig:673 | `settings_row.section_header` |
+| `SectionHeader` | A titled header above a group of rows | settings pages (SettingsPages.zig:452, 672, 705, 853; settings_about.zig:156, 181, 192; settings_window.zig:1118, 1129, 1345, 1439, 1486; …), ask_card.zig:1037, diff_view.zig:2462, timeline_view.zig:8716, toasts.zig:673 | done: `kit/section_header.zig` (the old `settings_row.section_header` and `component.section` are removed) |
 | `Card` | A bordered box with radius `.card` | 34 sites, e.g. palette.zig:1454, 1511; queue.zig:944, 1020; timeline_view.zig:4415, 4746, 4969, 7904; skills_menu.zig:446, 895 | `card.zig` (not used by ui/app) |
 | `Chip` / `Badge` | A small pill with a label (and an icon) | composer.zig, mention_chips.zig, prompt_footer.zig, ask_card.zig:1651-1668, diff_view.zig:2645-2804, net_panel.zig, timeline_view.zig:7124, 7982, 8013, 8202 | `badge.zig` (`badge`, `tag`) |
 | `KeyHint` | A key name in a box (Enter, Esc, ⌘N) | ask_card.zig:1609, 1757, 1855; dialogs.zig:263-280; git_panel.zig:830, 1980; settings_keyboard.zig:77-141 | `badge.kbd` |
@@ -70,7 +70,7 @@ ui/app files for the names that `root.zig` exports from the file.
 | tabs.zig | `Tabs` | 3 | 0 | |
 | toggle.zig | `ToggleButton`, `ToggleGroup` | 2 | 0 | |
 | select.zig | `Select`, `Combobox` | 1 | 0 | |
-| settings_row.zig | `SettingsRow`, `SectionHeader` | 2 | 0 | |
+| settings_row.zig | done: `kit/settings_row.zig` `SettingsRow`, `kit/section_header.zig` `SectionHeader`, `kit/page_column.zig` `PageColumn`; the old file is removed | 2 | 0 | |
 | card.zig | `Card` | 1 | 0 | |
 | list.zig, measured_list.zig | `List`, `MeasuredList` | 6, 5 | 0 | |
 | popover.zig | `Popover`, `HoverCard` | 5 | 0 | |
