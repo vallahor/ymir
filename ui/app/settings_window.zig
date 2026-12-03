@@ -725,7 +725,7 @@ pub const Window = struct {
             error.WriteFailed => {},
         };
         var tree = elements.open(ctx);
-        var column = try tree.begin(ctx, div().flex_col().w(.grow).px(.lg).pb(.sm));
+        var column = try tree.begin(ctx, div().at(@src()).flex_col().w(.grow).px(.lg).pb(.sm));
         defer column.end(ctx);
         const row = try column.begin(ctx, div().tag("settings_confirm").w(.grow).pl(.md)
             .pr(.sm).py(.sm).gap(.md).items_center().bg(.selection).rounded(.card)
