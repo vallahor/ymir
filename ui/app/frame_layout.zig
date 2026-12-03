@@ -841,22 +841,11 @@ pub fn draw_debug(ctx: *Context, stats: *const DebugStats) Error!void {
     var tbuf: [256]u8 = undefined;
     const fline = frames_text(stats, &fbuf);
     const tline = tiles_text(stats, &tbuf);
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "debug_overlay",
-        .align_x = .end,
-        .padding = .xs,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.label(ctx, @src(), fline, .{
-        .role = .small,
-        .color = .faint,
-        .wrap = .none,
-    });
-    _ = try ymui.label(ctx, @src(), tline, .{
-        .role = .small,
-        .color = .faint,
-        .wrap = .none,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).tag("debug_overlay").flex_col().items_end().p(.xs)
+        .child(kit.Label.small(fline).text_color(.faint).whitespace_nowrap())
+        .child(kit.Label.small(tline).text_color(.faint).whitespace_nowrap()));
 }
 
 test "frame layout: a narrow frame hides the right pane first, then the sidebar" {
