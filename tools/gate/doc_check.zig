@@ -12,7 +12,7 @@
 //! - a code block marked to run (```lua run) fails: it runs with `ymir-server script`, with BIN as
 //!   arg[1];
 //! - the plugin example of docs/plugins.md (```c plugin and ```json plugin) differs from
-//!   examples/plugins/hello_c, does not build, or fails tools/plugin_check.lua;
+//!   examples/plugins/hello_c, does not build, or fails tools/plugin_check.zig;
 //! - the wire schema has a method, an event or an error kind that docs/wire.md does not list;
 //! - a doc uses a forbidden word (the list below);
 //! - a cited test (`path` and the test name in quotes) does not exist.
@@ -227,6 +227,8 @@ const Checker = struct {
     output: common.Output,
     bin: []const u8,
     zig: ?[]const u8,
+    /// The plugin check program (tools/plugin_check.zig), given with ZIG.
+    plugin_check: ?[]const u8,
     failures: u32 = 0,
     warnings: u32 = 0,
     block_count: u32 = 0,
@@ -378,6 +380,7 @@ const Checker = struct {
             return c.fail("docs/plugins.md", 0, "the plugin example needs a c and a json block");
         }
         const zig = c.zig orelse return;
+        const plugin_check = c.plugin_check orelse return;
         if (builtin.os.tag == .windows) return;
         const source = c_block.?;
         const dir = try common.join(c.arena, &.{ SCRATCH, "hello_c" });
@@ -403,8 +406,8 @@ const Checker = struct {
             ));
         }
         const r = try common.run(c.arena, c.io, &.{
-            c.bin,    "script",     "tools/plugin_check.lua", c.bin,                dir,
-            "--call", "tool.greet", "--input",                "{\"name\":\"Ada\"}",
+            plugin_check, c.bin,     dir,                  "--call",
+            "tool.greet", "--input", "{\"name\":\"Ada\"}",
         }, .{ .timeout_seconds = RUN_SECONDS_MAX });
         if (!r.ok()) {
             try c.fail(source.doc, source.line, try c.arena.print(
@@ -769,8 +772,8 @@ pub fn main(init: std.process.Init) !u8 {
     var err_file = Io.File.stderr().writer(io, &err_buffer);
     const output: common.Output = .{ .out = &out_file.interface, .err = &err_file.interface };
 
-    if (args.len < 2 or args.len > 3) {
-        try output.print_err("usage: doc_check BIN [ZIG]\n", .{});
+    if (args.len != 2 and args.len != 4) {
+        try output.print_err("usage: doc_check BIN [ZIG PLUGIN_CHECK]\n", .{});
         return 2;
     }
     var bin: []const u8 = args[1];
@@ -782,7 +785,8 @@ pub fn main(init: std.process.Init) !u8 {
         .io = io,
         .output = output,
         .bin = bin,
-        .zig = if (args.len == 3) args[2] else null,
+        .zig = if (args.len == 4) args[2] else null,
+        .plugin_check = if (args.len == 4) args[3] else null,
     };
     for (DOCS) |d| try c.check_doc(d);
     try c.check_schema();

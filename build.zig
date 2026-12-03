@@ -287,9 +287,18 @@ pub fn build(b: *std.Build) void {
     ).dependOn(&conformance.step);
     const doc_check = gate_run(b, "doc_check");
     doc_check.addArtifactArg(exe);
-    // The doc check builds the C plugin example of docs/plugins.md with this zig.
+    // The doc check builds the C plugin example of docs/plugins.md with this zig and runs the
+    // plugin check program on it.
     doc_check.addArg(b.graph.zig_exe);
+    doc_check.addArtifactArg(tool_exe(b, "plugin_check"));
     b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
+    // `zig build plugin_check -- DIR [--call OPERATION ...]`: the plugin check on a package.
+    const plugin_check = b.addRunArtifact(tool_exe(b, "plugin_check"));
+    plugin_check.addArtifactArg(exe);
+    plugin_check.addPassthruArgs();
+    plugin_check.has_side_effects = true;
+    b.step("plugin_check", "Check a plugin package (DIR and its options after --)")
+        .dependOn(&plugin_check.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -396,6 +405,15 @@ pub fn build(b: *std.Build) void {
         if (!std.mem.eql(u8, name, "common")) {
             check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
         }
+    }
+    for (TOOL_ROOTS) |name| {
+        const module = tool_module(b, name);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            .root_module = module,
+            .filters = test_filters,
+        })).step);
+        check.dependOn(&b.addTest(.{ .root_module = module }).step);
+        check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
     }
 
     const gui_exe = add_ui(
@@ -1462,6 +1480,25 @@ fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
     run.setCwd(b.path("."));
     run.has_side_effects = true;
     return run;
+}
+
+/// The project tool programs tools/NAME.zig: `zig build check` compiles each one with its
+/// tests, and `zig build test` runs the tests.
+const TOOL_ROOTS = [_][]const u8{
+    "plugin_check",
+};
+
+fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path(b.fmt("tools/{s}.zig", .{name})),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+}
+
+/// The tool program tools/NAME.zig, built for this machine.
+fn tool_exe(b: *std.Build, name: []const u8) *std.Build.Step.Compile {
+    return b.addExecutable(.{ .name = name, .root_module = tool_module(b, name) });
 }
 
 /// A grammar built into the binary: its build.zig.zon dependency, the folder of its

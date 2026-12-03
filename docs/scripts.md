@@ -241,7 +241,7 @@ shell either.
 | `tools/release.lua` | builds ymir-server, ymir and ymir-tui (the clients on POSIX) with ReleaseFast for this machine and makes the release folder: the binaries, the fff library and its licence, `LICENSE`, `THIRD_PARTY.md`, the licence of each package built in, and `SHA256SUMS`. `--dry` prints the plan and checks the licence files and packages; it builds nothing. `--debug` builds Debug, to check the script. `--target aarch64-linux` or `--target x86_64-linux` builds the Linux release, also on another system; a Linux release links glibc 2.29 | `zig build release_dry` (the plan only) |
 | `tools/gate/reference_tests.zig` | checks that each test changed since BASE names its reference line, or says why it has none, and prints the ledger counts | `zig build reference_tests -- BASE` |
 | `tools/gate/parity_ledger.zig` | checks the parity ledgers of `docs/parity` and prints the counts of each area; `--scope AREA,...` and `--test-log FILE` check the selected rows against a test run | `zig build parity_ledger` |
-| `tools/plugin_check.lua` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md) | none: run it on your package |
+| `tools/plugin_check.zig` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md); the doc check runs it on the C example | `zig build plugin_check -- DIR` |
 
 ## Lua tools that move to Zig
 
@@ -265,7 +265,7 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 | p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | delete as dead |
 | payload_anthropic_fake | payload_parity and replay_trace start it | 2026-11-27 | move to Zig, with payload_parity |
 | payload_parity | by hand (parity work) | 2026-11-30 | move to Zig |
-| plugin_check | docs/plugins.md; the doc check (tools/gate/doc_check.zig) runs it on the C example | 2026-11-21 | move to Zig |
+| plugin_check | docs/plugins.md; the doc check (tools/gate/doc_check.zig) runs it on the C example | 2026-11-21 | moved: `tools/plugin_check.zig` |
 | replay_trace | by hand (parity work) | 2026-11-30 | move to Zig |
 
 Each, except `tools/release.lua`, `tools/gate/reference_tests.zig` and `tools/gate/parity_ledger.zig`, takes the binary under test as its first argument. `zig build conformance -- NAME`
