@@ -397,7 +397,7 @@ fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {
 /// Sliders, range sliders and number inputs.
 fn values(kit: *GalleryKit, ctx: *Context) Error!void {
     const Slider = @import("slider.zig");
-    const number_file = @import("number_input.zig");
+    const NumberInput = @import("number_input.zig");
     _ = try element.label(ctx, @src(), "Sliders and number inputs", .{ .color = .muted });
     const row: element.BoxOptions = .{ .align_y = .center, .gap = .md };
     var bytes: [32]u8 = undefined;
@@ -430,22 +430,12 @@ fn values(kit: *GalleryKit, ctx: *Context) Error!void {
         .label("Disabled").disabled(true).show(ctx, @src());
 
     _ = try component.row_begin(ctx, @src(), row);
-    _ = try number_file.number_input(ctx, @src(), &kit.values_count, .{
-        .tag = "values_number",
-        .accessible_label = "Count",
-    });
-    _ = try number_file.number_input(ctx, @src(), &kit.values_ratio, .{
-        .tag = "values_number_decimal",
-        .accessible_label = "Ratio",
-        .max = 1,
-        .step = 0.05,
-        .decimals = 2,
-    });
-    _ = try number_file.number_input(ctx, @src(), &kit.values_frozen_count, .{
-        .tag = "values_number_disabled",
-        .accessible_label = "Disabled",
-        .disabled = true,
-    });
+    _ = try NumberInput.new(.none).value(&kit.values_count).tag("values_number")
+        .label("Count").show(ctx, @src());
+    _ = try NumberInput.new(.none).value(&kit.values_ratio).max(1).step(0.05).decimals(2)
+        .tag("values_number_decimal").label("Ratio").show(ctx, @src());
+    _ = try NumberInput.new(.none).value(&kit.values_frozen_count)
+        .tag("values_number_disabled").label("Disabled").disabled(true).show(ctx, @src());
     component.row_end(ctx);
     try kit.values_gain_slider(ctx);
 }
