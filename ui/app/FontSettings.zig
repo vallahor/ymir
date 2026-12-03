@@ -3,6 +3,7 @@ const FontSettings = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SettingsRow = ymui.components.SettingsRow;
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
@@ -160,14 +161,13 @@ pub fn draw_field(self: *FontSettings, ctx: *Context, which: Family) Error!void 
     if (self.open == null) self.field = .none;
     const current = self.family(which);
     const dirty = current.len > 0;
-    const row = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .number = @backingInt(which) },
-        .title = which.row_title(),
-        .description = "Any font installed on this Mac",
-        .dirty = dirty,
-        .control_width = controls.px(ctx, 200, 20),
-    });
-    defer controls.settings_row_end(ctx);
+    const row = try SettingsRow.new(which.row_title())
+        .key(.{ .number = @backingInt(which) })
+        .description("Any font installed on this Mac")
+        .dirty(dirty)
+        .control_width(controls.px(ctx, 200, 20))
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (row.reset) {
         self.set_family(which, "");
         if (self.open == which) self.open = null;

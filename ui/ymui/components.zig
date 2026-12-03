@@ -310,6 +310,13 @@ pub const IconTile = @import("kit/icon_tile.zig");
 pub const IconAction = @import("kit/icon_action.zig");
 pub const TextLink = @import("kit/text_link.zig");
 pub const FoldSummary = @import("kit/fold_summary.zig");
+pub const SettingsRow = @import("kit/settings_row.zig");
+pub const SectionHeader = @import("kit/section_header.zig");
+pub const PageColumn = @import("kit/page_column.zig");
+pub const SettingsPage = @import("kit/settings_page.zig");
+pub const EmptyState = @import("kit/empty_state.zig");
+pub const Card = @import("kit/card.zig");
+pub const Collapsible = @import("kit/collapsible.zig");
 
 pub const Input = @import("input.zig");
 

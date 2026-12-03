@@ -1,11 +1,12 @@
 const std = @import("std");
-const settings = @import("settings_page.zig");
+const settings = @import("kit/settings_page.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const metrics = @import("metrics.zig");
 const renderer = @import("renderer.zig");
 const TextBuffer = @import("text_input.zig").TextBuffer;
 const Testing = @import("testing.zig").Testing;
+const SettingsRow = @import("kit/settings_row.zig");
 const gpa = std.testing.allocator;
 const equal = std.testing.expectEqual;
 const expect = std.testing.expect;
@@ -42,14 +43,15 @@ const Screen = struct {
     disabled: bool = false,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        screen.result = try settings.settings_page(ctx, @src(), &.{
+        const model: settings.Model = .{
             .pages = PAGES,
             .groups = GROUPS,
             .items = &screen.items,
-        }, &screen.selection, &screen.query, &screen.content, .{
-            .tag = "prefs",
-            .disabled = screen.disabled,
-        });
+        };
+        screen.result = try settings.new(&model, &screen.selection, &screen.query, &screen.content)
+            .tag("prefs")
+            .disabled(screen.disabled)
+            .show(ctx, @src());
     }
 
     fn draw_control(
@@ -77,13 +79,15 @@ fn reset_target(ctx: *context.Context) ?metrics.Point {
     std.debug.assert(items.len <= ctx.options.elements_max);
     for (items) |data| {
         if (data.semantic != .button) continue;
-        if (std.mem.eql(u8, ctx.event_text(data.label), "Reset")) {
+        if (std.mem.eql(u8, ctx.event_text(data.label), SettingsRow.RESET_TIP)) {
             return ctx.box_of(data.id).?.center();
         }
     }
     return null;
 }
 
+// reference: src/gui/app_settings_nav.odin:281 (settings_nav: the page rail, a click shows
+// its page)
 test "ymui settings_page: record navigation, group copy and controls in cells and pixels" {
     for ([_]metrics.Metrics{ .cells(90, 28), .pixels(.{ .width = 900, .height = 500 }, 1) }) |m| {
         const ctx = try context.Context.create(gpa, .{});
@@ -116,6 +120,8 @@ const equalSlices = struct {
     }
 }.compare;
 
+// reference: src/gui/app_settings_nav.odin:236 (set_search: matches across pages, Up/Down
+// and Enter pick one)
 test "ymui settings_page: search across pages, pick with keys or pointer and reset" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);

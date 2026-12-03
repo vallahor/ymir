@@ -361,12 +361,9 @@ fn detail_bar(
 
 fn detail_draw(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!Action {
     const pull = detail.pull;
-    const controls = @import("settings_controls.zig");
-    _ = try controls.page_column_begin(ctx, @src(), .{
-        .tag = "pr_detail",
-        .key = .{ .number = pull.number },
-    });
-    defer controls.page_column_end(ctx);
+    const PageColumn = ymui.components.PageColumn;
+    _ = try PageColumn.new().tag("pr_detail").key(.{ .number = pull.number }).begin(ctx, @src());
+    defer PageColumn.end(ctx);
     _ = try ymui.label(ctx, @src(), pull.title, .{ .role = .bold });
     const status: []const u8 = if (pull.merged_at != null)
         "Merged"

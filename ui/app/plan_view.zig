@@ -1149,10 +1149,10 @@ pub fn draw(
             .padding = .lg,
         });
         defer ymui.column_end(ctx);
-        _ = try ymui.empty_state(ctx, @src(), TEXT_NONE, .{
-            .icon = .list_todo,
-            .description = TEXT_NONE_BODY,
-        });
+        _ = try ymui.components.EmptyState.new(TEXT_NONE)
+            .icon(.list_todo)
+            .description(TEXT_NONE_BODY)
+            .show(ctx, @src());
         return .none;
     };
 
