@@ -298,7 +298,8 @@ const TextFixture = if (bench_options.has_gui) struct {
         _ = try ymui.column_begin(tf.paint_ctx, @src(), .{ .gap = .xs });
         for (0..tf.count) |i| {
             _ = try ymui.label(tf.paint_ctx, @src(), chips.labels[i], .{ .role = .small });
-            _ = try ymui.label(tf.paint_ctx, @src(), tf.lines[i], .{ .role = tf.line_roles[i].role });
+            const role = tf.line_roles[i].role;
+            _ = try ymui.label(tf.paint_ctx, @src(), tf.lines[i], .{ .role = role });
         }
         ymui.column_end(tf.paint_ctx);
         tf.paint_frame = try ymui.context.end(tf.paint_ctx);

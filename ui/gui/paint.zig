@@ -289,15 +289,20 @@ pub const PlacedRunCache = struct {
             @memset(bank.table, EMPTY_ENTRY);
         }
 
-        fn find(bank: *const Bank, hash: u64, key: Key, text_bytes: []const u8) ?[]const font.Placed {
+        fn find(
+            bank: *const Bank,
+            hash: u64,
+            key: Key,
+            text_bytes: []const u8,
+        ) ?[]const font.Placed {
             var idx: usize = @intCast(hash & (TABLE_SLOTS - 1));
             while (true) {
                 const slot = bank.table[idx];
                 if (slot == EMPTY_ENTRY) return null;
                 const entry = &bank.entries[slot];
+                const stored = bank.bytes[entry.bytes_offset..][0..entry.bytes_len];
                 if (entry.hash == hash and entry.bytes_len == text_bytes.len and
-                    std.meta.eql(entry.key, key) and
-                    std.mem.eql(u8, bank.bytes[entry.bytes_offset..][0..entry.bytes_len], text_bytes))
+                    std.meta.eql(entry.key, key) and std.mem.eql(u8, stored, text_bytes))
                 {
                     return bank.glyphs[entry.glyphs_offset..][0..entry.glyphs_len];
                 }

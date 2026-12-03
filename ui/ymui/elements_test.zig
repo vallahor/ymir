@@ -269,7 +269,8 @@ test "elements: frames after the first allocate nothing" {
     try expect_equal(before, counting.allocations);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "elements: cached div replays unchanged subtree and matches uncached output" {
     const Scene = struct {
         use_cache: bool = true,
@@ -317,7 +318,8 @@ test "elements: cached div replays unchanged subtree and matches uncached output
     try expect(cached_ctx.views.total.replays >= 2);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "elements: nested child views and view-local cx.notify dirty only the notified view" {
     const Child = struct {
         label: []const u8,
@@ -394,12 +396,14 @@ test "elements: nested child views and view-local cx.notify dirty only the notif
     try expect_equal(b_before, parent.b.renders);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "elements: Node fits in 128 bytes or less" {
     try expect(elements.NODE_BYTES <= 128);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "elements: listener_with delivers its u32 tag payload with zero heap allocation" {
     try expect(@sizeOf(elements.Listener) <= 24);
     const List = struct {
@@ -450,7 +454,8 @@ test "elements: listener_with delivers its u32 tag payload with zero heap alloca
     try expect_equal(@as(u32, 0), list.last_tag);
 }
 
-// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "elements: Refine border_kind, radius and opacity layer over .style(StyleId)" {
     const StyledHover = struct {
         disabled: bool = false,
