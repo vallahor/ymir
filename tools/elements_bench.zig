@@ -1,7 +1,7 @@
 //! Frame time and allocations of one screen piece in the begin/end API and in the element API
 //! (`ymui.elements`): a column of status-row Skills chips (the chip of `ui/app/status.zig`),
 //! each a compact subtle button with a label. Run with `zig build bench_elements
-//! -Doptimize=ReleaseFast`; the arguments after `--` are the frames and the rows.
+//! -Doptimize=ReleaseFast`; the arguments after `--` are the frames of a batch and the rows.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -13,6 +13,7 @@ const Element = elements.Element;
 
 const ROWS_MAX = 1024;
 const FRAMES_MAX = 1_000_000;
+const BATCHES = 100;
 const LABEL_BYTES_MAX = 32;
 
 /// Counts the allocations that pass through it.
@@ -135,65 +136,94 @@ fn frame(ctx: *Context, recorder: *ymui.testing.Testing, chips: *Chips, api: Api
     _ = try ymui.context.end(ctx);
 }
 
-fn measure(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    out: *std.Io.Writer,
-    chips: *Chips,
+/// One API with its own Context, recorder and allocation count.
+const Arm = struct {
     api: Api,
-    frames: u32,
-) !void {
-    var counting: Counting = .{ .inner = gpa };
-    const counted = counting.allocator();
-    const ctx = try Context.create(counted, .{});
-    defer ctx.destroy(counted);
-    var recorder: ymui.testing.Testing = .init(counted, .pixels(.{
-        .width = 1280,
-        .height = 20_000,
-    }, 2));
-    defer recorder.deinit();
-    // The first frames fill the id tables and the state store.
-    for (0..4) |_| try frame(ctx, &recorder, chips, api);
-    const before = counting.allocations;
+    counting: Counting,
+    ctx: *Context,
+    recorder: ymui.testing.Testing,
+    /// The fastest batch, in ns per frame.
+    best_ns: u64 = std.math.maxInt(u64),
+    total_ns: u64 = 0,
+    timed_frames: u64 = 0,
+    allocations_before: u64 = 0,
+};
+
+/// Times `batch` frames of `arm`.
+fn run_batch(io: std.Io, arm: *Arm, chips: *Chips, batch: u32) !void {
     const start = std.Io.Timestamp.now(io, .awake);
-    for (0..frames) |_| try frame(ctx, &recorder, chips, api);
-    const elapsed = start.untilNow(io, .awake);
-    const nanoseconds: u64 = @intCast(elapsed.toNanoseconds());
-    try out.print("{t}: {d} rows, {d} frames, {d} ns/frame, {d} allocations after warm-up\n", .{
-        api,
-        chips.count,
-        frames,
-        nanoseconds / frames,
-        counting.allocations - before,
-    });
+    for (0..batch) |_| try frame(arm.ctx, &arm.recorder, chips, arm.api);
+    const elapsed: u64 = @intCast(start.untilNow(io, .awake).toNanoseconds());
+    arm.best_ns = @min(arm.best_ns, elapsed / batch);
+    arm.total_ns += elapsed;
+    arm.timed_frames += batch;
 }
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
+    const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const frames: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 2000;
+    const batch: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 100;
     const rows: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 200;
-    if (frames == 0 or frames > FRAMES_MAX) return error.FramesOutOfRange;
+    if (batch == 0 or batch > FRAMES_MAX) return error.FramesOutOfRange;
     if (rows == 0 or rows > ROWS_MAX) return error.RowsOutOfRange;
-    // A third argument, `old` or `new`, runs one API only (for a profiler).
+    // A third argument names one API to run alone (for a profiler).
     const only: ?Api = if (args.len > 3) std.meta.stringToEnum(Api, args[3]) orelse
         return error.UnknownApi else null;
-    const chips = try init.gpa.create(Chips);
-    defer init.gpa.destroy(chips);
+    const chips = try gpa.create(Chips);
+    defer gpa.destroy(chips);
     chips.count = rows;
     chips.clicks = 0;
     for (0..rows) |index| {
         chips.labels[index] = try std.mem.print(&chips.buffers[index], "Skills ({d})", .{index});
     }
+
+    const apis = std.enums.values(Api);
+    var arms: [apis.len]Arm = undefined;
+    var arm_count: u32 = 0;
+    defer for (arms[0..arm_count]) |*arm| {
+        arm.recorder.deinit();
+        arm.ctx.destroy(arm.counting.allocator());
+    };
+    for (apis) |api| {
+        if (only != null and only != api) continue;
+        const arm = &arms[arm_count];
+        arm.* = .{
+            .api = api,
+            .counting = .{ .inner = gpa },
+            .ctx = undefined,
+            .recorder = undefined,
+        };
+        arm.ctx = try Context.create(arm.counting.allocator(), .{});
+        arm.recorder = .init(arm.counting.allocator(), .pixels(.{
+            .width = 1280,
+            .height = 20_000,
+        }, 2));
+        arm_count += 1;
+        // The first frames fill the id tables and the state store.
+        for (0..4) |_| try frame(arm.ctx, &arm.recorder, chips, api);
+        arm.allocations_before = arm.counting.allocations;
+    }
+    // The APIs take turns batch by batch in this one process, so a slow spell of the machine
+    // hits each of them; the fastest batch of each is the least disturbed one.
+    for (0..BATCHES) |_| {
+        for (arms[0..arm_count]) |*arm| try run_batch(io, arm, chips, batch);
+    }
+
     var buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &buffer);
     const out = &stdout.interface;
-    // Rounds in alternating order, so neither API runs only on a cold cache; compare the
-    // fastest round of each, the one least disturbed by other processes.
-    for (0..5) |_| {
-        for ([_]Api{ .old, .new, .build, .empty }) |api| {
-            if (only == null or only == api) try measure(io, init.gpa, out, chips, api, frames);
-        }
+    try out.print("{d} rows, {d} batches of {d} frames, interleaved\n", .{ rows, BATCHES, batch });
+    for (arms[0..arm_count]) |*arm| {
+        try out.print("{t}: {d} ids, best {d} ns/frame, mean {d} ns/frame, " ++
+            "{d} allocations in {d} frames\n", .{
+            arm.api,
+            arm.ctx.ids.count(),
+            arm.best_ns,
+            arm.total_ns / arm.timed_frames,
+            arm.counting.allocations - arm.allocations_before,
+            arm.timed_frames,
+        });
     }
     try out.flush();
     return 0;

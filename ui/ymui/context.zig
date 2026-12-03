@@ -467,7 +467,22 @@ pub const Context = struct {
     pub fn make_id(ctx: *Context, src: SourceLocation, key: Key) Error!Id {
         assert(ctx.in_frame);
         const parent: Id = if (ctx.scope.items.len > 0) ctx.scope.items[ctx.scope.items.len - 1] else .none;
-        var id = id_file.make(parent, src, key);
+        return ctx.add_id(parent, src, id_file.make(parent, src, key));
+    }
+
+    /// The id of an element from a 64-bit name in the current scope: one hash of 8 bytes, not
+    /// of the source location. The element API names its elements so; `src` goes in the logs.
+    pub fn make_id_of(ctx: *Context, src: SourceLocation, name: u64) Error!Id {
+        assert(ctx.in_frame);
+        const depth = ctx.scope.items.len;
+        const parent: Id = if (depth > 0) ctx.scope.items[depth - 1] else .none;
+        const value = std.hash.Wyhash.hash(@backingInt(parent), std.mem.asBytes(&name));
+        return ctx.add_id(parent, src, @fromBackingInt(if (value == 0) 1 else value));
+    }
+
+    /// Records `made` as an id of this frame; a second equal id gets a new one.
+    fn add_id(ctx: *Context, parent: Id, src: SourceLocation, made: Id) Error!Id {
+        var id = made;
         if (ctx.ids.count() >= ctx.options.elements_max) return error.ElementsFull;
         if (ctx.ids.contains(id)) {
             ctx.duplicate_ids += 1;
