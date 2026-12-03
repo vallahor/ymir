@@ -727,16 +727,13 @@ pub const AskCard = struct {
         const scale: f32 = if (cells) 1 else ctx.metrics.line / 20;
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .text = request_id },
-            .tag = "ask_card",
-            .width = .{ .fixed = width },
-            .gap = .sm,
-            .clip_x = true,
-        });
+        const card_id = try ctx.make_id(@src(), .{ .text = request_id });
+        var card_tree = elements.open(ctx);
+        const card_box = try card_tree.begin_free(ctx, div().with_id(card_id).tag("ask_card")
+            .flex_col().w(.{ .fixed = width }).gap(.sm).overflow_x_hidden());
         try card.draw_header(ctx, q);
         if (card.collapsed) {
-            ymui.column_end(ctx);
+            card_box.end(ctx);
             return null;
         }
         const body_cap = body_height_cap(ctx, scale, cells);
@@ -798,13 +795,9 @@ pub const AskCard = struct {
         }
         // Keep one wrapper tree across scroll transitions so the Other field keeps its id
         // and focus as typed text grows past `body_cap`.
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .key = .{ .number = card.cur },
-            .tag = "ask_body_wrap",
-            .direction = .column,
-            .width = .{ .fixed = width },
-            .height = if (scrolls) .{ .fixed = view_h } else .fit,
-        });
+        var wrap_tree = elements.open(ctx);
+        const wrap = try wrap_tree.begin_free(ctx, div().key(card.cur).tag("ask_body_wrap")
+            .flex_col().w(.{ .fixed = width }).h(if (scrolls) .{ .fixed = view_h } else .fit));
         const body_id = try ctx.make_id(@src(), .{ .number = card.cur });
         try open_scroll_clip(
             ctx,
@@ -871,9 +864,9 @@ pub const AskCard = struct {
             }
             try draw_fades(ctx, card.body_scroll, body_cap, content_h, width, scale, cells);
         }
-        ymui.box_end(ctx);
+        wrap.end(ctx);
         if (try card.draw_footer(ctx, q)) |footer| outcome = footer;
-        ymui.column_end(ctx);
+        card_box.end(ctx);
         return outcome;
     }
 
