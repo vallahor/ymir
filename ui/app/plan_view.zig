@@ -1176,7 +1176,7 @@ pub fn draw(
     if (view.others.items.len > 0) {
         var others_tree = elements.open(ctx);
         defer others_tree.close();
-        try others_tree.lower(ctx, elements.text(TEXT_OTHERS).tag("plan_others")
+        try others_tree.lower(ctx, elements.text(TEXT_OTHERS).at(@src()).tag("plan_others")
             .text_role(.small).text_color(.faint_text).whitespace_nowrap());
         for (view.others.items) |other_id| {
             const other = view.cached(other_id) orelse continue;
