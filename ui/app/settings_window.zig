@@ -828,36 +828,21 @@ pub const Window = struct {
     fn search_box(window: *Window, ctx: *Context, sizes: Sizes, focused: bool) Error!void {
         const pixels = ctx.metrics.unit == .pixel;
         const scale = ctx.metrics.line / 20;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "settings_search",
-            .width = .grow,
-            .height = .{ .fixed = if (pixels) 32 * scale else sizes.row },
-            .align_y = .center,
-            .padding_x = if (pixels) .md else .sm,
-            .gap = if (pixels) .xs else .none,
-            .fill = if (pixels) ctx.options.theme.title_fill else .surface,
-            .border = .thin,
-            .border_color = if (focused) .border_focus else .border,
-            .overlay_border = pixels,
-            .clip_x = true,
-            .radius = if (pixels) .group else .inner,
-        });
-        defer ymui.row_end(ctx);
+        var tree = elements.open(ctx);
+        const box = div().tag("settings_search").w(.grow)
+            .h(.{ .fixed = if (pixels) 32 * scale else sizes.row }).items_center()
+            .px(if (pixels) .md else .sm).gap(if (pixels) .xs else .none)
+            .bg(if (pixels) ctx.options.theme.title_fill else .surface).border(.thin)
+            .border_color(if (focused) .border_focus else .border).overflow_x_hidden()
+            .rounded(if (pixels) .group else .inner);
         if (pixels) {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = .{ .fixed = 14 * scale },
-                .align_x = .start,
-                .align_y = .center,
-            });
-            _ = try ymui.label(ctx, @src(), ymui.command.Icon.search.glyph(), .{
-                .tag = "settings_search_icon",
-                .icon = .search,
-                .icon_size = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
+            const icon: ymui.command.Icon = .search;
+            _ = box.overlay_border().child(div().w(.{ .fixed = 14 * scale }).items_center()
+                .child(elements.text(icon.glyph()).tag("settings_search_icon").icon(icon)
+                .icon_size(.small).text_color(.muted).whitespace_nowrap()));
         }
+        const row = try tree.begin_free(ctx, box);
+        defer row.end(ctx);
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
         const padding: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad));
         const line = ctx.label_size(.{ .role = .ui }, " ").height;
