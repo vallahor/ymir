@@ -672,8 +672,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
 
 /// Settings → Recent errors section: newest first, each with Copy (src/gui/app_toasts.odin:224).
 pub fn draw_recent_errors(toasts: *const Toasts, ctx: *Context) Error!void {
-    const controls = @import("settings_controls.zig");
-    try controls.section_header(ctx, @src(), "Recent errors", .{});
+    try ymui.components.SectionHeader.new("Recent errors").show(ctx, @src());
     const hist = toasts.recent_errors();
     if (hist.len == 0) {
         _ = try ymui.label(ctx, @src(), "No errors yet", .{

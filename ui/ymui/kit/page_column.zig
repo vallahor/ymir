@@ -1,0 +1,144 @@
+//! The column of a Settings page: at most `max_width` wide, centered in the space that is left,
+//! with the reference margins. The wheel scrolls it, and `reveal` scrolls a row into view;
+//! `scrolls(false)` leaves the scroll to a parent scroll area.
+//! `PageColumn.new().tag("settings_rows").begin(ctx, @src())`, the rows, `PageColumn.end(ctx)`.
+
+const std = @import("std");
+const context = @import("../context.zig");
+const element = @import("../element.zig");
+const id_file = @import("../id.zig");
+const scroll = @import("../scroll.zig");
+const SettingsRow = @import("settings_row.zig");
+
+const PageColumn = @This();
+const assert = std.debug.assert;
+const Context = context.Context;
+const Error = context.Error;
+const Id = id_file.Id;
+const Key = id_file.Key;
+const Source = std.lang.SourceLocation;
+
+/// The lines of one wheel step in a cell frame.
+const WHEEL_LINES: f32 = 3;
+
+options: Options,
+
+const Options = struct {
+    key: Key = .none,
+    tag: []const u8 = "",
+    max_width: f32 = SettingsRow.PAGE_WIDTH_MAX,
+    reveal: ?Id = null,
+    scrolls: bool = true,
+};
+
+const Scroll = struct {
+    offset: f32 = 0,
+    remainder: f32 = 0,
+};
+
+pub fn new() PageColumn {
+    return .{ .options = .{} };
+}
+
+pub fn key(column: PageColumn, value: Key) PageColumn {
+    var next = column;
+    next.options.key = value;
+    return next;
+}
+
+pub fn tag(column: PageColumn, value: []const u8) PageColumn {
+    var next = column;
+    next.options.tag = value;
+    return next;
+}
+
+/// The widest column in logical pixels, margins included.
+pub fn max_width(column: PageColumn, value: f32) PageColumn {
+    assert(value > 0);
+    var next = column;
+    next.options.max_width = value;
+    return next;
+}
+
+/// Scroll so that this element (a row) is in view, from the last layout.
+pub fn reveal(column: PageColumn, value: ?Id) PageColumn {
+    var next = column;
+    next.options.reveal = value;
+    return next;
+}
+
+/// False: the column takes the height of its rows and a parent scroll area scrolls it.
+pub fn scrolls(column: PageColumn, value: bool) PageColumn {
+    var next = column;
+    next.options.scrolls = value;
+    return next;
+}
+
+fn content_src() Source {
+    return @src();
+}
+
+/// Opens the viewport and the content column; returns the viewport's id. Close with `end`.
+pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
+    const options = column.options;
+    const m = &ctx.metrics;
+    const viewport = try ctx.make_id(src, options.key);
+    const state = try ctx.state(Scroll, viewport, 0, .{});
+    if (!options.scrolls) state.offset = 0;
+    if (options.scrolls) if (ctx.target_of(viewport)) |target| for (ctx.frame_events()) |*event| {
+        const wheel = switch (event.data) {
+            .wheel => |wheel| wheel,
+            else => continue,
+        };
+        if (event.handled or ctx.match(event, target, @src()) != .yes) continue;
+        ctx.handle(event, src);
+        const down, _ = scroll.wheel_axes(wheel);
+        const rows = scroll.wheel_rows(&state.remainder, down);
+        // Settings has a continuous page in the GUI. Keep the row step for cell layouts.
+        const lines = if (m.unit == .pixel) 1 else WHEEL_LINES;
+        state.offset += @as(f32, @floatFromInt(rows)) * lines * m.line;
+    };
+    const content = id_file.make(viewport, content_src(), .none);
+    const view = ctx.box_of(viewport);
+    const view_height = if (view) |box| box.height else m.size.height;
+    if (options.reveal) |row_id| {
+        if (ctx.box_of(row_id)) |row| if (ctx.box_of(content)) |page| {
+            const top = row.y - page.y;
+            if (top < state.offset) state.offset = top;
+            if (top + row.height > state.offset + view_height)
+                state.offset = top + row.height - view_height;
+        };
+    }
+    const content_height = if (ctx.box_of(content)) |box| box.height else 0;
+    const margin = m.px_u16(24, 1);
+    state.offset = std.math.clamp(state.offset, 0, @max(0, content_height - view_height));
+    try element.box_open_exact(ctx, viewport, .{
+        .tag = options.tag,
+        .direction = .column,
+        .width = .grow,
+        .height = if (options.scrolls) .grow else .fit,
+        .align_x = .center,
+        // No clip on x: Clay would size the grow column to the unwrapped text.
+        .clip_y = options.scrolls,
+    }, .{ .left = margin, .right = margin, .offset_y = -state.offset });
+    errdefer ctx.close();
+    // Clay sizes the column in this frame: a width from the last layout would lag a resize.
+    const made = try ctx.make_id(content_src(), .none);
+    assert(made == content);
+    const widest = m.px(options.max_width, options.max_width);
+    try element.box_open_exact(ctx, made, .{
+        .direction = .column,
+        .width = .grow,
+        .width_max = @max(0, widest - 2 * @as(f32, @floatFromInt(margin))),
+    }, .{
+        .top = m.px_u16(20, 0),
+        .bottom = m.px_u16(32, 1),
+    });
+    return viewport;
+}
+
+/// Closes the content column and the viewport.
+pub fn end(ctx: *Context) void {
+    ctx.close();
+    ctx.close();
+}

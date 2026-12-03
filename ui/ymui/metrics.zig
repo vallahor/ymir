@@ -340,6 +340,17 @@ pub const Metrics = struct {
         };
     }
 
+    /// A length in logical pixels (at line 20) in the frame's unit, rounded; `in_cells` in cells.
+    pub fn px(metrics: *const Metrics, logical: f32, in_cells: f32) f32 {
+        if (metrics.unit != .pixel) return in_cells;
+        return @round(logical * metrics.line / 20);
+    }
+
+    /// `px` as a whole Clay length (a padding or a gap).
+    pub fn px_u16(metrics: *const Metrics, logical: f32, in_cells: f32) u16 {
+        return @intFromFloat(@max(0, @min(65535, metrics.px(logical, in_cells))));
+    }
+
     /// The frame is wide enough for a side panel next to the main column.
     pub fn side_panel_fits(metrics: *const Metrics) bool {
         return metrics.size.width >= metrics.side_panel_frame_min;

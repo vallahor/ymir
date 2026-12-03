@@ -6,6 +6,7 @@ const metrics = @import("metrics.zig");
 const renderer = @import("renderer.zig");
 const TextBuffer = @import("text_input.zig").TextBuffer;
 const Testing = @import("testing.zig").Testing;
+const SettingsRow = @import("kit/settings_row.zig");
 const gpa = std.testing.allocator;
 const equal = std.testing.expectEqual;
 const expect = std.testing.expect;
@@ -77,7 +78,7 @@ fn reset_target(ctx: *context.Context) ?metrics.Point {
     std.debug.assert(items.len <= ctx.options.elements_max);
     for (items) |data| {
         if (data.semantic != .button) continue;
-        if (std.mem.eql(u8, ctx.event_text(data.label), "Reset")) {
+        if (std.mem.eql(u8, ctx.event_text(data.label), SettingsRow.RESET_TIP)) {
             return ctx.box_of(data.id).?.center();
         }
     }

@@ -9,6 +9,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const controls = @import("settings_controls.zig");
+const SettingsRow = ymui.components.SettingsRow;
 
 const wire = ymir_client.wire;
 const TextBuffer = ymui.text_input.TextBuffer;
@@ -271,11 +272,8 @@ pub fn draw(ctx: *ymui.Context, plugins: *Plugins) Error!void {
 
 /// "All projects" or "This project": the scope of the next trust, enable or disable.
 fn scope_row(ctx: *ymui.Context, plugins: *Plugins) Error!void {
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .title = SCOPE_TITLE,
-        .description = SCOPE_NOTE,
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new(SCOPE_TITLE).description(SCOPE_NOTE).begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     var chosen: u32 = switch (plugins.scope) {
         .global => 0,
         .project => 1,
@@ -300,12 +298,11 @@ fn plugin_row(
     busy: bool,
 ) Error!?Call {
     var buffer: [DESCRIPTION_BYTES_MAX]u8 = undefined;
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .title = item.id(),
-        .description = item.description(&buffer),
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new(item.id())
+        .key(.{ .number = index })
+        .description(item.description(&buffer))
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (item.sandbox_off) {
         _ = try ymui.label(ctx, @src(), SANDBOX_OFF_TAG, .{
             .key = .{ .number = index },
@@ -361,11 +358,8 @@ fn sandbox_confirm_rows(
         .tag = "plugin_sandbox_confirm_warn",
         .color = .warning,
     });
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .number = 0x200 + @as(u32, index) },
-        .title = "",
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new("").key(.{ .number = 0x200 + @as(u32, index) }).begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (try ymui.button(ctx, @src(), SANDBOX_OFF_CONFIRM, .{
         .key = .{ .number = index },
         .tag = "plugin_sandbox_off",
@@ -385,11 +379,8 @@ fn sandbox_confirm_rows(
 
 /// The folder field with "Choose…" and "Install". True on Install or Enter with a folder.
 fn install_row(ctx: *ymui.Context, plugins: *Plugins) Error!bool {
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .title = INSTALL_TITLE,
-        .description = INSTALL_NOTE,
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new(INSTALL_TITLE).description(INSTALL_NOTE).begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     var buffer: TextBuffer = .{ .bytes = &plugins.path_bytes, .len = plugins.path_len };
     const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
         .tag = "plugin_path",

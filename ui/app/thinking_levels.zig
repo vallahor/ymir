@@ -5,6 +5,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const wire = @import("ymir_client").wire;
 const controls = @import("settings_controls.zig");
+const SettingsRow = ymui.components.SettingsRow;
 
 const Context = ymui.Context;
 const assert = std.debug.assert;
@@ -357,14 +358,13 @@ pub fn draw_general_row(
     select_state: *controls.Select,
     current: []const u8,
 ) Error!RowChange {
-    const line = try controls.settings_row_begin(ctx, @src(), .{
-        .tag = "thinking_general_row",
-        .title = "Thinking",
-        .description = "How much the model thinks before it answers; adaptive: the model " ++
-            "decides. A session takes it when it starts; its model menu changes a session's own.",
-        .dirty = current.len > 0,
-    });
-    defer controls.settings_row_end(ctx);
+    const line = try SettingsRow.new("Thinking")
+        .tag("thinking_general_row")
+        .description("How much the model thinks before it answers; adaptive: the model " ++
+            "decides. A session takes it when it starts; its model menu changes a session's own.")
+        .dirty(current.len > 0)
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (line.reset) return .reset;
     const normalized = if (Level.parse(current)) |lvl| lvl.name() else current;
     if (try thinking_select(ctx, select_state, "thinking_general", "", normalized)) |picked| {
@@ -397,13 +397,12 @@ pub fn draw_project_row(
         "Inherit ({s} from {s})",
         .{ gen.value, gen.from },
     ) catch unreachable;
-    const line = try controls.settings_row_begin(ctx, @src(), .{
-        .tag = "thinking_project_row",
-        .title = title,
-        .description = "This project's value, over General's.",
-        .dirty = view.value_len > 0,
-    });
-    defer controls.settings_row_end(ctx);
+    const line = try SettingsRow.new(title)
+        .tag("thinking_project_row")
+        .description("This project's value, over General's.")
+        .dirty(view.value_len > 0)
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (line.reset) {
         view.write(null);
         return .reset;
@@ -442,14 +441,13 @@ pub fn draw_workers_row(
         (if (Level.parse(worker_thinking)) |lvl| lvl.name() else worker_thinking)
     else
         "";
-    const line = try controls.settings_row_begin(ctx, @src(), .{
-        .tag = "thinking_workers_row",
-        .title = "Workers' thinking",
-        .description = "The workers' value, over the project's and General's. " ++
-            "A worker start's effort wins over it.",
-        .dirty = worker_thinking.len > 0,
-    });
-    defer controls.settings_row_end(ctx);
+    const line = try SettingsRow.new("Workers' thinking")
+        .tag("thinking_workers_row")
+        .description("The workers' value, over the project's and General's. " ++
+            "A worker start's effort wins over it.")
+        .dirty(worker_thinking.len > 0)
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (line.reset) return .reset;
     if (try thinking_select(ctx, select_state, "thinking_workers", inherit, cur)) |val| {
         if (val.len == 0) return .reset;
