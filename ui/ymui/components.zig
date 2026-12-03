@@ -310,6 +310,7 @@ pub const IconTile = @import("kit/icon_tile.zig");
 pub const IconAction = @import("kit/icon_action.zig");
 pub const TextLink = @import("kit/text_link.zig");
 pub const FoldSummary = @import("kit/fold_summary.zig");
+pub const SideRow = @import("kit/side_row.zig");
 
 pub const Input = @import("input.zig");
 
