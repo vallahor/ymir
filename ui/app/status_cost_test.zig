@@ -164,10 +164,10 @@ test "status format: the GUI row draws an edited prefix and its live cost" {
     try testing.expect(ctx.find_tag("status_more") != null);
 }
 
-// reference: src/gui/app_ctxmeter.odin:37-44 (pen_ring: a 13 px ring, its text 5 px after it,
-// dim under 70 %, warn under 90 %, danger above) and src/gui/app_statusrow.odin:178-179 (the
-// {ctx} field) and src/gui/app_ctxmeter.odin:30-34 (ctx_text: "42% · 84k/200k"). The user asked
-// for the counts again on 2026-12-03 ("the context data is missing").
+// The user asked for the counts again on 2026-12-03 ("the context data is missing"). pen_ring
+// (src/gui/app_ctxmeter.odin:37-44): a 13 px ring, its text 5 px after it, dim under 70 %, warn
+// under 90 %, danger above; the {ctx} field (src/gui/app_statusrow.odin:178-179).
+// reference: src/gui/app_ctxmeter.odin:30-34 (ctx_text: "42% · 84k/200k")
 test "status ctx: the GUI row draws the ring, the percent and the counts" {
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);

@@ -896,9 +896,9 @@ test "sidebar session row: a failed row centers its icon and its title over its 
     try T.expectApproxEqAbs(middle, icon.y + icon.height / 2, 1);
 }
 
-// User layout (issue #8979) over src/gui/app_sidebar.odin:868-878, where the arrow sits on the
-// first line: [arrow on the whole row's middle] [name] {fill} [time], the state line under the
-// name.
+// The user layout of issue #8979 wins over the reference, where the arrow sits on the first
+// line: [arrow on the whole row's middle] [name] {fill} [time], the state line under the name.
+// reference: src/gui/app_sidebar.odin:868-878
 test "sidebar worker tree: the worker arrow on the row's middle, the state under the name" {
     var s = try Screen.init();
     defer s.deinit();

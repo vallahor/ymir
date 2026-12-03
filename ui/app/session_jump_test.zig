@@ -167,6 +167,8 @@ test "session jump: numbered row opens its host session" {
     try reopen(.numbered);
 }
 
+// reference: src/gui/app_input.odin:275-281 (only Cmd+Shift+[ and Cmd+Shift+], also as the
+// brace keys, move between sessions)
 test "session jump: exact chords and row order with no open row" {
     var app: App = .init(testing.allocator);
     defer app.deinit();
