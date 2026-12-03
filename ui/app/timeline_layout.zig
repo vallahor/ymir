@@ -685,16 +685,11 @@ pub fn draw_user_fold_buttons(
 ) Error!UserFoldAction {
     if (!can_less and !can_more) return .none;
     var action: UserFoldAction = .none;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = row_index },
-        .tag = "user_fold_bar",
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = height },
-        .gap = .sm,
-        .align_x = .end,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = try tree.begin(ctx, div().at(@src()).key(row_index).tag("user_fold_bar")
+        .w(.{ .percent = 1 }).h(.{ .fixed = height }).gap(.sm).justify_end().items_center());
+    defer row.end(ctx);
     if (can_less) {
         if (try ymui.Button.draw(ctx, @src(), "Show less", .{
             .key = .{ .number = row_index },
