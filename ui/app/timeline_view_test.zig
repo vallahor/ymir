@@ -2428,6 +2428,20 @@ test "markdown: a click on a Copy button copies and selects nothing" {
     try testing.expectEqual(null, f.view.cursor);
 }
 
+// no reference test: git grep -n "copy_to_clipboard" a0301b53d -- src/gui/*_test.odin finds
+// none; the message Copy button copies the text without its outer spaces
+// (src/gui/app_msg_actions.odin:81-82: strings.trim_space, then copy_to_clipboard)
+test "message footer: the Copy button copies the text without its outer spaces" {
+    var f = try MarkdownFrame.init("\n Intro.\n\n```sh\nls\n```\n\n");
+    defer f.deinit();
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try f.renderer.click_tag(f.ctx, "copy_message");
+    _ = try f.record();
+    try testing.expectEqualStrings("Intro.\n\n```sh\nls\n```", f.renderer.clipboard_text());
+}
+
 // no reference test: git grep -n "wrap" a0301b53d -- src/gui/app_markdown_test.odin finds no
 // width check; the reference wraps every line of a message to the column (app_markdown.odin:25)
 test "markdown: list items, bold and inline code wrap inside the column" {
