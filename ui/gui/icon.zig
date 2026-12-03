@@ -83,6 +83,8 @@ pub fn codepoint(icon: Icon) u21 {
         .timer => 0xe1e0,
         // reference: src/ui/icons.odin:165 (alarm-clock)
         .alarm_clock => 0xe03a,
+        // reference: src/ui/icons.odin:162 (clock)
+        .clock => 0xe087,
         .lock => 0xe10b,
         .link => 0xe102,
         .history => 0xe1f5,

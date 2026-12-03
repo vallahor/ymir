@@ -923,7 +923,17 @@ fn composer_frames(
     try expect_golden(refused_golden, t.recorded());
 }
 
-const ComposerTag = enum { prompt_card, prompt, composer_footer, attach, model, access, mic, send };
+const ComposerTag = enum {
+    prompt_card,
+    prompt,
+    composer_footer,
+    attach,
+    model,
+    access,
+    mic,
+    send,
+    stop,
+};
 
 fn bounds(ctx: *const Context, tag: ComposerTag) error{MissingControl}!ymui.metrics.Rect {
     const id = ctx.find_tag(@tagName(tag)) orelse return error.MissingControl;
@@ -1270,6 +1280,33 @@ test "composer record: align the live footer controls at both densities" {
         try screen.settle();
         try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
     }
+}
+
+// reference: src/gui/app_center.odin:413-417
+test "prompt footer: a running turn shows the clock to queue typed text, else the arrow" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const app = &screen.app;
+    const ctx = screen.ctx;
+    app.composer.set_text("go");
+    try screen.settle();
+    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .arrow_up, .surface);
+    app.timeline.turn_status = .running;
+    try screen.settle();
+    try expect_footer_ink(ctx, try bounds(ctx, .send), "", .clock, .surface);
+}
+
+// no reference test: user request 2026-12-03; app_center.odin:443 draws the square in danger
+test "prompt footer: the stop square takes the surface color on its filled round" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    screen.app.timeline.turn_status = .running;
+    try screen.settle();
+    try expect_record(&screen, "color=text radius=pill tag=stop");
+    try expect_footer_ink(ctx, try bounds(ctx, .stop), "", .square, .surface);
 }
 
 test "app composer: a growing editor leaves the footer and the bottom edge in place" {
