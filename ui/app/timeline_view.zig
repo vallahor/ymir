@@ -6557,14 +6557,10 @@ fn draw_line(
         .table_head, .table_body => {
             const cells = markdown.table_cells(part);
             for (cells.values[0..cells.count], 0..) |cell, i| {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = i },
-                    .width = .{ .fixed = line.cell_width },
-                    .height = .grow,
-                    .clip_x = true,
-                    .align_y = .center,
-                    .fill = if (line.kind == .table_head) .raised else .none,
-                });
+                const fill: ColorToken = if (line.kind == .table_head) .raised else .none;
+                const cell_box = try tree.begin(ctx, div().key(@intCast(i))
+                    .w(.{ .fixed = line.cell_width }).h(.grow).overflow_x_hidden().items_center()
+                    .bg(fill).at(@src()));
                 try app_file.blank(ctx, @src(), " ");
                 if (line.kind == .table_head) {
                     try marks.label(ctx, @src(), clip(cell), .{
@@ -6575,7 +6571,7 @@ fn draw_line(
                     const shown = clip(cell);
                     try draw_inline(marks, ctx, site, diff, shown, 0, @intCast(shown.len));
                 }
-                ymui.row_end(ctx);
+                cell_box.end(ctx);
             }
         },
         .text => {
@@ -6598,28 +6594,21 @@ fn draw_line(
             const bullet = bullet_of(item, &buffer);
             if (ctx.metrics.unit == .pixel) {
                 const scale = rich_scale(ctx);
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .width = .{ .fixed = rich.LIST_INDENT * scale },
-                    .height = .grow,
-                    .align_y = .center,
-                });
-                try kit.Gap.put_w(ctx, @src(), rich.LIST_MARK_X * scale);
                 const trimmed = std.mem.trimEnd(u8, bullet, " ");
-                if (!line.continued) switch (item.task) {
-                    .open, .done => try task_box(ctx, item.task),
-                    .none => _ = try ymui.label(ctx, @src(), trimmed, .{
-                        .color = .muted,
-                        .wrap = .none,
-                        .text_width = .advance,
-                    }),
+                const mark: Element = if (line.continued) .none else switch (item.task) {
+                    .open, .done => task_box(ctx, item.task),
+                    .none => muted_text(trimmed).advance_width(),
                 };
-                ymui.row_end(ctx);
+                try tree.lower(ctx, div().w(.{ .fixed = rich.LIST_INDENT * scale }).h(.grow)
+                    .items_center()
+                    .child(kit.Gap.w(rich.LIST_MARK_X * scale))
+                    .child(mark));
             } else
             // The later lines of an item hang under its text.
             if (line.continued) {
                 try app_file.blank(ctx, @src(), bullet);
             } else {
-                _ = try ymui.label(ctx, @src(), bullet, .{ .color = .accent, .wrap = .none });
+                try tree.lower(ctx, elements.text(bullet).text_color(.accent).whitespace_nowrap());
             }
             try draw_inline_color(
                 marks,
@@ -7182,13 +7171,7 @@ fn draw_line(
             } else if (ctx.metrics.unit != .pixel) {
                 // The sign in the solid color, while the line shows its start (lesson 127).
                 const signed = solid != .none and skipped == 0 and visible.len > 0;
-                if (signed) {
-                    _ = try ymui.label(ctx, @src(), visible[0..1], .{
-                        .role = .mono,
-                        .color = solid,
-                        .wrap = .none,
-                    });
-                }
+                if (signed) try tree.lower(ctx, mono_text(visible[0..1], solid));
                 from += @intFromBool(signed);
             }
             const spans = code_of(view, line, row);
@@ -7202,21 +7185,12 @@ fn draw_line(
         },
         .diff_meta => {
             try app_file.blank(ctx, @src(), indent(DIFF_DEPTH));
-            const options: ymui.element.LabelOptions = .{
-                .role = .mono,
-                .color = .faint,
-                .wrap = .none,
-            };
-            _ = try ymui.label(ctx, @src(), visible, options);
+            try tree.lower(ctx, mono_text(visible, .faint));
         },
         .patch_path => {
             try app_file.blank(ctx, @src(), indent(DIFF_DEPTH));
-            const options: ymui.element.LabelOptions = .{
-                .role = .bold,
-                .color = .strong,
-                .wrap = .none,
-            };
-            _ = try ymui.label(ctx, @src(), visible, options);
+            const path = elements.text(visible).text_role(.bold).text_color(.strong);
+            try tree.lower(ctx, path.whitespace_nowrap());
         },
         // reference: lessons 126 and 132 (the titles and the folds of a script's sections)
         .section => {
@@ -7233,20 +7207,12 @@ fn draw_line(
             };
             const id = try ctx.make_id(@src(), .none);
             const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-            try ymui.element.box_open(ctx, id, .{
-                .tag = "script_section",
-                .semantic = .button,
-                .height = .grow,
-                .align_y = .center,
-            });
-            _ = try ymui.label(ctx, @src(), if (closed) "▸" else "▾", .{
-                .color = .muted,
-                .wrap = .none,
-            });
             const pixels = ctx.metrics.unit == .pixel;
-            try kit.Gap.put_w(ctx, @src(), if (pixels) 2 * rich_scale(ctx) else 1);
-            _ = try ymui.label(ctx, @src(), title, .{ .color = .muted, .wrap = .none });
-            ymui.element.box_end(ctx);
+            try tree.lower(ctx, div().with_id(id).tag("script_section").semantic(.button)
+                .h(.grow).items_center()
+                .child(muted_text(if (closed) "▸" else "▾"))
+                .child(kit.Gap.w(if (pixels) 2 * rich_scale(ctx) else 1))
+                .child(muted_text(title)));
             if (hit.fired()) {
                 view.toggle_script(line.row, switch (line.section) {
                     .calls => .calls_closed,
@@ -7258,24 +7224,13 @@ fn draw_line(
         // reference: src/gui/app_layout.odin:717-725 (the dot, the verb, the title)
         .nested => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
-            const dot: ymui.command.Icon = .circle_dot;
-            _ = try ymui.label(ctx, @src(), dot.glyph(), .{
-                .icon = dot,
-                .color = dot_color(row.state),
-                .wrap = .none,
-            });
+            try tree.lower(ctx, icon_text(.circle_dot).text_color(dot_color(row.state)));
             var label_bytes: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
-            _ = try ymui.label(ctx, @src(), call_label(row, &label_bytes), .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
+            try tree.lower(ctx, small_text(elements.text(call_label(row, &label_bytes)), .muted));
             const subject = first_line(row.subject);
-            if (subject.len > 0) _ = try ymui.label(ctx, @src(), clip(subject), .{
-                .role = .small,
-                .color = .faint_text,
-                .wrap = .none,
-            });
+            if (subject.len > 0) {
+                try tree.lower(ctx, small_text(elements.text(clip(subject)), .faint_text));
+            }
         },
         // reference: src/gui/app_layout.odin:713-715, src/i18n/i18n.odin:824
         .earlier => {
@@ -7283,16 +7238,12 @@ fn draw_line(
             var bytes: [48]u8 = undefined;
             const caption = std.mem.print(&bytes, "{d} earlier calls", .{line.len}) catch
                 unreachable;
-            _ = try ymui.label(ctx, @src(), caption, .{
-                .role = .small,
-                .color = .faint_text,
-                .wrap = .none,
-            });
+            try tree.lower(ctx, small_text(elements.text(caption), .faint_text));
         },
         // reference: src/gui/app_tools.odin:886-915 (right-aligned: Copy, then Show all and
         // Wrap to its left; i18n.odin:862, 874, 2328, 2331, 2248, 2249)
         .output_bar => {
-            try ymui.spacer(ctx, @src(), .none);
+            try tree.lower(ctx, div().w(.grow).h(.grow));
             const wrap = view.out_wraps(line.row, draw_options.wrap_lines);
             if (try text_button(ctx, @src(), if (wrap) "No wrap" else "Wrap", "output_wrap")) {
                 view.toggle_output_wrap(line.row, draw_options.wrap_lines);
@@ -7322,11 +7273,7 @@ fn draw_line(
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             var plain_line: [LINE_BYTES_MAX]u8 = undefined;
             const stripped = tool_row.strip_ansi_line(visible, &plain_line);
-            _ = try ymui.label(ctx, @src(), stripped, .{
-                .role = .mono,
-                .color = .faint_text,
-                .wrap = .none,
-            });
+            try tree.lower(ctx, mono_text(stripped, .faint_text));
         },
         // reference: src/gui/app_tools.odin:648-660 (tool_input_block executed toggle)
         .input_toggle => {
@@ -7344,32 +7291,19 @@ fn draw_line(
             var plain_buf: [LINE_BYTES_MAX]u8 = undefined;
             const piece = piece_of(part, line);
             const shown = ask.plain_slice(piece, &plain_buf);
-            _ = try ymui.label(ctx, @src(), clip(shown), .{
-                .tag = "ask_pair_question",
-                .role = .ui,
-                .color = .muted,
-                .wrap = .none,
-            });
+            try tree.lower(ctx, muted_text(clip(shown)).tag("ask_pair_question"));
         },
         .ask_answer => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             try app_file.blank(ctx, @src(), "  ");
             const piece = piece_of(part, line);
-            _ = try ymui.label(ctx, @src(), clip(piece), .{
-                .tag = "ask_pair_answer",
-                .role = .ui,
-                .color = .text,
-                .wrap = .none,
-            });
+            const answer = elements.text(clip(piece)).tag("ask_pair_answer").text_color(.text);
+            try tree.lower(ctx, answer.whitespace_nowrap());
         },
         // reference: src/gui/app_tools.odin:732-741, src/i18n/i18n.odin:817
         .no_output => {
             try code_lead(ctx, row);
-            _ = try ymui.label(ctx, @src(), "(no output)", .{
-                .role = .mono,
-                .color = .faint_text,
-                .wrap = .none,
-            });
+            try tree.lower(ctx, mono_text("(no output)", .faint_text));
         },
         .more => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -7377,12 +7311,7 @@ fn draw_line(
             const noun = if (line.len == 1) "line" else "lines";
             const shown = std.mem.print(&buffer, "… {d} more {s}", .{ line.len, noun }) catch
                 unreachable;
-            const options: ymui.element.LabelOptions = .{
-                .role = .mono,
-                .color = .faint,
-                .wrap = .none,
-            };
-            _ = try ymui.label(ctx, @src(), shown, options);
+            try tree.lower(ctx, mono_text(shown, .faint));
         },
     }
 }
@@ -7668,6 +7597,11 @@ fn muted_text(bytes: []const u8) Element {
     return elements.text(bytes).text_color(.muted).whitespace_nowrap();
 }
 
+/// A one-line text in the mono font and `color`.
+fn mono_text(bytes: []const u8, color: ColorToken) Element {
+    return elements.text(bytes).text_role(.mono).text_color(color).whitespace_nowrap();
+}
+
 /// The one-line small text `label` in `color`.
 fn small_text(label: Element, color: ColorToken) Element {
     return label.text_role(.small).text_color(color).whitespace_nowrap();
@@ -7702,27 +7636,17 @@ fn put_file_icon(ctx: *Context, path: []const u8) Error!void {
     try tree.lower(ctx, file_icon_of(path));
 }
 
-fn task_box(ctx: *Context, task: markdown.Task) Error!void {
+/// The box of a task item: filled with a check when done, an outline when open.
+fn task_box(ctx: *const Context, task: markdown.Task) Element {
     assert(task != .none);
     const check_icon: ymui.command.Icon = .check;
     const side = check_icon.side(&ctx.metrics);
     const done = task == .done;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .{ .fixed = side },
-        .height = .{ .fixed = side },
-        .align_x = .center,
-        .align_y = .center,
-        .fill = if (done) .accent else .surface,
-        .border = if (done) .none else .thin,
-        .border_color = .muted,
-        .radius = .inner,
-    });
-    if (done) _ = try ymui.label(ctx, @src(), check_icon.glyph(), .{
-        .icon = check_icon,
-        .color = .background,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    const check: Element = if (done) icon_text(check_icon).text_color(.background) else .none;
+    return div().w(.{ .fixed = side }).h(.{ .fixed = side }).justify_center().items_center()
+        .bg(if (done) .accent else .surface).border(if (done) .none else .thin)
+        .border_color(.muted).rounded(.inner)
+        .child(check);
 }
 
 /// The card of the turn that `row` ends, from line `first`: its head (fold, title, counts,
