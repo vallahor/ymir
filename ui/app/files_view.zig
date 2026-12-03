@@ -741,35 +741,24 @@ fn draw_line(
     if (hit.fired()) files.active_line = row;
     const active = files.active_line != null and files.active_line.? == row;
     const theme = &ctx.options.theme;
-    try ymui.element.styled_open(ctx, id, .{
-        .states = .{},
-        .look = .{ .fill = if (active) .line_active_bg else .none },
-        .fill_override = if (percent == 0) null else ymui.themes.mix(
-            theme.rgba(.code),
-            theme.rgba(.accent),
-            percent,
-        ),
-        .radius = .none,
-        .border = .none,
-    }, .{
-        .width = .grow,
-        .height = .{ .fixed = pitch },
-        .padding_y = .xs,
-    });
-    defer ymui.row_end(ctx);
     const advance = @max(1, ctx.text_advance(.mono, " "));
-    try kit.Gap.put_w(ctx, @src(), advance + 1);
     const digits = std.math.log10_int(files.lines.items.len - 1) + 1;
-    const number_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .w(.{ .fixed = @as(f32, @floatFromInt(digits + 1)) * advance }));
     var number: [7]u8 = undefined; // At most SOURCE_BYTES_MAX lines.
     const label = std.mem.print(&number, "{d}", .{line + 1}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .mono,
-        .color = if (active) .line_number_active else .line_number,
-        .wrap = .none,
-    });
-    number_box.end(ctx);
+    const tree = elements.open(ctx);
+    var line_row = div().with_id(id).w(.grow).h(.{ .fixed = pitch }).py(.xs)
+        .bg(if (active) .line_active_bg else .none).child(kit.Gap.w(advance + 1))
+        .child(div().at(@src()).w(.{ .fixed = @as(f32, @floatFromInt(digits + 1)) * advance })
+        .child(kit.Label.mono(label).whitespace_nowrap()
+        .text_color(if (active) .line_number_active else .line_number)));
+    if (percent > 0) {
+        line_row = line_row.fill_override(
+            ymui.themes.mix(theme.rgba(.code), theme.rgba(.accent), percent),
+        );
+    }
+    // `begin_and_close`: the code draws its own trees inside the row.
+    const code_row = try tree.begin_and_close(ctx, line_row);
+    defer code_row.end(ctx);
     // reference: src/gui/app_files.odin:716: the row in its tree-sitter colors (hl_line).
     const shown = @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX);
     if (shown.len == 0) return;
