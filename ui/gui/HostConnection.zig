@@ -152,6 +152,8 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
         .none => if (online(app)) {
             // A project's New session moved the app to that project's folder first.
             connection.follow_folder(app);
+            link.sync_limits(app, &connection.client, arena) catch
+                return connection.lost(app, now);
             link.perform(app, &connection.client, arena, connection.project) catch
                 connection.lost(app, now);
             connection.follow_folder(app);

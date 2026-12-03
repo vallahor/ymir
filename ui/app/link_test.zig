@@ -1254,6 +1254,53 @@ test "link: quit_pause_workers calls workers/pause for running workers and settl
 // reference: src/gui/app_worker_model.odin:177 (worker_resume), :218 (toast "%s: %s").
 // no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d
 //   -- 'src/gui/*_test.odin'
+// reference: src/agent/workers_test.odin:489 (test_limits_sync_two_windows): the first send
+// writes only where no limits are yet, a scan without a change sends nothing, a change sends.
+test "link: Settings > Workers limits go to the host at the start and at each change" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-limits-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"x-ymir/workers/limits");
+
+    var writer = peer.writer(testing.io, &.{});
+    // Two replies only: a request at a scan without a change takes the second one, and the
+    // change then waits for a reply that does not come.
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.workers_max = 4;
+    app.workers_max_session = 4;
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    try link.sync_limits(&app, &client, arena.allocator());
+    const first = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, first, "\"method\":\"x-ymir/workers/limits\"") != null);
+    try testing.expect(std.mem.find(u8, first, "\"global\":4,\"session\":4") != null);
+    try testing.expect(std.mem.find(u8, first, "\"missing\":true") != null);
+
+    for (0..3) |_| try link.sync_limits(&app, &client, arena.allocator());
+    app.workers_max = 12;
+    try link.sync_limits(&app, &client, arena.allocator());
+    const second = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, second, "\"global\":12,\"session\":4") != null);
+    try testing.expect(std.mem.find(u8, second, "\"missing\":false") != null);
+    try testing.expectEqual(@as(u32, 0), app.toasts.count);
+}
+
 test "link: worker_resume calls workers/resume and toasts Resume with the run" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
