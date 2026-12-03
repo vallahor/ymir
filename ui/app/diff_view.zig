@@ -2806,9 +2806,7 @@ fn frame_tag(window: *elements.Window, name: []const u8, n: u32) []const u8 {
 fn source_label(buffer: []u8, view: *const DiffView) []const u8 {
     assert(buffer.len >= SOURCE_LABEL_BYTES_MAX);
     // A worker's Branch source names its worktree (app_diff.odin:357-361).
-    if (view.pick == .changes and view.worker.active) {
-        return if (view.worker.shared) "Shared worktree changes" else "Worktree changes";
-    }
+    if (view.pick == .changes and view.worker.active) return branch_row_label(view).?;
     return switch (view.pick) {
         .uncommitted => "Uncommitted", // tab_uncommitted
         .changes => "Changes", // diff_changes
@@ -2832,10 +2830,20 @@ fn turn_label(buffer: []u8, turn: TurnRef) []const u8 {
     return buffer[0 .. head.len + end];
 }
 
+/// The picker's row of the Branch source: a worker's names its worktree; null when the view
+/// has neither a worker nor a repository (src/gui/app_diff.odin:357-361 and 393).
+fn branch_row_label(view: *const DiffView) ?[]const u8 {
+    if (view.worker.active) {
+        return if (view.worker.shared) "Shared worktree changes" else "Worktree changes";
+    }
+    if (view.no_git) return null;
+    return "Changes";
+}
+
 /// The open source picker under its button: Changes (vs the base branch), All recorded edits,
 /// Uncommitted, Last run, Runs ▸ (every turn with changes, newest first; the submenu opens on
 /// hover). True: the user picked a source. Reference: diff_menu, src/gui/app_diff.odin:376.
-/// Commits ▸ and the worker labels need wire data that the client does not have yet.
+/// Commits ▸ needs wire data that the client does not have yet.
 fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!bool {
     if (!view.source_menu) return false;
     const Item = ymui.menus.Item;
@@ -2847,8 +2855,8 @@ fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!boo
     var count: u32 = 0;
     const repo = !view.no_git;
     const pick = view.pick;
-    if (repo) {
-        items[count] = .{ .label = "Changes", .tag = "source_changes", .kind = .{
+    if (branch_row_label(view)) |label| {
+        items[count] = .{ .label = label, .tag = "source_changes", .kind = .{
             .radio = pick == .changes,
         } };
         entries[count] = .{ .pick = .changes };
@@ -3155,6 +3163,22 @@ test "diff view: file_status badges, test-file filter, worker toolbar width, and
     });
     defer ymui.context.cancel(ctx);
     try std.testing.expect(worker_toolbar_width(&view, ctx, Sizes.of(&ctx.metrics)) > 0);
+}
+
+// reference: src/gui/app_worker_git_test.odin:135 (source_label(.Branch) of a shared worker);
+// the picker row is source_label(.Branch) when repo or a worker (src/gui/app_diff.odin:393)
+test "diff view: a worker's picker row names its worktree" {
+    var view: DiffView = .{ .gpa = std.testing.allocator };
+    defer view.clear();
+    view.no_git = true;
+    try std.testing.expectEqual(null, branch_row_label(&view));
+    view.worker.set(true, "/shared", "base", true, false);
+    try std.testing.expectEqualStrings("Shared worktree changes", branch_row_label(&view).?);
+    view.worker.set(true, "/repo/.ymir/worktrees/w1", "main", false, false);
+    try std.testing.expectEqualStrings("Worktree changes", branch_row_label(&view).?);
+    view.no_git = false;
+    view.worker.active = false;
+    try std.testing.expectEqualStrings("Changes", branch_row_label(&view).?);
 }
 
 test {
