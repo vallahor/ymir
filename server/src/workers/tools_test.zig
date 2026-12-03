@@ -1345,6 +1345,32 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
 }
 
+// reference: src/agent_core/coord.odin:228 (a0301b53d): a msg to a child of the caller that is
+// not queued, running or sleeping resumes it.
+test "workers tools: msg to a failed child resumes it" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return start{task='build it', name='builder', scout_skip='no files'}");
+    const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
+    try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .failed = .{
+        .cause = .provider,
+        .@"error" = "curl: (56) Recv failure",
+    } } } });
+    try testing.expectEqual(run_module.State.failed, rig.scheduler.actor.get(0).state);
+    const resumed = try rig.go(try rig.arena.allocator().print(
+        "local t = msg{{to=\"{s}\", text=\"go on\"}} return t.text",
+        .{id},
+    ));
+    try testing.expect(!resumed.failed);
+    try testing.expectEqualStrings(try rig.arena.allocator().print(
+        "{s} had ended: resumed with the message. Done: resume {s}.",
+        .{ id, id },
+    ), resumed.text);
+    try testing.expectEqual(run_module.State.running, rig.scheduler.actor.get(0).state);
+    try testing.expectEqualStrings("go on", rig.scheduler.actor.get(0).resume_text);
+}
+
 // reference: src/agent_core/mail_state_test.odin:22
 test "workers tools: msg to everyone, to an ended run, and the sent list give the reference bytes" {
     var rig: Rig = undefined;

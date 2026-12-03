@@ -477,9 +477,13 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         },
         .cancel => |c| {
             const run = actor.get(c.run);
-            if (run.state.terminal() and run.retry_at == 0) return;
-            if (run.state == .running) try out.add(.{ .kill = c.run });
-            try actor.end(c.run, .cancelled, .cancelled, c.reason, now_ms, out);
+            if (run.state.terminal() and run.retry_at == 0) {
+                // A cancel of an ended run takes down the children that outlived it.
+                try actor.cancel_children(c.run, now_ms, out);
+            } else {
+                if (run.state == .running) try out.add(.{ .kill = c.run });
+                try actor.end(c.run, .cancelled, .cancelled, c.reason, now_ms, out);
+            }
         },
         .pause => |p| {
             const run = actor.get(p.run);
@@ -507,9 +511,6 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             switch (run.state) {
                 .done, .sleeping, .failed, .cancelled, .died => {
                     if (run.cleanup == .deleted) return;
-                    if (run.state != .done and run.state != .sleeping) {
-                        if (!needs_retained_check(run)) return;
-                    }
                     // The resume starts from what the host knows of the end.
                     if (run.state.terminal()) {
                         const cut: Tool = if (run.state == .died)
@@ -1204,13 +1205,37 @@ fn end(
     try out.add(.{ .usage = .{ .run = index, .point = .end } });
     if (state == .done) return;
     try actor.group_fallout(index, now_ms, out);
-    // A child of an ended run has nobody to report to.
+    // Only a cancel takes the subtree down. The children of a failed or dead run go on:
+    // their ends go to the nearest live ancestor (`report_to`), and a resume finds them.
+    if (state == .cancelled) try actor.cancel_children(index, now_ms, out);
+}
+
+/// Each live child of run `index` ends cancelled, and its own subtree with it.
+fn cancel_children(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
     var cancelled: u32 = 0;
     while (cancelled < RUNS_MAX) : (cancelled += 1) {
         const child = actor.first_live_child(index) orelse break;
         if (actor.get(child).state == .running) try out.add(.{ .kill = child });
         try actor.end(child, .cancelled, .cancelled, "parent ended", now_ms, out);
     }
+}
+
+/// Who hears the end of run `index`: its parent, or past a parent that failed or died for
+/// good, the nearest live ancestor, else the session at the top. A parent that waits for
+/// its automatic retry still hears it.
+pub fn report_to(actor: *Actor, index: u32) []const u8 {
+    var recipient = actor.get(index).parent;
+    var depth: u32 = 0;
+    while (depth < DEPTH_MAX) : (depth += 1) {
+        const parent = actor.find(recipient) orelse return recipient;
+        const run = actor.get(parent);
+        if (run.retry_at != 0) return recipient;
+        switch (run.state) {
+            .failed, .died => recipient = run.parent,
+            .queued, .running, .sleeping, .done, .cancelled => return recipient,
+        }
+    }
+    return recipient;
 }
 
 /// The members of the ended run's group that its strategy cancels: all live ones
@@ -1261,7 +1286,7 @@ pub fn live_children(actor: *Actor, index: u32) u32 {
 /// when none is live, wakes.
 fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
     const run = actor.get(index);
-    const parent = actor.find(run.parent) orelse return;
+    const parent = actor.find(actor.report_to(index)) orelse return;
     const waiting = actor.get(parent);
     if (waiting.state != .sleeping) return;
     const wakes = switch (waiting.wait_kind) {
@@ -1910,6 +1935,69 @@ test "workers actor: tree links and group strategies" {
     }
     try f.send(refusal);
     try testing.expectEqual(State.cancelled, f.state(s2));
+}
+
+// no reference test: the reference cancels the children of any abnormal end
+// (src/worker_host/scheduler.odin:844 at a0301b53d). User decision 2026-12-03: a failed or
+// dead parent keeps its children; only a cancel takes the subtree down.
+test "workers actor: a parent's failure or death leaves its children running; a cancel does not" {
+    var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
+    defer f.deinit();
+    const p = try f.admit("yw_p", "sup:s1", .{});
+    const c = try f.admit("yw_c", "yw_p", .{});
+    const g = try f.admit("yw_g", "yw_c", .{});
+    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .failed = .{
+        .cause = .provider,
+        .@"error" = "curl: (56) Recv failure",
+    } } } });
+    try testing.expectEqual(State.failed, f.state(p));
+    try testing.expect(f.has(.{ .end_notice = p }));
+    try testing.expectEqual(State.running, f.state(c));
+    try testing.expectEqual(State.running, f.state(g));
+    try testing.expect(!f.has(.{ .kill = c }));
+    // A parent whose agent died for good keeps its child too.
+    const q = try f.admit("yw_q", "sup:s1", .{ .restart = .temporary });
+    const d = try f.admit("yw_d", "yw_q", .{});
+    try f.send(.{ .exited = .{ .run = q } });
+    try testing.expectEqual(State.died, f.state(q));
+    try testing.expectEqual(State.running, f.state(d));
+    // An explicit cancel of the ended parent still takes its subtree down.
+    try f.send(.{ .cancel = .{ .run = p } });
+    try testing.expectEqual(State.failed, f.state(p));
+    try testing.expectEqual(State.cancelled, f.state(c));
+    try testing.expectEqual(State.cancelled, f.state(g));
+    try testing.expect(f.has(.{ .kill = c }));
+    try testing.expect(f.has(.{ .kill = g }));
+    try testing.expectEqual(State.running, f.state(d));
+}
+
+// reference: src/worker_host/actor.odin:298 (a0301b53d): Msg_Resume starts any ended run
+// again; src/worker_host/resume_lifetime_test.odin:20 resumes a failed run.
+test "workers actor: a resume runs a failed run again, in its retry wait and after its end" {
+    var f = Fixture.init(.{});
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{});
+    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{
+        .cause = .connection,
+        .@"error" = "curl: (52) Empty reply from server",
+    } } } });
+    try testing.expectEqual(State.failed, f.state(a));
+    try testing.expect(f.actor.get(a).retry_at != 0);
+    try f.send(.{ .@"resume" = .{ .run = a, .text = "go on" } });
+    try testing.expect(f.has(.{ .spawn = a }));
+    try testing.expectEqual(State.running, f.state(a));
+    try testing.expectEqual(@as(i64, 0), f.actor.get(a).retry_at);
+    try testing.expectEqualStrings("go on", f.actor.get(a).resume_text);
+    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{
+        .cause = .provider,
+        .@"error" = "curl: (56) Recv failure",
+    } } } });
+    try testing.expectEqual(State.failed, f.state(a));
+    try testing.expect(f.has(.{ .end_notice = a }));
+    try f.send(.{ .@"resume" = .{ .run = a, .text = "go on again" } });
+    try testing.expect(f.has(.{ .spawn = a }));
+    try testing.expectEqual(State.running, f.state(a));
+    try testing.expectEqualStrings("go on again", f.actor.get(a).resume_text);
 }
 
 test "workers actor: usage adds to the run and its tree; a limit stops or holds a run" {

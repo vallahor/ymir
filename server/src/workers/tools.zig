@@ -3139,7 +3139,7 @@ fn parent_of(db: db_module.Db, arena: Allocator, id: []const u8) db_module.Error
     return try arena.dupe(u8, statement.column_text(0));
 }
 
-/// Run `id` is a child of `parent` that ended done: a send to it resumes it.
+/// Run `id` is a child of `parent` that ended: a send to it resumes it.
 fn ended_child(
     db: db_module.Db,
     arena: Allocator,
@@ -3151,7 +3151,7 @@ fn ended_child(
     try statement.bind_text(1, id);
     if (!try statement.step()) return false;
     const run = try Run.decode(arena, statement.column_text(0));
-    return run.state == .done and std.mem.eql(u8, run.parent, parent);
+    return run.state.terminal() and std.mem.eql(u8, run.parent, parent);
 }
 
 /// The consultant's end as the consult result; null while it runs.
