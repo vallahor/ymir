@@ -48,7 +48,7 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 release. The program is `tools/gate/preview.zig`.
 
 1. It makes a shared clone of HEAD in a new folder in DIR, runs `zig build --fetch` there, then
-   `zig build -Doptimize=ReleaseFast -Dgui -p DIR/release-SHA -j2`.
+   `zig build install gui -Doptimize=ReleaseFast -Dgui -p DIR/release-SHA -j2`.
 2. Each file of `DIR/release-SHA/bin` (`ymir`, `ymir-server`, the other binaries and the fff library of the release
    package) gets a hard link in `DIR/release-SHA`, or a copy when the file system has no hard links.
 3. `DIR/current` names `DIR/release-SHA`: a symbolic link that one rename replaces, or on Windows a folder with

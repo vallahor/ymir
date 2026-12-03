@@ -4,9 +4,10 @@
 //!   preview --zig ZIG [--out DIR] [--jobs N]
 //!
 //! Run it from a checkout. It makes a shared clone of the repository at HEAD under DIR and builds
-//! it there with ReleaseFast and -Dgui into DIR/release-SHA. Each file of DIR/release-SHA/bin
-//! (the binaries and the fff library of the release package) gets a hard link (a copy when the
-//! file system has none) in DIR/release-SHA, so the binaries and the library are side by side.
+//! it there with ReleaseFast and -Dgui into DIR/release-SHA (the install and gui steps). Each file
+//! of DIR/release-SHA/bin (the binaries and the fff library of the release package) gets a hard
+//! link (a copy when the file system has none) in DIR/release-SHA, so the binaries and the
+//! library are side by side.
 //! DIR/current then names DIR/release-SHA: a symbolic link, or on Windows a folder with copies
 //! of the files. The clone is removed at the end. Default DIR: ymir-gate in the user cache
 //! folder, where the gate takes its fff library (current/libfff_c.*).
@@ -151,7 +152,11 @@ fn build_release(
     const jobs = try arena.print("-j{d}", .{options.jobs});
     const builds = [_][]const []const u8{
         &.{ options.zig, "build", "--fetch" },
-        &.{ options.zig, "build", "-Doptimize=ReleaseFast", "-Dgui", "-p", release, jobs },
+        // The default install has no ymir (build.zig add_gui): the gui step installs it.
+        &.{
+            options.zig, "build", "install", "gui", "-Doptimize=ReleaseFast",
+            "-Dgui",     "-p",    release,   jobs,
+        },
     };
     for (builds) |argv| {
         try output.print("preview: {s}\n", .{try std.mem.join(arena, " ", argv[1..])});
@@ -183,7 +188,8 @@ fn build_release(
     defer bin_dir.close(io);
     var linked: u32 = 0;
     var it = bin_dir.iterate();
-    while (it.next(io) catch |err| return fatal(output, "{s}/bin: {t}", .{ release, err })) |entry| {
+    const bin_failure = "{s}/bin: {t}";
+    while (it.next(io) catch |err| return fatal(output, bin_failure, .{ release, err })) |entry| {
         if (linked >= common.LIST_MAX) return fatal(output, "{s}/bin: too many files", .{release});
         if (entry.kind != .file) continue;
         link_or_copy(io, bin_dir, release_dir, entry.name) catch |err|
@@ -242,8 +248,12 @@ fn point_current(
         defer current_dir.close(io);
         var copied: u32 = 0;
         var it = release_dir.iterate();
-        while (it.next(io) catch |err| return fatal(output, "{s}: {t}", .{ release_name, err })) |e| {
-            if (copied >= common.LIST_MAX) return fatal(output, "{s}: too many files", .{release_name});
+        while (it.next(io) catch |err|
+            return fatal(output, "{s}: {t}", .{ release_name, err })) |e|
+        {
+            if (copied >= common.LIST_MAX) {
+                return fatal(output, "{s}: too many files", .{release_name});
+            }
             if (e.kind != .file) continue;
             release_dir.copyFile(e.name, current_dir, e.name, io, .{}) catch |err|
                 return fatal(output, "{s}/{s}: {t}", .{ CURRENT, e.name, err });
