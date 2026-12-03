@@ -208,7 +208,9 @@ pub fn draw(
             }
         } else {
             const enabled = submission != .empty and submission != .missing_command;
-            if (try control(ctx, .send, .arrow_up, "", d, enabled, submission.tip(), null)) |mods| {
+            // A running turn queues the typed prompt: the clock tells it apart from Send.
+            const icon: Icon = if (submission == .queue) .clock else .arrow_up;
+            if (try control(ctx, .send, icon, "", d, enabled, submission.tip(), null)) |mods| {
                 action = if (submission == .queue and mods.is_command()) .steer else .send;
             }
         }
@@ -271,9 +273,7 @@ fn control(
     _ = try ymui.label(ctx, @src(), if (icon == .none) visible else icon.glyph(), .{
         .icon = icon,
         .role = if (icon == .none) .small else .ui,
-        .color = if (which == .stop)
-            .danger
-        else if (round)
+        .color = if (round)
             .surface
         else if (hovered)
             .strong
