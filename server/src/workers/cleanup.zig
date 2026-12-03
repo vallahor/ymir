@@ -921,12 +921,20 @@ fn trim_tree(job: *Job) void {
 
 fn remove_retained(job: *Job) void {
     const saved = job.source.fields(job.branch);
-    const refused = retained.ready_to_remove(job.io, job.memory, &saved) catch {
+    var held: []const u8 = "";
+    const held_buffer = &job.held_buffer;
+    const refused = retained.ready_to_remove(job.io, job.memory, &saved, held_buffer, &held) catch {
         job.canceled = true;
         return;
     };
     if (refused) |why| {
-        job.why = why.cleanup_text();
+        // The paths that hold the tree, as the reference names them
+        // (src/worker_host/cleanup.odin:566 at a0301b53d).
+        job.why = if (held.len == 0) why.cleanup_text() else std.mem.print(
+            &job.why_buffer,
+            "{s} ({s})",
+            .{ why.cleanup_text(), held },
+        ) catch unreachable;
         return;
     }
     const outcome = git(job.io, job.memory, saved.wt_repo, &.{
@@ -2018,6 +2026,50 @@ test "workers cleanup: a clean status serves while index, HEAD and merge stay; a
     try testing.expectEqual(@as(usize, 4), inline_executor.count);
     try cleaner.finish(&s, inline_executor.tokens[3]);
     try testing.expect(std.mem.find(u8, s.actor.get(index).cleanup_why, held) != null);
+}
+
+// reference: src/worker_host/cleanup.odin:566 (the text) at a0301b53d; no reference test:
+// git grep -n "source changed before removal" a0301b53d -- 'src/**/*test*' (none).
+test "workers cleanup: files that come before the removal hold the tree and are named" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    const who = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
+    _ = try git(io, memory, root, &.{ "init", "-q" });
+    try testing.expect((try git(io, memory, root, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
+    var path_buffer: [1024]u8 = undefined;
+    const tree = try std.mem.print(&path_buffer, "{s}/wt_m", .{root});
+    try testing.expect((try git(io, memory, root, &.{
+        "worktree", "add", "-q", "-b", "ymir/yw_m", tree, "HEAD",
+    })) == .succeeded);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const index = try test_ended_run(&s, "yw_m", tree);
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, 1), inline_executor.count);
+    // The check found the tree clean and merged; a file comes before the removal.
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt_m/notes.txt", .data = "work" });
+    try cleaner.finish(&s, inline_executor.tokens[0]);
+    try testing.expectEqual(@as(usize, 2), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[1]);
+    try testing.expectEqualStrings(
+        "cleanup pending: source changed before removal (notes.txt)",
+        s.actor.get(index).cleanup_why,
+    );
+    _ = try Io.Dir.cwd().statFile(io, tree, .{});
 }
 
 fn test_disk_mails(
