@@ -3,6 +3,8 @@ const ymui = @import("ymui");
 const gh = @import("github.zig");
 const PullRequests = @import("PullRequests.zig");
 const Ctx = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const Error = ymui.context.Error;
 const Icon = ymui.command.Icon;
 const Action = enum { none, settings, retry };
@@ -14,13 +16,10 @@ const SECOND_BAR = 36;
 
 pub fn tabs(state: *PullRequests, ctx: *Ctx) Error!void {
     if (state.tabs_len == 0) return;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .clip_x = true,
-        .gap = .xs,
-        .padding_x = .sm,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).overflow_x_hidden().gap(.xs)
+        .px(.sm));
+    defer row.end(ctx);
     for (state.tabs[0..state.tabs_len]) |number| {
         var buffer: [16]u8 = undefined;
         const text = std.mem.print(&buffer, "#{d}", .{@backingInt(number)}) catch unreachable;
