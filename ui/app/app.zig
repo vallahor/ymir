@@ -707,7 +707,6 @@ pub const App = struct {
         app.workers.cleanup_plan[index] = false;
         const left = app.diff_view_id();
         app.workers.open(index);
-        if (app.dock.find_opt(.chat)) |place| app.dock_open(.chat, place.leaf);
         app.switch_diff_view(left);
         if (app.panel_keep.load(target_id)) |choice| {
             if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
@@ -1006,18 +1005,8 @@ pub const App = struct {
         const tab = app.active_worker_tab() orelse
             return worker_tabs.empty_text(buffer, null, .loading, app.workers_max);
         const load = if (app.worker_shown(tab)) app.worker_load.state else .loading;
-        const idx = app.workers.index_at(tab);
-        const state = app.workers.states[idx];
-        const meta = &app.workers.meta[idx];
-        const max = if (meta.held_max > 0) meta.held_max else app.workers_max;
-        return worker_tabs.empty_text_held(
-            buffer,
-            state,
-            load,
-            max,
-            meta.held_session,
-            meta.held_extra,
-        );
+        const state = app.workers.states[app.workers.index_at(tab)];
+        return worker_tabs.empty_text(buffer, state, load, app.workers_max);
     }
 
     pub fn worker_tab_count(app: *const App) u32 {
@@ -2495,29 +2484,24 @@ pub const App = struct {
     pub fn active_worker_facts(
         app: *const App,
         assigned_buf: *[plan_popup_file.PLAN_IDS_MAX]i64,
-        history_buf: *[plan_popup_file.PLAN_IDS_MAX]i64,
     ) ?plan_popup_file.WorkerFacts {
         const tab = app.active_worker_tab() orelse return null;
         const idx = app.workers.index_at(tab);
         const id = app.workers.session_id(idx);
         const ident = &app.workers.identities[idx];
-        const owned = app.plan.owned_plans_for(id, history_buf);
         const assigned = app.plan.assigned_plans_for(id, assigned_buf);
-        const own_plan = if (owned.active > 0) owned.active else app.workers.own_plans[idx];
         return .{
             .id = id,
             .name = if (ident.name_len) |l| ident.name[0..l] else "",
             .display_title = ident.display[0..ident.display_len],
             .display_description = ident.description[0..ident.description_len],
-            .task = app.workers.meta[idx].task.get(),
             .status = app.workers.status(idx),
-            .own_plan = own_plan,
+            .own_plan = app.workers.own_plans[idx],
             .plan = app.workers.plans[idx],
             .plan_step = app.workers.plan_steps[idx],
             .plan_pick = app.workers.plan_picks[idx],
             .plan_popup = app.workers.plan_popups[idx],
             .plans_ready = app.plan.plans_ready,
-            .plan_history = owned.all,
             .assigned_plans = assigned,
         };
     }
@@ -2869,8 +2853,7 @@ pub const App = struct {
         const worker_view = app.active_worker_tab() != null;
         {
             var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
-            var history_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
-            const maybe_facts = app.active_worker_facts(&assigned_buf, &history_buf);
+            const maybe_facts = app.active_worker_facts(&assigned_buf);
             const facts_ptr: ?*const plan_popup_file.WorkerFacts = if (maybe_facts) |*f|
                 f
             else
@@ -2962,8 +2945,7 @@ pub const App = struct {
             app.settings_window.schema_page == .github;
         if (!github_settings) app.pulls.draft.clear();
         if (app.settings_window.shown) {
-            // reference: src/gui/app_settings.odin:260 (only an open dialog card closes Settings)
-            if (!github_settings and card_row != null) {
+            if (!github_settings and (card_row != null or worker_view)) {
                 app.settings_window.reset();
                 app.palette.close();
                 ctx.focus = .none;
@@ -3140,18 +3122,10 @@ pub const App = struct {
             }
         }
         const blocking_modal = app.quit_dialog.open or app.cleanup.open or
-            app.end_session.open or app.layout_dialog.open or app.side.target_menu.open;
+            app.end_session.open or app.layout_dialog.open;
         if (blocking_modal) {
             // Modal dialogs own keyboard and paste events when open.
         } else if (worker_view) {
-            if (!app.worker_view.ctx_menu.open) try app.worker_view.selection.input(
-                ctx,
-                &app.worker_timeline,
-                app.worker_view.last_list,
-                &app.worker_view.cursor,
-                &app.worker_view.cursor_pointed,
-                !app.panel_maxed and !app.skills.shown and app.focus == .timeline,
-            );
             try app.take_keys(ctx);
         } else if (card_row) |row| {
             if (confirm_guarded) {
@@ -3715,8 +3689,7 @@ pub const App = struct {
     fn draw_worker_plan_popup(app: *App, ctx: *Context, tab: u32) Error!void {
         const idx = app.workers.index_at(tab);
         var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
-        var history_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
-        const facts = app.active_worker_facts(&assigned_buf, &history_buf) orelse return;
+        const facts = app.active_worker_facts(&assigned_buf) orelse return;
         const keep: ymui.metrics.Rect = if (ctx.find_tag("worker_planner")) |id|
             ctx.box_of(id) orelse .{}
         else
@@ -3795,7 +3768,7 @@ pub const App = struct {
             @min(ctx.text_size(.ui, answer_label).width + 2 * inset, width * 0.18) + inset
         else
             0;
-        // reference: src/gui/app_dialogs.odin:253 (worker_planner button label is "planner")
+        // reference: src/gui/app_dialogs.odin:251-253 (the worker bar's button reads "planner")
         const planner_label = "planner";
         const planner_w = @min(
             ctx.text_size(.ui, planner_label).width + 2 * inset,
@@ -3874,8 +3847,6 @@ pub const App = struct {
             }
         }
         if (try ymui.button(ctx, @src(), back, .{ .tag = "worker_bar_back" })) {
-            app.workers.plan_popups[worker_idx] = false;
-            app.worker_plan_popup_open = false;
             app.activate_worker_tab(null);
             ctx.refresh(@src());
         }
@@ -5238,7 +5209,6 @@ pub const App = struct {
             .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
                 app.focus == .composer and !app.layout_dialog.open and
-                !app.side.target_menu.open and
                 !app.diff.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette) or
@@ -5798,19 +5768,23 @@ pub const App = struct {
         if (app.settings_window.shown) app.settings_window.schema_page = previous;
     }
 
-    // reference: src/gui/app_sidebar.odin:1126-1127
-    // (settings_btn toggles settings even from a worker tab)
     fn show_settings_window(
         app: *App,
         ctx: *Context,
         page: ?@import("settings_index.zig").Page,
     ) void {
-        app.palette.close();
-        if (page) |target| {
-            app.settings_window.open_page(target);
-        } else app.settings_window.open();
-        if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
-        ctx.focus = .none;
+        const workspace_page = page == .github or page == .appearance or
+            (page == .skills and app.install_skills.available);
+        if (!workspace_page and app.active_worker_tab() != null) {
+            app.composer.set_notice(.info, "Open a main session to change its settings", .{});
+        } else {
+            app.palette.close();
+            if (page) |target| {
+                app.settings_window.open_page(target);
+            } else app.settings_window.open();
+            if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
+            ctx.focus = .none;
+        }
         ctx.refresh(@src());
     }
 
@@ -6698,10 +6672,7 @@ pub const App = struct {
                 },
                 .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
-                    .timeline => if (app.active_worker_tab() != null)
-                        app.worker_view.key(&app.worker_timeline, key_command)
-                    else
-                        app.view.key(&app.timeline, key_command),
+                    .timeline => app.view.key(&app.timeline, key_command),
                     // The composer's keys go to its text input.
                     .diff_view => if (app.diff.body.selection) |selection| {
                         try selection.copy(&app.diff.rows, ctx);

@@ -6,10 +6,8 @@ dump "Running"
 expect "Running"
 expect-not "Assigned step 2: active"
 # Running occupies the full-row center, not the title's left edge.
-# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
-# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
-# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
-expect-gap "worker: Count" "Running" 16 1 1
+# Both labels repeat in tabs/header. Select the sidebar occurrences for the same gap guard.
+expect-gap "worker: Count" "Running" 16 2 2
 # Widen the sidebar so the status and counts fit; repository counts are polled off-thread.
 # The unrelated private shell Git delta is +232/-17, not this worker repository's +4/-2.
 drag 500 300 560 300
@@ -26,7 +24,7 @@ dump "worker: Count"
 expect "Running"
 expect "+4"
 expect "-2"
-move "=worker: Count"
+move 120 195
 advance 1500
 wait "Assigned step 2: active"
 expect "Parent plan P1"

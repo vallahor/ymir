@@ -6,13 +6,9 @@ click "<Plus>"
 wait "=Plan"
 click "=Plan"
 wait "P2 · Current plan B"
-# Zig title strip draws breadcrumb "Main" (#1) above the center tab "Main" (#2).
-click "=Main" #2
-# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
-# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
-# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
-wait "=worker: Count" 5000
-click "=worker: Count"
+click "=Main"
+wait "=worker: Count" #2 5000
+click "=worker: Count" #2
 wait "Counting now" 8000
 wait "planner"
 expect "claude-sonnet-4-6"
@@ -33,8 +29,8 @@ shot build/headless-shots/worker_plan_button-worker_plan_button.png 260 650 1140
 click "=Main"
 wait 300
 # Return to the worker and verify the shared close affordance.
-wait "=worker: Count" 5000
-click "=worker: Count"
+wait "=worker: Count" #2 5000
+click "=worker: Count" #2
 wait "Counting now" 5000
 click "planner"
 wait "P1 · open"

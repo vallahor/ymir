@@ -177,6 +177,10 @@ pub fn names(arena: Allocator) error{OutOfMemory}![]const []const u8 {
     return out.items;
 }
 
+/// The `created` times of the worker sessions in the fixtures.
+const AT_NOV_02 = "2026-11-02T10:00:00.000Z";
+const AT_NOV_04 = "2026-11-04T10:00:00.000Z";
+
 /// One session of the host: its wire lines and its counters.
 const Session = struct {
     id: []const u8,
@@ -225,12 +229,10 @@ const HostWorker = struct {
     step: ?i64 = null,
     model: []const u8 = "",
     usage: ?HostUsage = null,
-    ctx_tokens: i64 = 0,
     name: []const u8 = "",
     task: []const u8 = "",
     agent: []const u8 = "",
     role: []const u8 = "",
-    specialty: []const u8 = "",
     phase: []const u8 = "",
     reason: []const u8 = "",
     activity: []const u8 = "",
@@ -264,19 +266,12 @@ const HostPlanStep = struct {
     title: []const u8,
     state: []const u8 = "todo",
     worker: ?[]const u8 = null,
-    summary: []const u8 = "",
-    brief: []const u8 = "",
-    notes: []const u8 = "",
-    needs: []const u32 = &.{},
-    uses: []const u32 = &.{},
 };
 
 const HostPlan = struct {
     id: i64,
     title: []const u8,
     state: []const u8 = "open",
-    session: []const u8 = "",
-    summary: []const u8 = "",
     steps: []const HostPlanStep = &.{},
 };
 
@@ -748,7 +743,11 @@ pub const Fixture = struct {
                 try out.appendSlice(a, ",\"workers\":[");
                 for (sw.workers.items, 0..) |w, j| {
                     if (j > 0) try out.append(a, ',');
-                    try out.print(a, "{f}", .{std.json.fmt(w, .{ .emit_null_optional_fields = false })});
+                    try out.print(
+                        a,
+                        "{f}",
+                        .{std.json.fmt(w, .{ .emit_null_optional_fields = false })},
+                    );
                 }
                 try out.appendSlice(a, "]}");
             }
@@ -761,7 +760,11 @@ pub const Fixture = struct {
             try out.appendSlice(a, "\"plan_read\":{\"plans\":[");
             for (fx.plans.items, 0..) |plan, i| {
                 if (i > 0) try out.append(a, ',');
-                try out.print(a, "{f}", .{std.json.fmt(plan, .{ .emit_null_optional_fields = false })});
+                try out.print(
+                    a,
+                    "{f}",
+                    .{std.json.fmt(plan, .{ .emit_null_optional_fields = false })},
+                );
             }
             try out.appendSlice(a, "]}");
         }
@@ -1469,7 +1472,7 @@ const builders = struct {
             .depth = 0,
             .task = "Private queued instructions",
         });
-        try fx.add_worker_session("yw_1", "", "Survey the harness", "", "2026-11-02T10:00:00.000Z", &.{
+        try fx.add_worker_session("yw_1", "", "Survey the harness", "", AT_NOV_02, &.{
             "user",  "Survey the harness of agent",
             "agent", "Found 22 features so far",
         });
@@ -1568,7 +1571,8 @@ const builders = struct {
             .state = "queued",
             .agent = "worker",
             .held_by = "session",
-            .held_reason = "at most 2 workers of this session run at once, and the 4 extra slots for priority work are taken too",
+            .held_reason = "at most 2 workers of this session run at once, and the 4 extra " ++
+                "slots for priority work are taken too",
             .parent_id = "sup:main",
         });
         try fx.add_worker_display("yw_s", "", "Held by the session", "");
@@ -1594,10 +1598,10 @@ const builders = struct {
             .role = "worker",
             .parent_id = "sup:icons",
         });
-        try fx.add_worker_session("icon-supervisor", "", "Role supervisor", "", "2026-11-04T10:00:00.000Z", &.{
+        try fx.add_worker_session("icon-supervisor", "", "Role supervisor", "", AT_NOV_04, &.{
             "user", "Compare role icons",
         });
-        try fx.add_worker_session("icon-worker", "", "Role worker", "", "2026-11-04T10:00:00.000Z", &.{
+        try fx.add_worker_session("icon-worker", "", "Role worker", "", AT_NOV_04, &.{
             "user", "Compare role icons",
         });
     }
@@ -1608,7 +1612,7 @@ const builders = struct {
             .title = "Port the parser",
             .state = "open",
             .steps = &.{
-                .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main", .brief = "The grammar lives in parse.odin" },
+                .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
                 .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = "yw_7" },
             },
         });
@@ -1618,12 +1622,11 @@ const builders = struct {
         try fx.add_plan(.{
             .id = 1,
             .title = "Port the parser",
-            .summary = "Two workers split it",
             .state = "open",
             .steps = &.{
-                .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main", .brief = "The grammar lives in parse.odin" },
+                .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
                 .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = "yw_7" },
-                .{ .step = 3, .title = "Wire it in", .state = "todo", .needs = &.{2}, .uses = &.{1} },
+                .{ .step = 3, .title = "Wire it in", .state = "todo" },
             },
         });
         try fx.add_plan(.{
@@ -1640,7 +1643,13 @@ const builders = struct {
         const launch = try fx.join(&.{ fx.base, "launch" });
         const wt3 = try fx.join(&.{ fx.base, "launch-yr3" });
         try fx.session("lll", "2026-01-01T10:00:00.000Z", &.{ "user", "split the cleanup" });
-        try fx.write("state.json", try fx.arena.print("{{\"version\":1,\"projects\":[{f}]}}\n", .{std.json.fmt(launch, .{})}));
+        try fx.write(
+            "state.json",
+            try fx.arena.print(
+                "{{\"version\":1,\"projects\":[{f}]}}\n",
+                .{std.json.fmt(launch, .{})},
+            ),
+        );
         const modal = std.mem.eql(u8, script, "modal_covers");
         try fx.add_worker("lll", .{
             .session = "yr_3",
@@ -1672,7 +1681,8 @@ const builders = struct {
             .phase = "cleanup_waiting",
             .needs_you = true,
             .held_by = "user",
-            .held_reason = "- /nowhere/yr-1 (branch b1) has uncommitted changes\n- and a second line of why",
+            .held_reason = "- /nowhere/yr-1 (branch b1) has uncommitted changes\n- and a " ++
+                "second line of why",
             .parent_id = "sup:lll",
             .base = "main",
         });
@@ -1745,7 +1755,6 @@ const builders = struct {
             .name = if (is_followup) "card-diff-finite" else "",
             .agent = "worker",
             .role = if (is_role) "supervisor" else "worker",
-            .specialty = if (is_role) "review" else "",
             .phase = "cleanup_waiting",
             .plan = 1,
             .step = if (is_followup) 3 else null,
@@ -1794,7 +1803,8 @@ const builders = struct {
             try fx.add_worker_display("waiting", "card-diff-finite", "worker: Waiting fixture", "");
             try fx.add_worker_display("running", "", "worker: Running fixture", "");
             try fx.add_worker_display("failed", "", "Preserve saved entries", "Keep entries safe.");
-            try fx.add_worker_display("legacy-own", "automatic-lesson-retrieval", "worker: Waiting fixture", "");
+            try fx.add_worker_display("legacy-own", "automatic-lesson-retrieval", "worker: " ++
+                "Waiting fixture", "");
         } else {
             try fx.add_worker("waiting_root", .{
                 .session = "failed",
@@ -1999,11 +2009,11 @@ const builders = struct {
             .worktree = wt,
             .base = "main",
         });
-        try fx.add_worker_session("yw_1", "", "Survey the harness", "", "2026-11-02T10:00:00.000Z", &.{
+        try fx.add_worker_session("yw_1", "", "Survey the harness", "", AT_NOV_02, &.{
             "user",  "Survey the harness of agent",
             "agent", "Found 22 features so far",
         });
-        try fx.add_worker_session("yw_3", "", "Child of the survey", "", "2026-11-02T10:00:00.000Z", &.{
+        try fx.add_worker_session("yw_3", "", "Child of the survey", "", AT_NOV_02, &.{
             "user",  "Survey the harness of agent",
             "agent", "Found 22 features so far",
         });
@@ -2014,8 +2024,12 @@ const builders = struct {
             "@@ -1 +1,2 @@\n" ++
             " base\n" ++
             "+worker edit\n";
-        try fx.add_worker_diff(.{ .worker = "yw_1", .diff = patch, .worktree = wt, .base = "main" });
-        try fx.add_worker_diff(.{ .worker = "yw_3", .diff = patch, .worktree = wt, .base = "main", .shared = true });
+        try fx.add_worker_diff(
+            .{ .worker = "yw_1", .diff = patch, .worktree = wt, .base = "main" },
+        );
+        try fx.add_worker_diff(
+            .{ .worker = "yw_3", .diff = patch, .worktree = wt, .base = "main", .shared = true },
+        );
     }
 
     fn workers_cleanup_pending(fx: *Fixture, _: []const u8) Error!void {
@@ -2067,7 +2081,6 @@ const builders = struct {
             .agent = "worker",
             .model = "claude-subscription/claude-sonnet-4-6:high",
             .usage = .{ .input = 12345, .output = 1100, .cache_read = 63655, .cost = 0.42 },
-            .ctx_tokens = 76000,
             .plan = 1,
             .step = 2,
             .diff_add = if (is_repo_counts) 2 else 0,
@@ -2077,7 +2090,8 @@ const builders = struct {
             .worktree = if (is_repo_counts) try fx.join(&.{ fx.base, "launch" }) else "",
             .base = if (is_repo_counts) "main" else "",
             .parent_id = "sup:ppp",
-            .task = if (is_human) "Protect saved entries during storage changes." else "Count the stats",
+            .task = if (is_human) "Protect saved entries during storage " ++
+                "changes." else "Count the stats",
         });
         try fx.add_worker("ppp", .{
             .session = "yw_t",
@@ -2086,7 +2100,6 @@ const builders = struct {
             .agent = if (is_human) "supervisor" else "reviewer",
             .model = "claude-subscription/claude-haiku-4-5",
             .usage = .{ .input = 50000, .output = 3000, .cost = 1.23 },
-            .ctx_tokens = 20000,
             .parent_id = "sup:ppp",
             .task = "Tally the rest",
         });
@@ -2108,20 +2121,21 @@ const builders = struct {
             try fx.write("launch/new.txt", "one\ntwo\n");
         }
         if (is_human) {
-            try fx.add_worker_session("yw_s", "entry-store-slug", "Keep entry storage reliable", "Preserve saved entries when storage changes.", "2026-11-04T10:00:00.000Z", &.{
+            try fx.add_worker_session("yw_s", "entry-store-slug", "Keep entry storage " ++
+                "reliable", "Preserve saved entries when storage changes.", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
             });
-            try fx.add_worker_session("yw_t", "legacy-review-slug", "", "", "2026-11-04T10:00:00.000Z", &.{
+            try fx.add_worker_session("yw_t", "legacy-review-slug", "", "", AT_NOV_04, &.{
                 "user",  "Tally the rest",
                 "agent", "Tallying now",
             });
         } else {
-            try fx.add_worker_session("yw_s", "", "worker: Count", "", "2026-11-04T10:00:00.000Z", &.{
+            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
             });
-            try fx.add_worker_session("yw_t", "", "reviewer: Tally", "", "2026-11-04T10:00:00.000Z", &.{
+            try fx.add_worker_session("yw_t", "", "reviewer: Tally", "", AT_NOV_04, &.{
                 "user",  "Tally the rest",
                 "agent", "Tallying now",
             });
@@ -2145,7 +2159,9 @@ const builders = struct {
         if (is_footer) {
             try fx.write(
                 "state.json",
-                "{\"version\":1,\"settings\":{\"status_seeded\":true,\"status_format\":\"CUSTOM-STATUS-IS-LONG-ENOUGH-TO-FILL-THE-NARROW-FOOTER {fill} STATUS-TAIL\"}}\n",
+                "{\"version\":1,\"settings\":{\"status_seeded\":true,\"status_format\":" ++
+                    "\"CUSTOM-STATUS-IS-LONG-ENOUGH-TO-FILL-THE-NARROW-FOOTER " ++
+                    "{fill} STATUS-TAIL\"}}\n",
             );
         }
         const plan_id: ?i64 = if (is_assigned or is_own or is_task_page)
@@ -2162,7 +2178,6 @@ const builders = struct {
             .role = "worker",
             .model = "claude-subscription/claude-sonnet-4-6:high",
             .usage = .{ .input = 12345, .output = 1100, .cache_read = 63655, .cost = 0.42 },
-            .ctx_tokens = 76000,
             .plan = plan_id,
             .step = step_n,
             .diff_add = if (is_detail) 4 else 0,
@@ -2179,21 +2194,33 @@ const builders = struct {
             .role = "reviewer",
             .model = "claude-subscription/claude-haiku-4-5",
             .usage = .{ .input = 50000, .output = 3000, .cost = 1.23 },
-            .ctx_tokens = 20000,
             .parent_id = "sup:ppp",
             .task = "Tally the rest",
         });
         if (is_microui) {
-            try fx.add_worker_session("yw_s", "", "worker: Count", "", "2026-11-04T10:00:00.000Z", &.{
+            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
-                "agent", "[Covered link](https://example.invalid/microui-covered-link)\n\nThe link is an existing transcript control, not a pilot widget.",
+                "agent",
+                "[Covered link](https://example.invalid/microui-covered-link)\n\n" ++
+                    "The link is an existing transcript control, not a pilot widget.",
             });
         } else if (is_popup) {
-            try fx.add_worker_session("yw_s", "", "worker: Count", "", "2026-11-04T10:00:00.000Z", &.{
+            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
-                "agent", "Chat behind popup row 0\n\nChat behind popup row 1\n\nChat behind popup row 2\n\nChat behind popup row 3\n\nChat behind popup row 4\n\nChat behind popup row 5\n\nChat behind popup row 6\n\nChat behind popup row 7\n\nChat behind popup row 8\n\nChat behind popup row 9\n\nChat behind popup row 10\n\nChat behind popup row 11\n\nChat behind popup row 12\n\nChat behind popup row 13\n\nChat behind popup row 14\n\nChat behind popup row 15\n\nChat behind popup row 16\n\nChat behind popup row 17\n\nChat behind popup row 18\n\nChat behind popup row 19",
+                "agent",
+                "Chat behind popup row 0\n\nChat behind popup row 1\n\nChat behind " ++
+                    "popup row 2\n\nChat behind popup row 3\n\nChat behind popup row " ++
+                    "4\n\nChat behind popup row 5\n\nChat behind popup row 6\n\nChat " ++
+                    "behind popup row 7\n\nChat behind popup row 8\n\nChat behind " ++
+                    "popup row 9\n\nChat behind popup row 10\n\nChat behind " ++
+                    "popup row 11\n\nChat behind popup row 12\n\nChat " ++
+                    "behind popup row 13\n\nChat behind popup row " ++
+                    "14\n\nChat behind popup row 15\n\nChat behind " ++
+                    "popup row 16\n\nChat behind popup row " ++
+                    "17\n\nChat behind popup row 18\n\nChat " ++
+                    "behind popup row 19",
             });
         } else if (is_detail) {
             const p_write =
@@ -2231,12 +2258,12 @@ const builders = struct {
                 },
             );
         } else {
-            try fx.add_worker_session("yw_s", "", "worker: Count", "", "2026-11-04T10:00:00.000Z", &.{
+            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
             });
         }
-        try fx.add_worker_session("yw_t", "", "reviewer: Tally", "", "2026-11-04T10:00:00.000Z", &.{
+        try fx.add_worker_session("yw_t", "", "reviewer: Tally", "", AT_NOV_04, &.{
             "user",  "Tally the rest",
             "agent", "Tallying now",
         });
@@ -2245,47 +2272,65 @@ const builders = struct {
             try fx.add_plan(.{
                 .id = 1,
                 .title = "Scoped parent delivery",
-                .summary = "Shared parent scope",
-                .session = "ppp",
                 .state = "open",
                 .steps = &.{
-                    .{ .step = 2, .title = "Repair saved entries", .summary = "Preserve existing entries", .state = "active", .worker = "yw_s", .brief = "Check existing entries after repair" },
-                    .{ .step = 3, .title = "Private sibling task", .state = "todo", .worker = "yw_t", .brief = "Sibling details must stay scoped" },
+                    .{
+                        .step = 2,
+                        .title = "Repair saved entries",
+                        .state = "active",
+                        .worker = "yw_s",
+                    },
+                    .{
+                        .step = 3,
+                        .title = "Private sibling task",
+                        .state = "todo",
+                        .worker = "yw_t",
+                    },
                 },
             });
             return;
         }
-        const long_brief = "This is a deliberately long worker brief. It must wrap below the title rather than overlap the next step, and every sentence should remain reachable by scrolling. Ownership and state stay beside the title while the complete brief stays underneath.";
         const p1_steps_basic = [_]HostPlanStep{
-            .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main", .brief = "The grammar lives in parse.odin" },
-            .{ .step = 2, .title = "Write the new lexer", .state = if (is_truthful) "done" else "active", .worker = "yw_s", .brief = if (is_truthful) "Implementation ended; supervisor review is still pending." else "Worker is implementing it" },
+            .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
+            .{
+                .step = 2,
+                .title = "Write the new lexer",
+                .state = if (is_truthful) "done" else "active",
+                .worker = "yw_s",
+            },
             .{ .step = 3, .title = "Wire it in", .state = "todo" },
         };
         const p1_steps_popup = [_]HostPlanStep{
-            .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main", .brief = "The grammar lives in parse.odin" },
-            .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = if (is_task_page) null else "yw_s", .brief = long_brief },
+            .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
+            .{
+                .step = 2,
+                .title = "Write the new lexer",
+                .state = "active",
+                .worker = if (is_task_page) null else "yw_s",
+            },
             .{ .step = 3, .title = "Wire it in", .state = "todo" },
-            .{ .step = 4, .title = "Review popup coverage over the transcript", .state = "todo", .brief = "Chat should never paint over this card." },
-            .{ .step = 5, .title = "Check scroll handling", .state = "todo", .brief = "The timeline underneath must not scroll." },
-            .{ .step = 6, .title = "Check a smaller window", .state = "todo", .brief = "The card stays above the footer and inside the window." },
-            .{ .step = 7, .title = "Final verification", .state = "todo", .brief = "Last brief remains reachable." },
+            .{ .step = 4, .title = "Review popup coverage over the transcript", .state = "todo" },
+            .{ .step = 5, .title = "Check scroll handling", .state = "todo" },
+            .{ .step = 6, .title = "Check a smaller window", .state = "todo" },
+            .{ .step = 7, .title = "Final verification", .state = "todo" },
         };
         if (is_history) {
             try fx.add_plan(.{
                 .id = 4,
                 .title = "Current worker plan",
-                .summary = "Current content unchanged by browsing",
-                .session = "yw_s",
                 .state = "open",
                 .steps = &.{
-                    .{ .step = 1, .title = "Active current work", .state = "active", .worker = "yw_s" },
+                    .{
+                        .step = 1,
+                        .title = "Active current work",
+                        .state = "active",
+                        .worker = "yw_s",
+                    },
                 },
             });
             try fx.add_plan(.{
                 .id = 3,
                 .title = "Completed prior plan",
-                .summary = "Done content for the same real run",
-                .session = "yw_s",
                 .state = "done",
                 .steps = &.{
                     .{ .step = 1, .title = "Completed historical work", .state = "done" },
@@ -2296,38 +2341,32 @@ const builders = struct {
             try fx.add_plan(.{
                 .id = 3,
                 .title = "Scoped worker detail",
-                .summary = "Worker detail is independent of the assigned parent step.",
-                .session = "yw_s",
                 .state = "open",
                 .steps = &.{
-                    .{ .step = 1, .title = "Implemented scope", .state = "done", .worker = "yw_s", .brief = "Implementation is complete." },
-                    .{ .step = 2, .title = "Deferred scope", .state = "skipped", .worker = "yw_s", .brief = "Explicitly skipped, not delivered." },
-                    .{ .step = 3, .title = "Blocked scope", .state = "blocked", .worker = "reviewer", .brief = "Waiting for reviewer input." },
-                    .{ .step = 4, .title = "Remaining scope", .state = "todo", .brief = "Supervisor must assign the remaining work." },
+                    .{ .step = 1, .title = "Implemented scope", .state = "done", .worker = "yw_s" },
+                    .{ .step = 2, .title = "Deferred scope", .state = "skipped", .worker = "yw_s" },
+                    .{
+                        .step = 3,
+                        .title = "Blocked scope",
+                        .state = "blocked",
+                        .worker = "reviewer",
+                    },
+                    .{ .step = 4, .title = "Remaining scope", .state = "todo" },
                 },
             });
         }
         try fx.add_plan(.{
             .id = 2,
             .title = "Current plan B",
-            .summary = "Newer current plan",
-            .session = if (is_history) "yw_t" else "",
             .state = "open",
             .steps = &.{
-                .{ .step = 1, .title = "Other current work", .state = "active", .worker = "other", .brief = "Not the worker plan" },
+                .{ .step = 1, .title = "Other current work", .state = "active", .worker = "other" },
                 .{ .step = 2, .title = "Other todo", .state = "todo" },
             },
         });
         try fx.add_plan(.{
             .id = 1,
             .title = "Worker plan A",
-            .summary = if (is_microui)
-                "Planner cover diagnostic over an existing Markdown link."
-            else if (is_popup)
-                "The popup describes the whole plan before showing its steps."
-            else
-                "Worker-owned plan",
-            .session = if (is_task_page) "" else "yw_s",
             .state = if (is_history) "dropped" else "open",
             .steps = if (is_popup) &p1_steps_popup else &p1_steps_basic,
         });

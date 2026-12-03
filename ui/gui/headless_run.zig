@@ -963,14 +963,19 @@ const Runner = struct {
     fn load_host_state(runner: *Runner, fixture_path: []const u8) !void {
         const io = runner.io;
         const parent = std.fs.path.dirname(fixture_path) orelse ".";
-        const dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err|
-            return runner.fail(try runner.scratch().print("host.json dir {s}: {t}", .{ parent, err }));
+        const dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err| {
+            const message = try runner.scratch().print("host.json dir {s}: {t}", .{ parent, err });
+            return runner.fail(message);
+        };
         defer dir.close(io);
         const name = "host.json";
         const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err|
             switch (err) {
                 error.FileNotFound => return,
-                else => return runner.fail(try runner.scratch().print("host.json stat: {t}", .{err})),
+                else => {
+                    const message = try runner.scratch().print("host.json stat: {t}", .{err});
+                    return runner.fail(message);
+                },
             };
         if (stat.kind != .file or stat.size > gui.headless_fixture.HOST_BYTES_MAX) {
             return runner.fail("host.json: invalid or too large");
@@ -980,11 +985,11 @@ const Runner = struct {
         defer file.close(io);
         const bytes = try runner.gpa.alloc(u8, @intCast(stat.size));
         defer runner.gpa.free(bytes);
-        if ((file.readPositionalAll(io, bytes, 0) catch |err|
-            return runner.fail(try runner.scratch().print("host.json read: {t}", .{err}))) != bytes.len)
-        {
-            return runner.fail("host.json: short read");
-        }
+        const read = file.readPositionalAll(io, bytes, 0) catch |err| {
+            const message = try runner.scratch().print("host.json read: {t}", .{err});
+            return runner.fail(message);
+        };
+        if (read != bytes.len) return runner.fail("host.json: short read");
         runner.host_state = gui.headless_fixture.parse_host_state(runner.gpa, bytes) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -999,7 +1004,11 @@ const Runner = struct {
         return false;
     }
 
-    fn append_unique_id(gpa: Allocator, list: *std.ArrayList([]const u8), id: []const u8) Allocator.Error!void {
+    fn append_unique_id(
+        gpa: Allocator,
+        list: *std.ArrayList([]const u8),
+        id: []const u8,
+    ) Allocator.Error!void {
         if (string_listed(list.items, id)) return;
         const copy = try gpa.dupe(u8, id);
         errdefer gpa.free(copy);
@@ -1114,7 +1123,8 @@ const Runner = struct {
                 }
                 for (runner.worker_models.items) |ov| {
                     if (std.mem.eql(u8, ov.session, w.session)) {
-                        if (ov.thinking) |t| runner.app.workers.meta[@backingInt(worker)].thinking.set(t);
+                        const meta = &runner.app.workers.meta[@backingInt(worker)];
+                        if (ov.thinking) |t| meta.thinking.set(t);
                     }
                 }
             }
@@ -1262,7 +1272,9 @@ const Runner = struct {
         const state = if (runner.host_state) |*parsed| &parsed.value else {
             switch (req.action) {
                 .plan => app.cleanup.apply_plan(req.generation, &.{}, &.{}, "Unavailable"),
-                .keep, .retry, .discard => app.cleanup.apply_result(req.generation, &.{}, "Unavailable"),
+                .keep, .retry, .discard => {
+                    app.cleanup.apply_result(req.generation, &.{}, "Unavailable");
+                },
             }
             return;
         };
@@ -2269,7 +2281,9 @@ const Runner = struct {
                 const session = runner.scripted_find(app.session_id(index)) orelse return;
                 try runner.open_session(session, .existing);
                 if (pending) |pending_run| {
-                    if (app.workers.find(pending_run.get())) |worker| app.open_worker(@backingInt(worker));
+                    if (app.workers.find(pending_run.get())) |worker| app.open_worker(
+                        @backingInt(worker),
+                    );
                 }
             },
             .create, .start_chat => try runner.new_session(),

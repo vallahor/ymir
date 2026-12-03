@@ -668,17 +668,12 @@ pub fn worker_model_label(snapshot: Snapshot, buffer: *[MODEL_LABEL_BYTES_MAX]u8
     return std.mem.print(buffer, "{s} · {s}", .{ model, thinking }) catch model;
 }
 
-/// Strip the provider prefix and legacy `:level` suffix from "provider/model-id[:level]".
-/// reference: src/agent/worker_stats.odin:39 (model_base)
+/// Strip the provider prefix from "provider/model-id" for compact display.
 pub fn short_model_name(model: []const u8) []const u8 {
-    var rest = model;
-    if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
-        if (slash + 1 < rest.len) rest = rest[slash + 1 ..];
+    if (std.mem.indexOfScalar(u8, model, '/')) |slash| {
+        if (slash + 1 < model.len) return model[slash + 1 ..];
     }
-    if (std.mem.indexOfScalar(u8, rest, ':')) |colon| {
-        if (colon > 0) rest = rest[0..colon];
-    }
-    return rest;
+    return model;
 }
 
 /// Build the sidebar hover card stats line: "model · cost · ctx 38% · 12k in / 1.1k out".
@@ -774,12 +769,6 @@ const BUILTIN_WINDOWS = [_]ModelEntry{
     .{ .provider = "anthropic", .id = "claude-sonnet-5-5", .ctx_window = 200_000 },
     .{ .provider = "anthropic", .id = "claude-haiku-5-5", .ctx_window = 200_000 },
     .{ .provider = "anthropic", .id = "claude-fable-5-1", .ctx_window = 200_000 },
-    .{ .provider = "anthropic", .id = "claude-sonnet-4-6", .ctx_window = 1_000_000 },
-    .{ .provider = "anthropic", .id = "claude-haiku-4-5", .ctx_window = 200_000 },
-    .{ .provider = "anthropic", .id = "claude-opus-4-6", .ctx_window = 1_000_000 },
-    .{ .provider = "claude-subscription", .id = "claude-sonnet-4-6", .ctx_window = 1_000_000 },
-    .{ .provider = "claude-subscription", .id = "claude-haiku-4-5", .ctx_window = 200_000 },
-    .{ .provider = "claude-subscription", .id = "claude-opus-4-6", .ctx_window = 1_000_000 },
     .{ .provider = "openai-codex", .id = "gpt-6-luna", .ctx_window = 272_000 },
     .{ .provider = "openai-codex", .id = "gpt-6.1-sol", .ctx_window = 272_000 },
     .{ .provider = "openai-codex", .id = "gpt-6.1-terra", .ctx_window = 272_000 },
@@ -802,8 +791,7 @@ pub fn find_model_window(models: []const ModelEntry, provider: []const u8, id: [
 pub fn model_window(catalogs: []const []const ModelEntry, model: []const u8) i64 {
     const slash = std.mem.indexOfScalar(u8, model, '/') orelse return 0;
     const provider = model[0..slash];
-    const raw_id = model[slash + 1 ..];
-    const id = if (std.mem.indexOfScalar(u8, raw_id, ':')) |colon| raw_id[0..colon] else raw_id;
+    const id = model[slash + 1 ..];
     if (provider.len == 0 or id.len == 0) return 0;
     for (catalogs) |catalog| {
         const n = find_model_window(catalog, provider, id);
@@ -1054,25 +1042,4 @@ test "worker status tip: context, tokens, then the cost's total and its split" {
     // No split saved (older answers): the total only.
     snapshot.output_usd = 0;
     try testing.expect(std.mem.find(u8, worker_status_tip(snapshot, &buf), "input $") == null);
-}
-
-// reference: src/agent/worker_stats.odin:39 (short_model_name),
-// src/gui/app_workers.odin:283 (model_window)
-test "worker_activity: short_model_name and model_window strip suffix and resolve claude" {
-    try testing.expectEqualStrings(
-        "claude-sonnet-4-6",
-        short_model_name("claude-subscription/claude-sonnet-4-6:high"),
-    );
-    try testing.expectEqual(
-        @as(i64, 1_000_000),
-        model_window(&.{}, "claude-subscription/claude-sonnet-4-6:high"),
-    );
-    try testing.expectEqual(
-        @as(i64, 200_000),
-        model_window(&.{}, "claude-subscription/claude-haiku-4-5"),
-    );
-    try testing.expectEqual(
-        @as(i64, 1_000_000),
-        model_window(&.{}, "anthropic/claude-opus-4-6:medium"),
-    );
 }

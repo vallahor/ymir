@@ -2,9 +2,7 @@
 size 1400 900
 wait "worker: Waiting" 8000
 expect "<Diamond>"
-# Zig differs from the reference (app_worker_metadata.odin:13): plain workers show no role icon
-# (user decision 2026-12-02, ui/app/worker_activity.zig:512).
-expect-not "<Square>"
+expect "<Square>"
 expect "Waiting"
 expect "Running"
 expect "=Done"
@@ -20,7 +18,7 @@ expect "=Done"
 expect-not "<Clock>"
 expect-not "<Broom>"
 expect "<Diamond>"
-expect-not "<Square>"
+expect "<Square>"
 expect "Waiting"
 expect "Running"
 rclick "worker: Waiting"
@@ -30,6 +28,6 @@ expect-clip "=waiting"
 key esc
 drag 480 300 212 300
 expect "<Diamond>"
-expect-not "<Square>"
+expect "<Square>"
 expect "Waiting"
 quit

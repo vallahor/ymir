@@ -170,7 +170,7 @@ test "headless fixture: host.json decodes workers, plans, sessions, diffs, clean
         \\    "session": "yw_1",
         \\    "title": "lexer",
         \\    "settings": [{"key": "x-ymir/state", "value": {"display_title": "Write the lexer"}}],
-        \\    "lines": ["{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":1,\"session\":\"yw_1\",\"type\":\"item.completed\",\"data\":{\"id\":\"i1\",\"kind\":\"assistant_message\",\"text\":\"ok\"}}}"]
+        \\    "lines": ["{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{}}"]
         \\  }],
         \\  "worker_diffs": [{
         \\    "worker": "yw_1",

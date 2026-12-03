@@ -133,12 +133,6 @@ pub const Tool = struct {
     failed: bool = false,
     /// An update's `x-ymir/lua_display` (a script's display) as JSON text.
     lua_display: Span = .empty,
-    /// Delegate worker fields from `result.details` when `details.kind == "delegate"`.
-    delegate_run: Span = .empty,
-    delegate_agent: Span = .empty,
-    delegate_task: Span = .empty,
-    delegate_status: Span = .empty,
-    delegate_preview: Span = .empty,
 };
 
 pub const Response = struct {
@@ -581,15 +575,6 @@ const Decoder = struct {
                 result.text = try decoder.content_text(item.get("content"), .text);
                 if (object_of(item.get("details"))) |details| {
                     result.patch = try decoder.add(string_of(details.get("patch")));
-                    if (std.mem.eql(u8, string_of(details.get("kind")), "delegate")) {
-                        result.delegate_run = try decoder.add(string_of(details.get("runId")));
-                        result.delegate_agent = try decoder.add(string_of(details.get("agent")));
-                        result.delegate_task = try decoder.add(string_of(details.get("task")));
-                        result.delegate_status = try decoder.add(string_of(details.get("status")));
-                        result.delegate_preview = try decoder.add(
-                            string_of(details.get("preview")),
-                        );
-                    }
                 }
             } else {
                 result.text = .empty;
@@ -783,41 +768,6 @@ pub const Translator = struct {
             .tool_end => |tool| {
                 const status = if (tool.failed) "failed" else "completed";
                 try translator.tool_item(line, tool, .@"item.completed", status);
-                if (tool.delegate_run.len > 0) {
-                    const raw_st = list.text(tool.delegate_status);
-                    const state: []const u8 = if (std.mem.eql(u8, raw_st, "completed"))
-                        "done"
-                    else if (std.mem.eql(u8, raw_st, "failed"))
-                        "failed"
-                    else if (std.mem.eql(u8, raw_st, "cancelled"))
-                        "cancelled"
-                    else if (raw_st.len > 0)
-                        raw_st
-                    else
-                        "running";
-                    try line.begin(.@"worker.updated", null);
-                    try w.print("{{\"session\":{f},\"state\":{f}", .{
-                        std.json.fmt(list.text(tool.delegate_run), .{}),
-                        std.json.fmt(state, .{}),
-                    });
-                    if (tool.delegate_agent.len > 0) {
-                        try w.print(",\"agent\":{f}", .{
-                            std.json.fmt(list.text(tool.delegate_agent), .{}),
-                        });
-                    }
-                    if (tool.delegate_task.len > 0) {
-                        try w.print(",\"task\":{f}", .{
-                            std.json.fmt(list.text(tool.delegate_task), .{}),
-                        });
-                    }
-                    if (tool.delegate_preview.len > 0) {
-                        try w.print(",\"result\":{f}", .{
-                            std.json.fmt(list.text(tool.delegate_preview), .{}),
-                        });
-                    }
-                    try w.writeByte('}');
-                    try line.end();
-                }
             },
             .response => |response| {
                 if (response.success) return;
@@ -1141,7 +1091,6 @@ const WireEvent = enum {
     @"request.opened",
     @"request.resolved",
     @"status.updated",
-    @"worker.updated",
 };
 
 /// One notification line in the making.
@@ -1387,49 +1336,4 @@ test "headless agent: an unknown type, role or method is an error at the edge" {
         \\{"type":"message_end","message":{"role":"assistant","content":[{"type":"audio"}]}}
     ));
     try std.testing.expectEqual(0, list.len());
-}
-
-// no reference test: Zig headless_agent translates delegate tool_execution_end to worker.updated.
-test "headless agent: delegate tool_execution_end emits wire worker.updated" {
-    const gpa = std.testing.allocator;
-    var list: EventList = .empty;
-    defer list.deinit(gpa);
-    _ = try decode_line(
-        &list,
-        gpa,
-        "{\"type\":\"tool_execution_start\",\"toolCallId\":\"d1\"," ++
-            "\"toolName\":\"acp_delegate\",\"args\":{\"agent\":\"reviewer\",\"task\":\"Review\"}}",
-    );
-    _ = try decode_line(
-        &list,
-        gpa,
-        "{\"type\":\"tool_execution_end\",\"toolCallId\":\"d1\",\"toolName\":\"acp_delegate\"," ++
-            "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"started\"}]," ++
-            "\"details\":{\"kind\":\"delegate\",\"runId\":\"del_1\",\"agent\":\"reviewer\"," ++
-            "\"task\":\"Review\",\"status\":\"running\"}},\"isError\":false}",
-    );
-    _ = try decode_line(
-        &list,
-        gpa,
-        "{\"type\":\"tool_execution_end\",\"toolCallId\":\"w1\"," ++
-            "\"toolName\":\"acp_delegate_wait\"," ++
-            "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]," ++
-            "\"details\":{\"kind\":\"delegate\",\"runId\":\"del_1\",\"agent\":\"reviewer\"," ++
-            "\"task\":\"Review\",\"status\":\"completed\",\"preview\":\"All 12 pass\"}}," ++
-            "\"isError\":false}",
-    );
-    var translator: Translator = .{};
-    defer translator.deinit(gpa);
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    for (0..list.len()) |index| {
-        try translator.translate(gpa, &list, @intCast(index), "s_1", &out.writer);
-    }
-    const text_out = out.written();
-    const want_run = "\"session\":\"del_1\",\"state\":\"running\",\"agent\":\"reviewer\"";
-    const want_done = "\"session\":\"del_1\",\"state\":\"done\",\"agent\":\"reviewer\"," ++
-        "\"task\":\"Review\",\"result\":\"All 12 pass\"";
-    try std.testing.expect(std.mem.find(u8, text_out, "\"type\":\"worker.updated\"") != null);
-    try std.testing.expect(std.mem.find(u8, text_out, want_run) != null);
-    try std.testing.expect(std.mem.find(u8, text_out, want_done) != null);
 }

@@ -1200,9 +1200,6 @@ pub fn main_strip(
         .underlined = underlined,
     });
     if (main == .select and active != null) {
-        const widx = app.workers.index_at(active.?);
-        app.workers.plan_popups[widx] = false;
-        app.worker_plan_popup_open = false;
         app.activate_worker_tab(null);
         ctx.refresh(@src());
     }
@@ -2839,11 +2836,7 @@ fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!boo
     const repo = !view.no_git;
     const pick = view.pick;
     if (repo) {
-        const changes_label: []const u8 = if (view.worker.active)
-            (if (view.worker.shared) "Shared worktree changes" else "Worktree changes")
-        else
-            "Changes";
-        items[count] = .{ .label = changes_label, .tag = "source_changes", .kind = .{
+        items[count] = .{ .label = "Changes", .tag = "source_changes", .kind = .{
             .radio = pick == .changes,
         } };
         entries[count] = .{ .pick = .changes };

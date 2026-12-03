@@ -924,7 +924,6 @@ pub fn worker_plan_popup(
         .tag = "worker_plan_close",
         .size = .compact,
         .accessible_label = "Close",
-        .tooltip_text = "Close (Esc)",
     })) {
         outcome.closed = true;
         outcome.redo_frame = true;

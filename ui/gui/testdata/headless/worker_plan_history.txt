@@ -3,11 +3,8 @@
 size 1400 900
 density 1
 wait "Supervise the stats" 5000
-# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
-# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
-# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
-wait "=worker: Count" 5000
-click "=worker: Count"
+wait "=worker: Count" #2 5000
+click "=worker: Count" #2
 wait "planner" 8000
 click "planner"
 wait "P4 ·"
@@ -29,10 +26,9 @@ expect-not "Current plan B"
 wheel "Worker plan A" -18
 wait 300
 expect "- Final verification"
-# Zig breadcrumb uses one <Chevron_Right> separator (title_strip.zig:295) before the popup's next arrow.
-click "<Chevron_Right>" #2
+click "<Chevron_Right>"
 wait "P3 ·"
-click "<Chevron_Right>" #2
+click "<Chevron_Right>"
 wait "P4 ·"
 expect "- Active current work"
 # Left / Right do the same from the keyboard.
@@ -52,6 +48,6 @@ expect-not "P3 ·"
 # Reopening retains the user's local historical selection too.
 click "planner"
 wait "P3 ·"
-click "<Chevron_Right>" #2
+click "<Chevron_Right>"
 wait "P4 ·"
 key Escape
