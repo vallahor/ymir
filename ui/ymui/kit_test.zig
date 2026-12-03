@@ -18,6 +18,7 @@ const IconTile = components.IconTile;
 const IconAction = components.IconAction;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
+const TextLine = components.TextLine;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -145,6 +146,36 @@ test "kit: TextLink pads xs in pixels and none in cells, raised and strong under
     _ = try cells.settle(cells_ctx, root);
     const cell_label = try text_box(&cells, "\"Show more\"");
     try expect_equal(cell_label.width, try width_of(cells_ctx, "link"));
+}
+
+const TextLineView = struct {
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+        return div().flex_col().w(.{ .fixed = 200 }).tag("col")
+            .child(TextLine.new(elements.text("Ask first"), 30).tag("line"))
+            .child(TextLine.new(elements.text("Plan"), 20).w(.{ .fixed = 40 }).tag("narrow"));
+    }
+};
+
+// no reference test: git grep a0301b53d -- src/ has no element TextLine; the access menu rows
+// of src/gui/app_header.odin center a name and its note in lines of a fixed height.
+test "kit: TextLine fills its parent's width and centers its text in its height" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TextLineView = .{};
+    const root: elements.Root(TextLineView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const line = try box_of(ctx, "line");
+    try expect_equal(@as(f32, 200), line.width);
+    try expect_equal(@as(f32, 30), line.height);
+    const label = try text_box(&t, "\"Ask first\"");
+    try std.testing.expectApproxEqAbs(line.y + (line.height - label.height) / 2, label.y, 1);
+    const narrow = try box_of(ctx, "narrow");
+    try expect_equal(@as(f32, 40), narrow.width);
+    try expect_equal(@as(f32, 20), narrow.height);
 }
 
 /// A row in begin/end code, as a screen draws it.

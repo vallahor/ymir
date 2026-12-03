@@ -30,6 +30,7 @@ const IconTile = components.IconTile;
 const IconAction = components.IconAction;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
+const TextLine = components.TextLine;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -194,7 +195,9 @@ fn section_kit(window: *Window) Element {
             .child(Label.small("FoldSummary:").text_color(.muted))
             .child(FoldSummary.new(.warning, 3))
             .child(Gap.w(16))
-            .child(TextLink.new(elements.text("Show 4 more")).tag("comp_kit_link")),
+            .child(TextLink.new(elements.text("Show 4 more")).tag("comp_kit_link"))
+            .child(Gap.w(16))
+            .child(TextLine.new(Label.small("TextLine: a centered line").text_color(.muted), 24)),
     );
 }
 
