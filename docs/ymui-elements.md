@@ -158,3 +158,30 @@ pub fn render(chat: *Chat, window: *elements.Window, cx: *Cx) elements.Element {
 Component widget slots live in a bounded per-frame store (`SLOTS_MAX = 512`) reset automatically
 on every `Window.reset()`. No frame allocates after `Context.create`; exceeding `SLOTS_MAX` marks
 the window with `error.ElementsFull` and returns `.none`.
+
+## Measurement
+
+`zig build bench_elements -Doptimize=ReleaseFast -- 8000 200` (`tools/elements_bench.zig`) draws one
+screen piece in both APIs: a column of 200 status-row "Skills (N)" chips, each a compact subtle
+button with a label, as `ui/app/status.zig` draws it. Both APIs name each chip by its label. The
+Context and the recorder run on a counting allocator; the counts start after 4 warm-up frames.
+Five rounds alternate the APIs; the table gives the fastest round of each (Apple M-series laptop,
+other processes running, so single rounds vary by up to 30 %).
+
+| Frame | ns/frame | Allocations per frame |
+|---|---|---|
+| begin/end API | 92 496 | 0 |
+| element API | 103 472 | 0 |
+| element API, build only (no lowering) | 19 167 | 0 |
+| empty frame (shared cost) | 15 667 | 0 |
+
+- No allocation on the steady path in either API.
+- The element API costs about 12 % more on this piece (about 55 ns per element). The build of the
+  tree costs about 3.5 µs (9 ns per element); the rest is the lowering.
+- The text children name their position in the column of their source location, not in a number
+  key: one hash input less per text. This took the gap from about 15 % to 12 %.
+- Goal 1 (equal or better frame time) is not met yet. A profile (`sample`) shows the extra time in
+  `open_div`, `box_options` and the node reads of `lower_tree`; the next step is a smaller `Node`
+  and options built in place.
+
+Raw output: `.ymir/local/runs/yw_f0ead4c4d6b7f4c5/elements_bench.txt`.

@@ -16,6 +16,8 @@ const badges = @import("badge.zig");
 const progress = @import("progress.zig");
 const chart = @import("chart.zig");
 const plot = @import("plot.zig");
+const elements = @import("elements.zig");
+const ElementsChat = @import("elements_chat.zig");
 
 const GalleryKit = @This();
 const Context = context.Context;
@@ -47,6 +49,8 @@ pub const Page = enum(u8) {
     dates,
     fields,
     components,
+    /// The Chat view of the element API (`elements.zig`).
+    elements,
 };
 
 page: Page = .none,
@@ -198,6 +202,7 @@ arrangement_page: @import("Wave7Arrangement.zig") = .{},
 dates_page: @import("Wave7Dates.zig") = .{},
 fields_page: @import("Wave7Fields.zig") = .{},
 components_page: @import("ComponentsPage.zig") = .{},
+elements_chat: ElementsChat = .sample(3),
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
@@ -256,6 +261,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .dates => try kit.dates_page.draw(ctx),
         .fields => try kit.fields_page.draw(ctx),
         .components => try kit.components_page.draw(ctx),
+        .elements => try elements.mount(ctx, ElementsChat, &kit.elements_chat, ElementsChat.render),
     }
     component.column_end(ctx);
 }
