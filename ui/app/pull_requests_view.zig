@@ -377,8 +377,9 @@ fn detail_draw(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!Action 
 }
 
 fn detail_sections(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .xs });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs));
+    defer row.end(ctx);
     var timeline_bytes: [32]u8 = undefined;
     var files_bytes: [32]u8 = undefined;
     const names: [3][]const u8 = .{
