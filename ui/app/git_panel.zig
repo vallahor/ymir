@@ -1271,7 +1271,7 @@ pub const Panel = struct {
             if (try ymui.buttons.button(ctx, @src(), f.path, .{
                 .key = .{ .number = key_num },
                 .tag = if (staged_half) "git_staged_file" else "git_working_file",
-                .icon = if (opened) .chevron_down else .chevron_right,
+                .icon = ymui.components.Chevron.icon_of(opened),
                 .variant = .subtle,
                 .size = .compact,
                 .on = opened,

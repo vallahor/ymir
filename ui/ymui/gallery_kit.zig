@@ -17,6 +17,7 @@ const text_input = @import("text_input.zig");
 const metrics = @import("metrics.zig");
 const buttons = @import("buttons.zig");
 const badges = @import("badge.zig");
+const KeyHint = @import("kit/key_hint.zig");
 const progress = @import("progress.zig");
 const chart = @import("chart.zig");
 const plot = @import("plot.zig");
@@ -654,7 +655,7 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
             .tone = tone,
         });
     }
-    try badges.kbd(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
+    try KeyHint.put(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
     component.row_end(ctx);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     for (std.enums.values(metrics.ControlSize)) |size| {

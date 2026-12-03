@@ -377,7 +377,7 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
                 .tag = "files_folder",
                 .height = TREE_ROW_HEIGHT,
                 .selected = files.selected == id,
-                .icon = if (expanded) .chevron_down else .chevron_right,
+                .icon = ymui.components.Chevron.icon_of(expanded),
             })) files.activate(ctx, id),
             .file => {
                 if (try files.draw_path(ctx, node.file, name, "", files.selected == id, options)) {
