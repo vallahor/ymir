@@ -1101,65 +1101,33 @@ pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) 
         .overlay_border = true,
     });
     if (outline) try tab_opening(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.hover_top } });
-    ymui.box_end(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .height = .{ .fixed = sizes.hover_height },
-        .fill = if (!tab.active and hit.hovered) .hover else .none,
-        .radius = .inner,
-        .align_y = .center,
-    });
-    try space(ctx, @src(), sizes.tab_pad);
-    if (tab.role_icon) |role_icon| {
-        _ = try ymui.label(ctx, @src(), role_icon.glyph(), .{
-            .icon = role_icon,
-            .color = tab.icon_color,
-        });
-        try space(ctx, @src(), sizes.tab_gap);
-    }
-    if (tab.pinned) {
-        _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{
-            .icon = .oct_pin,
-            .color = .muted,
-        });
-        try space(ctx, @src(), sizes.tab_gap);
-    }
-    if (tab.icon != .none) {
-        _ = try ymui.label(ctx, @src(), tab.icon.glyph(), .{
-            .icon = tab.icon,
-            .icon_size = .small,
-            .color = if (tab.active) .text else .muted,
-            .wrap = .none,
-        });
-        try space(ctx, @src(), sizes.tab_gap);
-    }
-    _ = try ymui.label(ctx, @src(), tab.label, .{
-        .role = .small,
-        .color = if (tab.active) .text else .muted,
-        .wrap = .none,
-    });
-    var closed = false;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().h(.{ .fixed = sizes.hover_top }));
+    const ink: ColorToken = if (tab.active) .text else .muted;
     const close_tag = if (tab.worker) "worker_close" else tab.close_tag;
-    if (close_tag.len > 0) {
-        try space(ctx, @src(), sizes.tab_gap);
-        closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
-    }
-    try space(ctx, @src(), if (close_tag.len > 0) sizes.tab_pad / 2 else sizes.tab_pad);
-    ymui.row_end(ctx);
+    const role_icon = tab.role_icon orelse .none;
+    var pill = try tree.begin(ctx, div().flex_row().h(.{ .fixed = sizes.hover_height })
+        .bg(if (!tab.active and hit.hovered) .hover else .none).rounded(.inner).items_center()
+        .child(blank(sizes.tab_pad))
+        .child(tab_icon(role_icon, tab.icon_color, .normal))
+        .child(blank(if (role_icon != .none) sizes.tab_gap else 0))
+        .child(tab_icon(if (tab.pinned) .oct_pin else .none, .muted, .normal))
+        .child(blank(if (tab.pinned) sizes.tab_gap else 0))
+        .child(tab_icon(tab.icon, ink, .small))
+        .child(blank(if (tab.icon != .none) sizes.tab_gap else 0))
+        .child(elements.text(tab.label).text_role(.small).text_color(ink).whitespace_nowrap())
+        .child(blank(if (close_tag.len > 0) sizes.tab_gap else 0)));
+    const closed = close_tag.len > 0 and
+        try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
+    try pill.lower(ctx, blank(if (close_tag.len > 0) sizes.tab_pad / 2 else sizes.tab_pad));
+    pill.end(ctx);
     if (tab.underlined) {
         const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .height = .{ .fixed = sizes.tab_height - sizes.hover_top -
-                sizes.hover_height - thickness },
-        });
-        ymui.box_end(ctx);
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .tag = "active_tab_line",
-            .width = .grow,
-            .height = .{ .fixed = thickness },
-            .fill = .accent,
-        });
-        ymui.box_end(ctx);
+        const above = sizes.tab_height - sizes.hover_top - sizes.hover_height - thickness;
+        try tree.lower(ctx, div().h(.{ .fixed = above }));
+        try tree.lower(ctx, div().tag("active_tab_line").w(.grow).h(.{ .fixed = thickness })
+            .bg(.accent));
     }
     const pin = if (tab.worker) try worker_menu(view, ctx, id, hit, tab.pinned) else false;
     ymui.box_end(ctx);
@@ -3227,6 +3195,18 @@ fn icon_align(ctx: *const Context) ymui.element.Align {
         .cell => .start,
         .pixel => .center,
     };
+}
+
+/// An empty element `width` wide; none for a width of 0.
+fn blank(width: f32) Element {
+    if (width <= 0) return .none;
+    return div().w(.{ .fixed = width });
+}
+
+/// A tab's icon; none for no icon.
+fn tab_icon(icon: Icon, ink: ColorToken, size: ymui.command.IconSize) Element {
+    if (icon == .none) return .none;
+    return ymui.components.Icon.new(icon).icon_size(size).text_color(ink);
 }
 
 /// An empty place `width` wide; none for a width of 0.
