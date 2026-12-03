@@ -1783,7 +1783,7 @@ pub const AskCard = struct {
             .focus = want_focus,
             .placeholder = TEXT_OTHER,
             .embedded = true,
-            .chips = mention.chip_next,
+            .chips = .{ .find = mention.chip_find },
             .drop_hook = .{
                 .target_id = drop_target,
                 .context = &drop_ctx,

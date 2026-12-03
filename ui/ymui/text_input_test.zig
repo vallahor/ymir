@@ -448,7 +448,7 @@ test "ymui text wrap: count whitespace, graphemes and empty hard lines up to the
 const TOKEN = "[paste #1]";
 
 /// Each `TOKEN` is a chip.
-fn token_chips(text: []const u8, from: u32) ?text_edit.Range {
+fn token_chips(_: ?*const anyopaque, text: []const u8, from: u32) ?text_edit.Range {
     const start: u32 = @intCast(std.mem.findPos(u8, text, from, TOKEN) orelse return null);
     return .{ .start = start, .end = start + @as(u32, TOKEN.len) };
 }
@@ -456,7 +456,7 @@ fn token_chips(text: []const u8, from: u32) ?text_edit.Range {
 test "ymui text keys: a token goes whole, and the caret does not stop in it" {
     const harness = try Harness.create();
     defer harness.destroy();
-    harness.chips = token_chips;
+    harness.chips = .{ .find = token_chips };
     try harness.start("x " ++ TOKEN, 12);
     try harness.key(.backspace, 0, .{});
     try harness.expect_marked("x |");
