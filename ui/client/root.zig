@@ -12,6 +12,7 @@ pub const client = @import("client.zig");
 pub const discover = @import("discover.zig");
 pub const host_pipe = @import("host_pipe.zig");
 pub const timeline = @import("timeline.zig");
+pub const lua_display = @import("lua_display.zig");
 pub const nets = @import("nets.zig");
 pub const fixture = @import("fixture.zig");
 

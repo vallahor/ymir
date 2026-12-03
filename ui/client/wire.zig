@@ -1860,6 +1860,8 @@ pub const ToolCallData = struct {
     tool_verb: []const u8 = "",
     /// Executed Lua form of a native codemode call; null when absent.
     executed: ?[]const u8 = null,
+    /// A codemode call's display of its script (`lua_display.zig`); null when absent.
+    @"x-ymir/lua_display": ?Value = null,
 };
 
 /// The role of a code span of `x-ymir/highlight`: the server sends its index. The names are

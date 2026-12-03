@@ -708,6 +708,13 @@ pub const Timeline = struct {
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
                 try timeline.set(&tool.verb_text, fields.tool_verb);
                 try timeline.set(&tool.executed, fields.executed orelse "");
+                // A completed item carries the display; an item without one keeps the update's.
+                if (fields.@"x-ymir/lua_display") |display| {
+                    if (display != .null) {
+                        const json = try std.json.Stringify.valueAlloc(scratch, display, .{});
+                        try timeline.set(&tool.lua_display, json);
+                    }
+                }
                 tool.is_message = fields.@"x-ymir/message";
                 const run_id: []const u8 = if (fields.args == .object)
                     string_field(fields.args.object, "run") orelse
@@ -2069,6 +2076,13 @@ test "timeline: stores request timeout, user mention bytes, image count and lua_
         \\{"session":"s","type":"item.updated","data":{"item":"t_1",
         \\"x-ymir/lua_display":{"lines":["step 1"]}}}
     ));
+    // The completed item's display replaces the update's.
+    _ = try apply_text(&timeline, arena,
+        \\{"session":"s","seq":4,"type":"item.completed","data":{"id":"t_1",
+        \\"kind":"tool_call","status":"completed","data":{"tool":"codemode",
+        \\"x-ymir/lua_display":{"lines":["done"]}}}}
+    );
+    try testing.expectEqualStrings("{\"lines\":[\"done\"]}", timeline.row(2).lua_display);
 }
 
 // no reference test: git grep -n 'session_status' a0301b53d -- 'src/*_test.odin' finds none.

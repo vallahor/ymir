@@ -939,6 +939,18 @@ pub fn tool_highlights(
     return out.items;
 }
 
+/// The wire spans of script text `text` (a script's display); none when the server has no
+/// script grammar.
+pub fn script_spans(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    text: []const u8,
+) Allocator.Error![]const protocol.HighlightSpan {
+    var budget: Budget = .{};
+    const grammar = highlighter.grammar_of_language(SCRIPT_LANGUAGE) orelse return &.{};
+    return wire_spans(arena, try highlighter.cached_spans(arena, grammar, text, &budget));
+}
+
 /// The highlights of an agent message: its fenced code blocks.
 pub fn message_highlights(
     highlighter: *Highlighter,

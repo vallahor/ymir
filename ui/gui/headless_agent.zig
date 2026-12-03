@@ -128,6 +128,8 @@ pub const Tool = struct {
     patch: Span = .empty,
     /// An end's `isError`; an update's or a status line's text is in `text`.
     failed: bool = false,
+    /// An update's `x-ymir/lua_display` (a script's display) as JSON text.
+    lua_display: Span = .empty,
 };
 
 pub const Response = struct {
@@ -548,6 +550,7 @@ const Decoder = struct {
             } else {
                 result.text = .empty;
             }
+            result.lua_display = try decoder.json(object.get("x-ymir/lua_display"));
         }
         return result;
     }
@@ -713,6 +716,16 @@ pub const Translator = struct {
                 try translator.tool_item(line, tool, .@"item.started", "running");
             },
             .tool_update => |tool| {
+                // A script's display comes as its own update, as the server sends it.
+                if (tool.lua_display.len > 0) {
+                    try line.begin(.@"item.updated", null);
+                    try w.print("{{\"item\":\"c{d}\",\"x-ymir/lua_display\":{s}}}", .{
+                        tool.call.index(),
+                        list.text(tool.lua_display),
+                    });
+                    try line.end();
+                    return;
+                }
                 try translator.tool_item(line, tool, .@"item.started", "running");
             },
             .tool_status => |tool| {
@@ -1153,6 +1166,32 @@ test "headless agent: a turn becomes wire session events" {
         "\"session\":\"s_1\",\"type\":\"session.updated\",\"turn\":\"t1\"," ++
         "\"data\":{\"status\":\"idle\"}}}\n";
     try std.testing.expectEqualStrings(expected ++ "\n" ++ completion ++ idle, out.written());
+}
+
+// reference: src/agent_core/lua_display.odin:83 (the agent line of a script's display:
+// `tool_execution_update` with `x-ymir/lua_display`)
+test "headless agent: a script's display becomes an item.updated of its tool" {
+    const gpa = std.testing.allocator;
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    const lines = [_][]const u8{
+        "{\"type\":\"tool_execution_start\",\"toolCallId\":\"t1\",\"toolName\":\"codemode\"," ++
+            "\"args\":{\"code\":\"x=1\"}}",
+        "{\"type\":\"tool_execution_update\",\"toolCallId\":\"t1\",\"toolName\":\"codemode\"," ++
+            "\"x-ymir/lua_display\":{\"version\":1}}",
+    };
+    for (lines) |line| _ = try decode_line(&list, gpa, line);
+    var translator: Translator = .{};
+    defer translator.deinit(gpa);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try translator.translate(gpa, &list, 0, "s_1", &out.writer);
+    out.clearRetainingCapacity();
+    try translator.translate(gpa, &list, 1, "s_1", &out.writer);
+    const expected = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\"," ++
+        "\"type\":\"item.updated\",\"data\":{\"item\":\"c0\"," ++
+        "\"x-ymir/lua_display\":{\"version\":1}}}}\n";
+    try std.testing.expectEqualStrings(expected, out.written());
 }
 
 test "headless agent: a skill marker loads a skill only in its own session" {
