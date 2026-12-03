@@ -386,7 +386,8 @@ pub fn draw(
         try body.lower(ctx, text(cost_lines.stop()).text_color(.muted).tag("quit_stop_cost"));
         try body.lower(ctx, text(cost_lines.keep).text_color(.muted).tag("quit_keep_cost"));
         if (q.phase == .pausing) {
-            try body.lower(ctx, text("Stopping workers…").text_color(.warning).tag("quit_pausing"));
+            try body.lower(ctx, text("Stopping workers…").text_color(.warning)
+                .tag("quit_pausing"));
         }
     }
     var actions = try tree.begin(ctx, div().w(inner).items_center().gap(.sm).pt(.md));
