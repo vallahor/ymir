@@ -240,3 +240,59 @@ test "ymui view: replayed commands share the command budget with immediate sibli
 test "ymui view: replayed elements share the element budget with immediate siblings" {
     try expect_budget(.{ .elements_max = 16 }, error.ElementsFull);
 }
+
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "ymui view: VIEWS_MAX is 32 and nested views match uncached output" {
+    try std.testing.expectEqual(@as(usize, 32), view.VIEWS_MAX);
+    const Nested = struct {
+        retained: bool = true,
+        outer_key: u64 = 1,
+        inner_key: u64 = 1,
+        outer_builds: u32 = 0,
+        inner_builds: u32 = 0,
+
+        pub fn run(n: *@This(), ctx: *Context) context.Error!void {
+            _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+            // Keep pointer (0, 0) outside the cached outer view.
+            _ = try element.box_begin(ctx, @src(), .{ .height = .{ .fixed = 1 } });
+            element.box_end(ctx);
+            _ = try component.column_begin(ctx, @src(), .{ .width = .{ .fixed = 40 } });
+            if (!n.retained or try view.begin(ctx, @src(), n.outer_key)) {
+                defer if (n.retained) view.end(ctx);
+                n.outer_builds += 1;
+                _ = try element.label(ctx, @src(), "Outer", .{});
+                _ = try component.row_begin(ctx, @src(), .{ .width = .{ .fixed = 30 } });
+                if (!n.retained or try view.begin(ctx, @src(), n.inner_key)) {
+                    defer if (n.retained) view.end(ctx);
+                    n.inner_builds += 1;
+                    _ = try element.label(ctx, @src(), "Inner", .{});
+                }
+                component.row_end(ctx);
+            }
+            component.column_end(ctx);
+            component.column_end(ctx);
+        }
+    };
+    var full = try Probe.init(.{});
+    defer full.deinit();
+    var kept = try Probe.init(.{});
+    defer kept.deinit();
+    var full_scene: Nested = .{ .retained = false };
+    var kept_scene: Nested = .{};
+
+    for (0..3) |_| {
+        _ = try renderer.run_frame(full.ctx, &full.screen, &full_scene);
+        _ = try renderer.run_frame(kept.ctx, &kept.screen, &kept_scene);
+        try std.testing.expectEqualStrings(full.screen.recorded(), kept.screen.recorded());
+    }
+    try std.testing.expectEqual(@as(u32, 1), kept_scene.outer_builds);
+    try std.testing.expectEqual(@as(u32, 1), kept_scene.inner_builds);
+
+    // Changing only outer_key rebuilds outer while inner still replays!
+    kept_scene.outer_key += 1;
+    _ = try renderer.run_frame(full.ctx, &full.screen, &full_scene);
+    _ = try renderer.run_frame(kept.ctx, &kept.screen, &kept_scene);
+    try std.testing.expectEqualStrings(full.screen.recorded(), kept.screen.recorded());
+    try std.testing.expectEqual(@as(u32, 2), kept_scene.outer_builds);
+    try std.testing.expectEqual(@as(u32, 1), kept_scene.inner_builds);
+}
