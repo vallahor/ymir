@@ -11,6 +11,9 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const ymir_client = @import("ymir_client");
 const jj_panel = @import("jj_panel.zig");
 
@@ -775,14 +778,9 @@ pub const Panel = struct {
     /// Draws the complete Git / jj panel inside the right pane.
     pub fn draw(panel: *Panel, ctx: *Context, width: f32) Error!void {
         _ = width;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "git_panel",
-            .width = .grow,
-            .height = .grow,
-            .clip_x = true,
-            .clip_y = true,
-        });
-        defer ymui.column_end(ctx);
+        const pane = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_panel").size_full().overflow_hidden());
+        defer pane.end(ctx);
 
         if (panel.jj.bare_jj) {
             try jj_panel.State.draw_bare_notice(ctx);
@@ -799,13 +797,9 @@ pub const Panel = struct {
         try panel.draw_confirm_strip(ctx);
 
         {
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .tag = "git_panel_body",
-                .width = .grow,
-                .height = .grow,
-                .clip_y = true,
-            });
-            defer ymui.column_end(ctx);
+            const panel_body = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .flex_col().tag("git_panel_body").size_full().overflow_y_hidden());
+            defer panel_body.end(ctx);
 
             switch (panel.tab) {
                 .status => try panel.draw_status_tab(ctx),
@@ -832,32 +826,19 @@ pub const Panel = struct {
     }
 
     fn draw_no_repo(ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "git_no_repo",
-            .width = .grow,
-            .padding_x = .md,
-            .padding_y = .md,
-            .gap = .xs,
-        });
-        defer ymui.column_end(ctx);
+        const no_repo = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_no_repo").w(.grow).p(.md).gap(.xs));
+        defer no_repo.end(ctx);
 
         _ = try ymui.label(ctx, @src(), Strings.no_repo, .{ .role = .bold });
         _ = try ymui.label(ctx, @src(), Strings.no_repo_text, .{ .color = .muted, .role = .small });
     }
 
     fn draw_toolbar(panel: *Panel, ctx: *Context) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "git_toolbar",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .xs,
-            .align_y = .center,
-            .border = .hairline,
-            .border_sides = .{ .bottom = true },
-            .border_color = .border,
-        });
-        defer ymui.row_end(ctx);
+        const toolbar = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("git_toolbar").w(.grow).px(.sm).py(.xs).gap(.xs).items_center().border(.hairline)
+            .border_sides(.{ .bottom = true }));
+        defer toolbar.end(ctx);
 
         const br = if (panel.branch_len > 0) panel.branch() else if (panel.is_jj) "@" else "HEAD";
         _ = try ymui.buttons.button(ctx, @src(), br, .{
@@ -925,19 +906,10 @@ pub const Panel = struct {
         }
         if (panel.op_state == .none) return;
 
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "git_op_banner",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .xs,
-            .align_y = .center,
-            .fill = .code,
-            .border = .hairline,
-            .border_sides = .{ .bottom = true },
-            .border_color = .border,
-        });
-        defer ymui.row_end(ctx);
+        const op_banner = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("git_op_banner").w(.grow).px(.sm).py(.xs).gap(.xs).items_center().bg(.code)
+            .border(.hairline).border_sides(.{ .bottom = true }));
+        defer op_banner.end(ctx);
 
         _ = try ymui.label(ctx, @src(), "", .{ .icon = .triangle_alert, .color = .warning });
         _ = try ymui.label(ctx, @src(), panel.op_state.banner_title(), .{
@@ -980,18 +952,10 @@ pub const Panel = struct {
     }
 
     fn draw_tabs(panel: *Panel, ctx: *Context) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "git_tabs",
-            .width = .grow,
-            .padding_x = .xs,
-            .padding_y = .xs,
-            .gap = .xs,
-            .align_y = .center,
-            .border = .hairline,
-            .border_sides = .{ .bottom = true },
-            .border_color = .border,
-        });
-        defer ymui.row_end(ctx);
+        const tabs = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("git_tabs")
+            .w(.grow).p(.xs).gap(.xs).items_center().border(.hairline)
+            .border_sides(.{ .bottom = true }));
+        defer tabs.end(ctx);
 
         const all_tabs = [_]Tab{ .status, .files, .branches, .commits, .stash };
         for (all_tabs, 0..) |t, idx| {
@@ -1025,18 +989,10 @@ pub const Panel = struct {
     fn draw_confirm_strip(panel: *Panel, ctx: *Context) Error!void {
         if (panel.confirm == .none) return;
 
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "git_confirm_strip",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .xs,
-            .align_y = .center,
-            .fill = .code,
-            .border = .hairline,
-            .border_color = .danger,
-        });
-        defer ymui.row_end(ctx);
+        const confirm_strip = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("git_confirm_strip").w(.grow).px(.sm).py(.xs).gap(.xs).items_center().bg(.code)
+            .border(.hairline).border_color(.danger));
+        defer confirm_strip.end(ctx);
 
         const ref = panel.confirm_ref();
         const short = ref[0..@min(ref.len, 12)];
@@ -1083,19 +1039,14 @@ pub const Panel = struct {
     }
 
     fn draw_status_tab(panel: *Panel, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "git_status_tab",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const status_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_status_tab").w(.grow).p(.sm).gap(.sm));
+        defer status_tab.end(ctx);
 
         // Changes header + Stage all / Unstage all
         {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center, .gap = .xs });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
 
             var hdr_buf: [48]u8 = undefined;
             const hdr = std.mem.print(&hdr_buf, "{s} ({d})", .{ Strings.changes, panel.files.items.len }) catch Strings.changes;
@@ -1121,14 +1072,10 @@ pub const Panel = struct {
             _ = try ymui.label(ctx, @src(), Strings.no_changes, .{ .color = .muted, .role = .small });
         } else {
             for (panel.files.items, 0..) |f, idx| {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = idx },
-                    .tag = "git_status_file",
-                    .width = .grow,
-                    .gap = .xs,
-                    .align_y = .center,
-                });
-                defer ymui.row_end(ctx);
+                const status_file_id = try ctx.make_id(@src(), .{ .number = idx });
+                const status_file = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .with_id(status_file_id).tag("git_status_file"));
+                defer status_file.end(ctx);
 
                 if (!panel.is_jj) {
                     const full = f.staged and !f.working;
@@ -1162,8 +1109,9 @@ pub const Panel = struct {
         // Ask the agent
         _ = try ymui.label(ctx, @src(), Strings.ask_agent, .{ .tag = "git_ask_agent_hdr", .role = .bold });
         {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .xs });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .gap(.xs));
+            defer row.end(ctx);
 
             const has_files = panel.files.items.len > 0;
             if (try ymui.buttons.button(ctx, @src(), Strings.ag_commit, .{
@@ -1212,13 +1160,10 @@ pub const Panel = struct {
             _ = try ymui.label(ctx, @src(), Strings.history, .{ .role = .bold });
             const limit = @min(panel.commits.items.len, 5);
             for (panel.commits.items[0..limit], 0..) |c, idx| {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = idx },
-                    .width = .grow,
-                    .gap = .xs,
-                    .align_y = .center,
-                });
-                defer ymui.row_end(ctx);
+                const row_id = try ctx.make_id(@src(), .{ .number = idx });
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .with_id(row_id));
+                defer row.end(ctx);
                 _ = try ymui.label(ctx, @src(), c.short, .{ .color = .muted, .role = .small });
                 _ = try ymui.label(ctx, @src(), c.subject, .{ .role = .small });
             }
@@ -1226,14 +1171,9 @@ pub const Panel = struct {
     }
 
     fn draw_files_tab(panel: *Panel, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "git_files_tab",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const files_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_files_tab").w(.grow).p(.sm).gap(.sm));
+        defer files_tab.end(ctx);
 
         const n_staged = panel.staged_count();
         const n_working = panel.working_count();
@@ -1241,8 +1181,9 @@ pub const Panel = struct {
         // Staged changes section (Git only)
         if (!panel.is_jj and n_staged > 0) {
             {
-                _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center, .gap = .xs });
-                defer ymui.row_end(ctx);
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .at(@src()));
+                defer row.end(ctx);
 
                 var hdr_buf: [48]u8 = undefined;
                 const hdr = std.mem.print(&hdr_buf, "Staged changes ({d})", .{n_staged}) catch "Staged changes";
@@ -1268,8 +1209,8 @@ pub const Panel = struct {
 
         // Unstaged / Working copy @ section
         {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center, .gap = .xs });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
 
             var hdr_buf: [48]u8 = undefined;
             const hdr = if (panel.is_jj)
@@ -1318,20 +1259,14 @@ pub const Panel = struct {
         const key_num: usize = idx * 2 + (if (staged_half) @as(usize, 1) else 0);
         const opened = panel.is_open("p", f.path);
 
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .number = key_num },
-            .width = .grow,
-            .gap = .xs,
-        });
-        defer ymui.column_end(ctx);
+        const column_id = try ctx.make_id(@src(), .{ .number = key_num });
+        const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
+            .flex_col().w(.grow).gap(.xs));
+        defer column.end(ctx);
 
         {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .gap = .xs,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
 
             if (try ymui.buttons.button(ctx, @src(), f.path, .{
                 .key = .{ .number = key_num },
@@ -1390,18 +1325,15 @@ pub const Panel = struct {
         if (opened) {
             for (f.hunks, 0..) |h, h_idx| {
                 if (!panel.is_jj and h.staged != staged_half) continue;
-                _ = try ymui.column_begin(ctx, @src(), .{
-                    .key = .{ .number = h_idx },
-                    .width = .grow,
-                    .padding_x = .sm,
-                    .gap = .xs,
-                    .fill = .code,
-                });
-                defer ymui.column_end(ctx);
+                const inner_column_id = try ctx.make_id(@src(), .{ .number = h_idx });
+                const inner_column = try elements.open(ctx).begin_and_close(ctx, div()
+                    .with_id(inner_column_id).flex_col().w(.grow).px(.sm).gap(.xs).bg(.code));
+                defer inner_column.end(ctx);
 
                 {
-                    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .xs, .align_y = .center });
-                    defer ymui.row_end(ctx);
+                    const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                        .at(@src()));
+                    defer row.end(ctx);
 
                     _ = try ymui.label(ctx, @src(), h.header, .{ .color = .muted, .role = .small });
                     try ymui.spacer(ctx, @src(), .none);
@@ -1452,17 +1384,10 @@ pub const Panel = struct {
     }
 
     fn draw_composer(panel: *Panel, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "git_composer",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .xs,
-            .border = .hairline,
-            .border_sides = .{ .top = true },
-            .border_color = .border,
-        });
-        defer ymui.column_end(ctx);
+        const composer = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_composer").w(.grow).p(.sm).gap(.xs).border(.hairline)
+            .border_sides(.{ .top = true }));
+        defer composer.end(ctx);
 
         if (panel.is_jj) {
             try panel.jj.draw_stack(ctx);
@@ -1485,8 +1410,8 @@ pub const Panel = struct {
         }
 
         {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .xs, .align_y = .center });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
 
             if (!panel.is_jj) {
                 if (try ymui.Checkbox.new(.none).label(Strings.amend).checked(&panel.amend)
@@ -1544,19 +1469,14 @@ pub const Panel = struct {
     }
 
     fn draw_branches_tab(panel: *Panel, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "git_branches_tab",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const branches_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_branches_tab").w(.grow).p(.sm).gap(.sm));
+        defer branches_tab.end(ctx);
 
         // New branch input + Create
         {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .xs, .align_y = .center });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
 
             var buf: ymui.text_input.TextBuffer = .{
                 .bytes = &panel.new_branch_bytes,
@@ -1611,13 +1531,10 @@ pub const Panel = struct {
         if (panel.worktrees.items.len > 0) {
             _ = try ymui.label(ctx, @src(), Strings.worktrees, .{ .role = .bold });
             for (panel.worktrees.items, 0..) |wt, idx| {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = idx },
-                    .width = .grow,
-                    .gap = .xs,
-                    .align_y = .center,
-                });
-                defer ymui.row_end(ctx);
+                const row_id = try ctx.make_id(@src(), .{ .number = idx });
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .with_id(row_id));
+                defer row.end(ctx);
                 _ = try ymui.label(ctx, @src(), wt.branch, .{ .role = .small });
                 _ = try ymui.label(ctx, @src(), wt.path, .{ .color = .muted, .role = .small });
                 try ymui.spacer(ctx, @src(), .none);
@@ -1638,12 +1555,10 @@ pub const Panel = struct {
 
     fn draw_branch_row(panel: *Panel, ctx: *Context, b: BranchEntry, idx: usize) Error!void {
         const opened = panel.is_open("b", b.name);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .number = idx },
-            .width = .grow,
-            .gap = .xs,
-        });
-        defer ymui.column_end(ctx);
+        const column_id = try ctx.make_id(@src(), .{ .number = idx });
+        const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
+            .flex_col().w(.grow).gap(.xs));
+        defer column.end(ctx);
 
         if (try ymui.buttons.button(ctx, @src(), b.name, .{
             .key = .{ .number = idx },
@@ -1658,12 +1573,9 @@ pub const Panel = struct {
         }
 
         if (opened) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .padding_x = .sm,
-                .gap = .xs,
-            });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .px(.sm).gap(.xs));
+            defer row.end(ctx);
 
             if (!b.current) {
                 if (try ymui.buttons.button(ctx, @src(), Strings.checkout, .{
@@ -1702,14 +1614,9 @@ pub const Panel = struct {
     }
 
     fn draw_commits_tab(panel: *Panel, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "git_commits_tab",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .xs,
-        });
-        defer ymui.column_end(ctx);
+        const commits_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_commits_tab").w(.grow).p(.sm).gap(.xs));
+        defer commits_tab.end(ctx);
 
         if (panel.commits.items.len == 0) {
             _ = try ymui.label(ctx, @src(), Strings.no_commits, .{ .color = .muted, .role = .small });
@@ -1718,12 +1625,10 @@ pub const Panel = struct {
 
         for (panel.commits.items, 0..) |c, idx| {
             const opened = panel.is_open("c", c.hash);
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .width = .grow,
-                .gap = .xs,
-            });
-            defer ymui.column_end(ctx);
+            const column_id = try ctx.make_id(@src(), .{ .number = idx });
+            const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
+                .flex_col().w(.grow).gap(.xs));
+            defer column.end(ctx);
 
             var lbl_buf: [256]u8 = undefined;
             const row_label = if (panel.is_jj and c.is_head and c.has_conflict)
@@ -1743,12 +1648,9 @@ pub const Panel = struct {
             }
 
             if (opened) {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .width = .grow,
-                    .padding_x = .sm,
-                    .gap = .xs,
-                });
-                defer ymui.row_end(ctx);
+                const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                    .px(.sm).gap(.xs));
+                defer row.end(ctx);
 
                 if (panel.is_jj) {
                     if (try ymui.buttons.button(ctx, @src(), jj_panel.Strings.edit, .{
@@ -1836,19 +1738,14 @@ pub const Panel = struct {
     }
 
     fn draw_stash_tab(panel: *Panel, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "git_stash_tab",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const stash_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_stash_tab").w(.grow).p(.sm).gap(.sm));
+        defer stash_tab.end(ctx);
 
         // Stash composer
         {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .xs, .align_y = .center });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
 
             var buf: ymui.text_input.TextBuffer = .{
                 .bytes = &panel.stash_msg_bytes,
@@ -1879,8 +1776,9 @@ pub const Panel = struct {
         }
 
         {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .gap(.sm));
+            defer row.end(ctx);
 
             var untracked = panel.stash_flags.untracked;
             if (try ymui.Checkbox.new(.none).label(Strings.opt_untracked).checked(&untracked)
@@ -1912,12 +1810,10 @@ pub const Panel = struct {
 
         for (panel.stashes.items, 0..) |st, idx| {
             const opened = panel.is_open("z", st.ref);
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .width = .grow,
-                .gap = .xs,
-            });
-            defer ymui.column_end(ctx);
+            const column_id = try ctx.make_id(@src(), .{ .number = idx });
+            const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
+                .flex_col().w(.grow).gap(.xs));
+            defer column.end(ctx);
 
             var lbl_buf: [256]u8 = undefined;
             const row_label = std.mem.print(&lbl_buf, "{s}  {s}", .{ st.ref, st.message }) catch st.ref;
@@ -1933,12 +1829,9 @@ pub const Panel = struct {
             }
 
             if (opened) {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .width = .grow,
-                    .padding_x = .sm,
-                    .gap = .xs,
-                });
-                defer ymui.row_end(ctx);
+                const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                    .px(.sm).gap(.xs));
+                defer row.end(ctx);
 
                 if (try ymui.buttons.button(ctx, @src(), Strings.apply, .{
                     .key = .{ .number = idx * 3 },
@@ -1975,16 +1868,10 @@ pub const Panel = struct {
     }
 
     fn draw_key_hints(panel: *const Panel, ctx: *Context) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "git_key_hints",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .border = .hairline,
-            .border_sides = .{ .top = true },
-            .border_color = .border,
-        });
-        defer ymui.row_end(ctx);
+        const key_hints = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("git_key_hints").w(.grow).px(.sm).py(.xs).border(.hairline)
+            .border_sides(.{ .top = true }));
+        defer key_hints.end(ctx);
 
         _ = try ymui.label(ctx, @src(), if (panel.is_jj) Strings.keys_jj else Strings.keys_git, .{
             .color = .muted,
