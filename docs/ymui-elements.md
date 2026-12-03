@@ -101,3 +101,60 @@ call site; otherwise the place among the siblings keys it.
   (changed, picked, closed) take a listener slot from `elements.add_listener` and go out with
   `window.queue(listener, detail)`.
 - Screens move one view at a time; a moved view keeps its golden record byte for byte.
+
+## Components
+
+`ui/ymui/components.zig` (exported as `ymui.components`) provides the gpui-kit component layer on
+top of `ymui.elements`. Every constructor returns `Element`, so components chain with layout,
+paint, tooltip and event methods and pass straight to `div().child(...)` with no conversion. Each
+component wraps the existing `ymui` widget logic and Targino tokens, keeping the drawn result of
+the existing widget.
+
+### Example
+
+```zig
+const ui = ymui.components;
+
+pub fn render(chat: *Chat, window: *elements.Window, cx: *Cx) elements.Element {
+    _ = window;
+    return elements.div().flex().flex_col().size_full().gap(.sm).p(.lg)
+        .child(ui.Label.new("Conversation").text_role(.h2))
+        .child(
+            ui.Button.new("add-message")
+                .label("Add message")
+                .icon(.plus)
+                .size(.md)
+                .style(.filled)
+                .on_click(cx.listener(Chat.add)),
+        );
+}
+```
+
+### Sizes, styles and states
+
+- Sizes (`metrics.ControlSize`): `.compact` (`.xs`, 18 px), `.default` (`.sm`, 22 px), `.medium`
+  (`.md`, 28 px), `.large` (`.lg`, 32 px) at scale 1; one line in cells.
+- Button styles (`style.StyleId` / `buttons.Variant`): `.tinted` (`primary`), `.filled`
+  (`secondary`, default), `.subtle`, `.danger`, `.icon`, `.link`.
+- States covered across the kit: rest, hover, press (active), focus (ring after Tab only),
+  disabled (no events, no tab stop), loading (spinner replaces leading icon; inert; danger keeps
+  its resting tint), selected (`on`).
+
+### Catalog
+
+| Component | Entry points | Wraps | Key methods & events |
+|---|---|---|---|
+| `Button` | `Button.new(id)` | `buttons.button` | `.label`, `.icon`, `.trailing_icon`, `.size`, `.style` / `.variant` / `.primary` / `.secondary` / `.subtle` / `.danger` / `.link`, `.loading`, `.selected`, `.disabled`, `.w_full`, `.tooltip` / `.tooltip_with`, `.on_click` |
+| `Label` | `Label.new(text)`, `Label.styled(text, opts)`, `Label.h1`/`h2`/`h3`/`small`/`mono`/`bold`/`muted` | `element.label`, `styled_label.label` | `.text_role`, `.type_style`, `.text_color`, `.italic`, `.underline`, `.strike`, `.wrap`, `.whitespace_nowrap`, `.opacity`; `styled` adds `secondary`, `matches`, `masked`, `layout` (`fit`/`wrap`/`truncate`), `alignment` |
+| `Icon` | `Icon.new(icon)` | `element.label` (`.icon`) | `.size`, `.icon_size`, `.text_color`, `.spin`, `.rotation`, `.opacity` |
+| `IconButton` | `IconButton.new(id, icon)`, `IconButton.fixed(id, icon, px)` | `buttons.icon_only`, `tooltip.request_with` | `.size`, `.style` / `.variant`, `.icon_size`, `.accessible_label`, `.tooltip` / `.tooltip_with`, `.selected`, `.disabled`, `.loading`, `.spin`, `.on_click` |
+| `Input` | `Input.new(id, &buffer, opts)` | `text_input.text_input` | `text_input.InputOptions` (placeholder, password, clear_button, multiline, invalid, read_only, disabled), `.w_full`, `.disabled`, `.on_change` (`Detail.changed`), `.on_submit` (`Detail.submitted`) |
+| `List` & `ListItem` | `List.new(id)`, `List.virtual(id, &selected, count, opts, row)`, `ListItem.new(id)`, `ListItem.menu(id, label, hint)` | `list.list_begin`/`list_end`, `component.list_item`/`menu_item` | `.label`, `.icon`, `.selected`, `.disabled`, `.on_click`, `.on_change`, `.on_pick` (`Detail.picked`) |
+| `Popover` & `Menu` | `Popover.new(id, &open, trigger, opts)`, `Menu.new(id, &open, trigger, items, opts)` | `popover.popover_begin`/`popover_end`, `menu.menu` | `.child(...)` (popover body), `.disabled`, `.on_pick` (`Detail.picked`), `.on_close` (`Detail.closed`) |
+| `Tabs` | `Tabs.new(id, &selected, labels, opts)`, `Tabs.panel(id, index)` | `tabs.tabs`, `tabs.tab_panel_begin`/`end` | `tabs.TabsOptions` (`.underline` / `.pill`, `disabled_items`, `closable_items`), `.size`, `.disabled`, `.on_change` (`Detail.picked`), `.on_close` (`Detail.closed`) |
+
+### Per-frame storage
+
+Component widget slots live in a bounded per-frame store (`SLOTS_MAX = 512`) reset automatically
+on every `Window.reset()`. No frame allocates after `Context.create`; exceeding `SLOTS_MAX` marks
+the window with `error.ElementsFull` and returns `.none`.
