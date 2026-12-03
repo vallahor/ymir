@@ -99,9 +99,10 @@ pub fn draw(
             .tag = "layout_save_title",
         });
         ymui.column_end(ctx);
-        if (try ymui.icon_button(ctx, @src(), .close, .{
+        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+            .size = .medium,
             .tag = "layout_save_close",
-            .tip = "Close (Esc)",
+            .tooltip_text = "Close (Esc)",
             .accessible_label = "Close",
         })) return dialog.close(ctx);
     }
@@ -149,13 +150,13 @@ pub fn draw(
         });
         defer ymui.row_end(ctx);
         try ymui.spacer(ctx, @src(), .none);
-        if (try ymui.button(ctx, @src(), "Cancel", .{
+        if (try ymui.Button.wide(ctx, @src(), "Cancel", .{
             .tag = "layout_save_cancel",
-            .style = .subtle,
+            .variant = .subtle,
         })) return dialog.close(ctx);
-        if (try ymui.button(ctx, @src(), "Save", .{
+        if (try ymui.Button.wide(ctx, @src(), "Save", .{
             .tag = "layout_save_submit",
-            .style = .filled,
+            .variant = .secondary,
         })) submitted = true;
     }
 

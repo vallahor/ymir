@@ -1955,7 +1955,8 @@ pub const Palette = struct {
             .enter = .submit,
         });
         _ = try ymui.column_begin(ctx, @src(), .{ .height = .grow, .padding_top = .sm });
-        const close_button = try ymui.icon_button(ctx, @src(), .close, .{
+        const close_button = try ymui.IconButton.button(ctx, @src(), .close, .{
+            .size = .medium,
             .tag = "palette_close",
             .accessible_label = "Close command palette",
             .tab_index = 1,
@@ -2600,7 +2601,7 @@ fn draw_thinking(ctx: *Context, status: *const Status, width: f32) Error!?Action
     while (row < index) : (row += limit) {
         _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = @intCast(row) } });
         for (levels[row..@min(row + limit, index)]) |level| {
-            if (try ymui.button(ctx, @src(), @tagName(level), .{
+            if (try ymui.Button.wide(ctx, @src(), @tagName(level), .{
                 .key = .{ .number = @backingInt(level) },
                 .role = .small,
                 .size = .compact,

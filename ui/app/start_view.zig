@@ -128,7 +128,7 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
         std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
     else
         std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
-    if (try ymui.button(ctx, @src(), model, .{ .tag = "model", .role = .small })) {
+    if (try ymui.Button.wide(ctx, @src(), model, .{ .tag = "model", .role = .small })) {
         action = .model;
     }
     // The host's default mode until the project has its own, as the draft footer shows it.
@@ -138,7 +138,7 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
         status.access_label();
     var access_buffer: [ACCESS_LABEL_BYTES_MAX]u8 = undefined;
     const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
-    if (try ymui.button(ctx, @src(), access, .{ .tag = "access", .role = .small })) {
+    if (try ymui.Button.wide(ctx, @src(), access, .{ .tag = "access", .role = .small })) {
         action = .access;
     }
     ymui.row_end(ctx);
@@ -150,12 +150,12 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
         .align_x = .center,
         .align_y = .center,
     });
-    if (try ymui.buttons.button(ctx, @src(), "Start chat", .{
+    if (try ymui.Button.draw(ctx, @src(), "Start chat", .{
         .tag = "start_chat",
         .variant = .primary,
         .disabled = prompt.busy,
     })) action = .start_chat;
-    if (try ymui.buttons.button(ctx, @src(), "Start worktree", .{
+    if (try ymui.Button.draw(ctx, @src(), "Start worktree", .{
         .tag = "start_worktree",
         .disabled = prompt.busy,
     })) {
@@ -201,12 +201,12 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
     if (input.changed and !prompt.busy) prompt.error_len = 0;
     const valid = prompt.branch().len > 0 and !prompt.busy;
     const create_label = if (prompt.busy) "Creating…" else "Create";
-    const create_clicked = try ymui.buttons.button(ctx, @src(), create_label, .{
+    const create_clicked = try ymui.Button.draw(ctx, @src(), create_label, .{
         .tag = "worktree_create",
         .variant = .primary,
         .disabled = !valid,
     });
-    if (try ymui.buttons.button(ctx, @src(), "Cancel", .{
+    if (try ymui.Button.draw(ctx, @src(), "Cancel", .{
         .tag = "worktree_cancel",
         .disabled = prompt.busy,
     })) {
@@ -245,7 +245,7 @@ fn draw_recent(ctx: *Context, app: *const App, width: f32) Error!?u32 {
         if (entry.active_s > app.sessions.items[last].active_s) last = @intCast(i);
     }
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
-    if (try ymui.buttons.button(ctx, @src(), "Continue last", .{ .tag = "continue_last" })) {
+    if (try ymui.Button.draw(ctx, @src(), "Continue last", .{ .tag = "continue_last" })) {
         opened = last;
     }
     ymui.row_end(ctx);

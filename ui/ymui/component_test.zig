@@ -2,6 +2,8 @@
 //! ring in both metric sets, and the rules of focus, tab stops, layers and animations.
 
 const std = @import("std");
+const IconButton = @import("kit/icon_button.zig");
+const Button = @import("kit/button.zig");
 const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
@@ -255,8 +257,9 @@ const Semantics = struct {
 
     pub fn run(screen: Semantics, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{ .tag = "column" });
-        _ = try element.button(ctx, @src(), "go", .{ .tag = "go" });
-        _ = try component.icon_button(ctx, @src(), .close, .{
+        _ = try Button.wide(ctx, @src(), "go", .{ .tag = "go" });
+        _ = try IconButton.button(ctx, @src(), .close, .{
+            .size = .medium,
             .tag = "close",
             .accessible_label = "Dismiss",
         });
@@ -366,13 +369,13 @@ const Menu = struct {
     layer: layer_file.Layer,
 
     pub fn run(screen: Menu, ctx: *Context) Error!void {
-        if (try element.button(ctx, @src(), "go", .{ .tag = "go" })) screen.clicks.* += 1;
+        if (try Button.wide(ctx, @src(), "go", .{ .tag = "go" })) screen.clicks.* += 1;
         _ = try layer_file.Overlay.new()
             .layer(screen.layer)
             .placement(.top)
             .card(.{ .tag = "card", .width = .{ .fixed = 20 }, .fill = .raised, .align_x = .end })
             .begin(ctx, @src());
-        if (try element.button(ctx, @src(), "ok", .{ .tag = "ok" })) screen.menu_clicks.* += 1;
+        if (try Button.wide(ctx, @src(), "ok", .{ .tag = "ok" })) screen.menu_clicks.* += 1;
         layer_file.Overlay.end(ctx);
     }
 };
@@ -487,23 +490,23 @@ const HoverControl = enum {
     pub fn run(control: HoverControl, ctx: *Context) Error!void {
         switch (control) {
             .list_row => _ = try component.list_item(ctx, @src(), "row", .{ .tag = "control" }),
-            .icon_button => _ = try component.icon_button(
+            .icon_button => _ = try IconButton.button(
                 ctx,
                 @src(),
                 .close,
-                .{ .tag = "control" },
+                .{ .size = .medium, .tag = "control" },
             ),
-            .button => _ = try element.button(ctx, @src(), "button", .{ .tag = "control" }),
+            .button => _ = try Button.wide(ctx, @src(), "button", .{ .tag = "control" }),
         }
     }
 };
 
 test "ymui component: each button height centers an icon and text with a six point gap" {
     const Screen = struct {
-        size: element.ButtonSize,
+        size: metrics.ControlSize,
 
         pub fn run(screen: @This(), ctx: *Context) Error!void {
-            _ = try element.button(ctx, @src(), "Add", .{
+            _ = try Button.wide(ctx, @src(), "Add", .{
                 .tag = "add",
                 .icon = .plus,
                 .size = screen.size,
@@ -513,7 +516,7 @@ test "ymui component: each button height centers an icon and text with a six poi
     for ([_]f32{ 1, 2 }) |density| {
         var probe: Probe = try .init(pixels.with_density(density), .{});
         defer probe.deinit();
-        const sizes = [_]element.ButtonSize{ .medium, .large, .default, .compact };
+        const sizes = [_]metrics.ControlSize{ .medium, .large, .default, .compact };
         for (sizes, [_]f32{ 28, 32, 22, 18 }) |size, height| {
             _ = try probe.settle(Screen{ .size = size });
             const box = probe.ctx.box_of(try probe.id_of("add")).?;

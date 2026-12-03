@@ -232,13 +232,13 @@ fn toolbar(
         ctx.capture == export_id or ctx.focus == export_id;
     if (!hovered and !tab.focused and !options.focus and !active) return false;
     try ymui.spacer(ctx, @src(), .none);
-    const clicked = try ymui.button(ctx, copy_src, "Copy", .{
+    const clicked = try ymui.Button.wide(ctx, copy_src, "Copy", .{
         .tag = "copy_rich_block",
         .size = .compact,
     });
     if (clicked or tab.activated) try ctx.copy(options.source);
     if (options.export_request == null) return false;
-    return ymui.button(ctx, export_src, "Export PNG", .{
+    return ymui.Button.wide(ctx, export_src, "Export PNG", .{
         .tag = "export_rich_block",
         .size = .compact,
     });

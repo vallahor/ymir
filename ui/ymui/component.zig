@@ -97,47 +97,6 @@ pub fn section(ctx: *Context, src: SourceLocation, title: []const u8) Error!void
     }
 }
 
-pub const IconButtonOptions = struct {
-    tip: []const u8 = "",
-    accessible_label: ?[]const u8 = null,
-    align_x: element.Align = .center,
-    key: Key = .none,
-    tag: []const u8 = "",
-    on: bool = false,
-    disabled: bool = false,
-    tab_index: u16 = 0,
-};
-
-/// A button with an icon and no frame. True on a click or on Enter or Space.
-pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, options: IconButtonOptions) Error!bool {
-    std.debug.assert(icon != .none);
-    const id = try ctx.make_id(src, options.key);
-    const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
-    const states = hit.states(options.on, options.disabled);
-    const resolved = try element.resolve_hover(ctx, src, id, .icon, states);
-    const side = element.ButtonSize.medium.height(&ctx.metrics);
-    try element.styled_open(ctx, id, resolved, .{
-        .width = side,
-        .height = side,
-        .align_x = options.align_x,
-        .align_y = .center,
-        .overlay_border = true,
-        .tag = options.tag,
-        .semantic = .button,
-        .accessible_label = options.accessible_label orelse @tagName(icon),
-    });
-    try @import("tooltip.zig").Tooltip.new(id).text(options.tip).side(.below).show(ctx);
-    _ = try element.label(ctx, src, icon.glyph(), .{
-        .color = resolved.text(),
-        .mods = resolved.focus_mark(&ctx.metrics),
-        .icon = icon,
-        .icon_size = .medium,
-        .wrap = .none,
-    });
-    ctx.close();
-    return hit.fired();
-}
-
 pub const ListItemOptions = struct {
     /// Height before UI scaling; cells fit their content.
     height: f32 = 32,

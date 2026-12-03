@@ -1,7 +1,8 @@
 //! A row of commands with one Tab stop. Left and Right move between enabled commands.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const component = @import("component.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -151,7 +152,7 @@ fn draw_command(
     size: metrics.ControlSize,
 ) Error!void {
     if (command.label.len > 0) {
-        _ = try buttons.button(ctx, src, command.label, .{
+        _ = try Button.draw(ctx, src, command.label, .{
             .tag = command.tag,
             .variant = .subtle,
             .size = size,
@@ -162,10 +163,10 @@ fn draw_command(
         });
         try tooltip.Tooltip.new(hit.id).text(command.tooltip_text).side(.below).show(ctx);
     } else {
-        _ = try buttons.icon_only(ctx, src, command.icon, .{
+        _ = try IconButton.button(ctx, src, command.icon, .{
             .tag = command.tag,
             .size = size,
-            .accessible_label = if (command.tooltip_text.len > 0) command.tooltip_text else null,
+            .accessible_label = command.tooltip_text,
             .tooltip_text = command.tooltip_text,
             .on = command.on,
             .disabled = disabled,

@@ -111,14 +111,15 @@ fn number_row(
     defer controls.settings_row_end(ctx);
     if (row.reset) value.* = range.default;
     const less = if (range.interface_font)
-        try ymui.icon_button(ctx, @src(), .chevron_down, .{
+        try ymui.IconButton.button(ctx, @src(), .chevron_down, .{
+            .size = .medium,
             .accessible_label = "Decrease interface font size",
-            .tip = "Decrease interface font size",
+            .tooltip_text = "Decrease interface font size",
             .tag = "interface_font_less",
             .disabled = value.* <= range.min,
         })
     else
-        try ymui.button(ctx, @src(), "−", .{
+        try ymui.Button.wide(ctx, @src(), "−", .{
             .tag = "spacing_less",
             .disabled = value.* <= range.min,
         });
@@ -134,14 +135,15 @@ fn number_row(
     _ = try ymui.label(ctx, @src(), label, .{ .wrap = .none });
     ymui.row_end(ctx);
     const more = if (range.interface_font)
-        try ymui.icon_button(ctx, @src(), .chevron_up, .{
+        try ymui.IconButton.button(ctx, @src(), .chevron_up, .{
+            .size = .medium,
             .accessible_label = "Increase interface font size",
-            .tip = "Increase interface font size",
+            .tooltip_text = "Increase interface font size",
             .tag = "interface_font_more",
             .disabled = value.* >= range.max,
         })
     else
-        try ymui.button(ctx, @src(), "+", .{
+        try ymui.Button.wide(ctx, @src(), "+", .{
             .tag = "spacing_more",
             .disabled = value.* >= range.max,
         });

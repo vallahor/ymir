@@ -1,7 +1,8 @@
 //! A copy button with feedback owned by the UI, not the caller.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const Icon = @import("command.zig").Icon;
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -38,7 +39,7 @@ pub fn copy_button(
     const icon: Icon = if (copied) .check else .copy;
     const button_src = @src();
     const fired = if (options.show_label and label.len != 0)
-        try buttons.button(ctx, button_src, label, .{
+        try Button.draw(ctx, button_src, label, .{
             .tag = options.tag,
             .size = options.size,
             .variant = .subtle,
@@ -47,7 +48,7 @@ pub fn copy_button(
             .tab_index = options.tab_index,
         })
     else
-        try buttons.icon_only(ctx, button_src, icon, .{
+        try IconButton.button(ctx, button_src, icon, .{
             .tag = options.tag,
             .size = options.size,
             .accessible_label = label,

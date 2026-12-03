@@ -5,7 +5,7 @@ const command = @import("command.zig");
 const element = @import("element.zig");
 const metrics = @import("metrics.zig");
 const wrap = @import("text_wrap.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 pub const Selection = @import("text_selection.zig");
 const Id = @import("id.zig").Id;
 const image = @import("image.zig");
@@ -703,7 +703,7 @@ fn code_header(ctx: *Context, view: *View, block: BlockIndex, code: Code) Error!
         .color = .muted,
         .wrap = .none,
     });
-    if (try buttons.button(ctx, @src(), "Copy code", .{
+    if (try Button.draw(ctx, @src(), "Copy code", .{
         .variant = .subtle,
         .size = .compact,
         .disabled = view.options.disabled,

@@ -6,6 +6,7 @@
 //! element builder in the reference app; the proof is the record of the begin/end API.
 
 const std = @import("std");
+const Button = @import("kit/button.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const elements = @import("elements.zig");
@@ -92,7 +93,7 @@ const Both = struct {
             .radius = .round,
         });
         _ = try element.label(ctx, @src(), "Hello", .{});
-        _ = try element.button(ctx, @src(), "Save", .{ .tag = "save" });
+        _ = try Button.wide(ctx, @src(), "Save", .{ .tag = "save" });
         element.box_end(ctx);
     }
 };
@@ -626,7 +627,7 @@ const Mixed = struct {
             try tree.lower(ctx, div().tag("lead").w(.{ .fixed = 2 }));
             var row = try tree.begin(ctx, div().tag("pill").flex_row().gap(.sm).text_color(.muted)
                 .child(text("One")));
-            _ = try element.button(ctx, @src(), "Close", .{ .tag = "close" });
+            _ = try Button.wide(ctx, @src(), "Close", .{ .tag = "close" });
             try row.lower(ctx, text("Two"));
             row.end(ctx);
             return;
@@ -635,7 +636,7 @@ const Mixed = struct {
         element.box_end(ctx);
         _ = try element.box_begin(ctx, @src(), .{ .tag = "pill", .gap = .sm });
         _ = try element.label(ctx, @src(), "One", .{ .color = .muted });
-        _ = try element.button(ctx, @src(), "Close", .{ .tag = "close" });
+        _ = try Button.wide(ctx, @src(), "Close", .{ .tag = "close" });
         _ = try element.label(ctx, @src(), "Two", .{ .color = .muted });
         element.box_end(ctx);
     }

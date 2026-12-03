@@ -331,7 +331,7 @@ fn plugin_row(
         ctx.refresh(@src());
     }
     if (!item.trusted) {
-        const trust = try ymui.button(ctx, @src(), "Trust", .{
+        const trust = try ymui.Button.wide(ctx, @src(), "Trust", .{
             .key = .{ .number = index },
             .tag = "plugin_trust",
             .disabled = busy,
@@ -366,7 +366,7 @@ fn sandbox_confirm_rows(
         .title = "",
     });
     defer controls.settings_row_end(ctx);
-    if (try ymui.button(ctx, @src(), SANDBOX_OFF_CONFIRM, .{
+    if (try ymui.Button.wide(ctx, @src(), SANDBOX_OFF_CONFIRM, .{
         .key = .{ .number = index },
         .tag = "plugin_sandbox_off",
     })) {
@@ -374,7 +374,7 @@ fn sandbox_confirm_rows(
         plugins.clear_confirm();
         ctx.refresh(@src());
     }
-    if (try ymui.button(ctx, @src(), "Cancel", .{
+    if (try ymui.Button.wide(ctx, @src(), "Cancel", .{
         .key = .{ .number = index },
         .tag = "plugin_sandbox_keep",
     })) {
@@ -400,12 +400,12 @@ fn install_row(ctx: *ymui.Context, plugins: *Plugins) Error!bool {
     });
     plugins.path_len = buffer.len;
     plugins.field = typed.id;
-    if (try ymui.button(ctx, @src(), "Choose…", .{
+    if (try ymui.Button.wide(ctx, @src(), "Choose…", .{
         .tag = "plugin_choose",
         .disabled = plugins.asked,
     })) plugins.pick_wanted = true;
     const empty = plugins.path().len == 0;
-    const install = try ymui.button(ctx, @src(), "Install", .{
+    const install = try ymui.Button.wide(ctx, @src(), "Install", .{
         .tag = "plugin_install",
         .disabled = empty or plugins.asked,
     });

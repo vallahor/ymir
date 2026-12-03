@@ -166,9 +166,10 @@ pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
         _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         _ = try ymui.label(ctx, @src(), title, .{ .role = .bold, .color = .strong });
         ymui.column_end(ctx);
-        if (try ymui.icon_button(ctx, @src(), .close, .{
+        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+            .size = .medium,
             .tag = "end_session_close",
-            .tip = "Close (Esc)",
+            .tooltip_text = "Close (Esc)",
             .accessible_label = "Close",
         })) return end.close(ctx);
     }
@@ -204,7 +205,7 @@ pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
     });
     defer ymui.row_end(ctx);
     // Left to right, as Tab goes: End session, then Cancel, the default.
-    if (try ymui.buttons.button(ctx, @src(), if (end.trash) "Move to Trash" else "End session", .{
+    if (try ymui.Button.draw(ctx, @src(), if (end.trash) "Move to Trash" else "End session", .{
         .tag = "end_session_end",
         .size = .large,
     })) {
@@ -215,7 +216,7 @@ pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
         };
         return end.close(ctx);
     }
-    if (try ymui.buttons.button(ctx, @src(), "Cancel", .{
+    if (try ymui.Button.draw(ctx, @src(), "Cancel", .{
         .tag = "end_session_cancel",
         .variant = .primary,
         .size = .large,

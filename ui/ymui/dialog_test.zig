@@ -1,6 +1,7 @@
 //! Check the modal through whole frames, including the layer and Tab order.
 
 const std = @import("std");
+const Button = @import("kit/button.zig");
 const dialog = @import("dialog.zig");
 const element = @import("element.zig");
 const context = @import("context.zig");
@@ -28,8 +29,8 @@ const Model = struct {
     pub fn run(model: *Model, ctx: *context.Context) context.Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
         defer element.box_end(ctx);
-        if (try element.button(ctx, @src(), "Open", .{ .tag = "opener" })) model.open = true;
-        if (try element.button(ctx, @src(), "Other", .{ .tag = "other" })) {
+        if (try Button.wide(ctx, @src(), "Open", .{ .tag = "opener" })) model.open = true;
+        if (try Button.wide(ctx, @src(), "Other", .{ .tag = "other" })) {
             model.page_presses += 1;
         }
         if (model.alert) {
@@ -51,11 +52,11 @@ const Model = struct {
         if (result.closed) |cause| model.closed = cause;
         if (result.card == null) return;
         defer frame.end(ctx);
-        _ = try element.button(ctx, @src(), "First", .{ .tag = "first" });
-        _ = try element.button(ctx, @src(), "Disabled", .{ .disabled = true });
-        _ = try element.button(ctx, @src(), "Last", .{ .tag = "last" });
+        _ = try Button.wide(ctx, @src(), "First", .{ .tag = "first" });
+        _ = try Button.wide(ctx, @src(), "Disabled", .{ .disabled = true });
+        _ = try Button.wide(ctx, @src(), "Last", .{ .tag = "last" });
         if (!model.nested) return;
-        if (try element.button(ctx, @src(), "Nested", .{ .tag = "nested_opener" })) {
+        if (try Button.wide(ctx, @src(), "Nested", .{ .tag = "nested_opener" })) {
             model.inner_open = true;
         }
         const nested = dialog.Dialog.new()
@@ -66,7 +67,7 @@ const Model = struct {
         if (inner.closed) |cause| model.inner_closed = cause;
         if (inner.card != null) {
             defer nested.end(ctx);
-            _ = try element.button(ctx, @src(), "Inside", .{ .tag = "inner_stop" });
+            _ = try Button.wide(ctx, @src(), "Inside", .{ .tag = "inner_stop" });
         }
     }
 };

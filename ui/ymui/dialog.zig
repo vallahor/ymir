@@ -1,7 +1,7 @@
 //! A controlled modal: the caller owns its open flag and builds its contents between begin/end.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -265,10 +265,10 @@ fn alert_body(ctx: *Context, card: Id, options: AlertDialog) Error!?CloseCause {
     _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .align_x = .end, .gap = .sm });
     defer element.box_end(ctx);
     if (!options.locked and options.cancel_label.len != 0) {
-        const cancel_options: buttons.ButtonOptions = .{ .tag = options.cancel_tag };
-        if (try buttons.button(ctx, @src(), options.cancel_label, cancel_options)) return .cancel;
+        const cancel_options: Button.Options = .{ .tag = options.cancel_tag };
+        if (try Button.draw(ctx, @src(), options.cancel_label, cancel_options)) return .cancel;
     }
-    if (try buttons.button(ctx, @src(), options.action_label, .{
+    if (try Button.draw(ctx, @src(), options.action_label, .{
         .tag = options.action_tag,
         .variant = if (options.is_destructive) .danger else .primary,
     })) return .action;

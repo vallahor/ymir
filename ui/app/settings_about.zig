@@ -173,7 +173,7 @@ pub fn draw_full(
         .title = "Settings and state",
         .description = state_shown,
     });
-    if (try ymui.button(ctx, @src(), "Show in Finder", .{ .tag = "about_reveal_state" })) {
+    if (try ymui.Button.wide(ctx, @src(), "Show in Finder", .{ .tag = "about_reveal_state" })) {
         reveal_clicked = true;
     }
     controls.settings_row_end(ctx);

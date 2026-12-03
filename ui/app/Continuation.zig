@@ -212,7 +212,7 @@ pub fn draw(
         while (index < ops.len) : (index += 1) {
             if (row_x > 0 and row_x + widths[index] > inner_w) break;
             const op = ops[index];
-            const pressed = try ymui.buttons.button(ctx, @src(), op.label(), .{
+            const pressed = try ymui.Button.draw(ctx, @src(), op.label(), .{
                 .key = .{ .number = index },
                 .tag = op.tag(),
                 .size = .default,

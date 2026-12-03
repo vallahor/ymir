@@ -329,7 +329,7 @@ fn text_stepper(
         .align_y = .center,
     });
     defer ymui.row_end(ctx);
-    const less = try ymui.button(ctx, @src(), "−", .{
+    const less = try ymui.Button.wide(ctx, @src(), "−", .{
         .tag = options.less_tag,
         .disabled = !can_down,
     });
@@ -342,7 +342,7 @@ fn text_stepper(
     });
     _ = try ymui.label(ctx, @src(), value_text, .{ .wrap = .none });
     ymui.box_end(ctx);
-    const more = try ymui.button(ctx, @src(), "+", .{
+    const more = try ymui.Button.wide(ctx, @src(), "+", .{
         .tag = options.more_tag,
         .disabled = !can_up,
     });

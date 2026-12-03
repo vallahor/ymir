@@ -32,7 +32,7 @@ pub fn draw(
 ) Error!bool {
     const source = preview.mode == .source;
     const action = if (source) "Preview" else "Source";
-    if (try ymui.buttons.button(ctx, @src(), action, .{
+    if (try ymui.Button.draw(ctx, @src(), action, .{
         .tag = "markdown_mode",
         .variant = .subtle,
         .icon = .eye,
@@ -244,7 +244,7 @@ fn draw_fence(preview: *MarkdownPreview, ctx: *Context, fence: Fence, fit: Fence
     try ymui.spacer(ctx, @src(), .none);
     if (fit.diagram) {
         const action = if (source) "Show diagram" else "Show diagram source";
-        if (try ymui.icon_only(ctx, @src(), .eye, .{
+        if (try ymui.IconButton.button(ctx, @src(), .eye, .{
             .tag = "diagram_mode",
             .accessible_label = action,
             .tooltip_text = action,

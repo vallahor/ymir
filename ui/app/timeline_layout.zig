@@ -84,9 +84,9 @@ pub fn draw_first_run(ctx: *Context) Error!bool {
         "No model provider is set up yet: add an API key or sign in first",
         .{ .color = .text, .wrap = .none },
     );
-    return try ymui.button(ctx, @src(), "Set up a provider", .{
+    return try ymui.Button.wide(ctx, @src(), "Set up a provider", .{
         .tag = "first_setup",
-        .style = .filled,
+        .variant = .secondary,
     });
 }
 
@@ -417,7 +417,7 @@ pub fn draw_system_details(
         .gap = .xs,
     });
     defer ymui.column_end(ctx);
-    const clicked = try ymui.buttons.button(ctx, @src(), label, .{
+    const clicked = try ymui.Button.draw(ctx, @src(), label, .{
         .tag = "err_details",
         .variant = .subtle,
         .size = .compact,
@@ -773,7 +773,7 @@ pub fn draw_user_fold_buttons(
     });
     defer ymui.row_end(ctx);
     if (can_less) {
-        if (try ymui.buttons.button(ctx, @src(), "Show less", .{
+        if (try ymui.Button.draw(ctx, @src(), "Show less", .{
             .key = .{ .number = row_index },
             .tag = "user_show_less",
             .variant = .link,
@@ -781,13 +781,13 @@ pub fn draw_user_fold_buttons(
         })) action = .less;
     }
     if (can_more) {
-        if (try ymui.buttons.button(ctx, @src(), "Show more", .{
+        if (try ymui.Button.draw(ctx, @src(), "Show more", .{
             .key = .{ .number = row_index },
             .tag = "user_show_more",
             .variant = .link,
             .size = .compact,
         })) action = .more;
-        if (try ymui.buttons.button(ctx, @src(), "Show full message", .{
+        if (try ymui.Button.draw(ctx, @src(), "Show full message", .{
             .key = .{ .number = row_index },
             .tag = "user_show_full",
             .variant = .link,
@@ -800,7 +800,7 @@ pub fn draw_user_fold_buttons(
 /// The width of the fold controls `draw_user_fold_buttons` draws for these flags: each link
 /// button's text and side padding, and the gaps between them; 0 with no control.
 pub fn user_fold_width(ctx: *const Context, can_less: bool, can_more: bool) f32 {
-    const link_style = ctx.options.theme.style_of(ymui.buttons.Variant.link.style());
+    const link_style = ctx.options.theme.style_of(ymui.Button.Variant.link.style());
     const border: f32 = @floatFromInt(ctx.metrics.border(link_style.border));
     const pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));

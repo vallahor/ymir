@@ -12,7 +12,8 @@ const id_file = @import("id.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const layer = @import("layer.zig");
 const scroll = @import("scroll.zig");
 const text_input = @import("text_input.zig");
@@ -380,7 +381,7 @@ fn draw_clear(ctx: *Context, id: Id, state: *ListState, frame: *PickFrame) Error
         .tab_index = options.tab_index,
     });
     var tag_bytes: [tag_bytes_max]u8 = undefined;
-    if (try buttons.icon_only(ctx, clear_src, .close, .{
+    if (try IconButton.button(ctx, clear_src, .close, .{
         .tag = tag_with(&tag_bytes, options.tag, "clear", null),
         .accessible_label = "Clear selection",
         .interaction = hit,
@@ -681,7 +682,7 @@ fn draw_footer(ctx: *Context, id: Id, state: *ListState, frame: *PickFrame) Erro
     state.footer = footer;
     const hit = try element.interact(ctx, src, footer, .{ .tab_index = field.tab_index });
     var tag: [tag_bytes_max]u8 = undefined;
-    if (try buttons.button(ctx, src, frame.options.footer_label, .{
+    if (try Button.draw(ctx, src, frame.options.footer_label, .{
         .tag = tag_with(&tag, field.tag, "footer", null),
         .size = .medium,
         .interaction = hit,

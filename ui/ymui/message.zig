@@ -4,7 +4,7 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const bubble = @import("bubble.zig");
 const badge = @import("badge.zig");
 
@@ -163,7 +163,7 @@ fn footer_actions(ctx: *Context, frame: Frame, footer: id_file.Id) Error!?u32 {
     if (!visible) return null;
     var picked: ?u32 = null;
     for (actions, 0..) |action, index| {
-        if (try buttons.button(ctx, src, action.label, .{
+        if (try Button.draw(ctx, src, action.label, .{
             .key = .{ .number = index },
             .tag = action.tag,
             .variant = .subtle,

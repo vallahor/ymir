@@ -3,6 +3,8 @@
 //! check a renderer by eye. Every element that a test reaches has a tag.
 
 const std = @import("std");
+const IconButton = @import("kit/icon_button.zig");
+const Button = @import("kit/button.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
@@ -130,7 +132,7 @@ pub const Gallery = struct {
             .begin(ctx, @src());
         const count = try ctx.state(u32, card, 0, 0);
         _ = try element.label(ctx, @src(), "Element inspection", .{ .role = .h2 });
-        if (try element.button(ctx, @src(), "Increment", .{ .tag = "increment" })) {
+        if (try Button.wide(ctx, @src(), "Increment", .{ .tag = "increment" })) {
             count.* +|= 1;
         }
         var bytes: [32]u8 = undefined;
@@ -148,7 +150,7 @@ pub const Gallery = struct {
             }) catch "Build zone";
             _ = try element.label(ctx, @src(), text, .{ .key = .{ .number = i } });
         }
-        if (try element.button(ctx, @src(), "Close", .{ .tag = "inspect_close" })) {
+        if (try Button.wide(ctx, @src(), "Close", .{ .tag = "inspect_close" })) {
             gallery.inspection_open = false;
             ctx.refresh(@src());
         }
@@ -160,10 +162,11 @@ pub const Gallery = struct {
         _ = try element.label(ctx, @src(), "Gallery", .{ .role = .h2, .wrap = .none });
         try component.spacer(ctx, @src(), .none);
         _ = try element.box_begin(ctx, @src(), .{});
-        if (try component.icon_button(ctx, @src(), .menu, .{
+        if (try IconButton.button(ctx, @src(), .menu, .{
+            .size = .medium,
             .tag = "menu",
             .on = gallery.menu_open,
-            .tip = "Menu",
+            .tooltip_text = "Menu",
         })) {
             gallery.menu_open = !gallery.menu_open;
             gallery.act(.open_menu);
@@ -215,7 +218,7 @@ pub const Gallery = struct {
             layer.Overlay.end(ctx);
         }
         element.box_end(ctx);
-        if (try component.icon_button(ctx, @src(), .close, .{ .tag = "close" })) gallery.act(.close);
+        if (try IconButton.button(ctx, @src(), .close, .{ .size = .medium, .tag = "close" })) gallery.act(.close);
         component.row_end(ctx);
     }
 
@@ -223,18 +226,18 @@ pub const Gallery = struct {
         const zone = ctx.zone_begin(@src());
         defer ctx.zone_end(zone);
         _ = try component.row_begin(ctx, @src(), gallery_row(ctx, 36));
-        if (try element.button(ctx, @src(), "Save", .{ .tag = "save", .style = .filled })) {
+        if (try Button.wide(ctx, @src(), "Save", .{ .tag = "save", .variant = .secondary })) {
             gallery.toast = true;
             gallery.act(.save);
         }
-        if (try element.button(ctx, @src(), "Cancel", .{ .tag = "cancel", .style = .subtle }))
+        if (try Button.wide(ctx, @src(), "Cancel", .{ .tag = "cancel", .variant = .subtle }))
             gallery.act(.cancel);
-        _ = try element.button(ctx, @src(), "Off", .{
+        _ = try Button.wide(ctx, @src(), "Off", .{
             .tag = "off",
-            .style = .filled,
+            .variant = .secondary,
             .disabled = true,
         });
-        if (try component.icon_button(ctx, @src(), .plus, .{ .tag = "add" })) gallery.act(.add);
+        if (try IconButton.button(ctx, @src(), .plus, .{ .size = .medium, .tag = "add" })) gallery.act(.add);
         component.row_end(ctx);
     }
 
@@ -427,11 +430,11 @@ pub const Gallery = struct {
                 .begin(ctx, @src());
             _ = try element.label(ctx, @src(), "Discard the changes?", .{ .wrap = .none });
             _ = try component.row_begin(ctx, @src(), .{ .gap = .sm });
-            if (try element.button(ctx, @src(), "OK", .{ .tag = "modal_ok" })) {
+            if (try Button.wide(ctx, @src(), "OK", .{ .tag = "modal_ok" })) {
                 gallery.modal_open = false;
                 gallery.act(.modal_ok);
             }
-            if (try element.button(ctx, @src(), "Cancel", .{ .tag = "modal_cancel", .style = .subtle })) {
+            if (try Button.wide(ctx, @src(), "Cancel", .{ .tag = "modal_cancel", .variant = .subtle })) {
                 gallery.modal_open = false;
                 gallery.act(.modal_cancel);
             }

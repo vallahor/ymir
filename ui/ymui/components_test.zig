@@ -3,7 +3,6 @@
 //! frame-record parity with existing ymui widgets, zero per-frame allocations, and slot limits.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
 const command = @import("command.zig");
 const component = @import("component.zig");
 const components = @import("components.zig");
@@ -205,7 +204,7 @@ test "components: Button matches buttons.button frame record byte for byte" {
     const OldScreen = struct {
         pub fn run(_: @This(), ctx: *Context) Error!void {
             _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
-            _ = try buttons.button(ctx, @src(), "Deploy", .{
+            _ = try Button.draw(ctx, @src(), "Deploy", .{
                 .tag = "btn",
                 .variant = .primary,
                 .size = .medium,
@@ -298,7 +297,7 @@ test "components: IconButton parity, tooltip on hover, and loading state" {
     const OldScreen = struct {
         pub fn run(_: @This(), ctx: *Context) Error!void {
             _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
-            _ = try buttons.icon_only(ctx, @src(), .settings, .{
+            _ = try IconButton.button(ctx, @src(), .settings, .{
                 .tag = "gear",
                 .size = .medium,
                 .accessible_label = "Settings",

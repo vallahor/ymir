@@ -1889,30 +1889,39 @@ fn search_build(
     ymui.box_end(ctx);
     const eye: Icon = if (app.side.active_only) .eye_off else .eye;
     const eye_tip = if (app.side.active_only) "Show all sessions" else "Show active sessions only";
-    const eye_look: kit.IconAction.Look = .{
+    const eye_look: kit.IconButton.Options = .{
+        .shape = .action,
         .side = sizes.search,
         .tag = "side_active_only",
-        .tip = eye_tip,
+        .tooltip_text = eye_tip,
+        .tooltip_options = .{ .side = .above },
+        .tab = false,
     };
-    if (try kit.IconAction.button(ctx, @src(), eye, eye_look)) {
+    if (try kit.IconButton.button(ctx, @src(), eye, eye_look)) {
         app.side.active_only = !app.side.active_only;
         app.side.first = 0;
         ctx.refresh(@src());
     }
-    const open_look: kit.IconAction.Look = .{
+    const open_look: kit.IconButton.Options = .{
+        .shape = .action,
         .side = sizes.search,
         .tag = "side_open_folder",
-        .tip = "Open folder",
+        .tooltip_text = "Open folder",
+        .tooltip_options = .{ .side = .above },
+        .tab = false,
     };
-    if (try kit.IconAction.button(ctx, @src(), .folder_plus, open_look)) {
+    if (try kit.IconButton.button(ctx, @src(), .folder_plus, open_look)) {
         if (pixels) app.folder_picker_requested = true;
     }
-    const new_look: kit.IconAction.Look = .{
+    const new_look: kit.IconButton.Options = .{
+        .shape = .action,
         .side = sizes.search,
         .tag = "side_new_session",
-        .tip = "New session",
+        .tooltip_text = "New session",
+        .tooltip_options = .{ .side = .above },
+        .tab = false,
     };
-    if (try kit.IconAction.button(ctx, @src(), .square_pen, new_look)) {
+    if (try kit.IconButton.button(ctx, @src(), .square_pen, new_look)) {
         app.intent = .create;
         app.focus = .composer;
     }
@@ -1927,12 +1936,15 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .align_y = .center,
     });
     const button = @min(sizes.foot, sizes.search);
-    const look: kit.IconAction.Look = .{
+    const look: kit.IconButton.Options = .{
+        .shape = .action,
         .side = button,
         .tag = "side_settings",
-        .tip = "Settings",
+        .tooltip_text = "Settings",
+        .tooltip_options = .{ .side = .above },
+        .tab = false,
     };
-    if (try kit.IconAction.button(ctx, @src(), .oct_gear, look)) {
+    if (try kit.IconButton.button(ctx, @src(), .oct_gear, look)) {
         app.toggle_settings_window(ctx);
     }
     ymui.row_end(ctx);
@@ -2237,21 +2249,27 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     if (hot and ctx.metrics.unit == .pixel and !app.side.cmd_held) {
         const pin_tip = if (head.pinned) "Unpin" else "Pin";
         const side = sizes.icon_tile + 6;
-        const pin_look: kit.IconAction.Look = .{
+        const pin_look: kit.IconButton.Options = .{
+            .shape = .action,
             .side = side,
             .tag = "project_pin",
-            .tip = pin_tip,
+            .tooltip_text = pin_tip,
+            .tooltip_options = .{ .side = .above },
+            .tab = false,
         };
-        if (try kit.IconAction.button(ctx, @src(), .oct_pin, pin_look)) {
+        if (try kit.IconButton.button(ctx, @src(), .oct_pin, pin_look)) {
             state.pinned = !state.pinned;
             ctx.refresh(@src());
         }
-        const new_look: kit.IconAction.Look = .{
+        const new_look: kit.IconButton.Options = .{
+            .shape = .action,
             .side = side,
             .tag = "project_new",
-            .tip = "New session",
+            .tooltip_text = "New session",
+            .tooltip_options = .{ .side = .above },
+            .tab = false,
         };
-        if (try kit.IconAction.button(ctx, @src(), .square_pen, new_look)) {
+        if (try kit.IconButton.button(ctx, @src(), .square_pen, new_look)) {
             try new_session_in(app, head.project);
         }
     } else if (head.folded) {
@@ -2567,10 +2585,14 @@ fn draw_session(
         } else if (hit.hovered and ctx.metrics.unit == .pixel and !ungrouped) {
             const pinned = session_pinned(app, index);
             const pin_tip = if (pinned) "Unpin session" else "Pin session";
-            try kit.IconAction.put(ctx, pin_id, pin_hit, .oct_pin, .{
+            _ = try kit.IconButton.draw(ctx, pin_id, .oct_pin, .{
+                .shape = .action,
                 .side = sizes.icon_tile + 4,
                 .tag = "session_pin",
-                .tip = pin_tip,
+                .tooltip_text = pin_tip,
+                .tooltip_options = .{ .side = .above },
+                .tab = false,
+                .interaction = pin_hit,
             });
         } else if (ungrouped) {
             _ = try ymui.label(ctx, @src(), status_text, .{

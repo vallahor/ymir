@@ -12,7 +12,7 @@ const event_file = @import("event.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
-const buttons = @import("buttons.zig");
+const IconButton = @import("kit/icon_button.zig");
 const text_wrap = @import("text_wrap.zig");
 const text_edit = @import("text_edit.zig");
 
@@ -595,7 +595,7 @@ fn draw_accessory_input(
     });
     if (reveal_hit) |action| {
         const label = if (show.*) "Hide password" else "Show password";
-        _ = try buttons.icon_only(ctx, @src(), if (show.*) .eye_off else .eye, .{
+        _ = try IconButton.button(ctx, @src(), if (show.*) .eye_off else .eye, .{
             .tag = "input_reveal",
             .accessible_label = label,
             .tooltip_text = label,
@@ -607,7 +607,7 @@ fn draw_accessory_input(
     }
     if (clear_hit) |action| {
         if (buffer.len > 0) {
-            _ = try buttons.icon_only(ctx, @src(), .close, .{
+            _ = try IconButton.button(ctx, @src(), .close, .{
                 .tag = "input_clear",
                 .accessible_label = "Clear text",
                 .tooltip_text = "Clear text",
