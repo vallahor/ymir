@@ -323,4 +323,5 @@ test {
     _ = @import("settings_page_test.zig");
     _ = @import("elements_test.zig");
     _ = @import("components_test.zig");
+    _ = @import("kit_test.zig");
 }
