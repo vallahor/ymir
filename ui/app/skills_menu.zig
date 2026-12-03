@@ -363,25 +363,22 @@ pub const SkillsMenu = struct {
         menu.cursor = @min(menu.cursor, loaded + 1);
         if (available == 0) menu.sub_shown = false;
         if (available > 0) menu.sub_cursor = @min(menu.sub_cursor, available - 1);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "skills_main",
-            .width = .{ .fixed = main.width },
-            .clip_x = main.pixel,
-        });
-        defer ymui.column_end(ctx);
+        var tree = elements.open(ctx);
+        const main_column = div().at(@src()).flex_col().tag("skills_main")
+            .w(.{ .fixed = main.width });
+        const column = try tree.begin_free(ctx, if (main.pixel)
+            main_column.overflow_x_hidden()
+        else
+            main_column);
+        defer column.end(ctx);
         if (loaded == 0) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = if (main.pixel) .{ .fixed = scaled(ctx, ROW_HEIGHT) } else .fit,
-                .padding_x = if (main.pixel) .md else .none,
-                .align_y = .center,
-            });
-            _ = try ymui.label(ctx, @src(), LOADED_NONE_TEXT, .{
-                .role = .small,
-                .color = .faint,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
+            var none_tree = elements.open(ctx);
+            defer none_tree.close();
+            try none_tree.lower(ctx, div().at(@src()).w(.grow)
+                .h(if (main.pixel) .{ .fixed = scaled(ctx, ROW_HEIGHT) } else .fit)
+                .px(if (main.pixel) .md else .none).items_center()
+                .child(elements.text(LOADED_NONE_TEXT).text_role(.small).text_color(.faint)
+                .whitespace_nowrap()));
         }
         const picked = try skill_rows(ctx, palette, true, menu.cursor, .{
             .lit = !menu.sub_shown,
