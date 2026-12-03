@@ -34,8 +34,10 @@ const BUILD_SECONDS = 3600;
 const GIT_SECONDS = 60;
 /// The most output of a child process that is kept.
 const OUTPUT_BYTES_MAX = 16 << 20;
-/// The tail of a failed build's stderr that the report shows.
-const STDERR_TAIL_BYTES = 4000;
+/// The most bytes from the first `error:` line of a failed build's stderr that the report shows.
+const STDERR_HEAD_BYTES = 3000;
+/// The most bytes of the end of a failed build's stderr that the report shows.
+const STDERR_TAIL_BYTES = 2000;
 const ZON_BYTES_MAX = 1 << 20;
 const NOTICES_BYTES_MAX = 1 << 20;
 const OUT_DEFAULT = "zig-out/release";
@@ -355,8 +357,10 @@ fn run_system(
         const files = try resolve(context, release, stage, report, packages);
         if (release.fff and !options.dry and options.all) {
             const library = fff_source(files);
+            // A missing library fails the run: a release set without one of its archives is
+            // not a release, and no archive is made without its library.
             if (!exists(context.io, library)) {
-                try report.out.print("skip      {s}: no fff library for {t}-{t} at {s}\n", .{
+                try report.fail("{s}: no fff library for {t}-{t} at {s}", .{
                     name,
                     system.os,
                     system.arch,
@@ -447,8 +451,49 @@ fn build(
         else => false,
     };
     if (ok) return;
-    const tail = result.stderr[result.stderr.len -| STDERR_TAIL_BYTES..];
-    try report.fail("zig build: {any}\n{s}", .{ result.term, tail });
+    const part = excerpt(result.stderr);
+    if (part.omitted == 0) {
+        try report.fail("zig build: {any}\n{s}{s}", .{ result.term, part.head, part.tail });
+    } else {
+        try report.fail("zig build: {any}\n{s}\n... {d} bytes left out ...\n{s}", .{
+            result.term,
+            part.head,
+            part.omitted,
+            part.tail,
+        });
+    }
+}
+
+/// The parts of a failed build's stderr that the report shows: a nested build prints its first
+/// error far before its summary, so the head keeps the cause and the tail the summary.
+const Excerpt = struct {
+    /// From the line of the first `error:`, else from the start.
+    head: []const u8,
+    /// The count of stderr bytes that head and tail leave out.
+    omitted: usize,
+    tail: []const u8,
+};
+
+fn excerpt(stderr: []const u8) Excerpt {
+    if (stderr.len <= STDERR_HEAD_BYTES + STDERR_TAIL_BYTES) {
+        return .{ .head = stderr, .omitted = 0, .tail = "" };
+    }
+    const tail_start = stderr.len - STDERR_TAIL_BYTES;
+    const first = std.mem.find(u8, stderr, "error:") orelse 0;
+    const line_start = if (std.mem.findScalarLast(u8, stderr[0..first], '\n')) |newline|
+        newline + 1
+    else
+        0;
+    // A first error inside the tail shows in the tail.
+    const head_start = @min(line_start, tail_start);
+    const head_end = @min(head_start + STDERR_HEAD_BYTES, tail_start);
+    const part: Excerpt = .{
+        .head = stderr[head_start..head_end],
+        .omitted = stderr.len - (head_end - head_start) - STDERR_TAIL_BYTES,
+        .tail = stderr[tail_start..],
+    };
+    std.debug.assert(part.head.len + part.omitted + part.tail.len == stderr.len);
+    return part;
 }
 
 /// The fff library of a release: --fff, else YMIR_FFF_LIB for a release of this machine, else
@@ -909,6 +954,32 @@ test "release: the archive's line replaces its old line, the other lines stay in
         try merge_sums(arena, old, c_new),
     );
     try testing.expectEqualStrings(c_new ++ "\n", try merge_sums(arena, "", c_new));
+}
+
+// no reference test: `git grep -n -E 'stderr|error:' a0301b53d -- tools/release` finds only
+// otool lines of macos.sh; the reference prints no excerpt of a nested build.
+test "release: a failed build's excerpt keeps the first error line and the tail" {
+    const noise: [6000]u8 = @splat('n');
+    const first = "server/src/a.zig:1:1: error: the first error\n";
+    const padding: [10000]u8 = @splat('m');
+    const end = "build summary: 1/9 steps failed\n";
+    const stderr = &noise ++ "\n" ++ first ++ &padding ++ end;
+    const part = excerpt(stderr);
+    try testing.expect(std.mem.startsWith(u8, part.head, first));
+    try testing.expectEqual(STDERR_HEAD_BYTES, part.head.len);
+    try testing.expect(std.mem.endsWith(u8, part.tail, end));
+    try testing.expectEqual(STDERR_TAIL_BYTES, part.tail.len);
+    try testing.expectEqual(stderr.len - part.head.len - part.tail.len, part.omitted);
+
+    const short = "a.zig:1:1: error: short\n";
+    const whole = excerpt(short);
+    try testing.expectEqualStrings(short, whole.head);
+    try testing.expectEqual(0, whole.omitted);
+    try testing.expectEqualStrings("", whole.tail);
+
+    const plain = excerpt(&padding ++ end);
+    try testing.expectEqualStrings(padding[0..STDERR_HEAD_BYTES], plain.head);
+    try testing.expect(std.mem.endsWith(u8, plain.tail, end));
 }
 
 // no reference test: build tool moved from tools/release.lua; proof:
