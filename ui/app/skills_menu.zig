@@ -501,12 +501,7 @@ fn separator(ctx: *Context) Error!void {
         .padding_x = .sm,
         .padding_top = .sm,
     });
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .{ .fixed = @max(1, @round(scaled(ctx, 1))) },
-        .fill = .border,
-    });
-    ymui.box_end(ctx);
+    try ymui.components.Rule.put_h(ctx, @src(), @max(1, @round(scaled(ctx, 1))));
     ymui.column_end(ctx);
 }
 
