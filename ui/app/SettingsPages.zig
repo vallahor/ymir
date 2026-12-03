@@ -11,6 +11,8 @@ const SettingsRow = ymui.components.SettingsRow;
 const toasts_file = @import("toasts.zig");
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const Error = ymui.context.Error || std.mem.Allocator.Error;
 const Allocator = std.mem.Allocator;
 
@@ -321,25 +323,21 @@ fn text_stepper(
     can_up: bool,
     options: controls.StepperOptions,
 ) Error!i8 {
-    _ = try ymui.row_begin(ctx, src, .{
-        .key = options.key,
-        .gap = .sm,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    const id = try ctx.make_id(src, options.key);
+    var tree = elements.open(ctx);
+    const row = try tree.begin_free(ctx, div().with_id(id).gap(.sm).items_center());
+    defer row.end(ctx);
     const less = try ymui.button(ctx, @src(), "−", .{
         .tag = options.less_tag,
         .disabled = !can_down,
     });
     const scale = ctx.metrics.line / 20;
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = if (ctx.metrics.unit == .pixel) 64 * scale else 6 },
-        .height = .{ .fixed = if (ctx.metrics.unit == .pixel) 28 * scale else 1 },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), value_text, .{ .wrap = .none });
-    ymui.box_end(ctx);
+    const pixel = ctx.metrics.unit == .pixel;
+    var value_tree = elements.open(ctx);
+    defer value_tree.close();
+    try value_tree.lower(ctx, div().at(@src()).w(.{ .fixed = if (pixel) 64 * scale else 6 })
+        .h(.{ .fixed = if (pixel) 28 * scale else 1 }).justify_center().items_center()
+        .child(elements.text(value_text).whitespace_nowrap()));
     const more = try ymui.button(ctx, @src(), "+", .{
         .tag = options.more_tag,
         .disabled = !can_up,
