@@ -332,15 +332,12 @@ pub fn build(b: *std.Build) void {
     }
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
-    const smoke = b.addRunArtifact(exe);
+    const smoke = gate_run(b, "smoke");
     for ([_][]const u8{ "YMIR_SMOKE_ROOT", "YMIR_SCRATCH" }) |key| {
         if (b.graph.environ_map.get(key)) |value| smoke.setEnvironmentVariable(key, value);
     }
-    smoke.setCwd(b.path("."));
-    smoke.addArgs(&.{ "script", "tools/smoke.lua" });
     smoke.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
     smoke.step.dependOn(b.getInstallStep());
-    smoke.has_side_effects = true;
     const smoke_text = "Run the one-shot client in a throwaway project with the fake provider";
     b.step("smoke", smoke_text).dependOn(&smoke.step);
     // `zig build release_dry`: the release plan for this machine with the inputs of this repository
@@ -1442,6 +1439,7 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "reference_tests",
     "parity_ledger",
     "state_conformance",
+    "smoke",
 };
 
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1450,8 +1448,10 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    // The state check reads the databases and guards its private roots like the servers do.
-    if (std.mem.eql(u8, name, "state_conformance")) {
+    // The state check and the smoke guard their private roots like the servers do.
+    const state_check = std.mem.eql(u8, name, "state_conformance");
+    const smoke = std.mem.eql(u8, name, "smoke");
+    if (state_check or smoke) {
         const state_paths = b.createModule(.{
             .root_source_file = b.path("shared/state_paths.zig"),
             .target = b.graph.host,
@@ -1464,6 +1464,28 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .link_libc = true,
             .imports = &.{.{ .name = "state_paths", .module = state_paths }},
         }));
+        module.link_libc = true;
+    }
+    // The smoke drives ymir-tui in a pseudo terminal with the clients' terminal model.
+    if (smoke) {
+        const pty = b.createModule(.{
+            .root_source_file = b.path("shared/pty.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        if (b.graph.host.result.os.tag != .windows) {
+            const ghostty = b.dependency("ghostty", .{
+                .target = b.graph.host,
+                .optimize = .Debug,
+                .simd = false,
+            });
+            pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+        }
+        module.addImport("pty", pty);
+    }
+    // The state check reads the databases.
+    if (state_check) {
         const sqlite = b.createModule(.{
             .root_source_file = b.path("shared/sqlite.zig"),
             .target = b.graph.host,
@@ -1472,7 +1494,6 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         });
         link_sqlite(b, &.{sqlite}, b.graph.host);
         module.addImport("sqlite", sqlite);
-        module.link_libc = true;
     }
     return module;
 }
