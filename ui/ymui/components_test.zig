@@ -39,6 +39,7 @@ const Spinner = components.Spinner;
 const Badge = components.Badge;
 const Kbd = components.Kbd;
 const Toggle = components.Toggle;
+const Clipboard = components.Clipboard;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -1273,5 +1274,40 @@ test "components: Toggle records as Toggle.draw and its click fires the listener
         try new_t.click_tag(new_ctx, "wrap");
         _ = try new_t.settle(new_ctx, root);
         try expect_equal(@as(u32, 1), view.clicks);
+    }
+}
+
+// no reference test: git grep -n "fn div" a0301b53d -- src has 0 hits; the reference app has
+// no element API, so the element is checked against the begin/end copy button.
+test "components: Clipboard records as Clipboard.draw and a click copies its value" {
+    const Old = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .padding = .sm });
+            _ = try Clipboard.draw(ctx, @src(), "src/a.zig", .{ .tag = "copy" });
+            element.box_end(ctx);
+        }
+    };
+    const New = struct {
+        pub fn render(_: *@This(), _: *Window, _: *elements.Cx(@This())) Element {
+            return div().p(.sm).child(Clipboard.new("src/a.zig").tag("copy"));
+        }
+    };
+    for ([2]metrics.Metrics{ PIXELS, CELLS }) |m| {
+        const old_ctx = try Context.create(gpa, .{});
+        defer old_ctx.destroy(gpa);
+        var old_t: Testing = .init(gpa, m);
+        defer old_t.deinit();
+        _ = try old_t.settle(old_ctx, Old{});
+        const new_ctx = try Context.create(gpa, .{});
+        defer new_ctx.destroy(gpa);
+        var new_t: Testing = .init(gpa, m);
+        defer new_t.deinit();
+        var view: New = .{};
+        const root: elements.Root(New) = .{ .view = &view };
+        _ = try new_t.settle(new_ctx, root);
+        try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+        try new_t.click_tag(new_ctx, "copy");
+        _ = try new_t.settle(new_ctx, root);
+        try std.testing.expectEqualStrings("src/a.zig", new_t.clipboard_text());
     }
 }

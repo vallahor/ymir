@@ -5,7 +5,7 @@ const Testing = @import("testing.zig").Testing;
 
 const gpa = std.testing.allocator;
 const modes = [_]metrics.Metrics{ .cells(60, 30), .pixels(.{ .width = 480, .height = 440 }, 1) };
-const clipboard = @import("clipboard.zig");
+const Clipboard = @import("kit/clipboard.zig");
 const renderer = @import("renderer.zig");
 
 const Screen = struct {
@@ -14,7 +14,7 @@ const Screen = struct {
     show_label: bool = false,
 
     pub fn run(screen: Screen, ctx: *context.Context) context.Error!void {
-        _ = try clipboard.copy_button(ctx, @src(), screen.value, .{
+        _ = try Clipboard.draw(ctx, @src(), screen.value, .{
             .tag = "copy",
             .disabled = screen.disabled,
             .show_label = screen.show_label,
