@@ -33,6 +33,8 @@ const Id = id_file.Id;
 const ViewIndex = elements.ViewIndex;
 const Window = elements.Window;
 
+pub const ToastCard = @import("kit/toast_card.zig");
+
 /// The most stateful widget slots that one `mount` can hold.
 pub const SLOTS_MAX: u32 = elements.SLOTS_MAX;
 

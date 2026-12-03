@@ -7,7 +7,8 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
 const layer = @import("layer.zig");
-const toast_card = @import("toast_card.zig");
+const elements = @import("elements.zig");
+const toast_card = @import("kit/toast_card.zig");
 const measured_list = @import("measured_list.zig");
 const view = @import("view.zig");
 const scroll = @import("scroll.zig");
@@ -389,19 +390,14 @@ pub const Gallery = struct {
                     .align_y = .center,
                 },
             });
-            if (pixel) {
-                const saved_card = toast_card.pixels(ctx, .none, .border_focus);
-                _ = try element.box_begin(ctx, @src(), saved_card);
-                try toast_card.message(ctx, @src(), "Saved");
-            } else {
-                _ = try element.label(ctx, @src(), "Saved", .{ .wrap = .none });
-            }
-            if (try toast_card.button(ctx, @src(), .close, "toast_close")) {
+            if (!pixel) _ = try element.label(ctx, @src(), "Saved", .{ .wrap = .none });
+            var saved: SavedToast = .{};
+            try elements.mount(ctx, SavedToast, &saved, SavedToast.render);
+            if (saved.closed) {
                 gallery.toast = false;
                 gallery.act(.toast_close);
                 ctx.refresh(@src());
             }
-            if (pixel) element.box_end(ctx);
             layer.layer_end(ctx);
         }
         if (gallery.modal_open) {
@@ -438,6 +434,27 @@ pub const Gallery = struct {
             component.row_end(ctx);
             layer.layer_end(ctx);
         }
+    }
+};
+
+/// The Saved notice: the card and its message in pixels, the close button alone in cells.
+const SavedToast = struct {
+    closed: bool = false,
+
+    fn render(
+        saved: *SavedToast,
+        window: *elements.Window,
+        cx: *elements.Cx(SavedToast),
+    ) elements.Element {
+        _ = saved;
+        const ctx = window.context();
+        const close = toast_card.close(ctx, "toast_close").on_click(cx.listener(on_close));
+        if (ctx.metrics.unit == .cell) return close;
+        return toast_card.new(ctx, .border_focus).child(toast_card.message("Saved")).child(close);
+    }
+
+    fn on_close(saved: *SavedToast, _: *elements.Cx(SavedToast)) void {
+        saved.closed = true;
     }
 };
 

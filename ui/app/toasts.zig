@@ -13,11 +13,11 @@ const assert = std.debug.assert;
 
 pub const Error = ymui.context.Error;
 const ColorToken = ymui.command.ColorToken;
-const Icon = ymui.command.Icon;
 const elements = ymui.elements;
 const Element = elements.Element;
 const Window = elements.Window;
 const div = elements.div;
+const ToastCard = ymui.components.ToastCard;
 
 /// The toasts that show at once: a new one drops the oldest.
 pub const TOAST_MAX: u32 = 4;
@@ -644,68 +644,27 @@ const Card = struct {
             .undo => "Undo (⌘Z)",
             .info => null,
         };
-        const box = div().id_index(card.at).tag("toast").gap(.lg).bg(.surface)
-            .border(.thin).border_color(border).items_center();
-        if (ctx.metrics.unit == .pixel) {
-            var height = 36 * (ctx.metrics.line / 20);
-            if (toast.kind == .failure) {
-                _ = box.child(error_card(ctx, card, &height, button_text.?).column());
-            } else _ = box.child(message_line(toast.text()));
-            const theme = &ctx.options.theme;
-            const override = if (border == .success) theme.notice_success_border else null;
-            _ = box.w(.{ .fixed = card.width }).h(.{ .fixed = height }).px(.lg)
-                .border_rgba(override).overlay_border().popup_shadow().rounded(.card);
-        } else {
-            _ = box.w(.{ .fixed = 40 }).p(.sm).rounded(.round).child(message_line(toast.text()));
-        }
+        const box = ToastCard.new(ctx, border).id_index(card.at);
+        if (ctx.metrics.unit == .pixel and toast.kind == .failure) {
+            var height = ToastCard.height(ctx);
+            const column = error_card(ctx, card, &height, button_text.?).column();
+            _ = box.child(column).h(.{ .fixed = height });
+        } else _ = box.child(ToastCard.message(toast.text()));
         if (toast.kind == .failure or toast.kind == .info) {
             _ = box.tooltip_with(toast.text(), .{ .side = .above });
         }
         if (button_text) |label| {
             const listener = cx.listener_with(press, @backingInt(Press.button));
-            _ = box.child(control(ctx, label).on_click(listener));
+            _ = box.child(ToastCard.action(ctx, "toast_button", label).on_click(listener));
         }
-        return box.child(control(ctx, null).tooltip_with("Dismiss", .{ .side = .above })
-            .on_click(cx.listener_with(press, @backingInt(Press.close))));
+        const close = ToastCard.close(ctx, "toast_x").tooltip_with("Dismiss", .{ .side = .above });
+        return box.child(close.on_click(cx.listener_with(press, @backingInt(Press.close))));
     }
 
     fn press(card: *Card, cx: *elements.Cx(Card)) void {
         card.pressed = @fromBackingInt(cx.tag());
     }
 };
-
-/// A one-line notice: it takes the room that the buttons leave, and the rest is cut.
-fn message_line(bytes: []const u8) Element {
-    return div().w_full().overflow_x_hidden().child(elements.text(bytes).whitespace_nowrap());
-}
-
-/// The action button of a card by its label, or the close button (null). In pixels the buttons
-/// take the full card height and paint only their text; in cells they are a button and an icon
-/// button.
-fn control(ctx: *const Context, action: ?[]const u8) Element {
-    const name = if (action == null) "toast_x" else "toast_button";
-    if (ctx.metrics.unit == .cell) {
-        if (action) |label| return elements.Button.new(name).tag(name).label(label);
-        const side = ymui.element.ButtonSize.medium.height(&ctx.metrics);
-        return div().id(name).tag(name).style(.icon).w(side).h(side).justify_center()
-            .items_center().overlay_border().focusable().semantic(.button)
-            .accessible_label("close")
-            .child(close_glyph().icon_size(.medium));
-    }
-    const box = div().id(name).tag(name).semantic(.button).h_full().justify_center()
-        .items_center().overlay_border().border_color(.focus).focus(.{ .border_kind = .thin })
-        .focusable();
-    if (action) |label| {
-        return box.accessible_label(label).text_color(.accent).hover(.{ .text = .strong })
-            .child(elements.text(label).whitespace_nowrap());
-    }
-    return box.accessible_label("Close").w(.{ .fixed = ctx.metrics.line }).text_color(.faint)
-        .hover(.{ .text = .text }).child(close_glyph());
-}
-
-fn close_glyph() Element {
-    return elements.text(Icon.close.glyph()).icon(.close).whitespace_nowrap();
-}
 
 /// Settings → Recent errors section: newest first, each with Copy (src/gui/app_toasts.odin:224).
 pub fn draw_recent_errors(toasts: *const Toasts, ctx: *Context) Error!void {

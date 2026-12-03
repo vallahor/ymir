@@ -33,7 +33,6 @@ pub const view = @import("view.zig");
 pub const measured_list = @import("measured_list.zig");
 pub const scroll = @import("scroll.zig");
 pub const text_wrap = @import("text_wrap.zig");
-pub const toast_card = @import("toast_card.zig");
 pub const gallery = @import("gallery.zig");
 pub const GalleryKit = @import("gallery_kit.zig");
 pub const renderer = @import("renderer.zig");
@@ -323,4 +322,5 @@ test {
     _ = @import("settings_page_test.zig");
     _ = @import("elements_test.zig");
     _ = @import("components_test.zig");
+    _ = @import("kit/toast_card.zig");
 }
