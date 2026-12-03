@@ -22,6 +22,14 @@ count: u32 = 0,
 
 pub const Cx = elements.Cx(Chat);
 
+/// A chat with its first `count` messages.
+pub fn sample(count: u32) Chat {
+    std.debug.assert(count <= MESSAGES_MAX);
+    var chat: Chat = .{ .count = count };
+    for (chat.messages[0..count], 0..) |*message, index| message.* = NAMES[index % NAMES.len];
+    return chat;
+}
+
 pub fn render(chat: *Chat, window: *Window, cx: *Cx) Element {
     _ = window;
     return div().flex().flex_col().size_full().gap(.sm).p(.lg).tag("chat")
