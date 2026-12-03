@@ -141,16 +141,16 @@ pub fn finish(ctx: *Context) Error!void {
     if (ask.owner != state.owner) {
         const warm = switch (state.phase) {
             .visible => true,
-            .idle, .muted => ctx.now_ms < state.deadline_ms,
-            .waiting => false,
+            .idle => ctx.now_ms < state.deadline_ms,
+            .waiting, .muted => false,
         };
         state.owner = ask.owner;
         state.phase = if (warm) .visible else .waiting;
         state.deadline_ms = ctx.now_ms +| COLD_MS;
     }
     if (ctx.pointer_focus.items.len != 0) {
-        if (state.phase == .visible) state.deadline_ms = ctx.now_ms +| WARM_MS;
         state.phase = .muted;
+        state.deadline_ms = 0;
     }
     switch (state.phase) {
         .idle => unreachable,

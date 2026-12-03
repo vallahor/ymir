@@ -729,10 +729,7 @@ pub const Timeline = struct {
                     }
                 }
                 tool.is_message = fields.@"x-ymir/message";
-                const out_run = result_run(fields.tool, fields.output);
-                const run_id: []const u8 = if (out_run.len > 0)
-                    out_run
-                else if (fields.args == .object)
+                const run_id: []const u8 = if (fields.args == .object)
                     string_field(fields.args.object, "run") orelse
                         string_field(fields.args.object, "to") orelse
                         string_field(fields.args.object, "id") orelse ""
@@ -1201,39 +1198,6 @@ fn retained_envelope(result: wire.Value) ?std.json.ObjectMap {
 /// `result.nestedCalls` with a patch, as a path line and its patch lines. A last `\` line counts
 /// the records not shown (the server's `omitted` and the records past either size limit).
 /// A write's or an edit's: the `patch` of its result. "": none.
-/// Extracts the run id a worker tool's result names (`Started yw_...`, `Sent to yw_...`,
-/// `Call #N sent to yw_...`, `#M from yw_...`).
-/// reference: src/agent/adapter.odin:684-713 (result_run)
-fn result_run(tool_name: []const u8, output: []const u8) []const u8 {
-    if (output.len == 0) return "";
-    const out = std.mem.trimStart(u8, output, " \t\r\n");
-    var id: []const u8 = "";
-    if (std.mem.eql(u8, tool_name, "start") or std.mem.eql(u8, tool_name, "ymir_start")) {
-        if (!std.mem.startsWith(u8, out, "Started ")) return "";
-        id = out["Started ".len..];
-    } else if (std.mem.eql(u8, tool_name, "msg") or std.mem.eql(u8, tool_name, "ymir_msg")) {
-        if (std.mem.startsWith(u8, out, "Sent to ")) {
-            id = out["Sent to ".len..];
-            const first_line = id[0 .. std.mem.findScalar(u8, id, '\n') orelse id.len];
-            if (std.mem.find(u8, first_line, ", ") != null) return "";
-        } else if (std.mem.startsWith(u8, out, "Call #")) {
-            const at = std.mem.find(u8, out, " sent to ") orelse return "";
-            id = out[at + " sent to ".len ..];
-        } else if (std.mem.startsWith(u8, out, "#")) {
-            const first_line = out[0 .. std.mem.findScalar(u8, out, '\n') orelse out.len];
-            const at = std.mem.find(u8, first_line, " from ") orelse return "";
-            id = first_line[at + " from ".len ..];
-        } else return "";
-    } else {
-        return "";
-    }
-    if (std.mem.startsWith(u8, id, "sup:")) return "";
-    if (std.mem.findAny(u8, id, " (,;:\n\r")) |end| id = id[0..end];
-    if (std.mem.endsWith(u8, id, ".")) id = id[0 .. id.len - 1];
-    if (std.mem.eql(u8, id, "supervisor") or std.mem.eql(u8, id, "everyone")) return "";
-    return id;
-}
-
 fn tool_patch(
     scratch: Allocator,
     fields: wire.ToolCallData,
@@ -2173,34 +2137,4 @@ test "timeline: turn.started and turn.completed update session_status immediatel
         \\"data":{"turn":"t_2","status":"interrupted"}}
     ));
     try testing.expectEqual(wire.SessionStatus.interrupted, timeline.session_status);
-}
-
-// reference: src/agent/adapter.odin:684-713 (tool_result_run)
-test "timeline: result_run extracts worker run id from codemode start and mail results" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var timeline: Timeline = .init(testing.allocator);
-    defer timeline.deinit();
-
-    _ = try apply_text(&timeline, arena,
-        \\{"session":"s","seq":1,"type":"item.completed","data":{"id":"c1","kind":"tool_call",
-        \\"status":"completed","data":{"tool":"codemode","args":{"code":"start{task='x'}"},
-        \\"result":{"text":"Started yw_abc123."}}}}
-    );
-    try testing.expectEqualStrings("yw_abc123", timeline.row(0).tool_run);
-
-    _ = try apply_text(&timeline, arena,
-        \\{"session":"s","seq":2,"type":"item.completed","data":{"id":"c2","kind":"tool_call",
-        \\"status":"completed","data":{"tool":"codemode","args":{"code":"msg{text='hi'}"},
-        \\"result":{"text":"Call #1 sent to yw_def456"}}}}
-    );
-    try testing.expectEqualStrings("yw_def456", timeline.row(1).tool_run);
-
-    _ = try apply_text(&timeline, arena,
-        \\{"session":"s","seq":3,"type":"item.completed","data":{"id":"c3","kind":"tool_call",
-        \\"status":"completed","data":{"tool":"codemode","args":{"code":"wait{}"},
-        \\"result":{"text":"#2 from yw_ghi789: ready"}}}}
-    );
-    try testing.expectEqualStrings("yw_ghi789", timeline.row(2).tool_run);
 }

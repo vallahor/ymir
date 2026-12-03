@@ -17,7 +17,6 @@ const sidebar_card = @import("sidebar_card.zig");
 const sidebar_detail = @import("sidebar_detail.zig");
 const sidebar_actions = @import("sidebar_actions.zig");
 const sidebar_plan = @import("sidebar_plan.zig");
-const plan_view = @import("plan_view.zig");
 const ctx_menu_file = @import("ctx_menu.zig");
 const state_file = @import("state.zig");
 const toasts_file = @import("toasts.zig");
@@ -1762,7 +1761,6 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
     else
         "";
     const state = if (current) app.workers.states[i] else app.side.background.states[i];
-    var progress_buf: [1024]u8 = undefined;
     var worker: sidebar_card.Worker = .{
         .title = if (title.len > 0) title else "Unnamed worker",
         .id = run,
@@ -1776,20 +1774,7 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
         worker.description = app.workers.description(i);
         worker.snapshot = app.workers.snapshot(i);
         worker.result = app.workers.meta[i].result.get();
-        var owned_buf: [16]i64 = undefined;
-        const owned = app.plan.owned_plans_for(run, &owned_buf);
-        const own_plan = if (owned.active > 0) owned.active else app.workers.own_plans[i];
-        const plan_id = app.workers.plans[i];
-        const plan_step = app.workers.plan_steps[i];
-        const detail = plan_view.worker_progress_detail_buf(
-            &app.plan,
-            plan_id,
-            plan_step,
-            own_plan,
-            run,
-            &progress_buf,
-        );
-        worker.progress = if (detail.len > 0) detail else app.workers.meta[i].plan_summary.get();
+        worker.progress = app.workers.meta[i].plan_summary.get();
         if (app.workers.meta[i].ended_ms > 0) {
             worker.ended_s = @divTrunc(app.workers.meta[i].ended_ms, 1000);
         }
@@ -2823,56 +2808,10 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         .{ .act = if (cite_disabled) .cite_disabled else .cite, .label = "Cite in Main", .tag = "target_cite" },
         .{ .act = if (ask_disabled) .ask_disabled else .ask, .label = "Ask to send message…", .tag = "target_message" },
     };
-    const has_model_row = menu.target.kind == .worker and
-        menu.target.worker_kind == .ymir and menu.target.id != null;
-    const extra_rows: usize = @intFromBool(has_model_row) + @intFromBool(paused);
-    const total_rows: u8 = @intCast(actions.len + extra_rows);
-    var key_enter = false;
-    for (ctx.frame_events()) |*ev| {
-        if (ev.handled or ev.data != .key) continue;
-        const key = ev.data.key;
-        if (key.action != .press or total_rows == 0) continue;
-        switch (key.code) {
-            .down => {
-                menu.hi = if (menu.hi) |h| (h + 1) % total_rows else 0;
-                ctx.handle(ev, @src());
-                ctx.refresh(@src());
-            },
-            .up => {
-                menu.hi = if (menu.hi) |h|
-                    (if (h == 0) total_rows - 1 else h - 1)
-                else
-                    total_rows - 1;
-                ctx.handle(ev, @src());
-                ctx.refresh(@src());
-            },
-            .home => {
-                menu.hi = 0;
-                ctx.handle(ev, @src());
-                ctx.refresh(@src());
-            },
-            .end => {
-                menu.hi = total_rows - 1;
-                ctx.handle(ev, @src());
-                ctx.refresh(@src());
-            },
-            .enter => {
-                if (menu.hi != null) {
-                    key_enter = true;
-                    ctx.handle(ev, @src());
-                }
-            },
-            else => {},
-        }
-    }
-    for (actions, 0..) |item, row_i| {
+    for (actions) |item| {
         const src = @src();
         const tip = sidebar_actions.side_target_tip(&menu.target, &sessions, draft_state, item.act);
-        const hi = menu.hi != null and menu.hi.? == row_i;
-        const picked = try ymui.list_item(ctx, src, item.label, .{
-            .tag = item.tag,
-            .selected = hi,
-        }) or (key_enter and hi);
+        const picked = try ymui.list_item(ctx, src, item.label, .{ .tag = item.tag });
         const item_id = ymui.id.make(layer, src, .none);
         if (tip.len > 0) try ymui.tooltip(ctx, item_id, tip, .beside);
         if (picked) {
@@ -2977,17 +2916,7 @@ fn draw_child(
         app.selected = child.owner;
         app.side.card_closed = id;
         if (current) {
-            if (needs_you) {
-                app.cleanup.open_worker(.{
-                    .id = run,
-                    .label = title,
-                    .result = app.workers.meta[i].result.get(),
-                    .project_dir = app.project_root(),
-                    .needs_you = true,
-                });
-            } else {
-                app.open_worker(i);
-            }
+            app.open_worker(i);
         } else {
             app.side.pending = app.side.background.ids[i];
             app.intent = .{ .open = child.owner };
@@ -3075,9 +3004,8 @@ fn draw_child(
         .needs_you = needs_you,
         .paused = app.side.background.meta[i].paused,
     };
-    // Verified Git worktree counts from the host win; otherwise recorded transcript counts show.
-    const host_ready = current and app.workers.meta[i].diff_ready;
-    const live = if (current and !host_ready) app.worker_diff.shown(run) else null;
+    // The worker's transcript counts win; without a read, the host's counts show.
+    const live = if (current) app.worker_diff.shown(run) else null;
     const counts: sidebar_detail.DiffCounts = if (live) |transcript| transcript else if (current) .{
         .added = app.workers.meta[i].diff_add,
         .deleted = app.workers.meta[i].diff_del,
@@ -3089,26 +3017,7 @@ fn draw_child(
         .deleted = app.side.background.meta[i].diff_del,
         .ready = app.side.background.meta[i].diff_ready,
     };
-    var prog_buf: [256]u8 = undefined;
-    const progress_text: []const u8 = if (current) blk: {
-        var owned_buf: [16]i64 = undefined;
-        const owned = app.plan.owned_plans_for(run, &owned_buf);
-        const own_plan = if (owned.active > 0) owned.active else app.workers.own_plans[i];
-        const plan_id = app.workers.plans[i];
-        const plan_step = app.workers.plan_steps[i];
-        if (plan_id != 0 or own_plan != 0) {
-            try app.plan.request_read(app.gpa, app.project_root(), false);
-        }
-        const computed = plan_view.worker_progress_text_buf(
-            &app.plan,
-            plan_id,
-            plan_step,
-            own_plan,
-            run,
-            &prog_buf,
-        );
-        break :blk if (computed.len > 0) computed else app.workers.meta[i].plan_summary.get();
-    } else "";
+    const progress_text = if (current) app.workers.meta[i].plan_summary.get() else "";
     const col_width = @max(0, row_width - inset - row_left - sizes.worker_arrow - sizes.row_right);
     try sidebar_detail.draw(
         ctx,
@@ -3276,17 +3185,10 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                     hidden_count += 1;
                 }
             }
-            var cleanup_count: u32 = 0;
-            if (p_idx == current_project(app)) {
-                for (0..app.workers.count) |wi| {
-                    if (app.workers.meta[wi].needs_you) cleanup_count += 1;
-                }
-            }
             break :blk ctx_menu_file.CtxMenu.project_rows(.{
                 .pinned = pinned,
                 .is_current_dir = p_idx == 0,
                 .hidden_count = hidden_count,
-                .cleanup_waiting = cleanup_count,
             }, &items_buf, &hidden_buf, &cleanup_buf);
         },
         else => {
@@ -3427,27 +3329,6 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                     }
                     i += 1;
                 }
-                ctx.refresh(@src());
-            }
-        },
-        .worker_cleanup => {
-            const CleanupDialog = @import("CleanupDialog.zig");
-            var buf: [workers.WORKERS_MAX]CleanupDialog.WorkerInput = undefined;
-            var n: usize = 0;
-            for (0..app.workers.count) |wi| {
-                const idx: u32 = @intCast(wi);
-                if (!app.workers.meta[wi].needs_you) continue;
-                buf[n] = .{
-                    .id = app.workers.session_id(idx),
-                    .label = app.worker_label(idx),
-                    .result = app.workers.meta[wi].result.get(),
-                    .project_dir = target_path,
-                    .needs_you = true,
-                };
-                n += 1;
-            }
-            if (n > 0) {
-                app.cleanup.open_project(buf[0..n], target_path);
                 ctx.refresh(@src());
             }
         },

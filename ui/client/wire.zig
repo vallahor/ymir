@@ -1734,12 +1734,10 @@ pub const WorkerInfo = struct {
     model: []const u8 = "",
     /// The run's own usage; null: the host sent none.
     usage: ?Usage = null,
-    ctx_tokens: i64 = 0,
     name: []const u8 = "",
     task: []const u8 = "",
     agent: []const u8 = "",
     role: []const u8 = "",
-    specialty: []const u8 = "",
     phase: []const u8 = "",
     reason: []const u8 = "",
     activity: []const u8 = "",
@@ -1787,11 +1785,6 @@ pub const PlanStep = struct {
     title: []const u8,
     state: PlanStepState = .todo,
     worker: ?[]const u8 = null,
-    summary: []const u8 = "",
-    brief: []const u8 = "",
-    notes: []const u8 = "",
-    needs: []const u32 = &.{},
-    uses: []const u32 = &.{},
 };
 
 /// One plan returned by `plan/read`.
@@ -1799,8 +1792,6 @@ pub const Plan = struct {
     id: i64,
     title: []const u8,
     state: PlanState = .open,
-    session: []const u8 = "",
-    summary: []const u8 = "",
     steps: []const PlanStep = &.{},
 };
 

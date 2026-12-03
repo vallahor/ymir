@@ -535,12 +535,10 @@ pub const WorkerInfo = struct {
     step: ?i64 = null,
     model: []const u8 = "",
     usage: ?Usage = null,
-    ctx_tokens: i64 = 0,
     name: []const u8 = "",
     task: []const u8 = "",
     agent: []const u8 = "",
     role: []const u8 = "",
-    specialty: []const u8 = "",
     phase: []const u8 = "",
     reason: []const u8 = "",
     activity: []const u8 = "",
@@ -563,11 +561,11 @@ pub const WorkerInfo = struct {
     @"error": []const u8 = "",
     plan_summary: ?WorkerPlanSummary = null,
     pub const omit_empty = .{
-        "model",     "ctx_tokens",  "name",     "task",       "agent",      "role",
-        "specialty", "phase",       "reason",   "activity",   "needs_you",  "paused",
-        "held_by",   "held_reason", "diff_add", "diff_del",   "diff_files", "diff_ready",
-        "parent_id", "of",          "depth",    "started_ms", "ended_ms",   "worktree",
-        "base",      "result",      "error",
+        "model",      "name",        "task",     "agent",     "role",
+        "phase",      "reason",      "activity", "needs_you", "paused",
+        "held_by",    "held_reason", "diff_add", "diff_del",  "diff_files",
+        "diff_ready", "parent_id",   "of",       "depth",     "started_ms",
+        "ended_ms",   "worktree",    "base",     "result",    "error",
     };
 };
 
@@ -1958,22 +1956,14 @@ pub const PlanStep = struct {
     state: []const u8,
     /// The worker's session.
     worker: ?[]const u8 = null,
-    summary: []const u8 = "",
-    brief: []const u8 = "",
-    notes: []const u8 = "",
-    needs: []const u32 = &.{},
-    uses: []const u32 = &.{},
-    pub const omit_empty = .{ "summary", "brief", "notes", "needs", "uses" };
 };
 
 pub const Plan = struct {
     id: i64,
     title: []const u8,
     state: []const u8,
-    session: []const u8 = "",
-    summary: []const u8 = "",
     steps: []const PlanStep = &.{},
-    pub const omit_empty = .{ "session", "summary", "steps" };
+    pub const omit_empty = .{"steps"};
 };
 
 pub const PlanReadResult = struct {

@@ -69,7 +69,6 @@ pub const Step = struct {
 pub const Plan = struct {
     id: i64 = 0,
     cwd: []const u8 = "",
-    session: []const u8 = "",
     title: []const u8 = "",
     summary: []const u8 = "",
     state: PlanState = .open,
@@ -128,7 +127,6 @@ pub const PollOutcome = struct {
 pub const OwnedPlan = struct {
     id: i64 = 0,
     cwd: []u8 = &.{},
-    session: []u8 = &.{},
     title: []u8 = &.{},
     summary: []u8 = &.{},
     state: PlanState = .open,
@@ -148,7 +146,6 @@ pub const OwnedPlan = struct {
         };
         errdefer out.deinit(gpa);
         out.cwd = try gpa.dupe(u8, src.cwd);
-        out.session = try gpa.dupe(u8, src.session);
         out.title = try gpa.dupe(u8, src.title);
         out.summary = try gpa.dupe(u8, src.summary);
         const step_count = @min(src.steps.len, STEPS_MAX);
@@ -232,7 +229,6 @@ pub const OwnedPlan = struct {
         return .{
             .id = owned.id,
             .cwd = owned.cwd,
-            .session = owned.session,
             .title = owned.title,
             .summary = owned.summary,
             .state = owned.state,
@@ -243,7 +239,6 @@ pub const OwnedPlan = struct {
 
     pub fn deinit(owned: *OwnedPlan, gpa: Allocator) void {
         gpa.free(owned.cwd);
-        gpa.free(owned.session);
         gpa.free(owned.title);
         gpa.free(owned.summary);
         gpa.free(owned.steps);
@@ -484,19 +479,12 @@ pub const PlanView = struct {
                     .title = ws.title,
                     .state = ws.state,
                     .who = ws.worker orelse "",
-                    .summary = ws.summary,
-                    .brief = ws.brief,
-                    .notes = ws.notes,
-                    .needs = ws.needs,
-                    .uses = ws.uses,
                 };
             }
             const plan: Plan = .{
                 .id = wp.id,
                 .cwd = current_cwd,
-                .session = wp.session,
                 .title = wp.title,
-                .summary = wp.summary,
                 .state = wp.state,
                 .steps = steps,
             };
@@ -535,35 +523,6 @@ pub const PlanView = struct {
         try view.chat_session.appendSlice(gpa, session_id);
         view.chat_composer_hash = std.hash.Wyhash.hash(0, composer_text);
         return false;
-    }
-
-    /// Collect cached plan IDs created by `worker_id` (`plan.session == worker_id`), newest first.
-    pub fn owned_plans_for(
-        view: *const PlanView,
-        worker_id: []const u8,
-        out: []i64,
-    ) struct { active: i64, all: []i64 } {
-        var n: usize = 0;
-        var active: i64 = 0;
-        if (worker_id.len == 0 or out.len == 0) return .{ .active = 0, .all = out[0..0] };
-        for (view.cache.values()) |*entry| {
-            if (entry.plan.session.len == 0) continue;
-            if (!std.mem.eql(u8, entry.plan.session, worker_id)) continue;
-            if (entry.plan.state == .open and entry.plan.id > active) active = entry.plan.id;
-            if (n < out.len) {
-                out[n] = entry.plan.id;
-                n += 1;
-            }
-        }
-        if (n > 1) {
-            for (1..n) |i| {
-                var j = i;
-                while (j > 0 and out[j] > out[j - 1]) : (j -= 1) {
-                    std.mem.swap(i64, &out[j], &out[j - 1]);
-                }
-            }
-        }
-        return .{ .active = active, .all = out[0..n] };
     }
 
     /// Collect cached plan IDs where `worker_id` owns at least one step (newest first).
@@ -811,214 +770,6 @@ pub fn progress_guidance(
         "Next / boundary: remaining work belongs to its assigned owner. " ++
             "Inspect the plan; run status is separate.",
     );
-}
-
-fn write_progress_text(w: *Writer, maybe_plan: ?Plan) Writer.Error!void {
-    const p = maybe_plan orelse return w.writeAll("Progress unknown");
-    const v = progress(p, 0, "");
-    const prefix: []const u8 = switch (v.state) {
-        .unknown => "Unknown · ",
-        .replaced => "Replaced · ",
-        .incomplete, .complete => "",
-    };
-    try w.print(
-        "{s}Done {d} · Skipped {d} · Blocked {d} · Remaining {d} · " ++
-            "Review pending {d} · Review failed {d}",
-        .{
-            prefix,      v.completed,      v.skipped,       v.blocked,
-            v.remaining, v.review_pending, v.review_failed,
-        },
-    );
-}
-
-fn write_progress_guidance(
-    w: *Writer,
-    maybe_plan: ?Plan,
-    step_filter: u32,
-    worker: []const u8,
-) Writer.Error!void {
-    const p = maybe_plan orelse return w.writeAll(
-        "Plan unavailable. Inspect the parent plan before choosing the next action.",
-    );
-    const v = progress(p, step_filter, worker);
-    switch (v.state) {
-        .unknown => return w.writeAll(
-            "Scope unknown. Inspect the parent plan before choosing the next action.",
-        ),
-        .replaced => return w.writeAll(
-            "Scope replaced. Check the current assignment with the supervisor.",
-        ),
-        .incomplete, .complete => {},
-    }
-    for (p.steps) |s| {
-        if (step_filter > 0 and s.n != step_filter) continue;
-        const fallback_blocked = v.next == 0 and s.state == .blocked and
-            (worker.len == 0 or std.mem.eql(u8, s.who, worker));
-        if (step_filter == 0 and s.n != v.next and !fallback_blocked) continue;
-        const owner = if (s.who.len > 0) s.who else "unassigned";
-        const detail = if (s.brief.len > 0) s.brief else s.summary;
-        if (detail.len > 0) {
-            return w.print(
-                "Next / boundary: step {d} ({s}). Owner: {s}. {s}",
-                .{ s.n, step_state_text(s.state), owner, detail },
-            );
-        }
-        return w.print(
-            "Next / boundary: step {d} ({s}). Owner: {s}.",
-            .{ s.n, step_state_text(s.state), owner },
-        );
-    }
-    if (v.review_failed > 0) {
-        return w.writeAll(
-            "Next / boundary: acceptance failed. The supervisor must resolve the failed checks.",
-        );
-    }
-    if (v.review_pending > 0) {
-        return w.writeAll(
-            "Next / boundary: acceptance review pending. The supervisor must verify the checks.",
-        );
-    }
-    if (v.state == .complete) {
-        return w.writeAll(
-            "Boundary: all scoped steps ended. Skipped work is not delivered work.",
-        );
-    }
-    if (worker.len > 0) {
-        return w.writeAll(
-            "Boundary: no eligible owned step. Remaining work is delegated or unassigned. " ++
-                "The supervisor must resolve the next assignment.",
-        );
-    }
-    return w.writeAll(
-        "Next / boundary: remaining work belongs to its assigned owner. " ++
-            "Inspect the plan; run status is separate.",
-    );
-}
-
-fn write_assigned_progress(
-    w: *Writer,
-    maybe_plan: ?Plan,
-    step: u32,
-    worker: []const u8,
-) Writer.Error!void {
-    var state: []const u8 = "unknown";
-    if (maybe_plan) |p| {
-        const v = progress(p, step, worker);
-        switch (v.state) {
-            .unknown => {},
-            .replaced => state = "replaced",
-            .incomplete, .complete => {
-                for (p.steps) |s| {
-                    if (s.n == step) {
-                        state = step_state_text(s.state);
-                        break;
-                    }
-                }
-            },
-        }
-    }
-    try w.print("Assigned step {d}: {s}", .{ step, state });
-}
-
-/// One-line worker progress from cached plans (reference: src/gui/app_plan_progress.odin:31).
-pub fn worker_progress_text_buf(
-    view: *const PlanView,
-    plan_id: i64,
-    plan_step: i64,
-    own_plan: i64,
-    worker: []const u8,
-    buffer: []u8,
-) []const u8 {
-    var w: Writer = .fixed(buffer);
-    write_worker_progress_text(&w, view, plan_id, plan_step, own_plan, worker) catch |err| switch (err) {
-        error.WriteFailed => {},
-    };
-    return w.buffered();
-}
-
-fn write_worker_progress_text(
-    w: *Writer,
-    view: *const PlanView,
-    plan_id: i64,
-    plan_step: i64,
-    own_plan: i64,
-    worker: []const u8,
-) Writer.Error!void {
-    if (plan_step > 0) {
-        const step: u32 = @intCast(plan_step);
-        const maybe_plan = if (plan_id != 0) view.cached(plan_id) else null;
-        try write_assigned_progress(w, maybe_plan, step, worker);
-        if (maybe_plan) |p| {
-            const v = progress(p, step, worker);
-            if (v.review_failed > 0) {
-                try w.writeAll(" · review failed");
-            } else if (v.review_pending > 0) {
-                try w.writeAll(" · review pending");
-            }
-        }
-        return;
-    }
-    if (own_plan != 0) {
-        try w.print("Own plan P{d} · ", .{own_plan});
-        try write_progress_text(w, view.cached(own_plan));
-        return;
-    }
-    if (plan_id != 0) {
-        try w.print("Parent plan P{d} · scope unknown", .{plan_id});
-    }
-}
-
-/// Multi-line worker progress detail for hover cards
-/// (reference: src/gui/app_plan_progress.odin:73).
-pub fn worker_progress_detail_buf(
-    view: *const PlanView,
-    plan_id: i64,
-    plan_step: i64,
-    own_plan: i64,
-    worker: []const u8,
-    buffer: []u8,
-) []const u8 {
-    var w: Writer = .fixed(buffer);
-    write_worker_progress_detail(&w, view, plan_id, plan_step, own_plan, worker) catch |err| switch (err) {
-        error.WriteFailed => {},
-    };
-    return w.buffered();
-}
-
-fn write_worker_progress_detail(
-    w: *Writer,
-    view: *const PlanView,
-    plan_id: i64,
-    plan_step: i64,
-    own_plan: i64,
-    worker: []const u8,
-) Writer.Error!void {
-    var head_buf: [256]u8 = undefined;
-    const head = worker_progress_text_buf(view, plan_id, plan_step, own_plan, worker, &head_buf);
-    if (head.len == 0) return;
-    try w.writeAll(head);
-    if (plan_step > 0) {
-        const step: u32 = @intCast(plan_step);
-        const maybe_plan = if (plan_id != 0) view.cached(plan_id) else null;
-        try w.print(" · Parent plan P{d}\n", .{plan_id});
-        try write_progress_guidance(w, maybe_plan, step, worker);
-        if (maybe_plan) |p| {
-            const v = progress(p, step, worker);
-            try w.print(
-                "\nReview pending {d} · Review failed {d}",
-                .{ v.review_pending, v.review_failed },
-            );
-        }
-    }
-    if (own_plan != 0) {
-        const maybe_plan = view.cached(own_plan);
-        if (plan_step > 0) {
-            try w.print("\nOwn plan P{d} · ", .{own_plan});
-            try write_progress_text(w, maybe_plan);
-        }
-        try w.writeByte('\n');
-        try write_progress_guidance(w, maybe_plan, 0, worker);
-    }
 }
 
 /// Format a step's dependency links: `"needs 1, 2 · uses 3 (ask yw_1)"`.

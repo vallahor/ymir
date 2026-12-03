@@ -422,14 +422,13 @@ pub const CtxMenu = struct {
             }) catch "Show hidden";
             append_item(out, &n, .{ .label = lbl, .action = .show_hidden_sessions });
         }
-        // reference: src/i18n/i18n.odin:956-957 (wcu_menu, wcu_menu_one)
         if (p.cleanup_waiting > 0) {
             const lbl = if (p.cleanup_waiting == 1)
-                "Clean up 1 worker…"
+                "1 worker awaits cleanup…"
             else
-                std.mem.print(cleanup_buf, "Clean up {d} workers…", .{
+                std.mem.print(cleanup_buf, "{d} workers await cleanup…", .{
                     p.cleanup_waiting,
-                }) catch "Clean up workers…";
+                }) catch "Workers await cleanup…";
             append_item(out, &n, .{ .label = lbl, .action = .worker_cleanup });
         }
         return out[0..n];
@@ -845,39 +844,4 @@ test "ctx menu: session and project rows carry expected labels and tags" {
         &cbuf,
     );
     try testing.expectEqualStrings("Unpin project", prows_pinned[2].label);
-}
-
-// reference: src/i18n/i18n.odin:956-957, src/gui/app_ctxmenu.odin:277 (project cleanup menu labels)
-test "ctx_menu: project cleanup labels use Clean up 1 worker and Clean up N workers" {
-    var pbuf: [ROWS_MAX]MenuItem = undefined;
-    var hbuf: [64]u8 = undefined;
-    var cbuf: [64]u8 = undefined;
-    const one = CtxMenu.project_rows(
-        .{ .cleanup_waiting = 1 },
-        &pbuf,
-        &hbuf,
-        &cbuf,
-    );
-    var saw_one = false;
-    for (one) |row| {
-        if (row.action == .worker_cleanup) {
-            try testing.expectEqualStrings("Clean up 1 worker…", row.label);
-            saw_one = true;
-        }
-    }
-    try testing.expect(saw_one);
-    const two = CtxMenu.project_rows(
-        .{ .cleanup_waiting = 2 },
-        &pbuf,
-        &hbuf,
-        &cbuf,
-    );
-    var saw_two = false;
-    for (two) |row| {
-        if (row.action == .worker_cleanup) {
-            try testing.expectEqualStrings("Clean up 2 workers…", row.label);
-            saw_two = true;
-        }
-    }
-    try testing.expect(saw_two);
 }

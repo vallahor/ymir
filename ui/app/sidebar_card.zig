@@ -397,35 +397,12 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     var prog_pieces: std.ArrayList(Piece) = .empty;
     var prog_count: usize = 0;
     if (view.progress.len > 0) {
-        var line_start: usize = 0;
-        var it = std.mem.splitScalar(u8, view.progress, '\n');
-        while (it.next()) |seg| {
-            if (seg.len > 0) {
-                var seg_pieces: std.ArrayList(Piece) = .empty;
-                const seg_runs = [_]ymui.text_wrap.Run{.{
-                    .start = 0,
-                    .len = @intCast(seg.len),
-                    .role = .small,
-                }};
-                ymui.text_wrap.wrap(
-                    scratch,
-                    ctx.measure.?,
-                    seg,
-                    &seg_runs,
-                    inner,
-                    &seg_pieces,
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => break,
-                };
-                for (seg_pieces.items) |p| {
-                    prog_pieces.append(scratch, .{
-                        .start = @intCast(line_start + p.start),
-                        .end = @intCast(line_start + p.end),
-                    }) catch break;
-                }
-            }
-            line_start += seg.len + 1;
-        }
+        const prog_runs = [_]ymui.text_wrap.Run{.{
+            .start = 0,
+            .len = @intCast(view.progress.len),
+            .role = .small,
+        }};
+        ymui.text_wrap.wrap(scratch, ctx.measure.?, view.progress, &prog_runs, inner, &prog_pieces) catch {};
         const remaining = available - @as(f32, @floatFromInt(count)) * small - gap_run;
         if (remaining >= small) {
             const prog_fit: usize = @intFromFloat(@floor(remaining / small));
