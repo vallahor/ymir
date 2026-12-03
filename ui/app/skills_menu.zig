@@ -12,6 +12,8 @@ const palette_file = @import("palette.zig");
 const sidebar = @import("sidebar.zig");
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const Error = ymui.context.Error || std.mem.Allocator.Error;
 const Palette = palette_file.Palette;
 const assert = std.debug.assert;
@@ -189,13 +191,14 @@ pub const SkillsMenu = struct {
         }
         var hot: ?Hot = null;
         menu.card = try popup_begin(ctx, "skills", box);
-        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .width = .grow });
+        var tree = elements.open(ctx);
+        const body = try tree.begin_free(ctx, div().at(@src()).tag("skills_body").w(.grow));
         const choice = try menu.draw_main(ctx, palette, text, .{
             .width = width - 2 * pad,
             .limit = limit,
             .pixel = true,
         }, &hot);
-        ymui.row_end(ctx);
+        body.end(ctx);
         ymui.Overlay.end(ctx);
         if (hot) |*found| found.column = menu.card;
         menu.sub_card = .none;
@@ -324,8 +327,9 @@ pub const SkillsMenu = struct {
             main_width(ctx, palette, skill_count(palette, true), text, menu.removable)
         else
             ctx.text_size(.ui, "x").width * WIDTH_CHARS;
-        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .gap = .sm });
-        defer ymui.row_end(ctx);
+        var tree = elements.open(ctx);
+        const body = try tree.begin_free(ctx, div().at(@src()).tag("skills_body").gap(.sm));
+        defer body.end(ctx);
         var hot: ?Hot = null;
         const choice = try menu.draw_main(ctx, palette, text, .{
             .width = width,
@@ -334,11 +338,10 @@ pub const SkillsMenu = struct {
         }, &hot);
         if (choice) |picked| return picked;
         if (!menu.sub_shown) return null;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "skills_sub",
-            .width = .{ .fixed = width },
-        });
-        defer ymui.column_end(ctx);
+        var sub_tree = elements.open(ctx);
+        const sub = try sub_tree.begin_free(ctx, div().at(@src()).flex_col().tag("skills_sub")
+            .w(.{ .fixed = width }));
+        defer sub.end(ctx);
         return skill_rows(ctx, palette, false, menu.sub_cursor, .{
             .lit = true,
             .limit = ROWS_SHOWN,
@@ -361,25 +364,22 @@ pub const SkillsMenu = struct {
         menu.cursor = @min(menu.cursor, loaded + 1);
         if (available == 0) menu.sub_shown = false;
         if (available > 0) menu.sub_cursor = @min(menu.sub_cursor, available - 1);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "skills_main",
-            .width = .{ .fixed = main.width },
-            .clip_x = main.pixel,
-        });
-        defer ymui.column_end(ctx);
+        var tree = elements.open(ctx);
+        const main_column = div().at(@src()).flex_col().tag("skills_main")
+            .w(.{ .fixed = main.width });
+        const column = try tree.begin_free(ctx, if (main.pixel)
+            main_column.overflow_x_hidden()
+        else
+            main_column);
+        defer column.end(ctx);
         if (loaded == 0) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = if (main.pixel) .{ .fixed = scaled(ctx, ROW_HEIGHT) } else .fit,
-                .padding_x = if (main.pixel) .md else .none,
-                .align_y = .center,
-            });
-            _ = try ymui.label(ctx, @src(), LOADED_NONE_TEXT, .{
-                .role = .small,
-                .color = .faint,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
+            var none_tree = elements.open(ctx);
+            defer none_tree.close();
+            try none_tree.lower(ctx, div().at(@src()).w(.grow)
+                .h(if (main.pixel) .{ .fixed = scaled(ctx, ROW_HEIGHT) } else .fit)
+                .px(if (main.pixel) .md else .none).items_center()
+                .child(elements.text(LOADED_NONE_TEXT).text_role(.small).text_color(.faint)
+                .whitespace_nowrap()));
         }
         const picked = try skill_rows(ctx, palette, true, menu.cursor, .{
             .lit = !menu.sub_shown,
@@ -494,15 +494,11 @@ fn fit_width(
 
 /// The line between the loaded skills and "Available skills", inset from the rows' ends.
 fn separator(ctx: *Context) Error!void {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "skills_separator",
-        .width = .grow,
-        .height = .{ .fixed = scaled(ctx, SEPARATOR_HEIGHT) },
-        .padding_x = .sm,
-        .padding_top = .sm,
-    });
+    var tree = elements.open(ctx);
+    const box = try tree.begin_free(ctx, div().at(@src()).flex_col().tag("skills_separator")
+        .w(.grow).h(.{ .fixed = scaled(ctx, SEPARATOR_HEIGHT) }).px(.sm).pt(.sm));
     try ymui.components.Rule.put_h(ctx, @src(), @max(1, @round(scaled(ctx, 1))));
-    ymui.column_end(ctx);
+    box.end(ctx);
 }
 
 /// "Available skills (N)" with the chevron of its submenu at the right end: a list row of

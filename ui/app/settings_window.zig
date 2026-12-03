@@ -594,55 +594,42 @@ pub const Window = struct {
             (window.schema_page == .providers and palette.providers.has_focused_field(ctx.focus));
         if (sizes.narrow) {
             // A fixed height: the body is the one box that Clay compresses, to the exact pixel.
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .{ .fixed = sizes.search },
-                .padding_x = .sm,
-                .padding_y = .xs,
-                .fill = .surface,
-            });
+            var search_tree = elements.open(ctx);
+            const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
+                .h(.{ .fixed = sizes.search }).px(.sm).py(.xs).bg(.surface));
             try window.search_field(ctx, palette, sizes, page_input_focused);
-            ymui.row_end(ctx);
+            search_row.end(ctx);
         }
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-        defer ymui.row_end(ctx);
+        var body_tree = elements.open(ctx);
+        const body = try body_tree.begin_free(ctx, div().at(@src()).w(.grow).h(.grow));
+        defer body.end(ctx);
         const searching = window.len > 0;
         var clipped: ?u32 = null;
         // The reference's nav padding: the pages are inset cards, their icons inside them. The
         // terminal keeps a cell around the search field instead.
         const pixel = ctx.metrics.unit == .pixel;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "settings_nav",
-            .width = .{ .fixed = sizes.rail },
-            .height = .grow,
-            .fill = .surface,
-            .clip_x = true,
-            .clip_y = true,
-            .padding_x = if (pixel) .md else .none,
-            .padding_top = if (pixel) .md else .none,
-            .padding_bottom = if (pixel) .md else .none,
-        });
+        var nav_tree = elements.open(ctx);
+        const nav = try nav_tree.begin_free(ctx, div().at(@src()).flex_col().tag("settings_nav")
+            .w(.{ .fixed = sizes.rail }).h(.grow).bg(.surface).overflow_hidden()
+            .px(if (pixel) .md else .none).pt(if (pixel) .md else .none)
+            .pb(if (pixel) .md else .none));
         if (!sizes.narrow) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .padding_x = if (pixel) .none else .sm,
-                .padding_top = if (pixel) .none else .sm,
-                .padding_bottom = if (pixel) .toolbar_pad else .sm,
-            });
+            var search_tree = elements.open(ctx);
+            const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
+                .px(if (pixel) .none else .sm).pt(if (pixel) .none else .sm)
+                .pb(if (pixel) .toolbar_pad else .sm));
             try window.search_field(ctx, palette, sizes, page_input_focused);
-            ymui.row_end(ctx);
+            search_row.end(ctx);
         }
         if (searching and !sizes.narrow) {
             const inner = if (pixel) sizes.rail - 2 * ctx.metrics.gap(.md) else sizes.rail;
             clipped = try window.results(ctx, palette, sizes, inner);
         } else try window.pages(ctx, sizes);
-        ymui.column_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "settings_content",
-            .width = .grow,
-            .height = .grow,
-        });
-        defer ymui.column_end(ctx);
+        nav.end(ctx);
+        var content_tree = elements.open(ctx);
+        const reading = try content_tree.begin_free(ctx, div().at(@src()).flex_col()
+            .tag("settings_content").w(.grow).h(.grow));
+        defer reading.end(ctx);
         // A clipped hit discloses its full label in the reading area, without another popup.
         if (clipped) |at| try disclosure(ctx, palette, at);
         if (searching and sizes.narrow) {
@@ -724,27 +711,14 @@ pub const Window = struct {
             // A list longer than the buffer shows its start.
             error.WriteFailed => {},
         };
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = .grow,
-            .padding_x = .lg,
-            .padding_bottom = .sm,
-        });
-        defer ymui.column_end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "settings_confirm",
-            .width = .grow,
-            .padding_left = .md,
-            .padding_right = .sm,
-            .padding_y = .sm,
-            .gap = .md,
-            .align_y = .center,
-            .fill = .selection,
-            .radius = .card,
-        });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow });
-        _ = try ymui.label(ctx, @src(), writer.buffered(), .{});
-        ymui.column_end(ctx);
+        var tree = elements.open(ctx);
+        var column = try tree.begin(ctx, div().at(@src()).flex_col().w(.grow).px(.lg).pb(.sm));
+        defer column.end(ctx);
+        const row = try column.begin(ctx, div().tag("settings_confirm").w(.grow).pl(.md)
+            .pr(.sm).py(.sm).gap(.md).items_center().bg(.selection).rounded(.card)
+            .child(div().flex_col().w(.grow).child(elements.text(writer.buffered()))));
+        tree.close();
+        defer row.end(ctx);
         // src/i18n/i18n.odin:790 (cancel_btn), :2414 (set_restore_ok)
         if (try controls.text_button(ctx, @src(), "Cancel", .{ .tag = "restore_cancel" })) {
             window.confirm = false;
@@ -841,36 +815,21 @@ pub const Window = struct {
     fn search_box(window: *Window, ctx: *Context, sizes: Sizes, focused: bool) Error!void {
         const pixels = ctx.metrics.unit == .pixel;
         const scale = ctx.metrics.line / 20;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "settings_search",
-            .width = .grow,
-            .height = .{ .fixed = if (pixels) 32 * scale else sizes.row },
-            .align_y = .center,
-            .padding_x = if (pixels) .md else .sm,
-            .gap = if (pixels) .xs else .none,
-            .fill = if (pixels) ctx.options.theme.title_fill else .surface,
-            .border = .thin,
-            .border_color = if (focused) .border_focus else .border,
-            .overlay_border = pixels,
-            .clip_x = true,
-            .radius = if (pixels) .group else .inner,
-        });
-        defer ymui.row_end(ctx);
+        var tree = elements.open(ctx);
+        const box = div().tag("settings_search").w(.grow)
+            .h(.{ .fixed = if (pixels) 32 * scale else sizes.row }).items_center()
+            .px(if (pixels) .md else .sm).gap(if (pixels) .xs else .none)
+            .bg(if (pixels) ctx.options.theme.title_fill else .surface).border(.thin)
+            .border_color(if (focused) .border_focus else .border).overflow_x_hidden()
+            .rounded(if (pixels) .group else .inner);
         if (pixels) {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = .{ .fixed = 14 * scale },
-                .align_x = .start,
-                .align_y = .center,
-            });
-            _ = try ymui.label(ctx, @src(), ymui.command.Icon.search.glyph(), .{
-                .tag = "settings_search_icon",
-                .icon = .search,
-                .icon_size = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
+            const icon: ymui.command.Icon = .search;
+            _ = box.overlay_border().child(div().w(.{ .fixed = 14 * scale }).items_center()
+                .child(elements.text(icon.glyph()).tag("settings_search_icon").icon(icon)
+                .icon_size(.small).text_color(.muted).whitespace_nowrap()));
         }
+        const row = try tree.begin_free(ctx, box);
+        defer row.end(ctx);
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
         const padding: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad));
         const line = ctx.label_size(.{ .role = .ui }, " ").height;
@@ -949,19 +908,14 @@ pub const Window = struct {
         for (lines.items[list.first..list.end]) |line| {
             if (line == .group) {
                 // The heading starts where a page's icon starts.
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = @backingInt(line.group) },
-                    .width = .grow,
-                    .height = .{ .fixed = sizes.nav_row },
-                    .align_y = .end,
-                    .padding_x = if (m.unit == .pixel) .md else .sm,
-                });
-                if (line.group.heading()) |heading| _ = try ymui.label(ctx, @src(), heading, .{
-                    .role = .small,
-                    .color = .muted,
-                    .wrap = .none,
-                });
-                ymui.row_end(ctx);
+                var tree = elements.open(ctx);
+                defer tree.close();
+                const row = div().key(@backingInt(line.group)).w(.grow)
+                    .h(.{ .fixed = sizes.nav_row }).items_end()
+                    .px(if (m.unit == .pixel) .md else .sm);
+                if (line.group.heading()) |heading| _ = row.child(elements.text(heading)
+                    .text_role(.small).text_color(.muted).whitespace_nowrap());
+                try tree.lower(ctx, row);
                 continue;
             }
             var row: NavRow = .{
@@ -2267,15 +2221,11 @@ const NavRow = struct {
 
 fn disclosure(ctx: *Context, palette: *const Palette, at: u32) Error!void {
     const item = palette.catalog.items[at];
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "settings_hit_detail",
-        .width = .grow,
-        .fill = .raised,
-        .padding_x = .sm,
-    });
-    _ = try ymui.label(ctx, @src(), palette.catalog.title(&palette.schema, item), .{});
-    _ = try ymui.label(ctx, @src(), palette.catalog.page_of(item).title(), .{ .color = .accent });
-    ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().flex_col().tag("settings_hit_detail").w(.grow).bg(.raised).px(.sm)
+        .child(elements.text(palette.catalog.title(&palette.schema, item)))
+        .child(elements.text(palette.catalog.page_of(item).title()).text_color(.accent)));
 }
 
 /// Returns the folder name of `cwd` for the project model row title.

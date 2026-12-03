@@ -3,6 +3,8 @@ const ymui = @import("ymui");
 const gh = @import("github.zig");
 const PullRequests = @import("PullRequests.zig");
 const Ctx = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const Error = ymui.context.Error;
 const Icon = ymui.command.Icon;
 const Action = enum { none, settings, retry };
@@ -14,13 +16,10 @@ const SECOND_BAR = 36;
 
 pub fn tabs(state: *PullRequests, ctx: *Ctx) Error!void {
     if (state.tabs_len == 0) return;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .clip_x = true,
-        .gap = .xs,
-        .padding_x = .sm,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).overflow_x_hidden().gap(.xs)
+        .px(.sm));
+    defer row.end(ctx);
     for (state.tabs[0..state.tabs_len]) |number| {
         var buffer: [16]u8 = undefined;
         const text = std.mem.print(&buffer, "#{d}", .{@backingInt(number)}) catch unreachable;
@@ -44,14 +43,11 @@ pub fn tabs(state: *PullRequests, ctx: *Ctx) Error!void {
 }
 
 pub fn draw(state: *PullRequests, ctx: *Ctx, width: f32) Error!Action {
-    const root = try ymui.column_begin(ctx, @src(), .{
-        .tag = "pull_requests_view",
-        .width = .grow,
-        .height = .grow,
-        .clip_x = true,
-        .clip_y = true,
-    });
-    defer ymui.column_end(ctx);
+    const root = try ctx.make_id(@src(), .none);
+    var tree = elements.open(ctx);
+    const view = try tree.begin_free(ctx, div().with_id(root).flex_col().tag("pull_requests_view")
+        .w(.grow).h(.grow).overflow_hidden());
+    defer view.end(ctx);
     if (!state.project) {
         return notice(ctx, .git_pull_request, "Open a project to see its pull requests", "", .none);
     }
@@ -107,18 +103,13 @@ fn notice(
     body: []const u8,
     action: NoticeAction,
 ) Error!Action {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .grow,
-        .align_x = .center,
-        .align_y = .center,
-        .padding = .lg,
-        .gap = .sm,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .muted });
-    _ = try ymui.label(ctx, @src(), title, .{ .tag = "pr_notice", .role = .bold });
-    if (body.len > 0) _ = try ymui.label(ctx, @src(), body, .{ .color = .muted });
+    var tree = elements.open(ctx);
+    var column = div().at(@src()).flex_col().w(.grow).h(.grow).items_center().justify_center()
+        .p(.lg).gap(.sm).child(elements.text(icon.glyph()).icon(icon).text_color(.muted))
+        .child(elements.text(title).tag("pr_notice").text_role(.bold));
+    if (body.len > 0) column = column.child(elements.text(body).text_color(.muted));
+    const box = try tree.begin_free(ctx, column);
+    defer box.end(ctx);
     if (action == .retry or action == .retry_settings) {
         if (try ymui.Button.draw(ctx, @src(), "Try again", .{
             .tag = "pr_retry",
@@ -148,15 +139,11 @@ fn px(ctx: *const Ctx, value: f32) f32 {
     return ctx.metrics.line * value / 18;
 }
 
-fn toolbar(ctx: *Ctx, src: std.lang.SourceLocation, height: f32) Error!void {
-    _ = try ymui.row_begin(ctx, src, .{
-        .width = .grow,
-        .height = .{ .fixed = height },
-        .align_y = .center,
-        .gap = .xs,
-        .padding_x = .sm,
-        .fill = .raised,
-    });
+/// A raised bar row; the caller ends it after its children.
+fn toolbar(ctx: *Ctx, comptime src: std.lang.SourceLocation, height: f32) Error!elements.Tree {
+    var tree = elements.open(ctx);
+    return tree.begin_free(ctx, div().at(src).w(.grow).h(.{ .fixed = height }).items_center()
+        .gap(.xs).px(.sm).bg(.raised));
 }
 
 fn refresh(state: *PullRequests, ctx: *Ctx, request: gh.Request) Error!void {
@@ -191,7 +178,7 @@ fn filters(state: *PullRequests, ctx: *Ctx, width: f32, height: f32) Error!f32 {
     const bar = px(ctx, FILTER_BAR);
     const narrow = width < px(ctx, 470);
     const names: [3][]const u8 = .{ "Open", "Closed", "All" };
-    try toolbar(ctx, @src(), bar);
+    const first_bar = try toolbar(ctx, @src(), bar);
     inline for (std.enums.values(gh.StateFilter), names) |filter, label| {
         if (try ymui.Button.draw(ctx, @src(), label, .{
             .key = .{ .number = @backingInt(filter) },
@@ -207,12 +194,12 @@ fn filters(state: *PullRequests, ctx: *Ctx, width: f32, height: f32) Error!f32 {
     if (!narrow) try who_filters(state, ctx);
     try ymui.spacer(ctx, @src(), .none);
     try refresh(state, ctx, .{ .list = state.filters });
-    ymui.row_end(ctx);
+    first_bar.end(ctx);
     if (!narrow) return height - bar;
     const second = px(ctx, SECOND_BAR);
-    try toolbar(ctx, @src(), second);
+    const second_bar = try toolbar(ctx, @src(), second);
     try who_filters(state, ctx);
-    ymui.row_end(ctx);
+    second_bar.end(ctx);
     return height - bar - second;
 }
 
@@ -282,20 +269,21 @@ fn row_draw(ctx: *Ctx, id: ymui.Id, row: gh.Row, height: f32, ring: bool) Error!
         .icon = icon,
         .color = state_color(row.state),
     });
-    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), row.title, .{ .role = .bold, .wrap = .none });
     var metadata: [256]u8 = undefined;
     const login = if (row.author) |author| author.login else "";
     const text = std.mem.print(&metadata, "#{d} · {s} · {s}{s}", .{
         row.number, login, row.updatedAt,
         if (row.isDraft) " · Draft" else "",
     }) catch "";
-    if (text.len > 0) _ = try ymui.label(ctx, @src(), text, .{
-        .role = .small,
-        .color = .muted,
-        .wrap = .none,
-    });
-    ymui.column_end(ctx);
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var column = div().at(@src()).flex_col().w(.grow).overflow_x_hidden()
+            .child(elements.text(row.title).text_role(.bold).whitespace_nowrap());
+        if (text.len > 0) column = column.child(elements.text(text).text_role(.small)
+            .text_color(.muted).whitespace_nowrap());
+        try tree.lower(ctx, column);
+    }
     if (row.commits.nodes.len > 0) {
         if (row.commits.nodes[0].commit.statusCheckRollup) |rollup| {
             const check: Icon = switch (rollup.state) {
@@ -329,7 +317,7 @@ fn detail_bar(
     source: gh.TokenSource,
     payload: ?gh.Payload,
 ) Error!f32 {
-    try toolbar(ctx, @src(), px(ctx, FILTER_BAR));
+    const first_bar = try toolbar(ctx, @src(), px(ctx, FILTER_BAR));
     if (payload) |answer| if (answer == .detail) {
         const detail = answer.detail;
         var name: [512]u8 = undefined;
@@ -344,10 +332,10 @@ fn detail_bar(
     };
     try ymui.spacer(ctx, @src(), .none);
     try refresh(state, ctx, .{ .detail = state.selected.? });
-    ymui.row_end(ctx);
+    first_bar.end(ctx);
     if (source == .none) {
-        try toolbar(ctx, @src(), px(ctx, SECOND_BAR));
-        defer ymui.row_end(ctx);
+        const second_bar = try toolbar(ctx, @src(), px(ctx, SECOND_BAR));
+        defer second_bar.end(ctx);
         _ = try ymui.label(ctx, @src(), NO_TOKEN, .{ .role = .small, .color = .muted });
         try ymui.spacer(ctx, @src(), .none);
         if (try ymui.Button.draw(ctx, @src(), "Open Settings", .{
@@ -389,8 +377,9 @@ fn detail_draw(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!Action 
 }
 
 fn detail_sections(state: *PullRequests, ctx: *Ctx, detail: gh.Detail) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .xs });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs));
+    defer row.end(ctx);
     var timeline_bytes: [32]u8 = undefined;
     var files_bytes: [32]u8 = undefined;
     const names: [3][]const u8 = .{
@@ -445,19 +434,16 @@ fn timeline(ctx: *Ctx, detail: gh.Detail) Error!void {
     if (detail.timeline.len == 0) _ = try ymui.label(ctx, @src(), "No comments yet", .{});
     for (0..detail.timeline.len) |at| {
         const comment = detail.timeline.get(at);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = .grow,
-            .padding = .sm,
-            .fill = .raised,
-            .key = .{ .number = at },
-        });
-        defer ymui.column_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var card = div().key(at).flex_col().w(.grow).p(.sm).bg(.raised);
         if (comment.user) |user| if (user.login.len > 0) {
-            _ = try ymui.label(ctx, @src(), user.login, .{ .role = .bold });
+            card = card.child(elements.text(user.login).text_role(.bold));
         };
         if (comment.body) |body| {
-            if (body.len > 0) _ = try ymui.label(ctx, @src(), body, .{});
+            if (body.len > 0) card = card.child(elements.text(body));
         }
+        try tree.lower(ctx, card);
     }
 }
 
