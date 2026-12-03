@@ -4,6 +4,7 @@
 const std = @import("std");
 const IconButton = @import("kit/icon_button.zig");
 const Button = @import("kit/button.zig");
+const Input = @import("input.zig");
 const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
@@ -270,10 +271,10 @@ const Semantics = struct {
             .tag = "choice",
             .accessible_label = "Mode",
         });
-        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{
-            .tag = "field",
-            .placeholder = "Name",
-        });
+        _ = try Input.new(.none).value(screen.buffer)
+            .tag("field")
+            .placeholder("Name")
+            .show(ctx, @src());
         _ = try element.label(ctx, @src(), "note", .{ .tag = "note" });
         component.column_end(ctx);
     }
@@ -698,7 +699,9 @@ const Field = struct {
 
     pub fn run(screen: Field, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{ .padding = .xs, .width = .grow });
-        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .tag = "field" });
+        _ = try Input.new(.none).value(screen.buffer)
+            .tag("field")
+            .show(ctx, @src());
         component.column_end(ctx);
     }
 };

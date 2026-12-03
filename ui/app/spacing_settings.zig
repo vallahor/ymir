@@ -77,13 +77,8 @@ fn scale_row(ctx: *Context, value: *i32) Error!void {
     });
     defer controls.settings_row_end(ctx);
     if (row.reset) value.* = Spacing.DEFAULT.scale;
-    _ = try ymui.slider_int(ctx, @src(), value, .{
-        .tag = "spacing_scale",
-        .accessible_label = "Spacing",
-        .min = Spacing.SCALE_MIN,
-        .max = Spacing.SCALE_MAX,
-        .step = 5,
-    });
+    _ = try ymui.Slider.new(.none).value_int(value).min(Spacing.SCALE_MIN)
+        .max(Spacing.SCALE_MAX).step(5).tag("spacing_scale").label("Spacing").show(ctx, @src());
     var buffer: [4]u8 = undefined;
     const label = std.mem.print(&buffer, "{d}%", .{value.*}) catch unreachable;
     _ = try ymui.label(ctx, @src(), label, .{ .wrap = .none });

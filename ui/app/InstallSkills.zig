@@ -322,14 +322,14 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
         _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
         defer ymui.row_end(ctx);
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &install.bytes, .len = install.len };
-        const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-            .tag = "skill_install_path",
-            .accessible_label = "Skill folder path or git link",
-            .placeholder = "https://github.com/owner/repo, or /path/to/folder",
-            .enter = .submit,
-            .height = .{ .fixed = ctx.metrics.control_height(.medium) },
-            .disabled = !idle,
-        });
+        const input = try ymui.Input.new(.none).value(&buffer)
+            .tag("skill_install_path")
+            .label("Skill folder path or git link")
+            .placeholder("https://github.com/owner/repo, or /path/to/folder")
+            .enter(.submit)
+            .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+            .disabled(!idle)
+            .show(ctx, @src());
         install.len = buffer.len;
         install.field = input.id;
         const source = std.mem.trim(u8, buffer.text(), " \t\r\n");

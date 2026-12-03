@@ -12,6 +12,12 @@ const clip_utf8 = @import("markdown.zig").clip_utf8;
 const assert = std.debug.assert;
 
 pub const Error = ymui.context.Error;
+const ColorToken = ymui.command.ColorToken;
+const elements = ymui.elements;
+const Element = elements.Element;
+const Window = elements.Window;
+const div = elements.div;
+const ToastCard = ymui.components.ToastCard;
 
 /// The toasts that show at once: a new one drops the oldest.
 pub const TOAST_MAX: u32 = 4;
@@ -449,6 +455,7 @@ fn print_tenths(buffer: *[SIZE_BYTES_MAX]u8, bytes: u64, unit: u64, name: []cons
 
 const ERROR_LINES_MAX = 12;
 
+/// The lines of a failure, wrapped to the room of its card.
 const ErrorMessage = struct {
     lines: [ERROR_LINES_MAX][]const u8 = undefined,
     count: u8 = 0,
@@ -482,49 +489,34 @@ const ErrorMessage = struct {
         }
     }
 
-    fn draw(message: *const ErrorMessage, ctx: *Context) Error!void {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .direction = .column,
-            .width = .{ .fixed = message.width },
-            .clip_x = true,
-        });
-        defer ymui.box_end(ctx);
-        for (message.lines[0..message.count], 0..) |line, index| {
+    fn column(message: *const ErrorMessage) Element {
+        const box = div().flex_col().w(.{ .fixed = message.width }).overflow_x_hidden();
+        for (message.lines[0..message.count]) |line| {
             // The line must keep its slot even if the message contains an empty paragraph.
-            _ = try ymui.label(ctx, @src(), if (line.len == 0) " " else line, .{
-                .key = .{ .number = index },
-                .wrap = .none,
-                .text_width = .advance,
-            });
+            const bytes = if (line.len == 0) " " else line;
+            _ = box.child(elements.text(bytes).whitespace_nowrap().advance_width());
         }
+        return box;
     }
 };
 
-fn error_card(
-    ctx: *Context,
-    card: *ymui.element.BoxOptions,
-    bytes: []const u8,
-    button: []const u8,
-    count: u32,
-    lift_y: f32,
-) ErrorMessage {
+/// Wraps a failure to the width of its card, and makes the card tall enough for its lines.
+fn error_card(ctx: *Context, card: *const Card, height: *f32, button: []const u8) ErrorMessage {
     const metrics = ctx.metrics;
     const measure = ctx.measure.?;
     const label = measure.label(.{ .role = .ui }, button);
     const controls = metrics.text_width(label.width) + metrics.line;
     const sides = 2 * (metrics.gap(.lg) + metrics.gap(.lg));
     const padding = 2 * metrics.gap(.md);
-    const count_float: f32 = @floatFromInt(count);
-    const room = @max(
-        0,
-        metrics.size.height - lift_y - 2 * metrics.gap(.xl) - (count_float - 1) * metrics.gap(.md),
-    );
+    const count_float: f32 = @floatFromInt(card.count);
+    const room = @max(0, metrics.size.height - card.lift_y - 2 * metrics.gap(.xl) -
+        (count_float - 1) * metrics.gap(.md));
     const rows = @floor((room / count_float - padding) / label.height);
     const limit: u8 = @intFromFloat(std.math.clamp(rows, 1, ERROR_LINES_MAX));
-    var message: ErrorMessage = .{ .width = @max(0, card.width.fixed - sides - controls) };
-    message.wrap(ctx, bytes, limit);
+    var message: ErrorMessage = .{ .width = @max(0, card.width - sides - controls) };
+    message.wrap(ctx, card.toast.text(), limit);
     const line_count: f32 = @floatFromInt(message.count);
-    card.height.fixed = @max(card.height.fixed, label.height * line_count + padding);
+    height.* = @max(height.*, label.height * line_count + padding);
     return message;
 }
 
@@ -585,75 +577,31 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     for (toasts.list[0..toasts.count], 0..) |*toast, index_usize| {
         const at: u32 = @intCast(index_usize);
         if (toast.until_ms < FOREVER_MS) ctx.wake_at(toast.until_ms, @src());
-        const border: ymui.command.ColorToken = switch (toast.kind) {
-            .failure => .danger,
-            .success => .success,
-            .info, .disk, .undo => .border_focus,
+        var card: Card = .{
+            .toast = toast,
+            .at = at,
+            .count = toasts.count,
+            .width = toast_w,
+            .lift_y = lift_y,
         };
-        const key: ymui.id.Key = .{ .number = at };
-        var card: ymui.element.BoxOptions = if (pixel)
-            ymui.toast_card.pixels(ctx, key, border)
-        else
-            .{
-                .key = key,
-                .tag = "toast",
-                .width = .{ .fixed = 40 },
-                .padding = .sm,
-                .gap = .lg,
-                .fill = .surface,
-                .border = .thin,
-                .border_color = border,
-                .radius = .round,
-                .align_y = .center,
-            };
-        const button_text: ?[]const u8 = switch (toast.kind) {
-            .failure => if (toast.copied) "Copied" else "Copy",
-            .success => if (toast.copied) "Copied" else "Copy path",
-            .disk => "See what takes it",
-            .undo => "Undo (⌘Z)",
-            .info => null,
-        };
-        const message = if (pixel and toast.kind == .failure)
-            error_card(ctx, &card, toast.text(), button_text.?, toasts.count, lift_y)
-        else
-            null;
-        const card_id = try ymui.box_begin(ctx, @src(), card);
-        if (message) |*wrapped| {
-            try wrapped.draw(ctx);
-        } else {
-            try ymui.toast_card.message(ctx, @src(), toast.text());
+        try elements.mount(ctx, Card, &card, Card.render);
+        switch (card.pressed) {
+            .none => {},
+            .close => removed = at,
+            .button => switch (toast.kind) {
+                .failure, .success => {
+                    try ctx.copy(toast.text());
+                    toast.copied = true;
+                    ctx.refresh(@src());
+                },
+                .disk => {
+                    action = .open_storage;
+                    removed = at;
+                },
+                .undo => undo_at = at,
+                .info => unreachable, // There is no button.
+            },
         }
-        if (toast.kind == .failure or toast.kind == .info) {
-            try ymui.Tooltip.new(card_id).text(toast.text()).side(.above).show(ctx);
-        }
-        if (button_text) |label| {
-            if (try ymui.toast_card.button(ctx, @src(), .{ .action = label }, "toast_button")) {
-                switch (toast.kind) {
-                    .failure, .success => {
-                        try ctx.copy(toast.text());
-                        toast.copied = true;
-                        ctx.refresh(@src());
-                    },
-                    .disk => {
-                        action = .open_storage;
-                        removed = at;
-                    },
-                    .undo => undo_at = at,
-                    .info => unreachable, // There is no button.
-                }
-            }
-        }
-        // The close takes the reference's "Dismiss" tooltip on its own id: a box around it
-        // would change the layout of the card.
-        const close_src = @src();
-        if (try ymui.toast_card.button(ctx, close_src, .close, "toast_x")) {
-            removed = at;
-        }
-        try ymui.Tooltip.new(ymui.id.make(card_id, close_src, .none))
-            .text("Dismiss")
-            .side(.above)
-            .show(ctx);
-        ymui.box_end(ctx);
     }
     if (lift_y > 0) {
         _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = lift_y } });
@@ -669,6 +617,54 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     }
     return action;
 }
+
+/// One card of the stack; its listener records the control that was pressed.
+const Card = struct {
+    toast: *const Toast,
+    at: u32,
+    count: u32,
+    width: f32,
+    lift_y: f32,
+    pressed: Press = .none,
+
+    const Press = enum(u32) { none, button, close };
+
+    fn render(card: *Card, window: *Window, cx: *elements.Cx(Card)) Element {
+        const ctx = window.context();
+        const toast = card.toast;
+        const border: ColorToken = switch (toast.kind) {
+            .failure => .danger,
+            .success => .success,
+            .info, .disk, .undo => .border_focus,
+        };
+        const button_text: ?[]const u8 = switch (toast.kind) {
+            .failure => if (toast.copied) "Copied" else "Copy",
+            .success => if (toast.copied) "Copied" else "Copy path",
+            .disk => "See what takes it",
+            .undo => "Undo (⌘Z)",
+            .info => null,
+        };
+        const box = ToastCard.new(ctx, border).key(card.at);
+        if (ctx.metrics.unit == .pixel and toast.kind == .failure) {
+            var height = ToastCard.height(ctx);
+            const column = error_card(ctx, card, &height, button_text.?).column();
+            _ = box.child(column).h(.{ .fixed = height });
+        } else _ = box.child(ToastCard.message(toast.text()));
+        if (toast.kind == .failure or toast.kind == .info) {
+            _ = box.tooltip_with(toast.text(), .{ .side = .above });
+        }
+        if (button_text) |label| {
+            const listener = cx.listener_with(press, @backingInt(Press.button));
+            _ = box.child(ToastCard.action(ctx, "toast_button", label).on_click(listener));
+        }
+        const close = ToastCard.close(ctx, "toast_x").tooltip_with("Dismiss", .{ .side = .above });
+        return box.child(close.on_click(cx.listener_with(press, @backingInt(Press.close))));
+    }
+
+    fn press(card: *Card, cx: *elements.Cx(Card)) void {
+        card.pressed = @fromBackingInt(cx.tag());
+    }
+};
 
 /// Settings → Recent errors section: newest first, each with Copy (src/gui/app_toasts.odin:224).
 pub fn draw_recent_errors(toasts: *const Toasts, ctx: *Context) Error!void {

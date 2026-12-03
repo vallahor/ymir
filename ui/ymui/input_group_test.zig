@@ -1,11 +1,12 @@
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
 
 const gpa = std.testing.allocator;
 const modes = [_]metrics.Metrics{ .cells(60, 30), .pixels(.{ .width = 480, .height = 440 }, 1) };
-const groups = @import("input_group.zig");
+const InputGroup = @import("input_group.zig");
 const renderer = @import("renderer.zig");
 const input = @import("text_input.zig");
 
@@ -18,26 +19,15 @@ const Screen = struct {
     submits: u32 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        const options: input.InputOptions = .{
-            .tag = "entry",
-            .placeholder = "Find",
-            .read_only = screen.read_only,
-        };
+        const entry = Input.new(.none).tag("entry").placeholder("Find").read_only(screen.read_only);
+        const group = InputGroup.new(.none).value(&screen.query).tag("group").input(entry)
+            .disabled(screen.disabled);
         const result = if (screen.search)
-            try groups.search_input(ctx, @src(), &screen.query, .{
-                .tag = "group",
-                .input = options,
-                .clear_tag = "clear",
-                .disabled = screen.disabled,
-            })
+            try group.search().clear_tag("clear").show(ctx, @src())
         else
-            try groups.input_group(ctx, @src(), &screen.query, .{
-                .tag = "group",
-                .input = options,
-                .disabled = screen.disabled,
-                .prefix = .{ .text = "$" },
-                .suffix = .{ .button = .{ .face = .{ .text = "USD" }, .tag = "addon" } },
-            });
+            try group.prefix(.{ .text = "$" })
+                .suffix(.{ .button = .{ .face = .{ .text = "USD" }, .tag = "addon" } })
+                .show(ctx, @src());
         if (result.suffix_fired) screen.clicks += 1;
         if (result.input.submitted) screen.submits += 1;
     }
@@ -181,28 +171,58 @@ test "ymui input_group: search clears on Escape and button activation only when 
     }
 }
 
+// no reference test: `git grep -n "InputGroup" a0301b53d -- src` finds no chained builder.
+test "ymui input_group: search replaces the add-ons and keeps the given placeholder" {
+    var bytes: [8]u8 = undefined;
+    var buffer: input.TextBuffer = .init(&bytes);
+    const base = InputGroup.new(.none).value(&buffer).prefix(.{ .text = "$" });
+    const search = base.search().clear_label("Clear");
+    try std.testing.expect(!base.searching);
+    try std.testing.expect(search.searching);
+    try std.testing.expectEqualStrings("Clear search", base.clear_button.label);
+    try std.testing.expectEqualStrings("Clear", search.clear_button.label);
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view: Testing = .init(gpa, modes[1]);
+    defer view.deinit();
+    var screen: Placeholder = .{ .group = search };
+    _ = try renderer.run_frame(ctx, &view, &screen);
+    try std.testing.expect(std.mem.find(u8, view.recorded(), "\"Search\"") != null);
+    try std.testing.expect(std.mem.find(u8, view.recorded(), "\"$\"") == null);
+    screen.group = search.input(Input.new(.none).placeholder("Find"));
+    _ = try renderer.run_frame(ctx, &view, &screen);
+    try std.testing.expect(std.mem.find(u8, view.recorded(), "\"Find\"") != null);
+}
+
+const Placeholder = struct {
+    group: InputGroup,
+
+    pub fn run(screen: *Placeholder, ctx: *context.Context) context.Error!void {
+        _ = try screen.group.show(ctx, @src());
+    }
+};
+
 const Ordered = struct {
     value: input.TextBuffer,
-    result: groups.Result = undefined,
+    result: InputGroup.Result = undefined,
     read_only: bool = false,
     disabled: bool = false,
 
     pub fn run(screen: *Ordered, ctx: *context.Context) context.Error!void {
-        screen.result = try groups.input_group(ctx, @src(), &screen.value, .{
-            .disabled = screen.disabled,
-            .input = .{ .tag = "value", .read_only = screen.read_only },
-            .prefixes = &.{
+        screen.result = try InputGroup.new(.none).value(&screen.value)
+            .disabled(screen.disabled)
+            .input(Input.new(.none).tag("value").read_only(screen.read_only))
+            .prefixes(&.{
                 .{ .button = .{ .face = .{ .text = "First" }, .tag = "first" } },
                 .{ .button = .{ .face = .{ .text = "Second" }, .tag = "second" } },
-            },
-            .suffixes = &.{
+            })
+            .suffixes(&.{
                 .{ .custom = counter },
                 .{ .button = .{ .face = .{ .text = "Submit" }, .tag = "submit" } },
-            },
-        });
+            }).show(ctx, @src());
     }
 
-    fn counter(ctx: *context.Context, state: groups.AddonState) context.Error!bool {
+    fn counter(ctx: *context.Context, state: InputGroup.AddonState) context.Error!bool {
         const element = @import("element.zig");
         const label = if (state.value.len == 1) "One" else "Many";
         _ = try element.label(ctx, @src(), label, .{ .tag = "counter" });

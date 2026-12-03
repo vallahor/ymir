@@ -4,7 +4,12 @@
 //! follows the reference slider: a 4 px track in a 20 px box, a 16 px round knob, the part
 //! before the knob filled. In cells the track is a line of ─ with a ● knob and ━ for the
 //! filled part.
+//!
+//! `Slider.new(key).min(0).max(10).value(&level).show(ctx, @src())` draws one value;
+//! `.value_int(&count)` takes whole numbers and `.values(&low, &high)` draws a range with two
+//! thumbs. `show` is true when a value changed.
 
+const Slider = @This();
 const std = @import("std");
 const metrics = @import("metrics.zig");
 const command = @import("command.zig");
@@ -43,59 +48,175 @@ const continuous_steps: f64 = 100;
 /// PageUp and PageDown move this many steps.
 const page_steps: f64 = 10;
 
-pub const SliderOptions = struct {
-    orientation: Orientation = .horizontal,
-    /// Vertical track height. Null uses the default track length.
-    height: ?element.Sizing = null,
-    /// Logarithmic tracks require a positive minimum.
-    scale: Scale = .linear,
-    accessible_label: []const u8 = "",
-    key: Key = .none,
-    tag: []const u8 = "",
-    disabled: bool = false,
-    tab_index: u16 = 0,
-    min: f32 = 0,
-    max: f32 = 1,
-    /// 0: continuous.
-    step: f32 = 0,
-    /// Null: 160 px at scale 1, 16 columns in cells.
-    width: ?element.Sizing = null,
+key: Key = .none,
+/// The value that `show` moves; it lives for the frame that draws the slider.
+target: Target = .none,
+bounds: Bounds = .{},
+look: Look = .{},
+
+/// What the slider moves.
+const Target = union(enum) {
+    none,
+    float: *f32,
+    /// Whole numbers: a step of 0 is a step of 1.
+    whole: *i32,
+    /// Two thumbs on one track.
+    span: struct { low: *f32, high: *f32 },
 };
 
-pub const SliderIntOptions = struct {
-    orientation: Orientation = .horizontal,
-    /// Vertical track height. Null uses the default track length.
-    height: ?element.Sizing = null,
+const Bounds = struct {
+    min: f64 = 0,
+    max: f64 = 1,
+    /// 0: continuous.
+    step: f64 = 0,
     /// Logarithmic tracks require a positive minimum.
     scale: Scale = .linear,
-    accessible_label: []const u8 = "",
-    key: Key = .none,
-    tag: []const u8 = "",
-    disabled: bool = false,
-    tab_index: u16 = 0,
-    min: i32 = 0,
-    max: i32 = 100,
-    step: i32 = 1,
-    width: ?element.Sizing = null,
 };
 
-pub const RangeSliderOptions = struct {
+const Look = struct {
     orientation: Orientation = .horizontal,
-    /// Vertical track height. Null uses the default track length.
+    /// Horizontal track length. Null: 160 px at scale 1, 16 columns in cells.
+    width: ?element.Sizing = null,
+    /// Vertical track length. Null uses the default track length.
     height: ?element.Sizing = null,
-    /// Logarithmic tracks require a positive minimum.
-    scale: Scale = .linear,
     accessible_label: []const u8 = "",
-    key: Key = .none,
     tag: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
-    min: f32 = 0,
-    max: f32 = 1,
-    /// 0: continuous.
-    step: f32 = 0,
-    width: ?element.Sizing = null,
 };
+
+pub fn new(key: Key) Slider {
+    return .{ .key = key };
+}
+
+pub fn value(slider: Slider, number: *f32) Slider {
+    var next = slider;
+    next.target = .{ .float = number };
+    return next;
+}
+
+/// A slider of whole numbers.
+pub fn value_int(slider: Slider, number: *i32) Slider {
+    var next = slider;
+    next.target = .{ .whole = number };
+    return next;
+}
+
+/// A range: two thumbs that never cross.
+pub fn values(slider: Slider, low: *f32, high: *f32) Slider {
+    var next = slider;
+    next.target = .{ .span = .{ .low = low, .high = high } };
+    return next;
+}
+
+pub fn min(slider: Slider, number: f64) Slider {
+    var next = slider;
+    next.bounds.min = number;
+    return next;
+}
+
+pub fn max(slider: Slider, number: f64) Slider {
+    var next = slider;
+    next.bounds.max = number;
+    return next;
+}
+
+/// The step between values; 0 is continuous.
+pub fn step(slider: Slider, number: f64) Slider {
+    var next = slider;
+    next.bounds.step = number;
+    return next;
+}
+
+/// A logarithmic track; the minimum must be positive.
+pub fn logarithmic(slider: Slider) Slider {
+    var next = slider;
+    next.bounds.scale = .logarithmic;
+    return next;
+}
+
+pub fn vertical(slider: Slider) Slider {
+    var next = slider;
+    next.look.orientation = .vertical;
+    return next;
+}
+
+pub fn width(slider: Slider, sizing: element.Sizing) Slider {
+    var next = slider;
+    next.look.width = sizing;
+    return next;
+}
+
+pub fn height(slider: Slider, sizing: element.Sizing) Slider {
+    var next = slider;
+    next.look.height = sizing;
+    return next;
+}
+
+/// The name of the slider for assistive technology.
+pub fn label(slider: Slider, text: []const u8) Slider {
+    var next = slider;
+    next.look.accessible_label = text;
+    return next;
+}
+
+pub fn tag(slider: Slider, name: []const u8) Slider {
+    var next = slider;
+    next.look.tag = name;
+    return next;
+}
+
+pub fn disabled(slider: Slider, flag: bool) Slider {
+    var next = slider;
+    next.look.disabled = flag;
+    return next;
+}
+
+pub fn tab_index(slider: Slider, index: u16) Slider {
+    var next = slider;
+    next.look.tab_index = index;
+    return next;
+}
+
+/// Draws the slider. True when a value changed. One value: a press jumps it, a drag moves it;
+/// Left/Down and Right/Up step it, PageDown and PageUp move 10 steps, Home and End go to `min`
+/// and `max`. The value stays in the range, on a step.
+pub fn show(slider: Slider, ctx: *Context, src: SourceLocation) Error!bool {
+    const bounds = slider.bounds;
+    const look = slider.look;
+    const common: Common = .{
+        .accessible_label = look.accessible_label,
+        .key = slider.key,
+        .tag = look.tag,
+        .disabled = look.disabled,
+        .tab_index = look.tab_index,
+        .length = if (look.orientation == .horizontal) look.width else look.height,
+        .orientation = look.orientation,
+    };
+    switch (slider.target) {
+        .none => unreachable, // `value`, `value_int` or `values` sets the target.
+        .float => |number| {
+            var wide: f64 = number.*;
+            const range: Range = .init(bounds.min, bounds.max, bounds.step, bounds.scale);
+            const changed = try slider_value(ctx, src, &wide, range, common);
+            number.* = @floatCast(wide);
+            return changed;
+        },
+        .whole => |number| {
+            const whole_step = if (bounds.step == 0) 1 else bounds.step;
+            assert(whole_step >= 1);
+            var wide: f64 = @floatFromInt(number.*);
+            const range: Range = .init(bounds.min, bounds.max, whole_step, bounds.scale);
+            const changed = try slider_value(ctx, src, &wide, range, common);
+            number.* = @intFromFloat(@round(wide));
+            return changed;
+        },
+        .span => |span| {
+            const range: Range = .init(bounds.min, bounds.max, bounds.step, bounds.scale);
+            return range_slider(ctx, src, span.low, span.high, range, common);
+        },
+    }
+}
 
 /// The options that every slider shares.
 const Common = struct {
@@ -115,17 +236,17 @@ const Range = struct {
     step: f64,
     scale: Scale,
 
-    fn init(min: f64, max: f64, step: f64, scale: Scale) Range {
-        assert(max > min);
-        assert(step >= 0);
-        if (scale == .logarithmic) assert(min > 0);
-        return .{ .min = min, .max = max, .step = step, .scale = scale };
+    fn init(low_end: f64, high_end: f64, step_size: f64, track_scale: Scale) Range {
+        assert(high_end > low_end);
+        assert(step_size >= 0);
+        if (track_scale == .logarithmic) assert(low_end > 0);
+        return .{ .min = low_end, .max = high_end, .step = step_size, .scale = track_scale };
     }
 
     /// The value in the range, on a step.
-    fn fit(range: Range, value: f64) f64 {
-        if (std.math.isNan(value)) return range.min;
-        var result = std.math.clamp(value, range.min, range.max);
+    fn fit(range: Range, number: f64) f64 {
+        if (std.math.isNan(number)) return range.min;
+        var result = std.math.clamp(number, range.min, range.max);
         if (range.step > 0 and result > range.min and result < range.max) {
             const steps = @round((result - range.min) / range.step);
             result = @min(range.min + steps * range.step, range.max);
@@ -136,14 +257,14 @@ const Range = struct {
     }
 
     /// Where `value` is on the track: 0 at `min`, 1 at `max`.
-    fn part_of(range: Range, value: f64) f32 {
-        return @floatCast(range.track_part(range.fit(value)));
+    fn part_of(range: Range, number: f64) f32 {
+        return @floatCast(range.track_part(range.fit(number)));
     }
 
-    fn track_part(range: Range, value: f64) f64 {
+    fn track_part(range: Range, number: f64) f64 {
         return switch (range.scale) {
-            .linear => (value - range.min) / (range.max - range.min),
-            .logarithmic => @log(value / range.min) / @log(range.max / range.min),
+            .linear => (number - range.min) / (range.max - range.min),
+            .logarithmic => @log(number / range.min) / @log(range.max / range.min),
         };
     }
 
@@ -160,9 +281,9 @@ const Range = struct {
         return if (range.step > 0) range.step else (range.max - range.min) / continuous_steps;
     }
 
-    fn moved(range: Range, value: f64, move: Move) f64 {
+    fn moved(range: Range, number: f64, move: Move) f64 {
         if (range.scale == .logarithmic and range.step == 0) {
-            const part = range.track_part(value);
+            const part = range.track_part(number);
             return range.at_part(switch (move) {
                 .less => part - 1 / continuous_steps,
                 .more => part + 1 / continuous_steps,
@@ -172,12 +293,12 @@ const Range = struct {
                 .last => 1,
             });
         }
-        const step = range.key_step();
+        const key_step_size = range.key_step();
         return range.fit(switch (move) {
-            .less => value - step,
-            .more => value + step,
-            .page_less => value - step * page_steps,
-            .page_more => value + step * page_steps,
+            .less => number - key_step_size,
+            .more => number + key_step_size,
+            .page_less => number - key_step_size * page_steps,
+            .page_more => number + key_step_size * page_steps,
             .first => range.min,
             .last => range.max,
         });
@@ -404,12 +525,12 @@ fn draw_line(
     const color = line.color;
     if (length <= 0) return;
     const key: Key = .{ .number = index };
-    const vertical = geometry.orientation == .vertical;
+    const is_vertical = geometry.orientation == .vertical;
     if (ctx.metrics.unit == .pixel) {
         _ = try element.box_begin(ctx, @src(), .{
             .key = key,
-            .width = .{ .fixed = if (vertical) geometry.track else length },
-            .height = .{ .fixed = if (vertical) length else geometry.track },
+            .width = .{ .fixed = if (is_vertical) geometry.track else length },
+            .height = .{ .fixed = if (is_vertical) length else geometry.track },
             .radius = .pill,
             .fill = color,
         });
@@ -418,7 +539,7 @@ fn draw_line(
     }
     const count: usize = @intFromFloat(@min(length, columns_max));
     assert(count <= columns_max);
-    if (vertical) {
+    if (is_vertical) {
         const glyph = if (line.filled) "┃" else "│";
         for (0..count) |row| _ = try element.label(ctx, @src(), glyph, .{
             .key = .{ .number = index * columns_max + row },
@@ -465,62 +586,15 @@ fn draw_knob(
     ctx.close();
 }
 
-/// One value on a track: a press jumps it, a drag moves it; Left/Down and Right/Up step it,
-/// PageDown and PageUp move 10 steps, Home and End go to `min` and `max`. The value stays in
-/// the range, on a step. True when the value changed.
-pub fn slider(ctx: *Context, src: SourceLocation, value: *f32, options: SliderOptions) Error!bool {
-    var wide: f64 = value.*;
-    const range: Range = .init(options.min, options.max, options.step, options.scale);
-    const changed = try slider_value(ctx, src, &wide, range, .{
-        .accessible_label = options.accessible_label,
-        .key = options.key,
-        .tag = options.tag,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-        .length = if (options.orientation == .horizontal) options.width else options.height,
-        .orientation = options.orientation,
-    });
-    value.* = @floatCast(wide);
-    return changed;
-}
-
-/// A slider of whole numbers; `step` is at least 1.
-pub fn slider_int(
-    ctx: *Context,
-    src: SourceLocation,
-    value: *i32,
-    options: SliderIntOptions,
-) Error!bool {
-    assert(options.step >= 1);
-    var wide: f64 = @floatFromInt(value.*);
-    const range: Range = .init(
-        @floatFromInt(options.min),
-        @floatFromInt(options.max),
-        @floatFromInt(options.step),
-        options.scale,
-    );
-    const changed = try slider_value(ctx, src, &wide, range, .{
-        .accessible_label = options.accessible_label,
-        .key = options.key,
-        .tag = options.tag,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-        .length = if (options.orientation == .horizontal) options.width else options.height,
-        .orientation = options.orientation,
-    });
-    value.* = @intFromFloat(@round(wide));
-    return changed;
-}
-
 fn slider_value(
     ctx: *Context,
     src: SourceLocation,
-    value: *f64,
+    number: *f64,
     range: Range,
     options: Common,
 ) Error!bool {
-    const before = value.*;
-    value.* = range.fit(value.*);
+    const before = number.*;
+    number.* = range.fit(number.*);
     const id = try ctx.make_id(src, options.key);
     const hit = try element.interact(ctx, src, id, .{
         .disabled = options.disabled,
@@ -530,10 +604,10 @@ fn slider_value(
     const geometry = geometry_of(ctx, id, options.length, options.orientation);
     if (hit.target) |target| {
         for (ctx.frame_events()) |*event| {
-            if (take_pointer(ctx, src, event, target)) |step| switch (step) {
+            if (take_pointer(ctx, src, event, target)) |pointer_step| switch (pointer_step) {
                 .to => |point| {
                     const along = geometry.along(target.box, point);
-                    value.* = range.at_part(geometry.part_at(along, 0, 1));
+                    number.* = range.at_part(geometry.part_at(along, 0, 1));
                 },
                 .release => {},
             };
@@ -541,7 +615,7 @@ fn slider_value(
     }
     if (hit.focused) {
         for (ctx.frame_events()) |*event| {
-            if (take_key(ctx, src, event)) |move| value.* = range.moved(value.*, move);
+            if (take_key(ctx, src, event)) |move| number.* = range.moved(number.*, move);
         }
     }
     const states: States = .{
@@ -551,7 +625,7 @@ fn slider_value(
         .disabled = options.disabled,
     };
     const paint: Paint = .of(ctx, states);
-    const filled = geometry.offset(range.part_of(value.*), 1);
+    const filled = geometry.offset(range.part_of(number.*), 1);
     const parts = [_]Part{
         .{ .line = .{ .length = filled, .color = paint.filled, .filled = true } },
         .{ .knob = .{
@@ -572,7 +646,7 @@ fn slider_value(
         // The first frame has no width yet: the next one places the knob.
         ctx.refresh(src);
     }
-    return value.* != before;
+    return number.* != before;
 }
 
 /// The thumb that a press or a drag moves.
@@ -585,21 +659,21 @@ const RangeState = struct {
 /// Two values on one track: each thumb is a tab stop with the keys of `slider`, and the thumbs
 /// never cross. A press moves the nearer thumb and takes the capture; a drag moves it. True
 /// when a value changed.
-pub fn range_slider(
+fn range_slider(
     ctx: *Context,
     src: SourceLocation,
     low: *f32,
     high: *f32,
-    options: RangeSliderOptions,
+    range: Range,
+    options: Common,
 ) Error!bool {
-    const range: Range = .init(options.min, options.max, options.step, options.scale);
     const before_low = low.*;
     const before_high = high.*;
     var low_value = range.fit(low.*);
     var high_value = @max(low_value, range.fit(high.*));
     const id = try ctx.make_id(src, options.key);
     const state = try ctx.state(RangeState, id, 0, .{});
-    const length = if (options.orientation == .horizontal) options.width else options.height;
+    const length = options.length;
     const geometry = geometry_of(ctx, id, length, options.orientation);
     const target = if (options.disabled) null else ctx.target_of(id);
     const hovered = if (target) |box| ctx.hovered(box) else false;

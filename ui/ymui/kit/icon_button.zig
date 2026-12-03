@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const command = @import("../command.zig");
+const component = @import("../component.zig");
 const components = @import("../components.zig");
 const context = @import("../context.zig");
 const element = @import("../element.zig");

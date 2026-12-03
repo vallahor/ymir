@@ -1345,33 +1345,37 @@ pub const Composer = struct {
             .ctx = ctx,
             .width = wrap_width(frame_metrics, options.width),
         };
-        const input = try composer.field_menu.draw(ctx, @src(), &buffer, options.can_find_files, .{
-            .tag = "prompt",
-            .embedded = true,
-            .embedded_padding = if (pixels) .toolbar_pad else .none,
-            .type_style = if (pixels) .editor else .normal,
-            .height = if (pixels) .grow else null,
-            .multiline = true,
-            .wrap_width = if (pixels) wrap_width(frame_metrics, options.width) else null,
-            .enter = .submit,
-            .history_keys = true,
-            .focus = if (composer.image_preview.menu != null or composer.attach_open)
-                null
-            else
-                editing,
-            .lines = options.visible_lines,
-            .min_line_height = composer.min_line_height(ctx),
-            .undo = &composer.undo,
-            .word_scope = mention_file.word_scope,
-            .chips = composer.chips(),
-            .chip_hook = .{ .context = composer, .draw = chip_draw },
-            .drop_hook = if (options.allow_drop) .{
-                .target_id = card_id,
-                .context = &drop,
-                .format = Drop.format,
-            } else null,
-            .paste_hook = .{ .context = &paste_chip, .function = PasteChip.hook },
-        });
+        const input = try composer.field_menu.draw(
+            ctx,
+            @src(),
+            ymui.Input.new(.none).value(&buffer)
+                .tag("prompt")
+                .embedded(true)
+                .embedded_padding(if (pixels) .toolbar_pad else .none)
+                .type_style(if (pixels) .editor else .normal)
+                .height(if (pixels) .grow else null)
+                .multiline(true)
+                .wrap_width(if (pixels) wrap_width(frame_metrics, options.width) else null)
+                .enter(.submit)
+                .history_keys(true)
+                .focus(if (composer.image_preview.menu != null or composer.attach_open)
+                    null
+                else
+                    editing)
+                .lines(options.visible_lines)
+                .min_line_height(composer.min_line_height(ctx))
+                .undo(&composer.undo)
+                .word_scope(mention_file.word_scope)
+                .chips(composer.chips())
+                .chip_hook(.{ .context = composer, .draw = chip_draw })
+                .drop_hook(if (options.allow_drop) .{
+                    .target_id = card_id,
+                    .context = &drop,
+                    .format = Drop.format,
+                } else null)
+                .paste_hook(.{ .context = &paste_chip, .function = PasteChip.hook }),
+            options.can_find_files,
+        );
         try composer.image_preview.draw_menu(ctx);
         if (pixels) ymui.column_end(ctx) else try ymui.spacer(ctx, @src(), .none);
         if (paste_chip.failed) |err| return err;

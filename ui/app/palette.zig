@@ -44,6 +44,11 @@ const THEME_SETTING = status_file.THEME_SETTING;
 const Schema = schema_file.Schema;
 const themes = ymui.themes;
 const assert = std.debug.assert;
+const ColorToken = ymui.command.ColorToken;
+const elements = ymui.elements;
+const Element = elements.Element;
+const Window = elements.Window;
+const div = elements.div;
 
 /// The bytes of the filter (and of a typed value).
 pub const FILTER_BYTES_MAX = 64;
@@ -1626,14 +1631,14 @@ pub const Palette = struct {
             .caret_to = if (palette.model_caret_end) palette.filter_len else null,
         };
         palette.model_caret_end = false;
-        const input = try ymui.text_input.text_input(ctx, @src(), &text_buffer, .{
-            .tag = "palette_filter",
-            .accessible_label = MODEL_PLACEHOLDER,
-            .placeholder = MODEL_PLACEHOLDER,
-            .placeholder_focused = true,
-            .focus = true,
-            .embedded = true,
-        });
+        const input = try ymui.Input.new(.none).value(&text_buffer)
+            .tag("palette_filter")
+            .label(MODEL_PLACEHOLDER)
+            .placeholder(MODEL_PLACEHOLDER)
+            .placeholder_focused(true)
+            .focus(true)
+            .embedded(true)
+            .show(ctx, @src());
         ymui.row_end(ctx);
         palette.filter_len = @intCast(text_buffer.len);
         if (input.changed) {
@@ -1945,15 +1950,15 @@ pub const Palette = struct {
             .len = palette.filter_len,
             .caret_to = if (palette.command_focus) palette.filter_len else null,
         };
-        const input = try ymui.text_input.text_input(ctx, @src(), &text_buffer, .{
-            .tag = "palette_filter",
-            .accessible_label = "Search sessions and actions",
-            .placeholder = SEARCH_HINT,
-            .placeholder_focused = true,
-            .focus = if (palette.command_focus) true else null,
-            .embedded = true,
-            .enter = .submit,
-        });
+        const input = try ymui.Input.new(.none).value(&text_buffer)
+            .tag("palette_filter")
+            .label("Search sessions and actions")
+            .placeholder(SEARCH_HINT)
+            .placeholder_focused(true)
+            .focus(if (palette.command_focus) true else null)
+            .embedded(true)
+            .enter(.submit)
+            .show(ctx, @src());
         _ = try ymui.column_begin(ctx, @src(), .{ .height = .grow, .padding_top = .sm });
         const close_button = try ymui.IconButton.button(ctx, @src(), .close, .{
             .size = .medium,
@@ -2037,75 +2042,18 @@ pub const Palette = struct {
                 try command_heading(ctx, @src(), ACTIONS_HEADING, row_height);
             } else {
                 const index = line_index - 1 - @intFromBool(line_index > section and section > 0);
-                const row = listing.at(index);
-                if (try palette.draw_command_row(ctx, row, index, row_height, scale)) {
-                    picked = row;
-                }
+                var line: CommandRow = .{
+                    .palette = palette,
+                    .row = listing.at(index),
+                    .index = @intCast(index),
+                    .height = row_height,
+                    .scale = scale,
+                };
+                try elements.mount(ctx, CommandRow, &line, CommandRow.render);
+                if (line.clicked) picked = line.row;
             }
         }
         return picked;
-    }
-
-    fn draw_command_row(
-        palette: *const Palette,
-        ctx: *Context,
-        row: Row,
-        index: usize,
-        height: f32,
-        scale: f32,
-    ) Error!bool {
-        const id = try ctx.make_id(@src(), .{ .number = index });
-        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-        const selected = index == palette.cursor;
-        try ymui.element.box_open(ctx, id, .{
-            .tag = if (selected) "palette_selected" else "palette_result",
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .padding_x = .row_gap,
-            .align_y = .center,
-            .gap = .row_gap,
-            .fill = if (selected) .selection else if (hit.hovered) .hover else .none,
-            .radius = .round,
-            .semantic = .button,
-            .accessible_label = row.label,
-        });
-        defer ymui.box_end(ctx);
-        const available = @min(COMMAND_WIDTH * scale, ctx.metrics.size.width - 24 * scale);
-        var label_buffer: [@import("app.zig").TITLE_BYTES_MAX + "…".len]u8 = undefined;
-        const label = sidebar.fit_text(ctx, .ui, row.label, available / 2, &label_buffer);
-        // All UI labels share the renderer’s cap-band baseline in this row.
-        const color: ymui.command.ColorToken = if (selected) .strong else .text;
-        if (row.split > 0 and row.split < label.len) {
-            const prefix = label[0..row.split];
-            _ = try ymui.label(ctx, @src(), prefix, .{ .color = color, .wrap = .none });
-            _ = try ymui.label(ctx, @src(), label[row.split..], .{ .color = color, .wrap = .none });
-        } else {
-            try draw_match(ctx, label, palette.filter(), color, .ui, .center);
-        }
-        const keys = if (row.shortcut.len > 0)
-            row.shortcut
-        else if (row.action == .toggle_changes)
-            "⌘D"
-        else
-            "";
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .grow,
-            .align_y = .center,
-            .align_x = if (keys.len > 0) .end else .start,
-            .clip_x = true,
-        });
-        if (keys.len > 0) {
-            _ = try ymui.label(ctx, @src(), keys, .{ .role = .small, .color = .muted });
-        } else if (row.detail.len > 0) {
-            _ = try ymui.label(ctx, @src(), row.detail, .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-        }
-        ymui.row_end(ctx);
-        return hit.fired();
     }
 
     /// The breadcrumb and the filter line, the rows in view and the hint.
@@ -2413,6 +2361,102 @@ pub fn draw_matched(
 
 const MatchStyle = enum { line, center };
 
+/// One row of the ⌘K list: the label with its match, and its shortcut or its detail at the end.
+const CommandRow = struct {
+    palette: *const Palette,
+    row: Row,
+    index: u32,
+    height: f32,
+    scale: f32,
+    label_buffer: [@import("app.zig").TITLE_BYTES_MAX + "…".len]u8 = undefined,
+    clicked: bool = false,
+
+    fn render(line: *CommandRow, window: *Window, cx: *elements.Cx(CommandRow)) Element {
+        const ctx = window.context();
+        const row = line.row;
+        const selected = line.index == line.palette.cursor;
+        const box = div().key(line.index).w_full().h(.{ .fixed = line.height })
+            .px(.row_gap).items_center().gap(.row_gap).rounded(.round).semantic(.button)
+            .accessible_label(row.label).on_click(cx.listener(click));
+        if (selected) {
+            _ = box.tag("palette_selected").bg(.selection);
+        } else _ = box.tag("palette_result").hover(.{ .bg = .hover });
+        const width = @min(COMMAND_WIDTH * line.scale, ctx.metrics.size.width - 24 * line.scale);
+        const label = sidebar.fit_text(ctx, .ui, row.label, width / 2, &line.label_buffer);
+        // All UI labels share the renderer’s cap-band baseline in this row.
+        const color: ColorToken = if (selected) .strong else .text;
+        const plain: MatchText = .{ .label = label, .typed_filter = "", .color = color };
+        if (row.split > 0 and row.split < label.len) {
+            _ = box.child(plain.segment(label[0..row.split]))
+                .child(plain.segment(label[row.split..]));
+        } else {
+            const filter = line.palette.filter();
+            _ = box.child(match_text(.{ .label = label, .typed_filter = filter, .color = color }));
+        }
+        const keys = if (row.shortcut.len > 0)
+            row.shortcut
+        else if (row.action == .toggle_changes)
+            "⌘D"
+        else
+            "";
+        const end = div().w_full().h_full().items_center().overflow_x_hidden();
+        if (keys.len > 0) {
+            _ = end.justify_end().child(elements.text(keys).text_role(.small).text_color(.muted));
+        } else if (row.detail.len > 0) {
+            _ = end.child(elements.text(row.detail).text_role(.small).text_color(.muted)
+                .whitespace_nowrap());
+        }
+        return box.child(end);
+    }
+
+    fn click(line: *CommandRow, cx: *elements.Cx(CommandRow)) void {
+        _ = cx;
+        line.clicked = true;
+    }
+};
+
+/// A label and the filter that it matched.
+const MatchText = struct {
+    label: []const u8,
+    typed_filter: []const u8,
+    color: ColorToken,
+    role: ymui.metrics.TextRole = .ui,
+    style: MatchStyle = .center,
+
+    fn segment(match: *const MatchText, bytes: []const u8) Element {
+        return elements.text(bytes).text_role(match.role).text_color(match.color)
+            .whitespace_nowrap();
+    }
+
+    fn render(match: *MatchText, window: *Window, cx: *elements.Cx(MatchText)) Element {
+        _ = window;
+        _ = cx;
+        return match_text(match.*);
+    }
+};
+
+/// The label with the characters that the filter matched in the accent color.
+fn match_text(match: MatchText) Element {
+    var runs_buffer: [FILTER_BYTES_MAX]Span = undefined;
+    const found = fuzzy_match(match.label, match.typed_filter, &runs_buffer);
+    const runs = if (found) |matched| matched.runs else &.{};
+    if (runs.len == 0) return match.segment(match.label);
+    const line = elements.active_window().context().metrics.line;
+    const row = if (match.style == .center)
+        div().h_full().items_center()
+    else
+        div().h(.{ .fixed = line });
+    var at: u32 = 0;
+    for (runs) |run| {
+        if (run.start > at) _ = row.child(match.segment(match.label[at..run.start]));
+        const bytes = match.label[run.start..][0..run.len];
+        _ = row.child(match.segment(bytes).tag("palette_match").text_color(.accent));
+        at = run.start + run.len;
+    }
+    if (at < match.label.len) _ = row.child(match.segment(match.label[at..]));
+    return row;
+}
+
 fn command_heading(
     ctx: *Context,
     src: std.lang.SourceLocation,
@@ -2433,49 +2477,18 @@ fn draw_match(
     ctx: *Context,
     label: []const u8,
     typed_filter: []const u8,
-    color: ymui.command.ColorToken,
+    color: ColorToken,
     role: ymui.metrics.TextRole,
     style: MatchStyle,
 ) Error!void {
-    var runs_buffer: [FILTER_BYTES_MAX]Span = undefined;
-    const found = fuzzy_match(label, typed_filter, &runs_buffer);
-    const runs = if (found) |matched| matched.runs else &.{};
-    if (runs.len == 0) {
-        _ = try ymui.label(ctx, @src(), label, .{ .role = role, .color = color, .wrap = .none });
-        return;
-    }
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .height = if (style == .center) .grow else .{ .fixed = ctx.metrics.line },
-        .align_y = if (style == .center) .center else .start,
-    });
-    var at: u32 = 0;
-    var segment: u64 = 0;
-    for (runs) |run| {
-        if (run.start > at) {
-            const plain = label[at..run.start];
-            _ = try ymui.label(ctx, @src(), plain, .{
-                .key = .{ .number = segment },
-                .role = role,
-                .color = color,
-                .wrap = .none,
-            });
-            segment += 1;
-        }
-        _ = try ymui.label(ctx, @src(), label[run.start..][0..run.len], .{
-            .key = .{ .number = segment },
-            .tag = "palette_match",
-            .role = role,
-            .color = .accent,
-            .wrap = .none,
-        });
-        segment += 1;
-        at = run.start + run.len;
-    }
-    if (at < label.len) {
-        const rest = label[at..];
-        _ = try ymui.label(ctx, @src(), rest, .{ .role = role, .color = color, .wrap = .none });
-    }
-    ymui.row_end(ctx);
+    var match: MatchText = .{
+        .label = label,
+        .typed_filter = typed_filter,
+        .color = color,
+        .role = role,
+        .style = style,
+    };
+    try elements.mount(ctx, MatchText, &match, MatchText.render);
 }
 
 fn hint(level: Level) []const u8 {
