@@ -316,6 +316,7 @@ pub const KeyHint = @import("kit/key_hint.zig");
 pub const OptionRow = @import("kit/option_row.zig");
 pub const SideRow = @import("kit/side_row.zig");
 pub const TextLine = @import("kit/text_line.zig");
+pub const ShimmerLabel = @import("kit/shimmer_label.zig");
 
 pub const Input = @import("input.zig");
 
