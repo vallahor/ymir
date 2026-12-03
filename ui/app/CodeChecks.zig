@@ -300,7 +300,7 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
         var tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "ck_on_{s}", .{ch.id}) catch "ck_on";
         var on = ch.enabled;
-        if (try ymui.toggle(ctx, @src(), "", &on, .{
+        if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
             .key = .{ .number = base_key },
             .tag = tag,
         })) {
@@ -335,7 +335,7 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
             var fmt_tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
             const fmt_tag = std.mem.print(&fmt_tag_buf, "ck_fmt_{s}", .{ch.id}) catch "ck_fmt";
             var fmt_on = ch.format_on;
-            if (try ymui.toggle(ctx, @src(), "", &fmt_on, .{
+            if (try ymui.Toggle.draw(ctx, @src(), "", &fmt_on, .{
                 .key = .{ .number = base_key + 1 },
                 .tag = fmt_tag,
             })) {
@@ -372,7 +372,7 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
         var tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "ck_srv_{s}", .{srv.id}) catch "ck_srv";
         var on = srv.enabled;
-        if (try ymui.toggle(ctx, @src(), "", &on, .{
+        if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
             .key = .{ .number = key_num },
             .tag = tag,
         })) {

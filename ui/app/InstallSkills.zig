@@ -446,7 +446,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 }
                 if (idle) {
                     var on = !src.disabled;
-                    if (try ymui.toggle(ctx, @src(), "", &on, .{
+                    if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
                         .key = .{ .number = @intCast(idx) },
                         .tag = "skill_group_on",
                     })) {
@@ -473,7 +473,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 });
                 if (idle) {
                     var sub_on = !src.is_sub_off(sub);
-                    if (try ymui.toggle(ctx, @src(), "", &sub_on, .{
+                    if (try ymui.Toggle.draw(ctx, @src(), "", &sub_on, .{
                         .key = .{ .number = @intCast(idx * 1024 + sub_idx) },
                         .tag = "skill_sub_on",
                     })) {

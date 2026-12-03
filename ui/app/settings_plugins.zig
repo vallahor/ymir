@@ -316,7 +316,7 @@ fn plugin_row(
         });
     }
     var sandbox_on = !item.sandbox_off;
-    const sb_flipped = try ymui.toggle(ctx, @src(), SANDBOX_LABEL, &sandbox_on, .{
+    const sb_flipped = try ymui.Toggle.draw(ctx, @src(), SANDBOX_LABEL, &sandbox_on, .{
         .key = .{ .number = index },
         .tag = "plugin_sandbox",
         .disabled = busy,
@@ -339,7 +339,7 @@ fn plugin_row(
         return if (trust) .{ .trust = index } else null;
     }
     var on = item.enabled;
-    const flipped = try ymui.toggle(ctx, @src(), "", &on, .{
+    const flipped = try ymui.Toggle.draw(ctx, @src(), "", &on, .{
         .key = .{ .number = index },
         .tag = "plugin_enable",
         .disabled = busy,

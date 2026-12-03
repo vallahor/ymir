@@ -7,6 +7,7 @@ const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
+const Toggle = @import("kit/toggle.zig");
 const Checkbox = @import("checkbox.zig");
 const RadioGroup = @import("radio.zig");
 const select_file = @import("select.zig");
@@ -296,7 +297,7 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
             kit.forms_wrap = false;
             ctx.refresh(@src());
         }
-        if (try component.toggle(ctx, @src(), "Wrap", &kit.forms_wrap, .{
+        if (try Toggle.draw(ctx, @src(), "Wrap", &kit.forms_wrap, .{
             .tag = "forms_wrap",
         })) ctx.refresh(@src());
     }
