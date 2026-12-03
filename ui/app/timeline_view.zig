@@ -3572,37 +3572,36 @@ fn first_ending_at(view: *const View, ctx: *const Context, end: u32, height: f32
     return first;
 }
 
-fn vertical_gap(ctx: *Context, src: std.lang.SourceLocation, index: u32, height: f32) Error!void {
+fn vertical_gap(
+    ctx: *Context,
+    comptime src: std.lang.SourceLocation,
+    index: u32,
+    height: f32,
+) Error!void {
     if (height <= 0) return;
-    _ = try ymui.box_begin(ctx, src, .{
-        .key = .{ .number = index },
-        .height = .{ .fixed = height },
-    });
-    ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().key(index).h(.{ .fixed = height }).at(src));
 }
 
 fn empty_hint(ctx: *Context, open: bool, height: f32, text: ?[]const u8) Error!void {
     const cells = ctx.metrics.unit == .cell;
     if (text) |shown| if (shown.len == 0) return;
+    var tree = elements.open(ctx);
+    defer tree.close();
     if (!cells) {
         const gap = @min(2 * ctx.metrics.line, @max(0, height - ctx.metrics.line));
-        _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = gap } });
-        ymui.box_end(ctx);
+        try tree.lower(ctx, div().h(.{ .fixed = gap }));
     }
     const hint = text orelse if (cells and !open)
         "Open a session, or press n for a new one"
     else
         "Send a prompt to start";
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .{ .fixed = ctx.metrics.line },
-        .gap = if (cells) .sm else .none,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
-    try ymui.spacer(ctx, @src(), .none);
-    _ = try ymui.label(ctx, @src(), hint, .{ .color = .muted, .wrap = .none });
-    try ymui.spacer(ctx, @src(), .none);
+    try tree.lower(ctx, div().w(.grow).h(.{ .fixed = ctx.metrics.line })
+        .gap(if (cells) .sm else .none).items_center()
+        .child(div().w(.grow).h(.grow))
+        .child(muted_text(hint))
+        .child(div().w(.grow).h(.grow)));
 }
 
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
@@ -5739,30 +5738,24 @@ fn cell_bubble(
     lines: []const Line,
     inset: f32,
 ) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = row.index },
-        .width = .{ .percent = 1 },
-        .align_x = .end,
-    });
-    defer ymui.row_end(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "user_bubble",
-        .fill = .raised,
-        .radius = .round,
-    });
-    defer ymui.row_end(ctx);
-    try kit.Gap.put_w(ctx, @src(), inset / 2);
-    _ = try ymui.column_begin(ctx, @src(), .{});
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var outer = try tree.begin(ctx, div().key(row.index).w(.{ .percent = 1 }).justify_end()
+        .at(@src()));
+    defer outer.end(ctx);
+    var bubble_box = try outer.begin(ctx, div().tag("user_bubble").bg(.raised).rounded(.round)
+        .at(@src()));
+    defer bubble_box.end(ctx);
+    try bubble_box.lower(ctx, kit.Gap.w(inset / 2));
+    var column = try bubble_box.begin(ctx, div().flex_col().at(@src()));
     for (lines, 0..) |line, at| {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = at },
-            .height = .{ .fixed = ctx.metrics.line },
-        });
+        const line_box = try column.begin(ctx, div().key(at).h(.{ .fixed = ctx.metrics.line })
+            .at(@src()));
         try marks.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .wrap = .none });
-        ymui.row_end(ctx);
+        line_box.end(ctx);
     }
-    ymui.column_end(ctx);
-    try kit.Gap.put_w(ctx, @src(), inset / 2);
+    column.end(ctx);
+    try bubble_box.lower(ctx, kit.Gap.w(inset / 2));
 }
 
 /// "Steer" over a message sent into the running turn, at the right edge.
@@ -7419,42 +7412,37 @@ fn draw_thought_head(
     live: bool,
 ) Error!void {
     const open = view.open.isSet(row.index);
-    const id = try ymui.row_begin(ctx, @src(), .{
-        .tag = "thinking_row",
-        .width = .grow,
-        .height = .grow,
-        .gap = .sm,
-        .align_y = .center,
-    });
+    const id = try ctx.make_id(@src(), .none);
     const hot = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
     // reference: src/gui/app_tools.odin:249-257 (tool_icon_color: dim when hovered, faint_ui
     // otherwise). The label takes THEME.tool, which the tool rows draw as `muted`.
     const icon_color: ColorToken = if (live) .accent else if (hot) .muted else .faint;
-    _ = try kit.IconTile.put_lane(ctx, @src(), .brain, icon_color);
-    _ = try ymui.label(ctx, @src(), label, .{ .color = if (hot) .text else .muted, .wrap = .none });
-    if (open) {
-        try ymui.spacer(ctx, @src(), .none);
-    } else {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .clip_x = true,
-            .align_y = .center,
-        });
-        // reference: src/gui/app_thinking.odin:39-41 (the label's box is its text + 2 px, the
-        // preview starts 6 px after it): the row gap gives the first part.
-        if (ctx.metrics.unit == .pixel) {
-            const row_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
-            try kit.Gap.put_w(ctx, @src(), @max(0, THOUGHT_PREVIEW_GAP - row_gap));
-        }
-        var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
-        const preview = clip(thinking_preview(&preview_buffer, row.body));
-        _ = try ymui.label(ctx, @src(), preview, .{ .color = .faint_text, .wrap = .none });
-        ymui.row_end(ctx);
-    }
+    // reference: src/gui/app_thinking.odin:39-41 (the label's box is its text + 2 px, the
+    // preview starts 6 px after it): the row gap gives the first part.
+    const preview_gap: f32 = if (ctx.metrics.unit == .pixel)
+        @max(0, THOUGHT_PREVIEW_GAP - @as(f32, @floatFromInt(ctx.metrics.space(.sm))))
+    else
+        0;
+    var preview_buffer: [PREVIEW_BYTES_MAX]u8 = undefined;
     // reference: src/gui/app_thinking.odin:35 (dim when hovered, faint_ui otherwise)
     const chevron_color: ymui.command.ColorToken = if (hot) .muted else .faint;
-    if (hot or open) try kit.Chevron.put(ctx, @src(), open, .{ .color = chevron_color });
-    ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const rest = if (open) div().w(.grow).h(.grow) else div().w(.grow).overflow_x_hidden()
+        .items_center()
+        .child(kit.Gap.w(preview_gap))
+        .child(elements.text(clip(thinking_preview(&preview_buffer, row.body)))
+        .text_color(.faint_text).whitespace_nowrap());
+    const chevron: Element = if (hot or open)
+        kit.Chevron.new(open).text_color(chevron_color).icon_size(.normal)
+    else
+        .none;
+    try tree.lower(ctx, div().with_id(id).tag("thinking_row").w(.grow).h(.grow).gap(.sm)
+        .items_center()
+        .child(kit.IconTile.lane(.brain).text_color(icon_color).at(@src()))
+        .child(elements.text(label).text_color(if (hot) .text else .muted).whitespace_nowrap())
+        .child(rest)
+        .child(chevron));
 }
 
 /// The x of a reasoning row's label: the icon column (`work_icon`) and the row gap.
@@ -7507,20 +7495,13 @@ fn text_button(
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
     const pad_x: f32 = if (ctx.metrics.unit == .pixel) 4 * rich_scale(ctx) else 0;
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .semantic = .button,
-        .height = .grow,
-        .align_y = .center,
-    });
-    if (pad_x > 0) try kit.Gap.put_w(ctx, @src(), pad_x);
-    _ = try ymui.label(ctx, @src(), caption, .{
-        .role = .small,
-        .color = if (hit.hovered) .text else .faint_text,
-        .wrap = .none,
-    });
-    if (pad_x > 0) try kit.Gap.put_w(ctx, @src(), pad_x);
-    ymui.element.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const color: ColorToken = if (hit.hovered) .text else .faint_text;
+    try tree.lower(ctx, div().with_id(id).tag(tag).semantic(.button).h(.grow).items_center()
+        .child(kit.Gap.w(pad_x))
+        .child(small_text(elements.text(caption), color))
+        .child(kit.Gap.w(pad_x)));
     return hit.fired();
 }
 
@@ -8310,11 +8291,10 @@ fn code_label(
         var end = tab;
         while (end < rest.len and rest[end] == '\t') end += 1;
         const columns: f32 = @floatFromInt((end - tab) * rich.TAB_COLUMNS);
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .key = .{ .number = base + index + 1 },
-            .width = .{ .fixed = columns * ctx.text_advance(.mono, " ") },
-        });
-        ymui.box_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const tab_width = columns * ctx.text_advance(.mono, " ");
+        try tree.lower(ctx, div().key(base + index + 1).w(.{ .fixed = tab_width }).at(@src()));
         index += 2;
         rest = rest[end..];
     }
@@ -8413,7 +8393,7 @@ fn draw_extra(view: *View, ctx: *Context, row: RowView) Error!void {
     const compaction = row.kind == .compaction;
     const body = std.mem.trim(u8, row.body, " \t\r\n\x0b\x0c");
     const open = view.open.isSet(row.index);
-    const id = try ymui.row_begin(ctx, @src(), .{ .tag = "extra_row", .gap = .sm });
+    const id = try ctx.make_id(@src(), .none);
     const hot = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
     const color: ymui.command.ColorToken = if (hot) .text else .muted;
     var label_buf: [128]u8 = undefined;
@@ -8421,19 +8401,22 @@ fn draw_extra(view: *View, ctx: *Context, row: RowView) Error!void {
         .compaction => |info| reduction_label(&label_buf, info),
         else => COMPACTED_ROW,
     } else clip(row.title);
-    _ = try ymui.label(ctx, @src(), label, .{ .color = color, .wrap = .none });
     var buffer: [HEAD_BYTES_MAX]u8 = undefined;
     const head = if (compaction) "" else custom_head(row.body, &buffer);
-    if (head.len > 0) {
-        _ = try ymui.label(ctx, @src(), head, .{ .color = .faint_text, .wrap = .none });
-    }
-    if (body.len > 0) {
-        _ = try ymui.label(ctx, @src(), if (open) "▾" else "›", .{
-            .color = color,
-            .wrap = .none,
-        });
-    }
-    ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const head_text: Element = if (head.len > 0)
+        elements.text(head).text_color(.faint_text).whitespace_nowrap()
+    else
+        .none;
+    const fold: Element = if (body.len > 0)
+        elements.text(if (open) "▾" else "›").text_color(color).whitespace_nowrap()
+    else
+        .none;
+    try tree.lower(ctx, div().with_id(id).tag("extra_row").gap(.sm)
+        .child(elements.text(label).text_color(color).whitespace_nowrap())
+        .child(head_text)
+        .child(fold));
     if (compaction) try ymui.Tooltip.new(id).text(REDUCTION_TIP).side(.above).show(ctx);
 }
 
