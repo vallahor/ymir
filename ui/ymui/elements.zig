@@ -329,6 +329,12 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.flags.popup_shadow = true;
         return e;
     }
+    /// The target of a link text (a terminal gets it as OSC 8); the text reads as a link.
+    pub fn link_to(e: Element, url: []const u8) Element {
+        assert(url.len > 0);
+        if (extra_of(e)) |x| x.link = url;
+        return e;
+    }
     /// A one-line text that keeps its advance width, as a line of a wrapped text does.
     pub fn advance_width(e: Element) Element {
         if (node_of(e)) |n| n.flags.advance_width = true;
@@ -862,6 +868,8 @@ const Extra = struct {
     tab_index: u16 = 0,
     tag: []const u8 = "",
     accessible_label: []const u8 = "",
+    /// The target of a link text (`link_to`); empty: not a link.
+    link: []const u8 = "",
     hover_listener: ListenerIndex = .none,
     key: ListenerIndex = .none,
     change: ListenerIndex = .none,
@@ -1340,6 +1348,28 @@ pub fn text(bytes: []const u8) Element {
     return window_now().add_node(.{ .kind = .text, .payload = .{ .bytes = bytes } });
 }
 
+/// A text with the options of `element.label`, for a caller that builds the options step by step
+/// (the timeline's inline spans). The options with no tree form stay at their defaults.
+pub fn label(bytes: []const u8, options: element.LabelOptions) Element {
+    assert(options.ink_override == null and options.code == .none);
+    assert(options.ink_anchor == .none and options.shine == null and options.file_icon == null);
+    assert(options.icon == .none and options.rotation == 0);
+    var e = text(bytes).text_role(options.role).text_color(options.color).wrap(options.wrap);
+    if (options.type_style != .normal) e = e.type_style(options.type_style);
+    if (options.opacity != 255) e = e.opacity(options.opacity);
+    if (options.tag.len > 0) e = e.tag(options.tag);
+    if (options.accessible_label.len > 0) e = e.accessible_label(options.accessible_label);
+    if (options.text_width == .advance) e = e.advance_width();
+    if (options.link.len > 0) e = e.link_to(options.link);
+    if (!std.meta.eql(options.mods, metrics.Modifiers{})) e = e.text_mods(options.mods);
+    switch (options.key) {
+        .none => {},
+        .number => |value| e = e.key(value),
+        .text => |value| e = e.key(std.hash.Wyhash.hash(0, value)),
+    }
+    return e;
+}
+
 // TODO: `args` is a format tuple as `std.Io.Writer.print` takes it; no typed form exists.
 /// A text formatted into the window's text bytes.
 pub fn fmt_text(comptime format: []const u8, args: anytype) Element {
@@ -1772,6 +1802,8 @@ fn lower_text(
     };
     // The text goes straight to the frame, with the values `element.label` gives it (the
     // defaults of `element.LabelOptions` for the rest).
+    const no_link: @import("event.zig").Span = .empty;
+    const link = if (x.link.len > 0) try ctx.add_text(x.link) else no_link;
     try ctx.text_element(id, node.payload.bytes, .{
         .text_color = ctx.rgba_of(color),
         .wrap_mode = switch (node.wrap) {
@@ -1780,7 +1812,7 @@ fn lower_text(
             .none => .none,
         },
     }, .{
-        .semantic = .text,
+        .semantic = if (link.len > 0) .link else .text,
         .label = try ctx.add_text(x.accessible_label),
         .role = if (node.flags.role_set) node.role else inherit.role,
         .type_style = x.type_style,
@@ -1796,7 +1828,7 @@ fn lower_text(
         .icon_size = x.icon_size orelse .normal,
         .rotation = x.rotation,
         .file_icon = null,
-        .link = .empty,
+        .link = link,
         .tag = tag,
     });
     return id;
