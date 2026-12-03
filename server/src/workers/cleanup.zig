@@ -1104,6 +1104,7 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
     )) == .failed);
 }
 
+// reference: src/worker_host/cleanup.odin:498 (the hold text; "needs you: " once a person decides)
 test "workers cleanup: the next step waits for the end and the merge; the parent is asked, then a person" {
     const clean_merged: Facts = .{ .merged = true, .dirty = false };
     const clean_open: Facts = .{ .merged = false, .dirty = false };
@@ -1170,6 +1171,7 @@ test "workers cleanup: the state is JSON text in the run data; none is the empty
     ));
 }
 
+// reference: src/worker_host/cleanup.odin:498 (the hold text of a dirty tree)
 test "workers cleanup: a merged clean tree is removed and verified; a dirty one is not forced" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1457,7 +1459,7 @@ const ZIG_OUTPUTS = [_][]const u8{
 };
 const ZIG_EXCLUDE = ".zig-cache/\nzig-out/\nzig-pkg/\n";
 
-// user decision: docs/resource-strategy.md 4.1-4.2
+// no reference test: user decision docs/resource-strategy.md 4.1-4.2
 // (lesson resource-strategy-approved-disk-guard-and-build-slots-wait-f)
 test "workers cleanup: the regenerable folders of a merged tree go with a marker at the root" {
     const io = testing.io;

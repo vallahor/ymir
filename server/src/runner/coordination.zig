@@ -6941,6 +6941,7 @@ fn own_pid() i64 {
     };
 }
 
+// reference: src/agent_core/worker_model_test.odin:7 (the model check comes before the lookup)
 test "worker receiver validates model and effort before it looks up the worker" {
     const gpa = testing.allocator;
     const io = testing.io;
