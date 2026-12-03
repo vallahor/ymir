@@ -308,6 +308,8 @@ pub const EmptyState = @import("kit/empty_state.zig");
 pub const Card = @import("kit/card.zig");
 pub const Collapsible = @import("kit/collapsible.zig");
 pub const Tabs = @import("kit/tabs.zig");
+pub const RaisedCard = @import("kit/raised_card.zig");
+pub const CenterRow = @import("kit/center_row.zig");
 
 pub const Input = @import("input.zig");
 

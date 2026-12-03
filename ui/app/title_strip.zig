@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
 const kit = ymui.components;
 const view_key = @import("view_key.zig");
 const frame_layout = @import("frame_layout.zig");
@@ -64,13 +66,9 @@ pub fn draw(
 ) Error!Action {
     assert(sizes.title > 0);
     var action: Action = .none;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "title",
-        .fill = if (ctx.metrics.unit == .pixel) .title_bar else .none,
-        .width = .grow,
-        .height = .{ .fixed = sizes.title },
-        .align_y = .center,
-    });
+    const title = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("title").w(.grow)
+        .h(.{ .fixed = sizes.title }).items_center()
+        .bg(if (ctx.metrics.unit == .pixel) .title_bar else .none));
     const active = workers.active;
     const worker_label = if (active) |tab| workers.session_id(workers.index_at(tab)) else "Main";
     const key = view_key.hash(.{ .title = .{
@@ -91,11 +89,12 @@ pub fn draw(
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         // The window buttons float over the left of the strip (src/gui/app_header.odin:902).
-        drag.pad = try ymui.element.box_begin(ctx, @src(), .{
-            .width = .{ .fixed = @max(sizes.title_pad_left, ctx.title_inset) },
-            .height = .grow,
-        });
-        ymui.box_end(ctx);
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            drag.pad = try tree.lower_id(ctx, div().at(@src())
+                .w(.{ .fixed = @max(sizes.title_pad_left, ctx.title_inset) }).h(.grow));
+        }
         drag.left = try grow(ctx, @src());
         var project_id: ymui.Id = .none;
         if (crumbs.project.len > 0) {
@@ -165,21 +164,12 @@ pub fn draw(
             );
             if (menu_btn.fired) action = .{ .session_menu = menu_btn.id };
         }
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .grow,
-            .align_y = .center,
-        });
+        const right = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).size_full()
+            .items_center());
         drag.middle = try grow(ctx, @src());
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "panel_pair",
-            .height = .{ .fixed = sizes.chip },
-            .padding = .xs,
-            .gap = .xs,
-            .fill = .surface,
-            .radius = if (ctx.metrics.unit == .pixel) .group else .round,
-            .align_y = .center,
-        });
+        const pair = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("panel_pair")
+            .h(.{ .fixed = sizes.chip }).p(.xs).gap(.xs).items_center().bg(.surface)
+            .rounded(if (ctx.metrics.unit == .pixel) .group else .round));
         const left_shown = panels.shown(.left);
         if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, left_shown, "toggle_side")) {
             action = .{ .toggle = .left };
@@ -188,11 +178,11 @@ pub fn draw(
         if (try icon_box(ctx, @src(), .panel_right, sizes.toggle, right_shown, "toggle_diff")) {
             action = .{ .toggle = .right };
         }
-        ymui.row_end(ctx);
-        ymui.row_end(ctx);
+        pair.end(ctx);
+        right.end(ctx);
         try kit.Gap.put_w(ctx, @src(), sizes.title_pad_right);
     }
-    ymui.row_end(ctx);
+    title.end(ctx);
     // The empty parts drag the window (src/gui/app_header.odin:939-941).
     if (ctx.metrics.unit == .pixel) {
         ctx.window_drag(drag.pad);
@@ -221,9 +211,9 @@ pub fn draw(
 
 /// An empty box that takes the space left in the row; its ID for the drag rectangles.
 fn grow(ctx: *Context, src: SourceLocation) Error!ymui.Id {
-    const id = try ymui.element.box_begin(ctx, src, .{ .width = .grow, .height = .grow });
-    ymui.box_end(ctx);
-    return id;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    return tree.lower_id(ctx, div().with_id(try ctx.make_id(src, .none)).size_full());
 }
 
 /// A part of the breadcrumb: its text, cut at `crumb_max`; the hover fill says it is a button.
@@ -245,21 +235,14 @@ fn crumb_part(
     });
     const width = @min(ctx.text_size(.ui, text).width + sizes.crumb_extra, sizes.crumb_max);
     const lit = hit.hovered or hit.ring or open;
-    try ymui.element.box_open(ctx, id, .{
-        .tag = switch (part) {
-            .project => "crumb_project",
-            .session => "crumb_session",
-            .worker => "crumb_worker",
-        },
-        .semantic = .button,
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = sizes.chip },
-        .padding_x = .sm,
-        .fill = if (lit) .hover else .none,
-        .radius = .round,
-        .align_y = .center,
-        .clip_x = true,
-    });
+    const tag = switch (part) {
+        .project => "crumb_project",
+        .session => "crumb_session",
+        .worker => "crumb_worker",
+    };
+    const box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).tag(tag)
+        .semantic(.button).w(.{ .fixed = width }).h(.{ .fixed = sizes.chip }).px(.sm)
+        .items_center().bg(if (lit) .hover else .none).rounded(.round).overflow_x_hidden());
     const text_color: ColorToken = if (hit.hovered or open) .strong else color;
     var fit_buf: [256]u8 = undefined;
     const shown = @import("sidebar.zig").fit_text(
@@ -274,18 +257,15 @@ fn crumb_part(
         .color = text_color,
         .wrap = .none,
     });
-    ymui.box_end(ctx);
+    box.end(ctx);
     return hit;
 }
 
 /// The › between two parts, with clear space on its two sides.
 fn separator(ctx: *Context, src: SourceLocation, sizes: Sizes) Error!void {
-    _ = try ymui.box_begin(ctx, src, .{
-        .width = .{ .fixed = sizes.crumb_separator },
-        .height = .{ .fixed = sizes.chip },
-        .align_x = .center,
-        .align_y = .center,
-    });
+    const box = try elements.open(ctx).begin_and_close(ctx, div()
+        .with_id(try ctx.make_id(src, .none)).w(.{ .fixed = sizes.crumb_separator })
+        .h(.{ .fixed = sizes.chip }).justify_center().items_center());
     const icon: Icon = .chevron_right;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .role = .small,
@@ -293,7 +273,7 @@ fn separator(ctx: *Context, src: SourceLocation, sizes: Sizes) Error!void {
         .icon = icon,
         .wrap = .none,
     });
-    ymui.box_end(ctx);
+    box.end(ctx);
 }
 
 const IconHit = struct { id: ymui.Id, fired: bool };
