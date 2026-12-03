@@ -2440,7 +2440,7 @@ test "ymui gallery: shell composes four kit components and keeps its state" {
 
 const PanelDiff = @import("diff.zig");
 const PanelDock = @import("dock.zig");
-const PanelSettings = @import("settings_page.zig");
+const PanelSettings = @import("kit/settings_page.zig");
 const PANEL_PATCH = "--- a/welcome.txt\n+++ b/welcome.txt\n@@ -1,5 +1,6 @@\n" ++
     " Getting started\n Create a project\n Open a workspace\n-Use the old command\n" ++
     "+Run the new command\n+Check the result\n Enjoy your work\n";
@@ -2521,7 +2521,7 @@ fn panels_settings(kit: *GalleryKit, ctx: *Context) Error!void {
         .bytes = &kit.panels_query_bytes,
         .len = kit.panels_query_len,
     };
-    const result = try PanelSettings.settings_page(ctx, @src(), &.{
+    const result = try PanelSettings.new(&.{
         .pages = &.{
             .{ .title = "Editor", .icon = .settings, .groups = .{ .end = 1 } },
             .{ .title = "Startup", .icon = .folders, .groups = .{ .first = 1, .end = 2 } },
@@ -2544,9 +2544,9 @@ fn panels_settings(kit: *GalleryKit, ctx: *Context) Error!void {
             .{ .title = "Line numbers", .dirty = !kit.panels_numbers },
             .{ .title = "Restore last project", .dirty = kit.panels_restore },
         },
-    }, &kit.panels_settings_selection, &query, &kit.panels_settings_content, .{
-        .tag = "panels.settings",
-    });
+    }, &kit.panels_settings_selection, &query, &kit.panels_settings_content)
+        .tag("panels.settings")
+        .show(ctx, @src());
     kit.panels_query_len = query.len;
     for (result.slice()) |event| {
         switch (event) {

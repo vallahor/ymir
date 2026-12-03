@@ -1,18 +1,21 @@
-//! Settings navigation and search. The caller draws the controls and owns their values.
+//! Settings navigation and search: a rail of pages with a search field, and the page's groups
+//! of rows. The caller draws the controls and owns their values.
+//! `SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @src())`.
 const std = @import("std");
-const command = @import("command.zig");
-const component = @import("component.zig");
-const context = @import("context.zig");
-const element = @import("element.zig");
-const id = @import("id.zig");
-const Rect = @import("metrics.zig").Rect;
-const input_group = @import("input_group.zig");
-const scroll = @import("scroll.zig");
-const scroll_area = @import("scroll_area.zig");
-const PageColumn = @import("kit/page_column.zig");
-const SectionHeader = @import("kit/section_header.zig");
-const SettingsRow = @import("kit/settings_row.zig");
-const TextBuffer = @import("text_input.zig").TextBuffer;
+const command = @import("../command.zig");
+const component = @import("../component.zig");
+const context = @import("../context.zig");
+const element = @import("../element.zig");
+const id = @import("../id.zig");
+const Rect = @import("../metrics.zig").Rect;
+const input_group = @import("../input_group.zig");
+const scroll = @import("../scroll.zig");
+const scroll_area = @import("../scroll_area.zig");
+const PageColumn = @import("page_column.zig");
+const SectionHeader = @import("section_header.zig");
+const SettingsRow = @import("settings_row.zig");
+const TextBuffer = @import("../text_input.zig").TextBuffer;
+const SettingsPage = @This();
 const Context = context.Context;
 const Error = context.Error;
 const SourceLocation = std.lang.SourceLocation;
@@ -71,7 +74,7 @@ pub const Result = struct {
 pub const Content = struct {
     draw: *const fn (*Content, *Context, u32, bool) Error!void,
 };
-pub const Options = struct {
+const Options = struct {
     key: id.Key = .none,
     tag: []const u8 = "",
     disabled: bool = false,
@@ -81,21 +84,81 @@ pub const Options = struct {
     rail_width: ?f32 = null,
 };
 
+// The parts of one `show` call: the builder lives for the statement that draws it.
+model: *const Model,
+selection: *Selection,
+query: *TextBuffer,
+content: *Content,
+options: Options,
+
 const SearchState = struct { cursor: u32 = 0, hash: u64 = 0 };
 
-/// Show pages and groups, or matching items across pages while a query is active.
-/// Up/Down move the search cursor; Enter or a result click shows the item in its group.
-/// The caller applies returned reset events. `Content.draw` gets the same disabled flag.
-/// Tags: `TAG.search`, `TAG.page.N`, `TAG.match.N` (item index), `TAG.item.N`, `TAG.detail`.
-pub fn settings_page(
-    ctx: *Context,
-    src: SourceLocation,
+pub fn new(
     model: *const Model,
     selection: *Selection,
     query: *TextBuffer,
     content: *Content,
-    options: Options,
-) Error!Result {
+) SettingsPage {
+    return .{
+        .model = model,
+        .selection = selection,
+        .query = query,
+        .content = content,
+        .options = .{},
+    };
+}
+
+pub fn key(page: SettingsPage, value: id.Key) SettingsPage {
+    var next = page;
+    next.options.key = value;
+    return next;
+}
+
+/// The prefix of the part tags; empty gives no tags.
+pub fn tag(page: SettingsPage, value: []const u8) SettingsPage {
+    assert(value.len <= 80);
+    var next = page;
+    next.options.tag = value;
+    return next;
+}
+
+/// Draws the controls muted and takes no input; `Content.draw` gets the same flag.
+pub fn disabled(page: SettingsPage, value: bool) SettingsPage {
+    var next = page;
+    next.options.disabled = value;
+    return next;
+}
+
+pub fn tab_index(page: SettingsPage, value: u16) SettingsPage {
+    var next = page;
+    next.options.tab_index = value;
+    return next;
+}
+
+pub fn height(page: SettingsPage, value: element.Sizing) SettingsPage {
+    var next = page;
+    next.options.height = value;
+    return next;
+}
+
+/// The rail's width in the frame's unit; the default follows the space of the page.
+pub fn rail_width(page: SettingsPage, value: f32) SettingsPage {
+    assert(std.math.isFinite(value) and value >= 0);
+    var next = page;
+    next.options.rail_width = value;
+    return next;
+}
+
+/// Show pages and groups, or matching items across pages while a query is active.
+/// Up/Down move the search cursor; Enter or a result click shows the item in its group.
+/// The caller applies returned reset events.
+/// Tags: `TAG.search`, `TAG.page.N`, `TAG.match.N` (item index), `TAG.item.N`, `TAG.detail`.
+pub fn show(page: SettingsPage, ctx: *Context, src: SourceLocation) Error!Result {
+    const model = page.model;
+    const selection = page.selection;
+    const query = page.query;
+    const content = page.content;
+    const options = page.options;
     validate(model);
     assert(query.bytes.len <= QUERY_BYTES_MAX);
     assert(options.tag.len <= 80);
@@ -117,13 +180,13 @@ pub fn settings_page(
         .height = ctx.metrics.size.height,
     };
     const preferred = if (ctx.metrics.unit == .cell) 24 else 9 * ctx.metrics.line;
-    const rail_width = options.rail_width orelse @floor(@min(preferred, available.width * 0.4));
-    assert(std.math.isFinite(rail_width) and rail_width >= 0);
+    const rail_size = options.rail_width orelse @floor(@min(preferred, available.width * 0.4));
+    assert(std.math.isFinite(rail_size) and rail_size >= 0);
     if (old == null) ctx.refresh(src);
     var result: Result = .{};
     var matches: [ITEMS_MAX]Match = undefined;
     const count = try rail(ctx, model, selection, query, &matches, .{
-        .width = rail_width,
+        .width = rail_size,
         .height = available.height,
         .options = options,
     }, &result);
@@ -159,7 +222,7 @@ fn rail(
     const input = try input_group.search_input(ctx, @src(), query, .{
         .input = .{
             .placeholder = "Search settings",
-            .tag = tag(&bytes, options.tag, "search", null),
+            .tag = part_tag(&bytes, options.tag, "search", null),
         },
         .disabled = options.disabled,
         .tab_index = options.tab_index,
@@ -182,9 +245,9 @@ fn rail(
     if (searching and input.input.focused and !options.disabled) {
         move_cursor(ctx, &state.cursor, count);
     }
-    const height = ctx.metrics.control_height(.medium);
-    const reserve = height + ctx.metrics.gap(.sm);
-    const room = @max(1, @floor((config.height - reserve) / height));
+    const row_height = ctx.metrics.control_height(.medium);
+    const reserve = row_height + ctx.metrics.gap(.sm);
+    const room = @max(1, @floor((config.height - reserve) / row_height));
     const rows: u16 = @intFromFloat(@min(room, RAIL_ROWS_MAX));
     const reveal = if (searching) state.cursor else selection.page;
     const window: struct { first: u32, end: u32 } = if (options.disabled) blk: {
@@ -194,14 +257,14 @@ fn rail(
     } else blk: {
         const visible = try scroll.scroll_list_begin(ctx, @src(), count, .{
             .rows = @intCast(@min(rows, count)),
-            .row_height = height,
+            .row_height = row_height,
             .reveal = reveal,
         });
         break :blk .{ .first = visible.first, .end = visible.end };
     };
     defer ctx.close();
     var picked: ?u32 = if (searching and input.input.submitted) state.cursor else null;
-    const item_height = if (ctx.metrics.unit == .pixel) height * 20 / ctx.metrics.line else 1;
+    const item_height = if (ctx.metrics.unit == .pixel) row_height * 20 / ctx.metrics.line else 1;
     for (window.first..window.end) |index| {
         const number: u32 = @intCast(index);
         const page = model.pages[if (searching) matches[index].page else index];
@@ -210,7 +273,7 @@ fn rail(
         const suffix = if (searching) "match" else "page";
         if (try component.list_item(ctx, @src(), title, .{
             .key = .{ .number = number },
-            .tag = tag(&bytes, options.tag, suffix, item orelse number),
+            .tag = part_tag(&bytes, options.tag, suffix, item orelse number),
             .selected = reveal == index,
             .icon = page.icon,
             .height = item_height,
@@ -239,9 +302,9 @@ fn move_cursor(ctx: *Context, cursor: *u32, count: u32) void {
     assert(events.len <= ctx.options.events_max);
     for (events) |*event| {
         if (event.handled or event.data != .key) continue;
-        const key = event.data.key;
-        if (!key.mods.is_none()) continue;
-        cursor.* = switch (key.code) {
+        const pressed = event.data.key;
+        if (!pressed.mods.is_none()) continue;
+        cursor.* = switch (pressed.code) {
             .up => cursor.* -| 1,
             .down => @min(cursor.* + 1, count - 1),
             else => continue,
@@ -280,7 +343,7 @@ fn detail(
 ) Error!void {
     var bytes: TagBuffer = undefined;
     const detail_id = try element.box_begin(ctx, @src(), .{
-        .tag = tag(&bytes, options.tag, "detail", null),
+        .tag = part_tag(&bytes, options.tag, "detail", null),
         .width = .grow,
         .height = .grow,
         .direction = .column,
@@ -305,9 +368,9 @@ fn detail(
     defer scroll_area.scroll_area_end(ctx);
     const measured = try element.box_begin(ctx, @src(), .{ .direction = .column, .width = .grow });
     defer ctx.close();
-    const height = if (ctx.box_of(measured)) |box| box.height else 0;
-    if (old_height.* != height or ctx.box_of(measured) == null) {
-        old_height.* = height;
+    const measured_height = if (ctx.box_of(measured)) |box| box.height else 0;
+    if (old_height.* != measured_height or ctx.box_of(measured) == null) {
+        old_height.* = measured_height;
         ctx.refresh(@src());
     }
     _ = try PageColumn.new().scrolls(false).begin(ctx, @src());
@@ -372,7 +435,7 @@ fn draw_group(
         const item = &model.items[index];
         const row = try SettingsRow.new(item.title)
             .key(.{ .number = index })
-            .tag(tag(&bytes, options.tag, "item", @intCast(index)))
+            .tag(part_tag(&bytes, options.tag, "item", @intCast(index)))
             .description(item.description)
             .dirty(item.dirty and !options.disabled)
             .control_width(item.control_width)
@@ -418,7 +481,7 @@ fn validate(model: *const Model) void {
 
 const TagBuffer = [104]u8;
 
-fn tag(bytes: *TagBuffer, prefix: []const u8, part: []const u8, index: ?u32) []const u8 {
+fn part_tag(bytes: *TagBuffer, prefix: []const u8, part: []const u8, index: ?u32) []const u8 {
     if (prefix.len == 0) return "";
     assert(prefix.len <= 80);
     assert(part.len <= 12);

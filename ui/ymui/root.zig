@@ -175,8 +175,6 @@ pub const diffs = @import("diff.zig");
 pub const diff = diffs.diff;
 pub const docks = @import("dock.zig");
 pub const dock = docks.dock;
-pub const settings_pages = @import("settings_page.zig");
-pub const settings_page = settings_pages.settings_page;
 
 pub const lists = @import("list.zig");
 pub const list_begin = lists.list_begin;
