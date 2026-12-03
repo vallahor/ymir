@@ -278,23 +278,25 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "ymir_server", .module = conformance_server }},
         }),
     });
-    const conformance = script_step(b, conformance_exe, "tools/conformance.lua");
+    const conformance = gate_run(b, "conformance");
+    conformance.addArtifactArg(conformance_exe);
     conformance.addPassthruArgs();
     b.step(
         "conformance",
         "Run the script corpus (NAME... after -- limits it)",
     ).dependOn(&conformance.step);
-    const doc_check = script_step(b, exe, "tools/doc_check.lua");
+    const doc_check = gate_run(b, "doc_check");
+    doc_check.addArtifactArg(exe);
     // The doc check builds the C plugin example of docs/plugins.md with this zig.
     doc_check.addArg(b.graph.zig_exe);
     b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
-    const parity_ledger = script_step(b, exe, "tools/parity_ledger.lua");
+    const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
     b.step("parity_ledger", "Check the parity ledger (--scope AREA,... after --)")
         .dependOn(&parity_ledger.step);
     // `zig build reference_tests -- BASE [REFERENCE_REPO]`: each changed test names its reference.
-    const reference_tests = script_step(b, exe, "tools/reference_tests.lua");
+    const reference_tests = gate_run(b, "reference_tests");
     reference_tests.addPassthruArgs();
     b.step("reference_tests", "Check the reference lines of changed tests (BASE after --)")
         .dependOn(&reference_tests.step);
@@ -384,6 +386,17 @@ pub fn build(b: *std.Build) void {
     const version_tests = b.addTest(.{ .root_module = version_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(version_tests).step);
     check.dependOn(&b.addTest(.{ .root_module = version_module }).step);
+    for (GATE_TEST_ROOTS) |name| {
+        const module = gate_module(b, name);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            .root_module = module,
+            .filters = test_filters,
+        })).step);
+        check.dependOn(&b.addTest(.{ .root_module = module }).step);
+        if (!std.mem.eql(u8, name, "common")) {
+            check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
+        }
+    }
 
     const gui_exe = add_ui(
         b,
@@ -1424,11 +1437,29 @@ const FIXTURE_NAMES = [_][]const u8{
 };
 
 /// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
-fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *std.Build.Step.Run {
+/// The files of tools/gate whose tests `zig build test` runs; each but common is a program.
+const GATE_TEST_ROOTS = [_][]const u8{
+    "common",
+    "conformance",
+    "doc_check",
+    "reference_tests",
+    "parity_ledger",
+};
+
+fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path(b.fmt("tools/gate/{s}.zig", .{name})),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+}
+
+/// A run of the gate program tools/gate/NAME.zig, built for this machine, from the repository
+/// root. It needs no installed ymir and no ymir-server as a script host.
+fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
+    const exe = b.addExecutable(.{ .name = name, .root_module = gate_module(b, name) });
     const run = b.addRunArtifact(exe);
     run.setCwd(b.path("."));
-    run.addArgs(&.{ "script", file });
-    run.addArtifactArg(exe);
     run.has_side_effects = true;
     return run;
 }
