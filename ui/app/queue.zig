@@ -895,13 +895,9 @@ pub const Queue = struct {
         }
         q.box_scroll = std.math.clamp(q.box_scroll, 0, max_scroll);
         const list_id = try ctx.make_id(src, .{ .text = session });
-        try ymui.element.box_open(ctx, list_id, .{
-            .tag = "queue_list",
-            .width = .grow,
-            .height = .{ .fixed = view_h },
-            .clip_x = true,
-            .clip_y = true,
-        });
+        var list_tree = elements.open(ctx);
+        const list_box = try list_tree.begin_free(ctx, div().with_id(list_id).tag("queue_list")
+            .w(.grow).h(.{ .fixed = view_h }).overflow_hidden());
         const clip_id = try ctx.make_id(@src(), .none);
         var clip = ymui.element.box_declaration(ctx, .{
             .width = .grow,
@@ -911,16 +907,10 @@ pub const Queue = struct {
         });
         clip.clip.child_offset = .{ .x = 0, .y = -q.box_scroll };
         try ctx.open(clip_id, clip, .{});
-        _ = try ymui.element.box_begin(ctx, @src(), .{
-            .direction = .column,
-            .width = .grow,
-            .height = .{ .fixed = content_h },
-        });
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .height = .{ .fixed = 8 * scale },
-            .width = .grow,
-        });
-        ymui.row_end(ctx);
+        var content_tree = elements.open(ctx);
+        const content = try content_tree.begin_free(ctx, div().at(@src()).flex_col().w(.grow)
+            .h(.{ .fixed = content_h }));
+        try Gap.put_h(ctx, @src(), 8 * scale);
         var action: ?Action = null;
         var y_pos: f32 = 8 * scale;
         for (0..shown_n) |i| {
@@ -932,11 +922,12 @@ pub const Queue = struct {
                 const chips_vis = !scrolls or
                     (y_pos + chip_h > q.box_scroll + 0.5 and
                         y_pos < q.box_scroll + view_h - 0.5);
-                _ = try ymui.column_begin(ctx, @src(), .{
-                    .key = .{ .number = @backingInt(key) + 7 * ROWS_MAX },
-                    .width = .grow,
-                    .height = .{ .fixed = chip_h + 6 * scale },
+                const chips_id = try ctx.make_id(@src(), .{
+                    .number = @backingInt(key) + 7 * ROWS_MAX,
                 });
+                var chips_tree = elements.open(ctx);
+                const chips = try chips_tree.begin_free(ctx, div().with_id(chips_id).flex_col()
+                    .w(.grow).h(.{ .fixed = chip_h + 6 * scale }));
                 if (chips_vis) {
                     var srcs: [Images.COUNT_MAX][]const u8 = @splat("");
                     _ = try timeline_layout.draw_image_chips(
@@ -945,7 +936,7 @@ pub const Queue = struct {
                         @max(0, q.width),
                     );
                 }
-                ymui.column_end(ctx);
+                chips.end(ctx);
                 y_pos += chip_h + 6 * scale;
             }
             const has_text = q.text(@intCast(i)).len > 0;
@@ -957,12 +948,10 @@ pub const Queue = struct {
                     const fold_seen = !scrolls or
                         (y_pos >= q.box_scroll - 0.5 and
                             y_pos + line_h <= q.box_scroll + view_h + 0.5);
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) },
-                        .height = .{ .fixed = line_h },
-                        .width = .grow,
-                        .fill = .surface,
-                    });
+                    const fold_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                    var fold_tree = elements.open(ctx);
+                    const fold = try fold_tree.begin_free(ctx, div().with_id(fold_id)
+                        .h(.{ .fixed = line_h }).w(.grow).bg(.surface));
                     try ymui.spacer(ctx, @src(), .none);
                     if (fold_seen) {
                         const label = if (folded) "Show more" else "Show less";
@@ -973,7 +962,7 @@ pub const Queue = struct {
                             ctx.refresh(@src());
                         }
                     }
-                    ymui.row_end(ctx);
+                    fold.end(ctx);
                     y_pos += line_h;
                 }
                 if (folded) {
@@ -1114,12 +1103,10 @@ pub const Queue = struct {
                 }
             }
             _ = try q.draw_thumbs(ctx, i, images, thumbs, true);
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = @backingInt(key) + 5 * ROWS_MAX },
-                .height = .{ .fixed = 4 * scale },
-                .width = .grow,
-            });
-            ymui.row_end(ctx);
+            const gap_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 5 * ROWS_MAX });
+            var gap_tree = elements.open(ctx);
+            try gap_tree.lower(ctx, Gap.h(4 * scale).with_id(gap_id));
+            gap_tree.close();
             y_pos += q.thumb_heights[i] + 4 * scale;
             const act_h = 24 * scale + 12 * scale;
             const act_vis = !scrolls or
@@ -1130,12 +1117,10 @@ pub const Queue = struct {
                     action = picked;
                 }
             } else {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = @backingInt(key) },
-                    .height = .{ .fixed = act_h },
-                    .width = .grow,
-                });
-                ymui.row_end(ctx);
+                const hold_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                var hold_tree = elements.open(ctx);
+                try hold_tree.lower(ctx, Gap.h(act_h).with_id(hold_id));
+                hold_tree.close();
             }
             y_pos += act_h;
         }
@@ -1149,11 +1134,9 @@ pub const Queue = struct {
                 "Show fewer"
             else
                 std.mem.print(&group_buf, "Show all {d} queued", .{q.count}) catch unreachable;
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .height = .{ .fixed = grp_h },
-                .width = .grow,
-                .fill = .surface,
-            });
+            var group_tree = elements.open(ctx);
+            const group = try group_tree.begin_free(ctx, div().at(@src()).h(.{ .fixed = grp_h })
+                .w(.grow).bg(.surface));
             try ymui.spacer(ctx, @src(), .none);
             if (grp_vis) {
                 if (try control(ctx, @src(), title, "queue_group")) {
@@ -1162,11 +1145,11 @@ pub const Queue = struct {
                     ctx.refresh(@src());
                 }
             }
-            ymui.row_end(ctx);
+            group.end(ctx);
         }
+        content.end(ctx);
         ctx.close();
-        ctx.close();
-        ctx.close();
+        list_box.end(ctx);
         if (scrolls and wheel_scroll(
             ctx,
             src,
