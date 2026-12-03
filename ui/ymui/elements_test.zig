@@ -833,3 +833,40 @@ test "elements: a tree box kept open around begin/end children as begin/end" {
     try expect(std.mem.find(u8, new, "\"Two\"") != null);
     try std.testing.expectEqualStrings(old, new);
 }
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'begin_and_close' -e 'elements.mount' a0301b53d -- src/gui` none.
+test "elements: a box from begin_and_close lets a view inside it take its click" {
+    const Chip = struct {
+        clicks: u32 = 0,
+
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().tag("chip").p(.sm).on_click(cx.listener(click)).child(text("Chip"));
+        }
+
+        fn click(chip: *@This(), _: *Cx) void {
+            chip.clicks += 1;
+        }
+    };
+    const Screen = struct {
+        chip: Chip = .{},
+
+        pub fn run(screen: *@This(), ctx: *Context) Error!void {
+            const row = try elements.open(ctx).begin_and_close(ctx, div().tag("row").p(.sm));
+            defer row.end(ctx);
+            try elements.mount(ctx, Chip, &screen.chip, Chip.render);
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 6));
+    defer t.deinit();
+    var screen: Screen = .{};
+    _ = try t.settle(ctx, &screen);
+    try t.click_tag(ctx, "chip");
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(1, screen.chip.clicks);
+    try expect_equal(0, ctx.duplicate_ids);
+}
