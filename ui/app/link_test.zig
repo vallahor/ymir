@@ -1699,3 +1699,58 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
     try testing.expect(std.mem.find(u8, r1, "\"text\":\"fix the parser\"") != null);
     try testing.expectEqualStrings("unsent draft", app.composer.text());
 }
+
+// reference: src/gui/app_worker_diff_test.odin:253 (test_worker_recorded_poll_matches_all_ledger:
+//   a poll gives a running worker the totals of its own recorded edits, as its All ledger)
+test "worker diff: a poll counts a running worker's recorded edits from its transcript" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-diff-poll",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":5," ++
+        "\"snapshot\":{\"snapshot_seq\":5," ++
+        "\"session\":{\"id\":\"w\",\"status\":\"running\",\"last_seq\":5},\"items\":[" ++
+        "{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"first\"}}," ++
+        "{\"id\":\"w1\",\"kind\":\"file_change\",\"status\":\"completed\"," ++
+        "\"data\":{\"path\":\"src/a.odin\",\"kind\":\"modify\"," ++
+        "\"diff\":\"@@ -0,0 +1,2 @@\\n+one\\n+two\"}}," ++
+        "{\"id\":\"e1\",\"kind\":\"file_change\",\"status\":\"completed\"," ++
+        "\"data\":{\"path\":\"src/b.odin\",\"kind\":\"modify\"," ++
+        "\"diff\":\"@@ -1 +1 @@\\n-old\\n+new\"}}," ++
+        "{\"id\":\"r1\",\"kind\":\"file_change\",\"status\":\"completed\"," ++
+        "\"data\":{\"path\":\"src/b.odin\",\"kind\":\"modify\"," ++
+        "\"diff\":\"@@ -1 +1 @@\\n-new\\n+old\"}}," ++
+        "{\"id\":\"t1\",\"kind\":\"file_change\",\"status\":\"completed\"," ++
+        "\"data\":{\"path\":\"src/a_test.odin\",\"kind\":\"modify\"," ++
+        "\"diff\":\"@@ -0,0 +1,2 @@\\n+test\\n+only\"}}]}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "w", .state = "running" });
+    try link.poll_worker_diffs(&app, &client, arena.allocator());
+    const counts = app.worker_diff.shown("w") orelse return error.TestExpectedCounts;
+    try testing.expect(counts.ready);
+    try testing.expectEqual(6, counts.added);
+    try testing.expectEqual(2, counts.deleted);
+    // The read leaves the worker's session again.
+    try testing.expectEqual(null, client.delivered_seq("w"));
+    var buffer: [8192]u8 = undefined;
+    var reader = peer.reader(testing.io, &buffer);
+    const subscribe = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, subscribe, "\"method\":\"session/subscribe\"") != null);
+    const unsubscribe = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, unsubscribe, "\"method\":\"session/unsubscribe\"") != null);
+}

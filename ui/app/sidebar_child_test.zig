@@ -927,3 +927,36 @@ test "sidebar worker tree: the worker arrow on the row's middle, the state under
     try T.expectEqual(title.x, state.x);
     try T.expect(state.y >= title.y + title.height);
 }
+
+/// The color of the text command `text` inside row `tag`.
+fn text_color(s: *const Screen, tag: []const u8, text: []const u8) !ymui.command.ColorToken {
+    const box = try s.text_box(tag, text);
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none or !std.meta.eql(c.box, box)) continue;
+        return s.ctx.data.items[@backingInt(c.data)].color;
+    }
+    return error.TextNotFound;
+}
+
+// reference: src/gui/app_worker_diff_test.odin:605 and :461 (recorded_worker_draw_counts: a
+//   polled worker draws +4 in the add color and -2 in the remove color, no "—"; a worker with no
+//   counts draws "—")
+test "sidebar worker rows: a running worker shows its transcript counts; no counts show a dash" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.app.workers.update(.{ .session = "edits", .state = "running" });
+    try s.app.workers.update(.{ .session = "none", .state = "running" });
+    try s.frame();
+    _ = try s.text_box("child_0_0", "—");
+    _ = try s.text_box("child_0_1", "—");
+    const WorkerDiff = @import("WorkerDiff.zig");
+    const key: WorkerDiff.Key = .of(s.app.workers.states[0], &s.app.workers.meta[0]);
+    s.app.worker_diff.finish(.{ .id = "edits", .key = key }, .{ .added = 377, .deleted = 8 });
+    try s.frame();
+    try T.expectEqual(.diff_add, try text_color(&s, "child_0_0", "+377"));
+    try T.expectEqual(.diff_remove, try text_color(&s, "child_0_0", "-8"));
+    try T.expectError(error.TextNotFound, s.text_box("child_0_0", "—"));
+    _ = try s.text_box("child_0_1", "—");
+}
