@@ -887,7 +887,7 @@ test {
 }
 
 // no reference test: build tool moved from tools/release.lua; proof:
-// .ymir/local/runs/yw_c98b5339d2124914/sums-lua.txt and sums-zig.txt
+// .ymir/local/runs/yw_c98b5339d2124914/out-sums-lua-fff.txt and out-sums-zig.txt
 test "release: the archive's line replaces its old line, the other lines stay in name order" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

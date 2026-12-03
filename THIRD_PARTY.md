@@ -2,8 +2,9 @@
 
 ymir is MIT licensed (`LICENSE`). This file lists the third-party code that the build uses: the packages of
 `build.zig.zon` and of the packages they pull in (the `zig-pkg/` folder after `zig build --fetch`), and the fff
-library that a release ships beside `ymir-server`. `tools/release.lua` copies the licence file of each package
-that goes into a binary into the `licenses/` folder of the release. Its table `LICENSES` names each linked
+library that a release ships beside `ymir-server`. `zig build release` copies the licence file of each package
+that goes into a binary into the `licenses/` folder of the release. The table `LICENSES` of
+`tools/release/plan.zig` names each linked
 package and its licence, and its table `NOT_LINKED` gives the reason for each package that no binary links:
 `zig build release_dry` fails when a dependency is in neither table.
 
@@ -91,7 +92,7 @@ The release includes both licences.
 | Tokyo Moon (Folke Lemaitre) palette | https://github.com/folke/tokyonight.nvim | ymir-tui, ymir (the GUI) | Apache-2.0 | `licenses/tokyonight-nvim-LICENSE` |
 | Twilight (MacroMates; theme by Michael Sheets) palette | https://github.com/textmate/themes.tmbundle/blob/master/Themes/Twilight.tmTheme | ymir-tui, ymir (the GUI) | TextMate bundle licence | `licenses/twilight-LICENSE` |
 
-A release has ymir-server and ymir-tui (ymir-server only on Windows). `tools/release.lua --gui` also ships ymir,
+A release has ymir-server and ymir-tui (ymir-server only on Windows). `zig build release -Dgui` also ships ymir,
 the GUI, and puts the licences of clay, SDL, stb_truetype, Source Sans 3 and Source Code Pro into the release's
 `licenses/` folder (`clay-LICENSE.md`, `SDL-LICENSE.txt`, `stb_truetype-LICENSE`, `SourceSans3-LICENSE.md`,
 `SourceCodePro-LICENSE.md`); clay's licence ships also on Windows, where no ymir-tui ships. `zig build gui -Dgui`

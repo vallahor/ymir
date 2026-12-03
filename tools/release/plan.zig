@@ -555,7 +555,7 @@ fn expect_dests(expected: []const []const u8, actual: []const File) !void {
 }
 
 // no reference test: build tool moved from tools/release.lua; proof:
-// .ymir/local/runs/yw_c98b5339d2124914/files-lua.txt and files-zig.txt
+// .ymir/local/runs/yw_c98b5339d2124914/files-lua-fff.txt and files-zig-fff.txt
 test "release plan: the macOS folder lists the binaries, fff and the licences of the server and TUI" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -585,7 +585,7 @@ test "release plan: the macOS folder lists the binaries, fff and the licences of
 }
 
 // no reference test: build tool moved from tools/release.lua; proof:
-// .ymir/local/runs/yw_c98b5339d2124914/files-lua.txt and files-zig.txt
+// .ymir/local/runs/yw_c98b5339d2124914/files-lua-fff.txt and files-zig-fff.txt
 test "release plan: the -nofff variant has no library and no library licence, and its own name" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -608,7 +608,7 @@ test "release plan: the -nofff variant has no library and no library licence, an
 }
 
 // no reference test: build tool moved from tools/release.lua; proof:
-// .ymir/local/runs/yw_c98b5339d2124914/files-lua.txt and files-zig.txt
+// .ymir/local/runs/yw_c98b5339d2124914/files-lua-fff.txt and files-zig-fff.txt
 test "release plan: Windows ships the GUI and its licences, and no TUI or terminal licence" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
