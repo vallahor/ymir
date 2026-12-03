@@ -1,7 +1,7 @@
 //! Action menus with caller-owned visibility and selection. Each item names its parent index.
 
 const std = @import("std");
-const badges = @import("badge.zig");
+const Kbd = @import("kit/kbd.zig");
 const Button = @import("kit/button.zig");
 const IconButton = @import("kit/icon_button.zig");
 const command = @import("command.zig");
@@ -646,7 +646,7 @@ fn draw_row(
     _ = try element.label(ctx, @src(), item.label, .{ .color = look.text(), .wrap = .none });
     try component.spacer(ctx, @src(), .none);
     if (item.shortcut.len != 0) {
-        try badges.kbd(ctx, @src(), item.shortcut, .{ .disabled = item.disabled });
+        try Kbd.draw(ctx, @src(), item.shortcut, .{ .disabled = item.disabled });
     }
     if (item.kind == .submenu) try draw_mark(ctx, @src(), .chevron_right, look.text());
     return picked;

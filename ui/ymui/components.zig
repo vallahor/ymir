@@ -29,9 +29,11 @@ const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
 
+pub const Badge = @import("kit/badge.zig");
 pub const Button = @import("kit/button.zig");
 pub const DiffStat = @import("kit/diff_stat.zig");
 pub const IconButton = @import("kit/icon_button.zig");
+pub const Kbd = @import("kit/kbd.zig");
 pub const Spinner = @import("kit/spinner.zig");
 pub const ListRow = @import("kit/list_row.zig");
 pub const Picker = @import("kit/picker.zig");

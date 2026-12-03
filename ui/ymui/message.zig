@@ -7,6 +7,7 @@ const id_file = @import("id.zig");
 const Button = @import("kit/button.zig");
 const bubble = @import("bubble.zig");
 const badge = @import("badge.zig");
+const Badge = @import("kit/badge.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -135,7 +136,7 @@ pub fn message_end(ctx: *Context, frame: Frame) Error!?u32 {
         .align_y = .center,
     });
     defer element.box_end(ctx);
-    if (options.status != .none) try badge.badge(ctx, @src(), options.status.caption(), .{
+    if (options.status != .none) try Badge.draw(ctx, @src(), options.status.caption(), .{
         .tone = switch (options.status) {
             .none, .sent => .neutral,
             .sending => .accent,

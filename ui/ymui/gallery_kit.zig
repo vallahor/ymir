@@ -15,6 +15,8 @@ const metrics = @import("metrics.zig");
 const Button = @import("kit/button.zig");
 const IconButton = @import("kit/icon_button.zig");
 const badges = @import("badge.zig");
+const Kbd = @import("kit/kbd.zig");
+const Badge = @import("kit/badge.zig");
 const progress = @import("progress.zig");
 const Spinner = @import("kit/spinner.zig");
 const chart = @import("chart.zig");
@@ -652,12 +654,12 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
     component.row_end(ctx);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     for (std.enums.values(badges.Tone)) |tone| {
-        try badges.badge(ctx, @src(), @tagName(tone), .{
+        try Badge.draw(ctx, @src(), @tagName(tone), .{
             .key = .{ .number = @backingInt(tone) },
             .tone = tone,
         });
     }
-    try badges.kbd(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
+    try Kbd.draw(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
     component.row_end(ctx);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     for (std.enums.values(metrics.ControlSize)) |size| {
@@ -1095,7 +1097,7 @@ fn themes_preview(kit: *GalleryKit, ctx: *Context) Error!void {
         kit.themes_progress = if (current >= 1) 0 else @min(1, current + 0.2);
     }
     _ = try Checkbox.new(.none).label("Ready").checked(&kit.themes_checked).show(ctx, @src());
-    try badges.badge(ctx, @src(), "Preview", .{ .tone = .success });
+    try Badge.draw(ctx, @src(), "Preview", .{ .tone = .success });
     try progress.progress_bar(ctx, @src(), kit.themes_progress, .{});
 }
 
@@ -1487,7 +1489,7 @@ fn chat_build_result(
         .gap = .sm,
     });
     defer component.row_end(ctx);
-    try badges.badge(ctx, @src(), "Success", .{ .tone = .success, .disabled = slot.disabled });
+    try Badge.draw(ctx, @src(), "Success", .{ .tone = .success, .disabled = slot.disabled });
     _ = try element.label(ctx, @src(), block.fallback, .{ .color = .muted, .wrap = .none });
 }
 
@@ -2235,7 +2237,7 @@ fn shell_title(kit: *GalleryKit, ctx: *Context) Error!void {
     {
         try title.title_slot_begin(ctx, @src(), .status, .{});
         defer title.title_slot_end(ctx);
-        try badges.badge(ctx, @src(), "Online", .{ .tone = .success });
+        try Badge.draw(ctx, @src(), "Online", .{ .tone = .success });
     }
     const action = try title.title_bar_end(ctx, @src(), frame);
     if (action != .none) {
