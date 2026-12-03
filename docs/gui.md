@@ -15,7 +15,7 @@ The binary `ymir` is in `zig-out/bin`, and the licences of SDL, stb_truetype and
 `zig-out/share/licenses/ymir/`. Only `-Dgui` fetches SDL, so the other builds do not need it. `zig build check -Dgui`
 and `zig build test -Dgui` also cover the GUI. `zig build run_gui -Dgui -- ARGS` builds and starts it.
 
-A release made with `tools/release.lua --gui` ships `ymir` beside `ymir-server` and puts the GUI licences in its
+A release made with `zig build release -Dgui` ships `ymir` beside `ymir-server` and puts the GUI licences in its
 `licenses/` folder ([install.md](install.md#the-release-folder)).
 
 ## Text faces
