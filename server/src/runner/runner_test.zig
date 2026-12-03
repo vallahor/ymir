@@ -4357,6 +4357,7 @@ const UsageFixture = struct {
     keys: UsageKeys,
     usage: AccountUsage,
     agent: ListAgent,
+    backend: @FieldType(Runner.Options, "backend"),
 
     fn init(transport: usage_http.Transport, model: []const u8) !*UsageFixture {
         const gpa = testing.allocator;
@@ -4384,6 +4385,7 @@ const UsageFixture = struct {
         const path = try std.fs.path.join(arena, &.{ root, "env" });
         fixture.keys = try .init(gpa, io, &fixture.shell, path);
         fixture.agent = .{ .fake = &fixture.session.fake, .list = &.{}, .selected = model };
+        fixture.backend = null;
         fixture.usage = .{
             .gpa = gpa,
             .clock = fixture.session.clock.clock(),
@@ -4410,6 +4412,7 @@ const UsageFixture = struct {
         var options = session_fixture.options(session_fixture.root, null);
         options.agent = fixture.agent.agent();
         options.usage_reader = fixture.usage.reader();
+        options.backend = fixture.backend;
         return Runner.open(testing.allocator, testing.io, &session_fixture.out.writer, options);
     }
 
@@ -4694,7 +4697,7 @@ test "plugin provider usage: 429 keeps the last good snapshot and delays the nex
     defer runner.close();
     try testing.expectEqual(1, count(try fixture.pull(&runner), USAGE_CREDITS));
     fixture.advance(UsageCache.TTL_MS);
-    http.response = .{ .status = 429, .retry_after_ms = 5_000, .body = "private-rate-limit" };
+    http.response = .{ .status = 429, .retry_after_ms = 20_000, .body = "private-rate-limit" };
     const stale = try fixture.pull(&runner);
     try testing.expectEqual(1, count(stale, "\"state\":\"stale\""));
     try testing.expectEqual(1, count(stale, USAGE_CREDITS));
@@ -4702,13 +4705,13 @@ test "plugin provider usage: 429 keeps the last good snapshot and delays the nex
     try testing.expectEqual(1, fake.mapped);
     try testing.expectEqual(2, http.sends);
     // The hold and its time left (reference: src/gui/app_usage.odin:245-257, 514-524).
-    try testing.expectEqual(1, count(stale, "\"failure\":\"limited\",\"retry_in_ms\":5000}"));
-    fixture.advance(4_999);
+    try testing.expectEqual(1, count(stale, "\"failure\":\"limited\",\"retry_in_ms\":20000}"));
+    fixture.advance(19_999);
     const held = try std.mem.replaceOwned(
         u8,
         testing.allocator,
         stale,
-        "\"retry_in_ms\":5000}",
+        "\"retry_in_ms\":20000}",
         "\"retry_in_ms\":1}",
     );
     defer testing.allocator.free(held);
@@ -4856,6 +4859,8 @@ const PublicUsageCase = struct {
     path: []const u8,
     body: []const u8,
     windows: []const u8,
+    backend: @FieldType(Runner.Options, "backend") = null,
+    provider: ?[]const u8 = null,
 };
 
 fn expect_public_usage(case: PublicUsageCase) !void {
@@ -4865,11 +4870,17 @@ fn expect_public_usage(case: PublicUsageCase) !void {
     defer serving.cancel(testing.io);
     const fixture = try UsageFixture.init(loop.transport(), case.model);
     defer fixture.deinit();
+    fixture.backend = case.backend;
     var runner = try fixture.open();
     defer runner.close();
     const reply = try fixture.pull(&runner);
     try testing.expectEqual(1, count(reply, "\"state\":\"fresh\""));
     try testing.expectEqual(1, count(reply, case.windows));
+    if (case.provider) |provider| {
+        var buffer: [96]u8 = undefined;
+        const field = try std.mem.print(&buffer, "\"provider\":\"{s}\"", .{provider});
+        try testing.expectEqual(1, count(reply, field));
+    }
     try testing.expectEqual(0, count(reply, "test-key-usage-only"));
     try testing.expectEqual(@as(?u16, 200), loop.received_status);
     serving.await(testing.io);
@@ -4927,6 +4938,22 @@ test "public provider usage: Claude Code and the Claude subscription read the Cl
     probe.body = "{\"five_hour\":null}";
     probe.windows = USAGE_EMPTY;
     try expect_public_usage(probe);
+}
+
+// reference: src/agent/usage_read.odin:19 (a Claude plan: Claude Code's login) and :38 (a
+// claude-code model reads it); src/gui/app_usage.odin:97-99 (the session's source). Before the
+// first turn a Claude Code session has no model yet; it still runs on Claude Code's login.
+test "public provider usage: a Claude Code session with no model yet reads the Claude plan" {
+    try expect_public_usage(.{
+        .model = "",
+        .backend = .@"claude-code",
+        .provider = "claude-code",
+        .origin = "https://api.anthropic.com",
+        .path = "/api/oauth/usage",
+        .body = "{\"five_hour\":{\"utilization\":25,\"resets_at\":\"2027-01-15T05:00:00Z\"}}",
+        .windows = "\"windows\":[{\"kind\":\"quota\",\"label\":\"5h\",\"used_fraction\":0.25," ++
+            "\"resets_at_ms\":1799989200000,\"period_ms\":18000000}]",
+    });
 }
 
 test "public provider usage: Moonshot reports available balance and omits unknown amounts" {
