@@ -281,13 +281,22 @@ pub fn is_citable(s: *const Selection, timeline: *const model.Timeline) bool {
         timeline.row(@backingInt(last.row)).kind == .agent_message;
 }
 
-pub fn end_box(s: *const Selection, ctx: *const Context, timeline: *const model.Timeline) ?Rect {
+/// The caret of the selection's end: its line's box, zero wide at the end byte.
+/// reference: src/gui/app_select.odin:425-428 (`s.end`, the rect the Cite button sits by)
+pub fn end_box(s: *const Selection, ctx: *Context, timeline: *const model.Timeline) ?Rect {
     _, const last = s.ordered(timeline) orelse return null;
+    const body = timeline.row(@backingInt(last.row)).body;
     var matched: ?Rect = null;
     for (s.runs[0..s.count]) |r| {
         if (r.start.row != last.row) continue;
-        if (last.byte < r.start.byte or last.byte > r.end) continue;
-        if (ctx.box_of(r.box)) |b| matched = b;
+        if (last.byte < r.start.byte or last.byte > r.end or r.end > body.len) continue;
+        const b = ctx.box_of(r.box) orelse continue;
+        const before = body[r.start.byte..last.byte];
+        const advance = if (r.clipped_code or r.role == .mono)
+            ctx.text_advance(.mono, before) - r.scroll_x
+        else
+            ctx.text_advance(r.role, before);
+        matched = .{ .x = b.x + r.left_inset + advance, .y = b.y, .width = 0, .height = b.height };
     }
     return matched;
 }

@@ -49,6 +49,7 @@ const plan_view = @import("plan_view.zig");
 const Spacing = @import("spacing.zig");
 const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
+const SelectionPosition = @import("timeline_selection.zig").Position;
 pub const Find = find_file.Find;
 const markdown = @import("markdown.zig");
 const rich_block = @import("rich_block.zig");
@@ -344,6 +345,8 @@ const CHECK_NONE: u32 = std.math.maxInt(u32);
 pub const View = struct {
     find: Find = .{},
     selection: @import("timeline_selection.zig") = .{},
+    /// This frame's ordered selection ends, read once before the lines draw.
+    selected: ?struct { SelectionPosition, SelectionPosition } = null,
     /// The row under the cursor; null: the view follows the end.
     cursor: ?u32 = null,
     /// A press in the text put the cursor: the list does not reveal its row, so the pressed
@@ -573,6 +576,19 @@ pub const View = struct {
 
     fn marks_of(view: *const View, ctx: *Context, row: RowView) Marks {
         var marks = Marks.of(&view.find, row);
+        if (view.selected) |ends| {
+            const first, const last = ends;
+            const first_row = @backingInt(first.row);
+            const last_row = @backingInt(last.row);
+            if (row.index >= first_row and row.index <= last_row) {
+                const lo = if (row.index == first_row) first.byte else 0;
+                const hi: u32 = if (row.index == last_row) last.byte else @intCast(row.body.len);
+                if (lo < hi and hi <= row.body.len) {
+                    marks.body = row.body;
+                    marks.selected = .{ .start = lo, .end = hi };
+                }
+            }
+        }
         if (view.pulse) |p| {
             if (p.row == row.index and ctx.now_ms -| p.started_ms < PULSE_MS) {
                 marks.body = row.body;
@@ -3355,6 +3371,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         else
             width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
     });
+    view.selected = if (cells) null else view.selection.ordered(timeline);
     if (view.copy_pending) {
         view.copy_pending = false;
         if (view.selection.ordered(timeline) != null) {
@@ -3907,7 +3924,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     view.last_first = window.first;
     view.last_list = window.id;
     if (!cells and !view.ctx_menu.open and view.selection.is_citable(timeline)) {
-        try draw_cite_button(view, timeline, ctx);
+        if (ctx.target_of(window.id)) |target| {
+            try draw_cite_button(view, timeline, ctx, target.box);
+        }
     }
     if (ctx.target_of(window.id)) |target| {
         list_press(view, ctx, timeline, target, window.first, .rows);
@@ -4014,12 +4033,28 @@ fn register_line_selection(
 }
 
 /// Floating "Cite" pill shown below an assistant-message selection (`app_select.odin:426-437`).
-fn draw_cite_button(view: *View, timeline: *const Timeline, ctx: *Context) Error!void {
+/// The Cite button by the selection's end, inside the list box `list`: under the end, or over
+/// it when it does not fit under it.
+/// reference: src/gui/app_select.odin:425-432
+fn draw_cite_button(
+    view: *View,
+    timeline: *const Timeline,
+    ctx: *Context,
+    list: ymui.metrics.Rect,
+) Error!void {
     const end_b = view.selection.end_box(ctx, timeline) orelse return;
     const scale = rich_scale(ctx);
     const pad_y = 6 * scale;
-    const x = end_b.x;
-    const y = end_b.y + end_b.height + pad_y;
+    const inset = 4 * scale;
+    const width = ctx.text_advance(.small, "Cite") + 40 * scale;
+    const height = 26 * scale;
+    const x = std.math.clamp(
+        end_b.x - width / 2,
+        list.x + inset,
+        @max(list.x + inset, list.x + list.width - width - inset),
+    );
+    var y = end_b.y + end_b.height + pad_y;
+    if (y + height > list.y + list.height) y = end_b.y - pad_y - height;
     _ = try ymui.layer.layer_begin(ctx, @src(), .{
         .layer = .menu,
         .origin = .{ .x = x, .y = y },
@@ -4040,12 +4075,15 @@ fn draw_cite_button(view: *View, timeline: *const Timeline, ctx: *Context) Error
     try ymui.element.box_open(ctx, btn_id, .{
         .semantic = .button,
         .tag = "cite_selection",
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = height },
         .fill = .surface,
         .border = .thin,
+        .border_color = .border_focus,
         .radius = .card,
-        .padding_x = .sm,
-        .padding_y = .xs,
+        .popup_shadow = true,
         .gap = .xs,
+        .align_x = .center,
         .align_y = .center,
     });
     _ = try ymui.label(ctx, @src(), ymui.command.Icon.message_square.glyph(), .{
