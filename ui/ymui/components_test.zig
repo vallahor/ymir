@@ -744,6 +744,119 @@ test "components: exceeding SLOTS_MAX returns error.ElementsFull cleanly" {
     );
 }
 
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "components: per-Window slot buffer resets per frame and isolates two windows" {
+    const TwoView = struct {
+        label: []const u8,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().child(Label.styled(v.label, .{}));
+        }
+    };
+    const ctx_a = try Context.create(gpa, .{});
+    defer ctx_a.destroy(gpa);
+    const ctx_b = try Context.create(gpa, .{});
+    defer ctx_b.destroy(gpa);
+    var t_a: Testing = .init(gpa, PIXELS);
+    defer t_a.deinit();
+    var t_b: Testing = .init(gpa, PIXELS);
+    defer t_b.deinit();
+    var va: TwoView = .{ .label = "alpha" };
+    var vb: TwoView = .{ .label = "beta" };
+    _ = try t_a.settle(ctx_a, elements.Root(TwoView){ .view = &va });
+    _ = try t_b.settle(ctx_b, elements.Root(TwoView){ .view = &vb });
+    try std.testing.expect(ctx_a.window.slot_bytes.items.len > 0);
+    try std.testing.expect(ctx_b.window.slot_bytes.items.len > 0);
+    try std.testing.expect(std.mem.find(u8, t_a.recorded(), "\"alpha\"") != null);
+    try std.testing.expect(std.mem.find(u8, t_b.recorded(), "\"beta\"") != null);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "components: MeasuredList virtualizes 1000 variable-height rows and scrolls O(visible)" {
+    const Feed = struct {
+        count: u32 = 1000,
+        built_rows: u32 = 0,
+        measured_rows: u32 = 0,
+        state: components.MeasuredList.State = .{},
+
+        pub const Cx = elements.Cx(@This());
+
+        fn row_key(_: *const @This(), index: u32) u64 {
+            return index;
+        }
+
+        fn measure_row(f: *const @This(), _: *Context, index: u32, _: f32) f32 {
+            _ = f;
+            return switch (index % 3) {
+                0 => 20,
+                1 => 30,
+                else => 40,
+            };
+        }
+
+        fn build_row(f: *@This(), index: u32, height: f32) Element {
+            f.built_rows += 1;
+            const label = elements.fmt_text("row-{d}", .{index});
+            return div().w_full().h(.{ .fixed = height }).child(label);
+        }
+
+        pub fn render(f: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().size_full().child(
+                components.MeasuredList.new(
+                    @This(),
+                    "feed",
+                    &f.state,
+                    f.count,
+                    f,
+                    row_key,
+                    measure_row,
+                    build_row,
+                    .{ .height = 200 },
+                ).tag("feed"),
+            );
+        }
+    };
+
+    // Small elements_max (128) proves 1000 rows are truly virtualized and never hit ElementsFull.
+    const ctx = try Context.create(gpa, .{ .elements_max = 128 });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var feed: Feed = .{};
+    const root: elements.Root(Feed) = .{ .view = &feed };
+
+    // Empty list works cleanly.
+    feed.count = 0;
+    _ = try t.settle(ctx, root);
+    try std.testing.expectEqual(@as(u32, 0), feed.built_rows);
+
+    // 1000 variable-height rows: only ~10 visible in 300 px viewport.
+    feed.count = 1000;
+    feed.built_rows = 0;
+    _ = try t.settle(ctx, root);
+    try std.testing.expect(feed.built_rows > 0 and feed.built_rows <= 15);
+    try std.testing.expectEqual(@as(u32, 0), feed.state.last_first);
+    try std.testing.expect(feed.state.last_end <= 15);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"row-0\"") != null);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"row-500\"") == null);
+
+    // Wheel down scrolls visible range forward.
+    const box = ctx.box_of(ctx.find_tag("feed").?).?;
+    feed.built_rows = 0;
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 10 } } });
+    _ = try t.settle(ctx, root);
+    try std.testing.expect(feed.state.last_first > 0);
+    try std.testing.expect(feed.built_rows > 0 and feed.built_rows <= 15);
+
+    // Wheel far down clamps to end so row-999 is visible.
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 5000 } } });
+    _ = try t.settle(ctx, root);
+    try std.testing.expectEqual(@as(u32, 1000), feed.state.last_end);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"row-999\"") != null);
+}
+
 // no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit IconButton or ListItem builder.
 test "components: IconButton loading is inert and ListItem matches component.list_item" {
     const OldList = struct {

@@ -29,6 +29,7 @@ const style_file = @import("style.zig");
 const scroll = @import("scroll.zig");
 const buttons = @import("buttons.zig");
 const tooltip_file = @import("tooltip.zig");
+const view_file = @import("view.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
@@ -56,6 +57,11 @@ pub const FIRED_MAX = 256;
 pub const DEPTH_MAX = 64;
 /// The formatted text of one frame (`fmt`).
 pub const TEXT_BYTES_MAX = 64 * 1024;
+/// The most component payload slots and bytes that one `mount` can hold.
+pub const SLOTS_MAX: u32 = 512;
+pub const SLOT_BYTES_MAX: u32 = 64 * 1024;
+/// Size of one hot element node, locked to <= 128 bytes.
+pub const NODE_BYTES: usize = @sizeOf(Node);
 
 /// A node of the frame's tree; `.none` is the result of a builder after a full array.
 pub const Element = enum(u32) {
@@ -97,19 +103,19 @@ pub const Element = enum(u32) {
         return e;
     }
     pub fn min_w(e: Element, value: f32) Element {
-        if (node_of(e)) |n| n.width_min = value;
+        if (extra_of(e)) |x| x.width_min = value;
         return e;
     }
     pub fn max_w(e: Element, value: f32) Element {
-        if (node_of(e)) |n| n.width_max = value;
+        if (extra_of(e)) |x| x.width_max = value;
         return e;
     }
     pub fn min_h(e: Element, value: f32) Element {
-        if (node_of(e)) |n| n.height_min = value;
+        if (extra_of(e)) |x| x.height_min = value;
         return e;
     }
     pub fn max_h(e: Element, value: f32) Element {
-        if (node_of(e)) |n| n.height_max = value;
+        if (extra_of(e)) |x| x.height_max = value;
         return e;
     }
     pub fn gap(e: Element, space: Space) Element {
@@ -281,40 +287,42 @@ pub const Element = enum(u32) {
         return e;
     }
     pub fn type_style(e: Element, value: metrics.TypeStyle) Element {
-        if (node_of(e)) |n| n.type_style = value;
+        if (extra_of(e)) |x| x.type_style = value;
         return e;
     }
     pub fn italic(e: Element) Element {
-        if (node_of(e)) |n| n.text_mods.italic = true;
+        if (extra_of(e)) |x| x.text_mods.italic = true;
         return e;
     }
     pub fn underline(e: Element) Element {
-        if (node_of(e)) |n| n.text_mods.underline = true;
+        if (extra_of(e)) |x| x.text_mods.underline = true;
         return e;
     }
     pub fn strike(e: Element) Element {
-        if (node_of(e)) |n| n.text_mods.strike = true;
+        if (extra_of(e)) |x| x.text_mods.strike = true;
         return e;
     }
     pub fn text_mods(e: Element, mods: metrics.Modifiers) Element {
-        if (node_of(e)) |n| n.text_mods = mods;
+        if (extra_of(e)) |x| x.text_mods = mods;
         return e;
     }
     pub fn opacity(e: Element, value: u8) Element {
         if (node_of(e)) |n| {
-            n.text_opacity = value;
-            n.flags.opacity_set = true;
+            if (ensure_extra(window_now(), n)) |x| {
+                x.text_opacity = value;
+                n.flags.opacity_set = true;
+            }
         }
         return e;
     }
     /// The tokens under the pointer; `.none` keeps the resting token.
     pub fn hover(e: Element, refine: Refine) Element {
-        if (node_of(e)) |n| n.hover = refine;
+        if (extra_of(e)) |x| x.hover = refine;
         return e;
     }
     /// The tokens while the left button is down on the element.
     pub fn active(e: Element, refine: Refine) Element {
-        if (node_of(e)) |n| n.active = refine;
+        if (extra_of(e)) |x| x.active = refine;
         return e;
     }
 
@@ -333,7 +341,19 @@ pub const Element = enum(u32) {
     }
     /// The test tag (G9): tests find the element by it.
     pub fn tag(e: Element, name: []const u8) Element {
-        if (node_of(e)) |n| n.tag = name;
+        if (extra_of(e)) |x| x.tag = name;
+        return e;
+    }
+
+    /// Opt-in subtree caching via `ui/ymui/view.zig`: skips lowering children (and child view
+    /// `render`) while `key`, view dirty state, and layout constraints stay unchanged.
+    pub fn cached(e: Element, key: u64) Element {
+        if (node_of(e)) |node| {
+            if (ensure_extra(window_now(), node)) |x| {
+                node.flags.cached = true;
+                x.cache_key = key;
+            }
+        }
         return e;
     }
     /// The theme's style for the states of the element (hover, press, focus, selected).
@@ -358,7 +378,7 @@ pub const Element = enum(u32) {
         return e;
     }
     pub fn tab_index(e: Element, index: u16) Element {
-        if (node_of(e)) |n| n.tab_index = index;
+        if (extra_of(e)) |x| x.tab_index = index;
         return e;
     }
     /// The box rules of a button of `size`: its height, its side padding in the frame's unit,
@@ -373,8 +393,10 @@ pub const Element = enum(u32) {
     /// Kit control size (compact 18 / default 22 / medium 28 / large 32 px; aliases xs/sm/md/lg).
     pub fn size(e: Element, value: ControlSize) Element {
         if (node_of(e)) |n| {
-            n.control_size = value;
-            n.flags.control_size_set = true;
+            if (ensure_extra(window_now(), n)) |x| {
+                x.control_size = value;
+                n.flags.control_size_set = true;
+            }
         }
         return e;
     }
@@ -397,15 +419,15 @@ pub const Element = enum(u32) {
         return e.style(.link);
     }
     pub fn icon(e: Element, value: command.Icon) Element {
-        if (node_of(e)) |n| n.icon = value;
+        if (extra_of(e)) |x| x.icon = value;
         return e;
     }
     pub fn trailing_icon(e: Element, value: command.Icon) Element {
-        if (node_of(e)) |n| n.trailing_icon = value;
+        if (extra_of(e)) |x| x.trailing_icon = value;
         return e;
     }
     pub fn icon_size(e: Element, value: command.IconSize) Element {
-        if (node_of(e)) |n| n.icon_size = value;
+        if (extra_of(e)) |x| x.icon_size = value;
         return e;
     }
     pub fn loading(e: Element, on: bool) Element {
@@ -417,7 +439,7 @@ pub const Element = enum(u32) {
         return e;
     }
     pub fn rotation(e: Element, radians: f32) Element {
-        if (node_of(e)) |n| n.rotation = radians;
+        if (extra_of(e)) |x| x.rotation = radians;
         return e;
     }
     pub fn no_tab_stop(e: Element) Element {
@@ -428,9 +450,9 @@ pub const Element = enum(u32) {
         return e.tooltip_with(bytes, .{});
     }
     pub fn tooltip_with(e: Element, bytes: []const u8, options: tooltip_file.Options) Element {
-        if (node_of(e)) |n| {
-            n.tooltip_text = bytes;
-            n.tooltip_options = options;
+        if (extra_of(e)) |x| {
+            x.tooltip_text = bytes;
+            x.tooltip_options = options;
         }
         return e;
     }
@@ -439,7 +461,7 @@ pub const Element = enum(u32) {
         return e;
     }
     pub fn accessible_label(e: Element, bytes: []const u8) Element {
-        if (node_of(e)) |n| n.label = bytes;
+        if (node_of(e)) |n| set_node_label(window_now(), n, bytes);
         return e;
     }
     /// A one-line text child on a div, or the label text of a widget; also the accessible label.
@@ -447,9 +469,13 @@ pub const Element = enum(u32) {
         if (e == .none) return e;
         const window = window_now();
         const node = &window.nodes.items[@backingInt(e)];
-        node.label = bytes;
+        set_node_label(window, node, bytes);
         if (node.kind == .widget) return e;
-        const one_line = window.add_node(.{ .kind = .text, .bytes = bytes, .wrap = .none });
+        const one_line = window.add_node(.{
+            .kind = .text,
+            .payload = .{ .bytes = bytes },
+            .wrap = .none,
+        });
         return e.child(one_line);
     }
     pub fn on_click(e: Element, listener: Listener) Element {
@@ -458,31 +484,33 @@ pub const Element = enum(u32) {
     }
     /// Called with `cx.event().hover` when the pointer enters or leaves the element.
     pub fn on_hover(e: Element, listener: Listener) Element {
-        if (node_of(e)) |n| n.hover_listener = add_listener(listener);
+        if (extra_of(e)) |x| x.hover_listener = add_listener(listener);
         return e;
     }
     /// Called with `cx.event().key` for each key while the element holds the focus.
     pub fn on_key(e: Element, listener: Listener) Element {
         if (node_of(e)) |n| {
-            n.key = add_listener(listener);
-            n.flags.focusable = true;
+            if (ensure_extra(window_now(), n)) |x| {
+                x.key = add_listener(listener);
+                n.flags.focusable = true;
+            }
         }
         return e;
     }
     pub fn on_change(e: Element, listener: Listener) Element {
-        if (node_of(e)) |n| n.change = add_listener(listener);
+        if (extra_of(e)) |x| x.change = add_listener(listener);
         return e;
     }
     pub fn on_submit(e: Element, listener: Listener) Element {
-        if (node_of(e)) |n| n.submit = add_listener(listener);
+        if (extra_of(e)) |x| x.submit = add_listener(listener);
         return e;
     }
     pub fn on_pick(e: Element, listener: Listener) Element {
-        if (node_of(e)) |n| n.pick = add_listener(listener);
+        if (extra_of(e)) |x| x.pick = add_listener(listener);
         return e;
     }
     pub fn on_close(e: Element, listener: Listener) Element {
-        if (node_of(e)) |n| n.close = add_listener(listener);
+        if (extra_of(e)) |x| x.close = add_listener(listener);
         return e;
     }
 
@@ -517,11 +545,19 @@ pub const Element = enum(u32) {
     }
 };
 
-/// The tokens that a state changes; `.none` keeps the token under it.
+/// The tokens that a state changes; `.none` / `null` keeps the token under it.
 pub const Refine = struct {
     bg: ColorToken = .none,
     text: ColorToken = .none,
     border: ColorToken = .none,
+    border_kind: ?BorderKind = null,
+    radius: ?Radius = null,
+    opacity: ?u8 = null,
+
+    fn any(r: Refine) bool {
+        return r.bg != .none or r.text != .none or r.border != .none or
+            r.border_kind != null or r.radius != null or r.opacity != null;
+    }
 };
 
 /// What a listener is called for.
@@ -547,11 +583,16 @@ pub const Widget = struct {
     data: u32,
 };
 
-/// A function of a view type with the view's index in this frame: no closure, no heap.
+/// A function of a view type with the view's index and optional `u32` tag: no closure, no heap.
 pub const Listener = struct {
-    call: *const fn (window: *Window, view: ViewIndex, detail: Detail) void,
+    call: *const fn (window: *Window, view: ViewIndex, detail: Detail, tag: u32) void,
     view: ViewIndex,
+    tag: u32 = 0,
 };
+
+comptime {
+    assert(@sizeOf(Listener) <= 24);
+}
 
 /// The context of a view's render and listeners (gpui's `Context<T>`).
 pub fn Cx(comptime V: type) type {
@@ -561,27 +602,47 @@ pub fn Cx(comptime V: type) type {
         window: *Window,
         view_index: ViewIndex,
         detail: Detail = .none,
+        event_tag: u32 = 0,
 
         /// A listener that calls `f` on this view.
         pub fn listener(cx: *const Self, comptime f: fn (view: *V, cx: *Self) void) Listener {
+            return cx.listener_with(f, 0);
+        }
+
+        /// A listener that calls `f` on this view with `payload_tag` readable via `cx.tag()`.
+        pub fn listener_with(
+            cx: *const Self,
+            comptime f: fn (view: *V, cx: *Self) void,
+            payload_tag: u32,
+        ) Listener {
             const Thunk = struct {
-                fn call(window: *Window, index: ViewIndex, detail: Detail) void {
-                    var inner: Self = .{ .window = window, .view_index = index, .detail = detail };
+                fn call(window: *Window, index: ViewIndex, detail: Detail, payload: u32) void {
+                    var inner: Self = .{
+                        .window = window,
+                        .view_index = index,
+                        .detail = detail,
+                        .event_tag = payload,
+                    };
                     f(window.view_of(V, index), &inner);
                 }
             };
-            return .{ .call = Thunk.call, .view = cx.view_index };
+            return .{ .call = Thunk.call, .view = cx.view_index, .tag = payload_tag };
         }
 
-        /// The view changed: the frame is built again before it is painted.
+        /// Marks this view dirty so its cached subtree rebuilds; requests a full `redo_frame`
+        /// only during listener dispatch when this frame was already lowered with stale state.
         pub fn notify(cx: *Self) void {
-            cx.window.notified = true;
-            cx.window.context().redo_frame(@src());
+            cx.window.mark_dirty(cx.view_index);
         }
 
         /// What the running listener was called for; `.none` during render.
         pub fn event(cx: *const Self) Detail {
             return cx.detail;
+        }
+
+        /// The `u32` payload passed to `listener_with`; 0 for `listener` and during render.
+        pub fn tag(cx: *const Self) u32 {
+            return cx.event_tag;
         }
 
         pub fn view(cx: *const Self) *V {
@@ -622,7 +683,7 @@ const Name = union(enum) {
     src: *const SourceLocation,
 };
 
-const Flags = packed struct(u16) {
+const Flags = packed struct(u32) {
     attached: bool = false,
     grow_main: bool = false,
     clip_x: bool = false,
@@ -639,41 +700,38 @@ const Flags = packed struct(u16) {
     spin: bool = false,
     no_tab_stop: bool = false,
     opacity_set: bool = false,
+    cached: bool = false,
+    _pad: u15 = 0,
 };
 
-const Kind = enum(u8) { div, text, widget };
+const Kind = enum(u8) { div, text, widget, view };
 
-/// One element. The slices point at the caller's bytes or the window's text; they are read
-/// during the lowering of the same `mount`.
-const Node = struct {
-    kind: Kind,
-    flags: Flags = .{},
-    direction: Direction = .row,
-    justify: Align = .start,
-    items: Align = .start,
-    gap: Space = .none,
-    padding: Edges = .{},
-    margin: Edges = .{},
-    width: Sizing = .fit,
-    height: Sizing = .fit,
+const ChildView = struct {
+    render: *const fn (window: *Window, view: ViewIndex) Element,
+    view: ViewIndex,
+};
+
+const ExtraIndex = enum(u32) { none = std.math.maxInt(u32), _ };
+
+const Payload = union {
+    label: []const u8,
+    bytes: []const u8,
+    widget: Widget,
+    child_view: ChildView,
+};
+
+/// Cold fields allocated on demand in `Window.extras`; common `div`/`text`/`Button` nodes stay
+/// in the hot 104-byte `Node` with `extra == .none`.
+const Extra = struct {
     width_min: f32 = 0,
     width_max: f32 = 0,
     height_min: f32 = 0,
     height_max: f32 = 0,
-    bg: ColorToken = .none,
-    border: BorderKind = .none,
-    border_color: ColorToken = .border,
-    radius: Radius = .none,
-    text_color: ColorToken = .none,
-    role: TextRole = .ui,
     type_style: metrics.TypeStyle = .normal,
     text_mods: metrics.Modifiers = .{},
     text_opacity: u8 = 255,
-    wrap: element.Wrap = .words,
     hover: Refine = .{},
     active: Refine = .{},
-    style: StyleId = .subtle,
-    control: ButtonSize = .medium,
     control_size: ControlSize = .default,
     icon: command.Icon = .none,
     trailing_icon: command.Icon = .none,
@@ -681,24 +739,55 @@ const Node = struct {
     rotation: f32 = 0,
     tooltip_text: []const u8 = "",
     tooltip_options: tooltip_file.Options = .{},
-    semantic: Semantic = .none,
     tab_index: u16 = 0,
-    name: Name = .position,
     tag: []const u8 = "",
-    label: []const u8 = "",
-    bytes: []const u8 = "",
-    first: Element = .none,
-    last: Element = .none,
-    next: Element = .none,
-    click: ListenerIndex = .none,
+    accessible_label: []const u8 = "",
     hover_listener: ListenerIndex = .none,
     key: ListenerIndex = .none,
     change: ListenerIndex = .none,
     submit: ListenerIndex = .none,
     pick: ListenerIndex = .none,
     close: ListenerIndex = .none,
-    widget: Widget = undefined,
+    cache_key: u64 = 0,
 };
+
+const DEFAULT_EXTRA: Extra = .{};
+
+/// One hot element node (<= 128 bytes). The slices point at the caller's bytes or the window's
+/// text; they are read during the lowering of the same `mount`.
+const Node = struct {
+    name: Name = .position,
+    payload: Payload = .{ .label = "" },
+    width: Sizing = .fit,
+    height: Sizing = .fit,
+    flags: Flags = .{},
+    first: Element = .none,
+    last: Element = .none,
+    next: Element = .none,
+    click: ListenerIndex = .none,
+    extra: ExtraIndex = .none,
+    kind: Kind,
+    direction: Direction = .row,
+    justify: Align = .start,
+    items: Align = .start,
+    gap: Space = .none,
+    padding: Edges = .{},
+    margin: Edges = .{},
+    bg: ColorToken = .none,
+    border: BorderKind = .none,
+    border_color: ColorToken = .border,
+    radius: Radius = .none,
+    text_color: ColorToken = .none,
+    role: TextRole = .ui,
+    style: StyleId = .subtle,
+    control: ButtonSize = .medium,
+    wrap: element.Wrap = .words,
+    semantic: Semantic = .none,
+};
+
+comptime {
+    assert(@sizeOf(Node) <= 128);
+}
 
 /// Read-only view of a node's fields for `.widget` lowerers.
 pub const NodeMeta = struct {
@@ -741,18 +830,28 @@ pub const NodeMeta = struct {
 };
 
 const Fired = struct { listener: ListenerIndex, detail: Detail };
+const VIEW_EPOCHS_MAX = 64;
+const ViewEpoch = struct { ptr: usize = 0, epoch: u64 = 0 };
 
 /// The per-frame element store of a Context (gpui's `Window` for the build).
 pub const Window = struct {
     nodes: std.ArrayList(Node),
+    extras: std.ArrayList(Extra),
     listeners: std.ArrayList(Listener),
     bytes: std.ArrayList(u8),
+    /// Per-window aligned bump buffer for component widget payloads; cleared in `Window.reset()`.
+    slot_bytes: std.ArrayList(u8),
+    slot_count: u32 = 0,
     /// The views of the current `mount`, by `ViewIndex`; reset by each `mount`.
     views: std.ArrayList(*anyopaque),
     fired: std.ArrayList(Fired),
+    /// Per-view dirty epochs preserved across frames so `cx.notify()` invalidates only that view.
+    view_epochs: [VIEW_EPOCHS_MAX]ViewEpoch = @splat(.{}),
+    view_epoch_next: u8 = 0,
     /// The first full array of the build; `mount` returns it.
     failure: ?Error = null,
     notified: bool = false,
+    dispatching: bool = false,
     generation: u64 = 0,
 
     pub fn init(
@@ -762,17 +861,23 @@ pub const Window = struct {
     ) error{OutOfMemory}!Window {
         var nodes: std.ArrayList(Node) = try .initCapacity(gpa, elements_max);
         errdefer nodes.deinit(gpa);
+        var extras: std.ArrayList(Extra) = try .initCapacity(gpa, elements_max);
+        errdefer extras.deinit(gpa);
         var listeners: std.ArrayList(Listener) = try .initCapacity(gpa, elements_max);
         errdefer listeners.deinit(gpa);
         var bytes: std.ArrayList(u8) = try .initCapacity(gpa, bytes_max);
         errdefer bytes.deinit(gpa);
+        var slot_bytes: std.ArrayList(u8) = try .initCapacity(gpa, SLOT_BYTES_MAX);
+        errdefer slot_bytes.deinit(gpa);
         var views: std.ArrayList(*anyopaque) = try .initCapacity(gpa, VIEWS_MAX);
         errdefer views.deinit(gpa);
         const fired: std.ArrayList(Fired) = try .initCapacity(gpa, FIRED_MAX);
         return .{
             .nodes = nodes,
+            .extras = extras,
             .listeners = listeners,
             .bytes = bytes,
+            .slot_bytes = slot_bytes,
             .views = views,
             .fired = fired,
         };
@@ -781,8 +886,10 @@ pub const Window = struct {
     pub fn deinit(window: *Window, gpa: std.mem.Allocator) void {
         window.fired.deinit(gpa);
         window.views.deinit(gpa);
+        window.slot_bytes.deinit(gpa);
         window.bytes.deinit(gpa);
         window.listeners.deinit(gpa);
+        window.extras.deinit(gpa);
         window.nodes.deinit(gpa);
         window.* = undefined;
     }
@@ -798,19 +905,86 @@ pub const Window = struct {
 
     fn reset(window: *Window) void {
         window.nodes.clearRetainingCapacity();
+        window.extras.clearRetainingCapacity();
         window.listeners.clearRetainingCapacity();
         window.bytes.clearRetainingCapacity();
+        window.slot_bytes.clearRetainingCapacity();
+        window.slot_count = 0;
         window.views.clearRetainingCapacity();
         window.fired.clearRetainingCapacity();
         window.failure = null;
         window.notified = false;
+        window.dispatching = false;
         next_generation +%= 1;
         if (next_generation == 0) next_generation = 1;
         window.generation = next_generation;
     }
 
+    /// Allocates one aligned component payload in this window's per-frame bump buffer.
+    pub fn alloc_slot(window: *Window, comptime T: type, value: T) ?u32 {
+        if (window.slot_count >= SLOTS_MAX) {
+            window.fail(error.ElementsFull);
+            return null;
+        }
+        const start = std.mem.alignForward(usize, window.slot_bytes.items.len, @alignOf(T));
+        const end = start + @sizeOf(T);
+        if (end > window.slot_bytes.capacity) {
+            window.fail(error.ElementsFull);
+            return null;
+        }
+        window.slot_bytes.items.len = end;
+        window.slot_count += 1;
+        const dst: *T = @ptrCast(@alignCast(window.slot_bytes.items[start..end].ptr));
+        dst.* = value;
+        return @intCast(start);
+    }
+
+    /// Reads a component payload previously allocated with `alloc_slot` in the same `mount`.
+    pub fn get_slot(window: *const Window, comptime T: type, offset: u32) *const T {
+        const start: usize = offset;
+        const end = start + @sizeOf(T);
+        assert(end <= window.slot_bytes.items.len);
+        return @ptrCast(@alignCast(window.slot_bytes.items[start..end].ptr));
+    }
+
     pub fn fail_build(window: *Window, err: Error) void {
         window.fail(err);
+    }
+
+    /// Marks `target` dirty so only its cached subtree rebuilds on the next frame, without
+    /// requesting an immediate `redo_frame`.
+    pub fn notify_view(window: *Window, target: *const anyopaque) void {
+        const key = @intFromPtr(target);
+        window.notified = true;
+        for (&window.view_epochs) |*slot| {
+            if (slot.ptr == key) {
+                slot.epoch +%= 1;
+                return;
+            }
+            if (slot.ptr == 0) {
+                slot.* = .{ .ptr = key, .epoch = 1 };
+                return;
+            }
+        }
+        const victim = &window.view_epochs[window.view_epoch_next % VIEW_EPOCHS_MAX];
+        window.view_epoch_next +%= 1;
+        victim.* = .{ .ptr = key, .epoch = victim.epoch +% 1 };
+    }
+
+    fn mark_dirty(window: *Window, index: ViewIndex) void {
+        window.notify_view(window.views.items[@backingInt(index)]);
+        if (window.dispatching) {
+            window.context().redo_frame(@src());
+        }
+    }
+
+    fn view_epoch(window: *const Window, target: *const anyopaque) u64 {
+        const key = @intFromPtr(target);
+        for (&window.view_epochs) |*slot| {
+            if (slot.ptr == key) return slot.epoch;
+            if (slot.ptr == 0) return 0;
+        }
+        return 0;
     }
 
     /// Stores a transient caller-owned value reference for this `mount`; cleared when `mount`
@@ -831,43 +1005,44 @@ pub const Window = struct {
 
     pub fn meta_of(window: *const Window, e: Element) NodeMeta {
         const node = &window.nodes.items[@backingInt(e)];
+        const x = read_extra(window, node);
         return .{
-            .tag = node.tag,
-            .label = node.label,
+            .tag = x.tag,
+            .label = node_label(window, node),
             .style = node.style,
             .styled = node.flags.styled,
             .selected = node.flags.selected,
             .disabled = node.flags.disabled,
             .focusable = node.flags.focusable,
             .no_tab_stop = node.flags.no_tab_stop,
-            .tab_index = node.tab_index,
+            .tab_index = x.tab_index,
             .width = node.width,
             .height = node.height,
-            .control_size = node.control_size,
+            .control_size = x.control_size,
             .control_size_set = node.flags.control_size_set,
-            .icon = node.icon,
-            .trailing_icon = node.trailing_icon,
-            .icon_size = node.icon_size,
+            .icon = x.icon,
+            .trailing_icon = x.trailing_icon,
+            .icon_size = x.icon_size,
             .loading = node.flags.loading,
             .spin = node.flags.spin,
-            .rotation = node.rotation,
-            .tooltip_text = node.tooltip_text,
-            .tooltip_options = node.tooltip_options,
+            .rotation = x.rotation,
+            .tooltip_text = x.tooltip_text,
+            .tooltip_options = x.tooltip_options,
             .text_color = node.text_color,
             .role = node.role,
             .role_set = node.flags.role_set,
-            .type_style = node.type_style,
-            .text_mods = node.text_mods,
-            .text_opacity = node.text_opacity,
+            .type_style = x.type_style,
+            .text_mods = x.text_mods,
+            .text_opacity = x.text_opacity,
             .opacity_set = node.flags.opacity_set,
             .wrap = node.wrap,
             .click = node.click,
-            .hover = node.hover_listener,
-            .key = node.key,
-            .change = node.change,
-            .submit = node.submit,
-            .pick = node.pick,
-            .close = node.close,
+            .hover = x.hover_listener,
+            .key = x.key,
+            .change = x.change,
+            .submit = x.submit,
+            .pick = x.pick,
+            .close = x.close,
         };
     }
 
@@ -885,10 +1060,10 @@ pub const Window = struct {
         return @fromBackingInt(index);
     }
 
-    fn add_view(window: *Window, view: *anyopaque) Error!ViewIndex {
+    fn add_view(window: *Window, target: *anyopaque) Error!ViewIndex {
         if (window.views.items.len == window.views.capacity) return error.ElementsFull;
         const index: u16 = @intCast(window.views.items.len);
-        window.views.appendAssumeCapacity(view);
+        window.views.appendAssumeCapacity(target);
         return @fromBackingInt(index);
     }
 
@@ -900,7 +1075,7 @@ pub const Window = struct {
     pub fn widget_of(window: *const Window, e: Element) Widget {
         const node = &window.nodes.items[@backingInt(e)];
         assert(node.kind == .widget);
-        return node.widget;
+        return node.payload.widget;
     }
 
     /// The first child of `e`; `next_of` gives the next sibling. `.none` ends.
@@ -919,12 +1094,18 @@ pub const Window = struct {
         key: ListenerIndex,
     } {
         const node = &window.nodes.items[@backingInt(e)];
-        return .{ .click = node.click, .hover = node.hover_listener, .key = node.key };
+        const x = read_extra(window, node);
+        return .{ .click = node.click, .hover = x.hover_listener, .key = x.key };
     }
 
     /// Lowers the tree of `e` into the open element and returns the id of its root.
     pub fn lower(window: *Window, e: Element) Error!Id {
-        return lower_tree(window.context(), window, e);
+        return lower_tree_at(window.context(), window, e, 0);
+    }
+
+    /// Lowers the tree of `e` at sibling `position` (e.g., row index in a virtual list).
+    pub fn lower_at(window: *Window, e: Element, position: u32) Error!Id {
+        return lower_tree_at(window.context(), window, e, position);
     }
 
     /// Queues a call of `listener` with `detail`; the calls run at the end of `mount`.
@@ -955,6 +1136,40 @@ fn node_of(e: Element) ?*Node {
     return &window.nodes.items[@backingInt(e)];
 }
 
+fn read_extra(window: *const Window, node: *const Node) *const Extra {
+    if (node.extra == .none) return &DEFAULT_EXTRA;
+    return &window.extras.items[@backingInt(node.extra)];
+}
+
+fn ensure_extra(window: *Window, node: *Node) ?*Extra {
+    if (node.extra != .none) return &window.extras.items[@backingInt(node.extra)];
+    if (window.extras.items.len == window.extras.capacity) {
+        window.fail(error.ElementsFull);
+        return null;
+    }
+    const index: u32 = @intCast(window.extras.items.len);
+    window.extras.appendAssumeCapacity(.{});
+    node.extra = @fromBackingInt(index);
+    return &window.extras.items[index];
+}
+
+fn extra_of(e: Element) ?*Extra {
+    const node = node_of(e) orelse return null;
+    return ensure_extra(window_now(), node);
+}
+
+fn set_node_label(window: *Window, node: *Node, bytes: []const u8) void {
+    if (node.kind == .div) {
+        node.payload = .{ .label = bytes };
+    } else if (ensure_extra(window, node)) |x| {
+        x.accessible_label = bytes;
+    }
+}
+
+fn node_label(window: *const Window, node: *const Node) []const u8 {
+    return if (node.kind == .div) node.payload.label else read_extra(window, node).accessible_label;
+}
+
 /// A listener slot for a component's own events (`Window.queue`).
 pub fn add_listener(listener: Listener) ListenerIndex {
     const window = window_now();
@@ -974,7 +1189,7 @@ pub fn div() Element {
 
 /// A text; its bytes stay the caller's until the end of `mount`.
 pub fn text(bytes: []const u8) Element {
-    return window_now().add_node(.{ .kind = .text, .bytes = bytes });
+    return window_now().add_node(.{ .kind = .text, .payload = .{ .bytes = bytes } });
 }
 
 // TODO: `args` is a format tuple as `std.Io.Writer.print` takes it; no typed form exists.
@@ -993,7 +1208,31 @@ pub fn fmt_text(comptime format: []const u8, args: anytype) Element {
 
 /// An element that a component lowers itself.
 pub fn widget(value: Widget) Element {
-    return window_now().add_node(.{ .kind = .widget, .widget = value });
+    return window_now().add_node(.{ .kind = .widget, .payload = .{ .widget = value } });
+}
+
+/// A nested child view rendered within the current `mount` without resetting `Window`.
+/// Combine with `.id(...)` and `.cached(key)` to skip `render_fn` while the child view is clean.
+pub fn view(
+    comptime V: type,
+    target: *V,
+    comptime render_fn: fn (view: *V, window: *Window, cx: *Cx(V)) Element,
+) Element {
+    const window = window_now();
+    const index = window.add_view(target) catch |err| {
+        window.fail(err);
+        return .none;
+    };
+    const Thunk = struct {
+        fn render(w: *Window, idx: ViewIndex) Element {
+            var cx: Cx(V) = .{ .window = w, .view_index = idx };
+            return render_fn(w.view_of(V, idx), w, &cx);
+        }
+    };
+    return window.add_node(.{
+        .kind = .view,
+        .payload = .{ .child_view = .{ .render = Thunk.render, .view = index } },
+    });
 }
 
 /// A minimal button: the theme's subtle style, a tab stop, the medium control box. The kit's
@@ -1017,27 +1256,36 @@ pub const Button = struct {
 pub fn mount(
     ctx: *Context,
     comptime V: type,
-    view: *V,
+    target: *V,
     comptime render: fn (view: *V, window: *Window, cx: *Cx(V)) Element,
 ) Error!void {
     assert(ctx.in_frame);
-    assert(current_window == null);
     const window = &ctx.window;
-    window.reset();
-    current_window = window;
-    defer {
+    const outer = current_window == null;
+    if (outer) {
+        window.reset();
+        current_window = window;
+    } else {
+        assert(current_window == window);
+    }
+    defer if (outer) {
+        window.dispatching = false;
         window.views.clearRetainingCapacity();
         current_window = null;
-    }
-    const index = try window.add_view(view);
+    };
+    const index = try window.add_view(target);
     var cx: Cx(V) = .{ .window = window, .view_index = index };
-    const root = render(view, window, &cx);
+    const root = render(target, window, &cx);
     if (window.failure) |err| return err;
     if (root == .none) return;
     _ = try lower_tree(ctx, window, root);
-    for (window.fired.items) |fired| {
-        const listener = window.listeners.items[@backingInt(fired.listener)];
-        listener.call(window, listener.view, fired.detail);
+    if (outer) {
+        window.dispatching = true;
+        defer window.dispatching = false;
+        for (window.fired.items) |fired| {
+            const listener = window.listeners.items[@backingInt(fired.listener)];
+            listener.call(window, listener.view, fired.detail, listener.tag);
+        }
     }
 }
 
@@ -1096,6 +1344,8 @@ const Open = struct {
     count: u32 = 0,
     /// The Clay elements that the node opened.
     closes: u8,
+    /// True when this element opened a `view.begin` recording that `view.end` must close.
+    view_active: bool = false,
 };
 
 /// The id of `node` at `position` among its siblings, in the open scope.
@@ -1121,36 +1371,94 @@ fn src_and_key(node: *const Node, position: u32) struct { SourceLocation, Key } 
 
 /// Lowers the tree in tree order with a stack of the open elements (no recursion).
 fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
+    return lower_tree_at(ctx, window, root, 0);
+}
+
+fn lower_tree_at(ctx: *Context, window: *Window, root: Element, initial_position: u32) Error!Id {
     assert(root != .none);
     var root_id: Id = .none;
     var stack_buffer: [DEPTH_MAX]Open = undefined;
     var stack: std.ArrayList(Open) = .initBuffer(&stack_buffer);
     var inherit: Inherit = .{};
     var direction: Direction = .row;
-    var position: u32 = 0;
+    var position: u32 = initial_position;
     var current = root;
     while (true) {
         const node = &window.nodes.items[@backingInt(current)];
         switch (node.kind) {
             .text => {
-                const id = try lower_text(ctx, node, position, inherit);
+                const id = try lower_text(ctx, window, node, position, inherit);
                 if (current == root) root_id = id;
             },
             .widget => {
                 const id = try make_node_id(ctx, node, position);
                 if (current == root) root_id = id;
-                try node.widget.lower(ctx, window, id, current);
+                try node.payload.widget.lower(ctx, window, id, current);
+            },
+            .view => {
+                const cv = node.payload.child_view;
+                const target_ptr = window.views.items[@backingInt(cv.view)];
+                if (node.flags.cached) {
+                    const opened = try open_div(ctx, window, node, position, inherit, direction);
+                    if (current == root) root_id = opened.id;
+                    const src, _ = src_and_key(node, position);
+                    const epoch = window.view_epoch(target_ptr);
+                    const cache_key = read_extra(window, node).cache_key;
+                    const effective_key = cache_key ^ (epoch *% 0x9e37_79b9_7f4a_7c15);
+                    if (try view_file.begin(ctx, src, effective_key)) {
+                        const child_root = cv.render(window, cv.view);
+                        if (window.failure) |err| return err;
+                        if (child_root != .none) _ = try lower_tree(ctx, window, child_root);
+                        view_file.end(ctx);
+                    }
+                    for (0..opened.closes) |_| ctx.close();
+                } else {
+                    const child_root = cv.render(window, cv.view);
+                    if (window.failure) |err| return err;
+                    if (child_root != .none) {
+                        const id = try lower_tree(ctx, window, child_root);
+                        if (current == root) root_id = id;
+                    }
+                }
             },
             .div => {
                 if (stack.items.len == stack.capacity) return error.TooDeep;
                 const opened = try open_div(ctx, window, node, position, inherit, direction);
                 if (current == root) root_id = opened.id;
+                var view_active = false;
+                if (node.flags.cached) {
+                    const src, _ = src_and_key(node, position);
+                    if (!try view_file.begin(ctx, src, read_extra(window, node).cache_key)) {
+                        for (0..opened.closes) |_| ctx.close();
+                        // Skip lowering cached children; fall through to sibling advance.
+                        while (true) {
+                            if (stack.items.len == 0) return root_id;
+                            const sibling = window.nodes.items[@backingInt(current)].next;
+                            const top = &stack.items[stack.items.len - 1];
+                            top.count += 1;
+                            if (sibling != .none) {
+                                position = top.count;
+                                current = sibling;
+                                break;
+                            }
+                            const done = stack.pop().?;
+                            if (done.view_active) view_file.end(ctx);
+                            for (0..done.closes) |_| ctx.close();
+                            inherit = done.inherit;
+                            direction = done.direction;
+                            current = done.node;
+                        }
+                        continue;
+                    }
+                    view_active = true;
+                }
                 if (node.first != .none) {
                     stack.appendAssumeCapacity(.{
                         .node = current,
                         .inherit = inherit,
                         .direction = direction,
                         .closes = opened.closes,
+                        .view_active = view_active,
                     });
                     inherit = opened.inherit;
                     direction = node.direction;
@@ -1158,6 +1466,7 @@ fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
                     current = node.first;
                     continue;
                 }
+                if (view_active) view_file.end(ctx);
                 for (0..opened.closes) |_| ctx.close();
             },
         }
@@ -1173,6 +1482,7 @@ fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
                 break;
             }
             const done = stack.pop().?;
+            if (done.view_active) view_file.end(ctx);
             for (0..done.closes) |_| ctx.close();
             inherit = done.inherit;
             direction = done.direction;
@@ -1181,19 +1491,26 @@ fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
     }
 }
 
-fn lower_text(ctx: *Context, node: *const Node, position: u32, inherit: Inherit) Error!Id {
+fn lower_text(
+    ctx: *Context,
+    window: *const Window,
+    node: *const Node,
+    position: u32,
+    inherit: Inherit,
+) Error!Id {
     const id = try make_node_id(ctx, node, position);
-    const tag = try ctx.add_tag(id, node.tag);
+    const x = read_extra(window, node);
+    const tag = try ctx.add_tag(id, x.tag);
     const color = if (node.text_color != .none) node.text_color else inherit.color;
     const mods: metrics.Modifiers = .{
-        .bold = inherit.mods.bold or node.text_mods.bold,
-        .italic = inherit.mods.italic or node.text_mods.italic,
-        .underline = inherit.mods.underline or node.text_mods.underline,
-        .strike = inherit.mods.strike or node.text_mods.strike,
+        .bold = inherit.mods.bold or x.text_mods.bold,
+        .italic = inherit.mods.italic or x.text_mods.italic,
+        .underline = inherit.mods.underline or x.text_mods.underline,
+        .strike = inherit.mods.strike or x.text_mods.strike,
     };
     // The text goes straight to the frame, with the values `element.label` gives it (the
     // defaults of `element.LabelOptions` for the rest).
-    try ctx.text_element(id, node.bytes, .{
+    try ctx.text_element(id, node.payload.bytes, .{
         .text_color = ctx.rgba_of(color),
         .wrap_mode = switch (node.wrap) {
             .words => .words,
@@ -1202,16 +1519,16 @@ fn lower_text(ctx: *Context, node: *const Node, position: u32, inherit: Inherit)
         },
     }, .{
         .semantic = .text,
-        .label = try ctx.add_text(node.label),
+        .label = try ctx.add_text(x.accessible_label),
         .role = if (node.flags.role_set) node.role else inherit.role,
-        .type_style = node.type_style,
+        .type_style = x.type_style,
         .mods = mods,
         .text_width = if (node.wrap == .none) .label else .advance,
         .ink_anchor = .none,
         .color = color,
         .ink_override = null,
         .code = .none,
-        .text_opacity = if (node.flags.opacity_set) node.text_opacity else inherit.opacity,
+        .text_opacity = if (node.flags.opacity_set) x.text_opacity else inherit.opacity,
         .shine = null,
         .icon = .none,
         .icon_size = .normal,
@@ -1261,10 +1578,10 @@ fn open_div(
     if (node.flags.role_set) inherit.role = node.role;
     if (node.text_color != .none) inherit.color = node.text_color;
 
-    const listens = node.click != .none or node.hover_listener != .none or node.key != .none;
-    const looks = node.flags.styled or node.hover.bg != .none or node.hover.text != .none or
-        node.hover.border != .none or node.active.bg != .none or node.active.text != .none or
-        node.active.border != .none;
+    const x = read_extra(window, node);
+    const listens = node.click != .none or x.hover_listener != .none or x.key != .none;
+    const has_refine = x.hover.any() or x.active.any();
+    const looks = node.flags.styled or has_refine;
     var states: style_file.States = .{
         .on = node.flags.selected,
         .disabled = node.flags.disabled,
@@ -1272,12 +1589,12 @@ fn open_div(
     if (listens or looks or node.flags.focusable) {
         const hit = try element.interact(ctx, src, id, .{
             .tab = if (node.flags.focusable) .stop else null,
-            .tab_index = node.tab_index,
+            .tab_index = x.tab_index,
             .disabled = node.flags.disabled,
             .click = node.click != .none,
         });
         states = hit.states(node.flags.selected, node.flags.disabled);
-        if (listens) try queue_events(ctx, window, node, id, hit);
+        if (listens) try queue_events(ctx, window, node, x, id, hit);
     }
 
     var look: Look = .{
@@ -1299,32 +1616,41 @@ fn open_div(
             .border_color = if (resolved.look.border == .none) .border else resolved.look.border,
             .radius = resolved.radius,
         };
-    } else {
-        // The state tokens over the resting ones.
+    }
+    // Apply hover/active refinements over both resting tokens and resolved `.style(StyleId)` looks.
+    if (has_refine and !states.disabled) {
         const refines = [_]struct { on: bool, refine: Refine }{
-            .{ .on = states.hover and !states.disabled, .refine = node.hover },
-            .{ .on = states.active and !states.disabled, .refine = node.active },
+            .{ .on = states.hover, .refine = x.hover },
+            .{ .on = states.active, .refine = x.active },
         };
         for (refines) |item| {
             if (!item.on) continue;
-            if (item.refine.bg != .none) look.fill = item.refine.bg;
+            if (item.refine.bg != .none) {
+                look.fill = item.refine.bg;
+                look.fill_override = null;
+            }
             if (item.refine.border != .none) look.border_color = item.refine.border;
+            if (item.refine.border_kind) |bk| look.border = bk;
+            if (item.refine.radius) |rad| look.radius = rad;
             if (item.refine.text != .none) inherit.color = item.refine.text;
+            if (item.refine.opacity) |op| inherit.opacity = op;
         }
-        if (node.flags.scroll_y) {
-            var options = box_options(ctx, node, parent_direction);
-            options.fill = look.fill;
-            options.border_color = look.border_color;
-            try open_scroll(ctx, node, id, options);
-            return .{ .id = id, .inherit = inherit, .closes = closes + 2 };
-        }
+    }
+    if (!node.flags.styled and node.flags.scroll_y) {
+        var options = box_options(ctx, window, node, x, parent_direction);
+        options.fill = look.fill;
+        options.border = look.border;
+        options.border_color = look.border_color;
+        options.radius = look.radius;
+        try open_scroll(ctx, node, id, options);
+        return .{ .id = id, .inherit = inherit, .closes = closes + 2 };
     }
     // The box goes straight to the frame, with the declaration that `element.box_open` makes
     // from the same options (the test "elements: the same record as begin/end" holds them equal).
-    const tag = try ctx.add_tag(id, node.tag);
-    try ctx.open(id, div_declaration(ctx, node, width, height, look), .{
+    const tag = try ctx.add_tag(id, x.tag);
+    try ctx.open(id, div_declaration(ctx, node, x, width, height, look), .{
         .semantic = node.semantic,
-        .label = try ctx.add_text(node.label),
+        .label = try ctx.add_text(node_label(window, node)),
         .states = look.states,
         .color = look.fill,
         .fill_override = look.fill_override,
@@ -1333,8 +1659,8 @@ fn open_div(
         .radius = look.radius,
         .tag = tag,
     });
-    if (node.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, id, node.tooltip_text, node.tooltip_options);
+    if (x.tooltip_text.len > 0) {
+        try tooltip_file.request_with(ctx, id, x.tooltip_text, x.tooltip_options);
     }
     return .{ .id = id, .inherit = inherit, .closes = closes + 1 };
 }
@@ -1353,6 +1679,7 @@ const Look = struct {
 fn div_declaration(
     ctx: *const Context,
     node: *const Node,
+    extra: *const Extra,
     width: Sizing,
     height: Sizing,
     look: Look,
@@ -1392,8 +1719,8 @@ fn div_declaration(
     return .{
         .layout = .{
             .sizing = .{
-                .width = element.sizing_axis_bounded(width, node.width_min, node.width_max),
-                .height = element.sizing_axis_bounded(height, node.height_min, node.height_max),
+                .width = element.sizing_axis_bounded(width, extra.width_min, extra.width_max),
+                .height = element.sizing_axis_bounded(height, extra.height_min, extra.height_max),
             },
             .padding = .{
                 .left = padding[0],
@@ -1439,18 +1766,24 @@ fn div_declaration(
     };
 }
 
-fn box_options(ctx: *const Context, node: *const Node, parent: Direction) element.BoxOptions {
+fn box_options(
+    ctx: *const Context,
+    window: *const Window,
+    node: *const Node,
+    x: *const Extra,
+    parent: Direction,
+) element.BoxOptions {
     var options: element.BoxOptions = .{
-        .tag = node.tag,
+        .tag = x.tag,
         .semantic = node.semantic,
-        .accessible_label = node.label,
+        .accessible_label = node_label(window, node),
         .direction = node.direction,
         .width = node.width,
         .height = node.height,
-        .width_min = node.width_min,
-        .width_max = node.width_max,
-        .height_min = node.height_min,
-        .height_max = node.height_max,
+        .width_min = x.width_min,
+        .width_max = x.width_max,
+        .height_min = x.height_min,
+        .height_max = x.height_max,
         .insets = .{
             .left = node.padding.left,
             .right = node.padding.right,
@@ -1490,20 +1823,21 @@ fn queue_events(
     ctx: *Context,
     window: *Window,
     node: *const Node,
+    x: *const Extra,
     id: Id,
     hit: element.Interaction,
 ) Error!void {
     if (node.click != .none and hit.fired()) {
         try window.queue(node.click, .{ .click = hit.click_mods });
     }
-    if (node.hover_listener != .none) {
+    if (x.hover_listener != .none) {
         const was = try ctx.state(bool, id, STATE_HOVER, false);
         if (was.* != hit.hovered) {
             was.* = hit.hovered;
-            try window.queue(node.hover_listener, .{ .hover = hit.hovered });
+            try window.queue(x.hover_listener, .{ .hover = hit.hovered });
         }
     }
-    if (node.key != .none and hit.focused) {
+    if (x.key != .none and hit.focused) {
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
             const key = switch (event.data) {
@@ -1511,7 +1845,7 @@ fn queue_events(
                 else => continue,
             };
             ctx.handle(event, @src());
-            try window.queue(node.key, .{ .key = key });
+            try window.queue(x.key, .{ .key = key });
         }
     }
 }
@@ -1554,7 +1888,7 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
         .border_color = outer.border_color,
         .border = outer.border,
         .radius = outer.radius,
-        .tag = try ctx.add_tag(id, node.tag),
+        .tag = try ctx.add_tag(id, options.tag),
     });
     var inner = options;
     inner.tag = "";
