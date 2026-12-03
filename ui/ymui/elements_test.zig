@@ -1,0 +1,270 @@
+//! The element API through whole frames: the Chat view, the same record as the begin/end API,
+//! listeners, inherited text paint, the scroll view, the store limits and no allocation on
+//! the steady path.
+//!
+//! no reference test: `git grep -n -e "div()" -e "on_click" a0301b53d -- src/` finds no
+//! element builder in the reference app; the proof is the record of the begin/end API.
+
+const std = @import("std");
+const context = @import("context.zig");
+const element = @import("element.zig");
+const elements = @import("elements.zig");
+const renderer = @import("renderer.zig");
+const Testing = @import("testing.zig").Testing;
+const Chat = @import("elements_chat.zig");
+
+const Context = context.Context;
+const Error = context.Error;
+const Element = elements.Element;
+const Window = elements.Window;
+const div = elements.div;
+const text = elements.text;
+const gpa = std.testing.allocator;
+const expect = std.testing.expect;
+const expect_equal = std.testing.expectEqual;
+
+fn has(t: *Testing, part: []const u8) bool {
+    return std.mem.find(u8, t.recorded(), part) != null;
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
+test "elements: the Chat button adds a message in the frame of the click" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(40, 12));
+    defer t.deinit();
+    var chat: Chat = .{};
+    const root: elements.Root(Chat) = .{ .view = &chat };
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "\"Messages: 0\""));
+    try expect(has(&t, "\"Add message\""));
+    try t.click_tag(ctx, "add");
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(1, chat.count);
+    try expect(has(&t, "\"Messages: 1\""));
+    try expect(has(&t, "\"Hello\""));
+    _ = try t.settle(ctx, root);
+    try t.click_tag(ctx, "add");
+    _ = try t.settle(ctx, root);
+    try expect_equal(2, chat.count);
+    try expect(has(&t, "\"How are you?\""));
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
+test "elements: the gallery page shows the Chat view and its button adds a row" {
+    const Gallery = @import("gallery.zig").Gallery;
+    const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 400 }, 1));
+    defer t.deinit();
+    var gallery: Gallery = .{ .kit = .{ .page = .elements } };
+    _ = try t.settle(ctx, &gallery);
+    try expect(has(&t, "\"Messages: 3\""));
+    try expect(has(&t, "\"Fine, thanks\""));
+    try t.click_tag(ctx, "add");
+    _ = try t.settle(ctx, &gallery);
+    try expect(has(&t, "\"Messages: 4\""));
+    try expect(has(&t, "\"See you\""));
+}
+
+/// One screen in both APIs: a column with a text and a button.
+const Both = struct {
+    new_api: bool,
+
+    fn render(both: *Both, window: *Window, cx: *elements.Cx(Both)) Element {
+        _ = both;
+        _ = window;
+        _ = cx;
+        return div().flex_col().gap(.sm).p(.sm).border_1().rounded(.round)
+            .child(text("Hello"))
+            .child(elements.Button.new("save").tag("save").label("Save"));
+    }
+
+    pub fn run(both: *Both, ctx: *Context) Error!void {
+        if (both.new_api) return elements.mount(ctx, Both, both, render);
+        _ = try element.box_begin(ctx, @src(), .{
+            .direction = .column,
+            .gap = .sm,
+            .padding = .sm,
+            .border = .thin,
+            .radius = .round,
+        });
+        _ = try element.label(ctx, @src(), "Hello", .{});
+        _ = try element.button(ctx, @src(), "Save", .{ .tag = "save" });
+        element.box_end(ctx);
+    }
+};
+
+fn record_of(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var both: Both = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &both);
+    try t.move_to(ctx, "save");
+    _ = try t.settle(ctx, &both);
+    return gpa.dupe(u8, t.recorded());
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
+test "elements: a screen gives the same record as the begin/end API" {
+    for ([_]@import("metrics.zig").Metrics{ .cells(30, 8), .pixels(.{
+        .width = 240,
+        .height = 120,
+    }, 1) }) |frame_metrics| {
+        const old = try record_of(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try record_of(frame_metrics, true);
+        defer gpa.free(new);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}
+
+/// Listeners, inherited paint and the hover refinement.
+const Probe = struct {
+    hovers: u32 = 0,
+    hovered: bool = false,
+    keys: u32 = 0,
+
+    const Cx = elements.Cx(Probe);
+
+    fn render(probe: *Probe, window: *Window, cx: *Cx) Element {
+        _ = window;
+        _ = probe;
+        return div().flex_col().text_color(.muted)
+            .child(div().id("hot").tag("hot").bg(.surface).hover(.{ .bg = .hover, .text = .accent })
+                .on_hover(cx.listener(on_hover)).child(text("hot")))
+            .child(div().id("keys").tag("keys").focusable().on_key(cx.listener(on_key))
+            .child(text("plain")));
+    }
+
+    fn on_hover(probe: *Probe, cx: *Cx) void {
+        probe.hovers += 1;
+        probe.hovered = cx.event().hover;
+    }
+
+    fn on_key(probe: *Probe, cx: *Cx) void {
+        _ = cx;
+        probe.keys += 1;
+    }
+
+    pub fn run(probe: *Probe, ctx: *Context) Error!void {
+        return elements.mount(ctx, Probe, probe, render);
+    }
+};
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
+test "elements: hover and key listeners, inherited text color, hover tokens" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 6));
+    defer t.deinit();
+    var probe: Probe = .{};
+    _ = try t.settle(ctx, &probe);
+    try expect(has(&t, "role=ui color=muted \"plain\""));
+    try expect(has(&t, "color=surface"));
+    try t.move_to(ctx, "hot");
+    _ = try t.settle(ctx, &probe);
+    try expect_equal(1, probe.hovers);
+    try expect(probe.hovered);
+    try expect(has(&t, "color=hover"));
+    try expect(has(&t, "role=ui color=accent \"hot\""));
+    try t.click_tag(ctx, "keys");
+    _ = try t.settle(ctx, &probe);
+    try t.press_key(.down, .{});
+    _ = try t.settle(ctx, &probe);
+    try expect_equal(1, probe.keys);
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
+test "elements: the wheel scrolls the Chat list within its content" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 10));
+    defer t.deinit();
+    var chat: Chat = .{};
+    const root: elements.Root(Chat) = .{ .view = &chat };
+    _ = try t.settle(ctx, root);
+    for (0..12) |_| {
+        try t.click_tag(ctx, "add");
+        _ = try t.settle(ctx, root);
+    }
+    const list = ctx.box_of(ctx.find_tag("list").?).?;
+    const center = list.center();
+    try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 0, .y = 100 } } });
+    _ = try t.settle(ctx, root);
+    // The wheel asks for more than the content has: the last row ends at the list's bottom.
+    const last_top = try last_text_top(t.recorded(), "\"See you\"");
+    try std.testing.expectApproxEqAbs(list.y + list.height, last_top + 1, 0.01);
+    try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 0, .y = -100 } } });
+    _ = try t.settle(ctx, root);
+    const first_top = try first_text_top(t.recorded(), "\"Hello\"");
+    try std.testing.expectApproxEqAbs(list.y, first_top, 0.01);
+}
+
+/// The top of the text record lines that hold `part`: the first or the last one.
+fn text_top(recorded: []const u8, part: []const u8, last: bool) error{NotFound}!f32 {
+    var result: ?f32 = null;
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "text ")) continue;
+        if (std.mem.find(u8, line, part) == null) continue;
+        var words = std.mem.tokenizeAny(u8, line["text ".len..], " ,");
+        _ = words.next() orelse return error.NotFound;
+        const y = words.next() orelse return error.NotFound;
+        result = std.fmt.parseFloat(f32, y) catch return error.NotFound;
+        if (!last) break;
+    }
+    return result orelse error.NotFound;
+}
+
+fn first_text_top(recorded: []const u8, part: []const u8) error{NotFound}!f32 {
+    return text_top(recorded, part, false);
+}
+
+fn last_text_top(recorded: []const u8, part: []const u8) error{NotFound}!f32 {
+    return text_top(recorded, part, true);
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
+test "elements: a full store fails the mount, not the process" {
+    const ctx = try Context.create(gpa, .{ .elements_max = 8 });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 10));
+    defer t.deinit();
+    var chat: Chat = .{ .count = 8 };
+    @memset(&chat.messages, "row");
+    const root: elements.Root(Chat) = .{ .view = &chat };
+    try std.testing.expectError(error.ElementsFull, t.settle(ctx, root));
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
+test "elements: frames after the first allocate nothing" {
+    var counting: std.testing.FailingAllocator = .init(gpa, .{});
+    const counted = counting.allocator();
+    const ctx = try Context.create(counted, .{});
+    defer ctx.destroy(counted);
+    var t: Testing = .init(gpa, .cells(40, 12));
+    defer t.deinit();
+    var chat: Chat = .{};
+    const root: elements.Root(Chat) = .{ .view = &chat };
+    for (0..3) |_| {
+        _ = try t.settle(ctx, root);
+        try t.click_tag(ctx, "add");
+    }
+    _ = try t.settle(ctx, root);
+    const before = counting.allocations;
+    for (0..3) |_| {
+        try t.click_tag(ctx, "add");
+        _ = try t.settle(ctx, root);
+    }
+    try expect_equal(before, counting.allocations);
+}

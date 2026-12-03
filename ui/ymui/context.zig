@@ -20,6 +20,7 @@ const tips = @import("tooltip.zig");
 const Layer = @import("layer.zig").Layer;
 const view = @import("view.zig");
 const Canvas = @import("canvas.zig");
+const elements = @import("elements.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.ymui);
@@ -342,6 +343,8 @@ pub const Context = struct {
     /// IME's.
     composing_at_begin: bool = false,
     focus_at_begin: Id = .none,
+    /// The element store of `elements.mount`.
+    window: elements.Window,
 
     pub fn create(gpa: std.mem.Allocator, options: Options) error{OutOfMemory}!*Context {
         assert(options.elements_max <= 8192);
@@ -390,6 +393,8 @@ pub const Context = struct {
 
         var views = try view.Store.init(gpa);
         errdefer views.deinit(gpa);
+        var window: elements.Window = try .init(gpa, options.elements_max, elements.TEXT_BYTES_MAX);
+        errdefer window.deinit(gpa);
 
         // Clay can call the error handler from `Clay_Initialize`.
         ctx.clay_error = null;
@@ -426,6 +431,7 @@ pub const Context = struct {
             .layer_ids = layer_ids,
             .occluders = occluders,
             .reduce_motion = options.reduce_motion,
+            .window = window,
         };
         return ctx;
     }
@@ -433,6 +439,7 @@ pub const Context = struct {
     pub fn destroy(ctx: *Context, gpa: std.mem.Allocator) void {
         assert(!ctx.in_frame);
         if (clay.Clay_GetCurrentContext() == ctx.clay_context) clay.Clay_SetCurrentContext(null);
+        ctx.window.deinit(gpa);
         ctx.views.deinit(gpa);
         ctx.occluders.deinit(gpa);
         ctx.layer_ids.deinit(gpa);
@@ -460,7 +467,22 @@ pub const Context = struct {
     pub fn make_id(ctx: *Context, src: SourceLocation, key: Key) Error!Id {
         assert(ctx.in_frame);
         const parent: Id = if (ctx.scope.items.len > 0) ctx.scope.items[ctx.scope.items.len - 1] else .none;
-        var id = id_file.make(parent, src, key);
+        return ctx.add_id(parent, src, id_file.make(parent, src, key));
+    }
+
+    /// The id of an element from a 64-bit name in the current scope: one hash of 8 bytes, not
+    /// of the source location. The element API names its elements so; `src` goes in the logs.
+    pub fn make_id_of(ctx: *Context, src: SourceLocation, name: u64) Error!Id {
+        assert(ctx.in_frame);
+        const depth = ctx.scope.items.len;
+        const parent: Id = if (depth > 0) ctx.scope.items[depth - 1] else .none;
+        const value = std.hash.Wyhash.hash(@backingInt(parent), std.mem.asBytes(&name));
+        return ctx.add_id(parent, src, @fromBackingInt(if (value == 0) 1 else value));
+    }
+
+    /// Records `made` as an id of this frame; a second equal id gets a new one.
+    fn add_id(ctx: *Context, parent: Id, src: SourceLocation, made: Id) Error!Id {
+        var id = made;
         if (ctx.ids.count() >= ctx.options.elements_max) return error.ElementsFull;
         if (ctx.ids.contains(id)) {
             ctx.duplicate_ids += 1;
