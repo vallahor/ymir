@@ -74,6 +74,7 @@ const Chips = struct {
     count: u32,
     clicks: u32 = 0,
     tick: u32 = 0,
+    list_state: ymui.components.MeasuredList.State = .{},
 
     const Cx = elements.Cx(Chips);
 
@@ -117,6 +118,44 @@ const Chips = struct {
             .child(elements.view(Chips, chips, Chips.render).id("chips_panel").cached(1));
     }
 
+    fn row_height_of(index: u32) f32 {
+        return switch (index % 3) {
+            0 => 20,
+            1 => 30,
+            else => 40,
+        };
+    }
+
+    fn list_row_key(_: *const Chips, index: u32) u64 {
+        return index;
+    }
+
+    fn list_measure_row(_: *const Chips, _: *Context, index: u32, _: f32) f32 {
+        return row_height_of(index);
+    }
+
+    fn list_build_row(chips: *Chips, index: u32, height: f32) Element {
+        return elements.div().w_full().h(.{ .fixed = height })
+            .px(.sm).bg(.surface).child(elements.text(chips.labels[index]));
+    }
+
+    /// Variable-height virtual list of `chips.count` rows in a 600 px viewport (~20 visible).
+    fn render_list(chips: *Chips, window: *elements.Window, cx: *Cx) Element {
+        _ = window;
+        _ = cx;
+        return ymui.components.MeasuredList.new(
+            Chips,
+            "list_measured",
+            &chips.list_state,
+            chips.count,
+            chips,
+            Chips.list_row_key,
+            Chips.list_measure_row,
+            Chips.list_build_row,
+            .{ .height = 600 },
+        );
+    }
+
     fn on_click(chips: *Chips, cx: *Cx) void {
         _ = cx;
         chips.clicks += 1;
@@ -125,7 +164,7 @@ const Chips = struct {
 
 /// `build` is the element API without the lowering into the frame; `empty` is a frame with no
 /// element, the cost that both APIs share.
-const Api = enum { old, new, cached, build, empty, text_measure, text_paint };
+const Api = enum { old, new, cached, list_1000, build, empty, text_measure, text_paint };
 
 const LINE_BYTES_MAX = 128;
 
@@ -330,6 +369,7 @@ fn frame(ctx: *Context, recorder: *ymui.testing.Testing, chips: *Chips, api: Api
         .old => chips.old_api(ctx),
         .new => elements.mount(ctx, Chips, chips, Chips.render),
         .cached => elements.mount(ctx, Chips, chips, Chips.render_cached),
+        .list_1000 => elements.mount(ctx, Chips, chips, Chips.render_list),
         .build => elements.mount(ctx, Chips, chips, Chips.render_build),
         .empty => {},
         .text_measure, .text_paint => unreachable,
@@ -389,6 +429,7 @@ pub fn main(init: std.process.Init) !u8 {
     chips.count = rows;
     chips.clicks = 0;
     chips.tick = 0;
+    chips.list_state = .{};
     for (0..rows) |index| {
         chips.labels[index] = try std.mem.print(&chips.buffers[index], "Skills ({d})", .{index});
     }

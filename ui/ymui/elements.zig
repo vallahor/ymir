@@ -1067,7 +1067,12 @@ pub const Window = struct {
 
     /// Lowers the tree of `e` into the open element and returns the id of its root.
     pub fn lower(window: *Window, e: Element) Error!Id {
-        return lower_tree(window.context(), window, e);
+        return lower_tree_at(window.context(), window, e, 0);
+    }
+
+    /// Lowers the tree of `e` at sibling `position` (e.g., row index in a virtual list).
+    pub fn lower_at(window: *Window, e: Element, position: u32) Error!Id {
+        return lower_tree_at(window.context(), window, e, position);
     }
 
     /// Queues a call of `listener` with `detail`; the calls run at the end of `mount`.
@@ -1333,13 +1338,17 @@ fn src_and_key(node: *const Node, position: u32) struct { SourceLocation, Key } 
 
 /// Lowers the tree in tree order with a stack of the open elements (no recursion).
 fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
+    return lower_tree_at(ctx, window, root, 0);
+}
+
+fn lower_tree_at(ctx: *Context, window: *Window, root: Element, initial_position: u32) Error!Id {
     assert(root != .none);
     var root_id: Id = .none;
     var stack_buffer: [DEPTH_MAX]Open = undefined;
     var stack: std.ArrayList(Open) = .initBuffer(&stack_buffer);
     var inherit: Inherit = .{};
     var direction: Direction = .row;
-    var position: u32 = 0;
+    var position: u32 = initial_position;
     var current = root;
     while (true) {
         const node = &window.nodes.items[@backingInt(current)];
