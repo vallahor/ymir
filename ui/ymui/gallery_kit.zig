@@ -1194,12 +1194,10 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
     try kit.overlay_cards(ctx);
     try kit.overlay_menus(ctx);
     try kit.overlay_notice_buttons(ctx);
-    const modal = try dialog.dialog_begin(ctx, @src(), &kit.overlay_dialog_open, .{
-        .tag = "overlay_dialog",
-        .title = "Edit preferences",
-    });
+    const frame = dialog.Dialog.new().tag("overlay_dialog").title("Edit preferences");
+    const modal = try frame.begin(ctx, @src(), &kit.overlay_dialog_open);
     if (modal.card != null) {
-        defer dialog.dialog_end(ctx);
+        defer frame.end(ctx);
         _ = try element.label(ctx, @src(), "Tab moves between these two buttons.", .{});
         if (try buttons.button(ctx, @src(), "Done", .{ .variant = .primary })) {
             kit.overlay_dialog_open = false;
@@ -1210,30 +1208,29 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
             ctx.refresh(@src());
         }
     }
-    const alert = try dialog.alert_dialog(ctx, @src(), &kit.overlay_alert_open, .{
-        .dialog = .{
-            .tag = "overlay_alert",
-            .title = "Discard changes?",
-            .close_on_outside_press = false,
-        },
-        .message = "This cannot be undone.",
-        .action = "Discard",
-        .destructive = true,
-    });
+    const alert = try dialog.AlertDialog.new("This cannot be undone.")
+        .dialog(dialog.Dialog.new()
+            .tag("overlay_alert")
+            .title("Discard changes?")
+            .close_on_outside_press(false))
+        .action("Discard", "")
+        .destructive(true)
+        .show(ctx, @src(), &kit.overlay_alert_open);
     if (alert == .action) kit.overlay_notice("Changes discarded.", .warning);
-    const sheet = try dialog.sheet_begin(ctx, @src(), &kit.overlay_sheet_open, .{
-        .dialog = .{ .tag = "overlay_sheet", .title = "Inspector" },
-        .edge = .right,
-    });
+    const panel = dialog.Dialog.new()
+        .tag("overlay_sheet")
+        .title("Inspector")
+        .sheet(.{ .edge = .right });
+    const sheet = try panel.begin(ctx, @src(), &kit.overlay_sheet_open);
     if (sheet.card != null) {
-        defer dialog.sheet_end(ctx);
+        defer panel.end(ctx);
         _ = try element.label(ctx, @src(), "A modal panel from the right edge.", .{});
         if (try buttons.button(ctx, @src(), "Close", .{})) {
             kit.overlay_sheet_open = false;
             ctx.refresh(@src());
         }
     }
-    const notices = try toast.toast_host(ctx, @src(), &kit.overlay_toasts, .{});
+    const notices = try toast.ToastHost.new().show(ctx, @src(), &kit.overlay_toasts);
     std.debug.assert(notices.closed().len <= toast.TOASTS_MAX);
     for (notices.closed()) |closed| {
         if (closed.cause == .action) kit.overlay_notice("Change undone.", .info);
@@ -1251,11 +1248,11 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
             kit.overlay_popover_open = !kit.overlay_popover_open;
         }
     }
-    const card = try popover.popover_begin(ctx, @src(), anchor, &kit.overlay_popover_open, .{
-        .tag = "overlay_popover",
-    });
+    const card = try popover.Popover.new()
+        .tag("overlay_popover")
+        .begin(ctx, @src(), anchor, &kit.overlay_popover_open);
     if (card.card != null) {
-        defer popover.popover_end(ctx);
+        defer popover.Popover.end(ctx);
         _ = try element.label(ctx, @src(), "This card follows its anchor.", .{});
     }
     const hover_anchor = try element.label(ctx, @src(), "Hover for a card", .{
@@ -1264,11 +1261,12 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
         .wrap = .none,
     });
     const hover_open = &kit.overlay_hover_open;
-    const hover = try popover.hover_card_begin(ctx, @src(), hover_anchor, hover_open, .{
-        .card = .{ .tag = "overlay_hover" },
-    });
+    const hover = try popover.Popover.new()
+        .tag("overlay_hover")
+        .hover_card(.{})
+        .begin(ctx, @src(), hover_anchor, hover_open);
     if (hover.card != null) {
-        defer popover.hover_card_end(ctx);
+        defer popover.Popover.end(ctx);
         _ = try element.label(ctx, @src(), "Move onto the card to keep it open.", .{});
     }
     const tooltip = @import("tooltip.zig");
@@ -1278,9 +1276,10 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
         .wrap = .none,
     });
     const apple = @import("builtin").os.tag == .macos;
-    try tooltip.request_with(ctx, shortcut_anchor, "Copy selection", .{
-        .shortcut = .{ .codepoint = 'c', .mods = .{ .super = apple, .ctrl = !apple } },
-    });
+    try tooltip.Tooltip.new(shortcut_anchor)
+        .text("Copy selection")
+        .shortcut(.{ .codepoint = 'c', .mods = .{ .super = apple, .ctrl = !apple } })
+        .show(ctx);
 }
 
 fn overlay_menus(kit: *GalleryKit, ctx: *Context) Error!void {
@@ -1810,14 +1809,13 @@ fn structure(kit: *GalleryKit, ctx: *Context) Error!void {
         defer component.column_end(ctx);
         if (kit.structure_alert_open) {
             const saved = kit.structure_alert_saved;
-            const response = try structure_alert.alert(ctx, @src(), .{
-                .tone = if (saved) .success else .warning,
-                .title = if (saved) "Saved" else "Unsaved changes",
-                .description = if (saved) "The document is up to date." else "Save your edits.",
-                .action = if (saved) "" else "Save",
-                .dismissable = true,
-                .tag = "structure_alert",
-            });
+            const response = try structure_alert.Alert.new(if (saved) .success else .warning)
+                .title(if (saved) "Saved" else "Unsaved changes")
+                .description(if (saved) "The document is up to date." else "Save your edits.")
+                .action(if (saved) "" else "Save", "")
+                .dismissable("")
+                .tag("structure_alert")
+                .show(ctx, @src());
             if (response.action) kit.structure_alert_saved = true;
             if (response.closed) kit.structure_alert_open = false;
             if (response.action or response.closed) ctx.refresh(@src());

@@ -325,14 +325,14 @@ pub fn draw(
     const inner: ymui.element.Sizing = .{
         .fixed = @max(1, width - 2 * metrics.gap(.compact_height)),
     };
-    const result = try ymui.dialog_begin(ctx, @src(), &q.open, .{
-        .tag = "quit_dialog",
-        .close_on_outside_press = false,
-        .width = width,
-        .padding = .compact_height,
-    });
+    const modal = ymui.Dialog.new()
+        .tag("quit_dialog")
+        .close_on_outside_press(false)
+        .width(width)
+        .padding(.compact_height);
+    const result = try modal.begin(ctx, @src(), &q.open);
     const card = result.card orelse return;
-    defer ymui.dialog_end(ctx);
+    defer modal.end(ctx);
 
     var live_buf: [LIVE_MAX]WorkerSnap = undefined;
     const live = quit_live(workers, &live_buf);

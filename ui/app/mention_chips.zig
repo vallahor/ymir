@@ -480,7 +480,7 @@ pub fn draw_chip(
     const chip_id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, chip_id, .{});
     if (span.tip.len > 0) {
-        try ymui.tooltip(ctx, chip_id, span.tip, .above);
+        try ymui.Tooltip.new(chip_id).text(span.tip).side(.above).show(ctx);
     }
     const clicked = try ymui.buttons.button(ctx, src, label, .{
         .key = key,

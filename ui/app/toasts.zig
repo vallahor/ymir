@@ -555,17 +555,17 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const base_y = if (pixel) stack_base_y(ctx, toast_w) else default_base;
     const lift_y = if (pixel and base_y < default_base) default_base - base_y else 0;
     // The stack's padding is its space from the frame's edges.
-    const stack_id = try ymui.layer_begin(ctx, @src(), .{
-        .layer = .toast,
-        .occlusion = .except_scroll,
-        .placement = .bottom_right,
-        .card = .{
+    const stack_id = try ymui.Overlay.new()
+        .layer(.toast)
+        .occlusion(.except_scroll)
+        .placement(.bottom_right)
+        .card(.{
             .tag = "toasts",
             .direction = .column,
             .padding = if (pixel) .xl else .sm,
             .gap = .md,
-        },
-    });
+        })
+        .begin(ctx, @src());
     // The stack's box of the last layout: the pointer over it holds the toasts.
     const held = if (ctx.box_of(stack_id)) |box|
         ctx.hovered(.{ .id = stack_id, .box = box, .layer = .toast })
@@ -624,7 +624,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             try ymui.toast_card.message(ctx, @src(), toast.text());
         }
         if (toast.kind == .failure or toast.kind == .info) {
-            try ymui.tooltip(ctx, card_id, toast.text(), .above);
+            try ymui.Tooltip.new(card_id).text(toast.text()).side(.above).show(ctx);
         }
         if (button_text) |label| {
             if (try ymui.toast_card.button(ctx, @src(), .{ .action = label }, "toast_button")) {
@@ -649,14 +649,17 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         if (try ymui.toast_card.button(ctx, close_src, .close, "toast_x")) {
             removed = at;
         }
-        try ymui.tooltip(ctx, ymui.id.make(card_id, close_src, .none), "Dismiss", .above);
+        try ymui.Tooltip.new(ymui.id.make(card_id, close_src, .none))
+            .text("Dismiss")
+            .side(.above)
+            .show(ctx);
         ymui.box_end(ctx);
     }
     if (lift_y > 0) {
         _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = lift_y } });
         ymui.box_end(ctx);
     }
-    ymui.layer_end(ctx);
+    ymui.Overlay.end(ctx);
     if (undo_at) |at| {
         action = toasts.undo_toast(at);
         ctx.refresh(@src());

@@ -160,7 +160,7 @@ fn draw_command(
             .disabled = disabled,
             .interaction = hit,
         });
-        try tooltip.request(ctx, hit.id, command.tooltip_text, .below);
+        try tooltip.Tooltip.new(hit.id).text(command.tooltip_text).side(.below).show(ctx);
     } else {
         _ = try buttons.icon_only(ctx, src, command.icon, .{
             .tag = command.tag,

@@ -1337,7 +1337,7 @@ fn icon_control(
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    try ymui.tooltip(ctx, id, tip, .above);
+    try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     return hit.fired();
 }
 
@@ -1368,7 +1368,7 @@ fn draw_control(
     });
     _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted, .wrap = .none });
     ymui.box_end(ctx);
-    if (options.tip) |tip| try ymui.tooltip(ctx, id, tip, .above);
+    if (options.tip) |tip| try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     return hit.fired();
 }
 

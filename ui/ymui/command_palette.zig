@@ -178,20 +178,20 @@ pub fn command_palette(
     }
     const title = if (state.parent) |index| commands[index].label else options.title;
     const escape = if (open.* and state.parent != null) pending_escape(ctx) else null;
-    const modal = try dialog.dialog_begin(ctx, src, open, .{
-        .key = options.key,
-        .tag = options.tag,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-        .width = options.width,
-        .title = title,
-        .close_on_escape = state.parent == null,
-    });
+    const frame = dialog.Dialog.new()
+        .key(options.key)
+        .tag(options.tag)
+        .disabled(options.disabled)
+        .tab_index(options.tab_index)
+        .width(options.width)
+        .title(title)
+        .close_on_escape(state.parent == null);
+    const modal = try frame.begin(ctx, src, open);
     const card = modal.card orelse {
         if (modal.closed != null) state.* = .{};
         return .{ .closed = modal.closed != null };
     };
-    defer dialog.dialog_end(ctx);
+    defer frame.end(ctx);
     var result: Result = .{};
     if (state.parent != null) {
         const back = if (escape) |key| key.handled else false;

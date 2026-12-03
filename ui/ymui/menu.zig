@@ -497,11 +497,11 @@ fn draw_pane(
     const side: popover.Side = if (level == 0) style.options.side else .right;
     const origin = popover.position(frame, anchor, size, side);
     const pointer_level = pane_at(ctx, owner, state, ctx.pointer);
-    const card = try layer.layer_begin(ctx, card_source(), .{
-        .layer = style.layer,
-        .origin = origin,
-        .shadow = true,
-        .card = .{
+    const card = try layer.Overlay.new()
+        .layer(style.layer)
+        .origin(origin)
+        .shadow(true)
+        .card(.{
             .key = pane_key(owner, level),
             .tag = if (level == 0) style.options.tag else "",
             .semantic = .menu,
@@ -514,9 +514,9 @@ fn draw_pane(
             .radius = .card,
             .clip_x = true,
             .clip_y = true,
-        },
-    });
-    defer layer.layer_end(ctx);
+        })
+        .begin(ctx, card_source());
+    defer layer.Overlay.end(ctx);
     if (pointer_level == level) {
         if (ctx.target_of(card)) |target| {
             if (ctx.take_focus(target)) ctx.focus = owner;

@@ -1800,7 +1800,7 @@ fn open_div(
         .tag = tag,
     });
     if (x.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, id, x.tooltip_text, x.tooltip_options);
+        try tooltip_file.Tooltip.new(id).text(x.tooltip_text).with(x.tooltip_options).show(ctx);
     }
     return .{ .id = id, .inherit = inherit, .closes = closes + 1 };
 }

@@ -20,17 +20,17 @@ const Popup = struct {
             .height = .{ .fixed = 2 },
             .tag = "anchor",
         });
-        _ = try ui.layer_begin(ctx, @src(), .{
-            .occlusion = screen.mode,
-            .card = .{
+        _ = try ui.Overlay.new()
+            .occlusion(screen.mode)
+            .card(.{
                 .tag = "card",
                 .width = .{ .fixed = 12 },
                 .height = .{ .fixed = 5 },
                 .fill = .raised,
                 .radius = .round,
-            },
-        });
-        ui.layer_end(ctx);
+            })
+            .begin(ctx, @src());
+        ui.Overlay.end(ctx);
         ui.box_end(ctx);
         ui.box_end(ctx);
     }

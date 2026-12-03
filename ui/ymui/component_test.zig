@@ -162,10 +162,10 @@ const TipControls = struct {
     pub fn run(screen: TipControls, ctx: *Context) Error!void {
         const tips = @import("tooltip.zig");
         const outer = try element.box_begin(ctx, @src(), .{ .padding = .md });
-        try tips.request(ctx, outer, "outer hint", .below);
+        try tips.Tooltip.new(outer).text("outer hint").side(.below).show(ctx);
         const inner = try element.box_begin(ctx, @src(), .{ .tag = "owner" });
         _ = try element.label(ctx, @src(), "Title", .{});
-        if (screen.inner) try tips.request(ctx, inner, "inner hint", .below);
+        if (screen.inner) try tips.Tooltip.new(inner).text("inner hint").side(.below).show(ctx);
         element.box_end(ctx);
         element.box_end(ctx);
     }
@@ -367,13 +367,13 @@ const Menu = struct {
 
     pub fn run(screen: Menu, ctx: *Context) Error!void {
         if (try element.button(ctx, @src(), "go", .{ .tag = "go" })) screen.clicks.* += 1;
-        _ = try layer_file.layer_begin(ctx, @src(), .{
-            .layer = screen.layer,
-            .placement = .top,
-            .card = .{ .tag = "card", .width = .{ .fixed = 20 }, .fill = .raised, .align_x = .end },
-        });
+        _ = try layer_file.Overlay.new()
+            .layer(screen.layer)
+            .placement(.top)
+            .card(.{ .tag = "card", .width = .{ .fixed = 20 }, .fill = .raised, .align_x = .end })
+            .begin(ctx, @src());
         if (try element.button(ctx, @src(), "ok", .{ .tag = "ok" })) screen.menu_clicks.* += 1;
-        layer_file.layer_end(ctx);
+        layer_file.Overlay.end(ctx);
     }
 };
 

@@ -382,7 +382,7 @@ pub fn draw_mail_tag(ctx: *Context, sender: []const u8, workers: []const WorkerR
         .wrap = .none,
     });
     ymui.row_end(ctx);
-    try ymui.tooltip(ctx, id, tip, .above);
+    try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
 }
 
 /// Draws a single-line label; attaches an `.above` tooltip with the full text when it overflows.
@@ -395,7 +395,7 @@ pub fn draw_label_tip(
     const id = try ymui.label(ctx, @src(), text, opts);
     const measured = ctx.text_size(opts.role, text).width;
     if (measured > max_width) {
-        try ymui.tooltip(ctx, id, text, .above);
+        try ymui.Tooltip.new(id).text(text).side(.above).show(ctx);
         return true;
     }
     return false;

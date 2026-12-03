@@ -15,12 +15,12 @@ const PIXELS: metrics.Metrics = .pixels(.{ .width = 500, .height = 240 }, 1);
 
 const Model = struct {
     toasts: host.Toasts = .{},
-    options: host.ToastHostOptions = .{},
+    options: host.ToastHost = .new(),
     result: host.Result = .{},
 
     pub fn run(model: *Model, ctx: *context.Context) context.Error!void {
         _ = try element.button(ctx, @src(), "Page", .{ .tag = "page" });
-        model.result = try host.toast_host(ctx, @src(), &model.toasts, model.options);
+        model.result = try model.options.show(ctx, @src(), &model.toasts);
     }
 };
 
@@ -82,7 +82,7 @@ fn expect_card(
 fn geometry(frame: metrics.Metrics, width: f32, height: f32) !void {
     var probe = try Probe.init(frame);
     defer probe.deinit();
-    probe.model.options.tag = "notice";
+    probe.model.options = probe.model.options.tag("notice");
     _ = try probe.model.toasts.push(.{ .text = "First", .tone = .warning, .ms = null });
     _ = try probe.model.toasts.push(.{
         .title = "Success",
@@ -99,7 +99,7 @@ fn geometry(frame: metrics.Metrics, width: f32, height: f32) !void {
     const bottom = frame.size.height - inset - titled_height;
     const middle = (frame.size.height - (titled_height + gap + height)) / 2;
     for (std.enums.values(host.Placement)) |placement| {
-        probe.model.options.placement = placement;
+        probe.model.options = probe.model.options.placement(placement);
         const rendered = try probe.frame(0);
         const x: f32, const y: f32, const older_y: f32 = switch (placement) {
             .top_left => .{ inset, inset, inset + titled_height + gap },
@@ -197,7 +197,7 @@ test "ymui toast_host: placement overrides stack separately but use one queue" {
         base.x = 96;
         base.y = 180;
         try expect_card(&probe, base, "border_focus");
-        probe.model.options.placement = .bottom_left;
+        probe.model.options = probe.model.options.placement(.bottom_left);
         _ = try probe.frame(110);
         base.x = 24;
         try expect_card(&probe, base, "border_focus");
@@ -297,7 +297,7 @@ test "ymui toast_host: pointer action and close report the card id without takin
 test "ymui toast_host: disabled controls ignore action and Escape but still time out" {
     var probe = try Probe.init(PIXELS);
     defer probe.deinit();
-    probe.model.options.disabled = true;
+    probe.model.options = probe.model.options.disabled(true);
     const id = try probe.model.toasts.push(.{ .text = "Saved", .action = "Undo", .ms = 20 });
     _ = try probe.frame(0);
     try probe.ui.click_tag(probe.ctx, "toast_action");

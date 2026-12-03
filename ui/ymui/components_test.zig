@@ -516,14 +516,13 @@ test "components: Popover and Menu anchor to trigger, pick items, and close on E
         pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
             return div().flex_row().gap(.md).p(.sm)
                 .child(
-                    Popover.new(
+                    Popover.new().tag("pop_card").width(160).height(60).element(
                         "pop",
                         &v.pop_open,
                         Button.new("pop_btn")
                             .tag("pop_btn")
                             .label("Details")
                             .on_click(cx.listener(@This().toggle_pop)),
-                        .{ .tag = "pop_card", .width = 160, .height = 60 },
                     )
                         .child(Label.new("Popover body"))
                         .on_close(cx.listener(@This().on_pop_close)),
@@ -686,7 +685,7 @@ test "components: frames after the first allocate nothing" {
                 .child(IconButton.new("ib", .refresh).tooltip("Refresh"))
                 .child(Input.new("in", &v.buf, .{ .placeholder = "x" }))
                 .child(Tabs.new("t", &v.tab, &.{ "A", "B" }, .{}))
-                .child(Popover.new("p", &v.open, Button.new("pt").label("P"), .{}));
+                .child(Popover.new().element("p", &v.open, Button.new("pt").label("P")));
         }
 
         fn hit(v: *@This(), cx: *Cx) void {

@@ -21,7 +21,7 @@ const Model = struct {
     nested: bool = false,
     inner_open: bool = false,
     inner_closed: ?dialog.CloseCause = null,
-    options: dialog.DialogOptions = .{ .tag = "dialog", .title = "Confirm" },
+    options: dialog.Dialog = dialog.Dialog.new().tag("dialog").title("Confirm"),
     closed: ?dialog.CloseCause = null,
     page_presses: u32 = 0,
 
@@ -33,28 +33,24 @@ const Model = struct {
             model.page_presses += 1;
         }
         if (model.alert) {
-            const cause = try dialog.alert_dialog(ctx, @src(), &model.open, .{
-                .dialog = model.options,
-                .message = "This cannot be undone.",
-                .action = "Discard",
-                .action_tag = "discard",
-                .cancel_tag = "cancel",
-                .destructive = true,
-                .prevent_close = model.locked,
-            });
+            const cause = try dialog.AlertDialog.new("This cannot be undone.")
+                .dialog(model.options)
+                .action("Discard", "discard")
+                .cancel("Cancel", "cancel")
+                .destructive(true)
+                .prevent_close(model.locked)
+                .show(ctx, @src(), &model.open);
             if (cause) |closed| model.closed = closed;
             return;
         }
-        const result = if (model.sheet) |edge|
-            try dialog.sheet_begin(ctx, @src(), &model.open, .{
-                .edge = edge,
-                .dialog = model.options,
-            })
+        const frame = if (model.sheet) |edge|
+            model.options.sheet(.{ .edge = edge })
         else
-            try dialog.dialog_begin(ctx, @src(), &model.open, model.options);
+            model.options;
+        const result = try frame.begin(ctx, @src(), &model.open);
         if (result.closed) |cause| model.closed = cause;
         if (result.card == null) return;
-        defer if (model.sheet != null) dialog.sheet_end(ctx) else dialog.dialog_end(ctx);
+        defer frame.end(ctx);
         _ = try element.button(ctx, @src(), "First", .{ .tag = "first" });
         _ = try element.button(ctx, @src(), "Disabled", .{ .disabled = true });
         _ = try element.button(ctx, @src(), "Last", .{ .tag = "last" });
@@ -62,14 +58,14 @@ const Model = struct {
         if (try element.button(ctx, @src(), "Nested", .{ .tag = "nested_opener" })) {
             model.inner_open = true;
         }
-        const inner = try dialog.dialog_begin(ctx, @src(), &model.inner_open, .{
-            .tag = "nested_dialog",
-            .title = "Nested",
-            .width = 20 * ctx.metrics.line,
-        });
+        const nested = dialog.Dialog.new()
+            .tag("nested_dialog")
+            .title("Nested")
+            .width(20 * ctx.metrics.line);
+        const inner = try nested.begin(ctx, @src(), &model.inner_open);
         if (inner.closed) |cause| model.inner_closed = cause;
         if (inner.card != null) {
-            defer dialog.dialog_end(ctx);
+            defer nested.end(ctx);
             _ = try element.button(ctx, @src(), "Inside", .{ .tag = "inner_stop" });
         }
     }
@@ -171,7 +167,7 @@ test "ymui dialog: an outside press dismisses without activating the page" {
 test "ymui dialog: dismiss options are independent and caller close restores focus" {
     var probe: Probe = try .init(cells);
     defer probe.deinit();
-    probe.model.options.close_on_escape = false;
+    probe.model.options = probe.model.options.close_on_escape(false);
     try probe.settle();
     try probe.click("opener");
     try probe.key(.tab, .{ .shift = true });
@@ -181,8 +177,7 @@ test "ymui dialog: dismiss options are independent and caller close restores foc
     try probe.focus_is("last");
     try probe.click("other");
     try equal(dialog.CloseCause.outside_press, probe.model.closed.?);
-    probe.model.options.close_on_escape = true;
-    probe.model.options.close_on_outside_press = false;
+    probe.model.options = probe.model.options.close_on_escape(true).close_on_outside_press(false);
     try probe.click("opener");
     try probe.key(.tab, .{});
     try probe.click("other");

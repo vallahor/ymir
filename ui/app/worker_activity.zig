@@ -391,7 +391,10 @@ pub fn draw_worker_status_row(
     ymui.row_end(ctx);
     if (slots.usage.width > 0) {
         var tip_buf: [TIP_BYTES_MAX]u8 = undefined;
-        try ymui.tooltip(ctx, usage_id, worker_status_tip(snapshot, &tip_buf), .above);
+        try ymui.Tooltip.new(usage_id)
+            .text(worker_status_tip(snapshot, &tip_buf))
+            .side(.above)
+            .show(ctx);
     }
     _ = try ymui.box_begin(ctx, @src(), .{
         .width = .{ .fixed = @max(0, slots.activity.x - slots.usage.width) },
@@ -429,7 +432,10 @@ pub fn draw_worker_status_row(
         });
     }
     ymui.row_end(ctx);
-    if (slots.model.width > 0 and label.len > 0) try ymui.tooltip(ctx, model_id, label, .above);
+    if (slots.model.width > 0 and label.len > 0) try ymui.Tooltip.new(model_id)
+        .text(label)
+        .side(.above)
+        .show(ctx);
 }
 
 /// The usage fields of a worker: the context ring and "42% · 84k/200k" when both counts are
@@ -503,7 +509,7 @@ pub fn worker_center_label(
     });
     ymui.box_end(ctx);
     if (!std.mem.eql(u8, fitted, text)) {
-        try ymui.tooltip(ctx, id, text, .above);
+        try ymui.Tooltip.new(id).text(text).side(.above).show(ctx);
     }
 }
 

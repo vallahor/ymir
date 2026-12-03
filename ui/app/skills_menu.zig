@@ -196,7 +196,7 @@ pub const SkillsMenu = struct {
             .pixel = true,
         }, &hot);
         ymui.row_end(ctx);
-        ymui.layer_end(ctx);
+        ymui.Overlay.end(ctx);
         if (hot) |*found| found.column = menu.card;
         menu.sub_card = .none;
         if (choice) |picked| return picked;
@@ -303,7 +303,7 @@ pub const SkillsMenu = struct {
             .width = width,
             .height = height,
         });
-        defer ymui.layer_end(ctx);
+        defer ymui.Overlay.end(ctx);
         // Inject on every available row: without `skills/set` it inserts the skill.
         return skill_rows(ctx, palette, false, menu.sub_cursor, .{
             .lit = true,
@@ -430,9 +430,9 @@ fn available_label(buffer: *[48]u8, count: u32, chevron: bool) []const u8 {
 }
 
 fn popup_begin(ctx: *Context, tag: []const u8, box: ymui.metrics.Rect) Error!ymui.Id {
-    return ymui.layer_begin(ctx, @src(), .{
-        .origin = .{ .x = box.x, .y = box.y },
-        .card = .{
+    return ymui.Overlay.new()
+        .origin(.{ .x = box.x, .y = box.y })
+        .card(.{
             .key = .{ .text = tag },
             .tag = tag,
             .direction = .column,
@@ -445,8 +445,8 @@ fn popup_begin(ctx: *Context, tag: []const u8, box: ymui.metrics.Rect) Error!ymu
             .overlay_border = true,
             .radius = .card,
             .clip_x = true,
-        },
-    });
+        })
+        .begin(ctx, @src());
 }
 
 fn scaled(ctx: *const Context, pixels: f32) f32 {
@@ -879,9 +879,9 @@ pub fn draw_skill_card(
     box: ymui.metrics.Rect,
 ) Error!ymui.Id {
     // As high as its text: the caller places it with the height of the last frame.
-    const id = try ymui.layer_begin(ctx, @src(), .{
-        .origin = .{ .x = box.x, .y = box.y },
-        .card = .{
+    const id = try ymui.Overlay.new()
+        .origin(.{ .x = box.x, .y = box.y })
+        .card(.{
             .key = .{ .text = "skill_card" },
             .tag = "skill_card",
             .direction = .column,
@@ -894,9 +894,9 @@ pub fn draw_skill_card(
             .overlay_border = true,
             .radius = .card,
             .clip_x = true,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     _ = try ymui.label(ctx, @src(), info.name, .{ .role = .bold, .color = .strong, .wrap = .none });
     _ = try ymui.label(ctx, @src(), "Skill", .{ .role = .small, .color = .muted, .wrap = .none });
     const desc = std.mem.trim(u8, info.description, " \t\r\n");

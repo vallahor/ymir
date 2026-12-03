@@ -249,10 +249,10 @@ fn draw_usage_popup(
     const failed_note = if (website) null else usage.notice();
     if (failed_note != null) height += small_height + 4 * scale;
     const x = std.math.clamp(chip.x - pad, row.x, @max(row.x + row.width - width, row.x));
-    const id = try ymui.layer_begin(ctx, @src(), .{
-        .layer = CARD_LAYER,
-        .origin = .{ .x = x, .y = chip.y - gap - height },
-        .card = .{
+    const id = try ymui.Overlay.new()
+        .layer(CARD_LAYER)
+        .origin(.{ .x = x, .y = chip.y - gap - height })
+        .card(.{
             .tag = "provider_usage_popover",
             .direction = .column,
             .width = .{ .fixed = width },
@@ -265,9 +265,9 @@ fn draw_usage_popup(
             .overlay_border = true,
             .radius = .card,
             .fill = .surface,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,

@@ -126,7 +126,7 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
         .semantic = .button,
         .accessible_label = options.accessible_label orelse @tagName(icon),
     });
-    try @import("tooltip.zig").request(ctx, id, options.tip, .below);
+    try @import("tooltip.zig").Tooltip.new(id).text(options.tip).side(.below).show(ctx);
     _ = try element.label(ctx, src, icon.glyph(), .{
         .color = resolved.text(),
         .mods = resolved.focus_mark(&ctx.metrics),
@@ -316,7 +316,10 @@ pub fn toggle(
         .semantic = .toggle,
         .accessible_label = text,
     });
-    if (options.hint.len > 0) try @import("tooltip.zig").request(ctx, id, options.hint, .below);
+    if (options.hint.len > 0) try @import("tooltip.zig").Tooltip.new(id)
+        .text(options.hint)
+        .side(.below)
+        .show(ctx);
     if (options.label_placement == .before) try switch_label(ctx, src, text, row);
     const track = element.resolve(ctx, .toggle, .none, .{
         .hover = hit.hovered,

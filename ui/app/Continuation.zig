@@ -190,7 +190,7 @@ pub fn draw(
     });
     if (full_prompt.len > 0) {
         const hit = try ymui.element.interact(ctx, @src(), prompt_id, .{});
-        if (hit.hovered) try ymui.tooltip(ctx, prompt_id, full_prompt, .above);
+        if (hit.hovered) try ymui.Tooltip.new(prompt_id).text(full_prompt).side(.above).show(ctx);
     }
 
     var widths: [ops.len]f32 = undefined;

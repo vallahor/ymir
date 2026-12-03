@@ -775,7 +775,7 @@ fn expect_title_ink(
 fn title_ink_rows(ctx: *ymui.Context) !void {
     _ = try ymui.element.box_begin(ctx, @src(), .{ .width = .grow, .direction = .column });
     defer ctx.close();
-    _ = try ymui.alert(ctx, @src(), .{ .description = "Entry only", .icon = .info });
+    _ = try ymui.Alert.new(.info).description("Entry only").icon(.info).show(ctx, @src());
     _ = try ymui.list_item(ctx, @src(), "Lane title", .{ .icon = .file });
     const sidebar = try ymui.sidebar_begin(ctx, @src(), .{ .height = .fit });
     _ = try ymui.sidebar.sidebar_item(ctx, @src(), sidebar, "Rail title", .{ .icon = .folder });
@@ -789,10 +789,9 @@ fn title_ink_rows(ctx: *ymui.Context) !void {
     });
     _ = try table.data_table_end(ctx);
     var open = true;
-    _ = try ymui.alert_dialog(ctx, @src(), &open, .{
-        .message = "Confirm\nBefore you close the window.",
-        .dialog = .{ .width = 220 },
-    });
+    _ = try ymui.AlertDialog.new("Confirm\nBefore you close the window.")
+        .dialog(ymui.Dialog.new().width(220))
+        .show(ctx, @src(), &open);
 }
 
 test "gui paint: kit title icons share the first line ink middle at both densities" {

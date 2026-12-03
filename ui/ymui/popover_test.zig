@@ -37,23 +37,17 @@ const Screen = struct {
             .height = .{ .fixed = ctx.metrics.line },
         });
         element.box_end(ctx);
-        const options: popover.PopoverOptions = .{
-            .tag = "card",
-            .side = screen.side,
-            .width = if (pixel) 140 else 18,
-            .height = if (pixel) 80 else 5,
-        };
-        screen.result = if (screen.hover)
-            try popover.hover_card_begin(ctx, @src(), anchor, &screen.open, .{
-                .card = options,
-                .open_delay_ms = 100,
-                .close_delay_ms = 50,
-            })
-        else
-            try popover.popover_begin(ctx, @src(), anchor, &screen.open, options);
+        const card = popover.Popover.new()
+            .tag("card")
+            .side(screen.side)
+            .width(if (pixel) 140 else 18)
+            .height(if (pixel) 80 else 5);
+        const delays: popover.Popover.HoverDelays = .{ .open_ms = 100, .close_ms = 50 };
+        const chosen = if (screen.hover) card.hover_card(delays) else card;
+        screen.result = try chosen.begin(ctx, @src(), anchor, &screen.open);
         if (screen.result.closed) |cause| screen.closed = cause;
         if (screen.result.card != null) {
-            defer popover.popover_end(ctx);
+            defer popover.Popover.end(ctx);
             _ = try element.label(ctx, @src(), "Card body", .{});
         }
     }

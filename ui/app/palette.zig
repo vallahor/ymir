@@ -1436,13 +1436,13 @@ pub const Palette = struct {
         const height = @max(0, @min(wanted, if (down) below else above));
         if (width <= 2 * pad or height < 2 * pad + row_height) return null;
         const x = if (chip.center().x < window.width / 2) chip.x else chip.x + chip.width - width;
-        const card = try ymui.layer_begin(ctx, @src(), .{
-            .trap = true,
-            .origin = .{
+        const card = try ymui.Overlay.new()
+            .trap(true)
+            .origin(.{
                 .x = std.math.clamp(x, edge, window.width - width - edge),
                 .y = if (down) chip.y + chip.height + gap else chip.y - gap - height,
-            },
-            .card = .{
+            })
+            .card(.{
                 .tag = "palette",
                 .direction = .column,
                 .width = .{ .fixed = width },
@@ -1453,9 +1453,9 @@ pub const Palette = struct {
                 .overlay_border = true,
                 .radius = .card,
                 .clip_y = true,
-            },
-        });
-        defer ymui.layer_end(ctx);
+            })
+            .begin(ctx, @src());
+        defer ymui.Overlay.end(ctx);
         palette.model_card = card;
         // A new chip box arrives after layout, for example after a model or window size change.
         if (ctx.box_of(card) == null) ctx.refresh(@src());
@@ -1493,13 +1493,13 @@ pub const Palette = struct {
         const height = @max(0, @min(wanted, if (down) below else above));
         if (width <= 2 * pad or height < 2 * pad + row_height) return null;
         const x = if (chip.center().x < window.width / 2) chip.x else chip.x + chip.width - width;
-        const card = try ymui.layer_begin(ctx, @src(), .{
-            .trap = true,
-            .origin = .{
+        const card = try ymui.Overlay.new()
+            .trap(true)
+            .origin(.{
                 .x = std.math.clamp(x, edge, window.width - width - edge),
                 .y = if (down) chip.y + chip.height + gap else chip.y - gap - height,
-            },
-            .card = .{
+            })
+            .card(.{
                 .tag = "palette",
                 .direction = .column,
                 .width = .{ .fixed = width },
@@ -1510,9 +1510,9 @@ pub const Palette = struct {
                 .overlay_border = true,
                 .radius = .card,
                 .clip_y = true,
-            },
-        });
-        defer ymui.layer_end(ctx);
+            })
+            .begin(ctx, @src());
+        defer ymui.Overlay.end(ctx);
         palette.model_card = card;
         palette.access_layer = ctx.layer;
         palette.access_targets = .initFill(.none);
@@ -1869,14 +1869,17 @@ pub const Palette = struct {
         return ctx.metrics.control_height(.medium) / 28;
     }
 
-    pub fn place_command(ctx: *const Context, options: *ymui.layer.LayerOptions) void {
+    pub fn place_command(ctx: *const Context, options: *ymui.Overlay) void {
         const scale = command_scale(ctx);
         const width = @max(0, @min(COMMAND_WIDTH * scale, ctx.metrics.size.width - 24 * scale));
-        options.origin = .{ .x = (ctx.metrics.size.width - width) / 2, .y = COMMAND_TOP * scale };
-        options.card.width = .{ .fixed = width };
-        options.card.padding = .none;
-        options.card.radius = .bubble;
-        options.card.overlay_border = true;
+        options.spec.origin = .{
+            .x = (ctx.metrics.size.width - width) / 2,
+            .y = COMMAND_TOP * scale,
+        };
+        options.spec.card.width = .{ .fixed = width };
+        options.spec.card.padding = .none;
+        options.spec.card.radius = .bubble;
+        options.spec.card.overlay_border = true;
     }
 
     pub fn command_keys(palette: *Palette, app: *const App, ctx: *Context) void {

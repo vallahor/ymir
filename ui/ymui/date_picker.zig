@@ -213,17 +213,17 @@ fn picker(
     const padding = element.box_padding(&ctx.metrics, .sm, .thin);
     const edges: f32 = @floatFromInt(2 * padding);
     const layout = preset_layout(Value, ctx, grid, edges, options.presets);
-    const popup = try popover.popover_begin(ctx, @src(), id, &state.open, .{
-        .key = .{ .number = @backingInt(id) },
-        .tag = options.popup_tag,
-        .side = options.side,
-        .width = layout.size.width + edges,
-        .height = layout.size.height + edges,
-    });
+    const popup = try popover.Popover.new()
+        .key(.{ .number = @backingInt(id) })
+        .tag(options.popup_tag)
+        .side(options.side)
+        .width(layout.size.width + edges)
+        .height(layout.size.height + edges)
+        .begin(ctx, @src(), id, &state.open);
     result.opened = popup.opened;
     result.closed = popup.closed != null;
     if (popup.card != null) {
-        defer popover.popover_end(ctx);
+        defer popover.Popover.end(ctx);
         if (layout.show) _ = try element.box_begin(ctx, @src(), .{
             .direction = if (layout.beside) .row else .column,
             .gap = .sm,

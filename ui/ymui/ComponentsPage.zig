@@ -284,7 +284,7 @@ fn section_overlays_tabs(page: *Page, cx: *Cx) Element {
                 .child(
                 div().flex_row().gap(.sm).items_center()
                     .child(
-                        Popover.new(
+                        Popover.new().width(200).height(72).element(
                             "comp_pop",
                             &page.popover_open,
                             Button.secondary("pop_trig")
@@ -292,7 +292,6 @@ fn section_overlays_tabs(page: *Page, cx: *Cx) Element {
                                 .label("Open Popover")
                                 .size(.md)
                                 .on_click(cx.listener(Page.toggle_popover)),
-                            .{ .width = 200, .height = 72 },
                         ).child(Label.new("Anchored popover content")),
                     )
                     .child(

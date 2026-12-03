@@ -193,16 +193,16 @@ pub fn color_picker(
         10 * ctx.metrics.line
     else
         4 * ctx.metrics.line) else 0;
-    const popup = try popover.popover_begin(ctx, @src(), id, &state.open, .{
-        .key = .{ .number = @backingInt(id) },
-        .tag = options.popup_tag,
-        .side = options.side,
-        .width = 2 * padding + width + extra,
-        .height = 2 * padding + panel + hex_height(ctx, options.size),
-    });
+    const popup = try popover.Popover.new()
+        .key(.{ .number = @backingInt(id) })
+        .tag(options.popup_tag)
+        .side(options.side)
+        .width(2 * padding + width + extra)
+        .height(2 * padding + panel + hex_height(ctx, options.size))
+        .begin(ctx, @src(), id, &state.open);
     var result: Result = .{ .opened = popup.opened, .closed = popup.closed != null };
     if (popup.card == null) return result;
-    defer popover.popover_end(ctx);
+    defer popover.Popover.end(ctx);
     if (popup.opened or !std.meta.eql(state.last_color, value.*)) {
         sync_color(state, value.*);
         state.hsl = .from_rgb(value.*);

@@ -332,12 +332,11 @@ pub const Panel = struct {
 
         try panel.draw_selector_bar(ctx);
         if (panel.error_len > 0) {
-            _ = try ymui.alert(ctx, @src(), .{
-                .tag = "net_error",
-                .tone = .danger,
-                .title = "Net request failed",
-                .description = panel.error_text(),
-            });
+            _ = try ymui.Alert.new(.danger)
+                .tag("net_error")
+                .title("Net request failed")
+                .description(panel.error_text())
+                .show(ctx, @src());
         }
         try panel.draw_run_list(ctx);
         try ymui.divider(ctx, @src(), .{});
@@ -507,12 +506,11 @@ pub const Panel = struct {
         try panel.draw_view_tabs(ctx, detail);
 
         if (detail.error_text.len > 0) {
-            _ = try ymui.alert(ctx, @src(), .{
-                .tag = "net_run_error",
-                .tone = .danger,
-                .title = "Run failure",
-                .description = detail.error_text,
-            });
+            _ = try ymui.Alert.new(.danger)
+                .tag("net_run_error")
+                .title("Run failure")
+                .description(detail.error_text)
+                .show(ctx, @src());
         }
 
         switch (panel.tab) {
@@ -688,13 +686,11 @@ pub const Panel = struct {
             "Replaying seq {d} ({s})",
             .{ snap.seq, mode },
         ) catch "Replaying";
-        const res = try ymui.alert(ctx, @src(), .{
-            .tag = "net_replay_banner",
-            .tone = .warning,
-            .title = title,
-            .action = "Live",
-            .action_tag = "net_replay_live",
-        });
+        const res = try ymui.Alert.new(.warning)
+            .tag("net_replay_banner")
+            .title(title)
+            .action("Live", "net_replay_live")
+            .show(ctx, @src());
         if (res.action) {
             panel.replay_index = null;
             ctx.refresh(@src());
@@ -859,14 +855,12 @@ pub const Panel = struct {
         ymui.row_end(ctx);
 
         if (panel.editor_stale_digest) {
-            const stale_res = try ymui.alert(ctx, @src(), .{
-                .tag = "net_edit_stale",
-                .tone = .warning,
-                .title = "Net changed on server",
-                .description = "Your edits are preserved. Reload to rebase onto latest digest.",
-                .action = "Reload",
-                .action_tag = "net_edit_reload",
-            });
+            const stale_res = try ymui.Alert.new(.warning)
+                .tag("net_edit_stale")
+                .title("Net changed on server")
+                .description("Your edits are preserved. Reload to rebase onto latest digest.")
+                .action("Reload", "net_edit_reload")
+                .show(ctx, @src());
             if (stale_res.action) {
                 try panel.load_editor_from_detail(detail.*);
                 panel.state.clear_refusals();

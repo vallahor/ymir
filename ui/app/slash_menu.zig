@@ -230,7 +230,7 @@ pub const SlashMenu = struct {
         ctx: *Context,
         palette: *const Palette,
         status: *const Status,
-        options: *ymui.layer.LayerOptions,
+        options: *ymui.Overlay,
     ) void {
         const card = ctx.box_of(ctx.find_tag("prompt_card") orelse return) orelse return;
         const owner = ctx.box_of(ctx.caret_owner) orelse return;
@@ -243,14 +243,14 @@ pub const SlashMenu = struct {
         const y = owner.y + caret.y;
         const above = y - 4 * scale - height;
         const right = @max(card.x, card.x + card.width - width);
-        options.origin = .{
+        options.spec.origin = .{
             .x = std.math.clamp(owner.x + caret.x, card.x, right),
             .y = if (above >= 8 * scale) above else y + caret.height + 4 * scale,
         };
-        options.card.width = .{ .fixed = width };
-        options.card.radius = .card;
-        options.card.fill = .surface;
-        options.card.border_color = .focus;
+        options.spec.card.width = .{ .fixed = width };
+        options.spec.card.radius = .card;
+        options.spec.card.fill = .surface;
+        options.spec.card.border_color = .focus;
     }
 
     /// The rows in view: `/` and the command in the code font, the matched characters in the

@@ -1189,7 +1189,7 @@ pub const Composer = struct {
         ymui.row_end(ctx);
         const available = width - ctx.metrics.line - ctx.metrics.gap(.toolbar_pad);
         if (ctx.text_size(.ui, composer.notice()).width > available) {
-            try ymui.tooltip(ctx, text_slot, composer.notice(), .above);
+            try ymui.Tooltip.new(text_slot).text(composer.notice()).side(.above).show(ctx);
         }
         const id = try ctx.make_id(@src(), .none);
         const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
@@ -1211,7 +1211,7 @@ pub const Composer = struct {
             .wrap = .none,
         });
         ymui.box_end(ctx);
-        try ymui.tooltip(ctx, id, "Dismiss notice", .above);
+        try ymui.Tooltip.new(id).text("Dismiss notice").side(.above).show(ctx);
         if (hit.fired()) {
             composer.clear_notice();
             ctx.refresh(@src());

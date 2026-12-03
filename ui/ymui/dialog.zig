@@ -18,12 +18,200 @@ const assert = std.debug.assert;
 pub const CloseCause = enum { escape, outside_press, programmatic, action, cancel };
 
 pub const Result = struct {
-    /// If non-null, build the body and call `dialog_end`.
+    /// If non-null, build the body and call `end`.
     card: ?Id = null,
     closed: ?CloseCause = null,
 };
 
-pub const DialogOptions = struct {
+/// A controlled modal, chained: `Dialog.new().title("Quit?").width(420)`, then
+/// `begin(ctx, @src(), &open)`; if the result has a card, the body, then `end(ctx)` on the same
+/// value. `sheet` makes it span one edge of the frame. Call `begin` even when closed, so a
+/// programmatic close can return the focus to the opener.
+pub const Dialog = struct {
+    options: Options = .{},
+    /// Non-null: a sheet on this edge.
+    side_sheet: ?Sheet = null,
+
+    pub const Sheet = struct {
+        edge: Edge = .right,
+        size: SheetSize = .{ .percent = 0.4 },
+    };
+
+    pub fn new() Dialog {
+        return .{};
+    }
+
+    pub fn key(dialog: Dialog, value: id_file.Key) Dialog {
+        var next = dialog;
+        next.options.key = value;
+        return next;
+    }
+
+    pub fn tag(dialog: Dialog, value: []const u8) Dialog {
+        var next = dialog;
+        next.options.tag = value;
+        return next;
+    }
+
+    pub fn disabled(dialog: Dialog, value: bool) Dialog {
+        var next = dialog;
+        next.options.disabled = value;
+        return next;
+    }
+
+    pub fn tab_index(dialog: Dialog, value: u16) Dialog {
+        var next = dialog;
+        next.options.tab_index = value;
+        return next;
+    }
+
+    pub fn title(dialog: Dialog, value: []const u8) Dialog {
+        var next = dialog;
+        next.options.title = value;
+        return next;
+    }
+
+    pub fn close_on_escape(dialog: Dialog, value: bool) Dialog {
+        var next = dialog;
+        next.options.close_on_escape = value;
+        return next;
+    }
+
+    pub fn close_on_outside_press(dialog: Dialog, value: bool) Dialog {
+        var next = dialog;
+        next.options.close_on_outside_press = value;
+        return next;
+    }
+
+    /// Null: 360 pixels at scale 1, or 36 cells. The width is capped to the frame.
+    pub fn width(dialog: Dialog, value: ?f32) Dialog {
+        var next = dialog;
+        next.options.width = value;
+        return next;
+    }
+
+    pub fn padding(dialog: Dialog, value: metrics.Space) Dialog {
+        var next = dialog;
+        next.options.padding = value;
+        return next;
+    }
+
+    /// The element that gets the focus back on close. Null: the focus when it opens.
+    pub fn opener(dialog: Dialog, value: ?Id) Dialog {
+        var next = dialog;
+        next.options.opener = value;
+        return next;
+    }
+
+    /// Null focuses the dialog itself until the first Tab or press.
+    pub fn initial_focus(dialog: Dialog, value: ?Id) Dialog {
+        var next = dialog;
+        next.options.initial_focus = value;
+        return next;
+    }
+
+    /// Span one edge of the frame instead of a centred card.
+    pub fn sheet(dialog: Dialog, value: Sheet) Dialog {
+        var next = dialog;
+        next.side_sheet = value;
+        return next;
+    }
+
+    pub fn begin(dialog: Dialog, ctx: *Context, src: SourceLocation, open: *bool) Error!Result {
+        const id = try ctx.make_id(src, dialog.options.key);
+        const state = try ctx.state(ModalState, id, 0, .{});
+        return modal_begin(ctx, src, id, open, state, dialog.options, dialog.side_sheet);
+    }
+
+    pub fn end(dialog: Dialog, ctx: *Context) void {
+        if (dialog.side_sheet != null) ctx.close();
+        layer.Overlay.end(ctx);
+    }
+};
+
+/// A confirmation prompt, chained: `AlertDialog.new("This cannot be undone.").action("Discard")
+/// .destructive()`, then `show(ctx, @src(), &open)` reports accept, cancel or dismissal.
+pub const AlertDialog = struct {
+    frame: Dialog = Dialog.new().close_on_outside_press(false),
+    message: []const u8 = "",
+    mark: command.Icon = .circle_alert,
+    action_label: []const u8 = "Confirm",
+    cancel_label: []const u8 = "Cancel",
+    action_tag: []const u8 = "",
+    cancel_tag: []const u8 = "",
+    is_destructive: bool = false,
+    /// Remove Cancel and keep Escape and outside presses from dismissing the alert.
+    locked: bool = false,
+
+    pub fn new(message: []const u8) AlertDialog {
+        return .{ .message = message };
+    }
+
+    /// The modal around the prompt: its tag, title and dismissals.
+    pub fn dialog(alert: AlertDialog, value: Dialog) AlertDialog {
+        var next = alert;
+        next.frame = value;
+        return next;
+    }
+
+    pub fn icon(alert: AlertDialog, value: command.Icon) AlertDialog {
+        var next = alert;
+        next.mark = value;
+        return next;
+    }
+
+    pub fn action(alert: AlertDialog, label: []const u8, button_tag: []const u8) AlertDialog {
+        var next = alert;
+        next.action_label = label;
+        next.action_tag = button_tag;
+        return next;
+    }
+
+    pub fn cancel(alert: AlertDialog, label: []const u8, button_tag: []const u8) AlertDialog {
+        var next = alert;
+        next.cancel_label = label;
+        next.cancel_tag = button_tag;
+        return next;
+    }
+
+    pub fn destructive(alert: AlertDialog, value: bool) AlertDialog {
+        var next = alert;
+        next.is_destructive = value;
+        return next;
+    }
+
+    pub fn prevent_close(alert: AlertDialog, value: bool) AlertDialog {
+        var next = alert;
+        next.locked = value;
+        return next;
+    }
+
+    /// Draw the prompt and report its accept, cancel, or dismissal cause.
+    pub fn show(
+        alert: AlertDialog,
+        ctx: *Context,
+        src: SourceLocation,
+        open: *bool,
+    ) Error!?CloseCause {
+        var options = alert.frame.options;
+        if (alert.locked) {
+            options.close_on_escape = false;
+            options.close_on_outside_press = false;
+        }
+        const id = try ctx.make_id(src, options.key);
+        const state = try ctx.state(ModalState, id, 0, .{});
+        const result = try modal_begin(ctx, src, id, open, state, options, null);
+        const card = result.card orelse return result.closed;
+        const choice = try alert_body(ctx, card, alert);
+        if (choice != null) {
+            open.* = false;
+            restore(ctx, state, src);
+        }
+        return choice;
+    }
+};
+
+const Options = struct {
     key: id_file.Key = .none,
     tag: []const u8 = "",
     disabled: bool = false,
@@ -42,24 +230,6 @@ pub const DialogOptions = struct {
 
 pub const Edge = enum { left, right, top, bottom };
 pub const SheetSize = union(enum) { percent: f32, fixed: f32 };
-pub const SheetOptions = struct {
-    dialog: DialogOptions = .{},
-    edge: Edge = .right,
-    size: SheetSize = .{ .percent = 0.4 },
-};
-
-pub const AlertDialogOptions = struct {
-    dialog: DialogOptions = .{ .close_on_outside_press = false },
-    message: []const u8 = "",
-    icon: command.Icon = .circle_alert,
-    action: []const u8 = "Confirm",
-    cancel: []const u8 = "Cancel",
-    action_tag: []const u8 = "",
-    cancel_tag: []const u8 = "",
-    destructive: bool = false,
-    /// Remove Cancel and keep Escape and outside presses from dismissing the alert.
-    prevent_close: bool = false,
-};
 
 const ModalState = struct {
     opener: Id = .none,
@@ -75,68 +245,15 @@ const ModalOrder = struct {
     top: Id = .none,
 };
 
-/// Call even when closed, so a programmatic close can return the focus to the opener.
-pub fn dialog_begin(
-    ctx: *Context,
-    src: SourceLocation,
-    open: *bool,
-    options: DialogOptions,
-) Error!Result {
-    const id = try ctx.make_id(src, options.key);
-    const state = try ctx.state(ModalState, id, 0, .{});
-    return modal_begin(ctx, src, id, open, state, options, null);
-}
-
-/// The sheet spans one edge of the frame. If `card` is non-null, call `sheet_end`.
-pub fn sheet_begin(
-    ctx: *Context,
-    src: SourceLocation,
-    open: *bool,
-    options: SheetOptions,
-) Error!Result {
-    const id = try ctx.make_id(src, options.dialog.key);
-    const state = try ctx.state(ModalState, id, 0, .{});
-    return modal_begin(ctx, src, id, open, state, options.dialog, options);
-}
-
-pub fn sheet_end(ctx: *Context) void {
-    ctx.close();
-    layer.layer_end(ctx);
-}
-
-/// Draw a confirmation prompt and report its accept, cancel, or dismissal cause.
-pub fn alert_dialog(
-    ctx: *Context,
-    src: SourceLocation,
-    open: *bool,
-    options: AlertDialogOptions,
-) Error!?CloseCause {
-    var dialog = options.dialog;
-    if (options.prevent_close) {
-        dialog.close_on_escape = false;
-        dialog.close_on_outside_press = false;
-    }
-    const id = try ctx.make_id(src, dialog.key);
-    const state = try ctx.state(ModalState, id, 0, .{});
-    const result = try modal_begin(ctx, src, id, open, state, dialog, null);
-    const card = result.card orelse return result.closed;
-    const choice = try alert_body(ctx, card, options);
-    if (choice != null) {
-        open.* = false;
-        restore(ctx, state, src);
-    }
-    return choice;
-}
-
-fn alert_body(ctx: *Context, card: Id, options: AlertDialogOptions) Error!?CloseCause {
-    defer dialog_end(ctx);
+fn alert_body(ctx: *Context, card: Id, options: AlertDialog) Error!?CloseCause {
+    defer layer.Overlay.end(ctx);
     _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
     {
         defer element.box_end(ctx);
-        const icon = if (options.icon != .none)
-            try element.label(ctx, @src(), options.icon.glyph(), .{
-                .icon = options.icon,
-                .color = if (options.destructive) .danger else .accent,
+        const icon = if (options.mark != .none)
+            try element.label(ctx, @src(), options.mark.glyph(), .{
+                .icon = options.mark,
+                .color = if (options.is_destructive) .danger else .accent,
             })
         else
             null;
@@ -147,14 +264,13 @@ fn alert_body(ctx: *Context, card: Id, options: AlertDialogOptions) Error!?Close
     }
     _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .align_x = .end, .gap = .sm });
     defer element.box_end(ctx);
-    if (!options.prevent_close and options.cancel.len != 0) {
-        if (try buttons.button(ctx, @src(), options.cancel, .{ .tag = options.cancel_tag })) {
-            return .cancel;
-        }
+    if (!options.locked and options.cancel_label.len != 0) {
+        const cancel_options: buttons.ButtonOptions = .{ .tag = options.cancel_tag };
+        if (try buttons.button(ctx, @src(), options.cancel_label, cancel_options)) return .cancel;
     }
-    if (try buttons.button(ctx, @src(), options.action, .{
+    if (try buttons.button(ctx, @src(), options.action_label, .{
         .tag = options.action_tag,
-        .variant = if (options.destructive) .danger else .primary,
+        .variant = if (options.is_destructive) .danger else .primary,
     })) return .action;
     if (ctx.focus == card) {
         const events = ctx.frame_events();
@@ -176,8 +292,8 @@ fn modal_begin(
     id: Id,
     open: *bool,
     state: *ModalState,
-    options: DialogOptions,
-    sheet: ?SheetOptions,
+    options: Options,
+    sheet: ?Dialog.Sheet,
 ) Error!Result {
     if (!open.* or options.disabled) {
         if (!state.was_open) return .{};
@@ -229,15 +345,15 @@ fn modal_begin(
         .clip_x = true,
         .clip_y = true,
     };
-    const outer = try layer.layer_begin(ctx, src, .{
-        .layer = priority,
-        .placement = .center,
-        .backdrop = true,
-        .trap = true,
-        .shadow = sheet == null,
-        .card = if (sheet) |spec| sheet_holder(frame, spec.edge, id) else card_options,
-    });
-    errdefer layer.layer_end(ctx);
+    const outer = try layer.Overlay.new()
+        .layer(priority)
+        .placement(.center)
+        .backdrop()
+        .trap(true)
+        .shadow(sheet == null)
+        .card(if (sheet) |spec| sheet_holder(frame, spec.edge, id) else card_options)
+        .begin(ctx, src);
+    errdefer layer.Overlay.end(ctx);
     const card = if (sheet) |spec| inner: {
         const across = spec.edge == .left or spec.edge == .right;
         const extent = if (across) frame.width else frame.height;
@@ -284,10 +400,6 @@ fn sheet_depth(size: SheetSize, extent: f32) f32 {
     }
 }
 
-pub fn dialog_end(ctx: *Context) void {
-    layer.layer_end(ctx);
-}
-
 fn restore(ctx: *Context, state: *ModalState, src: SourceLocation) void {
     assert(state.was_open);
     if (ctx.tabs.restore == state.card) ctx.tabs.restore = .none;
@@ -300,7 +412,7 @@ fn dismiss(
     ctx: *Context,
     src: SourceLocation,
     state: *const ModalState,
-    options: DialogOptions,
+    options: Options,
 ) ?CloseCause {
     const box = ctx.box_of(state.card);
     const events = ctx.frame_events();

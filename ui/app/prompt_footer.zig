@@ -269,7 +269,7 @@ fn control(
     // fit_text returns the original slice when it fits. Byte length alone is ambiguous
     // when a three-byte ellipsis replaces the last one or two characters.
     const clipped = chip and visible.ptr != label.ptr;
-    try ymui.tooltip(ctx, id, if (clipped) label else tip, .above);
+    try ymui.Tooltip.new(id).text(if (clipped) label else tip).side(.above).show(ctx);
     _ = try ymui.label(ctx, @src(), if (icon == .none) visible else icon.glyph(), .{
         .icon = icon,
         .role = if (icon == .none) .small else .ui,

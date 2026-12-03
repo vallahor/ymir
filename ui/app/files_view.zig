@@ -299,7 +299,7 @@ fn icon_button(
         .wrap = .none,
     });
     ymui.element.box_end(ctx);
-    try ymui.tooltip(ctx, id, tip, .below);
+    try ymui.Tooltip.new(id).text(tip).side(.below).show(ctx);
     return hit.fired();
 }
 
@@ -522,10 +522,10 @@ pub fn draw_finder(files: *Files, ctx: *ymui.Context) Error!void {
         ctx.handle(event, @src());
         return files.close_finder(ctx);
     }
-    files.finder_id = try ymui.layer_begin(ctx, @src(), .{
-        .placement = .center,
-        .trap = true,
-        .card = .{
+    files.finder_id = try ymui.Overlay.new()
+        .placement(.center)
+        .trap(true)
+        .card(.{
             .tag = "files_finder",
             .direction = .column,
             .width = .{ .fixed = @min(ctx.metrics.size.width * 0.9, ctx.metrics.line * 26) },
@@ -534,9 +534,9 @@ pub fn draw_finder(files: *Files, ctx: *ymui.Context) Error!void {
             .fill = .surface,
             .border = .thin,
             .radius = .round,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     _ = try ymui.label(ctx, @src(), "Files", .{ .color = .strong });
     const typed = try files.finder.input(ctx, "files_find", "Find project files", true);
     try files.draw_matches(ctx, files.finder.text(), typed.submitted, true, .{
@@ -647,18 +647,18 @@ fn moved(drag: Drag, ctx: *const ymui.Context, point: ymui.event.Point) bool {
 }
 
 fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
-    files.menu_id = try ymui.layer_begin(ctx, @src(), .{
-        .placement = .below,
-        .trap = true,
-        .card = .{
+    files.menu_id = try ymui.Overlay.new()
+        .placement(.below)
+        .trap(true)
+        .card(.{
             .direction = .column,
             .padding = .sm,
             .fill = .surface,
             .border = .thin,
             .radius = .round,
-        },
-    });
-    defer ymui.layer_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
     const copy = try ymui.list_item(ctx, @src(), "Copy relative path", .{ .tag = "file_copy" });
     const reveal = if (@import("builtin").os.tag == .macos)
         try ymui.list_item(ctx, @src(), "Reveal in Finder", .{ .tag = "file_reveal" })

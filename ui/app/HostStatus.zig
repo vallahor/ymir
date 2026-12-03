@@ -100,7 +100,10 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
         _ = try ymui.label(ctx, @src(), detail, .{ .wrap = .none, .color = .muted });
     }
     ymui.column_end(ctx);
-    try ymui.tooltip(ctx, text_slot, if (detail.len > 0) detail else heading, .above);
+    try ymui.Tooltip.new(text_slot)
+        .text(if (detail.len > 0) detail else heading)
+        .side(.above)
+        .show(ctx);
     switch (status.state) {
         .failed, .retrying => if (try ymui.button(ctx, @src(), "Retry", .{
             .tag = "host_retry",
