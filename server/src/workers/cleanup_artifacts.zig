@@ -29,6 +29,8 @@ const PATH_BYTES_MAX = retained.PATH_BYTES_MAX;
 const CHUNK_BYTES = 8 * 1024;
 
 pub const Error = error{Canceled};
+/// The folder has no `.git` of its own: git would walk up and report the repository above it.
+pub const WorkError = Error || error{NotWorktree};
 
 /// One look at a tree. `tree` and `main` live for the call only.
 const Scan = struct {
@@ -63,8 +65,11 @@ const Scan = struct {
 /// under an ignored path that is not a build output and not an exact copy of the main
 /// checkout's file at the same path. Null: git status failed. The text is in `out`;
 /// `memory` is git's scratch.
-pub fn tree_work(io: Io, memory: []u8, tree: []const u8, out: []u8) Error!?[]const u8 {
+pub fn tree_work(io: Io, memory: []u8, tree: []const u8, out: []u8) WorkError!?[]const u8 {
     std.debug.assert(out.len >= HELD_BYTES_MAX);
+    var git_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
+    const dot_git = std.mem.print(&git_buffer, "{s}/.git", .{tree}) catch return null;
+    if (!try has_git(io, Io.Dir.cwd(), dot_git)) return error.NotWorktree;
     var main_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const main = try main_checkout(io, memory, tree, &main_buffer);
     const result = retained.git(io, memory, tree, &.{
@@ -267,6 +272,94 @@ fn same_copy(io: Io, scan: *Scan, file: []const u8, rel: []const u8, size: u64) 
     return true;
 }
 
+/// `dot_git` (in `dir`) is a `.git` folder or the `.git` file of a linked worktree. A link
+/// does not count: git would follow it to another repository.
+fn has_git(io: Io, dir: Io.Dir, dot_git: []const u8) Error!bool {
+    const options: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
+    const stat = dir.statFile(io, dot_git, options) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    return stat.kind == .directory or stat.kind == .file;
+}
+
+/// Opens the tree folder itself, never a link in its place. Each later look and deletion is
+/// relative to this handle, so a link swapped in after the checks is not followed. Null: the
+/// path is a link, is missing or is not a folder.
+fn open_tree(io: Io, tree: []const u8) Error!?Io.Dir {
+    const options: Io.Dir.OpenOptions = .{ .follow_symlinks = false };
+    return Io.Dir.cwd().openDir(io, tree, options) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+}
+
+/// The status of `name` in `dir` itself, not of a link's target. Null: it cannot be read.
+fn lstat_at(io: Io, dir: Io.Dir, name: []const u8) Error!?Io.File.Stat {
+    return dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+}
+
+/// What shows a change of a tree's git status: its index and its HEAD (modification time and
+/// size) and the merge state of its branch. A change of untracked or ignored files alone does
+/// not change the stamp: a kick of the cleaner reads git again.
+pub const Stamp = struct {
+    index_mtime: i96 = 0,
+    index_size: u64 = 0,
+    head_mtime: i96 = 0,
+    head_size: u64 = 0,
+    merged: bool = false,
+};
+
+/// The stamp of `tree` (`merged` false: the caller sets it). Null: the tree has no `.git` of
+/// its own, or its `.git` file names no git folder.
+pub fn stamp_of(io: Io, tree: []const u8) Error!?Stamp {
+    var dot_git_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
+    const dot_git = std.mem.print(&dot_git_buffer, "{s}/.git", .{tree}) catch return null;
+    const stat = try lstat(io, dot_git) orelse return null;
+    var git_dir_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
+    const git_dir = switch (stat.kind) {
+        .directory => dot_git,
+        .file => try linked_git_dir(io, tree, dot_git, &git_dir_buffer) orelse return null,
+        else => return null,
+    };
+    var path_buffer: [3 * PATH_BYTES_MAX]u8 = undefined;
+    var stamp: Stamp = .{};
+    const index = std.mem.print(&path_buffer, "{s}/index", .{git_dir}) catch return null;
+    if (try lstat(io, index)) |index_stat| {
+        stamp.index_mtime = index_stat.mtime.nanoseconds;
+        stamp.index_size = index_stat.size;
+    }
+    const head = std.mem.print(&path_buffer, "{s}/HEAD", .{git_dir}) catch return null;
+    if (try lstat(io, head)) |head_stat| {
+        stamp.head_mtime = head_stat.mtime.nanoseconds;
+        stamp.head_size = head_stat.size;
+    }
+    return stamp;
+}
+
+/// The git folder that a linked worktree's `.git` file names (`gitdir: <path>`, relative to
+/// the tree when not absolute). Null: the file has another form.
+fn linked_git_dir(io: Io, tree: []const u8, dot_git: []const u8, buffer: []u8) Error!?[]const u8 {
+    var file_buffer: [PATH_BYTES_MAX + 16]u8 = undefined;
+    const text = Io.Dir.cwd().readFile(io, dot_git, &file_buffer) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    if (text.len == file_buffer.len) return null;
+    const named = std.mem.cutPrefix(u8, text, "gitdir: ") orelse return null;
+    const git_dir = std.mem.trimEnd(u8, named, "\r\n");
+    if (git_dir.len == 0) return null;
+    if (std.fs.path.isAbsolute(git_dir)) {
+        if (git_dir.len > buffer.len) return null;
+        @memcpy(buffer[0..git_dir.len], git_dir);
+        return buffer[0..git_dir.len];
+    }
+    return std.mem.print(buffer, "{s}/{s}", .{ tree, git_dir }) catch null;
+}
+
 /// The status of the path itself, not of a link's target. Null: it cannot be read.
 fn lstat(io: Io, path: []const u8) Error!?Io.File.Stat {
     return Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -360,16 +453,13 @@ pub const REGENERABLE = [_]Regenerable{
     .{ .marker = "CMakeLists.txt", .dirs = &.{"build"} },
 };
 
-/// The folder `name` at the root of `tree` is regenerable: its marker file is a regular file
-/// at the tree root.
-pub fn regenerable(io: Io, tree: []const u8, name: []const u8) Error!bool {
+/// The folder `name` at the root of the open tree is regenerable: its marker file is a regular
+/// file at the tree root.
+pub fn regenerable(io: Io, tree_dir: Io.Dir, name: []const u8) Error!bool {
     for (REGENERABLE) |entry| {
         for (entry.dirs) |dir| {
             if (!eql(u8, dir, name)) continue;
-            var path_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
-            const marker = std.mem.print(&path_buffer, "{s}/{s}", .{ tree, entry.marker }) catch
-                continue;
-            const stat = try lstat(io, marker) orelse continue;
+            const stat = try lstat_at(io, tree_dir, entry.marker) orelse continue;
             if (stat.kind == .file) return true;
         }
     }
@@ -379,8 +469,12 @@ pub fn regenerable(io: Io, tree: []const u8, name: []const u8) Error!bool {
 /// Deletes the regenerable folders at the root of `tree` that git ignores whole (a folder
 /// with tracked or untracked files in it is not one entry, so it stays). A folder that
 /// cannot be deleted stays, and the check that follows holds the tree with its paths.
-/// Runs on a pool thread: a deletion can take minutes. Null: git status failed.
+/// Runs on a pool thread: a deletion can take minutes. Null: git status failed, or the tree is
+/// a link or has no `.git` of its own. The deletions go through one handle of the tree.
 pub fn delete_regenerable(io: Io, memory: []u8, tree: []const u8) Error!?u32 {
+    var tree_dir = try open_tree(io, tree) orelse return null;
+    defer tree_dir.close(io);
+    if (!try has_git(io, tree_dir, ".git")) return null;
     const result = retained.git(io, memory, tree, &.{
         "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching",
     }) catch |err| switch (err) {
@@ -398,13 +492,12 @@ pub fn delete_regenerable(io: Io, memory: []u8, tree: []const u8) Error!?u32 {
         const folder = std.mem.cutPrefix(u8, entry, "!! ") orelse continue;
         const name = std.mem.cutSuffix(u8, folder, "/") orelse continue;
         if (name.len == 0 or std.mem.findScalar(u8, name, '/') != null) continue;
-        if (!try regenerable(io, tree, name)) continue;
-        var path_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
-        const path = std.mem.print(&path_buffer, "{s}/{s}", .{ tree, name }) catch continue;
-        // A link is not followed: only a real folder of the tree goes.
-        const stat = try lstat(io, path) orelse continue;
+        if (!try regenerable(io, tree_dir, name)) continue;
+        // A link is not followed: only a real folder of the tree goes. A link swapped in after
+        // this look is unlinked, not followed (`deleteTree` deletes a file name first).
+        const stat = try lstat_at(io, tree_dir, name) orelse continue;
         if (stat.kind != .directory) continue;
-        Io.Dir.cwd().deleteTree(io, path) catch |err| switch (err) {
+        tree_dir.deleteTree(io, name) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => continue,
         };
@@ -425,6 +518,8 @@ pub const TrimRefusal = enum {
     outside,
     /// The tree or one of its build folders is a link.
     link,
+    /// The tree has no `.git` of its own: git would report the repository above it.
+    not_worktree,
 };
 
 pub const Trim = union(enum) {
@@ -436,8 +531,10 @@ pub const Trim = union(enum) {
 /// Deletes the build folders of an ended run's tree `<worktrees>/<run>`, merged or not: each
 /// name of BUILD_FOLDERS whose marker is at the tree root (`regenerable`) and that git ignores
 /// whole, so no tracked, changed or untracked file is in it. Policy first: a running run, a
-/// tree that is not one folder of `worktrees` and a link (the tree or a build folder) refuse,
-/// and nothing is deleted. Runs on a pool thread: a deletion can take minutes.
+/// tree that is not one folder of `worktrees`, a link (the tree or a build folder) and a tree
+/// with no `.git` of its own refuse, and nothing is deleted. The looks and the deletions go
+/// through one handle of the tree, opened without following a link. Runs on a pool thread: a
+/// deletion can take minutes.
 pub fn trim_build_folders(
     io: Io,
     memory: []u8,
@@ -450,8 +547,12 @@ pub fn trim_build_folders(
     const tree_stat = try lstat(io, tree) orelse return .{ .refused = .outside };
     if (tree_stat.kind == .sym_link) return .{ .refused = .link };
     if (tree_stat.kind != .directory) return .{ .refused = .outside };
-    // A link above the tree (in `worktrees` itself) is the host's own layout; the tree must
-    // still resolve to the folder of its own name in it.
+    // From here every look and deletion goes through this handle: a link swapped in at the
+    // tree path after the look above is not followed.
+    var tree_dir = try open_tree(io, tree) orelse return .{ .refused = .link };
+    defer tree_dir.close(io);
+    // A link above the tree (in `worktrees` itself) is the host's own layout; the open tree
+    // must still be the folder of its own name in it.
     var trees_buffer: [PATH_BYTES_MAX]u8 = undefined;
     var tree_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const trees_size = Io.Dir.cwd().realPathFile(io, worktrees, &trees_buffer) catch |err|
@@ -459,7 +560,7 @@ pub fn trim_build_folders(
             error.Canceled => return error.Canceled,
             else => return .{ .refused = .outside },
         };
-    const tree_size = Io.Dir.cwd().realPathFile(io, tree, &tree_buffer) catch |err| switch (err) {
+    const tree_size = tree_dir.realPath(io, &tree_buffer) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return .{ .refused = .outside },
     };
@@ -467,12 +568,10 @@ pub fn trim_build_folders(
         return .{ .refused = .outside };
     if (!eql(u8, std.fs.path.basename(tree_buffer[0..tree_size]), std.fs.path.basename(tree)))
         return .{ .refused = .outside };
+    if (!try has_git(io, tree_dir, ".git")) return .{ .refused = .not_worktree };
     // Every link refuses before anything goes.
-    var path_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
     for (BUILD_FOLDERS) |name| {
-        const path = std.mem.print(&path_buffer, "{s}/{s}", .{ tree, name }) catch
-            return .{ .refused = .outside };
-        const stat = try lstat(io, path) orelse continue;
+        const stat = try lstat_at(io, tree_dir, name) orelse continue;
         if (stat.kind == .sym_link) return .{ .refused = .link };
     }
     const result = retained.git(io, memory, tree, &.{
@@ -492,12 +591,12 @@ pub fn trim_build_folders(
         const folder = std.mem.cutPrefix(u8, entry, "!! ") orelse continue;
         const name = std.mem.cutSuffix(u8, folder, "/") orelse continue;
         if (!is_build_folder(name)) continue;
-        if (!try regenerable(io, tree, name)) continue;
-        const path = std.mem.print(&path_buffer, "{s}/{s}", .{ tree, name }) catch continue;
-        // The last look before the deletion: only a real folder of the tree goes.
-        const stat = try lstat(io, path) orelse continue;
+        if (!try regenerable(io, tree_dir, name)) continue;
+        // The last look before the deletion: only a real folder of the tree goes. A link
+        // swapped in after it is unlinked, not followed (`deleteTree` deletes a file name first).
+        const stat = try lstat_at(io, tree_dir, name) orelse continue;
         if (stat.kind != .directory) continue;
-        Io.Dir.cwd().deleteTree(io, path) catch |err| switch (err) {
+        tree_dir.deleteTree(io, name) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => continue,
         };
@@ -738,6 +837,47 @@ test "cleanup artifacts: the trim refuses a link that points outside" {
     try testing.expect(fixture.has(fixture.tree, ".zig-cache"));
     try testing.expect(fixture.has(fixture.tree, "zig-out/bin/file"));
     try testing.expect(fixture.has(fixture.tree, "zig-pkg/p/file"));
+}
+
+// no reference test: git grep -n -E "symlink" a0301b53d -- src/worker_host finds only
+// src/worker_host/cleanup.odin:95 (lstat before an absence check); the reference deletes no
+// build folders. The link stands in for one swapped in after the check.
+test "cleanup artifacts: a link in the place of a tree is not followed by the deletion" {
+    const io = testing.io;
+    var fixture: TrimFixture = .{ .tmp = undefined, .root = "", .worktrees = "", .memory = &.{} };
+    try fixture.init();
+    defer fixture.deinit();
+    var link_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const link = try std.mem.print(&link_buffer, "{s}/yw_link", .{fixture.root});
+    try Io.Dir.cwd().symLink(io, fixture.tree, link, .{ .is_directory = true });
+    try testing.expectEqual(null, try delete_regenerable(io, fixture.memory, link));
+    for (BUILD_FOLDERS) |folder| try testing.expect(fixture.has(fixture.tree, folder));
+}
+
+// no reference test: git grep -n -E "status --ignored" a0301b53d -- src finds
+// src/worker_host/cleanup_artifacts.odin:51, which runs git in the folder without a `.git` check.
+// Lesson 159: the check is better behavior, and it stays.
+test "cleanup artifacts: a folder without .git is not a worktree; git does not read the parent" {
+    const io = testing.io;
+    var fixture: TrimFixture = .{ .tmp = undefined, .root = "", .worktrees = "", .memory = &.{} };
+    try fixture.init();
+    defer fixture.deinit();
+    // A folder in the worktrees folder with a marker and a build folder, but no `.git`.
+    var plain_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const plain = try std.mem.print(&plain_buffer, "{s}/yw_plain", .{fixture.worktrees});
+    var plain_dir = try Io.Dir.cwd().createDirPathOpen(io, plain, .{});
+    defer plain_dir.close(io);
+    try plain_dir.writeFile(io, .{ .sub_path = "build.zig", .data = "// build\n" });
+    try plain_dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "work" });
+    try plain_dir.createDirPath(io, ".zig-cache/h");
+    var out: [HELD_BYTES_MAX]u8 = undefined;
+    try testing.expectError(error.NotWorktree, tree_work(io, fixture.memory, plain, &out));
+    try testing.expectEqual(null, try delete_regenerable(io, fixture.memory, plain));
+    try testing.expectEqual(
+        Trim{ .refused = .not_worktree },
+        try trim_build_folders(io, fixture.memory, fixture.worktrees, plain, true),
+    );
+    try testing.expect(fixture.has(plain, ".zig-cache/h"));
 }
 
 /// The smallest header each format check accepts (the rest of a real object is not read).

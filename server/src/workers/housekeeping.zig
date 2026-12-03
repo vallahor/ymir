@@ -259,6 +259,9 @@ fn dirty_of(arena: Allocator, io: Io, tree: []const u8) Allocator.Error!Dirty {
         "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal",
         "--ignored=matching",
     })) orelse return .unknown;
+    const options: Io.Dir.OpenOptions = .{ .follow_symlinks = false };
+    var tree_dir = Io.Dir.cwd().openDir(io, tree, options) catch return .unknown;
+    defer tree_dir.close(io);
     var items = std.mem.tokenizeScalar(u8, status, 0);
     var ignored: Dirty = .clean;
     while (items.next()) |item| {
@@ -267,7 +270,7 @@ fn dirty_of(arena: Allocator, io: Io, tree: []const u8) Allocator.Error!Dirty {
         ignored = .ignored;
         // A path in a regenerable folder at the root whose marker file is there too.
         const slash = std.mem.findScalar(u8, path, '/') orelse continue;
-        const build = artifacts.regenerable(io, tree, path[0..slash]) catch |err| switch (err) {
+        const build = artifacts.regenerable(io, tree_dir, path[0..slash]) catch |err| switch (err) {
             error.Canceled => return .unknown,
         };
         if (build) ignored = .build;
