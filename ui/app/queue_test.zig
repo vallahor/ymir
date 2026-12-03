@@ -557,6 +557,38 @@ test "queue controls: Alt Up edits the newest item, and remove affects one id" {
     try s.requests(&.{});
 }
 
+// reference: testdata/headless/queue_timeline.txt:18-57 and src/gui/app_queue.odin:360-365: the
+// box offset moves only when a row comes, so after ⌥↑ and Cancel the first row's Send now
+// still shows and steers the first message.
+test "queue controls: Send now after an Alt Up edit and Cancel steers the first row" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const first = "First queued: please refactor the parser so that every token keeps its byte " ++
+        "offsets, and make sure that the error messages quote the line they were found on, " ++
+        "because right now they only give the column.\nSecond line of the first message.\n" ++
+        "Third line of the first message.";
+    try s.enqueue(first);
+    try s.enqueue("Second queued message");
+    try s.enqueue("Third queued message\nwith two lines");
+    try s.enqueue("Fourth queued message, the last one");
+    try s.click("queue_group");
+    try s.click("queue_group");
+    try s.key(.up, .{ .alt = true });
+    try t.expectEqualStrings("Fourth queued message, the last one", s.app.composer.text());
+    try s.click("queue_cancel_edit");
+    try t.expectEqual(.none, std.meta.activeTag(s.app.composer.editing));
+    try s.reply(0, ACCEPTED);
+    try s.click("queue_send");
+    const q = s.app.local_queue().?;
+    try t.expectEqual(3, q.count);
+    try t.expectEqualStrings("Second queued message", q.text(0));
+    const call: []const []const u8 = &.{
+        "turn/start", "\"mode\":\"steer\"", "Third line of the first message.",
+    };
+    try s.requests(&.{call});
+}
+
 test "queue controls: send now retains a refused row and steers only after acceptance" {
     var s: Screen = undefined;
     try s.init();

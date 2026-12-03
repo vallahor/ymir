@@ -98,6 +98,8 @@ pub const Queue = struct {
     box_scroll_rem: f32 = 0,
     box_seen: u32 = 0,
     box_edit: Key = .none,
+    /// The box offset when the edit began: the end of the edit puts it back.
+    box_edit_scroll: f32 = 0,
     /// Snapshot of steer texts being pulled back (reference app_queue.odin:106).
     pull_spans: [ROWS_MAX]Span = undefined,
     pull_images: [ROWS_MAX]u8 = @splat(0),
@@ -256,6 +258,7 @@ pub const Queue = struct {
         q.box_scroll_rem = 0;
         q.box_seen = 0;
         q.box_edit = .none;
+        q.box_edit_scroll = 0;
         q.folded = @splat(false);
         q.bubble_scroll = @splat(0);
         q.bubble_scroll_rem = @splat(0);
@@ -840,9 +843,15 @@ pub const Queue = struct {
             if (q.count > q.box_seen) q.box_scroll = max_scroll;
             q.box_seen = q.count;
         }
+        // The edited row scrolls into view only while it is edited. The reference moves the
+        // offset only when a row comes (src/gui/app_queue.odin:360-365), so the end of the
+        // edit puts back the offset of before: the first row's Send now shows again.
         if (editing != q.box_edit) {
+            if (q.box_edit == .none) q.box_edit_scroll = q.box_scroll;
             q.box_edit = editing;
-            if (editing != .none) {
+            if (editing == .none) {
+                q.box_scroll = q.box_edit_scroll;
+            } else {
                 if (q.find(editing)) |idx| {
                     var top: f32 = 8 * scale;
                     for (0..idx) |k| top += q.pixel_row_height(k, line_h, scale);
