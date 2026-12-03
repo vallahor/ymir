@@ -1346,7 +1346,7 @@ pub fn panel_strip(
     if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "tab_close")) {
         action = .close;
     }
-    try Gap.put_w(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
+    try Gap.put_w(ctx, @src(), tab_tail(ctx, sizes));
     ymui.row_end(ctx);
     if (opened) |name| {
         // reference: src/gui/app_panel.odin:98 and app_surfaces.odin:132-135,163: the File
@@ -1377,7 +1377,7 @@ pub fn panel_strip(
             view.file_shown = false;
             ctx.refresh(@src());
         }
-        try Gap.put_w(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
+        try Gap.put_w(ctx, @src(), tab_tail(ctx, sizes));
         ymui.row_end(ctx);
         if (!file_on and !closed) if (ctx.target_of(file_tab)) |target| {
             if (ymui.element.clicked(ctx, @src(), target)) {
@@ -1415,6 +1415,11 @@ pub fn panel_strip(
     }
     strip_end(ctx);
     return action;
+}
+
+/// The space after a tab's ×: a gap in cells, half a pad in pixels.
+fn tab_tail(ctx: *const Context, sizes: Sizes) f32 {
+    return if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2;
 }
 
 fn terminal_tabs(ctx: *Context, sizes: Sizes, tabs: *TerminalTabs) Error!Action {
