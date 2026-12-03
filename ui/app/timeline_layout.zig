@@ -563,58 +563,27 @@ pub fn draw_image_chips(
         shown += 1;
     }
     // The row keeps its height with no chip, as the band of the bubble counts it.
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "image_chips",
-        .width = .grow,
-        .height = .{ .fixed = height },
-    });
-    defer ymui.row_end(ctx);
-    try ymui.spacer(ctx, @src(), .none);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = try tree.begin(ctx, div().at(@src()).tag("image_chips").w(.grow)
+        .h(.{ .fixed = height }).child(div().size_full()));
+    defer row.end(ctx);
 
     var action: ?ImageChipAction = null;
     for (srcs.len - shown..srcs.len) |i| {
         var lbuf: [32]u8 = undefined;
         const label = image_chip_label(srcs.len, i + 1, &lbuf);
-        if (i > srcs.len - shown) {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = i },
-                .width = .{ .fixed = 6 * scale },
-            });
-            ymui.box_end(ctx);
-        }
+        if (i > srcs.len - shown) try row.lower(ctx, kit.Gap.w(6 * scale).key(i));
         const id = try ctx.make_id(@src(), .{ .number = i });
         const hovered = if (ctx.box_of(id)) |box| ctx.hovered(.{ .id = id, .box = box }) else false;
-        try ymui.element.box_open(ctx, id, .{
-            .tag = "image_chip",
-            .direction = .row,
-            .height = .{ .fixed = height },
-            .align_y = .center,
-            .fill = .bubble,
-            .border = .thin,
-            .border_color = if (hovered) .border_focus else .border,
-            .radius = .card,
-        });
-        try fixed_gap(ctx, @src(), 6 * scale);
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .{ .fixed = height },
-            .height = .{ .fixed = height },
-            .align_x = .center,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.image.glyph(), .{
-            .icon = .image,
-            .color = .muted,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
-        _ = try ymui.label(ctx, @src(), label, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
         // The label's room ends 10 after the label, and it starts 6 after the icon's 6.
-        try fixed_gap(ctx, @src(), 12 * scale);
-        ymui.element.box_end(ctx);
+        try row.lower(ctx, div().with_id(id).tag("image_chip").h(.{ .fixed = height })
+            .items_center().bg(.bubble).border(.thin)
+            .border_color(if (hovered) .border_focus else .border).rounded(.card)
+            .child(kit.Gap.w(6 * scale))
+            .child(kit.IconTile.new(.image, height).text_color(.muted).icon_size(.normal))
+            .child(kit.Label.small(label).text_color(.muted).whitespace_nowrap())
+            .child(kit.Gap.w(12 * scale)));
         if (ctx.box_of(id)) |box| {
             const target: ymui.context.Target = .{ .id = id, .box = box };
             for (ctx.frame_events()) |*ev| {
@@ -639,12 +608,6 @@ pub fn draw_image_chips(
 /// The height of an image chip: a small line and 8 (reference: src/gui/app_layout.odin:584).
 pub fn image_chip_height(ctx: *const Context) f32 {
     return ctx.text_size(.small, "Ag").height + 8 * (ctx.metrics.line / 20);
-}
-
-/// An empty box `width` wide in a row.
-fn fixed_gap(ctx: *Context, src: std.lang.SourceLocation, width: f32) Error!void {
-    _ = try ymui.box_begin(ctx, src, .{ .width = .{ .fixed = width } });
-    ymui.box_end(ctx);
 }
 
 /// Filters user message attachments to only the ones currently expanded inline below the bubble.
