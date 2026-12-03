@@ -1716,7 +1716,7 @@ fn content_addon_menu(ctx: *Context, state: InputGroup.AddonState) Error!bool {
 
 const structure_tabs = @import("tabs.zig");
 const structure_disclosure = @import("collapsible.zig");
-const structure_card = @import("card.zig");
+const Card = @import("kit/card.zig");
 const structure_alert = @import("alert.zig");
 const structure_scroll = @import("scroll_area.zig");
 const structure_split = @import("split.zig");
@@ -1729,19 +1729,15 @@ fn structure(kit: *GalleryKit, ctx: *Context) Error!void {
         defer component.column_end(ctx);
         try kit.structure_tabs_section(ctx);
         try kit.structure_disclosure_section(ctx);
-        const fired = try structure_card.card_begin(ctx, @src(), .{
-            .title = "Clickable card",
-            .tag = "structure_card",
-            .clickable = true,
-            .variant = .elevated,
-        });
+        const fired = try Card.new().title("Clickable card").tag("structure_card")
+            .clickable(true).variant(.elevated).begin(ctx, @src());
         if (fired) kit.structure_card_on = !kit.structure_card_on;
         const card_text = if (kit.structure_card_on) "Pinned" else "Not pinned";
         _ = try element.label(ctx, @src(), card_text, .{});
-        try structure_card.card_footer_begin(ctx, @src(), .{});
+        try Card.footer_begin(ctx, @src(), .{});
         _ = try element.label(ctx, @src(), "Enter or click to pin.", .{ .role = .small });
-        structure_card.card_footer_end(ctx);
-        structure_card.card_end(ctx);
+        Card.footer_end(ctx);
+        Card.end(ctx);
     }
     {
         _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .gap = .md });
@@ -1894,7 +1890,7 @@ fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
 
 fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
     const line = ctx.metrics.line;
-    try structure_card.group_box_begin(ctx, @src(), "Scroll in two directions", .{});
+    _ = try Card.new().variant(.group).title("Scroll in two directions").begin(ctx, @src());
     _ = try structure_scroll.scroll_area_begin(ctx, @src(), .{
         .tag = "structure_scroll",
         .height = .{ .fixed = 5 * line },
@@ -1910,7 +1906,7 @@ fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
         });
     }
     structure_scroll.scroll_area_end(ctx);
-    structure_card.group_box_end(ctx);
+    Card.end(ctx);
     const panes = try structure_split.split_begin(ctx, @src(), &kit.structure_ratio, .{
         .tag = "structure_split",
         .divider_tag = "structure_divider",
