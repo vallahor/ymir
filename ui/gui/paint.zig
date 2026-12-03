@@ -210,6 +210,219 @@ pub const MeasureState = struct {
     }
 };
 
+/// Two-frame double-buffered cache of placed glyph runs, keyed by sized font and text bytes
+/// (excluding color, position, and clip). Fixed capacity allocated once at init; zero allocations
+/// per frame. Swapping at frame end evicts unused runs after one frame with no LRU bookkeeping.
+pub const PlacedRunCache = struct {
+    pub const RUN_BYTES_MAX = 256;
+    pub const ENTRIES_MAX = 1024;
+    const TABLE_SLOTS = 2048;
+    const BYTES_MAX = 64 * 1024;
+    const GLYPHS_MAX = 32 * 1024;
+    const EMPTY_ENTRY: u16 = std.math.maxInt(u16);
+
+    comptime {
+        assert(std.math.isPowerOfTwo(TABLE_SLOTS));
+        assert(ENTRIES_MAX < EMPTY_ENTRY);
+    }
+
+    pub const Key = struct {
+        slot: u32,
+        face: font.Face,
+        pixels: u16,
+
+        fn of(sized: font.Sized) Key {
+            return .{ .slot = sized.slot, .face = sized.face, .pixels = sized.pixels };
+        }
+    };
+
+    pub const Outcome = enum { hit_current, hit_previous, miss };
+    pub const Lookup = struct { placed: []const font.Placed, outcome: Outcome };
+
+    const Entry = struct {
+        hash: u64,
+        key: Key,
+        bytes_offset: u32,
+        bytes_len: u16,
+        glyphs_offset: u32,
+        glyphs_len: u16,
+    };
+
+    const Bank = struct {
+        table: []u16,
+        entries: []Entry,
+        bytes: []u8,
+        glyphs: []font.Placed,
+        entry_count: u16 = 0,
+        byte_len: u32 = 0,
+        glyph_len: u32 = 0,
+
+        fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Bank {
+            const table = try gpa.alloc(u16, TABLE_SLOTS);
+            errdefer gpa.free(table);
+            const entries = try gpa.alloc(Entry, ENTRIES_MAX);
+            errdefer gpa.free(entries);
+            const bytes = try gpa.alloc(u8, BYTES_MAX);
+            errdefer gpa.free(bytes);
+            const glyphs = try gpa.alloc(font.Placed, GLYPHS_MAX);
+            @memset(table, EMPTY_ENTRY);
+            return .{
+                .table = table,
+                .entries = entries,
+                .bytes = bytes,
+                .glyphs = glyphs,
+            };
+        }
+
+        fn deinit(bank: *Bank, gpa: std.mem.Allocator) void {
+            gpa.free(bank.glyphs);
+            gpa.free(bank.bytes);
+            gpa.free(bank.entries);
+            gpa.free(bank.table);
+            bank.* = undefined;
+        }
+
+        fn reset(bank: *Bank) void {
+            bank.entry_count = 0;
+            bank.byte_len = 0;
+            bank.glyph_len = 0;
+            @memset(bank.table, EMPTY_ENTRY);
+        }
+
+        fn find(bank: *const Bank, hash: u64, key: Key, text_bytes: []const u8) ?[]const font.Placed {
+            var idx: usize = @intCast(hash & (TABLE_SLOTS - 1));
+            while (true) {
+                const slot = bank.table[idx];
+                if (slot == EMPTY_ENTRY) return null;
+                const entry = &bank.entries[slot];
+                if (entry.hash == hash and entry.bytes_len == text_bytes.len and
+                    std.meta.eql(entry.key, key) and
+                    std.mem.eql(u8, bank.bytes[entry.bytes_offset..][0..entry.bytes_len], text_bytes))
+                {
+                    return bank.glyphs[entry.glyphs_offset..][0..entry.glyphs_len];
+                }
+                idx = (idx + 1) & (TABLE_SLOTS - 1);
+            }
+        }
+
+        fn insert_entry(bank: *Bank, hash: u64, entry_index: u16) void {
+            var idx: usize = @intCast(hash & (TABLE_SLOTS - 1));
+            while (bank.table[idx] != EMPTY_ENTRY) {
+                idx = (idx + 1) & (TABLE_SLOTS - 1);
+            }
+            bank.table[idx] = entry_index;
+        }
+
+        fn copy_from(
+            bank: *Bank,
+            hash: u64,
+            key: Key,
+            text_bytes: []const u8,
+            placed: []const font.Placed,
+        ) ?[]const font.Placed {
+            if (bank.entry_count >= ENTRIES_MAX) return null;
+            if (bank.byte_len + text_bytes.len > BYTES_MAX) return null;
+            if (bank.glyph_len + placed.len > GLYPHS_MAX) return null;
+            const b_off = bank.byte_len;
+            const g_off = bank.glyph_len;
+            @memcpy(bank.bytes[b_off..][0..text_bytes.len], text_bytes);
+            @memcpy(bank.glyphs[g_off..][0..placed.len], placed);
+            const entry_index = bank.entry_count;
+            bank.entries[entry_index] = .{
+                .hash = hash,
+                .key = key,
+                .bytes_offset = b_off,
+                .bytes_len = @intCast(text_bytes.len),
+                .glyphs_offset = g_off,
+                .glyphs_len = @intCast(placed.len),
+            };
+            bank.entry_count += 1;
+            bank.byte_len += @intCast(text_bytes.len);
+            bank.glyph_len += @intCast(placed.len);
+            bank.insert_entry(hash, entry_index);
+            return bank.glyphs[g_off..][0..placed.len];
+        }
+    };
+
+    banks: [2]Bank,
+    current: u1 = 0,
+
+    pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!PlacedRunCache {
+        var b0: Bank = try .init(gpa);
+        errdefer b0.deinit(gpa);
+        const b1: Bank = try .init(gpa);
+        return .{ .banks = .{ b0, b1 } };
+    }
+
+    pub fn deinit(cache: *PlacedRunCache, gpa: std.mem.Allocator) void {
+        cache.banks[1].deinit(gpa);
+        cache.banks[0].deinit(gpa);
+        cache.* = undefined;
+    }
+
+    pub fn clear(cache: *PlacedRunCache) void {
+        cache.banks[0].reset();
+        cache.banks[1].reset();
+    }
+
+    /// Promote the current frame bank to previous and clear the new current frame bank.
+    pub fn finish_frame(cache: *PlacedRunCache) void {
+        cache.current = 1 - cache.current;
+        cache.banks[cache.current].reset();
+    }
+
+    pub fn get_or_shape(
+        cache: *PlacedRunCache,
+        fonts: *const font.Fonts,
+        sized: font.Sized,
+        text_bytes: []const u8,
+    ) ?Lookup {
+        if (text_bytes.len > RUN_BYTES_MAX) return null;
+        const key = Key.of(sized);
+        const seed = (@as(u64, key.slot) << 24) | (@as(u64, key.pixels) << 8) |
+            @as(u64, @backingInt(key.face));
+        const hash = std.hash.Wyhash.hash(seed, text_bytes);
+
+        const cur = &cache.banks[cache.current];
+        if (cur.find(hash, key, text_bytes)) |placed| {
+            return .{ .placed = placed, .outcome = .hit_current };
+        }
+        const prev = &cache.banks[1 - cache.current];
+        if (prev.find(hash, key, text_bytes)) |placed| {
+            const promoted = cur.copy_from(hash, key, text_bytes, placed) orelse placed;
+            return .{ .placed = promoted, .outcome = .hit_previous };
+        }
+
+        if (cur.entry_count >= ENTRIES_MAX) return null;
+        if (cur.byte_len + text_bytes.len > BYTES_MAX) return null;
+        const g_start = cur.glyph_len;
+        var g_cursor = g_start;
+        var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = text_bytes };
+        while (run.next()) |placed| {
+            if (g_cursor >= GLYPHS_MAX) return null;
+            cur.glyphs[g_cursor] = placed;
+            g_cursor += 1;
+        }
+        const g_len: u16 = @intCast(g_cursor - g_start);
+        const b_off = cur.byte_len;
+        @memcpy(cur.bytes[b_off..][0..text_bytes.len], text_bytes);
+        const entry_index = cur.entry_count;
+        cur.entries[entry_index] = .{
+            .hash = hash,
+            .key = key,
+            .bytes_offset = b_off,
+            .bytes_len = @intCast(text_bytes.len),
+            .glyphs_offset = g_start,
+            .glyphs_len = g_len,
+        };
+        cur.entry_count += 1;
+        cur.byte_len += @intCast(text_bytes.len);
+        cur.glyph_len = g_cursor;
+        cur.insert_entry(hash, entry_index);
+        return .{ .placed = cur.glyphs[g_start..g_cursor], .outcome = .miss };
+    }
+};
+
 /// What the text and the shapes draw with. The atlas fills as the paint asks for glyphs and
 /// masks.
 pub const Resources = struct {
@@ -218,6 +431,8 @@ pub const Resources = struct {
     /// Counts the missing-glyph boxes (tofu) drawn, when set: a check of the fonts.
     notdef_drawn: ?*u32 = null,
     images: ?Images = null,
+    /// Optional 2-frame cache of placed glyph runs, keyed by sized font and text bytes.
+    placed_runs: ?*PlacedRunCache = null,
 };
 
 /// One store borrowed during paint. Backends resolve and consume images synchronously.
@@ -694,31 +909,26 @@ pub fn Painter(comptime Backend: type) type {
                 p.clips[p.depth - 1].x + p.clips[p.depth - 1].width
             else
                 std.math.maxInt(i32);
-            var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = bytes };
             const x = command.box.x * p.scale.density;
             const left = std.math.clamp(x, -COORDINATE_MAX, COORDINATE_MAX);
-            while (run.next()) |placed| {
-                const pen = font.GlyphPen.at(left + placed.x);
-                if (pen.x > clip_right) break;
-                if (placed.glyph == .tofu) {
-                    if (p.resources.notdef_drawn) |count| count.* +|= 1;
+            if (p.resources.placed_runs) |cache| {
+                if (cache.get_or_shape(fonts, sized, bytes)) |lookup| {
+                    for (lookup.placed) |placed| {
+                        if (!try p.paint_placed(
+                            fonts,
+                            sized,
+                            left,
+                            clip_right,
+                            baseline,
+                            payload.color,
+                            placed,
+                        )) break;
+                    }
+                } else {
+                    try p.paint_run(fonts, sized, bytes, left, clip_right, baseline, payload.color);
                 }
-                const glyph_image = p.resources.atlas.glyph_at(
-                    fonts,
-                    placed.glyph,
-                    sized.pixels,
-                    pen,
-                );
-                const entry = glyph_image.entry;
-                if (entry.area.is_empty()) continue;
-                try p.upload();
-                const target: PixelRect = .{
-                    .x = glyph_image.x + entry.offset_x,
-                    .y = baseline + entry.offset_y,
-                    .width = entry.area.width,
-                    .height = entry.area.height,
-                };
-                try p.backend.image(entry.area, target, payload.color);
+            } else {
+                try p.paint_run(fonts, sized, bytes, left, clip_right, baseline, payload.color);
             }
             if (data) |item| {
                 const box = pixel_rect(command.box, p.scale.density);
@@ -729,6 +939,64 @@ pub fn Painter(comptime Backend: type) type {
                     .height = @max(1, to_pixel(1, p.scale.density)),
                 }, payload.color);
             }
+        }
+
+        fn paint_run(
+            p: *P,
+            fonts: *const font.Fonts,
+            sized: font.Sized,
+            bytes: []const u8,
+            left: f32,
+            clip_right: i32,
+            baseline: i32,
+            color: Rgba,
+        ) Error!void {
+            var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = bytes };
+            while (run.next()) |placed| {
+                if (!try p.paint_placed(
+                    fonts,
+                    sized,
+                    left,
+                    clip_right,
+                    baseline,
+                    color,
+                    placed,
+                )) break;
+            }
+        }
+
+        fn paint_placed(
+            p: *P,
+            fonts: *const font.Fonts,
+            sized: font.Sized,
+            left: f32,
+            clip_right: i32,
+            baseline: i32,
+            color: Rgba,
+            placed: font.Placed,
+        ) Error!bool {
+            const pen = font.GlyphPen.at(left + placed.x);
+            if (pen.x > clip_right) return false;
+            if (placed.glyph == .tofu) {
+                if (p.resources.notdef_drawn) |count| count.* +|= 1;
+            }
+            const glyph_image = p.resources.atlas.glyph_at(
+                fonts,
+                placed.glyph,
+                sized.pixels,
+                pen,
+            );
+            const entry = glyph_image.entry;
+            if (entry.area.is_empty()) return true;
+            try p.upload();
+            const target: PixelRect = .{
+                .x = glyph_image.x + entry.offset_x,
+                .y = baseline + entry.offset_y,
+                .width = entry.area.width,
+                .height = entry.area.height,
+            };
+            try p.backend.image(entry.area, target, color);
+            return true;
         }
 
         const IconAlignment = struct { bias: f32 = 0, middle: ?f32 = null };

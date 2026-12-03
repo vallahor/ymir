@@ -1,6 +1,6 @@
 const std = @import("std");
-const font = @import("gui").font;
-const paint = @import("gui").paint;
+const font = @import("font.zig");
+const paint = @import("paint.zig");
 const runs = @import("measure_cache.zig");
 const metrics = @import("ymui").metrics;
 
@@ -84,13 +84,14 @@ test "gui measure cache: resize retains sizes, display and font changes invalida
     try std.testing.expectEqual(.hit, (try f.checked(.{}, text)).outcome);
 }
 
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
 test "gui measure cache: equal-length keys that collide never give a false hit" {
     var f = try Fixture.init();
     // One more distinct key than slots forces eviction without relying on a specific hash.
     var misses: usize = 0;
     for (0..2) |pass| {
         for (0..runs.SLOTS + 1) |i| {
-            const key = [_]u8{@intCast('!' + i)};
+            const key = [_]u8{ @intCast('!' + (i / 64)), @intCast('!' + (i % 64)) };
             const result = try f.checked(.{}, &key);
             if (pass == 0) try std.testing.expectEqual(.miss, result.outcome);
             if (pass == 1 and result.outcome == .miss) misses += 1;
@@ -98,4 +99,15 @@ test "gui measure cache: equal-length keys that collide never give a false hit" 
         }
     }
     try std.testing.expect(misses >= 2);
+}
+
+// no reference test: the reference app has no element API (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "gui measure cache: 1024 slots and 256-byte runs cache without bypass" {
+    try std.testing.expect(runs.SLOTS >= 512);
+    try std.testing.expectEqual(@as(usize, 256), runs.RUN_BYTES_MAX);
+    var f = try Fixture.init();
+    var buf: [257]u8 = @splat('m');
+    try std.testing.expectEqual(.miss, (try f.checked(.{}, buf[0..256])).outcome);
+    try std.testing.expectEqual(.hit, (try f.checked(.{}, buf[0..256])).outcome);
+    try std.testing.expectEqual(.bypass, (try f.checked(.{}, &buf)).outcome);
 }
