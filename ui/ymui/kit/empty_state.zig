@@ -3,7 +3,7 @@
 //! returns true when the action fires.
 
 const std = @import("std");
-const buttons = @import("../buttons.zig");
+const Button = @import("button.zig");
 const command = @import("../command.zig");
 const context = @import("../context.zig");
 const element = @import("../element.zig");
@@ -29,7 +29,7 @@ const Options = struct {
     /// Empty: no action button.
     action: []const u8 = "",
     action_tag: []const u8 = "",
-    action_variant: buttons.Variant = .secondary,
+    action_variant: Button.Variant = .secondary,
 };
 
 pub fn new(title: []const u8) EmptyState {
@@ -76,7 +76,7 @@ pub fn action_tag(state: EmptyState, value: []const u8) EmptyState {
     return next;
 }
 
-pub fn action_variant(state: EmptyState, value: buttons.Variant) EmptyState {
+pub fn action_variant(state: EmptyState, value: Button.Variant) EmptyState {
     var next = state;
     next.options.action_variant = value;
     return next;
@@ -121,7 +121,7 @@ pub fn show(state: EmptyState, ctx: *Context, src: Source) Error!bool {
         _ = try element.label(ctx, @src(), options.description, .{ .color = .muted });
     }
     if (options.action.len == 0) return false;
-    return buttons.button(ctx, @src(), options.action, .{
+    return Button.draw(ctx, @src(), options.action, .{
         .tag = options.action_tag,
         .variant = options.action_variant,
         .disabled = options.disabled,

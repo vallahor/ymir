@@ -168,7 +168,7 @@ pub fn draw_full(
     else
         "~/.ymir";
     _ = try SettingsRow.new("Settings and state").description(state_shown).begin(ctx, @src());
-    if (try ymui.button(ctx, @src(), "Show in Finder", .{ .tag = "about_reveal_state" })) {
+    if (try ymui.Button.wide(ctx, @src(), "Show in Finder", .{ .tag = "about_reveal_state" })) {
         reveal_clicked = true;
     }
     SettingsRow.end(ctx);

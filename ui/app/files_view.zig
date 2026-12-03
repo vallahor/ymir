@@ -268,37 +268,6 @@ pub const Options = struct {
     composer: ymui.Id,
 };
 
-fn icon_button(
-    ctx: *ymui.Context,
-    src: std.lang.SourceLocation,
-    icon: ymui.command.Icon,
-    size: f32,
-    tag: []const u8,
-    tip: []const u8,
-) Error!bool {
-    const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
-    const states = hit.states(false, false);
-    const resolved = ymui.element.resolve(ctx, .icon, .none, states);
-    try ymui.element.styled_open(ctx, id, resolved, .{
-        .tag = tag,
-        .semantic = .button,
-        .width = .{ .fixed = size },
-        .height = .{ .fixed = size },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, src, icon.glyph(), .{
-        .color = resolved.look.text,
-        .icon = icon,
-        .icon_size = .medium,
-        .wrap = .none,
-    });
-    ymui.element.box_end(ctx);
-    try ymui.Tooltip.new(id).text(tip).side(.below).show(ctx);
-    return hit.fired();
-}
-
 /// Human-readable byte size (`src/gui/app_files.odin:233`).
 pub fn size_text(buf: []u8, size: u64) []const u8 {
     if (size >= (1 << 30)) {
@@ -319,16 +288,15 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
     const typed = try files.filter.input(ctx, "files_filter", "Filter files", null);
     if (typed.changed) ctx.refresh(@src());
     const refresh = if (ctx.metrics.unit == .pixel)
-        try icon_button(
-            ctx,
-            @src(),
-            .refresh,
-            ctx.metrics.control_height(.medium),
-            "files_refresh",
-            "Refresh",
-        )
+        try ymui.IconButton.button(ctx, @src(), .refresh, .{
+            .shape = .fixed,
+            .side = ctx.metrics.control_height(.medium),
+            .tag = "files_refresh",
+            .tooltip_text = "Refresh",
+            .tab = false,
+        })
     else
-        try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
+        try ymui.Button.wide(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
     bar.end(ctx);
     if (refresh) {
         files.menu = null;
@@ -681,7 +649,13 @@ fn draw_preview(files: *Files, ctx: *ymui.Context, width: f32, font: i32) Error!
         }
         folder_box.end(ctx);
         const btn_size = ctx.metrics.control_height(.compact);
-        if (try icon_button(ctx, @src(), .copy, btn_size, "copy_path", "Copy path")) {
+        if (try ymui.IconButton.button(ctx, @src(), .copy, .{
+            .shape = .fixed,
+            .side = btn_size,
+            .tag = "copy_path",
+            .tooltip_text = "Copy path",
+            .tab = false,
+        })) {
             try ctx.copy(name);
             ctx.refresh(@src());
         }

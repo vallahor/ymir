@@ -482,7 +482,7 @@ pub fn draw_chip(
     if (span.tip.len > 0) {
         try ymui.Tooltip.new(chip_id).text(span.tip).side(.above).show(ctx);
     }
-    const clicked = try ymui.buttons.button(ctx, src, label, .{
+    const clicked = try ymui.Button.draw(ctx, src, label, .{
         .key = key,
         .tag = "mention_chip",
         .variant = .subtle,

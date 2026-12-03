@@ -15,7 +15,7 @@ const Element = elements.Element;
 const Window = elements.Window;
 const Gap = components.Gap;
 const IconTile = components.IconTile;
-const IconAction = components.IconAction;
+const IconButton = components.IconButton;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
 const RaisedCard = components.RaisedCard;
@@ -196,16 +196,21 @@ const Screen = struct {
         _ = try element.box_begin(ctx, @src(), .{ .tag = "row", .width = .grow });
         try Gap.put_w(ctx, @src(), 6);
         try IconTile.put(ctx, @src(), .oct_folder, 20, .faint, null);
-        const look: IconAction.Look = .{ .side = 24, .tag = "pin", .tip = "Pin" };
-        if (try IconAction.button(ctx, @src(), .oct_pin, look)) screen.fired += 1;
+        const look: IconButton.Options = .{
+            .shape = .action,
+            .side = 24,
+            .tag = "pin",
+            .tooltip_text = "Pin",
+        };
+        if (try IconButton.button(ctx, @src(), .oct_pin, look)) screen.fired += 1;
         try FoldSummary.put(ctx, @src(), screen.dot, screen.count);
         element.box_end(ctx);
     }
 };
 
-// no reference test: git grep a0301b53d -- src/ has no element IconAction; the sidebar's hover
-// buttons (src/gui/app_sidebar.odin) are muted icons that turn strong on a hover fill.
-test "kit: IconAction is muted at rest, strong on a hover fill under the pointer, and fires" {
+// no reference test: git grep a0301b53d -- src/ has no element IconButton.action; the sidebar's
+// hover buttons (src/gui/app_sidebar.odin) are muted icons that turn strong on a hover fill.
+test "kit: IconButton action is muted at rest, strong on a hover fill, and fires" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, PIXELS);

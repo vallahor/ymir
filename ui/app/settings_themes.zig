@@ -21,7 +21,7 @@ pub fn draw(
     try SectionHeader.new("Themes").show(ctx, @src());
     try row(ctx, select, themes, .interface);
     try row(ctx, select, themes, .code);
-    if (try ymui.button(ctx, @src(), "Reload themes", .{ .disabled = themes.io == null })) {
+    if (try ymui.Button.wide(ctx, @src(), "Reload themes", .{ .disabled = themes.io == null })) {
         themes.reload_pending = true;
         ctx.refresh(@src());
     }

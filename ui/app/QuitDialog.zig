@@ -351,9 +351,10 @@ pub fn draw(
         const head = try tree.begin(ctx, div().w(inner).items_center().gap(.md)
             .child(div().flex_col().w(.grow).overflow_x_hidden().child(title_text)));
         defer head.end(ctx);
-        if (try ymui.icon_button(ctx, @src(), .close, .{
+        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+            .size = .medium,
             .tag = "quit_close",
-            .tip = "Close (Esc)",
+            .tooltip_text = "Close (Esc)",
             .accessible_label = "Close",
         })) return q.close(ctx);
     }
@@ -432,7 +433,7 @@ fn draw_button(
     primary: bool,
     tab_index: u16,
 ) ymui.context.Error!bool {
-    return ymui.buttons.button(ctx, @src(), label, .{
+    return ymui.Button.draw(ctx, @src(), label, .{
         .tag = tag,
         .variant = if (primary) .primary else .secondary,
         .size = .large,

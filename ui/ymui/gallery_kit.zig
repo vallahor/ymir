@@ -7,6 +7,7 @@ const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
+const Toggle = @import("kit/toggle.zig");
 const PageColumn = @import("kit/page_column.zig");
 const SectionHeader = @import("kit/section_header.zig");
 const SettingsRow = @import("kit/settings_row.zig");
@@ -15,10 +16,13 @@ const RadioGroup = @import("radio.zig");
 const select_file = @import("select.zig");
 const text_input = @import("text_input.zig");
 const metrics = @import("metrics.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const badges = @import("badge.zig");
 const KeyHint = @import("kit/key_hint.zig");
+const Badge = @import("kit/badge.zig");
 const progress = @import("progress.zig");
+const Spinner = @import("kit/spinner.zig");
 const chart = @import("chart.zig");
 const plot = @import("plot.zig");
 const elements = @import("elements.zig");
@@ -294,7 +298,7 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
             kit.forms_wrap = false;
             ctx.refresh(@src());
         }
-        if (try component.toggle(ctx, @src(), "Wrap", &kit.forms_wrap, .{
+        if (try Toggle.draw(ctx, @src(), "Wrap", &kit.forms_wrap, .{
             .tag = "forms_wrap",
         })) ctx.refresh(@src());
     }
@@ -613,7 +617,7 @@ const FRUITS = [_][]const u8{
 
 /// Button variants and sizes, badges, key caps, and progress indicators.
 fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
-    for (std.enums.values(buttons.Variant)) |variant| {
+    for (std.enums.values(Button.Variant)) |variant| {
         _ = try component.row_begin(ctx, @src(), .{
             .key = .{ .number = @backingInt(variant) },
             .gap = .sm,
@@ -622,25 +626,25 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
         _ = try element.label(ctx, @src(), @tagName(variant), .{ .color = .muted, .wrap = .none });
         for (std.enums.values(metrics.ControlSize)) |size| {
             const first = variant == .primary and size == .default;
-            if (try buttons.button(ctx, @src(), "Save", .{
+            if (try Button.draw(ctx, @src(), "Save", .{
                 .key = .{ .number = @backingInt(size) },
                 .tag = if (first) "primary_save" else "",
                 .variant = variant,
                 .size = size,
             })) kit.actions_fired += 1;
         }
-        if (try buttons.button(ctx, @src(), "Done", .{
+        if (try Button.draw(ctx, @src(), "Done", .{
             .variant = variant,
             .icon = .check,
             .trailing_icon = .chevron_down,
         })) kit.actions_fired += 1;
-        _ = try buttons.button(ctx, @src(), "Saving", .{ .variant = variant, .loading = true });
-        _ = try buttons.button(ctx, @src(), "Off", .{ .variant = variant, .disabled = true });
+        _ = try Button.draw(ctx, @src(), "Saving", .{ .variant = variant, .loading = true });
+        _ = try Button.draw(ctx, @src(), "Off", .{ .variant = variant, .disabled = true });
         component.row_end(ctx);
     }
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
-    for (std.enums.values(buttons.Variant)) |variant| {
-        if (try buttons.icon_only(ctx, @src(), .settings, .{
+    for (std.enums.values(Button.Variant)) |variant| {
+        if (try IconButton.button(ctx, @src(), .settings, .{
             .key = .{ .number = @backingInt(variant) },
             .variant = variant,
             .accessible_label = "Settings",
@@ -650,7 +654,7 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
     component.row_end(ctx);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     for (std.enums.values(badges.Tone)) |tone| {
-        try badges.badge(ctx, @src(), @tagName(tone), .{
+        try Badge.draw(ctx, @src(), @tagName(tone), .{
             .key = .{ .number = @backingInt(tone) },
             .tone = tone,
         });
@@ -659,7 +663,7 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
     component.row_end(ctx);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     for (std.enums.values(metrics.ControlSize)) |size| {
-        try progress.spinner(ctx, @src(), .{
+        try Spinner.draw(ctx, @src(), .{
             .key = .{ .number = @backingInt(size) },
             .size = size,
         });
@@ -676,13 +680,13 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
 }
 
 fn action_clipboard(ctx: *Context) Error!void {
-    const clipboard = @import("clipboard.zig");
+    const Clipboard = @import("kit/clipboard.zig");
     const path = "build.log";
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     defer component.row_end(ctx);
     _ = try element.label(ctx, @src(), path, .{ .role = .mono, .wrap = .none });
-    _ = try clipboard.copy_button(ctx, @src(), path, .{ .tag = "copy_icon_example" });
-    _ = try clipboard.copy_button(ctx, @src(), path, .{
+    _ = try Clipboard.draw(ctx, @src(), path, .{ .tag = "copy_icon_example" });
+    _ = try Clipboard.draw(ctx, @src(), path, .{
         .tag = "copy_label_example",
         .label = "Copy path",
         .show_label = true,
@@ -1088,12 +1092,12 @@ fn themes_preview(kit: *GalleryKit, ctx: *Context) Error!void {
     });
     _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
     defer component.row_end(ctx);
-    if (try buttons.button(ctx, @src(), "Advance", .{})) {
+    if (try Button.draw(ctx, @src(), "Advance", .{})) {
         const current = kit.themes_progress;
         kit.themes_progress = if (current >= 1) 0 else @min(1, current + 0.2);
     }
     _ = try Checkbox.new(.none).label("Ready").checked(&kit.themes_checked).show(ctx, @src());
-    try badges.badge(ctx, @src(), "Preview", .{ .tone = .success });
+    try Badge.draw(ctx, @src(), "Preview", .{ .tone = .success });
     try progress.progress_bar(ctx, @src(), kit.themes_progress, .{});
 }
 
@@ -1108,7 +1112,7 @@ fn theme_card(kit: *GalleryKit, ctx: *Context, id: theme_presets.ThemeId) Error!
         .radius = .card,
     });
     defer component.column_end(ctx);
-    if (try buttons.button(ctx, @src(), preset.name, .{
+    if (try Button.draw(ctx, @src(), preset.name, .{
         .tag = theme_presets.id_name(id),
         .on = kit.themes_active == id,
         .full_width = true,
@@ -1140,9 +1144,9 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
     {
         defer ctx.close();
-        if (try buttons.button(ctx, @src(), "Dialog", .{})) kit.overlay_dialog_open = true;
-        if (try buttons.button(ctx, @src(), "Alert dialog", .{})) kit.overlay_alert_open = true;
-        if (try buttons.button(ctx, @src(), "Sheet", .{})) kit.overlay_sheet_open = true;
+        if (try Button.draw(ctx, @src(), "Dialog", .{})) kit.overlay_dialog_open = true;
+        if (try Button.draw(ctx, @src(), "Alert dialog", .{})) kit.overlay_alert_open = true;
+        if (try Button.draw(ctx, @src(), "Sheet", .{})) kit.overlay_sheet_open = true;
     }
     try kit.overlay_cards(ctx);
     try kit.overlay_menus(ctx);
@@ -1152,11 +1156,11 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
     if (modal.card != null) {
         defer frame.end(ctx);
         _ = try element.label(ctx, @src(), "Tab moves between these two buttons.", .{});
-        if (try buttons.button(ctx, @src(), "Done", .{ .variant = .primary })) {
+        if (try Button.draw(ctx, @src(), "Done", .{ .variant = .primary })) {
             kit.overlay_dialog_open = false;
             ctx.refresh(@src());
         }
-        if (try buttons.button(ctx, @src(), "Cancel", .{})) {
+        if (try Button.draw(ctx, @src(), "Cancel", .{})) {
             kit.overlay_dialog_open = false;
             ctx.refresh(@src());
         }
@@ -1178,7 +1182,7 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
     if (sheet.card != null) {
         defer panel.end(ctx);
         _ = try element.label(ctx, @src(), "A modal panel from the right edge.", .{});
-        if (try buttons.button(ctx, @src(), "Close", .{})) {
+        if (try Button.draw(ctx, @src(), "Close", .{})) {
             kit.overlay_sheet_open = false;
             ctx.refresh(@src());
         }
@@ -1197,7 +1201,7 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
     const anchor = try element.box_begin(ctx, @src(), .{});
     {
         defer ctx.close();
-        if (try buttons.button(ctx, @src(), "Popover", .{})) {
+        if (try Button.draw(ctx, @src(), "Popover", .{})) {
             kit.overlay_popover_open = !kit.overlay_popover_open;
         }
     }
@@ -1282,10 +1286,10 @@ fn overlay_pick(kit: *GalleryKit, index: u32) void {
 fn overlay_notice_buttons(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
     defer ctx.close();
-    if (try buttons.button(ctx, @src(), "Send toast", .{ .tag = "overlay_default_toast" })) {
+    if (try Button.draw(ctx, @src(), "Send toast", .{ .tag = "overlay_default_toast" })) {
         kit.overlay_notice("Saved your preferences.", .success);
     }
-    if (try buttons.button(ctx, @src(), "Send top toast", .{ .tag = "overlay_placed_toast" })) {
+    if (try Button.draw(ctx, @src(), "Send top toast", .{ .tag = "overlay_placed_toast" })) {
         kit.overlay_push_notice(.{
             .text = "This notice uses its own stack.",
             .placement = .top_center,
@@ -1336,7 +1340,7 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
     const line = ctx.metrics.line;
     const width = @max(1, ctx.metrics.size.width - 2 * ctx.metrics.gap(.md));
     const height = @max(line * 2, @min(line * 15, ctx.metrics.size.height - line * 10));
-    if (try buttons.button(ctx, @src(), "Add message", .{
+    if (try Button.draw(ctx, @src(), "Add message", .{
         .icon = .plus,
         .size = .medium,
         .disabled = kit.chat_count == CHAT_ROWS_MAX,
@@ -1457,7 +1461,7 @@ fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
 fn chat_stream_example(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     defer component.row_end(ctx);
-    if (try buttons.button(ctx, @src(), "Replay fade", .{ .size = .compact })) {
+    if (try Button.draw(ctx, @src(), "Replay fade", .{ .size = .compact })) {
         kit.chat_fade_since_ms = ctx.now_ms;
     }
     const prefix = "Receiving: ";
@@ -1485,7 +1489,7 @@ fn chat_build_result(
         .gap = .sm,
     });
     defer component.row_end(ctx);
-    try badges.badge(ctx, @src(), "Success", .{ .tone = .success, .disabled = slot.disabled });
+    try Badge.draw(ctx, @src(), "Success", .{ .tone = .success, .disabled = slot.disabled });
     _ = try element.label(ctx, @src(), block.fallback, .{ .color = .muted, .wrap = .none });
 }
 
@@ -1494,7 +1498,7 @@ fn chat_code_actions(
     _: chat_text.Code,
     options: chat_text.CodeActionOptions,
 ) Error!?chat_text.CodeAction {
-    if (try buttons.button(ctx, @src(), "Copy command", .{
+    if (try Button.draw(ctx, @src(), "Copy command", .{
         .tag = "chat_copy_command",
         .variant = .subtle,
         .size = .compact,
@@ -1699,7 +1703,7 @@ fn content_addon_counter(ctx: *Context, state: InputGroup.AddonState) Error!bool
 fn content_addon_menu(ctx: *Context, state: InputGroup.AddonState) Error!bool {
     const menu = @import("menu.zig");
     const open = try ctx.state(bool, state.anchor, 0, false);
-    if (try buttons.icon_only(ctx, @src(), .chevron_down, .{
+    if (try IconButton.button(ctx, @src(), .chevron_down, .{
         .tag = "content_addon_menu",
         .accessible_label = "ID options",
         .variant = .secondary,
@@ -2150,7 +2154,7 @@ fn data_commands(kit: *GalleryKit, ctx: *Context) Error!void {
         .{ .label = "Preferences", .group = 1, .kind = .level },
         .{ .label = "Theme", .parent = 2 },
     };
-    if (try buttons.button(ctx, @src(), "Open command palette", .{ .tag = "data_commands" })) {
+    if (try Button.draw(ctx, @src(), "Open command palette", .{ .tag = "data_commands" })) {
         kit.data_palette_open = true;
     }
     if (kit.data_command) |index| {
@@ -2214,7 +2218,7 @@ fn shell_title(kit: *GalleryKit, ctx: *Context) Error!void {
     {
         try title.title_slot_begin(ctx, @src(), .status, .{});
         defer title.title_slot_end(ctx);
-        try badges.badge(ctx, @src(), "Online", .{ .tone = .success });
+        try Badge.draw(ctx, @src(), "Online", .{ .tone = .success });
     }
     const action = try title.title_bar_end(ctx, @src(), frame);
     if (action != .none) {
@@ -2239,7 +2243,7 @@ fn shell_sidebar(kit: *GalleryKit, ctx: *Context) Error!void {
         {
             try side.sidebar_header_begin(ctx, @src(), frame, "Project", .{});
             defer side.sidebar_header_end(ctx);
-            if (try buttons.icon_only(ctx, @src(), .plus, .{ .tooltip_text = "Open tasks" })) {
+            if (try IconButton.button(ctx, @src(), .plus, .{ .tooltip_text = "Open tasks" })) {
                 kit.shell_nav = .tasks;
                 ctx.refresh(@src());
             }
@@ -2267,7 +2271,7 @@ fn shell_sidebar(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     try side.sidebar_footer_begin(ctx, @src(), frame, .{ .tag = "shell_footer" });
     defer side.sidebar_footer_end(ctx);
-    if (try buttons.icon_only(ctx, @src(), .settings, .{ .tooltip_text = "Settings" })) {
+    if (try IconButton.button(ctx, @src(), .settings, .{ .tooltip_text = "Settings" })) {
         kit.shell_nav = .settings;
         ctx.refresh(@src());
     }
@@ -2409,7 +2413,7 @@ fn panels_page(kit: *GalleryKit, ctx: *Context) Error!void {
 fn panels_actions(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .width = .grow, .clip_x = true });
     defer ctx.close();
-    if (try buttons.button(ctx, @src(), "Split diff", .{
+    if (try Button.draw(ctx, @src(), "Split diff", .{
         .tag = "panels.split",
         .size = .compact,
         .on = kit.panels_mode == .split,
@@ -2422,7 +2426,7 @@ fn panels_actions(kit: *GalleryKit, ctx: *Context) Error!void {
             .right => .{ "Outline", "panels.outline", &kit.panels_layout.right },
             .bottom => .{ "Log", "panels.log", &kit.panels_layout.bottom },
         };
-        if (try buttons.button(ctx, @src(), text, .{
+        if (try Button.draw(ctx, @src(), text, .{
             .key = .{ .number = @backingInt(edge) },
             .tag = tag,
             .size = .compact,

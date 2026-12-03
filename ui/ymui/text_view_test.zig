@@ -2,7 +2,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const metrics = @import("metrics.zig");
 const text = @import("text_view.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const element = @import("element.zig");
 const Testing = @import("testing.zig").Testing;
 const gpa = std.testing.allocator;
@@ -117,7 +117,7 @@ const CustomActions = struct {
         options: text.CodeActionOptions,
     ) context.Error!?text.CodeAction {
         const tag = if (@backingInt(options.block) == 0) "inspect_first" else "inspect_second";
-        if (try buttons.button(ctx, @src(), code.language, .{
+        if (try Button.draw(ctx, @src(), code.language, .{
             .tag = tag,
             .disabled = options.disabled,
             .tab_index = options.tab_index,

@@ -1,5 +1,5 @@
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const IconButton = @import("kit/icon_button.zig");
 const side = @import("sidebar.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -39,7 +39,7 @@ const Screen = struct {
             {
                 try side.sidebar_header_begin(ctx, @src(), frame, "Projects", .{});
                 defer side.sidebar_header_end(ctx);
-                if (try buttons.icon_only(ctx, @src(), .plus, .{
+                if (try IconButton.button(ctx, @src(), .plus, .{
                     .tag = "add",
                     .disabled = frame.disabled,
                 })) screen.added = true;
@@ -63,7 +63,7 @@ const Screen = struct {
         }
         try side.sidebar_footer_begin(ctx, @src(), frame, .{ .tag = "footer" });
         defer side.sidebar_footer_end(ctx);
-        _ = try buttons.icon_only(ctx, @src(), .settings, .{ .disabled = frame.disabled });
+        _ = try IconButton.button(ctx, @src(), .settings, .{ .disabled = frame.disabled });
     }
 };
 

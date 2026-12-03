@@ -2,7 +2,7 @@ const std = @import("std");
 const area = @import("scroll_area.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const layer = @import("layer.zig");
 const metrics = @import("metrics.zig");
 const event = @import("event.zig");
@@ -57,7 +57,7 @@ const Screen = struct {
     }
 
     fn draw_button(screen: *Screen, ctx: *context.Context) context.Error!void {
-        const fired = try buttons.button(ctx, @src(), "Hidden", .{ .tag = "hidden" });
+        const fired = try Button.draw(ctx, @src(), "Hidden", .{ .tag = "hidden" });
         screen.fired = screen.fired or fired;
     }
 };
@@ -246,7 +246,7 @@ const Nested = struct {
             .clip_y = true,
         });
         defer ctx.close();
-        _ = try buttons.button(ctx, @src(), "Nested", .{ .tag = "nested" });
+        _ = try Button.draw(ctx, @src(), "Nested", .{ .tag = "nested" });
     }
 };
 

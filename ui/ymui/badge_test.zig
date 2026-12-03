@@ -103,14 +103,15 @@ fn record_box(recorded: []const u8, head: []const u8, part: []const u8) ?Rect {
 
 const badges = @import("badge.zig");
 const KeyHint = @import("kit/key_hint.zig");
+const Badge = @import("kit/badge.zig");
 
 const Chips = struct {
     disabled: bool = false,
 
     pub fn run(screen: Chips, ctx: *Context) Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
-        try badges.badge(ctx, @src(), "n", .{ .tag = "neutral", .disabled = screen.disabled });
-        try badges.badge(ctx, @src(), "3", .{
+        try Badge.draw(ctx, @src(), "n", .{ .tag = "neutral", .disabled = screen.disabled });
+        try Badge.draw(ctx, @src(), "3", .{
             .tag = "accent",
             .tone = .accent,
             .disabled = screen.disabled,

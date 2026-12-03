@@ -4,9 +4,10 @@ const context = @import("context.zig");
 const command = @import("command.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
-const buttons = @import("buttons.zig");
+const IconButton = @import("kit/icon_button.zig");
 const progress = @import("progress.zig");
 const badge = @import("badge.zig");
+const Badge = @import("kit/badge.zig");
 const image = @import("image.zig");
 const Key = @import("id.zig").Key;
 const Space = @import("metrics.zig").Space;
@@ -164,7 +165,8 @@ fn header(
     try media_and_details(ctx, name, options, id);
     var result: Result = .{};
     if (options.retryable and options.state == .failed) {
-        result.retried = try component.icon_button(ctx, @src(), .refresh, .{
+        result.retried = try IconButton.button(ctx, @src(), .refresh, .{
+            .size = .medium,
             .tag = "attachment_retry",
             .accessible_label = "Retry attachment",
             .disabled = options.disabled,
@@ -177,7 +179,7 @@ fn header(
 
 fn remove_action(ctx: *context.Context, options: AttachmentOptions) context.Error!bool {
     if (compact_card(options)) {
-        return buttons.icon_only(ctx, @src(), .close, .{
+        return IconButton.button(ctx, @src(), .close, .{
             .tag = "attachment_remove",
             .accessible_label = "Remove attachment",
             .size = .compact,
@@ -185,7 +187,8 @@ fn remove_action(ctx: *context.Context, options: AttachmentOptions) context.Erro
             .tab_index = options.tab_index,
         });
     }
-    return component.icon_button(ctx, @src(), .close, .{
+    return IconButton.button(ctx, @src(), .close, .{
+        .size = .medium,
         .tag = "attachment_remove",
         .accessible_label = "Remove attachment",
         .align_x = if (upload_rows(options) or media_card(options) or failed_card(options))
@@ -339,7 +342,7 @@ fn details(
     });
     switch (options.state) {
         .done, .uploading => {},
-        .pending => try badge.badge(ctx, @src(), "Pending", .{ .disabled = options.disabled }),
+        .pending => try Badge.draw(ctx, @src(), "Pending", .{ .disabled = options.disabled }),
         .failed => if (!failed_card(options)) try failed_badge(ctx, options),
     }
 }
@@ -355,7 +358,7 @@ fn failed_status(ctx: *context.Context, options: AttachmentOptions) context.Erro
 }
 
 fn failed_badge(ctx: *context.Context, options: AttachmentOptions) context.Error!void {
-    try badge.badge(ctx, @src(), "Failed", .{
+    try Badge.draw(ctx, @src(), "Failed", .{
         .tag = "attachment_failed",
         .tone = .danger,
         .disabled = options.disabled,

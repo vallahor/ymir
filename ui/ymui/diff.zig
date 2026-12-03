@@ -1,6 +1,6 @@
 //! A virtual diff for one file. Compose several views to show several files.
 const std = @import("std");
-const clipboard = @import("clipboard.zig");
+const Clipboard = @import("kit/clipboard.zig");
 const command = @import("command.zig");
 const component = @import("component.zig");
 const context = @import("context.zig");
@@ -561,7 +561,7 @@ fn header(ctx: *Context, model: *const Model, value: ?[]const u8, options: Optio
     });
     defer ctx.close();
     var tag_bytes: [112]u8 = undefined;
-    const copied = try clipboard.copy_button(ctx, @src(), value orelse "", .{
+    const copied = try Clipboard.draw(ctx, @src(), value orelse "", .{
         .tag = child_tag(&tag_bytes, options.tag, "copy"),
         .disabled = options.disabled or value == null,
         .tab_index = options.tab_index,

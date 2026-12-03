@@ -1348,8 +1348,8 @@ pub fn panel_strip(
         .nets => "Nets",
     };
     if (opened != null or view.pull_tab != null) {
-        if (try ymui.button(ctx, @src(), title, .{
-            .style = .subtle,
+        if (try ymui.Button.wide(ctx, @src(), title, .{
+            .variant = .subtle,
             .tag = "files_back",
             .role = .small,
         })) {
@@ -1430,9 +1430,9 @@ pub fn panel_strip(
     try ymui.spacer(ctx, @src(), .none);
     _ = try view_launcher(view, ctx, sizes, .right, null, terminals);
     if (maxed) {
-        if (try ymui.button(ctx, @src(), "Restore layout", .{
+        if (try ymui.Button.wide(ctx, @src(), "Restore layout", .{
             .tag = "panel_restore",
-            .style = .subtle,
+            .variant = .subtle,
             .on = true,
         })) {
             action = .restore;
@@ -1463,9 +1463,9 @@ fn terminal_tabs(ctx: *Context, sizes: Sizes, tabs: *TerminalTabs) Error!Action 
         defer ymui.row_end(ctx);
         var title: [24]u8 = undefined;
         const label = std.mem.print(&title, "Terminal {d}", .{number}) catch unreachable;
-        if (try ymui.button(ctx, @src(), label, .{
+        if (try ymui.Button.wide(ctx, @src(), label, .{
             .tag = "terminal_tab",
-            .style = .subtle,
+            .variant = .subtle,
             .role = .small,
             .on = selected,
         })) {
@@ -2954,9 +2954,14 @@ fn square(
     disabled: bool,
     tag: []const u8,
 ) Error!bool {
-    const id = try ctx.make_id(src, .none);
-    const options: IconButton.Options = .{ .tag = tag, .selected = on, .disabled = disabled };
-    return (try IconButton.draw(ctx, id, icon, size, options)).fired();
+    return IconButton.button(ctx, src, icon, .{
+        .tag = tag,
+        .shape = .fixed,
+        .side = size,
+        .tab = false,
+        .on = on,
+        .disabled = disabled,
+    });
 }
 
 /// An empty element `width` wide; none for a width of 0.

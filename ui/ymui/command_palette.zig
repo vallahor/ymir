@@ -8,7 +8,7 @@ const lists = @import("list.zig");
 const element = @import("element.zig");
 const event = @import("event.zig");
 const KeyHint = @import("kit/key_hint.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const id_file = @import("id.zig");
 const Context = context.Context;
 const Error = context.Error;
@@ -196,7 +196,7 @@ pub fn command_palette(
     var result: Result = .{};
     if (state.parent != null) {
         const back = if (escape) |key| key.handled else false;
-        if (back or try buttons.button(ctx, @src(), "Back", .{
+        if (back or try Button.draw(ctx, @src(), "Back", .{
             .tag = options.back_tag,
             .tab_index = options.tab_index,
             .variant = .subtle,

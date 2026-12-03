@@ -1190,7 +1190,7 @@ pub fn draw(
     });
     ymui.column_end(ctx);
 
-    if (try ymui.buttons.button(ctx, @src(), TEXT_COPY, .{
+    if (try ymui.Button.draw(ctx, @src(), TEXT_COPY, .{
         .tag = "plan_copy",
         .icon = .copy,
         .size = .compact,
@@ -1200,7 +1200,7 @@ pub fn draw(
         try ctx.copy(md);
         action = .copied;
     }
-    if (try ymui.buttons.button(ctx, @src(), TEXT_EXPORT, .{
+    if (try ymui.Button.draw(ctx, @src(), TEXT_EXPORT, .{
         .tag = "plan_export",
         .icon = .download,
         .size = .compact,

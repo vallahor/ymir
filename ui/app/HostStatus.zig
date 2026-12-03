@@ -105,7 +105,7 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
         .side(.above)
         .show(ctx);
     switch (status.state) {
-        .failed, .retrying => if (try ymui.button(ctx, @src(), "Retry", .{
+        .failed, .retrying => if (try ymui.Button.wide(ctx, @src(), "Retry", .{
             .tag = "host_retry",
         })) {
             status.action = .retry;
@@ -116,7 +116,7 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
                 "Restart: its sessions reconnect"
             else
                 "Restart host";
-            if (try ymui.button(ctx, @src(), label, .{ .tag = "host_restart" })) {
+            if (try ymui.Button.wide(ctx, @src(), label, .{ .tag = "host_restart" })) {
                 if (status.confirm) status.action = .restart;
                 status.confirm = !status.confirm;
                 ctx.refresh(@src());

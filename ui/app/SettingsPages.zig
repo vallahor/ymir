@@ -238,7 +238,7 @@ pub fn draw_appearance_layout(ctx: *Context, cs: *ClientSettings) Error!void {
         ctx.refresh(@src());
     }
     var outline_on = !cs.rail_hidden;
-    if (try ymui.toggle(ctx, @src(), "", &outline_on, .{ .tag = "set_outline" })) {
+    if (try ymui.Toggle.draw(ctx, @src(), "", &outline_on, .{ .tag = "set_outline" })) {
         cs.rail_hidden = !outline_on;
         ctx.refresh(@src());
     }
@@ -327,7 +327,7 @@ fn text_stepper(
         .align_y = .center,
     });
     defer ymui.row_end(ctx);
-    const less = try ymui.button(ctx, @src(), "−", .{
+    const less = try ymui.Button.wide(ctx, @src(), "−", .{
         .tag = options.less_tag,
         .disabled = !can_down,
     });
@@ -340,7 +340,7 @@ fn text_stepper(
     });
     _ = try ymui.label(ctx, @src(), value_text, .{ .wrap = .none });
     ymui.box_end(ctx);
-    const more = try ymui.button(ctx, @src(), "+", .{
+    const more = try ymui.Button.wide(ctx, @src(), "+", .{
         .tag = options.more_tag,
         .disabled = !can_up,
     });
@@ -363,7 +363,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.images_folded = false;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(ctx, @src(), "", &shown, .{ .tag = "set_images" })) {
+        } else if (try ymui.Toggle.draw(ctx, @src(), "", &shown, .{ .tag = "set_images" })) {
             cs.images_folded = !shown;
             ctx.refresh(@src());
         }
@@ -379,7 +379,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.wrap_lines = false;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(ctx, @src(), "", &cs.wrap_lines, .{ .tag = "set_wrap" })) {
+        } else if (try ymui.Toggle.draw(ctx, @src(), "", &cs.wrap_lines, .{ .tag = "set_wrap" })) {
             ctx.refresh(@src());
         }
     }
@@ -392,7 +392,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.tabs_wheel_reverse = false;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(
+        } else if (try ymui.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -414,7 +414,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.worker_bar_bottom = false;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(ctx, @src(), "", &on_top, .{ .tag = "set_worker_bar" })) {
+        } else if (try ymui.Toggle.draw(ctx, @src(), "", &on_top, .{ .tag = "set_worker_bar" })) {
             cs.worker_bar_bottom = !on_top;
             ctx.refresh(@src());
         }
@@ -557,7 +557,7 @@ pub fn draw_security_local(ctx: *Context, cs: *ClientSettings) Error!void {
         if (row.reset) {
             cs.full_access_quiet = true;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(
+        } else if (try ymui.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -645,7 +645,7 @@ pub fn draw_projects(
         if (row.reset) {
             cs.projects_last = false;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(
+        } else if (try ymui.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -733,7 +733,7 @@ pub fn draw_advanced_local(
         if (row.reset) {
             cs.no_tree_sitter = false;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(ctx, @src(), "", &enabled, .{ .tag = "set_tree_sitter" })) {
+        } else if (try ymui.Toggle.draw(ctx, @src(), "", &enabled, .{ .tag = "set_tree_sitter" })) {
             cs.no_tree_sitter = !enabled;
             ctx.refresh(@src());
         }
@@ -749,7 +749,7 @@ pub fn draw_advanced_local(
         if (row.reset) {
             cs.grammars_auto = false;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(
+        } else if (try ymui.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -771,7 +771,7 @@ pub fn draw_advanced_local(
         if (row.reset) {
             cs.vsync_off = false;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(ctx, @src(), "", &vsync_on, .{ .tag = "set_vsync" })) {
+        } else if (try ymui.Toggle.draw(ctx, @src(), "", &vsync_on, .{ .tag = "set_vsync" })) {
             cs.vsync_off = !vsync_on;
             ctx.refresh(@src());
         }
@@ -797,7 +797,7 @@ pub fn draw_advanced_local(
         if (row.reset) {
             cs.update_check = false;
             ctx.refresh(@src());
-        } else if (try ymui.toggle(
+        } else if (try ymui.Toggle.draw(
             ctx,
             @src(),
             "",
@@ -854,7 +854,7 @@ pub fn draw_auto_skills(
             .description("On: this project uses only its own list. " ++
                 "Off: the list for all projects applies.")
             .begin(ctx, @src());
-        if (try ymui.toggle(ctx, @src(), "", &own, .{ .tag = "skills_own" })) {
+        if (try ymui.Toggle.draw(ctx, @src(), "", &own, .{ .tag = "skills_own" })) {
             try auto_skills_set_own(gpa, auto_skills, auto_skills_project, project_root, own);
             ctx.refresh(@src());
         }
@@ -880,7 +880,7 @@ pub fn draw_auto_skills(
         var is_on = state.is_pinned(active_list, name);
         var tag_buf: [32]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "auto_skill_{d}", .{idx}) catch unreachable;
-        if (try ymui.toggle(ctx, @src(), "", &is_on, .{
+        if (try ymui.Toggle.draw(ctx, @src(), "", &is_on, .{
             .key = .{ .number = @intCast(idx) },
             .tag = tag,
         })) {

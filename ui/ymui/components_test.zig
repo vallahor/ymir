@@ -3,7 +3,6 @@
 //! frame-record parity with existing ymui widgets, zero per-frame allocations, and slot limits.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
 const command = @import("command.zig");
 const component = @import("component.zig");
 const components = @import("components.zig");
@@ -35,6 +34,11 @@ const Tabs = components.Tabs;
 const DiffStat = components.DiffStat;
 const Picker = components.Picker;
 const ListRow = components.ListRow;
+const Spinner = components.Spinner;
+const Badge = components.Badge;
+const KeyHint = components.KeyHint;
+const Toggle = components.Toggle;
+const Clipboard = components.Clipboard;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -204,7 +208,7 @@ test "components: Button matches buttons.button frame record byte for byte" {
     const OldScreen = struct {
         pub fn run(_: @This(), ctx: *Context) Error!void {
             _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
-            _ = try buttons.button(ctx, @src(), "Deploy", .{
+            _ = try Button.draw(ctx, @src(), "Deploy", .{
                 .tag = "btn",
                 .variant = .primary,
                 .size = .medium,
@@ -297,7 +301,7 @@ test "components: IconButton parity, tooltip on hover, and loading state" {
     const OldScreen = struct {
         pub fn run(_: @This(), ctx: *Context) Error!void {
             _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
-            _ = try buttons.icon_only(ctx, @src(), .settings, .{
+            _ = try IconButton.button(ctx, @src(), .settings, .{
                 .tag = "gear",
                 .size = .medium,
                 .accessible_label = "Settings",
@@ -357,7 +361,11 @@ test "components: IconButton parity, tooltip on hover, and loading state" {
 const PlainOld = struct {
     pub fn run(_: @This(), ctx: *Context) Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
-        _ = try component.icon_button(ctx, @src(), .close, .{ .tag = "x", .tip = "Close" });
+        _ = try IconButton.button(ctx, @src(), .close, .{
+            .tag = "x",
+            .size = .medium,
+            .tooltip_text = "Close",
+        });
         element.box_end(ctx);
     }
 };
@@ -367,7 +375,7 @@ const PlainNew = struct {
 
     pub fn render(plain: *PlainNew, _: *Window, cx: *elements.Cx(PlainNew)) Element {
         _ = plain;
-        return div().gap(.sm).p(.sm).child(IconButton.plain("x", .close).tag("x")
+        return div().gap(.sm).p(.sm).child(IconButton.new("x", .close).size(.md).tag("x")
             .tooltip_with("Close", .{ .side = .below }).on_click(cx.listener(clicked)));
     }
 
@@ -378,7 +386,7 @@ const PlainNew = struct {
 
 // no reference test: the reference app has no element API
 // (git grep -n "fn div" a0301b53d -- src: 0 hits)
-test "components: IconButton.plain records as component.icon_button, and a click fires" {
+test "components: a medium IconButton records as IconButton.button, and a click fires" {
     for ([_]metrics.Metrics{ PIXELS, .cells(40, 8) }) |frame_metrics| {
         const old_ctx = try Context.create(gpa, .{});
         defer old_ctx.destroy(gpa);
@@ -1132,6 +1140,12 @@ test "components: GalleryKit components page renders and handles clicks in pixel
         var kit: GalleryKit = .{ .page = .components };
         _ = try t.settle(ctx, &kit);
         try expect(has(&t, "\"Add message\""));
+        const kit_tags = [_][]const u8{
+            "comp_kit_badge",  "comp_kit_spinner",  "comp_kit_toggle",
+            "comp_kit_copy",   "comp_kit_fixed",    "comp_kit_row",
+            "comp_kit_picker", "comp_kit_list_row",
+        };
+        for (kit_tags) |kit_tag| try expect(ctx.find_tag(kit_tag) != null);
         if (m.unit == .pixel) {
             const xs = ctx.box_of(ctx.find_tag("comp_b_xs").?).?;
             const sm = ctx.box_of(ctx.find_tag("comp_b_sm").?).?;
@@ -1150,5 +1164,156 @@ test "components: GalleryKit components page renders and handles clicks in pixel
         try t.click_tag(ctx, "comp_add_msg");
         _ = try t.settle(ctx, &kit);
         try expect_equal(@as(u32, 1), kit.components_page.clicks);
+    }
+}
+
+// no reference test: git grep -n "fn div" a0301b53d -- src has 0 hits; the reference app has
+// no element API, so the element is checked against the begin/end spinner.
+test "components: Spinner records as Spinner.draw in pixels and cells" {
+    const Old = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
+            try Spinner.draw(ctx, @src(), .{ .tag = "spin", .size = .medium });
+            try Spinner.draw(ctx, @src(), .{ .tag = "off", .disabled = true });
+            element.box_end(ctx);
+        }
+    };
+    const New = struct {
+        pub fn render(_: *@This(), _: *Window, _: *elements.Cx(@This())) Element {
+            return div().gap(.sm).p(.sm)
+                .child(Spinner.new("spin").tag("spin").size(.md))
+                .child(Spinner.new("off").tag("off").disabled(true));
+        }
+    };
+    for ([2]metrics.Metrics{ PIXELS, CELLS }) |m| {
+        const old_ctx = try Context.create(gpa, .{});
+        defer old_ctx.destroy(gpa);
+        var old_t: Testing = .init(gpa, m);
+        defer old_t.deinit();
+        _ = try old_t.settle(old_ctx, Old{});
+        const new_ctx = try Context.create(gpa, .{});
+        defer new_ctx.destroy(gpa);
+        var new_t: Testing = .init(gpa, m);
+        defer new_t.deinit();
+        var view: New = .{};
+        _ = try new_t.settle(new_ctx, elements.Root(New){ .view = &view });
+        try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+    }
+}
+
+// no reference test: git grep -n "fn div" a0301b53d -- src has 0 hits; the reference app has
+// no element API, so the element is checked against the begin/end badge.
+test "components: Badge records as Badge.draw beside a KeyHint in pixels and cells" {
+    const Old = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
+            try Badge.draw(ctx, @src(), "Online", .{ .tag = "on", .tone = .success });
+            try Badge.draw(ctx, @src(), "Off", .{ .tag = "off", .disabled = true });
+            try KeyHint.put(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
+            element.box_end(ctx);
+        }
+    };
+    const New = struct {
+        pub fn render(_: *@This(), _: *Window, _: *elements.Cx(@This())) Element {
+            return div().gap(.sm).p(.sm)
+                .child(Badge.new("Online", .success).tag("on"))
+                .child(Badge.new("Off", .neutral).tag("off").disabled(true))
+                .child(KeyHint.new("Cmd+K").tag("kbd"));
+        }
+    };
+    for ([2]metrics.Metrics{ PIXELS, CELLS }) |m| {
+        const old_ctx = try Context.create(gpa, .{});
+        defer old_ctx.destroy(gpa);
+        var old_t: Testing = .init(gpa, m);
+        defer old_t.deinit();
+        _ = try old_t.settle(old_ctx, Old{});
+        const new_ctx = try Context.create(gpa, .{});
+        defer new_ctx.destroy(gpa);
+        var new_t: Testing = .init(gpa, m);
+        defer new_t.deinit();
+        var view: New = .{};
+        _ = try new_t.settle(new_ctx, elements.Root(New){ .view = &view });
+        try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+    }
+}
+
+// no reference test: git grep -n "fn div" a0301b53d -- src has 0 hits; the reference app has
+// no element API, so the element is checked against the begin/end switch.
+test "components: Toggle records as Toggle.draw and its click fires the listener" {
+    const Old = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
+            var on = true;
+            _ = try Toggle.draw(ctx, @src(), "Wrap", &on, .{ .tag = "wrap" });
+            var off = false;
+            _ = try Toggle.draw(ctx, @src(), "Off", &off, .{ .tag = "off", .disabled = true });
+            element.box_end(ctx);
+        }
+    };
+    const New = struct {
+        on: bool = true,
+        clicks: u32 = 0,
+        pub fn render(view: *@This(), _: *Window, cx: *elements.Cx(@This())) Element {
+            return div().gap(.sm).p(.sm)
+                .child(Toggle.new("wrap").label("Wrap").selected(view.on).tag("wrap")
+                    .on_click(cx.listener(flip)))
+                .child(Toggle.new("off").label("Off").tag("off").disabled(true));
+        }
+        fn flip(view: *@This(), _: *elements.Cx(@This())) void {
+            view.clicks += 1;
+        }
+    };
+    for ([2]metrics.Metrics{ PIXELS, CELLS }) |m| {
+        const old_ctx = try Context.create(gpa, .{});
+        defer old_ctx.destroy(gpa);
+        var old_t: Testing = .init(gpa, m);
+        defer old_t.deinit();
+        _ = try old_t.settle(old_ctx, Old{});
+        const new_ctx = try Context.create(gpa, .{});
+        defer new_ctx.destroy(gpa);
+        var new_t: Testing = .init(gpa, m);
+        defer new_t.deinit();
+        var view: New = .{};
+        const root: elements.Root(New) = .{ .view = &view };
+        _ = try new_t.settle(new_ctx, root);
+        try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+        try new_t.click_tag(new_ctx, "wrap");
+        _ = try new_t.settle(new_ctx, root);
+        try expect_equal(@as(u32, 1), view.clicks);
+    }
+}
+
+// no reference test: git grep -n "fn div" a0301b53d -- src has 0 hits; the reference app has
+// no element API, so the element is checked against the begin/end copy button.
+test "components: Clipboard records as Clipboard.draw and a click copies its value" {
+    const Old = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .padding = .sm });
+            _ = try Clipboard.draw(ctx, @src(), "src/a.zig", .{ .tag = "copy" });
+            element.box_end(ctx);
+        }
+    };
+    const New = struct {
+        pub fn render(_: *@This(), _: *Window, _: *elements.Cx(@This())) Element {
+            return div().p(.sm).child(Clipboard.new("src/a.zig").tag("copy"));
+        }
+    };
+    for ([2]metrics.Metrics{ PIXELS, CELLS }) |m| {
+        const old_ctx = try Context.create(gpa, .{});
+        defer old_ctx.destroy(gpa);
+        var old_t: Testing = .init(gpa, m);
+        defer old_t.deinit();
+        _ = try old_t.settle(old_ctx, Old{});
+        const new_ctx = try Context.create(gpa, .{});
+        defer new_ctx.destroy(gpa);
+        var new_t: Testing = .init(gpa, m);
+        defer new_t.deinit();
+        var view: New = .{};
+        const root: elements.Root(New) = .{ .view = &view };
+        _ = try new_t.settle(new_ctx, root);
+        try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+        try new_t.click_tag(new_ctx, "copy");
+        _ = try new_t.settle(new_ctx, root);
+        try std.testing.expectEqualStrings("src/a.zig", new_t.clipboard_text());
     }
 }

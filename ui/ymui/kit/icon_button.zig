@@ -1,12 +1,12 @@
-//! A square icon button with an optional tooltip and a loading spinner.
+//! IconButton: a square button with one icon, an optional tooltip and a loading spinner.
 //! `IconButton.new(name, icon)` takes the control sizes (Compact 18 / Default 22 / Medium 28 /
-//! Large 32); `plain(name, icon)` the frameless button of `component.icon_button`;
-//! `fixed(name, icon, side)` an exact side (a toolbar control); `row(name, icon,
+//! Large 32); `fixed(name, icon, side)` an exact side (a toolbar control); `row(name, icon,
 //! side)` the action of a list row: no fill at rest, the hover fill under the pointer, a faint
-//! icon that turns to text on hover and to the success color while selected.
+//! icon that turns to text on hover and to the success color while selected; `action(name,
+//! icon, side)` a round action shown on a row under the pointer: a muted icon at rest, a strong
+//! icon on the hover fill. `button` and `draw` are the same button for a begin/end screen.
 
 const std = @import("std");
-const buttons = @import("../buttons.zig");
 const command = @import("../command.zig");
 const component = @import("../component.zig");
 const components = @import("../components.zig");
@@ -14,19 +14,74 @@ const context = @import("../context.zig");
 const element = @import("../element.zig");
 const elements = @import("../elements.zig");
 const id_file = @import("../id.zig");
+const metrics = @import("../metrics.zig");
 const progress = @import("../progress.zig");
+const Spinner = @import("spinner.zig");
 const tooltip_file = @import("../tooltip.zig");
+const Button = @import("button.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
 const Id = id_file.Id;
+const Key = id_file.Key;
+const SourceLocation = std.lang.SourceLocation;
 const Window = elements.Window;
+
+/// The box of the button.
+pub const Shape = enum(u8) {
+    /// As high as the control `size`, in the look of `variant`, the hover eased.
+    control,
+    /// `side` wide in the icon look; one line high in cells, the icon at its start.
+    fixed,
+    /// `fixed` as the action of a list row: the selection shows in the icon's color.
+    row,
+    /// `side` wide and high, round: a muted icon at rest, a strong icon on the hover fill. No
+    /// tab stop; the tooltip shows above.
+    action,
+};
+
+pub const Options = struct {
+    key: Key = .none,
+    tag: []const u8 = "",
+    /// Empty: the name of the icon for the control shape, none for the others.
+    accessible_label: []const u8 = "",
+    shape: Shape = .control,
+    variant: Button.Variant = .icon,
+    size: metrics.ControlSize = .default,
+    /// The side of the fixed and row shapes, in the frame's unit.
+    side: f32 = 0,
+    semantic: command.Semantic = .button,
+    /// Where the icon sits in the control shape.
+    align_x: element.Align = .center,
+    /// Null: the radius of the style.
+    radius: ?metrics.Radius = null,
+    /// Shown after a hover delay; empty: no tooltip.
+    tooltip_text: []const u8 = "",
+    tooltip_options: tooltip_file.Options = .{},
+    /// False: Tab does not stop on it.
+    tab: bool = true,
+    tab_index: u16 = 0,
+    /// The chosen look; a row action shows it in the icon's color.
+    on: bool = false,
+    disabled: bool = false,
+    /// A spinner replaces the icon; it takes no input.
+    loading: bool = false,
+    /// The icon turns.
+    spin: bool = false,
+    /// Null: by the size, or small for a row action and a close icon.
+    icon_size: ?command.IconSize = null,
+    rotation: f32 = 0,
+    /// Optional hit from a caller that manages focus; the button does not read events or use
+    /// `key` in this case. `button` needs its ID registered in this scope by `ctx.make_id`;
+    /// `draw` takes it from any scope.
+    interaction: ?element.Interaction = null,
+};
 
 const FixedSlot = struct {
     size: f32,
-    row: bool,
+    shape: Shape,
 };
 
 pub fn new(name: []const u8, icon: command.Icon) Element {
@@ -39,27 +94,24 @@ pub fn new(name: []const u8, icon: command.Icon) Element {
         .semantic(.button);
 }
 
-/// The frameless icon button of `component.icon_button`: the icon style, the medium side.
-pub fn plain(name: []const u8, icon: command.Icon) Element {
-    return elements.widget(.{ .lower = lower_plain, .data = 0 })
-        .id(name)
-        .icon(icon)
-        .focusable()
-        .semantic(.button);
-}
-
 /// Square icon button with an exact side in the frame's unit (e.g. a compact toolbar control).
 pub fn fixed(name: []const u8, icon: command.Icon, side: f32) Element {
-    return fixed_slot(name, icon, .{ .size = side, .row = false });
+    return fixed_slot(name, icon, .{ .size = side, .shape = .fixed });
 }
 
 /// The square action of a list row, `side` wide.
 pub fn row(name: []const u8, icon: command.Icon, side: f32) Element {
-    return fixed_slot(name, icon, .{ .size = side, .row = true });
+    return fixed_slot(name, icon, .{ .size = side, .shape = .row });
+}
+
+/// The round action of a row under the pointer, `side` wide.
+pub fn action(name: []const u8, icon: command.Icon, side: f32) Element {
+    return fixed_slot(name, icon, .{ .size = side, .shape = .action });
 }
 
 fn fixed_slot(name: []const u8, icon: command.Icon, slot: FixedSlot) Element {
     assert(slot.size > 0);
+    assert(slot.shape != .control);
     const window = elements.active_window();
     const index = window.alloc_slot(FixedSlot, slot) orelse return .none;
     return elements.widget(.{ .lower = lower_fixed, .data = index })
@@ -71,187 +123,161 @@ fn fixed_slot(name: []const u8, icon: command.Icon, slot: FixedSlot) Element {
 
 fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
-    assert(meta.icon != .none);
-    const inert = meta.disabled or meta.loading;
-    const hit = try element.interact(ctx, @src(), id, .{
-        .tab = if (meta.no_tab_stop) null else .stop,
-        .disabled = inert,
-        .tab_index = meta.tab_index,
-    });
-    const variant = components.variant_of(meta.style);
-    if (!meta.loading and !meta.spin and meta.icon_size == null) {
-        const fired = try buttons.icon_only(ctx, @src(), meta.icon, .{
-            .tag = meta.tag,
-            .variant = variant,
-            .size = meta.control_size,
-            .accessible_label = if (meta.label.len > 0) meta.label else null,
-            .tooltip_text = "",
-            .on = meta.selected,
-            .disabled = meta.disabled,
-            .tab_index = meta.tab_index,
-            .interaction = hit,
-        });
-        if (meta.tooltip_text.len > 0) {
-            try tooltip_file.Tooltip.new(id)
-                .text(meta.tooltip_text)
-                .with(meta.tooltip_options)
-                .show(ctx);
-        }
-        try components.queue_hit_events(ctx, window, meta, id, hit, fired);
-        return;
-    }
-    const disabled_look = meta.disabled or (meta.loading and variant != .danger);
-    const states = hit.states(meta.selected, disabled_look);
-    const resolved = try element.resolve_hover(ctx, @src(), id, variant.style(), states);
-    const height = ctx.metrics.control_height(meta.control_size);
-    const pixel = ctx.metrics.unit == .pixel;
-    try element.styled_open(ctx, id, resolved, .{
-        .tag = meta.tag,
-        .semantic = .button,
-        .accessible_label = if (meta.label.len > 0) meta.label else @tagName(meta.icon),
-        .width = if (pixel) .{ .fixed = height } else .fit,
-        .height = if (pixel) .{ .fixed = height } else .fit,
-        .padding = if (pixel) .none else .xs,
-        .align_x = .center,
-        .align_y = .center,
-        .overlay_border = true,
-    });
-    if (meta.tooltip_text.len > 0) {
-        try tooltip_file.Tooltip.new(id)
-            .text(meta.tooltip_text)
-            .with(meta.tooltip_options)
-            .show(ctx);
-    }
-    const icon_size = meta.icon_size orelse progress.icon_size_of(meta.control_size);
-    const spinning = meta.loading or meta.spin;
-    const face: ?progress.SpinFace = if (spinning) progress.spin_face(ctx, @src()) else null;
-    const draw_icon = if (meta.loading) command.Icon.loader_circle else meta.icon;
-    _ = try element.label(ctx, @src(), if (face) |f| f.glyph else draw_icon.glyph(), .{
-        .color = resolved.text(),
-        .opacity = resolved.look.text_opacity,
-        .mods = resolved.focus_mark(&ctx.metrics),
-        .icon = draw_icon,
-        .icon_size = icon_size,
-        .rotation = if (face) |f| f.rotation else meta.rotation,
-        .wrap = .none,
-    });
-    ctx.close();
+    const hit = try draw(ctx, id, meta.icon, options_of(meta));
     try components.queue_hit_events(ctx, window, meta, id, hit, hit.fired());
-}
-
-fn lower_plain(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    const hit = try element.interact(ctx, @src(), id, .{
-        .tab = if (meta.no_tab_stop) null else .stop,
-        .disabled = meta.disabled,
-        .tab_index = meta.tab_index,
-    });
-    const fired = try component.icon_button_at(ctx, @src(), id, hit, meta.icon, .{
-        .accessible_label = if (meta.label.len > 0) meta.label else null,
-        .tag = meta.tag,
-        .on = meta.selected,
-        .disabled = meta.disabled,
-        .tab_index = meta.tab_index,
-    });
-    if (meta.tooltip_text.len > 0) {
-        try tooltip_file.Tooltip.new(id)
-            .text(meta.tooltip_text)
-            .with(meta.tooltip_options)
-            .show(ctx);
-    }
-    try components.queue_hit_events(ctx, window, meta, id, hit, fired);
 }
 
 fn lower_fixed(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
     const slot = window.get_slot(FixedSlot, window.widget_of(node).data).*;
-    const hit = try draw(ctx, id, meta.icon, slot.size, .{
-        .tag = meta.tag,
-        .accessible_label = meta.label,
-        .tab = !meta.no_tab_stop,
-        .tab_index = meta.tab_index,
-        .selected = meta.selected,
-        .disabled = meta.disabled,
-        .loading = meta.loading,
-        .spin = meta.spin,
-        .row = slot.row,
-        .icon_size = meta.icon_size,
-        .rotation = meta.rotation,
-    });
-    if (meta.tooltip_text.len > 0) {
-        try tooltip_file.Tooltip.new(id)
-            .text(meta.tooltip_text)
-            .with(meta.tooltip_options)
-            .show(ctx);
-    }
+    var options = options_of(meta);
+    options.shape = slot.shape;
+    options.side = slot.size;
+    const hit = try draw(ctx, id, meta.icon, options);
     try components.queue_hit_events(ctx, window, meta, id, hit, hit.fired());
 }
 
-/// The look and state of `draw`: the methods of `fixed` and `row`.
-pub const Options = struct {
-    tag: []const u8 = "",
-    accessible_label: []const u8 = "",
-    tab: bool = false,
-    tab_index: ?u16 = null,
-    selected: bool = false,
-    disabled: bool = false,
-    loading: bool = false,
-    spin: bool = false,
-    row: bool = false,
-    icon_size: ?command.IconSize = null,
-    rotation: f32 = 0,
-};
+fn options_of(meta: elements.NodeMeta) Options {
+    return .{
+        .tag = meta.tag,
+        .accessible_label = meta.label,
+        .variant = .of(meta.style),
+        .size = meta.control_size,
+        .tooltip_text = meta.tooltip_text,
+        .tooltip_options = meta.tooltip_options,
+        .tab = !meta.no_tab_stop,
+        .tab_index = meta.tab_index,
+        .on = meta.selected,
+        .disabled = meta.disabled,
+        .loading = meta.loading,
+        .spin = meta.spin,
+        .icon_size = meta.icon_size,
+        .rotation = meta.rotation,
+    };
+}
 
-/// `fixed` (or `row`) for a begin/end screen: the button `side` wide under `id`, and its input.
+/// `draw` under the id that `src` and `options.key` give; true when it fired.
+pub fn button(
+    ctx: *Context,
+    src: SourceLocation,
+    icon: command.Icon,
+    options: Options,
+) Error!bool {
+    var id: Id = undefined;
+    if (options.interaction) |hit| {
+        const decl = ctx.ids.get(hit.id) orelse unreachable;
+        assert(decl.parent == (ctx.scope.getLastOrNull() orelse .none));
+        id = hit.id;
+    } else {
+        id = try ctx.make_id(src, options.key);
+    }
+    return (try draw(ctx, id, icon, options)).fired();
+}
+
+/// The button under `id`, and its input: Enter or Space fires it while it holds the focus.
 pub fn draw(
     ctx: *Context,
     id: Id,
     icon: command.Icon,
-    side: f32,
     options: Options,
 ) Error!element.Interaction {
     assert(icon != .none);
-    assert(side > 0);
+    if (options.shape != .control) assert(options.side > 0);
     const inert = options.disabled or options.loading;
-    const hit = try element.interact(ctx, @src(), id, .{
-        .tab = if (options.tab) .stop else null,
+    const interact: element.InteractOptions = .{
+        .tab = if (options.tab and options.shape != .action) .stop else null,
         .disabled = inert,
-        .tab_index = options.tab_index orelse 0,
-    });
-    // A row action shows its selection in the icon's color, not in a fill.
-    const states = hit.states(options.selected and !options.row, inert);
-    var resolved = element.resolve(ctx, .icon, .none, states);
-    if (options.row) {
-        resolved.radius = .chip;
-        resolved.look.fill = if (hit.hovered) .hover else .none;
-        resolved.look.text = if (options.selected)
-            .success
-        else if (hit.hovered) .text else .faint;
+        .tab_index = options.tab_index,
+    };
+    // A supplied hit may come from a scope outside the button (a row reads it first).
+    var hit: element.Interaction = undefined;
+    if (options.interaction) |supplied| {
+        assert(supplied.id == id);
+        hit = if (inert) .{ .id = id } else supplied;
+    } else {
+        hit = try element.interact(ctx, @src(), id, interact);
     }
+    const row_shape = options.shape == .row;
     const pixel = ctx.metrics.unit == .pixel;
-    try element.styled_open(ctx, id, resolved, .{
+    var resolved: element.Resolved = undefined;
+    var box: element.BoxOptions = .{
         .tag = options.tag,
-        .semantic = .button,
+        .semantic = options.semantic,
         .accessible_label = options.accessible_label,
-        .width = .{ .fixed = side },
-        // A cell button is one line high.
-        .height = .{ .fixed = if (pixel) side else @min(side, ctx.metrics.line) },
-        // In a terminal the icon sits at the start, on a whole cell.
-        .align_x = if (pixel) .center else .start,
+        .align_x = .center,
         .align_y = .center,
-    });
+    };
+    switch (options.shape) {
+        .control => {
+            // A loading danger button keeps its normal tint. It is still disabled for input.
+            const disabled_look = options.disabled or
+                (options.loading and options.variant != .danger);
+            const states = hit.states(options.on, disabled_look);
+            const style_id = options.variant.style();
+            resolved = try element.resolve_hover(ctx, @src(), id, style_id, states);
+            const height = ctx.metrics.control_height(options.size);
+            if (box.accessible_label.len == 0) box.accessible_label = @tagName(icon);
+            box.width = if (pixel) .{ .fixed = height } else .fit;
+            box.height = if (pixel) .{ .fixed = height } else .fit;
+            box.padding = if (pixel) .none else .xs;
+            box.gap = .xs;
+            box.overlay_border = true;
+            box.align_x = options.align_x;
+        },
+        .action => {
+            const states = hit.states(false, inert);
+            resolved = element.resolve(ctx, .icon, .none, states);
+            resolved.radius = .round;
+            resolved.look.fill = if (hit.hovered) .hover else .none;
+            resolved.look.fill_opacity = 255;
+            resolved.fill_override = null;
+            resolved.look.text = if (hit.hovered) .strong else .muted;
+            box.width = .{ .fixed = options.side };
+            box.height = .{ .fixed = options.side };
+        },
+        .fixed, .row => {
+            // A row action shows its selection in the icon's color, not in a fill.
+            const states = hit.states(options.on and !row_shape, inert);
+            resolved = element.resolve(ctx, .icon, .none, states);
+            if (row_shape) {
+                resolved.radius = .chip;
+                resolved.look.fill = if (hit.hovered) .hover else .none;
+                resolved.look.text = if (options.on)
+                    .success
+                else if (hit.hovered) .text else .faint;
+            }
+            box.width = .{ .fixed = options.side };
+            // A cell button is one line high, its icon at the start on a whole cell.
+            const line = ctx.metrics.line;
+            box.height = .{ .fixed = if (pixel) options.side else @min(options.side, line) };
+            box.align_x = if (pixel) .center else .start;
+        },
+    }
+    if (options.radius) |radius| resolved.radius = radius;
+    try element.styled_open(ctx, id, resolved, box);
+    var tip = options.tooltip_options;
+    if (options.shape == .action) tip.side = .above;
+    try tooltip_file.Tooltip.new(id).text(options.tooltip_text).with(tip).show(ctx);
+    const control = options.shape == .control;
     const spinning = options.loading or options.spin;
-    const face: ?progress.SpinFace = if (spinning) progress.spin_face(ctx, @src()) else null;
     const draw_icon = if (options.loading) command.Icon.loader_circle else icon;
-    const icon_size: command.IconSize = options.icon_size orelse
-        if (options.row or draw_icon == .close) .small else .medium;
+    const face: ?Spinner.Face = if (spinning)
+        Spinner.face(ctx, @src(), Spinner.PERIOD_MS)
+    else
+        null;
+    const icon_size: command.IconSize = options.icon_size orelse if (control)
+        progress.icon_size_of(options.size)
+    else if (row_shape or draw_icon == .close) .small else .medium;
     _ = try element.label(ctx, @src(), if (face) |f| f.glyph else draw_icon.glyph(), .{
         .color = resolved.text(),
-        .icon_size = icon_size,
+        .opacity = if (control) resolved.look.text_opacity else 255,
+        .mods = if (control) resolved.focus_mark(&ctx.metrics) else .{},
         .icon = draw_icon,
+        .icon_size = icon_size,
         .rotation = if (face) |f| f.rotation else options.rotation,
         .wrap = .none,
     });
     ctx.close();
+    if (inert) assert(!hit.fired());
     return hit;
 }

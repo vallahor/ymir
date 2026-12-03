@@ -726,7 +726,7 @@ pub fn plan_nav_button(
     enabled: bool,
     tip: []const u8,
 ) DrawError!bool {
-    const clicked = try ymui.buttons.icon_only(ctx, @src(), icon, .{
+    const clicked = try ymui.IconButton.button(ctx, @src(), icon, .{
         .tag = tag,
         .key = .{ .text = tag },
         .size = .compact,
@@ -920,7 +920,7 @@ pub fn worker_plan_popup(
         .wrap = .none,
     });
     ymui.row_end(ctx);
-    if (try ymui.buttons.icon_only(ctx, @src(), .close, .{
+    if (try ymui.IconButton.button(ctx, @src(), .close, .{
         .tag = "worker_plan_close",
         .size = .compact,
         .accessible_label = "Close",

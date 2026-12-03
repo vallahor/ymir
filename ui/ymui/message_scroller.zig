@@ -4,7 +4,7 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const measured = @import("measured_list.zig");
 const scroll = @import("scroll.zig");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const id_file = @import("id.zig");
 const Context = context.Context;
 const SourceLocation = std.lang.SourceLocation;
@@ -236,7 +236,7 @@ fn jump_button(ctx: *Context, options: ScrollerOptions) context.Error!bool {
     };
     try ctx.open(try ctx.make_id(@src(), .none), decl, .{});
     defer ctx.close();
-    return buttons.button(ctx, @src(), "Jump to latest", .{
+    return Button.draw(ctx, @src(), "Jump to latest", .{
         .tag = options.jump_tag,
         .size = .compact,
         .variant = .primary,

@@ -1,7 +1,8 @@
 //! Action menus with caller-owned visibility and selection. Each item names its parent index.
 
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
+const IconButton = @import("kit/icon_button.zig");
 const command = @import("command.zig");
 const component = @import("component.zig");
 const context = @import("context.zig");
@@ -59,7 +60,7 @@ pub const Result = struct {
 
 pub const DropdownOptions = struct {
     menu: MenuOptions = .{},
-    button: buttons.ButtonOptions = .{},
+    button: Button.Options = .{},
     trigger_tag: []const u8 = "",
 };
 
@@ -161,13 +162,13 @@ pub fn dropdown_button(
     defer element.box_end(ctx);
     var primary = options.button;
     primary.disabled = primary.disabled or options.menu.disabled;
-    const fired = try buttons.button(ctx, @src(), label, primary);
-    const trigger = try buttons.icon_only(ctx, @src(), .chevron_down, .{
+    const fired = try Button.draw(ctx, @src(), label, primary);
+    const trigger = try IconButton.button(ctx, @src(), .chevron_down, .{
         .accessible_label = "Open menu",
         .tag = options.trigger_tag,
         .disabled = primary.disabled or primary.loading,
-        .variant = primary.variant,
-        .size = primary.size,
+        .variant = primary.variant orelse .secondary,
+        .size = primary.size orelse .default,
         .tab_index = options.menu.tab_index,
     });
     if (trigger) open.* = !open.*;

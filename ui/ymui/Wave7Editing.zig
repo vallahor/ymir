@@ -1,7 +1,7 @@
 //! The editor and tags input on one gallery page.
 const Wave7Editing = @This();
 const std = @import("std");
-const buttons = @import("buttons.zig");
+const Button = @import("kit/button.zig");
 const component = @import("component.zig");
 const SectionHeader = @import("kit/section_header.zig");
 const context = @import("context.zig");
@@ -45,7 +45,7 @@ pub fn draw(page: *Wave7Editing, ctx: *Context) Error!void {
     var syntax: [2]editor.CodeSpan = undefined;
     const spans = sample_spans(source.text(), &syntax);
     const fold = sample_fold(source.text());
-    if (try buttons.button(ctx, @src(), if (page.folded) "Show body" else "Fold body", .{
+    if (try Button.draw(ctx, @src(), if (page.folded) "Show body" else "Fold body", .{
         .tag = "editing-fold",
         .size = .medium,
         .disabled = fold == null,

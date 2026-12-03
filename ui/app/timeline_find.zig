@@ -282,10 +282,13 @@ pub const Find = struct {
         const changed = find.index.sync(model, buffer.text());
         if (edited.changed) find.index.current = first_match(view, model);
         const empty = find.index.count == 0;
-        if (try ymui.button(ctx, @src(), "↑", .{ .tag = "find_previous", .disabled = empty })) {
+        if (try ymui.Button.wide(ctx, @src(), "↑", .{
+            .tag = "find_previous",
+            .disabled = empty,
+        })) {
             find.distance -= 1;
         }
-        if (try ymui.button(ctx, @src(), "↓", .{ .tag = "find_next", .disabled = empty })) {
+        if (try ymui.Button.wide(ctx, @src(), "↓", .{ .tag = "find_next", .disabled = empty })) {
             find.distance += 1;
         }
         find.go = find.go or edited.changed or changed or find.distance != 0;
@@ -299,7 +302,7 @@ pub const Find = struct {
         }) catch unreachable;
         const label = if (find.len == 0) "" else if (empty) "No results" else count;
         _ = try ymui.label(ctx, @src(), label, .{ .tag = "find_count", .wrap = .none });
-        if (try ymui.button(ctx, @src(), "×", .{ .tag = "find_close" })) find.closing = true;
+        if (try ymui.Button.wide(ctx, @src(), "×", .{ .tag = "find_close" })) find.closing = true;
     }
 
     /// A new query starts near the current reading position, not at the start of history.

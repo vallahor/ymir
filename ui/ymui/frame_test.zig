@@ -2,6 +2,7 @@
 //! rules on real layouts, and the id, event and refresh rules.
 
 const std = @import("std");
+const Button = @import("kit/button.zig");
 const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -311,7 +312,7 @@ const OneButton = struct {
     clicks: *u32,
 
     pub fn run(screen: OneButton, ctx: *Context) Error!void {
-        if (try element.button(ctx, @src(), "go", .{})) screen.clicks.* += 1;
+        if (try Button.wide(ctx, @src(), "go", .{})) screen.clicks.* += 1;
     }
 };
 

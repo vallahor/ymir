@@ -1,6 +1,7 @@
 //! Exercise selections, nested paths, scrolling and geometry through whole frames.
 
 const std = @import("std");
+const Button = @import("kit/button.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const event = @import("event.zig");
@@ -51,7 +52,7 @@ const Screen = struct {
             .anchor, .context_menu => action: {
                 const src = @src();
                 const anchor = id_file.make(ctx.scope.items[ctx.scope.items.len - 1], src, .none);
-                if (try element.button(ctx, src, "Open", .{ .tag = "trigger" })) {
+                if (try Button.wide(ctx, src, "Open", .{ .tag = "trigger" })) {
                     if (screen.mode == .anchor) screen.open = true;
                 }
                 break :action if (screen.mode == .anchor)

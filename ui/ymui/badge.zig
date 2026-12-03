@@ -1,7 +1,8 @@
-//! Small status labels: a badge (a pill with a tone) and the chip look that the kit's KeyHint
-//! shares. A badge takes no events and no tab stop.
+//! Small status labels: the tone of a badge and a progress bar, the chip look that Badge,
+//! KeyHint and a tag share, and a tag: a chip whose close button requests removal.
 
 const std = @import("std");
+const IconButton = @import("kit/icon_button.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
@@ -25,43 +26,6 @@ pub fn tone_color(tone: Tone) ColorToken {
         .warning => .warning,
         .danger => .danger,
     };
-}
-
-pub const BadgeOptions = struct {
-    key: Key = .none,
-    tag: []const u8 = "",
-    tone: Tone = .neutral,
-    /// The faint look.
-    disabled: bool = false,
-};
-
-/// A pill with a short status text. `neutral` has the chip look; the other tones color the
-/// text and the thin frame with their token over the raised fill.
-pub fn badge(
-    ctx: *Context,
-    src: SourceLocation,
-    text: []const u8,
-    options: BadgeOptions,
-) Error!void {
-    std.debug.assert(text.len > 0);
-    const id = try ctx.make_id(src, options.key);
-    var look = chip_look(ctx, options.disabled);
-    if (options.tone != .neutral and !options.disabled) {
-        look.look.text = tone_color(options.tone);
-        look.look.border = tone_color(options.tone);
-    }
-    look.radius = .pill;
-    try element.styled_open(ctx, id, look, .{
-        .tag = options.tag,
-        .semantic = .status,
-        .accessible_label = text,
-        .height = chip_height(ctx),
-        .padding_x = .sm,
-        .align_y = .center,
-        .overlay_border = true,
-    });
-    _ = try element.label(ctx, src, text, .{ .role = .small, .color = look.text(), .wrap = .none });
-    ctx.close();
 }
 
 /// The chip look. A frame takes a whole cell on each side in a terminal: there the raised fill
@@ -121,7 +85,7 @@ pub fn tag(ctx: *Context, src: SourceLocation, text: []const u8, options: TagOpt
     defer ctx.close();
     _ = try element.label(ctx, src, text, .{ .role = .small, .color = look.text(), .wrap = .none });
     if (!options.removable) return false;
-    return @import("buttons.zig").icon_only(ctx, src, .close, .{
+    return IconButton.button(ctx, src, .close, .{
         .key = TAG_REMOVE_KEY,
         .tag = options.remove_tag,
         .size = .compact,
