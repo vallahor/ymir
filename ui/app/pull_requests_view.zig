@@ -269,20 +269,21 @@ fn row_draw(ctx: *Ctx, id: ymui.Id, row: gh.Row, height: f32, ring: bool) Error!
         .icon = icon,
         .color = state_color(row.state),
     });
-    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), row.title, .{ .role = .bold, .wrap = .none });
     var metadata: [256]u8 = undefined;
     const login = if (row.author) |author| author.login else "";
     const text = std.mem.print(&metadata, "#{d} · {s} · {s}{s}", .{
         row.number, login, row.updatedAt,
         if (row.isDraft) " · Draft" else "",
     }) catch "";
-    if (text.len > 0) _ = try ymui.label(ctx, @src(), text, .{
-        .role = .small,
-        .color = .muted,
-        .wrap = .none,
-    });
-    ymui.column_end(ctx);
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var column = div().at(@src()).flex_col().w(.grow).overflow_x_hidden()
+            .child(elements.text(row.title).text_role(.bold).whitespace_nowrap());
+        if (text.len > 0) column = column.child(elements.text(text).text_role(.small)
+            .text_color(.muted).whitespace_nowrap());
+        try tree.lower(ctx, column);
+    }
     if (row.commits.nodes.len > 0) {
         if (row.commits.nodes[0].commit.statusCheckRollup) |rollup| {
             const check: Icon = switch (rollup.state) {
