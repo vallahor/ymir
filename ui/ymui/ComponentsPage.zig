@@ -32,6 +32,8 @@ const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
 const Chevron = components.Chevron;
 const Rule = components.Rule;
+const KeyHint = components.KeyHint;
+const OptionRow = components.OptionRow;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -183,6 +185,8 @@ fn section_kit(window: *Window) Element {
     const hover_id = ctx.make_id(@src(), .none) catch return .none;
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
         .child(Label.h3("Kit: list rows"))
+        .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
+        .child(OptionRow.new(.{ .hint = "2", .label = "Postgres", .keyed = true }))
         .child(
         div().flex_row().gap(.sm).items_center()
             .child(Label.small("IconTile:").text_color(.muted))
@@ -201,6 +205,9 @@ fn section_kit(window: *Window) Element {
             .child(Label.small("Chevron open, shut:").text_color(.muted))
             .child(Chevron.new(true).text_color(.muted))
             .child(Chevron.new(false).text_color(.muted))
+            .child(Gap.w(16))
+            .child(Label.small("KeyHint:").text_color(.muted))
+            .child(KeyHint.new("Cmd+K"))
             .child(Gap.w(16))
             .child(Label.small("IconTile.lane:").text_color(.muted))
             .child(div().h(.{ .fixed = 24 }).child(IconTile.lane(.brain).text_color(.accent)))
