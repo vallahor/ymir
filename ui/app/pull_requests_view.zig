@@ -43,14 +43,11 @@ pub fn tabs(state: *PullRequests, ctx: *Ctx) Error!void {
 }
 
 pub fn draw(state: *PullRequests, ctx: *Ctx, width: f32) Error!Action {
-    const root = try ymui.column_begin(ctx, @src(), .{
-        .tag = "pull_requests_view",
-        .width = .grow,
-        .height = .grow,
-        .clip_x = true,
-        .clip_y = true,
-    });
-    defer ymui.column_end(ctx);
+    const root = try ctx.make_id(@src(), .none);
+    var tree = elements.open(ctx);
+    const view = try tree.begin_free(ctx, div().with_id(root).flex_col().tag("pull_requests_view")
+        .w(.grow).h(.grow).overflow_hidden());
+    defer view.end(ctx);
     if (!state.project) {
         return notice(ctx, .git_pull_request, "Open a project to see its pull requests", "", .none);
     }
