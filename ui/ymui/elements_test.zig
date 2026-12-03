@@ -628,3 +628,49 @@ test "elements: a card with an overlay border, a shadow and a focus ring records
         try expect_equal(@as(usize, if (ring) 2 else 1), borders);
     }
 }
+
+/// One row of a list as a mount of its own; `id_index` keeps the roots apart.
+const Keyed = struct {
+    index: u32,
+    clicks: u32 = 0,
+
+    const TAGS = [_][]const u8{ "k0", "k1" };
+
+    fn render(keyed: *Keyed, window: *Window, cx: *elements.Cx(Keyed)) Element {
+        _ = window;
+        return div().id_index(keyed.index).tag(TAGS[keyed.index]).w(.{ .fixed = 5 })
+            .h(.{ .fixed = 1 }).on_click(cx.listener(click));
+    }
+
+    fn click(keyed: *Keyed, cx: *elements.Cx(Keyed)) void {
+        _ = cx;
+        keyed.clicks += 1;
+    }
+};
+
+const KeyedRows = struct {
+    rows: [2]Keyed = .{ .{ .index = 0 }, .{ .index = 1 } },
+
+    pub fn run(rows: *KeyedRows, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
+        for (&rows.rows) |*keyed| try elements.mount(ctx, Keyed, keyed, Keyed.render);
+        element.box_end(ctx);
+    }
+};
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: id_index gives each mounted row its own id, and a click reaches one row" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 4));
+    defer t.deinit();
+    var rows: KeyedRows = .{};
+    _ = try t.settle(ctx, &rows);
+    // Two roots at the first place of one scope would be the same id twice.
+    try expect_equal(0, ctx.duplicate_ids);
+    try t.click_tag(ctx, "k1");
+    _ = try t.settle(ctx, &rows);
+    try expect_equal(0, rows.rows[0].clicks);
+    try expect_equal(1, rows.rows[1].clicks);
+}

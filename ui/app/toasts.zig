@@ -618,9 +618,6 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     return action;
 }
 
-/// The ids of the cards: each card is a mount of its own, so its place cannot name it.
-const CARD_NAMES = [TOAST_MAX][]const u8{ "toast_0", "toast_1", "toast_2", "toast_3" };
-
 /// One card of the stack; its listener records the control that was pressed.
 const Card = struct {
     toast: *const Toast,
@@ -647,7 +644,7 @@ const Card = struct {
             .undo => "Undo (⌘Z)",
             .info => null,
         };
-        const box = div().id(CARD_NAMES[card.at]).tag("toast").gap(.lg).bg(.surface)
+        const box = div().id_index(card.at).tag("toast").gap(.lg).bg(.surface)
             .border(.thin).border_color(border).items_center();
         if (ctx.metrics.unit == .pixel) {
             var height = 36 * (ctx.metrics.line / 20);

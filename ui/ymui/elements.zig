@@ -363,6 +363,12 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.name = .{ .text = name };
         return e;
     }
+    /// A stable id from a number (a row index) in the parent's id scope: the root of a mount
+    /// per row takes it, where each root would be the first place of its scope.
+    pub fn id_index(e: Element, index: u32) Element {
+        if (node_of(e)) |n| n.name = .{ .index = index };
+        return e;
+    }
     /// The id of the call site, as the begin/end API makes it (`@src()`).
     pub fn at(e: Element, comptime src: SourceLocation) Element {
         if (node_of(e)) |n| n.name = .{ .src = &struct {
@@ -712,6 +718,7 @@ const Name = union(enum) {
     position,
     text: []const u8,
     src: *const SourceLocation,
+    index: u32,
 };
 
 const Flags = packed struct(u32) {
@@ -1340,6 +1347,7 @@ pub fn Root(comptime V: type) type {
 // The call sites of the lowered ids: one per id form, so names and positions never meet.
 const POSITION_SRC = position_src();
 const NAME_SRC = name_src();
+const INDEX_SRC = index_src();
 const MARGIN_SRC = margin_src();
 const SCROLL_SRC = scroll_src();
 
@@ -1352,6 +1360,9 @@ fn position_src() SourceLocation {
     return @src();
 }
 fn name_src() SourceLocation {
+    return @src();
+}
+fn index_src() SourceLocation {
     return @src();
 }
 fn margin_src() SourceLocation {
@@ -1392,6 +1403,7 @@ fn make_node_id(ctx: *Context, node: *const Node, position: u32) Error!Id {
         // The seed keeps a name apart from a position.
         .text => |name| ctx.make_id_of(NAME_SRC, std.hash.Wyhash.hash(NAME_SEED, name)),
         .src => |location| ctx.make_id(location.*, .none),
+        .index => |index| ctx.make_id_of(INDEX_SRC, index),
     };
 }
 
@@ -1403,6 +1415,7 @@ fn src_and_key(node: *const Node, position: u32) struct { SourceLocation, Key } 
         .position => .{ position_at(position), .none },
         .text => |name| .{ NAME_SRC, .{ .text = name } },
         .src => |location| .{ location.*, .none },
+        .index => |index| .{ INDEX_SRC, .{ .number = index } },
     };
 }
 
