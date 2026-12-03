@@ -406,13 +406,11 @@ pub fn draw_system_details(
     open: *bool,
 ) Error!bool {
     const label = if (open.*) "Hide details" else "Details";
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .width = .grow,
-        .align_x = .center,
-        .gap = .xs,
-    });
-    defer ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var column = try tree.begin(ctx, div().at(@src()).key(index).flex_col().w(.grow)
+        .items_center().gap(.xs));
+    defer column.end(ctx);
     const clicked = try ymui.Button.draw(ctx, @src(), label, .{
         .tag = "err_details",
         .variant = .subtle,
@@ -425,12 +423,8 @@ pub fn draw_system_details(
         ctx.refresh(@src());
     }
     if (open.* and raw.len > 0) {
-        _ = try ymui.label(ctx, @src(), raw, .{
-            .tag = "err_details_raw",
-            .role = .mono,
-            .color = .faint,
-            .wrap = .words,
-        });
+        try column.lower(ctx, kit.Label.mono(raw).tag("err_details_raw").text_color(.faint)
+            .wrap(.words));
     }
     return toggled;
 }
