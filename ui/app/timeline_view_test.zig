@@ -5,6 +5,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const timeline_view = @import("timeline_view.zig");
+const ImagePipeline = @import("ImagePipeline.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
@@ -456,6 +457,10 @@ const MarkdownFrame = struct {
     tz_offset_s: ?i64 = null,
     /// The timeline selection takes the pointer before the draw, as in the app's frame.
     select: bool = false,
+    /// The image loader of the frame, given to the draw when `show_images`.
+    images: ImagePipeline = .empty,
+    show_images: bool = false,
+    images_folded: bool = false,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -501,6 +506,7 @@ const MarkdownFrame = struct {
         f.view.deinit(gpa);
         f.changes.clear();
         f.timeline.deinit();
+        f.images.deinit(gpa);
         f.arena.deinit();
     }
 
@@ -521,6 +527,8 @@ const MarkdownFrame = struct {
             .width = ctx.metrics.size.width,
             .queued = f.queued,
             .tz_offset_s = f.tz_offset_s,
+            .images = if (f.show_images) &f.images else null,
+            .images_folded = f.images_folded,
         });
     }
 
@@ -1490,6 +1498,17 @@ test "user bubble: a sent context block hides; its markers show as chips with th
     try testing.expect(std.mem.find(u8, try broken.record(), "Attached context") != null);
 }
 
+// reference: src/gui/app_layout.odin:583-587 (an inline "[Image #n]" is a chip in the bubble
+// text, not a chip over it)
+test "user bubble: an inline image marker draws an image chip in the text" {
+    var inline_marker = try user_images_frame("see [Image #1]", 1);
+    defer inline_marker.deinit();
+    const shown = try inline_marker.record();
+    try testing.expect(inline_marker.ctx.find_tag("message_image_chip") != null);
+    try testing.expect(std.mem.find(u8, shown, "\"Image 1\"") != null);
+    try testing.expect(std.mem.find(u8, shown, "[Image #1]") == null);
+}
+
 // reference: src/gui/app_layout.odin:583-587 (the chips over the bubble, only when the text has
 // no inline "[Image #n]" chip) and :1138-1152 (right to left, an image icon, "image" / "image %d")
 test "user bubble: image chips show over the bubble only without an inline image marker" {
@@ -1518,6 +1537,36 @@ test "user bubble: image chips show over the bubble only without an inline image
         }
     }
     try testing.expectEqual(@as(u32, 2), icons);
+}
+
+// reference: src/gui/app_layout.odin:649 (`h += user_images(...)` under the bubble) and
+// :1125-1132 (`user_images`: none when no image may show, else the shown ones in a row)
+test "user bubble: the sent images show under the bubble, and not when folded" {
+    var shown = try user_images_frame("look", 2);
+    defer shown.deinit();
+    shown.show_images = true;
+    _ = try shown.frame();
+    _ = try shown.frame();
+    const images_id = shown.ctx.find_tag("user_images") orelse return error.NoImages;
+    const images = shown.ctx.box_of(images_id) orelse return error.NoImages;
+    const bubble_id = shown.ctx.find_tag("user_bubble") orelse return error.NoBubble;
+    const bubble_box = shown.ctx.box_of(bubble_id) orelse return error.NoBubble;
+    try testing.expect(images.height > 0);
+    try testing.expect(images.y >= bubble_box.y + bubble_box.height);
+    const thumb_id = shown.ctx.find_tag("img_thumb_box") orelse return error.NoThumb;
+    const thumb = shown.ctx.box_of(thumb_id) orelse return error.NoThumb;
+    try testing.expect(thumb.y >= images.y);
+    try testing.expect(thumb.y + thumb.height <= images.y + images.height);
+    // The images load from the row: the pipeline asked for the first one.
+    try testing.expect(shown.images.cache.contains("entry:u#1"));
+
+    var folded = try user_images_frame("look", 2);
+    defer folded.deinit();
+    folded.show_images = true;
+    folded.images_folded = true;
+    _ = try folded.frame();
+    _ = try folded.frame();
+    try testing.expectEqual(null, folded.ctx.find_tag("user_images"));
 }
 
 const CONTEXT_ENV = "<diff-ref file=\"src/my x.odin\" lines=\"2-3\">\n+a\n b\n</diff-ref>";

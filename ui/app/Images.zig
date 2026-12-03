@@ -281,6 +281,27 @@ pub fn chip_label(token: []const u8) []const u8 {
     return token[mention.TOK_PAD.len .. token.len - mention.TOK_END.len - ID_BYTES];
 }
 
+/// The number of `image` in `text`, in first-use order of its unique images: the number of
+/// its "[Image #n]" in the sent text (`numbered`). Null when `text` has no chip of it.
+pub fn ordinal(images: *const Images, text: []const u8, image: ImageId) ?u16 {
+    var seen: [COUNT_MAX]ImageId = undefined;
+    var count: u16 = 0;
+    var from: u32 = 0;
+    for (0..text.len) |_| {
+        const token = mention.chip_next(text, from) orelse break;
+        from = token.end;
+        const id = images.image_id(text[token.start..token.end]) orelse continue;
+        const index = std.mem.findScalar(ImageId, seen[0..count], id) orelse index: {
+            if (count == COUNT_MAX) return null;
+            seen[count] = id;
+            count += 1;
+            break :index count - 1;
+        };
+        if (id == image) return @intCast(index + 1);
+    }
+    return null;
+}
+
 pub const ChipLook = struct {
     pitch: f32,
     advance: f32,

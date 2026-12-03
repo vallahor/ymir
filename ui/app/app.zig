@@ -3656,6 +3656,9 @@ pub const App = struct {
                     .now_unix_ms = app.wall_ms,
                     .tz_offset_s = app.tz_offset_s,
                     .empty = if (ready) "" else app.worker_empty_text(&buffer),
+                    .images = &app.images,
+                    .images_folded = app.client_settings.images_folded,
+                    .worker_view = true,
                 },
             );
         }
@@ -4963,6 +4966,8 @@ pub const App = struct {
                 .workers = worker_refs_buf[0..worker_n],
                 .rail_hidden = app.client_settings.rail_hidden,
                 .tz_offset_s = app.tz_offset_s,
+                .images = &app.images,
+                .images_folded = app.client_settings.images_folded,
             });
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);
