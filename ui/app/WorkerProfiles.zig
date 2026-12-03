@@ -15,6 +15,8 @@ const provider_usage = @import("ymir_client").provider_usage;
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const ColorToken = ymui.command.ColorToken;
 const Id = ymui.Id;
 const Point = ymui.Canvas.Point;
@@ -112,8 +114,8 @@ pub fn role_color(role: model.Role) ColorToken {
         .worker => .success,
         .scout => .warning,
         .researcher => .focus,
-        .reviewer => .diff_remove,
-        .planner => .diff_add,
+        .reviewer => .danger,
+        .planner => .success,
         .oracle => .danger,
     };
 }
@@ -300,14 +302,13 @@ fn draw_profiles_section(
 
 fn pills(profiles: *WorkerProfiles, ctx: *Context, narrow: bool) Error!void {
     const items = profiles.config.profiles.items;
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .direction = if (narrow or items.len > 4) .column else .row,
-        .width = .grow,
-        .gap = .xs,
-        .padding_top = .sm,
-        .padding_bottom = .xs,
-    });
-    defer ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    const pill_box = div().at(@src()).w(.grow).gap(.xs).pt(.sm).pb(.xs);
+    const box = try tree.begin_free(ctx, if (narrow or items.len > 4)
+        pill_box.flex_col()
+    else
+        pill_box);
+    defer box.end(ctx);
     for (items, 0..) |profile, at| {
         const index: Index = @fromBackingInt(@as(u8, @intCast(at)));
         var tag_buf: [32]u8 = undefined;
@@ -346,13 +347,9 @@ fn profile_actions(profiles: *WorkerProfiles, ctx: *Context) Error!void {
             }
         }
     }
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .xs,
-        .padding_bottom = .sm,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs).pb(.sm).items_center());
+    defer row.end(ctx);
     if (try controls.text_button(ctx, @src(), "Duplicate", .{
         .tag = "worker_profile_duplicate",
         .style = .filled,
@@ -629,67 +626,38 @@ fn route_table(
     const resolved = model.resolve(profile, near);
     const opts: PageOptions = .{};
 
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "wk_table",
-        .width = .grow,
-        .gap = .xs,
-        .padding_y = .xs,
-    });
-    defer ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    const table = try tree.begin_free(ctx, div().at(@src()).flex_col().tag("wk_table").w(.grow)
+        .gap(.xs).py(.xs));
+    defer table.end(ctx);
 
     const role_w = controls.px(ctx, WK_ROLE_W, 12);
-    // Header row
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .xs,
-        .align_y = .center,
-    });
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = role_w } });
-    _ = try ymui.label(ctx, @src(), "Role", .{ .role = .small, .color = .faint_text });
-    ymui.box_end(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .padding_left = .sm });
-    _ = try ymui.label(ctx, @src(), "Model", .{ .role = .small, .color = .faint_text });
-    ymui.box_end(ctx);
-    if (!two) {
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .padding_left = .sm });
-        _ = try ymui.label(ctx, @src(), "If near a limit", .{
-            .role = .small,
-            .color = .faint_text,
-        });
-        ymui.box_end(ctx);
+    {
+        var header_tree = elements.open(ctx);
+        defer header_tree.close();
+        var header = div().at(@src()).w(.grow).gap(.xs).items_center()
+            .child(div().w(.{ .fixed = role_w }).child(head_text("Role")))
+            .child(div().w(.grow).pl(.sm).child(head_text("Model")));
+        if (!two) header = header.child(div().w(.grow).pl(.sm).child(head_text("If near a limit")));
+        try header_tree.lower(ctx, header);
     }
-    ymui.row_end(ctx);
 
     for (std.enums.values(model.Role)) |role| {
         const route = profile.routes.get(role);
         const res = resolved.get(role);
         const dot_size = controls.px(ctx, 7, 1);
 
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(role) },
-            .width = .grow,
-            .gap = .xs,
-        });
+        var role_tree = elements.open(ctx);
+        const column = try role_tree.begin_free(ctx, div().key(@backingInt(role)).flex_col()
+            .w(.grow).gap(.xs));
+        defer column.end(ctx);
         // Primary line
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .gap = .xs,
-            .align_y = .center,
-        });
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .{ .fixed = role_w },
-            .gap = .xs,
-            .align_y = .center,
-        });
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .{ .fixed = dot_size },
-            .height = .{ .fixed = dot_size },
-            .fill = role_color(role),
-            .radius = .pill,
-        });
-        ymui.box_end(ctx);
-        _ = try ymui.label(ctx, @src(), role_name(role), .{ .wrap = .none });
-        ymui.row_end(ctx);
+        var line_tree = elements.open(ctx);
+        const line = try line_tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs)
+            .items_center().child(div().w(.{ .fixed = role_w }).gap(.xs).items_center()
+            .child(div().w(.{ .fixed = dot_size }).h(.{ .fixed = dot_size })
+                .bg(role_color(role)).rounded(.pill))
+            .child(elements.text(role_name(role)).whitespace_nowrap())));
 
         const mc: ColorToken = if (res.fell)
             .muted
@@ -719,29 +687,22 @@ fn route_table(
         if (!two) {
             try profiles.draw_fallback_cell(ctx, role, route.fallback, res.fell, palette, &opts);
         }
-        ymui.row_end(ctx);
+        line.end(ctx);
 
         if (two) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .gap = .xs,
-                .align_y = .center,
-            });
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = .{ .fixed = role_w },
-                .padding_left = .md,
-            });
-            _ = try ymui.label(ctx, @src(), "If near a limit", .{
-                .role = .small,
-                .color = .faint_text,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
+            var near_tree = elements.open(ctx);
+            const near_row = try near_tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs)
+                .items_center().child(div().w(.{ .fixed = role_w }).pl(.md)
+                .child(head_text("If near a limit").whitespace_nowrap())));
             try profiles.draw_fallback_cell(ctx, role, route.fallback, res.fell, palette, &opts);
-            ymui.row_end(ctx);
+            near_row.end(ctx);
         }
-        ymui.column_end(ctx);
     }
+}
+
+/// A column heading of the route table.
+fn head_text(text: []const u8) elements.Element {
+    return elements.text(text).text_role(.small).text_color(.faint_text);
 }
 
 fn draw_fallback_cell(
@@ -754,17 +715,10 @@ fn draw_fallback_cell(
     opts: *const PageOptions,
 ) Error!void {
     if (role == .main) {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .grow,
-            .padding_left = .sm,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), "The session's model: never switched", .{
-            .role = .small,
-            .color = .faint_text,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().at(@src()).w(.grow).pl(.sm).items_center()
+            .child(head_text("The session's model: never switched").whitespace_nowrap()));
         return;
     }
     const fc: ColorToken = if (fell)
