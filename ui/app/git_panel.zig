@@ -1134,12 +1134,10 @@ pub const Panel = struct {
                     const full = f.staged and !f.working;
                     const mixed = f.staged and f.working;
                     var checked = f.staged;
-                    if (try ymui.checkbox(ctx, @src(), "", &checked, .{
-                        .key = .{ .number = idx },
-                        .tag = "git_status_box",
-                        .mixed = mixed,
-                        .disabled = panel.busy,
-                    })) {
+                    if (try ymui.Checkbox.new(.{ .number = idx }).checked(&checked)
+                        .tag("git_status_box").mixed(mixed).disabled(panel.busy)
+                        .show(ctx, @src()))
+                    {
                         panel.pending_action = if (full)
                             .{ .unstage_file = f.path }
                         else
@@ -1491,10 +1489,9 @@ pub const Panel = struct {
             defer ymui.row_end(ctx);
 
             if (!panel.is_jj) {
-                if (try ymui.checkbox(ctx, @src(), Strings.amend, &panel.amend, .{
-                    .tag = "git_amend",
-                    .disabled = panel.busy,
-                })) {
+                if (try ymui.Checkbox.new(.none).label(Strings.amend).checked(&panel.amend)
+                    .tag("git_amend").disabled(panel.busy).show(ctx, @src()))
+                {
                     ctx.refresh(@src());
                 }
             } else {
@@ -1886,23 +1883,23 @@ pub const Panel = struct {
             defer ymui.row_end(ctx);
 
             var untracked = panel.stash_flags.untracked;
-            if (try ymui.checkbox(ctx, @src(), Strings.opt_untracked, &untracked, .{
-                .tag = "git_stash_untracked",
-            })) {
+            if (try ymui.Checkbox.new(.none).label(Strings.opt_untracked).checked(&untracked)
+                .tag("git_stash_untracked").show(ctx, @src()))
+            {
                 panel.stash_flags.untracked = untracked;
                 ctx.refresh(@src());
             }
             var staged_only = panel.stash_flags.staged;
-            if (try ymui.checkbox(ctx, @src(), Strings.opt_staged, &staged_only, .{
-                .tag = "git_stash_staged",
-            })) {
+            if (try ymui.Checkbox.new(.none).label(Strings.opt_staged).checked(&staged_only)
+                .tag("git_stash_staged").show(ctx, @src()))
+            {
                 panel.stash_flags.staged = staged_only;
                 ctx.refresh(@src());
             }
             var keep_idx = panel.stash_flags.keep;
-            if (try ymui.checkbox(ctx, @src(), Strings.opt_keep, &keep_idx, .{
-                .tag = "git_stash_keep",
-            })) {
+            if (try ymui.Checkbox.new(.none).label(Strings.opt_keep).checked(&keep_idx)
+                .tag("git_stash_keep").show(ctx, @src()))
+            {
                 panel.stash_flags.keep = keep_idx;
                 ctx.refresh(@src());
             }

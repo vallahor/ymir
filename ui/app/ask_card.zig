@@ -1816,7 +1816,8 @@ pub const AskCard = struct {
         });
         if (q.key.len > 0) {
             const remember = &draft.remember;
-            _ = try ymui.checkbox(ctx, @src(), TEXT_REMEMBER, remember, .{ .tag = "ask_remember" });
+            _ = try ymui.Checkbox.new(.none).label(TEXT_REMEMBER).checked(remember)
+                .tag("ask_remember").show(ctx, @src());
             if (ctx.find_tag("ask_remember")) |id| {
                 try ymui.tooltip(ctx, id, TEXT_REMEMBER_TIP, .above);
             }

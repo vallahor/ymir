@@ -36,6 +36,9 @@ const Window = elements.Window;
 /// The most stateful widget slots that one `mount` can hold.
 pub const SLOTS_MAX: u32 = elements.SLOTS_MAX;
 
+pub const Checkbox = @import("checkbox.zig");
+pub const RadioGroup = @import("radio.zig");
+
 const STATE_HOVER: u32 = 0x434d_0001;
 
 const StyledLabelSlot = struct {
