@@ -3728,6 +3728,9 @@ test "search receiver: fff_match_lines" {
     try search_receiver_setup(&fixture);
     fixture.harness.search.set_order(.fff);
 
+    // A .gitignore applies only inside a git repository: the root holds its own `.git`, so the
+    // result does not depend on whether the checkout around the test folder is a repository.
+    try put_file(fixture.root, ".git/info/exclude", "");
     try put_file(fixture.root, "normal/a.txt", "needle first\nother\nneedle third\n");
     try put_file(fixture.root, "normal/.gitignore", "ignored.txt\n");
     try put_file(fixture.root, "normal/ignored.txt", "needle ignored\n");
