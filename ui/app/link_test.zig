@@ -1140,6 +1140,45 @@ test "worker timeline: the tab shows its own transcript and its live events" {
     try testing.expect(std.mem.find(u8, t.recorded(), "Live line") != null);
 }
 
+// reference: src/gui/app_worker_activity_test.odin:196 (the center layout of a running worker
+// whose phase is Tool draws "Working" in its status row) and app_layout.odin:957 (a worker tab
+// draws no working line: its live phase is the status row's).
+test "worker tab: a long bash call shows the running tool and the worker's live phase" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{
+        .session = "w",
+        .state = "running",
+        .agent = "ymir",
+        .activity = "tool",
+        .model = "fake/fake-model",
+    });
+    app.open_worker(0);
+    const own = try std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, scratch,
+        \\{"snapshot_seq":2,"session":{"id":"w","status":"running","last_seq":2},"items":[
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"Run the build."}},
+        \\{"id":"t","kind":"tool_call","status":"running","at":"2026-12-02T10:00:00.000Z",
+        \\"data":{"tool":"bash","args":{"command":"zig build -j2"}}}]}
+    , .{ .ignore_unknown_fields = true });
+    try app.worker_timeline.load(scratch, own);
+    app.set_worker_load("w", .ready);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const recorded = t.recorded();
+    try testing.expect(std.mem.find(u8, recorded, "Run the build.") != null);
+    try testing.expect(std.mem.find(u8, recorded, " · 1 running\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"Working\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "Working for") == null);
+}
+
 // no reference test: `git grep -n worker_id a0301b53d -- 'src/gui/*_test.odin'` finds only the
 // scroll key (app_diff_refresh_test.odin:10) and the counts (app_worker_diff_test.odin); the rule
 // is src/gui/app_panel.odin:182-217 (a worker tab lists its own view's recorded changes).
