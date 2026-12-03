@@ -724,27 +724,14 @@ pub const Window = struct {
             // A list longer than the buffer shows its start.
             error.WriteFailed => {},
         };
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = .grow,
-            .padding_x = .lg,
-            .padding_bottom = .sm,
-        });
-        defer ymui.column_end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "settings_confirm",
-            .width = .grow,
-            .padding_left = .md,
-            .padding_right = .sm,
-            .padding_y = .sm,
-            .gap = .md,
-            .align_y = .center,
-            .fill = .selection,
-            .radius = .card,
-        });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow });
-        _ = try ymui.label(ctx, @src(), writer.buffered(), .{});
-        ymui.column_end(ctx);
+        var tree = elements.open(ctx);
+        var column = try tree.begin(ctx, div().flex_col().w(.grow).px(.lg).pb(.sm));
+        defer column.end(ctx);
+        const row = try column.begin(ctx, div().tag("settings_confirm").w(.grow).pl(.md)
+            .pr(.sm).py(.sm).gap(.md).items_center().bg(.selection).rounded(.card)
+            .child(div().flex_col().w(.grow).child(elements.text(writer.buffered()))));
+        tree.close();
+        defer row.end(ctx);
         // src/i18n/i18n.odin:790 (cancel_btn), :2414 (set_restore_ok)
         if (try controls.text_button(ctx, @src(), "Cancel", .{ .tag = "restore_cancel" })) {
             window.confirm = false;
