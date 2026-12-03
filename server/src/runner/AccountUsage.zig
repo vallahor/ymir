@@ -44,9 +44,8 @@ fn resolve(context: *anyopaque, scope: Cache.Scope) ?Cache.Key {
             .plugin = @fromBackingInt(owner.generation),
         },
         .builtin => {
-            const provider = std.meta.stringToEnum(public.Provider, scope.provider) orelse
-                return null;
-            _ = usage.public_credential(provider) orelse return null;
+            const provider = public.source_of(scope.provider) orelse return null;
+            _ = credentials.public_credential(provider) orelse return null;
             return .{
                 .credential = credential,
                 .provider = @fromBackingInt(@backingInt(provider)),
@@ -63,12 +62,6 @@ fn source_of(key: Cache.Key) Source {
         .entry = @fromBackingInt(id - public.PROVIDER_COUNT),
         .generation = @intCast(@backingInt(key.plugin)),
     } };
-}
-
-fn public_credential(usage: *const AccountUsage, provider: public.Provider) ?[]const u8 {
-    const secret = usage.keys.env.get(public.endpoint(provider).key_env) orelse return null;
-    service.check_credential(secret) catch return null;
-    return secret;
 }
 
 fn read(
@@ -91,7 +84,9 @@ fn read(
             break :request .{
                 .origin = endpoint.origin,
                 .path = endpoint.path,
-                .credential = usage.public_credential(provider) orelse return error.Unavailable,
+                .credential = credentials.public_credential(provider) orelse
+                    return error.Unavailable,
+                .headers = endpoint.headers,
             };
         },
         .plugin => |owner| try usage.plugins.construct_usage(
@@ -140,6 +135,19 @@ const UsageCredentials = struct {
             .environment = .of_environ(&credentials.usage.keys.env),
             .claude_login = .{ .context = credentials, .get_fn = get },
         };
+    }
+
+    /// A Claude plan reads with the same token as a plugin with Claude consent.
+    fn public_credential(
+        credentials: *const UsageCredentials,
+        provider: public.Provider,
+    ) ?[]const u8 {
+        const secret = switch (public.endpoint(provider).credential) {
+            .key_env => |name| credentials.usage.keys.env.get(name),
+            .claude_login => get(credentials, ClaudeLogin.TOKEN_ENV),
+        } orelse return null;
+        service.check_credential(secret) catch return null;
+        return secret;
     }
 
     fn get(context: *const anyopaque, name: []const u8) ?[]const u8 {

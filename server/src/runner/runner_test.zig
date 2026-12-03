@@ -4378,7 +4378,8 @@ const UsageFixture = struct {
         fixture.shell = .init(gpa);
         errdefer fixture.shell.deinit();
         for ([_][]const u8{
-            "USAGE_FIXTURE_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
+            "USAGE_FIXTURE_KEY", "OPENROUTER_API_KEY",       "DEEPSEEK_API_KEY",
+            "MOONSHOT_API_KEY",  "YMIR_CLAUDE_ACCESS_TOKEN",
         }) |name| try fixture.shell.put(name, "test-key-usage-only");
         const path = try std.fs.path.join(arena, &.{ root, "env" });
         fixture.keys = try .init(gpa, io, &fixture.shell, path);
@@ -4572,7 +4573,14 @@ const FakeUsageHttp = struct {
 };
 
 fn usage_request_matches(request: usage_http.Send, origin: []const u8, path: []const u8) bool {
-    return request.method == .GET and request.body == null and request.headers.len == 0 and
+    // Only the Claude plan endpoint takes a header of its own.
+    const headers_ok = if (std.mem.eql(u8, origin, "https://api.anthropic.com"))
+        request.headers.len == 1 and
+            std.mem.eql(u8, request.headers[0].name, "anthropic-beta") and
+            std.mem.eql(u8, request.headers[0].value, "oauth-2025-04-20")
+    else
+        request.headers.len == 0;
+    return request.method == .GET and request.body == null and headers_ok and
         request.usage_body_bytes_max == UsageSnapshot.RESPONSE_BYTES_MAX and
         request.timeout_ms > 0 and request.timeout_ms <= UsageCache.READ_TIMEOUT_MS and
         std.mem.eql(u8, request.origin, origin) and
@@ -4898,6 +4906,25 @@ test "public provider usage: DeepSeek reports separate currency balances and omi
     try expect_public_usage(probe);
     probe.body = "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":null}," ++
         "{\"currency\":\"unknown\",\"total_balance\":\"8\"}]}";
+    probe.windows = USAGE_EMPTY;
+    try expect_public_usage(probe);
+}
+
+// no reference test: the reference reads the Claude plan in the GUI (src/gui/app_usage.odin:167)
+// and has no server route; the parser test is in providers/public_usage.zig.
+test "public provider usage: Claude Code and the Claude subscription read the Claude plan" {
+    var probe: PublicUsageCase = .{
+        .model = "claude-code/opus",
+        .origin = "https://api.anthropic.com",
+        .path = "/api/oauth/usage",
+        .body = "{\"five_hour\":{\"utilization\":25,\"resets_at\":\"2027-01-15T05:00:00Z\"}," ++
+            "\"seven_day\":null}",
+        .windows = "\"windows\":[{\"kind\":\"quota\",\"label\":\"5h\",\"used_fraction\":0.25," ++
+            "\"resets_at_ms\":1799989200000,\"period_ms\":18000000}]",
+    };
+    try expect_public_usage(probe);
+    probe.model = "claude-subscription/claude-opus-5-5";
+    probe.body = "{\"five_hour\":null}";
     probe.windows = USAGE_EMPTY;
     try expect_public_usage(probe);
 }
