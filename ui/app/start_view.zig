@@ -158,13 +158,12 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
 
 fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
     var submitted = false;
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "worktree_form",
-        .width = .grow,
-        .gap = .sm,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var form = try tree.begin(ctx, div().at(@src()).tag("worktree_form").flex_col().w(.grow)
+        .gap(.sm));
+    defer form.end(ctx);
+    var row = try form.begin(ctx, div().at(@src()).w(.grow).gap(.sm).items_center());
     var buffer: ymui.text_input.TextBuffer = .{
         .bytes = &prompt.branch_bytes,
         .len = prompt.branch_len,
@@ -197,7 +196,7 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         prompt.close();
         ctx.refresh(@src());
     }
-    ymui.row_end(ctx);
+    row.end(ctx);
     if (valid and (create_clicked or input.submitted)) {
         prompt.busy = true;
         prompt.error_len = 0;
