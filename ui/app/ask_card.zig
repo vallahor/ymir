@@ -2077,15 +2077,9 @@ fn draw_fade_edge(
 
 /// Draws the formatted Markdown preview of the active option (`app_ask.odin:542`, `773`).
 fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "ask_preview",
-        .width = .grow,
-        .padding = .sm,
-        .gap = .xs,
-        .fill = .code,
-        .border = .thin,
-        .radius = .inner,
-    });
+    var preview_tree = elements.open(ctx);
+    const preview = try preview_tree.begin_free(ctx, div().at(@src()).tag("ask_preview")
+        .flex_col().w(.grow).p(.sm).gap(.xs).bg(.code).border(.thin).rounded(.inner));
     var lines: markdown.Lines = .init(preview_md, true);
     var drawn: u32 = 0;
     var is_diff = false;
@@ -2133,7 +2127,7 @@ fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
         }
         drawn += 1;
     }
-    ymui.column_end(ctx);
+    preview.end(ctx);
 }
 
 const PreviewTokenKind = enum { plain, keyword, string, number, comment, punct };
