@@ -427,6 +427,42 @@ pub fn build(b: *std.Build) void {
         const missing = b.addFail("codemode_parity needs -Dparity_reference=BIN");
         codemode_parity_step.dependOn(&missing.step);
     }
+    // `zig build gate -- REV BASE`: the gate of REV in a shared clone with its own HOME and
+    // TMPDIR, one log per step and a summary (docs/gate.md, tools/gate/gate.zig).
+    const gate = gate_run(b, "gate");
+    gate.addArgs(&.{ "--zig", b.graph.zig_exe });
+    const gate_texts = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "gate_reference", "--reference", "Gate: the reference ymir-server of the parity " ++
+            "step (default: the pinned one under the main checkout)" },
+        .{ "gate_fff", "--fff", "Gate: the fff library (default: YMIR_FFF_LIB, else " ++
+            "ymir-gate/current in the user cache folder)" },
+        .{ "gate_out", "--out", "Gate: the folder of gate-SHA (default .ymir/local/runs)" },
+        .{ "gate_path", "--path", "Gate: folders put first on PATH (default on macOS: " ++
+            "/opt/homebrew/bin)" },
+        .{ "gate_steps", "--steps", "Gate: the steps, a comma list (default: all)" },
+    };
+    for (gate_texts) |text| {
+        const name, const flag, const description = text;
+        if (b.option([]const u8, name, description)) |value| gate.addArgs(&.{ flag, value });
+    }
+    const gate_jobs = b.option(u16, "gate_jobs", "Gate: -jN of each build (default 2)") orelse 2;
+    gate.addArgs(&.{ "--jobs", b.fmt("{d}", .{gate_jobs}) });
+    const gate_keep = b.option(bool, "gate_keep", "Gate: keep the clone folder") orelse false;
+    if (gate_keep) gate.addArg("--keep");
+    gate.addPassthruArgs();
+    b.step("gate", "Run the gate of a revision in a clone (REV BASE after --)")
+        .dependOn(&gate.step);
+    // `zig build preview -Dpreview_out=DIR`: a ReleaseFast GUI build of HEAD in DIR/release-SHA
+    // and DIR/current (docs/gate.md, tools/gate/preview.zig).
+    const preview = gate_run(b, "preview");
+    preview.addArgs(&.{ "--zig", b.graph.zig_exe });
+    const preview_out = b.option([]const u8, "preview_out", "Preview: the output folder " ++
+        "(default: ymir-gate in the user cache folder)");
+    if (preview_out) |out| preview.addArgs(&.{ "--out", out });
+    const preview_jobs = b.option(u16, "preview_jobs", "Preview: -jN of the build (default 2)");
+    preview.addArgs(&.{ "--jobs", b.fmt("{d}", .{preview_jobs orelse 2}) });
+    b.step("preview", "Build HEAD with ReleaseFast and the GUI into DIR/release-SHA")
+        .dependOn(&preview.step);
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
     const smoke = gate_run(b, "smoke");
@@ -1504,6 +1540,8 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "headless_check",
     "codemode_cases",
     "codemode_parity",
+    "gate",
+    "preview",
 };
 
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
