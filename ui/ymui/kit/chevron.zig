@@ -19,9 +19,20 @@ pub const Look = struct {
     tag: []const u8 = "",
 };
 
+/// The icon family of the glyph: the sidebar draws its folds with octicons.
+pub const Set = enum { lucide, octicon };
+
 /// The glyph of a fold that is `open`.
 pub fn icon_of(open: bool) command.Icon {
-    return if (open) .chevron_down else .chevron_right;
+    return icon_in(.lucide, open);
+}
+
+/// The glyph of a fold that is `open`, in `set`.
+pub fn icon_in(set: Set, open: bool) command.Icon {
+    return switch (set) {
+        .lucide => if (open) .chevron_down else .chevron_right,
+        .octicon => if (open) .oct_chevron_down else .oct_chevron_right,
+    };
 }
 
 /// The chevron of a fold that is `open`.

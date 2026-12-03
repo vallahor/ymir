@@ -2258,7 +2258,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         const dot = if (head.status != .idle) status_color(head.status) else .none;
         try kit.FoldSummary.put(ctx, @src(), dot, head.sessions);
     }
-    const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
+    const chevron = kit.Chevron.icon_in(.octicon, !head.folded);
     try kit.IconTile.put(ctx, @src(), chevron, sizes.icon_tile, .faint, null);
     ymui.element.box_end(ctx);
 }
@@ -2297,7 +2297,7 @@ fn draw_loose(app: *App, ctx: *Context, sizes: Sizes, head: LooseHead, card: boo
         const dot = if (head.status != .idle) status_color(head.status) else .none;
         try kit.FoldSummary.put(ctx, @src(), dot, head.sessions);
     }
-    const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
+    const chevron = kit.Chevron.icon_in(.octicon, !head.folded);
     try kit.IconTile.put(ctx, @src(), chevron, sizes.icon_tile, .faint, null);
     ymui.element.box_end(ctx);
 }

@@ -237,8 +237,11 @@ const FoldScreen = struct {
 // src/gui/app_thinking.odin:35 and src/gui/app_ask.odin:385 draw Chevron_Down open,
 // Chevron_Right shut.
 test "kit: Chevron points down while open and right while shut, muted unless given a color" {
-    try expect_equal(@import("command.zig").Icon.chevron_down, Chevron.icon_of(true));
-    try expect_equal(@import("command.zig").Icon.chevron_right, Chevron.icon_of(false));
+    const Icon = @import("command.zig").Icon;
+    try expect_equal(Icon.chevron_down, Chevron.icon_of(true));
+    try expect_equal(Icon.chevron_right, Chevron.icon_of(false));
+    try expect_equal(Icon.oct_chevron_down, Chevron.icon_in(.octicon, true));
+    try expect_equal(Icon.oct_chevron_right, Chevron.icon_in(.octicon, false));
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, PIXELS);
@@ -277,4 +280,42 @@ test "kit: Rule fills its line in the border color, one pixel thin and none in c
     _ = try cells.settle(cells_ctx, &screen);
     try expect_equal(@as(f32, 0), Rule.hairline(cells_ctx));
     try expect_equal(@as(f32, 1), Rule.hairline(ctx));
+}
+
+/// A timeline row: a lane, then a label, in a row 30 high.
+const LaneScreen = struct {
+    lane: @import("id.zig").Id = .none,
+
+    pub fn run(screen: *LaneScreen, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .tag = "lane_row", .height = .{ .fixed = 30 } });
+        screen.lane = try IconTile.put_lane(ctx, @src(), .brain, .accent);
+        _ = try element.label(ctx, @src(), "Thought", .{});
+        element.box_end(ctx);
+    }
+};
+
+// reference: src/gui/app_thinking.odin:35 (the row's icon lane, a glyph centered in its rows)
+// no reference test: git grep a0301b53d -- src/ has no element for the lane; the timeline rows
+// (src/gui/app_tools.odin) center a 16-point glyph in a 24-point lane.
+test "kit: IconTile.lane is as tall as its row, 1.5 glyphs wide in pixels and one cell in cells" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: LaneScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    const lane = ctx.box_of(screen.lane) orelse return error.TagNotFound;
+    const glyph = try text_box(&t, "icon=brain");
+    try expect_equal(@as(f32, 30), lane.height);
+    try expect_equal(glyph.width * 1.5, lane.width);
+    try expect_equal(lane.x + glyph.width / 4, glyph.x);
+    try expect(line_has(&t, "role=ui color=accent", "icon=brain"));
+
+    const cells_ctx = try Context.create(gpa, .{});
+    defer cells_ctx.destroy(gpa);
+    var cells: Testing = .init(gpa, CELLS);
+    defer cells.deinit();
+    _ = try cells.settle(cells_ctx, &screen);
+    const cell_lane = cells_ctx.box_of(screen.lane) orelse return error.TagNotFound;
+    try expect_equal(@as(f32, 1), cell_lane.width);
 }

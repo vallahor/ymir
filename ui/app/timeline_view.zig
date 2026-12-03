@@ -6507,7 +6507,7 @@ fn draw_line(
                 .color = if (fold.failed > 0) .danger else .muted,
                 .wrap = .none,
             });
-            _ = try work_icon(ctx, @src(), kit.Chevron.icon_of(!fold.folded), .muted);
+            _ = try kit.IconTile.put_lane(ctx, @src(), kit.Chevron.icon_of(!fold.folded), .muted);
             try ymui.divider(ctx, @src(), .{});
         },
         .empty_response => {
@@ -6519,7 +6519,7 @@ fn draw_line(
         .work => {
             const entry = view.rows.items[line.row];
             const expanded = view.groups_open.isSet(line.row);
-            _ = try work_icon(ctx, @src(), .chevron_left, .muted);
+            _ = try kit.IconTile.put_lane(ctx, @src(), .chevron_left, .muted);
             var buffer: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
             const caption = work_caption(&buffer, expanded, entry);
             // The lead icon and the disclosure lane: a caption that fits beside them draws as
@@ -6903,7 +6903,7 @@ fn draw_line(
                 .pending, .completed => .muted,
             };
             const is_plan = row.detail == .tool and plan_view.is_plan_tool(row.title);
-            const action = try work_icon(ctx, @src(), icon, icon_color);
+            const action = try kit.IconTile.put_lane(ctx, @src(), icon, icon_color);
             if (!is_plan) chevron_press(view, ctx, action, row.index);
             if (is_plan) {
                 var plan_buf: [256]u8 = undefined;
@@ -7622,7 +7622,7 @@ fn draw_thought_head(
     // reference: src/gui/app_tools.odin:249-257 (tool_icon_color: dim when hovered, faint_ui
     // otherwise). The label takes THEME.tool, which the tool rows draw as `muted`.
     const icon_color: ColorToken = if (live) .accent else if (hot) .muted else .faint;
-    _ = try work_icon(ctx, @src(), .brain, icon_color);
+    _ = try kit.IconTile.put_lane(ctx, @src(), .brain, icon_color);
     _ = try ymui.label(ctx, @src(), label, .{ .color = if (hot) .text else .muted, .wrap = .none });
     if (open) {
         try ymui.spacer(ctx, @src(), .none);
@@ -7802,26 +7802,6 @@ fn working_dot(ctx: *Context, step: ?u64) Error!void {
     });
     ymui.box_end(ctx);
     ymui.row_end(ctx);
-}
-
-/// The 16-point glyph is centered in a 24-point lane; the normal row gap supplies four more.
-fn work_icon(
-    ctx: *Context,
-    src: std.lang.SourceLocation,
-    icon: ymui.command.Icon,
-    color: ColorToken,
-) Error!ymui.Id {
-    const side = icon.side(&ctx.metrics);
-    const width = if (ctx.metrics.unit == .pixel) side * 1.5 else side;
-    const id = try ymui.row_begin(ctx, src, .{
-        .width = .{ .fixed = width },
-        .height = .grow,
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = color, .wrap = .none });
-    ymui.row_end(ctx);
-    return id;
 }
 
 fn task_box(ctx: *Context, task: markdown.Task) Error!void {

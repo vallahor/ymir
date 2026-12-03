@@ -202,6 +202,9 @@ fn section_kit(window: *Window) Element {
             .child(Chevron.new(true).text_color(.muted))
             .child(Chevron.new(false).text_color(.muted))
             .child(Gap.w(16))
+            .child(Label.small("IconTile.lane:").text_color(.muted))
+            .child(div().h(.{ .fixed = 24 }).child(IconTile.lane(.brain).text_color(.accent)))
+            .child(Gap.w(16))
             .child(Label.small("Rule:").text_color(.muted))
             .child(div().w(.{ .fixed = 40 }).h(.{ .fixed = 16 }).items_center()
             .child(Rule.h(1))),
