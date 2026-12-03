@@ -44,6 +44,7 @@ pub const SLOTS_MAX: u32 = elements.SLOTS_MAX;
 pub const Checkbox = @import("checkbox.zig");
 pub const RadioGroup = @import("radio.zig");
 pub const Slider = @import("slider.zig");
+pub const NumberInput = @import("number_input.zig");
 
 const STATE_HOVER: u32 = 0x434d_0001;
 
