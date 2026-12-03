@@ -38,6 +38,8 @@ const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
 const SideRow = components.SideRow;
 const TextLine = components.TextLine;
+const TabBody = components.TabBody;
+const FoldEntry = components.FoldEntry;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -196,6 +198,11 @@ fn section_kit(window: *Window) Element {
     const picked_id = ctx.make_id(@src(), .none) catch return .none;
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
         .child(Label.h3("Kit: list rows")).child(card)
+        .child(TabBody.new().bg(.raised).tag("comp_kit_tab_body")
+            .child(Label.small("TabBody, FoldEntry:").text_color(.muted))
+            .child(FoldEntry.new().child(Label.new("main")).child(FoldEntry.actions()
+            .child(Label.small("New on").text_color(.muted))
+            .child(Label.small("Copy name").text_color(.muted)))))
         .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
         .child(OptionRow.new(.{ .hint = "2", .label = "Postgres", .keyed = true }))
         .child(
@@ -225,7 +232,7 @@ fn section_kit(window: *Window) Element {
             .child(Gap.w(16))
             .child(Label.small("Rule:").text_color(.muted))
             .child(div().w(.{ .fixed = 40 }).h(.{ .fixed = 16 }).items_center()
-            .child(Rule.h(1)))
+                .child(Rule.h(1)))
             .child(Gap.w(16))
             .child(div().w(.{ .fixed = 120 }).child(SideRow.header(head_id, .{ .id = head_id }, .{
                 .height = 30,
@@ -239,10 +246,10 @@ fn section_kit(window: *Window) Element {
                 .child(SideRow.label("Session", .medium, .strong))
                 .child(SideRow.meta("3m", .faint))))
             .child(div().w(.{ .fixed = 140 }).child(SideRow.new(picked_id, .{ .id = picked_id }, .{
-            .height = 30,
-            .selected = true,
-        }).tag("comp_side_selected").child(SideRow.icon(.circle, 16, .focus))
-            .child(SideRow.label("Open", .medium, .strong)).child(SideRow.meta("now", .faint))))
+                .height = 30,
+                .selected = true,
+            }).tag("comp_side_selected").child(SideRow.icon(.circle, 16, .focus))
+                .child(SideRow.label("Open", .medium, .strong)).child(SideRow.meta("now", .faint))))
             .child(TextLine.new(Label.small("TextLine: a centered line").text_color(.muted), 24)),
     );
 }

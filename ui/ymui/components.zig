@@ -316,6 +316,8 @@ pub const KeyHint = @import("kit/key_hint.zig");
 pub const OptionRow = @import("kit/option_row.zig");
 pub const SideRow = @import("kit/side_row.zig");
 pub const TextLine = @import("kit/text_line.zig");
+pub const TabBody = @import("kit/tab_body.zig");
+pub const FoldEntry = @import("kit/fold_entry.zig");
 
 pub const Input = @import("input.zig");
 
