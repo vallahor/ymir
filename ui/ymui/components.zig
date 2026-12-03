@@ -1,8 +1,8 @@
 //! gpui-kit style components built on `ymui.elements` and the existing ymui widgets.
 //! Every constructor returns `Element`, so components chain with layout, paint, tooltip and event
-//! methods and pass directly to `div().child(...)`. Per-frame widget options live in a fixed
-//! thread-local slot store reset on every `Window.reset()`; frames after the first allocate
-//! nothing.
+//! methods and pass directly to `div().child(...)`. Per-frame widget options live in the
+//! active `Window`'s bump buffer, cleared on every `Window.reset()`; frames after the first
+//! allocate nothing.
 
 const std = @import("std");
 const buttons = @import("buttons.zig");
@@ -32,81 +32,50 @@ const ViewIndex = elements.ViewIndex;
 const Window = elements.Window;
 
 /// The most stateful widget slots that one `mount` can hold.
-pub const SLOTS_MAX: u32 = 512;
+pub const SLOTS_MAX: u32 = elements.SLOTS_MAX;
 
 const STATE_HOVER: u32 = 0x434d_0001;
 
-const Slot = union(enum) {
-    styled_label: struct {
-        primary: []const u8,
-        options: styled_label.Options,
-    },
-    icon_button_fixed: struct {
-        size: f32,
-    },
-    input: struct {
-        buffer_ref: ViewIndex,
-        options: Input.Options,
-    },
-    list_item_menu: struct {
-        hint: []const u8,
-    },
-    list_virtual: struct {
-        rows: []const list_file.Row,
-        selection_ref: ViewIndex,
-        ctx_ref: ViewIndex,
-        options: List.VirtualOptions,
-    },
-    popover: struct {
-        open_ref: ViewIndex,
-        trigger: Element,
-        options: popover_file.PopoverOptions,
-    },
-    menu: struct {
-        open_ref: ViewIndex,
-        trigger: Element,
-        items: []const menu_file.Item,
-        options: menu_file.MenuOptions,
-    },
-    tabs: struct {
-        selected_ref: ViewIndex,
-        items: []const []const u8,
-        options: Tabs.Options,
-    },
-    tab_panel: struct {
-        selected: u32,
-        index: u32,
-    },
+const StyledLabelSlot = struct {
+    primary: []const u8,
+    options: styled_label.Options,
 };
-
-const SlotStore = struct {
-    generation: u64 = 0,
-    len: u32 = 0,
-    slots: [SLOTS_MAX]Slot = undefined,
-
-    fn alloc(store: *SlotStore, window: *Window, value: Slot) ?u32 {
-        if (store.generation != window.generation) {
-            store.generation = window.generation;
-            store.len = 0;
-        }
-        if (store.len == SLOTS_MAX) {
-            window.fail_build(error.ElementsFull);
-            return null;
-        }
-        const index = store.len;
-        store.slots[index] = value;
-        store.len += 1;
-        return index;
-    }
-
-    fn get(store: *const SlotStore, window: *const Window, index: u32) Slot {
-        assert(store.generation == window.generation);
-        assert(index < store.len);
-        return store.slots[index];
-    }
+const IconButtonFixedSlot = struct {
+    size: f32,
 };
-
-threadlocal var slot_store: SlotStore = .{};
+const InputSlot = struct {
+    buffer_ref: ViewIndex,
+    options: Input.Options,
+};
+const ListItemMenuSlot = struct {
+    hint: []const u8,
+};
+const ListVirtualSlot = struct {
+    rows: []const list_file.Row,
+    selection_ref: ViewIndex,
+    ctx_ref: ViewIndex,
+    options: List.VirtualOptions,
+};
+const PopoverSlot = struct {
+    open_ref: ViewIndex,
+    trigger: Element,
+    options: popover_file.PopoverOptions,
+};
+const MenuSlot = struct {
+    open_ref: ViewIndex,
+    trigger: Element,
+    items: []const menu_file.Item,
+    options: menu_file.MenuOptions,
+};
+const TabsSlot = struct {
+    selected_ref: ViewIndex,
+    items: []const []const u8,
+    options: Tabs.Options,
+};
+const TabPanelSlot = struct {
+    selected: u32,
+    index: u32,
+};
 
 fn variant_of(style_id: style_file.StyleId) buttons.Variant {
     return switch (style_id) {
@@ -258,17 +227,17 @@ pub const Label = struct {
 
     pub fn styled(primary_text: []const u8, options: styled_label.Options) Element {
         const window = elements.active_window();
-        const index = slot_store.alloc(window, .{ .styled_label = .{
+        const index = window.alloc_slot(StyledLabelSlot, .{
             .primary = primary_text,
             .options = options,
-        } }) orelse return .none;
+        }) orelse return .none;
         return elements.widget(.{ .lower = lower_styled_label, .data = index });
     }
 };
 
 fn lower_styled_label(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
-    const data = slot_store.get(window, window.widget_of(node).data).styled_label;
+    const data = window.get_slot(StyledLabelSlot, window.widget_of(node).data);
     var options = data.options;
     options.key = .{ .number = @backingInt(id) };
     if (meta.tag.len > 0) options.tag = meta.tag;
@@ -323,9 +292,9 @@ pub const IconButton = struct {
     /// Square icon button with an exact pixel side (e.g. a compact toolbar control).
     pub fn fixed(name: []const u8, icon: command.Icon, px_size: f32) Element {
         const window = elements.active_window();
-        const index = slot_store.alloc(window, .{ .icon_button_fixed = .{
+        const index = window.alloc_slot(IconButtonFixedSlot, .{
             .size = px_size,
-        } }) orelse return .none;
+        }) orelse return .none;
         return elements.widget(.{ .lower = lower_icon_button_fixed, .data = index })
             .id(name)
             .icon(icon)
@@ -401,7 +370,7 @@ fn lower_icon_button(ctx: *Context, window: *Window, id: Id, node: Element) Erro
 fn lower_icon_button_fixed(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
     assert(meta.icon != .none);
-    const fixed_size = slot_store.get(window, window.widget_of(node).data).icon_button_fixed.size;
+    const fixed_size = window.get_slot(IconButtonFixedSlot, window.widget_of(node).data).size;
     const inert = meta.disabled or meta.loading;
     const hit = try element.interact(ctx, @src(), id, .{
         .tab = if (meta.no_tab_stop) null else .stop,
@@ -472,17 +441,17 @@ pub const Input = struct {
     ) Element {
         const window = elements.active_window();
         const ref = window.add_ref(buffer) orelse return .none;
-        const index = slot_store.alloc(window, .{ .input = .{
+        const index = window.alloc_slot(InputSlot, .{
             .buffer_ref = ref,
             .options = options,
-        } }) orelse return .none;
+        }) orelse return .none;
         return elements.widget(.{ .lower = lower_input, .data = index }).id(name);
     }
 };
 
 fn lower_input(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
-    const data = slot_store.get(window, window.widget_of(node).data).input;
+    const data = window.get_slot(InputSlot, window.widget_of(node).data);
     const buffer = window.ref_of(text_input.TextBuffer, data.buffer_ref);
     const o = data.options;
     const width = if (meta.width != .fit) meta.width else o.width;
@@ -534,9 +503,9 @@ pub const ListItem = struct {
 
     pub fn menu(name: []const u8, title: []const u8, hint_text: []const u8) Element {
         const window = elements.active_window();
-        const index = slot_store.alloc(window, .{ .list_item_menu = .{
+        const index = window.alloc_slot(ListItemMenuSlot, .{
             .hint = hint_text,
-        } }) orelse return .none;
+        }) orelse return .none;
         return elements.widget(.{ .lower = lower_list_item_menu, .data = index })
             .id(name)
             .label(title)
@@ -570,7 +539,7 @@ fn lower_list_item(ctx: *Context, window: *Window, id: Id, node: Element) Error!
 
 fn lower_list_item_menu(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
-    const hint_text = slot_store.get(window, window.widget_of(node).data).list_item_menu.hint;
+    const hint_text = window.get_slot(ListItemMenuSlot, window.widget_of(node).data).hint;
     const fired = try component.menu_item(ctx, @src(), meta.label, hint_text, .{
         .key = .{ .number = @backingInt(id) },
         .tag = meta.tag,
@@ -615,7 +584,7 @@ pub const List = struct {
         const Lower = struct {
             fn call(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
                 const meta = window.meta_of(node);
-                const data = slot_store.get(window, window.widget_of(node).data).list_virtual;
+                const data = window.get_slot(ListVirtualSlot, window.widget_of(node).data);
                 const sel = window.ref_of(list_file.Selection, data.selection_ref);
                 const user_ctx = window.ref_of(RowCtx, data.ctx_ref);
                 const o = data.options;
@@ -675,12 +644,12 @@ pub const List = struct {
         const window = elements.active_window();
         const sel_ref = window.add_ref(selection) orelse return .none;
         const ctx_ref = window.add_ref(row_ctx) orelse return .none;
-        const index = slot_store.alloc(window, .{ .list_virtual = .{
+        const index = window.alloc_slot(ListVirtualSlot, .{
             .rows = rows,
             .selection_ref = sel_ref,
             .ctx_ref = ctx_ref,
             .options = options,
-        } }) orelse return .none;
+        }) orelse return .none;
         return elements.widget(.{ .lower = Lower.call, .data = index }).id(name);
     }
 };
@@ -695,18 +664,18 @@ pub const Popover = struct {
     ) Element {
         const window = elements.active_window();
         const open_ref = window.add_ref(open) orelse return .none;
-        const index = slot_store.alloc(window, .{ .popover = .{
+        const index = window.alloc_slot(PopoverSlot, .{
             .open_ref = open_ref,
             .trigger = trigger_el,
             .options = options,
-        } }) orelse return .none;
+        }) orelse return .none;
         return elements.widget(.{ .lower = lower_popover, .data = index }).id(name);
     }
 };
 
 fn lower_popover(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
-    const data = slot_store.get(window, window.widget_of(node).data).popover;
+    const data = window.get_slot(PopoverSlot, window.widget_of(node).data);
     const open = window.ref_of(bool, data.open_ref);
     const anchor = if (data.trigger != .none) try window.lower(data.trigger) else id;
     var options = data.options;
@@ -737,19 +706,19 @@ pub const Menu = struct {
     ) Element {
         const window = elements.active_window();
         const open_ref = window.add_ref(open) orelse return .none;
-        const index = slot_store.alloc(window, .{ .menu = .{
+        const index = window.alloc_slot(MenuSlot, .{
             .open_ref = open_ref,
             .trigger = trigger_el,
             .items = items,
             .options = options,
-        } }) orelse return .none;
+        }) orelse return .none;
         return elements.widget(.{ .lower = lower_menu, .data = index }).id(name);
     }
 };
 
 fn lower_menu(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
-    const data = slot_store.get(window, window.widget_of(node).data).menu;
+    const data = window.get_slot(MenuSlot, window.widget_of(node).data);
     const open = window.ref_of(bool, data.open_ref);
     const anchor = if (data.trigger != .none) try window.lower(data.trigger) else id;
     var options = data.options;
@@ -786,28 +755,28 @@ pub const Tabs = struct {
     ) Element {
         const window = elements.active_window();
         const sel_ref = window.add_ref(selected) orelse return .none;
-        const index = slot_store.alloc(window, .{ .tabs = .{
+        const index = window.alloc_slot(TabsSlot, .{
             .selected_ref = sel_ref,
             .items = items,
             .options = options,
-        } }) orelse return .none;
+        }) orelse return .none;
         return elements.widget(.{ .lower = lower_tabs, .data = index }).id(name);
     }
 
     /// Lowers its children only when `index == selected`.
     pub fn panel(name: []const u8, selected: u32, index: u32) Element {
         const window = elements.active_window();
-        const slot_idx = slot_store.alloc(window, .{ .tab_panel = .{
+        const slot_idx = window.alloc_slot(TabPanelSlot, .{
             .selected = selected,
             .index = index,
-        } }) orelse return .none;
+        }) orelse return .none;
         return elements.widget(.{ .lower = lower_tab_panel, .data = slot_idx }).id(name);
     }
 };
 
 fn lower_tabs(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
-    const data = slot_store.get(window, window.widget_of(node).data).tabs;
+    const data = window.get_slot(TabsSlot, window.widget_of(node).data);
     const selected = window.ref_of(u32, data.selected_ref);
     const o = data.options;
     const res = try tabs_file.tabs(ctx, @src(), selected, data.items, .{
@@ -832,7 +801,7 @@ fn lower_tabs(ctx: *Context, window: *Window, id: Id, node: Element) Error!void 
 
 fn lower_tab_panel(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
-    const data = slot_store.get(window, window.widget_of(node).data).tab_panel;
+    const data = window.get_slot(TabPanelSlot, window.widget_of(node).data);
     if (!try tabs_file.tab_panel_begin(ctx, @src(), data.selected, data.index, .{
         .key = .{ .number = @backingInt(id) },
         .tag = meta.tag,
