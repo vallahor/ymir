@@ -3907,6 +3907,10 @@ pub const App = struct {
                 if (app.terminals.selected != null) app.focus_terminal(ctx);
             },
             .add_selection => try app.add_diff_selection(ctx),
+            .send_selection => {
+                try app.add_diff_selection(ctx);
+                if (app.diff.body.selection == null) try app.ask_submit(ctx, .queue);
+            },
             .open_file => |file| {
                 if (app.files.open(.{ .path = app.diff.path(@backingInt(file)) })) {
                     app.show_file();
