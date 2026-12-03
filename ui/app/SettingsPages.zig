@@ -454,13 +454,9 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         const row = try SettingsRow.new("").key(.{ .number = @intCast(i) }).begin(ctx, @src());
         _ = row;
         defer SettingsRow.end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = @intCast(i) },
-            .width = .grow,
-            .gap = .sm,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
+        var tree = elements.open(ctx);
+        const trigger = try tree.begin_free(ctx, div().key(i).w(.grow).gap(.sm).items_center());
+        defer trigger.end(ctx);
         try trig_field(ctx, cs, i);
         _ = try ymui.label(ctx, @src(), "→", .{ .color = .muted, .wrap = .none });
         try ymui.spacer(ctx, @src(), .none);
@@ -488,12 +484,13 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         }
     }
     if (!std.meta.eql(cs.triggers, state.TRIGGERS_DEFAULT)) {
-        _ = try ymui.row_begin(ctx, @src(), .{ .padding_y = .sm });
+        var tree = elements.open(ctx);
+        const reset = try tree.begin_free(ctx, div().at(@src()).py(.sm));
+        defer reset.end(ctx);
         if (try controls.text_button(ctx, @src(), "Reset to defaults", .{ .tag = "trig_reset" })) {
             cs.reset_triggers();
             ctx.refresh(@src());
         }
-        ymui.row_end(ctx);
     }
 }
 
