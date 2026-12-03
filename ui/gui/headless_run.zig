@@ -560,6 +560,13 @@ const Runner = struct {
     launch: ?u32 = null,
     /// `--backends`: the launch session's agent backends; null: none.
     backends: ?std.json.Parsed(Backends) = null,
+    /// Sibling `host.json` beside `--fixture FILE`: scripted replies for workers, plans, diffs
+    /// and cleanup.
+    host_state: ?std.json.Parsed(gui.headless_fixture.HostState) = null,
+    resolved_cleanup: std.ArrayList([]const u8) = .empty,
+    resumed_workers: std.ArrayList([]const u8) = .empty,
+    paused_workers: std.ArrayList([]const u8) = .empty,
+    worker_models: std.ArrayList(WorkerModelOverride) = .empty,
     project_patch: ?[]const u8 = null,
     files_host: ?struct { client: *Client, session: []const u8 } = null,
     backend: Backend = .claude_code_cold,
@@ -570,6 +577,12 @@ const Runner = struct {
     simulated_host_build_len: u8 = 0,
     simulated_host_wire: bool = false,
     host_stale_active: bool = false,
+
+    const WorkerModelOverride = struct {
+        session: []const u8,
+        model: ?[]const u8 = null,
+        thinking: ?[]const u8 = null,
+    };
 
     const UsageHost = struct {
         clock: ProviderUsage.Clock,
@@ -585,6 +598,19 @@ const Runner = struct {
     fn deinit(runner: *Runner) void {
         runner.terminals.deinit(runner.gpa);
         if (runner.backends) |*parsed| parsed.deinit();
+        if (runner.host_state) |*parsed| parsed.deinit();
+        for (runner.resolved_cleanup.items) |id| runner.gpa.free(id);
+        runner.resolved_cleanup.deinit(runner.gpa);
+        for (runner.resumed_workers.items) |id| runner.gpa.free(id);
+        runner.resumed_workers.deinit(runner.gpa);
+        for (runner.paused_workers.items) |id| runner.gpa.free(id);
+        runner.paused_workers.deinit(runner.gpa);
+        for (runner.worker_models.items) |entry| {
+            runner.gpa.free(entry.session);
+            if (entry.model) |m| runner.gpa.free(m);
+            if (entry.thinking) |t| runner.gpa.free(t);
+        }
+        runner.worker_models.deinit(runner.gpa);
         if (runner.usage_host) |*host| host.deinit(runner.io);
         if (runner.project_patch) |bytes| runner.gpa.free(bytes);
         const slice = runner.scripted.slice();
@@ -751,6 +777,7 @@ const Runner = struct {
             listed += 1;
         }
         try runner.app.set_sessions(summaries[0..listed]);
+        try runner.populate_background_rosters(arena, summaries[0..listed]);
     }
 
     /// Starts a lazy session, as its first prompt does: the sidebar lists it.
@@ -793,7 +820,7 @@ const Runner = struct {
         };
         try runner.app.timeline.load(arena, snapshot);
         try runner.app.switch_session(id, kind);
-        runner.app.diff_pending = runner.project_patch != null;
+        runner.app.diff_pending = runner.project_patch != null or runner.has_worker_diffs();
         // As the host's session/read: no model until the session's own lines set one.
         runner.app.take_setting(.{ .key = "model", .value = .null });
         runner.app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
@@ -813,8 +840,10 @@ const Runner = struct {
             runner.app.host_status.confirm = false;
             return;
         }
+        try runner.load_session_workers(arena, id);
         try runner.apply_lines(runner.scripted.items(.lines)[index].items);
         runner.app.restore_worker_order();
+        try runner.apply_scripted_plan(arena);
         if (runner.host_stale_active and runner.app.status.model_len == 0) {
             runner.app.take_setting(.{ .key = "model", .value = .{ .string = "fake/fake-model" } });
             runner.app.status.set_model_catalog(SCRIPTED_MODELS);
@@ -922,11 +951,523 @@ const Runner = struct {
         }
     }
 
-    /// The host's state: the sessions of `--fixture` and the backends of `--backends`.
+    /// The host's state: sibling `host.json`, the sessions of `--fixture`, sibling
+    /// `changes.patch` and the backends of `--backends`.
     fn load_host(runner: *Runner, fixture: []const u8, backends: ?[]const u8) !void {
+        try runner.load_host_state(fixture);
         try runner.load_fixture(fixture);
         runner.project_patch = try runner.load_project_patch(fixture);
         if (backends) |path| try runner.load_backends(path);
+    }
+
+    fn load_host_state(runner: *Runner, fixture_path: []const u8) !void {
+        const io = runner.io;
+        const parent = std.fs.path.dirname(fixture_path) orelse ".";
+        const dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err| {
+            const message = try runner.scratch().print("host.json dir {s}: {t}", .{ parent, err });
+            return runner.fail(message);
+        };
+        defer dir.close(io);
+        const name = "host.json";
+        const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound => return,
+                else => {
+                    const message = try runner.scratch().print("host.json stat: {t}", .{err});
+                    return runner.fail(message);
+                },
+            };
+        if (stat.kind != .file or stat.size > gui.headless_fixture.HOST_BYTES_MAX) {
+            return runner.fail("host.json: invalid or too large");
+        }
+        const file = dir.openFile(io, name, .{ .follow_symlinks = false }) catch |err|
+            return runner.fail(try runner.scratch().print("host.json open: {t}", .{err}));
+        defer file.close(io);
+        const bytes = try runner.gpa.alloc(u8, @intCast(stat.size));
+        defer runner.gpa.free(bytes);
+        const read = file.readPositionalAll(io, bytes, 0) catch |err| {
+            const message = try runner.scratch().print("host.json read: {t}", .{err});
+            return runner.fail(message);
+        };
+        if (read != bytes.len) return runner.fail("host.json: short read");
+        runner.host_state = gui.headless_fixture.parse_host_state(runner.gpa, bytes) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BadHostState => return runner.fail("host.json: bad wire payload"),
+            };
+    }
+
+    fn string_listed(list: []const []const u8, needle: []const u8) bool {
+        for (list) |item| {
+            if (std.mem.eql(u8, item, needle)) return true;
+        }
+        return false;
+    }
+
+    fn append_unique_id(
+        gpa: Allocator,
+        list: *std.ArrayList([]const u8),
+        id: []const u8,
+    ) Allocator.Error!void {
+        if (string_listed(list.items, id)) return;
+        const copy = try gpa.dupe(u8, id);
+        errdefer gpa.free(copy);
+        try list.append(gpa, copy);
+    }
+
+    fn remove_id(gpa: Allocator, list: *std.ArrayList([]const u8), id: []const u8) void {
+        var i: usize = 0;
+        while (i < list.items.len) {
+            if (std.mem.eql(u8, list.items[i], id)) {
+                gpa.free(list.swapRemove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn apply_worker_overrides(runner: *const Runner, info: wire.WorkerInfo) wire.WorkerInfo {
+        var out = info;
+        if (string_listed(runner.resolved_cleanup.items, info.session)) {
+            out.needs_you = false;
+            out.phase = "done";
+            if (std.mem.eql(u8, out.held_by, "user")) {
+                out.held_by = "";
+                out.held_reason = "";
+            }
+        }
+        if (string_listed(runner.paused_workers.items, info.session)) {
+            out.state = "sleeping";
+            out.paused = true;
+        } else if (string_listed(runner.resumed_workers.items, info.session)) {
+            out.state = "running";
+            out.paused = false;
+        }
+        for (runner.worker_models.items) |entry| {
+            if (!std.mem.eql(u8, entry.session, info.session)) continue;
+            if (entry.model) |model| out.model = model;
+        }
+        return out;
+    }
+
+    fn has_worker_diffs(runner: *const Runner) bool {
+        const state = if (runner.host_state) |*parsed| &parsed.value else return false;
+        return state.worker_diffs.len > 0;
+    }
+
+    fn find_worker_session(
+        runner: *const Runner,
+        id: []const u8,
+    ) ?gui.headless_fixture.WorkerSession {
+        const state = if (runner.host_state) |*parsed| &parsed.value else return null;
+        for (state.worker_sessions) |ws| {
+            if (std.mem.eql(u8, ws.session, id)) return ws;
+        }
+        return null;
+    }
+
+    fn apply_worker_session_settings(
+        runner: *Runner,
+        worker: ymir_app.worker_tabs.Worker,
+        ws: gui.headless_fixture.WorkerSession,
+    ) void {
+        if (ws.title.len > 0) runner.app.workers.set_name(worker, ws.title);
+        runner.app.workers.set_display(worker, .null);
+        for (ws.settings) |setting| {
+            if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
+                runner.app.workers.set_display(worker, setting.value);
+                break;
+            }
+        }
+    }
+
+    fn populate_background_rosters(
+        runner: *Runner,
+        arena: Allocator,
+        summaries: []const wire.SessionSummary,
+    ) !void {
+        const state = if (runner.host_state) |*parsed| &parsed.value else return;
+        if (state.workers_list.len == 0) return;
+        var rosters: ymir_app.worker_tabs.Background = .{};
+        for (summaries) |summary| {
+            for (state.workers_list) |entry| {
+                if (!std.mem.eql(u8, entry.session, summary.id)) continue;
+                const copy = try arena.alloc(wire.WorkerInfo, entry.workers.len);
+                for (entry.workers, copy) |w, *dst| {
+                    dst.* = runner.apply_worker_overrides(w);
+                }
+                rosters.append(summary.id, copy) catch |err| switch (err) {
+                    error.InvalidWorker, error.TooManyWorkers => break,
+                };
+                break;
+            }
+        }
+        runner.app.side.background = rosters;
+    }
+
+    fn load_session_workers(runner: *Runner, arena: Allocator, session_id: []const u8) !void {
+        const state = if (runner.host_state) |*parsed| &parsed.value else return;
+        for (state.workers_list) |entry| {
+            if (!std.mem.eql(u8, entry.session, session_id)) continue;
+            const copy = try arena.alloc(wire.WorkerInfo, entry.workers.len);
+            for (entry.workers, copy) |w, *dst| {
+                dst.* = runner.apply_worker_overrides(w);
+            }
+            if (runner.app.load_workers(copy)) {
+                runner.app.composer.set_notice(.info, "Worker list is partial", .{});
+            }
+            for (copy) |w| {
+                const worker = runner.app.workers.find(w.session) orelse continue;
+                if (runner.find_worker_session(w.session)) |ws| {
+                    runner.apply_worker_session_settings(worker, ws);
+                }
+                for (runner.worker_models.items) |ov| {
+                    if (std.mem.eql(u8, ov.session, w.session)) {
+                        const meta = &runner.app.workers.meta[@backingInt(worker)];
+                        if (ov.thinking) |t| meta.thinking.set(t);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    fn apply_scripted_plan(runner: *Runner, arena: Allocator) !void {
+        const result: wire.PlanReadResult = if (runner.host_state) |*parsed|
+            parsed.value.plan_read
+        else
+            .{};
+        runner.app.toasts.live_ms = runner.screen.now_ms();
+        const outcome = try runner.app.plan.apply_wire(
+            runner.gpa,
+            arena,
+            runner.project_root,
+            runner.app.current(),
+            result,
+        );
+        runner.app.apply_plan_outcome(outcome) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyRows, error.TextTooLarge, error.BadData => {},
+        };
+    }
+
+    fn load_scripted_worker(runner: *Runner, arena: Allocator) !void {
+        const app = runner.app;
+        const tab = app.active_worker_tab() orelse return;
+        const worker = app.workers.opened[tab];
+        const id = try arena.dupe(u8, app.worker_tab_id(tab));
+        if (app.worker_loaded()) |shown| {
+            if (std.mem.eql(u8, shown, id) and app.worker_load.state == .ready) return;
+        }
+        app.worker_load = .{};
+        app.worker_timeline.clear();
+        app.worker_view.reset();
+        const ws = runner.find_worker_session(id) orelse {
+            app.set_worker_load(id, .missing);
+            return;
+        };
+        runner.apply_worker_session_settings(worker, ws);
+        if (ws.missing) {
+            app.set_worker_load(id, .missing);
+            return;
+        }
+        const snapshot: wire.Snapshot = .{
+            .snapshot_seq = 0,
+            .session = .{ .id = id, .title = ws.title, .status = .idle, .last_seq = 0 },
+        };
+        try app.worker_timeline.load(arena, snapshot);
+        for (ws.lines) |line| {
+            if (line.len == 0) continue;
+            const message = try runner.decode_line(line) orelse continue;
+            const event = switch (message) {
+                .event => |ev| ev,
+                .request, .unknown => continue,
+            };
+            _ = try app.worker_timeline.apply(arena, event);
+        }
+        app.worker_view.reset();
+        app.set_worker_load(id, .ready);
+        if (app.diff.pick.recorded()) app.diff_pending = true;
+        const named = (app.workers.identities[@backingInt(worker)].name_len orelse 0) > 0;
+        if (!named and ws.title.len > 0) app.workers.set_name(worker, ws.title);
+    }
+
+    fn load_scripted_recorded_diff(runner: *Runner, arena: Allocator) !void {
+        const app = runner.app;
+        const changes = ymir_client.diff;
+        var turn_buffer: [changes.TURNS_MAX]changes.TurnRef = undefined;
+        const turn: ?[]const u8 = switch (app.diff.pick) {
+            .changes, .uncommitted, .all => "",
+            .last, .turn => turn: {
+                for (changes.changed_turns(app.diff_timeline(), &turn_buffer)) |candidate| {
+                    if (app.diff.pick == .last or candidate.number == app.diff.turn) {
+                        break :turn candidate.id;
+                    }
+                }
+                break :turn null;
+            },
+        };
+        const recorded = if (turn) |id| try changes.recorded_turn_files(
+            arena,
+            app.diff_timeline(),
+            app.project_root(),
+            ymir_app.diff_view.FILES_MAX,
+            id,
+        ) else &.{};
+        try app.diff.load_ordered(recorded, "", "");
+        app.diff.source = .recorded;
+        app.put_diff_keep();
+        app.use_recorded_source();
+    }
+
+    fn load_scripted_diff(runner: *Runner, arena: Allocator) !void {
+        const app = runner.app;
+        if (app.diff.pick.recorded()) return runner.load_scripted_recorded_diff(arena);
+        if (app.active_worker_tab()) |tab| {
+            const worker_id = app.worker_tab_id(tab);
+            if (runner.host_state) |*parsed| {
+                for (parsed.value.worker_diffs) |entry| {
+                    if (!std.mem.eql(u8, entry.worker, worker_id)) continue;
+                    const files = try ymir_client.diff.files_from_result(
+                        arena,
+                        entry.result,
+                        ymir_app.diff_view.FILES_MAX,
+                    );
+                    app.diff.truncated = entry.result.truncated or files.truncated;
+                    app.diff.worker.set(
+                        true,
+                        entry.result.worktree orelse "",
+                        entry.result.base orelse "",
+                        entry.result.shared,
+                        entry.result.removed,
+                    );
+                    app.take_diff(files.files);
+                    app.diff.probe_source = false;
+                    app.put_diff_keep();
+                    return;
+                }
+            }
+            // Fall back to recorded transcript diff when the worker has no git worktree diff.
+            return runner.load_scripted_recorded_diff(arena);
+        }
+        if (runner.project_patch) |bytes| {
+            const limit = ymir_app.diff_view.FILES_MAX;
+            const files = try ymir_client.diff.files(arena, bytes, limit);
+            app.diff.worker.clear();
+            app.take_diff(files);
+            app.diff.probe_source = false;
+            app.put_diff_keep();
+        } else if (runner.has_worker_diffs()) {
+            app.diff.worker.clear();
+            app.take_diff(&.{});
+            app.diff.probe_source = false;
+            app.put_diff_keep();
+        }
+    }
+
+    fn perform_scripted_cleanup(runner: *Runner, arena: Allocator) !void {
+        const app = runner.app;
+        const req = app.cleanup_pending orelse app.cleanup.take_request() orelse return;
+        app.cleanup_pending = null;
+        const state = if (runner.host_state) |*parsed| &parsed.value else {
+            switch (req.action) {
+                .plan => app.cleanup.apply_plan(req.generation, &.{}, &.{}, "Unavailable"),
+                .keep, .retry, .discard => {
+                    app.cleanup.apply_result(req.generation, &.{}, "Unavailable");
+                },
+            }
+            return;
+        };
+        switch (req.action) {
+            .plan => {
+                var items: std.ArrayList(ymir_app.CleanupDialog.DiscardTree) = .empty;
+                for (state.cleanup_plan) |entry| {
+                    if (string_listed(runner.resolved_cleanup.items, entry.run_id)) continue;
+                    if (req.count > 0) {
+                        var wanted = false;
+                        for (0..req.count) |i| {
+                            if (std.mem.eql(u8, req.id_at(@intCast(i)), entry.run_id)) {
+                                wanted = true;
+                                break;
+                            }
+                        }
+                        if (!wanted) continue;
+                    }
+                    try items.append(arena, .{
+                        .path = entry.path,
+                        .branch = entry.branch,
+                    });
+                }
+                app.cleanup.apply_plan(req.generation, items.items, &.{}, "");
+            },
+            .keep, .retry, .discard => {
+                var ended: std.ArrayList([]const u8) = .empty;
+                for (0..req.count) |i| {
+                    const id = req.id_at(@intCast(i));
+                    try append_unique_id(runner.gpa, &runner.resolved_cleanup, id);
+                    try ended.append(arena, try arena.dupe(u8, id));
+                    if (app.workers.find(id)) |worker| {
+                        const idx = @backingInt(worker);
+                        app.workers.meta[idx].needs_you = false;
+                        app.workers.meta[idx].cleanup = .none;
+                    }
+                }
+                app.cleanup.apply_result(req.generation, ended.items, "");
+                if (app.current()) |cur| try runner.load_session_workers(arena, cur);
+            },
+        }
+    }
+
+    fn perform_scripted_worker_resume(runner: *Runner, arena: Allocator) !void {
+        const app = runner.app;
+        const pending = app.pending_resume orelse return;
+        app.pending_resume = null;
+        const run_id = try arena.dupe(u8, pending.get());
+        const now = runner.screen.now_ms();
+        const until = now +| toasts.ERROR_MS;
+        if (runner.host_state) |*parsed| {
+            if (parsed.value.resume_error.len > 0) {
+                const why = try arena.print("Resume: {s}", .{parsed.value.resume_error});
+                app.toasts.push(.failure, why, until);
+                return;
+            }
+        }
+        remove_id(runner.gpa, &runner.paused_workers, run_id);
+        try append_unique_id(runner.gpa, &runner.resumed_workers, run_id);
+        if (app.workers.find(run_id)) |worker| {
+            const idx = @backingInt(worker);
+            app.workers.states[idx] = .running;
+            app.workers.meta[idx].paused = false;
+        }
+        app.toasts.push(.info, try arena.print("Resume: {s}", .{run_id}), until);
+    }
+
+    fn perform_scripted_set_worker_model(
+        runner: *Runner,
+        arena: Allocator,
+        pick: @FieldType(ymir_app.app.Intent, "set_worker_model"),
+    ) !void {
+        const app = runner.app;
+        const run_id = try arena.dupe(u8, pick.worker.get());
+        var model: ?[]const u8 = null;
+        var thinking: ?[]const u8 = null;
+        const sent = switch (pick.chosen) {
+            .model, .typed => blk: {
+                const write = app.palette.write_of(pick.chosen) orelse return;
+                if (write.value != .string) return;
+                model = try arena.dupe(u8, write.value.string);
+                break :blk model.?;
+            },
+            .thinking => |level| blk: {
+                thinking = @tagName(level);
+                break :blk thinking.?;
+            },
+            else => return,
+        };
+        const now = runner.screen.now_ms();
+        var text_buffer: [toasts.TEXT_BYTES_MAX]u8 = undefined;
+        if (runner.host_state) |*parsed| {
+            if (parsed.value.set_model_error.len > 0) {
+                const msg = std.mem.print(
+                    &text_buffer,
+                    "Change model…: {s}",
+                    .{parsed.value.set_model_error},
+                ) catch parsed.value.set_model_error;
+                app.toasts.push_error(msg, now);
+                return;
+            }
+        }
+        var updated = false;
+        for (runner.worker_models.items) |*entry| {
+            if (!std.mem.eql(u8, entry.session, run_id)) continue;
+            if (model) |m| {
+                if (entry.model) |old| runner.gpa.free(old);
+                entry.model = try runner.gpa.dupe(u8, m);
+            }
+            if (thinking) |t| {
+                if (entry.thinking) |old| runner.gpa.free(old);
+                entry.thinking = try runner.gpa.dupe(u8, t);
+            }
+            updated = true;
+            break;
+        }
+        if (!updated) {
+            const session_copy = try runner.gpa.dupe(u8, run_id);
+            errdefer runner.gpa.free(session_copy);
+            const model_copy = if (model) |m| try runner.gpa.dupe(u8, m) else null;
+            errdefer if (model_copy) |m| runner.gpa.free(m);
+            const thinking_copy = if (thinking) |t| try runner.gpa.dupe(u8, t) else null;
+            try runner.worker_models.append(runner.gpa, .{
+                .session = session_copy,
+                .model = model_copy,
+                .thinking = thinking_copy,
+            });
+        }
+        if (app.workers.find(run_id)) |worker| {
+            const idx = @backingInt(worker);
+            if (model) |m| app.workers.meta[idx].model.set(m);
+            if (thinking) |t| app.workers.meta[idx].thinking.set(t);
+        }
+        const msg = std.mem.print(&text_buffer, "{s} → {s}", .{ run_id, sent }) catch sent;
+        app.toasts.push(.info, msg, now +| toasts.ERROR_MS);
+    }
+
+    fn poll_scripted_worker_diffs(runner: *Runner, arena: Allocator) !void {
+        const app = runner.app;
+        const WorkerDiff = @FieldType(App, "worker_diff");
+        const roster = app.workers.count;
+        if (roster == 0) return;
+        var candidates: [WorkerDiff.ENTRIES_MAX]WorkerDiff.Candidate = undefined;
+        for (candidates[0..roster], 0..) |*candidate, index| {
+            const i: u32 = @intCast(index);
+            candidate.* = .{
+                .id = app.workers.session_id(i),
+                .key = .of(app.workers.states[i], &app.workers.meta[i]),
+            };
+        }
+        var picks: [WorkerDiff.READS_MAX]u32 = undefined;
+        for (app.worker_diff.begin(candidates[0..roster], &picks)) |index| {
+            const candidate = candidates[index];
+            if (app.workers.meta[index].diff_ready) {
+                app.worker_diff.finish(candidate, null);
+                continue;
+            }
+            const counts: ?WorkerDiff.Counts = blk: {
+                if (app.worker_loaded()) |loaded| {
+                    if (std.mem.eql(u8, loaded, candidate.id) and app.worker_load.state == .ready) {
+                        break :blk WorkerDiff.recorded_counts(
+                            arena,
+                            &app.worker_timeline,
+                            app.project_root(),
+                        ) catch null;
+                    }
+                }
+                const ws = runner.find_worker_session(candidate.id) orelse break :blk null;
+                if (ws.missing) break :blk null;
+                var timeline: ymir_client.timeline.Timeline = .init(runner.gpa);
+                defer timeline.deinit();
+                const snapshot: wire.Snapshot = .{
+                    .snapshot_seq = 0,
+                    .session = .{ .id = candidate.id, .status = .idle, .last_seq = 0 },
+                };
+                timeline.load(arena, snapshot) catch break :blk null;
+                for (ws.lines) |line| {
+                    if (line.len == 0) continue;
+                    const message = (runner.decode_line(line) catch continue) orelse continue;
+                    const event = switch (message) {
+                        .event => |ev| ev,
+                        .request, .unknown => continue,
+                    };
+                    _ = timeline.apply(arena, event) catch continue;
+                }
+                break :blk WorkerDiff.recorded_counts(
+                    arena,
+                    &timeline,
+                    app.project_root(),
+                ) catch null;
+            };
+            app.worker_diff.finish(candidate, counts);
+        }
     }
 
     const ProjectPatchError = std.Io.Dir.OpenError || std.Io.Dir.StatFileError ||
@@ -1233,12 +1774,18 @@ const Runner = struct {
             break :blk q.due and q.count > 0 and !runner.app.turn_running() and
                 !runner.app.command_running() and runner.app.composer.editing == .none;
         } else false;
+        const plan_exported = runner.app.perform_plan_export(
+            runner.io,
+            runner.options.environ_map.get("HOME"),
+            runner.project_root,
+            false,
+        );
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
             runner.app.host_status.action != .none or local_due or
             export_request != null or image_opened or storage_changed or
-            github_changed or terminal_changed;
+            github_changed or terminal_changed or plan_exported or runner.app.plan.read_pending;
         try runner.perform();
-        return busy;
+        return busy or runner.app.worker_diff.take_redraw();
     }
 
     // Scripts start after the initial attempt, whether it attached or drew an error.
@@ -1626,25 +2173,25 @@ const Runner = struct {
         // A chat path chip is a file chip when the Files host has the file.
         if (runner.files_host) |host| try link.paths_exist(app, host.client, arena, host.session);
         switch (intent) {
-            .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
-            // The scripted host has no workers to change.
-            .set_worker_model => {},
+            .none, .grammars_status, .grammars_install, .grammars_never => {},
+            .worker_read => try runner.load_scripted_worker(arena),
+            .set_worker_model => |pick| try runner.perform_scripted_set_worker_model(arena, pick),
             // The scripted host does not serve `session/close`.
             .end_request, .end_session => app.end_taken = null,
             .cancel_dialogs => app.pending_dialog_cancels.clear(),
-            .quit_pause_workers => app.quit_dialog.pause_completed(),
-            // The scripted host does not serve `workers/resume`.
-            .worker_resume => app.pending_resume = null,
-            .cleanup_request => {
-                if (app.cleanup.take_request()) |req| switch (req.action) {
-                    .plan => app.cleanup.apply_plan(req.generation, &.{}, &.{}, "Unavailable"),
-                    .keep, .retry, .discard => app.cleanup.apply_result(
-                        req.generation,
-                        &.{},
-                        "Unavailable",
-                    ),
-                };
+            .quit_pause_workers => {
+                for (0..app.workers.count) |i| {
+                    if (app.workers.states[i] == .running or app.workers.states[i] == .queued) {
+                        const id = app.workers.session_id(@intCast(i));
+                        try append_unique_id(runner.gpa, &runner.paused_workers, id);
+                        app.workers.states[i] = .sleeping;
+                        app.workers.meta[i].paused = true;
+                    }
+                }
+                app.quit_dialog.pause_completed();
             },
+            .worker_resume => try runner.perform_scripted_worker_resume(arena),
+            .cleanup_request => try runner.perform_scripted_cleanup(arena),
             // The scripted host, as the server, does not serve `skills/set`.
             .interrupt,
             .compact,
@@ -1661,11 +2208,7 @@ const Runner = struct {
             .more_sessions,
             .btw,
             => {},
-            .load_diff => if (runner.project_patch) |bytes| {
-                const limit = ymir_app.diff_view.FILES_MAX;
-                const files = try ymir_client.diff.files(arena, bytes, limit);
-                app.take_diff(files);
-            },
+            .load_diff => try runner.load_scripted_diff(arena),
             .queue_action => |action| try runner.take_back(action),
             // The scripted host takes the write, as the real one takes a valid one.
             .write_setting => |chosen| {
@@ -1716,18 +2259,7 @@ const Runner = struct {
             } else app.files.missing(),
             .read_plan => {
                 _ = app.plan.take_read();
-                app.toasts.live_ms = runner.screen.now_ms();
-                const outcome = try app.plan.apply_wire(
-                    runner.gpa,
-                    arena,
-                    runner.project_root,
-                    app.current(),
-                    .{},
-                );
-                app.apply_plan_outcome(outcome) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.TooManyRows, error.TextTooLarge, error.BadData => {},
-                };
+                try runner.apply_scripted_plan(arena);
             },
             .find_files => {
                 app.mention.asked = true;
@@ -1743,9 +2275,16 @@ const Runner = struct {
                 );
             },
             .open => |index| {
+                const pending = app.side.pending;
+                app.side.pending = null;
                 if (index >= app.session_count()) return;
                 const session = runner.scripted_find(app.session_id(index)) orelse return;
                 try runner.open_session(session, .existing);
+                if (pending) |pending_run| {
+                    if (app.workers.find(pending_run.get())) |worker| app.open_worker(
+                        @backingInt(worker),
+                    );
+                }
             },
             .create, .start_chat => try runner.new_session(),
             .submit => |mode| {
@@ -1788,6 +2327,8 @@ const Runner = struct {
                 try runner.deliver(open, lines.written());
             },
         }
+        if (app.plan.take_read()) try runner.apply_scripted_plan(arena);
+        try runner.poll_scripted_worker_diffs(arena);
     }
 
     /// An armed `agent-fail` refuses this command: the composer shows the error.

@@ -3771,8 +3771,10 @@ pub const App = struct {
             @min(ctx.text_size(.ui, answer_label).width + 2 * inset, width * 0.18) + inset
         else
             0;
+        // reference: src/gui/app_dialogs.odin:251-253 (the worker bar's button reads "planner")
+        const planner_label = "planner";
         const planner_w = @min(
-            ctx.text_size(.ui, plan_view_file.TEXT_TITLE).width + 2 * inset,
+            ctx.text_size(.ui, planner_label).width + 2 * inset,
             width * 0.25,
         );
         const reserve = @max(planner_w, back_w + ans_w);
@@ -3785,7 +3787,7 @@ pub const App = struct {
             defer ymui.row_end(ctx);
             const has_plan = app.workers.plan_lengths[worker_idx] > 0;
             const planner_tip: []const u8 = if (has_plan) "planner" else "No current own plan";
-            if (try ymui.button(ctx, @src(), plan_view_file.TEXT_TITLE, .{
+            if (try ymui.button(ctx, @src(), planner_label, .{
                 .tag = "worker_planner",
                 .on = app.workers.plan_popups[worker_idx],
             })) {
