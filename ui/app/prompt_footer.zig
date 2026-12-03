@@ -7,6 +7,12 @@ const menu = @import("slash_menu.zig");
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 const Icon = ymui.command.Icon;
+const ColorToken = ymui.command.ColorToken;
+const elements = ymui.elements;
+const Element = elements.Element;
+const Window = elements.Window;
+const div = elements.div;
+const FooterCx = elements.Cx(Footer);
 const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
     status_file.THINKING_LABEL_BYTES_MAX;
 
@@ -46,14 +52,6 @@ pub fn height(metrics: *const ymui.Metrics) f32 {
 
 // The four gaps keep the glyphs, not the edges of their hit targets, apart.
 const Gap = enum(u8) { attach_model = 5, hint_access = 6, access_mic = 1, mic_send = 11 };
-
-fn gap(ctx: *Context, which: Gap, scale: f32) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = @backingInt(which) },
-        .width = .{ .fixed = @as(f32, @floatFromInt(@backingInt(which))) * scale },
-    });
-    ymui.row_end(ctx);
-}
 
 const Widths = struct { model: f32, access: f32 };
 
@@ -96,9 +94,7 @@ pub fn draw(
     /// Stop sent the abort and the run has not ended: Stop is off until then.
     stopping: bool,
 ) Error!Action {
-    const d = diameter(&ctx.metrics);
     const pixels = ctx.metrics.unit == .pixel;
-    const scale = d / 28;
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "composer_footer",
         .width = .grow,
@@ -133,22 +129,6 @@ pub fn draw(
         (@as(u64, @intFromBool(attach_open != null)) << 8);
     if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ controls_key)) {
         defer ymui.view.end(ctx);
-        if (attach_open) |open| {
-            if (try control(ctx, .attach, .paperclip, "", d, true, "Add attachments", null) != null) {
-                open.* = !open.*;
-            }
-        } else {
-            _ = try control(
-                ctx,
-                .attach,
-                .paperclip,
-                "",
-                d,
-                false,
-                "Attachments are unavailable",
-                null,
-            );
-        }
         var access_buffer: [72]u8 = undefined;
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode_chip.text}) catch unreachable;
         var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
@@ -162,127 +142,158 @@ pub fn draw(
             .model = ctx.text_size(.small, model).width,
             .access = ctx.text_size(.small, access).width,
         });
-        if (model.len != 0) {
-            if (pixels) try gap(ctx, .attach_model, scale);
-            const chosen = try control(ctx, .model, .none, model, widths.model, true, "", null);
-            if (chosen != null) action = .model;
-        }
-        if (pixels and (recalled or submission == .queue)) {
-            // The hint can shrink to nothing. It must not push either chip or the send target.
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-            const hint = if (recalled) "Esc restores draft" else "Enter queues · ⌘Enter steers";
-            _ = try ymui.label(ctx, @src(), hint, .{
-                .tag = "prompt_hint",
-                .role = .small,
-                .color = .faint_text,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
-        } else try ymui.spacer(ctx, @src(), .none);
-        if (pixels) try gap(ctx, .hint_access, scale);
-        const access_color: ?ymui.command.ColorToken = if (mode_chip.color == .muted)
-            null
-        else
-            mode_chip.color;
-        const chosen = try control(
-            ctx,
-            .access,
-            .none,
-            access,
-            widths.access,
-            true,
-            "",
-            access_color,
-        );
-        if (chosen != null) action = .access;
-        if (pixels) try gap(ctx, .access_mic, scale);
-        _ = try control(ctx, .mic, .mic, "", d, false, "Voice input is unavailable", null);
-        if (pixels) try gap(ctx, .mic_send, scale);
-        if (submission == .stop) {
-            const tip = if (stopping)
-                "Stopping — waiting for the agent to end the run"
-            else
-                submission.tip();
-            if (try control(ctx, .stop, .square, "", d, !stopping, tip, null) != null) {
-                action = .stop;
-            }
-        } else {
-            const enabled = submission != .empty and submission != .missing_command;
-            // A running turn queues the typed prompt: the clock tells it apart from Send.
-            const icon: Icon = if (submission == .queue) .clock else .arrow_up;
-            if (try control(ctx, .send, icon, "", d, enabled, submission.tip(), null)) |mods| {
-                action = if (submission == .queue and mods.is_command()) .steer else .send;
-            }
-        }
+        var fitted: [2][menu.DETAIL_BYTES_MAX]u8 = undefined;
+        var footer: Footer = .{
+            .submission = submission,
+            .recalled = recalled,
+            .stopping = stopping,
+            .attach = attach_open != null,
+            .model = .fit(ctx, model, widths.model, &fitted[0]),
+            .access = .fit(ctx, access, widths.access, &fitted[1]),
+            .access_color = mode_chip.color,
+            .widths = widths,
+        };
+        try elements.mount(ctx, Footer, &footer, render);
+        if (footer.attach_toggled) attach_open.?.* = !attach_open.?.*;
+        action = footer.action;
     }
     if (attach_open) |open| {
-        const anchor = try control_id(ctx, .attach);
-        const result = try ymui.menu(ctx, @src(), anchor, open, &.{
-            .{ .label = "Attach files…" },
-        }, .{ .side = .above });
-        if (result.picked != null) action = .pick_files;
+        if (ctx.find_tag(@tagName(Control.attach))) |anchor| {
+            const result = try ymui.menu(ctx, @src(), anchor, open, &.{
+                .{ .label = "Attach files…" },
+            }, .{ .side = .above });
+            if (result.picked != null) action = .pick_files;
+        }
     }
     ymui.row_end(ctx);
     return action;
 }
 
-fn control_id(ctx: *Context, which: Control) Error!ymui.Id {
-    return ctx.make_id(@src(), .{ .number = @backingInt(which) });
+/// A chip text that fits its box in pixels; a cut text explains its full label in a tooltip.
+const Chip = struct {
+    full: []const u8,
+    visible: []const u8,
+
+    fn fit(ctx: *const Context, full: []const u8, width: f32, buffer: *[menu.DETAIL_BYTES_MAX]u8) Chip {
+        if (ctx.metrics.unit == .cell) return .{ .full = full, .visible = full };
+        const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
+        return .{ .full = full, .visible = menu.fit_text(ctx, full, width - 2 * padding, buffer) };
+    }
+
+    fn tip(chip_text: Chip) []const u8 {
+        // fit_text returns the original slice when it fits. Byte length alone is ambiguous
+        // when a three-byte ellipsis replaces the last one or two characters.
+        return if (chip_text.visible.ptr != chip_text.full.ptr) chip_text.full else "";
+    }
+};
+
+/// The inputs of one build of the controls, and what their listeners chose.
+const Footer = struct {
+    submission: Submission,
+    recalled: bool,
+    stopping: bool,
+    /// Attachments can be added: the paperclip opens the attach menu.
+    attach: bool,
+    model: Chip,
+    access: Chip,
+    access_color: ColorToken,
+    widths: Widths,
+    action: Action = .none,
+    attach_toggled: bool = false,
+};
+
+/// The look of the plain controls under the pointer, also when they are off.
+const HOVER: elements.Refine = .{ .bg = .hover, .text = .strong };
+
+/// The controls in one row that fills the footer: attach, model, the hint, access, mic, send.
+fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
+    const metrics = window.metrics_of();
+    const d = diameter(metrics);
+    const pixels = metrics.unit == .pixel;
+    const scale = d / 28;
+    const submission = footer.submission;
+    const row = div().flex_row().w_full().h_full().gap(if (pixels) .none else .sm).items_center();
+    const attach_tip = if (footer.attach) "Add attachments" else "Attachments are unavailable";
+    const attach = glyph(.attach, .paperclip, d, attach_tip).text_color(.muted).hover(HOVER)
+        .hover_when_disabled().disabled(!footer.attach);
+    _ = row.child(if (footer.attach) attach.on_click(cx.listener(toggle_attach)) else attach);
+    if (footer.model.full.len != 0) {
+        if (pixels) _ = row.child(gap(.attach_model, scale));
+        _ = row.child(chip(.model, footer.model, footer.widths.model, pixels).text_color(.muted)
+            .on_click(cx.listener_with(pick, @backingInt(Action.model))));
+    }
+    if (pixels and (footer.recalled or submission == .queue)) {
+        // The hint can shrink to nothing. It must not push either chip or the send target.
+        const hint = if (footer.recalled) "Esc restores draft" else "Enter queues · ⌘Enter steers";
+        _ = row.child(div().w_full().overflow_x_hidden().child(elements.text(hint)
+            .tag("prompt_hint").text_role(.small).text_color(.faint_text).whitespace_nowrap()));
+    } else _ = row.child(div().w_full().h_full());
+    if (pixels) _ = row.child(gap(.hint_access, scale));
+    _ = row.child(chip(.access, footer.access, footer.widths.access, pixels)
+        .text_color(footer.access_color)
+        .on_click(cx.listener_with(pick, @backingInt(Action.access))));
+    if (pixels) _ = row.child(gap(.access_mic, scale));
+    _ = row.child(glyph(.mic, .mic, d, "Voice input is unavailable").text_color(.muted)
+        .rounded(if (pixels) .group else .pill).hover(HOVER).hover_when_disabled().disabled(true));
+    if (pixels) _ = row.child(gap(.mic_send, scale));
+    const stop = submission == .stop;
+    const enabled = if (stop)
+        !footer.stopping
+    else
+        submission != .empty and submission != .missing_command;
+    const tip = if (stop and footer.stopping)
+        "Stopping — waiting for the agent to end the run"
+    else
+        submission.tip();
+    // A running turn queues the typed prompt: the clock tells it apart from Send.
+    const icon: Icon = if (stop) .square else if (submission == .queue) .clock else .arrow_up;
+    const fill: ColorToken = if (enabled) .text else if (pixels) .off else .border;
+    return row.child(glyph(if (stop) .stop else .send, icon, d, tip).bg(fill).text_color(.surface)
+        .disabled(!enabled).on_click(cx.listener(pick_send)));
 }
 
-fn control(
-    ctx: *Context,
-    which: Control,
-    icon: Icon,
-    label: []const u8,
-    width: f32,
-    enabled: bool,
-    tip: []const u8,
-    color_override: ?ymui.command.ColorToken,
-) Error!?ymui.event.Modifiers {
-    const id = try control_id(ctx, which);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .disabled = !enabled });
-    // Show a hover surface even when the control is disabled.
-    const hovered = switch (which) {
-        .attach, .mic => if (ctx.target_of(id)) |target| ctx.hovered(target) else false,
-        else => hit.hovered,
+fn gap(which: Gap, scale: f32) Element {
+    return div().w(.{ .fixed = @as(f32, @floatFromInt(@backingInt(which))) * scale });
+}
+
+/// A control box: its id and tag are its name; it fills the height of the row.
+fn control(which: Control, width: f32, tip: []const u8) Element {
+    return div().id(@tagName(which)).tag(@tagName(which)).semantic(.button)
+        .w(.{ .fixed = width }).h_full().items_center().overflow_x_hidden()
+        .tooltip_with(tip, .{ .side = .above });
+}
+
+/// A round target with a centered glyph: attach, mic, send and stop.
+fn glyph(which: Control, icon: Icon, d: f32, tip: []const u8) Element {
+    return control(which, d, tip).justify_center().rounded(.pill)
+        .child(elements.text(icon.glyph()).icon(icon).whitespace_nowrap());
+}
+
+/// The model or the access chip; in pixels its text starts after the padding.
+fn chip(which: Control, label: Chip, width: f32, pixels: bool) Element {
+    const box = control(which, width, label.tip()).text_role(.small).hover(HOVER)
+        .child(elements.text(label.visible).whitespace_nowrap());
+    return if (pixels) box.px(.md).rounded(.group) else box.justify_center().rounded(.pill);
+}
+
+fn toggle_attach(footer: *Footer, _: *FooterCx) void {
+    footer.attach_toggled = true;
+}
+
+fn pick(footer: *Footer, cx: *FooterCx) void {
+    footer.action = @fromBackingInt(@as(@typeInfo(Action).@"enum".tag_type, @intCast(cx.tag())));
+}
+
+fn pick_send(footer: *Footer, cx: *FooterCx) void {
+    const mods: ymui.event.Modifiers = switch (cx.event()) {
+        .click => |click| click,
+        else => .none,
     };
-    const round = which == .send or which == .stop;
-    const chip = ctx.metrics.unit == .pixel and icon == .none;
-    try ymui.element.box_open(ctx, id, .{
-        .tag = @tagName(which),
-        .semantic = .button,
-        .width = .{ .fixed = width },
-        .height = .grow,
-        .radius = if (chip or (ctx.metrics.unit == .pixel and which == .mic)) .group else .pill,
-        .padding_x = if (chip) .md else .none,
-        .align_x = if (chip) .start else .center,
-        .align_y = .center,
-        .clip_x = true,
-        .fill = if (round)
-            (if (enabled) .text else if (ctx.metrics.unit == .pixel) .off else .border)
-        else if (hovered) .hover else .none,
-    });
-    var fitted: [menu.DETAIL_BYTES_MAX]u8 = undefined;
-    const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
-    const visible = if (chip) menu.fit_text(ctx, label, width - 2 * padding, &fitted) else label;
-    // fit_text returns the original slice when it fits. Byte length alone is ambiguous
-    // when a three-byte ellipsis replaces the last one or two characters.
-    const clipped = chip and visible.ptr != label.ptr;
-    try ymui.tooltip(ctx, id, if (clipped) label else tip, .above);
-    _ = try ymui.label(ctx, @src(), if (icon == .none) visible else icon.glyph(), .{
-        .icon = icon,
-        .role = if (icon == .none) .small else .ui,
-        .color = if (round)
-            .surface
-        else if (hovered)
-            .strong
-        else
-            color_override orelse .muted,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
-    return if (hit.fired()) hit.click_mods else null;
+    footer.action = switch (footer.submission) {
+        .stop => .stop,
+        .queue => if (mods.is_command()) .steer else .send,
+        else => .send,
+    };
 }
 
 test "prompt footer: measure chips in logical points with two physical pixels of slack" {

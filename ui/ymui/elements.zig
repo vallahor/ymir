@@ -320,6 +320,12 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |x| x.hover = refine;
         return e;
     }
+    /// Keeps the hover look on a disabled element: a control that is off still shows that the
+    /// pointer is on it, and its tooltip says why.
+    pub fn hover_when_disabled(e: Element) Element {
+        if (node_of(e)) |n| n.flags.hover_disabled = true;
+        return e;
+    }
     /// The tokens while the left button is down on the element.
     pub fn active(e: Element, refine: Refine) Element {
         if (extra_of(e)) |x| x.active = refine;
@@ -701,7 +707,8 @@ const Flags = packed struct(u32) {
     no_tab_stop: bool = false,
     opacity_set: bool = false,
     cached: bool = false,
-    _pad: u15 = 0,
+    hover_disabled: bool = false,
+    _pad: u14 = 0,
 };
 
 const Kind = enum(u8) { div, text, widget, view };
@@ -1530,9 +1537,9 @@ fn lower_text(
         .code = .none,
         .text_opacity = if (node.flags.opacity_set) x.text_opacity else inherit.opacity,
         .shine = null,
-        .icon = .none,
-        .icon_size = .normal,
-        .rotation = 0,
+        .icon = x.icon,
+        .icon_size = x.icon_size orelse .normal,
+        .rotation = x.rotation,
         .file_icon = null,
         .link = .empty,
         .tag = tag,
@@ -1596,6 +1603,10 @@ fn open_div(
         states = hit.states(node.flags.selected, node.flags.disabled);
         if (listens) try queue_events(ctx, window, node, x, id, hit);
     }
+    // A disabled element has no hit state; its pointer hover comes from the last layout.
+    if (node.flags.disabled and node.flags.hover_disabled) {
+        if (ctx.target_of(id)) |target| states.hover = ctx.hovered(target);
+    }
 
     var look: Look = .{
         .fill = node.bg,
@@ -1618,7 +1629,7 @@ fn open_div(
         };
     }
     // Apply hover/active refinements over both resting tokens and resolved `.style(StyleId)` looks.
-    if (has_refine and !states.disabled) {
+    if (has_refine and (!states.disabled or node.flags.hover_disabled)) {
         const refines = [_]struct { on: bool, refine: Refine }{
             .{ .on = states.hover, .refine = x.hover },
             .{ .on = states.active, .refine = x.active },
