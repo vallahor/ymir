@@ -920,12 +920,30 @@ test "timeline reasoning: a completed thought reads Thought for its time until t
     try testing.expect(std.mem.find(u8, recorded, "\"Thought for 12s\"") != null);
 }
 
+// reference: src/gui/app_thinking.odin:23-31 (live only while think_at is set) and
+// src/agent/adapter.odin:531-544 (think_stop: a call that comes ends the thought)
+test "timeline reasoning: a thought followed by a running tool reads Thought for its time" {
+    var f = try MarkdownFrame.init("x");
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1," ++
+        "\"session\":{\"id\":\"s\",\"status\":\"running\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"running\"," ++
+        "\"at\":\"2026-12-02T10:00:00.000Z\",\"data\":{\"text\":\"Build it.\"}}," ++
+        "{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"running\"," ++
+        "\"at\":\"2026-12-02T10:00:12.000Z\"," ++
+        "\"data\":{\"tool\":\"bash\",\"args\":{\"command\":\"zig build\"}}}]}");
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Thought for 12s\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "Thinking") == null);
+}
+
 // reference: src/gui/app_thinking.odin:21 (a click on the row toggles row_open), :43 (the preview
 // only while closed) and :46-52 (open: the thought as Markdown, text and strong in the dim colour,
 // at the tools' text indent)
 test "timeline reasoning: a click opens the whole thought as muted Markdown at the indent" {
     var f = try item_frame("{\"id\":\"r\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
-        "\"data\":{\"text\":\"Check the parser first. Then the tests.\\n\\nSome **bold** words.\"}}");
+        "\"data\":{\"text\":\"Check the parser first. Then the tests.\\n\\n" ++
+        "Some **bold** words.\"}}");
     defer f.deinit();
     const closed = try f.record();
     try testing.expect(std.mem.find(u8, closed, "\"Check the parser first.\"") != null);
