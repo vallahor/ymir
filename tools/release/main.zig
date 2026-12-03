@@ -1,0 +1,932 @@
+//! The release tool of `zig build release`, `release_dry` and `release_all` (build.zig
+//! add_release, docs/release.md). Run it from the repository root:
+//!
+//!   release [--dry] [--all] [--debug] [--gui] [--gui-debug] [--zig ZIG] [--out DIR]
+//!           [--version V | --channel stable|nightly] [--fff FILE | --no-fff]
+//!           [--repo OWNER/REPO] [--jobs N] [--target OS-ARCH]
+//!
+//! For each release (one, or with --all each system of plan.SYSTEMS in both variants) it builds
+//! the binaries with a nested `zig build --prefix OUT/stage` and the release version, then makes
+//! the folder OUT/NAME (plan.zig), NAME/SHA256SUMS (the format of `sha256sum -c` and
+//! `shasum -a 256 -c`), the zip OUT/NAME.zip (server/src/zip_pack.zig: the same bytes for the same
+//! files) and the zip's line in OUT/SHA256SUMS, the file that `ymir-server update --install`
+//! checks. The lines of other archives in OUT/SHA256SUMS stay, so the runs on each system can share
+//! one OUT. --dry prints the plan and checks the inputs of this repository (licence files,
+//! packages, and a licence entry or a reason for each dependency); it builds and writes nothing.
+//! Exit 0 when the plan holds or the folders are made, 1 when an input or a step fails, 2 on a
+//! usage error.
+const std = @import("std");
+const builtin = @import("builtin");
+const Version = @import("Version");
+const zip_pack = @import("zip_pack");
+const plan = @import("plan.zig");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const USAGE =
+    \\usage: release [--dry] [--all] [--debug] [--gui] [--gui-debug] [--zig ZIG] [--out DIR]
+    \\               [--version V | --channel stable|nightly] [--fff FILE | --no-fff]
+    \\               [--repo OWNER/REPO] [--jobs N] [--target OS-ARCH]
+    \\
+;
+const BUILD_SECONDS = 3600;
+const GIT_SECONDS = 60;
+/// The most output of a child process that is kept.
+const OUTPUT_BYTES_MAX = 16 << 20;
+/// The tail of a failed build's stderr that the report shows.
+const STDERR_TAIL_BYTES = 4000;
+const ZON_BYTES_MAX = 1 << 20;
+const NOTICES_BYTES_MAX = 1 << 20;
+const OUT_DEFAULT = "zig-out/release";
+const SUMS_NAME = "SHA256SUMS";
+/// The largest OUT/SHA256SUMS that is read.
+const SUMS_BYTES_MAX = 1 << 20;
+/// The most lines of OUT/SHA256SUMS.
+const LINES_MAX = 4096;
+/// The length of `HEX  ` before the file name of a sums line.
+const NAME_START = 64 + 2;
+/// The column of `from` in a plan line (`file      DEST` padded).
+const DEST_WIDTH = 34;
+
+const Flag = enum { dry, all, debug, gui, @"gui-debug", @"no-fff" };
+const Value = enum { zig, out, version, channel, fff, repo, jobs, target };
+
+const Options = struct {
+    dry: bool = false,
+    all: bool = false,
+    debug: bool = false,
+    gui: bool = false,
+    gui_debug: bool = false,
+    no_fff: bool = false,
+    zig: []const u8 = "zig",
+    out: []const u8 = OUT_DEFAULT,
+    version: ?[]const u8 = null,
+    channel: ?Version.Channel = null,
+    fff: ?[]const u8 = null,
+    repo: []const u8 = plan.REPO_DEFAULT,
+    jobs: ?[]const u8 = null,
+    system: ?plan.System = null,
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
+    const gpa = init.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file = Io.File.stdout().writer(io, &stdout_buffer);
+    const out = &stdout_file.interface;
+    defer out.flush() catch {};
+
+    var why: []const u8 = "";
+    const options = parse_args(args[1..], &why) catch {
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr_file = Io.File.stderr().writer(io, &stderr_buffer);
+        try stderr_file.interface.print("release: {s}\n{s}", .{ why, USAGE });
+        try stderr_file.interface.flush();
+        return 2;
+    };
+    var report: Report = .{ .out = out };
+    var packages: Packages = .{ .arena = arena, .io = io };
+    const host = host_system() orelse {
+        try report.fail("no release for this machine ({t}-{t})", .{
+            builtin.os.tag,
+            builtin.cpu.arch,
+        });
+        return report.finish();
+    };
+    const version = try release_version(arena, io, options, &report) orelse {
+        return report.finish();
+    };
+    const context: Context = .{
+        .gpa = gpa,
+        .arena = arena,
+        .io = io,
+        .options = options,
+        .host = host,
+        .fff_variable = init.environ_map.get("YMIR_FFF_LIB"),
+        .version = version,
+    };
+    if (!options.all) {
+        const system = options.system orelse host;
+        const release: plan.Release = .{
+            .system = system,
+            .gui = options.gui,
+            .fff = !options.no_fff,
+            .gui_debug = options.gui_debug,
+        };
+        if (system.os == .windows and !options.gui) {
+            try report.fail("the Windows release ships ymir.exe, the GUI: add -Dgui", .{});
+            return report.finish();
+        }
+        const releases = [_]plan.Release{release};
+        _ = try run_system(context, &releases, &report, &packages);
+        return report.finish();
+    }
+    var made: u32 = 0;
+    for (plan.SYSTEMS) |system| {
+        const gui = options.gui or system.os == .windows;
+        const releases = [_]plan.Release{
+            .{ .system = system, .gui = gui, .fff = true, .gui_debug = options.gui_debug },
+            .{ .system = system, .gui = gui, .fff = false, .gui_debug = options.gui_debug },
+        };
+        made += try run_system(context, &releases, &report, &packages);
+    }
+    try out.print("release: {d} releases made, {d} failures\n", .{ made, report.failures });
+    return report.finish();
+}
+
+const Context = struct {
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    options: Options,
+    host: plan.System,
+    fff_variable: ?[]const u8,
+    version: []const u8,
+};
+
+const Report = struct {
+    out: *Io.Writer,
+    failures: u32 = 0,
+
+    fn fail(report: *Report, comptime format: []const u8, args: anytype) Io.Writer.Error!void {
+        report.failures += 1;
+        try report.out.print("FAIL " ++ format ++ "\n", args);
+    }
+
+    fn finish(report: *Report) u8 {
+        return if (report.failures == 0) 0 else 1;
+    }
+};
+
+fn host_system() ?plan.System {
+    const os: plan.Os = switch (builtin.os.tag) {
+        .macos => .macos,
+        .linux => .linux,
+        .windows => .windows,
+        else => return null,
+    };
+    const arch: plan.Arch = switch (builtin.cpu.arch) {
+        .aarch64 => .aarch64,
+        .x86_64 => .x86_64,
+        else => return null,
+    };
+    return .{ .os = os, .arch = arch };
+}
+
+fn parse_args(args: []const []const u8, why: *[]const u8) error{Usage}!Options {
+    var options: Options = .{};
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        const name = std.mem.cutPrefix(u8, arg, "--") orelse return usage(why, "unknown argument");
+        if (std.meta.stringToEnum(Flag, name)) |flag| {
+            switch (flag) {
+                .dry => options.dry = true,
+                .all => options.all = true,
+                .debug => options.debug = true,
+                .gui => options.gui = true,
+                .@"gui-debug" => options.gui_debug = true,
+                .@"no-fff" => options.no_fff = true,
+            }
+            continue;
+        }
+        const value_name = std.meta.stringToEnum(Value, name) orelse
+            return usage(why, "unknown argument");
+        index += 1;
+        if (index >= args.len) return usage(why, "an option needs a value");
+        const value = args[index];
+        switch (value_name) {
+            .zig => options.zig = value,
+            .out => options.out = value,
+            .version => {
+                _ = Version.parse_build(value) catch
+                    return usage(why, "--version takes YEAR.wWEEK.dDAY.LN-CHANNEL");
+                options.version = value;
+            },
+            .channel => options.channel = std.meta.stringToEnum(Version.Channel, value) orelse
+                return usage(why, "--channel takes stable or nightly"),
+            .fff => options.fff = value,
+            .repo => {
+                if (!repo_valid(value)) return usage(why, "--repo takes OWNER/REPO");
+                options.repo = value;
+            },
+            .jobs => {
+                _ = std.fmt.parseInt(u16, value, 10) catch
+                    return usage(why, "--jobs takes a number");
+                options.jobs = value;
+            },
+            .target => options.system = system_of(value) orelse
+                return usage(why, "--target takes OS-ARCH: macos, linux or windows; " ++
+                    "aarch64 or x86_64"),
+        }
+    }
+    if (options.fff != null and options.no_fff) {
+        return usage(why, "--fff and --no-fff exclude each other");
+    }
+    if (options.channel != null and options.version != null) {
+        return usage(why, "--channel and --version exclude each other");
+    }
+    if (options.all and options.system != null) {
+        return usage(why, "--all makes every system: no --target");
+    }
+    if (options.all and (options.fff != null or options.no_fff)) {
+        return usage(why, "--all makes both variants with the fff package of each system: " ++
+            "no --fff or --no-fff");
+    }
+    return options;
+}
+
+fn usage(why: *[]const u8, text: []const u8) error{Usage} {
+    why.* = text;
+    return error.Usage;
+}
+
+fn repo_valid(repo: []const u8) bool {
+    const owner, const name = std.mem.cutScalar(u8, repo, '/') orelse return false;
+    for ([_][]const u8{ owner, name }) |part| {
+        if (part.len == 0) return false;
+        for (part) |byte| {
+            const valid = std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '.' or
+                byte == '_';
+            if (!valid) return false;
+        }
+    }
+    return true;
+}
+
+fn system_of(text: []const u8) ?plan.System {
+    const os_name, const arch_name = std.mem.cutScalar(u8, text, '-') orelse return null;
+    return .{
+        .os = std.meta.stringToEnum(plan.Os, os_name) orelse return null,
+        .arch = std.meta.stringToEnum(plan.Arch, arch_name) orelse return null,
+    };
+}
+
+/// --version, else the tag v<version> of the channel at HEAD, else today's UTC date with the next
+/// free build counter of the day and channel among the git tags; +dirty when the tree has changes.
+/// Null after a failure.
+fn release_version(
+    arena: Allocator,
+    io: Io,
+    options: Options,
+    report: *Report,
+) (Allocator.Error || Io.Writer.Error)!?[]const u8 {
+    if (options.version) |version| return version;
+    const channel = options.channel orelse .nightly;
+    const match = try arena.print("v*-{t}", .{channel});
+    const head = git(arena, io, &.{ "describe", "--tags", "--exact-match", "--match", match });
+    const tags = git(arena, io, &.{ "tag", "--list" }) orelse "";
+    const now = Io.Clock.real.now(io).toSeconds();
+    const version = Version.next_release(now, channel, head orelse "", tags) catch |err| {
+        switch (err) {
+            error.CounterOverflow => try report.fail(
+                "the {t} builds of today are past z9: no build counter is free today",
+                .{channel},
+            ),
+            error.BadDate, error.TooManyTags => try report.fail("the version: {t}", .{err}),
+        }
+        return null;
+    };
+    const status = git(arena, io, &.{ "status", "--porcelain" }) orelse "";
+    const dirty: []const u8 = if (status.len > 0) "+dirty" else "";
+    return try arena.print("{f}{s}", .{ version, dirty });
+}
+
+/// The stdout of a git command without its trailing white space, or null when it fails.
+fn git(arena: Allocator, io: Io, args: []const []const u8) ?[]const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.append(arena, "git") catch return null;
+    argv.appendSlice(arena, args) catch return null;
+    const result = std.process.run(arena, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(OUTPUT_BYTES_MAX),
+        .stderr_limit = .limited(OUTPUT_BYTES_MAX),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(GIT_SECONDS), .clock = .awake } },
+    }) catch return null;
+    switch (result.term) {
+        .exited => |code| if (code != 0) return null,
+        else => return null,
+    }
+    return std.mem.trimEnd(u8, result.stdout, " \t\r\n");
+}
+
+/// A file of the folder with the path it comes from (null: no source).
+const Resolved = struct {
+    dest: []const u8,
+    path: ?[]const u8,
+    kind: enum { built, fff, repo },
+};
+
+/// The releases of one system (one build): the plan of each, then, without --dry, the build and
+/// the folders. Returns the count of releases made.
+fn run_system(
+    context: Context,
+    releases: []const plan.Release,
+    report: *Report,
+    packages: *Packages,
+) (Allocator.Error || Io.Writer.Error || Io.Cancelable)!u32 {
+    std.debug.assert(releases.len > 0);
+    const arena = context.arena;
+    const options = context.options;
+    const system = releases[0].system;
+    const stage = try std.fs.path.join(arena, &.{ options.out, "stage" });
+    const argv = try build_argv(context, releases[0], stage);
+    if (!options.dry) {
+        const failures = report.failures;
+        try report.out.print("build     {s}\n", .{try std.mem.join(arena, " ", argv)});
+        try report.out.flush();
+        try build(context, argv, report);
+        if (report.failures > failures) return 0;
+    }
+    var made: u32 = 0;
+    for (releases) |release| {
+        std.debug.assert(release.system.os == system.os and release.system.arch == system.arch);
+        const failures = report.failures;
+        const name = try release.name(arena, context.version);
+        const folder = try std.fs.path.join(arena, &.{ options.out, name });
+        const archive = try arena.print("{s}.zip", .{folder});
+        const sums = try std.fs.path.join(arena, &.{ options.out, SUMS_NAME });
+        const files = try resolve(context, release, stage, report, packages);
+        if (release.fff and !options.dry and options.all) {
+            const library = fff_source(files);
+            if (!exists(context.io, library)) {
+                try report.out.print("skip      {s}: no fff library for {t}-{t} at {s}\n", .{
+                    name,
+                    system.os,
+                    system.arch,
+                    library,
+                });
+                continue;
+            }
+        }
+        try check_inputs(context, files, report, packages);
+        try print_plan(context, release, name, argv, folder, archive, sums, files, report.out);
+        if (options.dry or report.failures > failures) {
+            if (!options.all) {
+                try report.out.print("release: {d} files, {d} failures\n", .{
+                    files.len + 1,
+                    report.failures,
+                });
+            }
+            continue;
+        }
+        make_folder(context, files, folder, archive, sums, report) catch |err| switch (err) {
+            error.WriteFailed => |rest| return rest,
+            error.Canceled => |rest| return rest,
+            else => {
+                try report.fail("{s}: {t}", .{ folder, err });
+                continue;
+            },
+        };
+        made += 1;
+    }
+    if (!options.dry) {
+        Io.Dir.cwd().deleteTree(context.io, stage) catch |err| switch (err) {
+            error.Canceled => |rest| return rest,
+            else => try report.fail("{s}: {t}", .{ stage, err }),
+        };
+    }
+    return made;
+}
+
+/// The nested build: the command line of the release plan.
+fn build_argv(
+    context: Context,
+    release: plan.Release,
+    stage: []const u8,
+) Allocator.Error![]const []const u8 {
+    const arena = context.arena;
+    const options = context.options;
+    const optimize: []const u8 = if (options.debug) "Debug" else "ReleaseFast";
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        options.zig,
+        "build",
+        try arena.print("-Doptimize={s}", .{optimize}),
+        try arena.print("-Dversion={s}", .{context.version}),
+        try arena.print("-Dbuild_id={s}", .{context.version}),
+        "--prefix",
+        stage,
+    });
+    if (release.gui) try argv.appendSlice(arena, &.{ "install", "gui", "-Dgui" });
+    if (release.gui_debug) try argv.append(arena, "-Drelease_gui_debug");
+    try argv.append(arena, try arena.print("-Drelease_repo={s}", .{options.repo}));
+    if (options.jobs) |jobs| try argv.append(arena, try arena.print("-j{s}", .{jobs}));
+    // A host release takes the host target, except on Linux: a Linux release links glibc 2.29
+    // (plan.GLIBC), not the glibc of the build machine.
+    const host = release.system.os == context.host.os and
+        release.system.arch == context.host.arch;
+    if (!host or release.system.os == .linux) {
+        try argv.append(arena, try arena.print("-Dtarget={s}", .{release.system.zig_target()}));
+    }
+    return argv.items;
+}
+
+fn build(
+    context: Context,
+    argv: []const []const u8,
+    report: *Report,
+) (Io.Writer.Error || Io.Cancelable)!void {
+    const result = std.process.run(context.arena, context.io, .{
+        .argv = argv,
+        .stdout_limit = .limited(OUTPUT_BYTES_MAX),
+        .stderr_limit = .limited(OUTPUT_BYTES_MAX),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(BUILD_SECONDS), .clock = .awake } },
+    }) catch |err| switch (err) {
+        error.Canceled => |rest| return rest,
+        else => return report.fail("zig build: {t}", .{err}),
+    };
+    const ok = switch (result.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (ok) return;
+    const tail = result.stderr[result.stderr.len -| STDERR_TAIL_BYTES..];
+    try report.fail("zig build: {any}\n{s}", .{ result.term, tail });
+}
+
+/// The fff library of a release: --fff, else YMIR_FFF_LIB for a release of this machine, else
+/// the library that the nested build installs from the system's npm package (build.zig
+/// fff_library).
+fn fff_path(context: Context, release: plan.Release, stage: []const u8) Allocator.Error![]const u8 {
+    if (context.options.fff) |path| return path;
+    const host = release.system.os == context.host.os and
+        release.system.arch == context.host.arch;
+    if (host) {
+        if (context.fff_variable) |path| return path;
+    }
+    return std.fs.path.join(context.arena, &.{ stage, "bin", plan.fff_name(release.system.os) });
+}
+
+fn fff_source(files: []const Resolved) []const u8 {
+    for (files) |file| {
+        if (file.kind == .fff) return file.path.?;
+    }
+    unreachable;
+}
+
+fn resolve(
+    context: Context,
+    release: plan.Release,
+    stage: []const u8,
+    report: *Report,
+    packages: *Packages,
+) (Allocator.Error || Io.Writer.Error || Io.Cancelable)![]Resolved {
+    const arena = context.arena;
+    const files = try plan.files(arena, release);
+    var list: std.ArrayList(Resolved) = .empty;
+    for (files) |file| {
+        const resolved: Resolved = switch (file.source) {
+            .built => .{
+                .dest = file.dest,
+                .path = try std.fs.path.join(arena, &.{ stage, "bin", file.dest }),
+                .kind = .built,
+            },
+            .fff => .{ .dest = file.dest, .path = try fff_path(context, release, stage), .kind = .fff },
+            .repo => |path| .{ .dest = file.dest, .path = path, .kind = .repo },
+            .package => |package| switch (try packages.dir(package.package)) {
+                .dir => |dir| .{
+                    .dest = file.dest,
+                    .path = try std.fs.path.join(arena, &.{ dir, package.file }),
+                    .kind = .repo,
+                },
+                .missing => |why| {
+                    try report.fail("{s}: {s}", .{ licence_name(file.dest), why });
+                    continue;
+                },
+            },
+        };
+        try list.append(arena, resolved);
+    }
+    return list.items;
+}
+
+/// The licence name of a release file licenses/NAME-LICENSE[.EXT].
+fn licence_name(dest: []const u8) []const u8 {
+    const file = std.mem.cutPrefix(u8, dest, "licenses/") orelse return dest;
+    const end = std.mem.find(u8, file, "-LICENSE") orelse return file;
+    return file[0..end];
+}
+
+/// The inputs of this repository: each licence file, the notices, every dependency; without
+/// --dry also the built files and the fff library.
+fn check_inputs(
+    context: Context,
+    files: []const Resolved,
+    report: *Report,
+    packages: *Packages,
+) (Allocator.Error || Io.Writer.Error || Io.Cancelable)!void {
+    const io = context.io;
+    for (plan.LICENSES) |licence| {
+        const repo = licence.repo orelse continue;
+        if (!exists(io, repo)) try report.fail("{s}: {s} is missing", .{ licence.name, repo });
+    }
+    try check_dependencies(report, packages);
+    const notices = Io.Dir.cwd().readFileAlloc(
+        io,
+        "THIRD_PARTY.md",
+        context.arena,
+        .limited(NOTICES_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.Canceled => |rest| return rest,
+        error.OutOfMemory => |rest| return rest,
+        else => "",
+    };
+    for (plan.LICENSES) |licence| {
+        if (std.mem.find(u8, notices, licence.name) == null) {
+            try report.fail("THIRD_PARTY.md does not name {s}", .{licence.name});
+        }
+    }
+    for (files) |file| {
+        const path = file.path orelse continue;
+        switch (file.kind) {
+            .repo => if (!exists(io, path)) {
+                try report.fail("{s}: {s} is missing", .{ file.dest, path });
+            },
+            .built => if (!context.options.dry and !exists(io, path)) {
+                try report.fail("{s}: {s} is missing after the build", .{ file.dest, path });
+            },
+            .fff => if (!context.options.dry and !exists(io, path)) {
+                try report.fail("{s}: no fff {s} library at {s} (pass -Drelease_fff=FILE, " ++
+                    "set YMIR_FFF_LIB or pass -Drelease_no_fff)", .{
+                    file.dest,
+                    plan.FFF_VERSION,
+                    path,
+                });
+            },
+        }
+    }
+}
+
+fn print_plan(
+    context: Context,
+    release: plan.Release,
+    name: []const u8,
+    argv: []const []const u8,
+    folder: []const u8,
+    archive: []const u8,
+    sums: []const u8,
+    files: []const Resolved,
+    out: *Io.Writer,
+) (Allocator.Error || Io.Writer.Error)!void {
+    const options = context.options;
+    const dry: []const u8 = if (options.dry) " (dry: nothing is built or written)" else "";
+    try out.print("release {s}{s}\n", .{ name, dry });
+    const tag = context.version[0 .. std.mem.findScalar(u8, context.version, '+') orelse
+        context.version.len];
+    try out.print("version   {s} (tag v{s})\n", .{ context.version, tag });
+    if (options.debug) {
+        try out.print("optimize  Debug (a check of the release, not a release)\n", .{});
+    } else {
+        try out.print("optimize  ReleaseFast\n", .{});
+    }
+    try out.print("build     {s}\n", .{try std.mem.join(context.arena, " ", argv)});
+    try out.print("folder    {s}\n", .{folder});
+    for (files) |file| {
+        const suffix: []const u8 = switch (file.kind) {
+            .built => " (built)",
+            .fff => " (fff " ++ plan.FFF_VERSION ++ ")",
+            .repo => "",
+        };
+        try out.print("file      {s:<" ++ std.fmt.comptimePrint("{d}", .{DEST_WIDTH}) ++
+            "} from {s}{s}\n", .{ file.dest, file.path orelse "(none yet)", suffix });
+    }
+    try out.print("file      {s:<34} the sha256 of every file above\n", .{SUMS_NAME});
+    try out.print("archive   {s} (the folder, packed)\n", .{archive});
+    try out.print("sums      {s} (the archive's sha256; the lines of other archives stay)\n", .{
+        sums,
+    });
+    if (release.system.os == .linux) {
+        try out.print("note      SQLite is built in from its public-domain amalgamation; " ++
+            "it has no licence file\n", .{});
+    }
+}
+
+/// Copies the files into a new folder, sums them, packs the folder and puts the archive's line
+/// in the shared sums file.
+fn make_folder(
+    context: Context,
+    files: []const Resolved,
+    folder: []const u8,
+    archive: []const u8,
+    sums: []const u8,
+    report: *Report,
+) !void {
+    const io = context.io;
+    const arena = context.arena;
+    const cwd = Io.Dir.cwd();
+    try cwd.deleteTree(io, folder);
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ folder, "licenses" }));
+    for (files) |file| {
+        const dest = try std.fs.path.join(arena, &.{ folder, file.dest });
+        try cwd.copyFile(file.path.?, cwd, dest, io, .{ .make_path = true, .replace = true });
+    }
+    const line = try pack(context.gpa, arena, io, folder, archive, sums);
+    try report.out.print("release: {d} files in {s}\n", .{ files.len + 1, folder });
+    try report.out.print("release: {s} and its sha256 in {s} ({s})\n", .{
+        archive,
+        sums,
+        line[0..64],
+    });
+    try report.out.print("note      the binaries are unsigned (docs/install.md)\n", .{});
+}
+
+/// Writes FOLDER/SHA256SUMS with the sha256 of every other file of the folder, packs the folder
+/// into ARCHIVE, then puts the archive's line in SUMS; returns that line.
+fn pack(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    folder_path: []const u8,
+    archive_path: []const u8,
+    sums_path: []const u8,
+) ![]const u8 {
+    const cwd = Io.Dir.cwd();
+    var folder = try cwd.openDir(io, folder_path, .{ .iterate = true });
+    defer folder.close(io);
+    const files = try zip_pack.list_files(arena, io, folder);
+    std.mem.sort([]const u8, files, {}, less);
+    var sums: Io.Writer.Allocating = .init(arena);
+    for (files) |name| {
+        if (std.mem.eql(u8, name, SUMS_NAME)) continue;
+        const data = try folder.readFileAlloc(io, name, gpa, .limited(zip_pack.ENTRY_BYTES_MAX));
+        defer gpa.free(data);
+        try sums.writer.print("{s}  {s}\n", .{ &sha256_hex(data), name });
+    }
+    try folder.writeFile(io, .{ .sub_path = SUMS_NAME, .data = sums.written() });
+
+    try zip_pack.pack_folder(gpa, io, folder_path, archive_path);
+    const archive = try cwd.readFileAlloc(io, archive_path, gpa, .limited(std.math.maxInt(u32)));
+    const archive_line = try arena.print("{s}  {s}", .{
+        &sha256_hex(archive),
+        std.fs.path.basename(archive_path),
+    });
+    gpa.free(archive);
+
+    const old = cwd.readFileAlloc(io, sums_path, arena, .limited(SUMS_BYTES_MAX)) catch |err|
+        switch (err) {
+            error.FileNotFound => "",
+            else => |rest| return rest,
+        };
+    const text = try merge_sums(arena, old, archive_line);
+    try cwd.writeFile(io, .{ .sub_path = sums_path, .data = text });
+    return archive_line;
+}
+
+/// The sums file with `line` in it: the line of the same file name goes, the lines of the other
+/// archives stay, in name order.
+fn merge_sums(
+    arena: Allocator,
+    old: []const u8,
+    line: []const u8,
+) error{ OutOfMemory, TooManyLines }![]const u8 {
+    std.debug.assert(line.len > NAME_START);
+    var lines: std.ArrayList([]const u8) = .empty;
+    try lines.append(arena, line);
+    var old_lines = std.mem.tokenizeScalar(u8, old, '\n');
+    while (old_lines.next()) |old_line| {
+        if (old_line.len <= NAME_START) continue;
+        if (std.mem.eql(u8, old_line[NAME_START..], line[NAME_START..])) continue;
+        if (lines.items.len >= LINES_MAX) return error.TooManyLines;
+        try lines.append(arena, old_line);
+    }
+    std.mem.sort([]const u8, lines.items, {}, less_by_name);
+    var out: Io.Writer.Allocating = .init(arena);
+    for (lines.items) |item| {
+        out.writer.print("{s}\n", .{item}) catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+fn sha256_hex(data: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+fn less_by_name(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a[NAME_START..], b[NAME_START..]) == .lt;
+}
+
+fn exists(io: Io, path: []const u8) bool {
+    Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
+fn is_dir(io: Io, path: []const u8) bool {
+    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+    dir.close(io);
+    return true;
+}
+
+/// The build.zig.zon files of this repository and its packages, read once each.
+const Packages = struct {
+    arena: Allocator,
+    io: Io,
+    zons: std.StringHashMapUnmanaged(Found) = .empty,
+
+    const Found = union(enum) {
+        dependencies: []const plan.ZonDependency,
+        missing: []const u8,
+    };
+
+    const Dir = union(enum) {
+        dir: []const u8,
+        missing: []const u8,
+    };
+
+    fn dependencies(packages: *Packages, zon: []const u8) (Allocator.Error || Io.Cancelable)!Found {
+        if (packages.zons.get(zon)) |found| return found;
+        const arena = packages.arena;
+        const found: Found = found: {
+            const text = Io.Dir.cwd().readFileAllocOptions(
+                packages.io,
+                zon,
+                arena,
+                .limited(ZON_BYTES_MAX),
+                .of(u8),
+                0,
+            ) catch |err| switch (err) {
+                error.Canceled => |rest| return rest,
+                error.OutOfMemory => |rest| return rest,
+                else => break :found .{ .missing = try arena.print("{s}: {t}", .{ zon, err }) },
+            };
+            const list = plan.zon_dependencies(arena, text) catch |err| switch (err) {
+                error.OutOfMemory => |rest| return rest,
+                else => break :found .{ .missing = try arena.print("{s}: {t}", .{ zon, err }) },
+            };
+            break :found .{ .dependencies = list };
+        };
+        try packages.zons.put(arena, try arena.dupe(u8, zon), found);
+        return found;
+    }
+
+    /// The package folder of a dependency ("ghostty/uucode"): zig-pkg/HASH, with the hash from
+    /// the build.zig.zon, or the folder of a `.path` dependency inside its package.
+    fn dir(packages: *Packages, dependency: []const u8) (Allocator.Error || Io.Cancelable)!Dir {
+        const arena = packages.arena;
+        var zon: []const u8 = "build.zig.zon";
+        var folder: []const u8 = ".";
+        var names = std.mem.tokenizeScalar(u8, dependency, '/');
+        var depth: u32 = 0;
+        while (names.next()) |name| {
+            depth += 1;
+            if (depth > plan.DEPTH_MAX) {
+                return .{ .missing = try arena.print("deeper than {d} packages", .{plan.DEPTH_MAX}) };
+            }
+            const list = switch (try packages.dependencies(zon)) {
+                .dependencies => |list| list,
+                .missing => |why| return .{ .missing = why },
+            };
+            const entry = find(list, name) orelse
+                return .{ .missing = try arena.print("{s} has no dependency {s}", .{ zon, name }) };
+            if (entry.hash) |hash| {
+                folder = try std.fs.path.join(arena, &.{ "zig-pkg", hash });
+            } else if (entry.path) |path| {
+                const relative = std.mem.cutPrefix(u8, path, "./") orelse path;
+                folder = if (std.mem.eql(u8, folder, "."))
+                    relative
+                else
+                    try std.fs.path.join(arena, &.{ folder, relative });
+            } else {
+                return .{ .missing = try arena.print(
+                    "{s}: the dependency {s} has no hash and no path",
+                    .{ zon, name },
+                ) };
+            }
+            if (!is_dir(packages.io, folder)) {
+                return .{ .missing = try arena.print(
+                    "{s} is missing (run zig build --fetch)",
+                    .{folder},
+                ) };
+            }
+            zon = try std.fs.path.join(arena, &.{ folder, "build.zig.zon" });
+        }
+        return .{ .dir = folder };
+    }
+};
+
+fn find(list: []const plan.ZonDependency, name: []const u8) ?plan.ZonDependency {
+    for (list) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry;
+    }
+    return null;
+}
+
+/// Every dependency of build.zig.zon, and of each linked package, is in plan.LICENSES or
+/// plan.NOT_LINKED. A linked package whose folder is missing (a lazy package not fetched) is
+/// noted, not walked.
+fn check_dependencies(
+    report: *Report,
+    packages: *Packages,
+) (Allocator.Error || Io.Writer.Error || Io.Cancelable)!void {
+    const arena = packages.arena;
+    const Item = struct { prefix: []const u8, zon: []const u8, depth: u32 };
+    var queue: std.ArrayList(Item) = .empty;
+    try queue.append(arena, .{ .prefix = "", .zon = "build.zig.zon", .depth = 1 });
+    var head: usize = 0;
+    var count: u32 = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const item = queue.items[head];
+        const list = switch (try packages.dependencies(item.zon)) {
+            .dependencies => |list| list,
+            .missing => |why| return report.fail("{s}", .{why}),
+        };
+        for (list) |entry| {
+            count += 1;
+            if (count > plan.DEPENDENCIES_MAX) {
+                return report.fail("more than {d} dependencies", .{plan.DEPENDENCIES_MAX});
+            }
+            const dependency = try arena.print("{s}{s}", .{ item.prefix, entry.name });
+            switch (plan.dependency_kind(dependency)) {
+                .not_linked => {},
+                .unknown => try report.fail("{s}: {s} names it, but LICENSES has no entry for " ++
+                    "it and NOT_LINKED no reason", .{ dependency, item.zon }),
+                .linked => {
+                    if (item.depth >= plan.DEPTH_MAX) {
+                        try report.fail("{s}: deeper than {d} packages", .{
+                            dependency,
+                            plan.DEPTH_MAX,
+                        });
+                        continue;
+                    }
+                    switch (try packages.dir(dependency)) {
+                        .missing => try report.out.print("note      {s} is not fetched: its " ++
+                            "dependencies are not checked\n", .{dependency}),
+                        .dir => |dir| {
+                            const zon = try std.fs.path.join(arena, &.{ dir, "build.zig.zon" });
+                            if (exists(packages.io, zon)) {
+                                try queue.append(arena, .{
+                                    .prefix = try arena.print("{s}/", .{dependency}),
+                                    .zon = zon,
+                                    .depth = item.depth + 1,
+                                });
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+const testing = std.testing;
+
+test {
+    _ = plan;
+}
+
+// no reference test: build tool moved from tools/release.lua; proof:
+// .ymir/local/runs/yw_c98b5339d2124914/sums-lua.txt and sums-zig.txt
+test "release: the archive's line replaces its old line, the other lines stay in name order" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const hash_a: [64]u8 = @splat('a');
+    const hash_b: [64]u8 = @splat('b');
+    const hash_c: [64]u8 = @splat('c');
+    const a_old = &hash_a ++ "  ymir-V-macos-aarch64.zip";
+    const b = &hash_b ++ "  ymir-V-linux-x86_64.zip";
+    const c_new = &hash_c ++ "  ymir-V-macos-aarch64.zip";
+    const old = a_old ++ "\n" ++ b ++ "\n" ++ "short\n";
+    try testing.expectEqualStrings(
+        b ++ "\n" ++ c_new ++ "\n",
+        try merge_sums(arena, old, c_new),
+    );
+    try testing.expectEqualStrings(c_new ++ "\n", try merge_sums(arena, "", c_new));
+}
+
+// no reference test: build tool moved from tools/release.lua; proof:
+// .ymir/local/runs/yw_c98b5339d2124914/dry-lua.txt and dry-zig.txt
+test "release: the arguments, and the pairs that exclude each other" {
+    var why: []const u8 = "";
+    const options = try parse_args(&.{ "--dry", "--target", "linux-aarch64", "--jobs", "2" }, &why);
+    try testing.expect(options.dry);
+    try testing.expectEqual(plan.Os.linux, options.system.?.os);
+    try testing.expectEqualStrings("2", options.jobs.?);
+    try testing.expectError(error.Usage, parse_args(&.{ "--fff", "x", "--no-fff" }, &why));
+    try testing.expectEqualStrings("--fff and --no-fff exclude each other", why);
+    try testing.expectError(error.Usage, parse_args(&.{
+        "--channel", "stable", "--version", "2026.w49.d3.a1-stable",
+    }, &why));
+    try testing.expectEqualStrings("--channel and --version exclude each other", why);
+    try testing.expectError(error.Usage, parse_args(&.{ "--target", "freebsd-x86_64" }, &why));
+    try testing.expectError(error.Usage, parse_args(&.{ "--repo", "no-slash" }, &why));
+    try testing.expectError(error.Usage, parse_args(&.{ "--all", "--no-fff" }, &why));
+    try testing.expectError(error.Usage, parse_args(&.{"--version"}, &why));
+    try testing.expectEqualStrings("an option needs a value", why);
+    try testing.expectEqualStrings(
+        "tree-sitter-lua",
+        licence_name("licenses/tree-sitter-lua-LICENSE.md"),
+    );
+}
