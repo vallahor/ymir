@@ -3,6 +3,9 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ProviderUsage = @import("ProviderUsage.zig");
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
+const Gap = ymui.components.Gap;
 pub const Error = ymui.Canvas.Error;
 const CARD_LAYER = .menu;
 const SMALL: ymui.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
@@ -167,26 +170,16 @@ fn draw_meter(ctx: *Context, index: usize, meter: ProviderUsage.Meter, stale: bo
     const pixels = ctx.metrics.unit == .pixel;
     const width = meter_width(ctx);
     const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
-    const key: ymui.id.Key = .{ .number = index };
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = key,
-        .tag = if (pixels) "usage_meter" else "",
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = height },
-        .fill = .border,
-        .radius = .round,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const track = div().key(index).w(.{ .fixed = width }).h(.{ .fixed = height }).bg(.border)
+        .rounded(.round);
     if (!pixels) {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .{ .percent = meter.fraction },
-            .height = .grow,
-            .fill = .accent,
-            .radius = .round,
-        });
-        ymui.box_end(ctx);
-        return;
+        const used = div().w(.{ .percent = meter.fraction }).h(.grow).bg(.accent).rounded(.round);
+        return tree.lower(ctx, track.child(used));
     }
+    const box = try tree.begin(ctx, track.tag("usage_meter"));
+    defer box.end(ctx);
     const canvas = try ymui.canvas_begin(ctx, @src(), .{
         .width = .{ .fixed = width },
         .height = .{ .fixed = height },
@@ -269,27 +262,27 @@ fn draw_usage_popup(
         .begin(ctx, @src());
     defer ymui.Overlay.end(ctx);
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .{ .fixed = small_height },
-        .align_y = .center,
-    });
-    if (website) {
-        if (try draw_website_link(ctx, @src(), usage.title(&buffer), .small)) {
-            usage.open_website = true;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    {
+        var head = try tree.begin(ctx, div().w(.grow).h(.{ .fixed = small_height }).items_center());
+        defer head.end(ctx);
+        if (website) {
+            if (try draw_website_link(ctx, @src(), usage.title(&buffer), .small)) {
+                usage.open_website = true;
+            }
+        } else {
+            _ = try ymui.label(ctx, @src(), usage.title(&buffer), FAINT);
+            try head.lower(ctx, div().w(.grow).h(.grow));
+            if (usage.age(&buffer)) |text| _ = try ymui.label(ctx, @src(), text, FAINT);
         }
-    } else {
-        _ = try ymui.label(ctx, @src(), usage.title(&buffer), FAINT);
-        try ymui.spacer(ctx, @src(), .none);
-        if (usage.age(&buffer)) |text| _ = try ymui.label(ctx, @src(), text, FAINT);
     }
-    ymui.row_end(ctx);
-    try space(ctx, @src(), 0, 6 * scale);
+    try Gap.put_h(ctx, @src(), 6 * scale);
     if (website) {
         var note = SMALL;
         note.color = .muted;
         _ = try ymui.label(ctx, @src(), ProviderUsage.WEBSITE_NOTE, note);
-        try space(ctx, @src(), 0, 4 * scale);
+        try Gap.put_h(ctx, @src(), 4 * scale);
         if (try draw_website_link(ctx, @src(), ProviderUsage.WEBSITE_LABEL, .bold)) {
             usage.open_website = true;
         }
@@ -297,8 +290,7 @@ fn draw_usage_popup(
     }
     const stale = if (usage.snapshot) |snapshot| snapshot.state != .fresh else true;
     for (rows, 0..) |*item, index| {
-        if (index > 0) try space(ctx, @src(), index, 10 * scale);
-        const key: ymui.id.Key = .{ .number = index };
+        if (index > 0) try tree.lower(ctx, Gap.h(10 * scale).key(index));
         var line: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
         var color: ymui.command.ColorToken = .text;
         var compact: ?ProviderUsage.Meter = null;
@@ -307,42 +299,21 @@ fn draw_usage_popup(
             color = tone_color(compact.?.tone, .text);
         }
         if (stale) color = .muted;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = key,
-            .width = .grow,
-            .height = .{ .fixed = row_height },
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), ProviderUsage.row_title(item), .{
-            .key = key,
-            .color = .muted,
-            .wrap = .none,
-        });
-        try ymui.spacer(ctx, @src(), .none);
-        _ = try ymui.label(ctx, @src(), ProviderUsage.detail(item, &buffer), .{
-            .key = key,
-            .color = color,
-            .wrap = .none,
-        });
-        ymui.row_end(ctx);
+        try tree.lower(ctx, div().key(index).w(.grow).h(.{ .fixed = row_height }).items_center()
+            .child(elements.text(ProviderUsage.row_title(item)).text_color(.muted)
+                .whitespace_nowrap())
+            .child(div().w(.grow).h(.grow))
+            .child(elements.text(ProviderUsage.detail(item, &buffer)).text_color(color)
+            .whitespace_nowrap()));
         const meter = compact orelse continue;
         try draw_bar(ctx, index, meter, color, .{ .width = width - 2 * pad, .height = bar_height });
         try draw_timing(usage, ctx, item, index, small_height);
     }
     if (failed_note) |text| {
-        try space(ctx, @src(), 0, 4 * scale);
+        try Gap.put_h(ctx, @src(), 4 * scale);
         _ = try ymui.label(ctx, @src(), text, FAINT);
     }
     return id;
-}
-
-/// A fixed gap in the popover's column.
-fn space(ctx: *Context, src: std.builtin.SourceLocation, index: usize, height: f32) Error!void {
-    _ = try ymui.box_begin(ctx, src, .{
-        .key = .{ .number = index },
-        .height = .{ .fixed = height },
-    });
-    ymui.box_end(ctx);
 }
 
 /// The popover's bar: a 6 px track, what is used, and a tick at the time gone.
@@ -413,13 +384,11 @@ fn draw_timing(
     height: f32,
 ) Error!void {
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .width = .grow,
-        .height = .{ .fixed = height },
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var line = try tree.begin(ctx, div().key(index).w(.grow).h(.{ .fixed = height })
+        .items_center());
+    defer line.end(ctx);
     if (usage.pace_of_row(row)) |pace| {
         var label = SMALL;
         label.color = switch (pace) {
@@ -429,6 +398,6 @@ fn draw_timing(
         };
         _ = try ymui.label(ctx, @src(), ProviderUsage.pace_text(pace), label);
     }
-    try ymui.spacer(ctx, @src(), .none);
+    try line.lower(ctx, div().w(.grow).h(.grow));
     if (usage.reset(row, &buffer)) |text| _ = try ymui.label(ctx, @src(), text, FAINT);
 }
