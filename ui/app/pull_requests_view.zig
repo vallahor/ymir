@@ -434,19 +434,16 @@ fn timeline(ctx: *Ctx, detail: gh.Detail) Error!void {
     if (detail.timeline.len == 0) _ = try ymui.label(ctx, @src(), "No comments yet", .{});
     for (0..detail.timeline.len) |at| {
         const comment = detail.timeline.get(at);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = .grow,
-            .padding = .sm,
-            .fill = .raised,
-            .key = .{ .number = at },
-        });
-        defer ymui.column_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var card = div().key(at).flex_col().w(.grow).p(.sm).bg(.raised);
         if (comment.user) |user| if (user.login.len > 0) {
-            _ = try ymui.label(ctx, @src(), user.login, .{ .role = .bold });
+            card = card.child(elements.text(user.login).text_role(.bold));
         };
         if (comment.body) |body| {
-            if (body.len > 0) _ = try ymui.label(ctx, @src(), body, .{});
+            if (body.len > 0) card = card.child(elements.text(body));
         }
+        try tree.lower(ctx, card);
     }
 }
 
