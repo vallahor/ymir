@@ -503,3 +503,162 @@ test "elements: Refine border_kind, radius and opacity layer over .style(StyleId
     _ = try t.settle(ctx, root);
     try expect(!has(&t, "color=accent"));
 }
+
+/// One screen in both APIs: a row whose input is read before its box opens, with a fill override
+/// and a snapped fill origin, as the sidebar and Diff rows draw them.
+const Early = struct {
+    new_api: bool,
+
+    pub fn run(early: *Early, ctx: *Context) Error!void {
+        const id = try ctx.make_id(@src(), .{ .number = 7 });
+        const hit = try element.interact(ctx, @src(), id, .{ .tab = null });
+        const fill: @import("command.zig").Rgba = .{ .r = 10, .g = 20, .b = 30, .a = 128 };
+        const bg: elements.ColorToken = if (hit.hovered) .raised else .none;
+        if (early.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, div().with_id(id).hit(hit).tag("row").p(.sm).bg(bg)
+                .fill_override(fill).snap_fill_origin().child(text("Row")));
+        }
+        try element.box_open(ctx, id, .{
+            .tag = "row",
+            .padding = .sm,
+            .fill = bg,
+            .fill_override = fill,
+            .snap_fill_origin = true,
+        });
+        _ = try element.label(ctx, @src(), "Row", .{});
+        element.box_end(ctx);
+    }
+};
+
+fn early_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var early: Early = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &early);
+    try t.move_to(ctx, "row");
+    _ = try t.settle(ctx, &early);
+    const frame = try renderer.run_frame(ctx, &t, &early);
+    // The record has no override fields: add them from the paint data of each surface.
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try out.writer.writeAll(t.recorded());
+    for (frame.commands) |item| {
+        if (item.kind != .rectangle) continue;
+        const data = frame.user_data(&item) orelse continue;
+        try out.writer.print("\nfill_override={any} snap={any}", .{
+            data.fill_override,
+            data.snap_fill_origin,
+        });
+    }
+    return out.toOwnedSlice();
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'with_id' -e 'fill_override(' a0301b53d -- src/gui` none.
+test "elements: a box with early input, a fill override and a snapped origin as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{ .cells(30, 8), .pixels(.{
+        .width = 240,
+        .height = 120,
+    }, 1) }) |frame_metrics| {
+        const old = try early_record(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try early_record(frame_metrics, true);
+        defer gpa.free(new);
+        try std.testing.expect(std.mem.find(u8, new, "snap=true") != null);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e '\.key(' -e 'listener_with' a0301b53d -- src/gui` none.
+test "elements: a row keyed by its item keeps the focus when the list order changes" {
+    const List = struct {
+        flipped: bool = false,
+        last_tag: u32 = 0,
+
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(list: *@This(), _: *Window, cx: *Cx) Element {
+            const keys: [2]u32 = if (list.flipped) .{ 20, 10 } else .{ 10, 20 };
+            var column = div().flex_col();
+            for (keys) |key| {
+                const tag = if (key == 10) "row_a" else "row_b";
+                column = column.child(div().key(key).tag(tag).focusable()
+                    .on_key(cx.listener_with(on_key, key)).child(text(tag)));
+            }
+            return column;
+        }
+
+        fn on_key(list: *@This(), cx: *Cx) void {
+            list.last_tag = cx.tag();
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 6));
+    defer t.deinit();
+    var list: List = .{};
+    const root: elements.Root(List) = .{ .view = &list };
+    _ = try t.settle(ctx, root);
+    try t.click_tag(ctx, "row_b");
+    _ = try t.settle(ctx, root);
+    list.flipped = true;
+    _ = try t.settle(ctx, root);
+    try t.press_key(.down, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(20, list.last_tag);
+    try expect_equal(0, ctx.duplicate_ids);
+}
+
+/// A row with tree children, a begin/end child in the middle and a tree child after it, in
+/// both APIs: the shape of a tab with its close button.
+const Mixed = struct {
+    new_api: bool,
+
+    pub fn run(mixed: *Mixed, ctx: *Context) Error!void {
+        if (mixed.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().tag("lead").w(.{ .fixed = 2 }));
+            var row = try tree.begin(ctx, div().tag("pill").flex_row().gap(.sm).text_color(.muted)
+                .child(text("One")));
+            _ = try element.button(ctx, @src(), "Close", .{ .tag = "close" });
+            try row.lower(ctx, text("Two"));
+            row.end(ctx);
+            return;
+        }
+        _ = try element.box_begin(ctx, @src(), .{ .tag = "lead", .width = .{ .fixed = 2 } });
+        element.box_end(ctx);
+        _ = try element.box_begin(ctx, @src(), .{ .tag = "pill", .gap = .sm });
+        _ = try element.label(ctx, @src(), "One", .{ .color = .muted });
+        _ = try element.button(ctx, @src(), "Close", .{ .tag = "close" });
+        _ = try element.label(ctx, @src(), "Two", .{ .color = .muted });
+        element.box_end(ctx);
+    }
+};
+
+fn mixed_record(new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 4));
+    defer t.deinit();
+    var mixed: Mixed = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &mixed);
+    try expect_equal(0, ctx.duplicate_ids);
+    return gpa.dupe(u8, t.recorded());
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'tree.begin' -e 'row.end' a0301b53d -- src/gui` none.
+test "elements: a tree box kept open around begin/end children as begin/end" {
+    const old = try mixed_record(false);
+    defer gpa.free(old);
+    const new = try mixed_record(true);
+    defer gpa.free(new);
+    try expect(std.mem.find(u8, new, "\"Two\"") != null);
+    try std.testing.expectEqualStrings(old, new);
+}

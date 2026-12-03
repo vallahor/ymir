@@ -22,6 +22,9 @@ const state_file = @import("state.zig");
 const toasts_file = @import("toasts.zig");
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const Element = elements.Element;
+const div = elements.div;
 const ColorToken = ymui.command.ColorToken;
 const Icon = ymui.command.Icon;
 const Rect = ymui.metrics.Rect;
@@ -2013,7 +2016,7 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
             });
             in_card = true;
         }
-        try draw_line(app, ctx, sizes, item, frame);
+        try draw_line(app, ctx, sizes, item, frame, at);
         if (in_card and item.card_last) {
             if (item.line != .project and item.line != .loose) try gap_box(ctx, @src(), sizes.card_pad);
             ymui.column_end(ctx);
@@ -2025,52 +2028,96 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
 }
 
 /// Dispatch each sidebar line to its renderer (side_item, src/gui/app_sidebar.odin:1220).
-fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) Error!void {
+fn draw_line(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    item: Item,
+    frame: Frame,
+    at: usize,
+) Error!void {
     switch (item.line) {
         .pinned_head => {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .tag = "pinned",
-                .width = .{ .percent = 1 },
-                .height = .{ .fixed = sizes.folder },
-                .gap = .md,
-                .align_y = .center,
-            });
-            try space(ctx, @src(), sizes.row_left);
-            _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{
-                .icon = .oct_pin,
-                .color = .faint,
-                .wrap = .none,
-            });
-            _ = try ymui.label(ctx, @src(), "Pinned", .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
+            var line: PlainLine = .{ .sizes = sizes, .line = .pinned, .at = at };
+            try elements.mount(ctx, PlainLine, &line, PlainLine.render);
         },
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
         .loose => |head| try draw_loose(app, ctx, sizes, head, item.card),
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
         .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
-        .more => |more| try draw_more(app, ctx, sizes, more, item.card),
+        .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
         .gap => try gap_box(ctx, @src(), line_height(sizes, item)),
         .divider => {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .tag = "side_divider",
-                .width = .{ .percent = 1 },
-                .height = .{ .fixed = sizes.divider },
-                .align_y = .center,
-            });
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = .{ .percent = 1 },
-                .height = .{ .fixed = 1 },
-                .fill = .border,
-            });
-            ymui.box_end(ctx);
-            ymui.box_end(ctx);
+            var line: PlainLine = .{ .sizes = sizes, .line = .divider, .at = at };
+            try elements.mount(ctx, PlainLine, &line, PlainLine.render);
         },
     }
+}
+
+/// A line of the list with no state of its own: the Pinned header, a divider, or a project's
+/// Show more and Show less links. `at` is the line's index: it names the line's id.
+const PlainLine = struct {
+    sizes: Sizes,
+    line: union(enum) { pinned, divider, more: struct { more: More, card: bool, less: bool } },
+    at: usize,
+    picked: enum { none, more, less } = .none,
+    name: [TAG_BYTES_MAX]u8 = undefined,
+
+    const Cx = elements.Cx(PlainLine);
+
+    fn render(plain: *PlainLine, window: *elements.Window, cx: *Cx) Element {
+        const s = plain.sizes;
+        const name = std.mem.print(&plain.name, "side_line_{d}", .{plain.at}) catch unreachable;
+        const row = div().id(name).flex_row().w(.{ .percent = 1 }).items_center();
+        switch (plain.line) {
+            .pinned => return row.tag("pinned").h(.{ .fixed = s.folder }).gap(.md)
+                .child(space_element(s.row_left))
+                .child(ymui.components.Icon.new(.oct_pin).icon_size(.normal).text_color(.faint))
+                .child(elements.text("Pinned").text_role(.small).text_color(.muted)
+                .whitespace_nowrap()),
+            .divider => return row.tag("side_divider").h(.{ .fixed = s.divider })
+                .child(div().w(.{ .percent = 1 }).h(.{ .fixed = 1 }).bg(.border)),
+            .more => |line| {
+                const pad: ymui.metrics.Space =
+                    if (window.context().metrics.unit == .cell) .none else .xs;
+                const more = cx.listener(pick_more);
+                var links = row.h(.{ .fixed = s.more }).gap(.xs)
+                    .child(space_element(s.more_left + if (line.card) s.card_indent else 0));
+                if (line.more.count > 0) {
+                    const text = elements.fmt_text("Show {d} more", .{line.more.count});
+                    links = links.child(link_element(text, "show_more", pad).on_click(more));
+                } else if (line.more.next_page) {
+                    const text = elements.text("Show more");
+                    links = links.child(link_element(text, "show_more", pad).on_click(more));
+                }
+                if (!line.less) return links;
+                const less = link_element(elements.text("Show less"), "show_less", pad);
+                return links.child(less.on_click(cx.listener(pick_less)));
+            },
+        }
+    }
+
+    fn pick_more(plain: *PlainLine, _: *Cx) void {
+        plain.picked = .more;
+    }
+
+    fn pick_less(plain: *PlainLine, _: *Cx) void {
+        plain.picked = .less;
+    }
+};
+
+/// A small text button.
+fn link_element(text: Element, tag: []const u8, pad: ymui.metrics.Space) Element {
+    return div().tag(tag).semantic(.button).p(pad).rounded(.round).items_center()
+        .text_color(.muted).hover(.{ .bg = .raised, .text = .strong })
+        .child(text.text_role(.small).whitespace_nowrap());
+}
+
+/// An empty place `width` wide; none for a width of 0.
+fn space_element(width: f32) Element {
+    if (width <= 0) return .none;
+    return div().w(.{ .fixed = width });
 }
 
 /// Fit a project name, the place that tells it from a project of the same name, and optional
@@ -2967,16 +3014,13 @@ fn draw_child(
     const raw_title = if (title.len > 0) title else "Unnamed worker";
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
-    try space(ctx, @src(), sizes.worker_title_left);
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), shown_title, .{
-        .role = .small,
-        .color = if (selected or hit.hovered) .strong else .muted,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
-    if (took.len > 0) {
-        _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const ink: ColorToken = if (selected or hit.hovered) .strong else .muted;
+        try tree.lower(ctx, blank(sizes.worker_title_left));
+        try tree.lower(ctx, div().w(.grow).overflow_x_hidden().child(small_text(shown_title, ink)));
+        if (took.len > 0) try tree.lower(ctx, small_text(took, .faint));
     }
     ymui.row_end(ctx);
 
@@ -3038,41 +3082,26 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
     const session_id = app.session_id(owner);
     const id = try ctx.make_id(@src(), .{ .text = session_id });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    const key_tag = if (btw.oracle) "oracle_row" else "btw_row";
-    try ymui.element.box_open(ctx, id, .{
-        .tag = key_tag,
-        .semantic = .button,
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = sizes.row },
-        .align_y = .center,
-        .fill = if (hit.hovered) .hover else .none,
-        .radius = .round,
-        .clip_x = true,
-    });
-    const st = row_status(app, owner);
-    const color = status_color(st);
+    const color = status_color(row_status(app, owner));
+    const ink: ColorToken = if (hit.hovered) .strong else .muted;
+    const indent = sizes.worker_left + if (card) sizes.card_indent else 0;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var line = try tree.begin(ctx, div().with_id(id).hit(hit)
+        .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button)
+        .w(.{ .percent = 1 }).h(.{ .fixed = sizes.row }).items_center()
+        .bg(if (hit.hovered) .hover else .none).rounded(.round).overflow_x_hidden());
     if (!btw.oracle) {
-        try space(ctx, @src(), sizes.worker_left + if (card) sizes.card_indent else 0);
+        try line.lower(ctx, blank(indent));
         const arrow = try worker_arrow_icon(ctx, sizes);
-        try side_icon(ctx, @src(), sizes.icon_tile, .diamond, color, null);
-        try space(ctx, @src(), sizes.worker_title_left);
-        const btw_title = try ymui.label(ctx, @src(), "/btw", .{
-            .role = .small,
-            .color = if (hit.hovered) .strong else .muted,
-            .wrap = .none,
-        });
-        ctx.align_icon_to_capital(arrow, btw_title);
+        try line.lower(ctx, side_glyph(sizes.icon_tile, .diamond, color));
+        try line.lower(ctx, blank(sizes.worker_title_left));
+        ctx.align_icon_to_capital(arrow, try line.lower_id(ctx, small_text("/btw", ink)));
     } else {
-        try space(ctx, @src(), sizes.worker_left + sizes.worker_arrow + if (card) sizes.card_indent else 0);
-        try side_icon(ctx, @src(), sizes.worker_arrow, .circle, color, null);
-        try space(ctx, @src(), sizes.worker_title_left);
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        _ = try ymui.label(ctx, @src(), "Oracle", .{
-            .role = .small,
-            .color = if (hit.hovered) .strong else .muted,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        try line.lower(ctx, blank(indent + sizes.worker_arrow));
+        try line.lower(ctx, side_glyph(sizes.worker_arrow, .circle, color));
+        try line.lower(ctx, blank(sizes.worker_title_left));
+        try line.lower(ctx, div().w(.grow).overflow_x_hidden().child(small_text("Oracle", ink)));
         const btn_hit = try side_target_button(ctx, hit.hovered, sizes.icon_tile + 2);
         _ = side_target_row(app, ctx, hit, btn_hit, owner, .oracle, session_id, .ymir, true);
         if (hit.hovered and !hit.pressed and !app.side.drag.dragging) {
@@ -3086,8 +3115,8 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
             }
         }
     }
-    try space(ctx, @src(), sizes.row_right);
-    ymui.element.box_end(ctx);
+    try line.lower(ctx, blank(sizes.row_right));
+    line.end(ctx);
 }
 
 fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: u32) Error!void {
@@ -3421,56 +3450,30 @@ pub fn draw_session_menu_card(
 }
 
 /// "Show N more" under a project's rows, and "Show less" once it shows more.
-fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool) Error!void {
+fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at: usize) Error!void {
     const shown_ptr: *u32 = if (more.loose)
         &app.side.loose_shown
     else
         &app.side.projects[more.project].shown;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = if (more.loose) PROJECTS_MAX else more.project },
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = sizes.more },
-        .gap = .xs,
-        .align_y = .center,
-    });
-    try space(ctx, @src(), sizes.more_left + if (card) sizes.card_indent else 0);
-    if (more.count > 0) {
-        var text_buffer: [TAG_BYTES_MAX]u8 = undefined;
-        const text = std.mem.print(&text_buffer, "Show {d} more", .{more.count}) catch unreachable;
-        if (try link(ctx, @src(), text, "show_more")) {
+    var line: PlainLine = .{
+        .sizes = sizes,
+        .line = .{ .more = .{ .more = more, .card = card, .less = shown_ptr.* > 0 } },
+        .at = at,
+    };
+    try elements.mount(ctx, PlainLine, &line, PlainLine.render);
+    switch (line.picked) {
+        .none => {},
+        .more => if (more.count > 0) {
             shown_ptr.* = (if (shown_ptr.* > 0) shown_ptr.* else PROJECT_ROWS) +| PROJECT_MORE;
             ctx.refresh(@src());
-        }
-    } else if (more.next_page) {
-        if (try link(ctx, @src(), "Show more", "show_more")) {
-            if (app.intent == .none) app.intent = .more_sessions;
-        }
-    }
-    if (shown_ptr.* > 0) {
-        if (try link(ctx, @src(), "Show less", "show_less")) {
+        } else if (app.intent == .none) {
+            app.intent = .more_sessions;
+        },
+        .less => {
             shown_ptr.* = 0;
             ctx.refresh(@src());
-        }
+        },
     }
-    ymui.row_end(ctx);
-}
-
-/// A small text button. True on a click.
-fn link(ctx: *Context, src: SourceLocation, text: []const u8, tag: []const u8) Error!bool {
-    const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .semantic = .button,
-        .padding = if (ctx.metrics.unit == .cell) .none else .xs,
-        .fill = if (hit.hovered) .raised else .none,
-        .radius = .round,
-        .align_y = .center,
-    });
-    const color: ColorToken = if (hit.hovered) .strong else .muted;
-    _ = try ymui.label(ctx, src, text, .{ .role = .small, .color = color, .wrap = .none });
-    ymui.element.box_end(ctx);
-    return hit.fired();
 }
 
 /// A square button `size` wide with an icon in its middle and an optional hover tooltip.
@@ -3550,6 +3553,23 @@ fn side_icon(
         .wrap = .none,
     });
     ymui.box_end(ctx);
+}
+
+/// `side_icon` as an element, with no ink override.
+fn side_glyph(side: f32, icon: Icon, color: ColorToken) Element {
+    return div().w(.{ .fixed = side }).h(.{ .fixed = side }).justify_center().items_center()
+        .child(ymui.components.Icon.new(icon).icon_size(.medium).text_color(color));
+}
+
+/// A one-line small label.
+fn small_text(bytes: []const u8, color: ColorToken) Element {
+    return elements.text(bytes).text_role(.small).text_color(color).whitespace_nowrap();
+}
+
+/// An empty element `width` wide; none for a width of 0.
+fn blank(width: f32) Element {
+    if (width <= 0) return .none;
+    return div().w(.{ .fixed = width });
 }
 
 /// An empty place `width` wide; none for a width of 0.

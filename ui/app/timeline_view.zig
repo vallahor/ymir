@@ -7199,7 +7199,7 @@ fn draw_line(
                         .tag = "tool_counts",
                         .gap = .sm,
                     });
-                    try diff_view.counts(ctx, changed.add, changed.del, gap);
+                    try ymui.components.DiffStat.draw(ctx, changed.add, changed.del, gap);
                     ymui.row_end(ctx);
                     try ymui.tooltip(ctx, counts_id, TOOL_COUNT_TIP, .above);
                 }
@@ -7940,7 +7940,8 @@ fn draw_card(
                 std.mem.print(&title_bytes, "{d} changed files", .{card.files}) catch unreachable;
             _ = try ymui.label(ctx, @src(), title, .{ .color = .strong, .wrap = .none });
             try horizontal_gap(ctx, @src(), if (pixels) 8 * scale else 1);
-            try diff_view.counts(ctx, card.add, card.del, if (pixels) 6 * scale else 1);
+            const gap = if (pixels) 6 * scale else 1;
+            try ymui.components.DiffStat.draw(ctx, card.add, card.del, gap);
             ymui.element.box_end(ctx);
             if (fold.fired()) {
                 try view.toggle_card(gpa, row, card.turn, turn_card.BODY, open);
@@ -7991,7 +7992,7 @@ fn draw_card(
             .wrap = .none,
         });
         try ymui.spacer(ctx, @src(), .none);
-        try diff_view.counts(ctx, node.add, node.del, if (pixels) 6 * scale else 1);
+        try ymui.components.DiffStat.draw(ctx, node.add, node.del, if (pixels) 6 * scale else 1);
         try horizontal_gap(ctx, @src(), if (pixels) 16 * scale else 1);
         ymui.element.box_end(ctx);
         if (hit.fired()) {
