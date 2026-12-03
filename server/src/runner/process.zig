@@ -11043,12 +11043,17 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
 }
 
+// no reference test: git grep -n 'finished' a0301b53d -- '*_test.odin' | grep -i status finds
+// no done{} or report{} refusal test; the change here only makes the test hermetic.
 test "runner process: done{} in a worker's codemode call checks the result as report{} does and sends its status to the host; main reports nothing" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_1", .agent = .worker });
     defer rig.deinit();
+    // A `.git` file that names no repository stops git at the test folder: git reads no facts,
+    // so the result does not depend on whether the checkout around the folder is clean.
+    try rig.tmp.dir.writeFile(testing.io, .{ .sub_path = ".git", .data = "gitdir: none\n" });
     // No host serves the requests here: the report request row is written, then the wait ends.
     rig.coordination.reply_timeout_ms = 100;
     const db = rig.coordination.db;

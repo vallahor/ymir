@@ -609,6 +609,9 @@ test "tab paint: a theme with tab_outline draws a notebook outline of one physic
     };
 }
 
+// no reference test: git grep -nE 'test.*(pin|hover|close).*tab|tab.*(pin|hover|close)' a0301b53d
+// -- 'src/gui/*_test.odin' finds tab open and close behavior, no tab paint; the worker tab opens
+// on selection (lesson 19, user decision 2026-12-02).
 test "tab paint: Main and a wire worker select, hover, pin and close" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

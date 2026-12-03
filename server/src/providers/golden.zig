@@ -2192,6 +2192,7 @@ test "providers transport: 40 sequential calls on one client open one connection
     try testing.expectEqual(@as(u32, 1), server.accepted);
 }
 
+// no reference test: git grep -niE 'backlog|cancel.*connect' a0301b53d -- 'src/llm/*_test.odin'
 test "providers transport: a cancelled connection is not reused" {
     const gpa = testing.allocator;
     const io = testing.io;
