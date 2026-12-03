@@ -29,6 +29,14 @@ const Gap = components.Gap;
 const IconTile = components.IconTile;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
+const Badge = components.Badge;
+const Clipboard = components.Clipboard;
+const DiffStat = components.DiffStat;
+const Kbd = components.Kbd;
+const ListRow = components.ListRow;
+const Picker = components.Picker;
+const Spinner = components.Spinner;
+const Toggle = components.Toggle;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -89,6 +97,7 @@ pub fn render(page: *Page, _: *Window, cx: *Cx) Element {
         .child(section_labels_icons())
         .child(section_icon_buttons(page, cx))
         .child(section_kit())
+        .child(section_kit_status())
         .child(section_inputs(page, cx))
         .child(section_lists(page, cx))
         .child(section_overlays_tabs(page, cx));
@@ -191,6 +200,41 @@ fn section_kit() Element {
             .child(FoldSummary.new(.warning, 3))
             .child(Gap.w(16))
             .child(TextLink.new(elements.text("Show 4 more")).tag("comp_kit_link")),
+    );
+}
+
+/// The kit of status marks and small controls: counts, chips, the spinner, the switch, the
+/// copy button, the fixed and row icon buttons, a picker and a list row.
+fn section_kit_status() Element {
+    return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
+        .child(Label.h3("Kit: status and small controls"))
+        .child(
+            div().flex_row().gap(.sm).items_center()
+                .child(Label.small("DiffStat:").text_color(.muted))
+                .child(DiffStat.new(1234, 56, 4))
+                .child(Gap.w(16))
+                .child(Badge.new("Online", .success).tag("comp_kit_badge"))
+                .child(Badge.new("Failed", .danger))
+                .child(Kbd.new("Cmd+K"))
+                .child(Gap.w(16))
+                .child(Spinner.new("comp_kit_spinner").size(.md).tag("comp_kit_spinner"))
+                .child(Toggle.new("comp_kit_toggle").label("Wrap").selected(true)
+                    .tag("comp_kit_toggle"))
+                .child(Clipboard.new("ui/ymui/components.zig").tag("comp_kit_copy")),
+        )
+        .child(
+        div().flex_row().gap(.sm).items_center()
+            .child(Label.small("IconButton.fixed, .row:").text_color(.muted))
+            .child(IconButton.fixed("comp_kit_fixed", .refresh, 24).tooltip("Refresh")
+                .tag("comp_kit_fixed"))
+            .child(IconButton.row("comp_kit_row", .close, 20).tooltip("Close").tag("comp_kit_row"))
+            .child(Gap.w(16))
+            .child(Picker.new("comp_kit_picker").label("main").tag("comp_kit_picker"))
+            .child(Gap.w(16))
+            .child(
+            ListRow.new().tag("comp_kit_list_row").h(.{ .fixed = 24 }).px(.md).bg(.raised)
+                .child(Label.small("ListRow")),
+        ),
     );
 }
 
