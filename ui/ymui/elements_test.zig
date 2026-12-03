@@ -542,3 +542,89 @@ test "elements: hover_when_disabled keeps the hover look; a text with an icon dr
         try expect_equal(!keep_hover, has(&t, "role=ui color=muted \"x\" icon=mic"));
     }
 }
+
+/// A notice card: an overlay border with a painted color, a popup shadow, a line that keeps its
+/// advance and a button whose focus ring is a refinement.
+const Card = struct {
+    new_api: bool,
+
+    const RING: @import("command.zig").Rgba = .{ .r = 1, .g = 2, .b = 3, .a = 255 };
+
+    fn render(card: *Card, window: *Window, cx: *elements.Cx(Card)) Element {
+        _ = card;
+        _ = window;
+        _ = cx;
+        return div().w(.{ .fixed = 200 }).h(.{ .fixed = 36 }).px(.lg).gap(.lg).bg(.surface)
+            .border(.thin).border_color(.success).border_rgba(RING).overlay_border()
+            .popup_shadow().rounded(.card).items_center()
+            .child(text("Line").whitespace_nowrap().advance_width())
+            .child(div().id("go").tag("go").semantic(.button).w(.{ .fixed = 20 }).h_full()
+            .justify_center().items_center().overlay_border().border_color(.focus)
+            .focus(.{ .border_kind = .thin }).focusable().child(text("x")));
+    }
+
+    pub fn run(card: *Card, ctx: *Context) Error!void {
+        if (card.new_api) return elements.mount(ctx, Card, card, render);
+        _ = try element.box_begin(ctx, @src(), .{
+            .width = .{ .fixed = 200 },
+            .height = .{ .fixed = 36 },
+            .padding_x = .lg,
+            .gap = .lg,
+            .fill = .surface,
+            .border = .thin,
+            .border_color = .success,
+            .border_override = RING,
+            .overlay_border = true,
+            .popup_shadow = true,
+            .radius = .card,
+            .align_y = .center,
+        });
+        _ = try element.label(ctx, @src(), "Line", .{ .wrap = .none, .text_width = .advance });
+        const id = try ctx.make_id(@src(), .none);
+        const hit = try element.interact(ctx, @src(), id, .{});
+        try element.box_open(ctx, id, .{
+            .tag = "go",
+            .semantic = .button,
+            .width = .{ .fixed = 20 },
+            .height = .grow,
+            .align_x = .center,
+            .align_y = .center,
+            .overlay_border = true,
+            .border = if (hit.ring) .thin else .none,
+            .border_color = .focus,
+        });
+        _ = try element.label(ctx, @src(), "x", .{});
+        element.box_end(ctx);
+        element.box_end(ctx);
+    }
+};
+
+fn card_record(new_api: bool, ring: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 240, .height = 120 }, 1));
+    defer t.deinit();
+    var card: Card = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &card);
+    if (ring) {
+        try t.press_key(.tab, .none);
+        _ = try t.settle(ctx, &card);
+    }
+    return gpa.dupe(u8, t.recorded());
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: a card with an overlay border, a shadow and a focus ring records as begin/end" {
+    for ([_]bool{ false, true }) |ring| {
+        const old = try card_record(false, ring);
+        defer gpa.free(old);
+        const new = try card_record(true, ring);
+        defer gpa.free(new);
+        try std.testing.expectEqualStrings(old, new);
+        try expect(std.mem.find(u8, new, "popup_shadow") != null);
+        // The ring shows only after Tab: one border for the card, a second for the button.
+        const borders = std.mem.count(u8, new, "border");
+        try expect_equal(@as(usize, if (ring) 2 else 1), borders);
+    }
+}
