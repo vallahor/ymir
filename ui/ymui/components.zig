@@ -316,6 +316,7 @@ pub const PageColumn = @import("kit/page_column.zig");
 pub const SettingsPage = @import("kit/settings_page.zig");
 pub const EmptyState = @import("kit/empty_state.zig");
 pub const Card = @import("kit/card.zig");
+pub const Collapsible = @import("kit/collapsible.zig");
 
 pub const Input = @import("input.zig");
 
