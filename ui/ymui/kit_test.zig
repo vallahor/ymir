@@ -171,7 +171,7 @@ const Screen = struct {
 
 // no reference test: git grep a0301b53d -- src/ has no element IconButton.action; the sidebar's
 // hover buttons (src/gui/app_sidebar.odin) are muted icons that turn strong on a hover fill.
-test "kit: IconButton action is muted at rest, strong on a hover fill under the pointer, and fires" {
+test "kit: IconButton action is muted at rest, strong on a hover fill, and fires" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, PIXELS);

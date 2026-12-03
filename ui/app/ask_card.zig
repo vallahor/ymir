@@ -1824,7 +1824,9 @@ pub const AskCard = struct {
         }
         try ymui.spacer(ctx, @src(), .none);
         var outcome: ?Outcome = null;
-        if (try ymui.Button.wide(ctx, @src(), TEXT_CANCEL, .{ .tag = "ask_cancel" })) outcome = .cancel;
+        if (try ymui.Button.wide(ctx, @src(), TEXT_CANCEL, .{
+            .tag = "ask_cancel",
+        })) outcome = .cancel;
         if (try ymui.Button.wide(ctx, @src(), TEXT_DECIDE, .{ .tag = "ask_decide" })) {
             draft.delegated = true;
             draft.text_len = 0;

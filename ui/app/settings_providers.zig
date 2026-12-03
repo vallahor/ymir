@@ -944,7 +944,9 @@ fn prov_field(
 
 /// True when the user goes back to the list.
 fn back_button(ctx: *ymui.Context, providers: *Providers) Error!bool {
-    if (!try ymui.Button.wide(ctx, @src(), "← Providers", .{ .tag = "providers_back" })) return false;
+    if (!try ymui.Button.wide(ctx, @src(), "← Providers", .{
+        .tag = "providers_back",
+    })) return false;
     providers.view = .list;
     providers.clear_editor();
     ctx.focus = .none;

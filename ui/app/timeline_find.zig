@@ -282,7 +282,10 @@ pub const Find = struct {
         const changed = find.index.sync(model, buffer.text());
         if (edited.changed) find.index.current = first_match(view, model);
         const empty = find.index.count == 0;
-        if (try ymui.Button.wide(ctx, @src(), "↑", .{ .tag = "find_previous", .disabled = empty })) {
+        if (try ymui.Button.wide(ctx, @src(), "↑", .{
+            .tag = "find_previous",
+            .disabled = empty,
+        })) {
             find.distance -= 1;
         }
         if (try ymui.Button.wide(ctx, @src(), "↓", .{ .tag = "find_next", .disabled = empty })) {

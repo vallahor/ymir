@@ -71,7 +71,13 @@ fn lower(ctx: *Context, window: *Window, _: Id, node: Element) Error!void {
 
 /// `icon` at the spin angle now. The loader circle turns in quarters in cells; another icon
 /// turns in pixels only. Still: the start face, and no next step.
-pub fn face(ctx: *Context, src: SourceLocation, icon: command.Icon, period_ms: u32, still: bool) Face {
+pub fn face(
+    ctx: *Context,
+    src: SourceLocation,
+    icon: command.Icon,
+    period_ms: u32,
+    still: bool,
+) Face {
     assert(icon != .none);
     assert(period_ms > 0);
     const loader = icon == .loader_circle;
