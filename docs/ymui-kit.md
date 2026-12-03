@@ -65,21 +65,21 @@ ui/app files for the names that `root.zig` exports from the file.
 | alert.zig | `Alert` | 1 | 4 | |
 | toast_card.zig | `ToastCard` | 2 | 4 | |
 | slider.zig | `Slider` | 2 | 2 | slider_int 2 |
-| empty_state.zig | `EmptyState` | 1 | 1 | |
+| empty_state.zig | done: `kit/empty_state.zig` `EmptyState`; the old file is removed | 1 | 1 | |
 | chart.zig, plot.zig, table.zig, progress.zig | `Chart`, `Plot`, `Table`, `Progress`/`Spinner` | 1, 3, 2, 4 | 1 each | |
 | tabs.zig | `Tabs` | 3 | 0 | |
 | toggle.zig | `ToggleButton`, `ToggleGroup` | 2 | 0 | |
 | select.zig | `Select`, `Combobox` | 1 | 0 | |
 | settings_row.zig | done: `kit/settings_row.zig` `SettingsRow`, `kit/section_header.zig` `SectionHeader`, `kit/page_column.zig` `PageColumn`; the old file is removed | 2 | 0 | |
-| card.zig | `Card` | 1 | 0 | |
+| card.zig | done: `kit/card.zig` `Card` (the group box is `variant(.group)`); the old file is removed | 1 | 0 | |
 | list.zig, measured_list.zig | `List`, `MeasuredList` | 6, 5 | 0 | |
 | popover.zig | `Popover`, `HoverCard` | 5 | 0 | |
 | radio.zig | `RadioGroup` | 4 | 0 | |
 | field.zig, form.zig, input_group.zig | `Field`, `Form`, `InputGroup` | 2, 1, 3 | 0 | |
-| collapsible.zig | `Collapsible` | 1 | 0 | |
+| collapsible.zig | done: `kit/collapsible.zig` `Collapsible` and `Collapsible.accordion`; the old file is removed | 1 | 0 | |
 | sidebar.zig, toolbar.zig, status_bar.zig, title_bar.zig, dock.zig, split.zig | `Sidebar`, `Toolbar`, `StatusBar`, `TitleBar`, `Dock`, `Split` | 1, 1, 1, 1, 1, 2 | 0 | |
 | styled_label.zig | `Label.styled` | 2 | 0 | |
-| attachment.zig, avatar.zig, breadcrumbs.zig, bubble.zig, calendar.zig, carousel.zig, clipboard.zig, color_picker.zig, command_palette.zig, data_table.zig, date_picker.zig, description_list.zig, diff.zig, grid_layout.zig, marker.zig, message.zig, message_scroller.zig, number_input.zig, otp_input.zig, pagination.zig, questionnaire.zig, rating.zig, settings_page.zig, shimmer.zig, skeleton.zig, stepper.zig, tags_input.zig, text_view.zig, time_field.zig, toast_host.zig, tree.zig | one component each, same name in PascalCase | 1 to 4 | 0 | gallery only |
+| attachment.zig, avatar.zig, breadcrumbs.zig, bubble.zig, calendar.zig, carousel.zig, clipboard.zig, color_picker.zig, command_palette.zig, data_table.zig, date_picker.zig, description_list.zig, diff.zig, grid_layout.zig, marker.zig, message.zig, message_scroller.zig, number_input.zig, otp_input.zig, pagination.zig, questionnaire.zig, rating.zig, shimmer.zig, skeleton.zig, stepper.zig, tags_input.zig, text_view.zig, time_field.zig, toast_host.zig, tree.zig | one component each, same name in PascalCase | 1 to 4 | 0 | gallery only |
 
 Core files that are not widgets stay as they are: clay, metrics, event, command, id, state,
 context, element (label, box), elements, style, themes, focus, drag, animation, renderer, cells,
@@ -94,5 +94,6 @@ Groups for parallel lanes (no shared files):
 4. dialog.zig + popover.zig + layer.zig + tooltip.zig + toast_card.zig + toast_host.zig + alert.zig
    (overlays).
 5. card.zig + collapsible.zig + tabs.zig + settings_row.zig + settings_page.zig + empty_state.zig
+   (done: all but tabs.zig; `settings_page.zig` is `kit/settings_page.zig` `SettingsPage`)
    (containers).
 6. The gallery-only files (no ui/app use): move with their gallery page.
