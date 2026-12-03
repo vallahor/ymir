@@ -1033,7 +1033,7 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
     const started_ns = coordinator.clock.monotonic_ns();
     for (0..CONSULT_ROUNDS_MAX + 1) |round| {
         if (coordinator.stop) |stop| if (stop.load(.acquire)) {
-            coordinator.cancel_consultant(arena, id);
+            coordinator.cancel_run(arena, id);
             return coordinator.refuse(
                 arena,
                 "consult: cancelled, the caller was stopped (consultant {s})",
@@ -1046,7 +1046,7 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
         if (coordinator.clock.monotonic_ns() - started_ns >= CONSULT_WAIT_NS) break;
         wait_fn(coordinator.control.context, CONSULT_SLICE_MS);
     }
-    coordinator.cancel_consultant(arena, id);
+    coordinator.cancel_run(arena, id);
     return coordinator.refuse(arena, "consult: the consultant {s} did not end in time", .{id});
 }
 
@@ -1116,14 +1116,15 @@ fn sleep_mail_waits(coordinator: *Coordinator) bool {
     return sender != null;
 }
 
-/// Both a caller stop and a wait limit end the child through the scheduler.
-fn cancel_consultant(coordinator: *Coordinator, arena: Allocator, id: []const u8) void {
+/// Ends child run `id` through the scheduler: a caller stop and a wait limit end a consultant,
+/// and a net stop ends the worker of an open operation.
+pub fn cancel_run(coordinator: *Coordinator, arena: Allocator, id: []const u8) void {
     const reply = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch |err| {
-        std.log.warn("coordination: the cancel of consultant {s} failed: {t}", .{ id, err });
+        std.log.warn("coordination: the cancel of run {s} failed: {t}", .{ id, err });
         return;
     };
     if (!reply.ok) std.log.warn(
-        "coordination: the cancel of consultant {s} was refused: {s}",
+        "coordination: the cancel of run {s} was refused: {s}",
         .{ id, reply.@"error" },
     );
 }

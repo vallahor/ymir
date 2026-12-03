@@ -1314,6 +1314,32 @@ pub fn settle(
     return .settled;
 }
 
+/// Settles each open operation as interrupted before a stop (docs/nets.md, "The whole process").
+/// A worker's status is `cancelled`. An operation whose `T.done` failed keeps its result.
+fn interrupt_open(run: *Run, gpa: Allocator, scratch: Allocator, db: Db, now_ms: i64) Error!void {
+    var numbers: std.ArrayList(u32) = .empty;
+    for (run.ops.items) |op| {
+        if (op.res.len == 0) try numbers.append(scratch, op.number);
+    }
+    for (numbers.items) |number| {
+        const index = run.op_index(number) orelse continue;
+        const res = switch (run.handler_of(run.ops.items[index])) {
+            .bash, .check => try res_of_record(scratch, .{ .outcome = .interrupted }),
+            .worker => try res_of_record(scratch, .{
+                .outcome = .interrupted,
+                .status = .cancelled,
+            }),
+            .msg => try res_of_msg(scratch, .{ .outcome = .interrupted }),
+            .ask_user => try res_of_ask_user(scratch, .{ .outcome = .interrupted }),
+            .wait => try res_of_wait(scratch, .{ .outcome = .interrupted }),
+            .timer => "{outcome = \"interrupted\"}",
+            .lua => unreachable,
+        };
+        // A failed `T.done` fails the run; the stop still ends it.
+        _ = try settle(run, gpa, db, number, res, now_ms);
+    }
+}
+
 const SettleOutputs = union(enum) {
     ready: []const PlaceToken,
     failed: struct { text: []const u8, located: bool = false },
@@ -1422,6 +1448,7 @@ pub fn control(
             .stopped, .ended => return false,
         },
     };
+    if (kind == .stopped) try interrupt_open(run, gpa, scratch, db, now_ms);
     try commit(run, gpa, scratch, db, kind, .{ .author = author }, now_ms);
     if (kind != .resumed) return true;
     var index: usize = 0;

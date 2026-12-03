@@ -18,6 +18,7 @@ const CheckOutcome = @import("../checks/outcome.zig");
 const Admission = @import("../sandbox/admission.zig");
 const Coordinator = @import("../workers/tools.zig");
 const run_module = @import("../workers/run.zig");
+const workers_db = @import("../workers/db.zig");
 const worker_status = @import("../workers/status.zig");
 const git_facts = @import("../workers/git_facts.zig");
 const shell_quote = @import("../codemode/checks_config.zig").shell_quote;
@@ -583,7 +584,16 @@ pub fn worker_start(
     op: []const u8,
 ) Allocator.Error!Record {
     assert(args.task.len > 0);
-    const call_args = try std.json.Stringify.valueAlloc(arena, args, .{});
+    // A net worker takes only `task` and `model` (docs/nets.md, handlers). The start route needs
+    // a scout recipe or a reason to skip it, so the handler gives its own reason.
+    const call_args = try std.json.Stringify.valueAlloc(arena, .{
+        .task = args.task,
+        .model = args.model,
+        .scout_skip = try arena.print(
+            "started by the net operation {s}; the task is the brief",
+            .{op},
+        ),
+    }, .{});
     var nested: Nested = undefined;
     nested.init(policy, op);
     switch (try admit(arena, &nested, "start", call_args)) {
@@ -616,6 +626,27 @@ pub fn worker_status_of_run(run: run_module.Run) WorkerStatus {
             .queued, .running, .sleeping => unreachable,
         },
     };
+}
+
+/// Ends the worker run of operation `op` when it still runs: a net stop cancels its open
+/// operations (docs/nets.md, "The whole process"). No run, or an ended one: nothing to do.
+pub fn worker_cancel(
+    arena: Allocator,
+    coordinator: *Coordinator,
+    op: []const u8,
+) Allocator.Error!void {
+    var buffer: [19]u8 = undefined;
+    const id = run_module.request_run_id(&buffer, coordinator.caller.id, op);
+    const row = workers_db.run_get(coordinator.db, arena, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("net: the run of {s} was not read for its cancel: {t}", .{ op, err });
+            return;
+        },
+    };
+    const found = row orelse return;
+    if (found.state.terminal()) return;
+    coordinator.cancel_run(arena, id);
 }
 
 pub fn worker_end(arena: Allocator, io: Io, run: run_module.Run) Allocator.Error!Record {

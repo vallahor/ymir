@@ -736,3 +736,68 @@ test "net_driver: dispatches runner-scoped bash op once per seq to drive_runner 
     _ = driver.drive_and_rearm(&projects);
     try testing.expectEqual(@as(u32, 1), drives.count);
 }
+
+// reference: docs/nets.md:523 (a `worker` operation is driven on the runner loop between turns)
+// reference: docs/nets.md:498 (the run, not the model, owns its state)
+// reference: docs/nets/examples/review-fan-out-fan-in.md:24 (a worker transition after a lua one)
+test "net_driver: dispatches an unstarted worker op to its runner, not a running one" {
+    const gpa = testing.allocator;
+    var test_db = try TestDb.init();
+    defer test_db.deinit();
+
+    const DriveCounter = struct {
+        count: u32 = 0,
+
+        fn record(context: *anyopaque, _: u32, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.count += 1;
+            return true;
+        }
+    };
+
+    var fake: FakeClock = .{ .monotonic = 1_000 * std.time.ns_per_ms, .wall = 10_000 };
+    var loop = try Loop.init(gpa, testing.io, fake.clock(), .{});
+    defer loop.deinit();
+
+    var drives: DriveCounter = .{};
+    var driver = net_driver.Driver.init(
+        gpa,
+        testing.io,
+        &loop,
+        fake.clock(),
+        host.token(.net_timer, 0, 0, 0),
+        null,
+    );
+    driver.drive_runner = .{ .context = &drives, .drive_fn = DriveCounter.record };
+    defer driver.deinit();
+    const projects = [_]net_driver.ProjectDb{.{ .index = 0, .db = test_db.db }};
+
+    // A worker run that already runs needs no runner drive: the host settles its end.
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_wrun",
+        NET_WORKER_OP,
+        &.{.{ .place = "task", .token = "\"build\"" }},
+        "sup:s_owner",
+        fake.wall,
+    );
+    var id_buf: [19]u8 = undefined;
+    const running_id = run_module.request_run_id(&id_buf, "sup:s_owner", "nr_wrun.1");
+    try seed_worker_run(gpa, test_db.db, running_id, "sup:s_owner", .running, .none, fake.wall);
+    _ = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 0), drives.count);
+
+    // An open worker op with no run yet goes to the owner's runner, which starts the worker.
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_wnew",
+        NET_WORKER_OP,
+        &.{.{ .place = "task", .token = "\"build\"" }},
+        "sup:s_owner",
+        fake.wall,
+    );
+    _ = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(@as(u32, 1), drives.count);
+}
