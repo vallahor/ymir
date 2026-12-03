@@ -715,21 +715,6 @@ fn add_ui(
         &b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step,
     );
     check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
-    // The frame time and allocations of the begin/end API against the element API.
-    const elements_bench = b.addExecutable(.{
-        .name = "elements-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/elements_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "ymui", .module = ymui }},
-        }),
-    });
-    const elements_bench_run = b.addRunArtifact(elements_bench);
-    elements_bench_run.addPassthruArgs();
-    b.step("bench_elements", "Run the element API bench (FRAMES and ROWS after --)")
-        .dependOn(&elements_bench_run.step);
-
     // The wire client the TUI and the GUI share. Its tests start the server binary built here
     // as a real host; the check module gets an empty path.
     const client = b.addModule("ymir_client", .{
@@ -827,6 +812,7 @@ fn add_ui(
     const state_tests = b.addTest(.{ .root_module = state_store, .filters = test_filters });
     ui_test.dependOn(&b.addRunArtifact(state_tests).step);
     check.dependOn(&b.addTest(.{ .root_module = state_store }).step);
+    var gui_module: ?*std.Build.Module = null;
     const gui_exe = add_gui(
         b,
         target,
@@ -841,7 +827,27 @@ fn add_ui(
         state_store,
         pty,
         fff_install,
+        &gui_module,
     );
+    // The frame time and allocations of the begin/end API against the element API.
+    const elements_bench_options = b.addOptions();
+    elements_bench_options.addOption(bool, "has_gui", gui_module != null);
+    const elements_bench_mod = b.createModule(.{
+        .root_source_file = b.path("tools/elements_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "ymui", .module = ymui }},
+    });
+    elements_bench_mod.addOptions("bench_options", elements_bench_options);
+    if (gui_module) |gm| elements_bench_mod.addImport("gui", gm);
+    const elements_bench = b.addExecutable(.{
+        .name = "elements-bench",
+        .root_module = elements_bench_mod,
+    });
+    const elements_bench_run = b.addRunArtifact(elements_bench);
+    elements_bench_run.addPassthruArgs();
+    b.step("bench_elements", "Run the element API bench (FRAMES and ROWS after --)")
+        .dependOn(&elements_bench_run.step);
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return gui_exe;
@@ -1004,6 +1010,7 @@ fn add_gui(
     state_store: *std.Build.Module,
     pty: *std.Build.Module,
     fff_install: ?*std.Build.Step,
+    gui_module_out: *?*std.Build.Module,
 ) ?*std.Build.Step.Compile {
     const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target or Windows";
     const gui_step = b.step("gui", gui_text);
@@ -1085,6 +1092,7 @@ fn add_gui(
     }) orelse return null;
     const wuffs_c = wuffs.module("wuffs").import_table.get("wuffs_c") orelse return null;
     gui.addImport("wuffs_c", wuffs_c);
+    gui_module_out.* = gui;
     // The tests use the SDL types and constants only: no window, and no SDL library to link.
     // They link the rasterizer: the font tests draw glyphs.
     const gui_test = b.addTest(.{ .root_module = gui, .filters = test_filters });

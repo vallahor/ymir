@@ -2,8 +2,11 @@
 //! row per message in a scroll view. The element test and the gallery page show it.
 
 const std = @import("std");
+const context = @import("context.zig");
 const elements = @import("elements.zig");
+const components = @import("components.zig");
 
+const Context = context.Context;
 const Element = elements.Element;
 const Window = elements.Window;
 const Button = elements.Button;
@@ -19,6 +22,7 @@ const Chat = @This();
 
 messages: [MESSAGES_MAX][]const u8 = undefined,
 count: u32 = 0,
+list_state: components.MeasuredList.State = .{},
 
 pub const Cx = elements.Cx(Chat);
 
@@ -36,15 +40,30 @@ pub fn render(chat: *Chat, window: *Window, cx: *Cx) Element {
         .child(cx.fmt("Messages: {d}", .{chat.count}))
         .child(Button.new("add-message").tag("add").label("Add message")
             .on_click(cx.listener(Chat.add)))
-        .child(div().flex_col().flex_1().w_full().gap(.xs).overflow_y_scroll().id("list")
-        .tag("list")
-        .children([]const u8, chat.messages[0..chat.count], message_row));
+        .child(components.MeasuredList.new(
+        Chat,
+        "list",
+        &chat.list_state,
+        chat.count,
+        chat,
+        Chat.row_key,
+        Chat.measure_row,
+        Chat.message_row,
+        .{ .gap = .xs },
+    ).flex_1().w_full().tag("list"));
 }
 
-fn message_row(message: *const []const u8, index: u32) Element {
-    _ = index;
+fn row_key(_: *const Chat, index: u32) u64 {
+    return index;
+}
+
+fn measure_row(_: *const Chat, ctx: *Context, _: u32, _: f32) f32 {
+    return ctx.metrics.line;
+}
+
+fn message_row(chat: *Chat, index: u32, _: f32) Element {
     return div().px(.sm).bg(.surface).rounded(.round).hover(.{ .bg = .hover })
-        .child(text(message.*));
+        .child(text(chat.messages[index]));
 }
 
 /// Adds the next message, or nothing when the list is full.
