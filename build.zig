@@ -278,23 +278,59 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "ymir_server", .module = conformance_server }},
         }),
     });
-    const conformance = script_step(b, conformance_exe, "tools/conformance.lua");
+    const conformance = gate_run(b, "conformance");
+    conformance.addArtifactArg(conformance_exe);
     conformance.addPassthruArgs();
     b.step(
         "conformance",
         "Run the script corpus (NAME... after -- limits it)",
     ).dependOn(&conformance.step);
-    const doc_check = script_step(b, exe, "tools/doc_check.lua");
-    // The doc check builds the C plugin example of docs/plugins.md with this zig.
+    const doc_check = gate_run(b, "doc_check");
+    doc_check.addArtifactArg(exe);
+    // The doc check builds the C plugin example of docs/plugins.md with this zig and runs the
+    // plugin check program on it.
     doc_check.addArg(b.graph.zig_exe);
+    doc_check.addArtifactArg(tool_exe(b, "plugin_check"));
     b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
+    // `zig build plugin_check -- DIR [--call OPERATION ...]`: the plugin check on a package.
+    const plugin_check = b.addRunArtifact(tool_exe(b, "plugin_check"));
+    plugin_check.addArtifactArg(exe);
+    plugin_check.addPassthruArgs();
+    plugin_check.has_side_effects = true;
+    b.step("plugin_check", "Check a plugin package (DIR and its options after --)")
+        .dependOn(&plugin_check.step);
+    // `zig build p0_driver -Doptimize=ReleaseFast`: the P1 process driver on this build's
+    // server, which also runs the fake provider (docs/metrics/p0.md).
+    const p0_driver = b.addRunArtifact(tool_exe(b, "p0_driver"));
+    p0_driver.addArtifactArg(exe);
+    p0_driver.addArtifactArg(exe);
+    p0_driver.has_side_effects = true;
+    b.step("p0_driver", "Run the P1 process driver on this build's server")
+        .dependOn(&p0_driver.step);
+    // `zig build bench_arm -- APP_TREE DIR | --clean DIR`: the Zig server arm of the bench
+    // runner. The tool builds the ReleaseFast server itself, with the app's build id.
+    const bench_arm = b.addRunArtifact(tool_exe(b, "bench_arm"));
+    bench_arm.setCwd(b.path("."));
+    bench_arm.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    bench_arm.addPassthruArgs();
+    bench_arm.has_side_effects = true;
+    b.step("bench_arm", "Make a bench arm dir (APP_TREE DIR, or --clean DIR, after --)")
+        .dependOn(&bench_arm.step);
+    // `zig build net_measure -- SESSION_DB [MORE_DB...]`: the deterministic turns of stored
+    // sessions, which a durable net could run without the model.
+    const net_measure = b.addRunArtifact(tool_exe(b, "net_measure"));
+    net_measure.setCwd(b.path("."));
+    net_measure.addPassthruArgs();
+    net_measure.has_side_effects = true;
+    b.step("net_measure", "Measure the deterministic turns of session dbs (paths after --)")
+        .dependOn(&net_measure.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
-    const parity_ledger = script_step(b, exe, "tools/parity_ledger.lua");
+    const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
     b.step("parity_ledger", "Check the parity ledger (--scope AREA,... after --)")
         .dependOn(&parity_ledger.step);
     // `zig build reference_tests -- BASE [REFERENCE_REPO]`: each changed test names its reference.
-    const reference_tests = script_step(b, exe, "tools/reference_tests.lua");
+    const reference_tests = gate_run(b, "reference_tests");
     reference_tests.addPassthruArgs();
     b.step("reference_tests", "Check the reference lines of changed tests (BASE after --)")
         .dependOn(&reference_tests.step);
@@ -384,6 +420,26 @@ pub fn build(b: *std.Build) void {
     const version_tests = b.addTest(.{ .root_module = version_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(version_tests).step);
     check.dependOn(&b.addTest(.{ .root_module = version_module }).step);
+    for (GATE_TEST_ROOTS) |name| {
+        const module = gate_module(b, name);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            .root_module = module,
+            .filters = test_filters,
+        })).step);
+        check.dependOn(&b.addTest(.{ .root_module = module }).step);
+        if (!std.mem.eql(u8, name, "common")) {
+            check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
+        }
+    }
+    for (TOOL_ROOTS) |name| {
+        const module = tool_module(b, name);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            .root_module = module,
+            .filters = test_filters,
+        })).step);
+        check.dependOn(&b.addTest(.{ .root_module = module }).step);
+        check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
+    }
 
     const gui_exe = add_ui(
         b,
@@ -1206,16 +1262,32 @@ fn add_gui(
     const probe_module = b.createModule(probe_options);
     probe_module.linkLibrary(sdl_host.artifact("SDL3"));
     const probe = b.addExecutable(.{ .name = "gui-scroll-probe", .root_module = probe_module });
-    b.step("gui_scroll_probe", "Install the native window scroll probe (-Dgui)")
-        .dependOn(&b.addInstallArtifact(probe, .{}).step);
+    // tools/gui_scroll_probe.zig runs the probe in a private root under YMIR_SCRATCH.
+    const probe_run = b.addRunArtifact(tool_exe(b, "gui_scroll_probe"));
+    probe_run.addArtifactArg(probe);
+    probe_run.has_side_effects = true;
+    const probe_step = b.step(
+        "gui_scroll_probe",
+        "Install and run the native window scroll probe (-Dgui, macOS, YMIR_SCRATCH set)",
+    );
+    probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+    probe_step.dependOn(&probe_run.step);
 
     var pacing_options = main_options;
     pacing_options.root_source_file = b.path("ui/gui/window_pacing_probe.zig");
     const pacing_module = b.createModule(pacing_options);
     pacing_module.linkLibrary(sdl_host.artifact("SDL3"));
     const pacing = b.addExecutable(.{ .name = "gui-pacing-probe", .root_module = pacing_module });
-    b.step("gui_pacing_probe", "Install the native frame pacing probe (-Dgui)")
-        .dependOn(&b.addInstallArtifact(pacing, .{}).step);
+    // tools/gui_pacing_probe.zig runs the probe in a private root under YMIR_SCRATCH.
+    const pacing_run = b.addRunArtifact(tool_exe(b, "gui_pacing_probe"));
+    pacing_run.addArtifactArg(pacing);
+    pacing_run.has_side_effects = true;
+    const pacing_step = b.step(
+        "gui_pacing_probe",
+        "Install and run the native frame pacing probe (-Dgui, YMIR_SCRATCH set)",
+    );
+    pacing_step.dependOn(&b.addInstallArtifact(pacing, .{}).step);
+    pacing_step.dependOn(&pacing_run.step);
 
     // Run only on request. Use the same modules and SDL library as the GUI.
     var scene_options = main_options;
@@ -1232,6 +1304,14 @@ fn add_gui(
 
     const native_gui = GuiInstall{ .main_options = main_options, .sdl = sdl_host };
     const exe = install_gui(b, gui_step, native_gui, sdl_host, stb, server_exe, fff_install);
+    // `zig build gui_idle -Dgui [-- 5|60 [STDERR_FILE]]`: the idle check of the app window.
+    const idle = b.addRunArtifact(tool_exe(b, "gui_idle"));
+    idle.addArtifactArg(server_exe);
+    idle.addArtifactArg(exe);
+    idle.addPassthruArgs();
+    idle.has_side_effects = true;
+    b.step("gui_idle", "Run the idle and resize check of the app window (-Dgui, macOS)")
+        .dependOn(&idle.step);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     // ymir starts the ymir-server next to it.
@@ -1424,13 +1504,94 @@ const FIXTURE_NAMES = [_][]const u8{
 };
 
 /// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
-fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *std.Build.Step.Run {
+/// The files of tools/gate whose tests `zig build test` runs; each but common is a program.
+const GATE_TEST_ROOTS = [_][]const u8{
+    "common",
+    "conformance",
+    "doc_check",
+    "reference_tests",
+    "parity_ledger",
+};
+
+fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path(b.fmt("tools/gate/{s}.zig", .{name})),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+}
+
+/// A run of the gate program tools/gate/NAME.zig, built for this machine, from the repository
+/// root. It needs no installed ymir and no ymir-server as a script host.
+fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
+    const exe = b.addExecutable(.{ .name = name, .root_module = gate_module(b, name) });
     const run = b.addRunArtifact(exe);
     run.setCwd(b.path("."));
-    run.addArgs(&.{ "script", file });
-    run.addArtifactArg(exe);
     run.has_side_effects = true;
     return run;
+}
+
+/// The project tool programs tools/NAME.zig: `zig build check` compiles each one with its
+/// tests, and `zig build test` runs the tests.
+const TOOL_ROOTS = [_][]const u8{
+    "plugin_check",
+    "gui_pacing_probe",
+    "gui_scroll_probe",
+    "p0_driver",
+    "gui_idle",
+    "bench_arm",
+    "net_measure",
+};
+
+/// The tools that start a host: they check their private root with shared/safe_root.zig.
+const SAFE_ROOT_TOOLS = [_][]const u8{
+    "p0_driver",
+    "gui_idle",
+};
+
+fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path(b.fmt("tools/{s}.zig", .{name})),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    for (SAFE_ROOT_TOOLS) |tool| {
+        if (!std.mem.eql(u8, tool, name)) continue;
+        const state_paths = b.createModule(.{
+            .root_source_file = b.path("shared/state_paths.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        });
+        module.addImport("safe_root", b.createModule(.{
+            .root_source_file = b.path("shared/safe_root.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+        }));
+    }
+    // The idle check resizes the app window through the macOS AX API.
+    if (std.mem.eql(u8, name, "gui_idle") and b.graph.host.result.os.tag == .macos) {
+        module.linkFramework("ApplicationServices", .{});
+        module.linkFramework("CoreFoundation", .{});
+    }
+    // The net measure reads stored sessions with the server's SQLite module.
+    if (std.mem.eql(u8, name, "net_measure")) {
+        const sqlite = b.createModule(.{
+            .root_source_file = b.path("shared/sqlite.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        link_sqlite(b, &.{sqlite}, b.graph.host);
+        module.addImport("sqlite", sqlite);
+    }
+    return module;
+}
+
+/// The tool program tools/NAME.zig, built for this machine.
+fn tool_exe(b: *std.Build, name: []const u8) *std.Build.Step.Compile {
+    return b.addExecutable(.{ .name = name, .root_module = tool_module(b, name) });
 }
 
 /// A grammar built into the binary: its build.zig.zon dependency, the folder of its

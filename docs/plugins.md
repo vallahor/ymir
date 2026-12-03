@@ -427,8 +427,8 @@ end
 Run the plugin check on the package folder:
 
 ```
-ymir-server script tools/plugin_check.lua BIN DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
-ymir-server script tools/plugin_check.lua zig-out/bin/ymir-server hello --call tool.greet --input '{"name":"Ada"}'
+zig build plugin_check -- DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
+zig build plugin_check -- "$PWD/hello" --call tool.greet --input '{"name":"Ada"}'
 ```
 
 The check loads the package as the server does, checks that a native entry returns NULL for another ABI major,

@@ -1,4 +1,4 @@
-//! Run through tools/gui_scroll_probe.lua. Only this process's SDL queue receives input.
+//! Run through tools/gui_scroll_probe.zig. Only this process's SDL queue receives input.
 const std = @import("std");
 const c = @import("sdl");
 const gui = @import("gui");

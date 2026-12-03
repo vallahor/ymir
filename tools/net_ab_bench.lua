@@ -7,7 +7,7 @@
 -- Compares model calls (assistant turns), token usage from each arm's real `session.db`
 -- (`agent_message`), active turn wall time (ms), and deterministic guard outcomes across
 -- identical multi-step orchestration scenarios, and contextualises the results against the
--- N0 baseline (tools/net_measure.lua: 2.8 % deterministic-turn share across stored sessions;
+-- N0 baseline (tools/net_measure.zig: 2.8 % deterministic-turn share across stored sessions;
 -- 1.2 % in galfo-net-measure.txt).
 --
 -- Runs every arm with private HOME, TMPDIR, and YMIR_STATE_DIR under OUT_DIR (outside any git
@@ -71,7 +71,7 @@ function M.format_delta(pct)
 end
 
 -- Reads actual assistant turn counts and token usage from a session.db `agent_message` table,
--- using the same context/output definition as tools/net_measure.lua.
+-- using the same context/output definition as tools/net_measure.zig.
 function M.read_session_usage(db_path)
   local rows, err
   for attempt = 1, 40 do
@@ -252,7 +252,7 @@ function M.render_markdown(suite, meta)
       M.format_delta(td.turns_pct), M.format_delta(td.total_pct), M.format_delta(td.wall_ms_pct)))
   end
   add("")
-  add("## Comparison Against N0 Baseline (`tools/net_measure.lua`)")
+  add("## Comparison Against N0 Baseline (`tools/net_measure.zig`)")
   add("")
   local n0 = suite.n0 or N0_BASELINE
   local td = (suite.totals and suite.totals.deltas) or {}

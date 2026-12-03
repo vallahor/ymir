@@ -1,14 +1,15 @@
 # Scripts
 
-Every project script of ymir (checks, smoke runs, conformance, the doc check) is a Lua file in `tools/`, run by the
-server binary:
+The server binary runs a Lua script with the `script` entry:
 
 ```
-ymir-server script tools/conformance.lua zig-out/bin/ymir-server
+ymir-server script tools/smoke.lua zig-out/bin/ymir-server
 ```
 
 The same file runs on macOS, Linux and Windows. No shell is needed. This page describes the `script` entry, the
-library a script gets, the exit codes and the scripts of the repository.
+library a script gets, the exit codes and the scripts of the repository. The project checks (conformance, the doc
+check, the reference test gate and the parity ledger) are Zig programs in `tools/gate/` that `zig build` builds and
+runs.
 
 ## The script entry
 
@@ -215,7 +216,7 @@ assert(h:restored())
 | 2 | a usage error, or FILE cannot be read |
 
 The engine tests in `server/src/lua/engine.zig` "a run prints, returns and fails" cover the run results; the corpus
-of `tools/conformance.lua` covers the exit codes (`server/tests/script/exit_code.lua`) and proc.spawn
+of `zig build conformance` covers the exit codes (`server/tests/script/exit_code.lua`) and proc.spawn
 (`server/tests/script/spawn.lua`).
 
 ## Windows
@@ -223,21 +224,55 @@ of `tools/conformance.lua` covers the exit codes (`server/tests/script/exit_code
 Run a script with the Windows binary from PowerShell or cmd:
 
 ```
-ymir-server.exe script tools\conformance.lua zig-out\bin\ymir-server.exe
+ymir-server.exe script tools\smoke.lua zig-out\bin\ymir-server.exe
 ```
 
 No sh, bash or WSL is needed. Scripts build paths with `path.join` and run programs with `proc.run`, so the same
-file works on every OS. `zig build conformance` and `zig build doc_check` run the same commands on Windows.
+file works on every OS. `zig build conformance` and `zig build doc_check` build their checks with Zig and need no
+shell either.
 
 ## Project scripts
 
-| Script | What it does | Build step |
+| File | What it does | Build step |
 |---|---|---|
-| `tools/conformance.lua` | runs each Lua file of `server/tests/parity` and `server/tests/script` and compares its stdout, stderr and exit code with the file's `.expected` | `zig build conformance` |
-| `tools/doc_check.lua` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema; it builds the C plugin example of docs/plugins.md and runs the plugin check on it | `zig build doc_check` |
+| `tools/gate/conformance.zig` | runs each Lua file of `server/tests/parity` and `server/tests/script` and compares its stdout, stderr and exit code with the file's `.expected` | `zig build conformance` |
+| `tools/gate/doc_check.zig` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema; it builds the C plugin example of docs/plugins.md and runs the plugin check on it | `zig build doc_check` |
 | `tools/smoke.lua` | checks the one-shot, TUI and GUI clients with a local fake provider in a private Git project and a private non-Git project. From a non-checkout export, supply a new empty directory made with `/usr/bin/mktemp -d /tmp/yh.XXXXXXXX` as `YMIR_SMOKE_ROOT`. The script removes only its own child. | `YMIR_SMOKE_ROOT=$(/usr/bin/mktemp -d /tmp/yh.XXXXXXXX) zig build smoke` |
 | `tools/release.lua` | builds ymir-server, ymir and ymir-tui (the clients on POSIX) with ReleaseFast for this machine and makes the release folder: the binaries, the fff library and its licence, `LICENSE`, `THIRD_PARTY.md`, the licence of each package built in, and `SHA256SUMS`. `--dry` prints the plan and checks the licence files and packages; it builds nothing. `--debug` builds Debug, to check the script. `--target aarch64-linux` or `--target x86_64-linux` builds the Linux release, also on another system; a Linux release links glibc 2.29 | `zig build release_dry` (the plan only) |
-| `tools/plugin_check.lua` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md) | none: run it on your package |
+| `tools/gate/reference_tests.zig` | checks that each test changed since BASE names its reference line, or says why it has none, and prints the ledger counts | `zig build reference_tests -- BASE` |
+| `tools/gate/parity_ledger.zig` | checks the parity ledgers of `docs/parity` and prints the counts of each area; `--scope AREA,...` and `--test-log FILE` check the selected rows against a test run | `zig build parity_ledger` |
+| `tools/plugin_check.zig` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md); the doc check runs it on the C example | `zig build plugin_check -- DIR` |
+| `tools/gui_pacing_probe.zig` | runs the native frame pacing probe in a private root under `YMIR_SCRATCH` and prints its receipt (docs/metrics/gui-window) | `zig build gui_pacing_probe -Dgui` |
+| `tools/gui_scroll_probe.zig` | runs the native window scroll probe in a private root under `YMIR_SCRATCH`, captures its window before and after a wheel scroll and counts the changed timeline pixels (macOS; docs/metrics/gui-window) | `zig build gui_scroll_probe -Dgui` |
+| `tools/p0_driver.zig` | the P1 process driver: request plus reply, an 8-client fan-out and a 960 KiB settings write and read through a host's socket, in a checked private root (docs/metrics/p0.md) | `zig build p0_driver -Doptimize=ReleaseFast` |
+| `tools/gui_idle.zig` | the idle check of the app window in a checked private root: no build and no present for 5 or 60 s, then one input frame after a 1 px resize (macOS; docs/metrics/gui-window) | `zig build gui_idle -Dgui [-- 5\|60 [STDERR_FILE]]` |
+| `tools/bench_arm.zig` | makes the Zig server arm dir of the bench runner: a shared clone of the app checkout, its build and this server built ReleaseFast with the app's build id; `--clean DIR` removes such a dir | `zig build bench_arm -- APP_TREE DIR` |
+| `tools/net_measure.zig` | reads the agent_message table of stored session dbs read-only and counts the assistant turns that only wait, read a status, reread a log, merge after a green result or repeat an earlier statement: what a durable net could run without the model | `zig build net_measure -- SESSION_DB [MORE_DB...]` |
 
-Each, except `tools/release.lua`, takes the binary under test as its first argument. `zig build conformance -- NAME`
+## Lua tools that move to Zig
+
+The tools below are old Lua scripts. Each one moves to a Zig program in `tools/` that `zig build` builds and runs,
+or goes away. "Runs it" names what calls the script today; "last change" is `git log -1 --format=%cs`.
+
+| Tool | Runs it | Last change | Verdict |
+|---|---|---|---|
+| backend_conformance | nothing; an opt-in live probe of the Claude Code and agy backends, run by hand | 2026-12-01 | move to Zig |
+| bench | the bench decision (docs/lessons/decisions); by hand, with the reference binaries | 2026-11-23 | move to Zig |
+| bench_arm | nothing in this repository; the external bench runner, by hand | 2026-11-23 | moved: `tools/bench_arm.zig` |
+| capture_slash_menu | nothing; a checkpoint capture of one fixture, which `ymir --fixture --capture` makes directly | 2026-11-23 | delete as dead |
+| codemode_bench | by hand; codemode_parity reads its chunks as data (lane LZ3) | 2026-11-21 | move to Zig; the chunks stay as data |
+| gui_idle | docs/metrics/gui-window/README.md | 2026-11-23 | moved: `tools/gui_idle.zig` |
+| gui_pacing_probe | docs/metrics/gui-window/README.md; ui/gui/window_pacing_probe.zig | 2026-11-22 | moved: `tools/gui_pacing_probe.zig` |
+| gui_scroll_probe | docs/metrics/gui-window (README.md, fixture-gates.md); ui/gui/window_scroll_probe.zig | 2026-11-22 | moved: `tools/gui_scroll_probe.zig` |
+| hostlink_probe | docs/metrics/p9.md; docs/parity/ledger_harness.tsv | 2026-11-28 | move to Zig |
+| net_ab_bench, net_ab_bench_test | by hand; the test loads the bench as a module | 2026-12-01 | move to Zig; the test becomes Zig tests |
+| net_measure, net_measure_test | by hand; net_ab_bench reads its rules | 2026-11-30 | moved: `tools/net_measure.zig`, with a Zig test |
+| p0_driver | docs/metrics/p0.md | 2026-11-23 | moved: `tools/p0_driver.zig` |
+| p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | delete as dead |
+| payload_anthropic_fake | payload_parity and replay_trace start it | 2026-11-27 | move to Zig, with payload_parity |
+| payload_parity | by hand (parity work) | 2026-11-30 | move to Zig |
+| plugin_check | docs/plugins.md; the doc check (tools/gate/doc_check.zig) runs it on the C example | 2026-11-21 | moved: `tools/plugin_check.zig` |
+| replay_trace | by hand (parity work) | 2026-11-30 | move to Zig |
+
+Each, except `tools/release.lua`, `tools/gate/reference_tests.zig` and `tools/gate/parity_ledger.zig`, takes the binary under test as its first argument. `zig build conformance -- NAME`
 runs only the corpus files whose name contains NAME.
