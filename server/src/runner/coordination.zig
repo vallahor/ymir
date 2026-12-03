@@ -3296,6 +3296,46 @@ fn worker_facts(
     };
 }
 
+/// The models an unknown-model refusal names at most.
+const MODELS_NAMED = 12;
+
+/// The refusal for `model` (`provider/id`), which `models` does not list: it names the
+/// provider's models, else the connected providers (reference:
+/// src/agent_core/workers.odin:1553).
+fn unknown_model_text(
+    arena: Allocator,
+    models: []const agent_module.Model,
+    model: []const u8,
+) Allocator.Error![]const u8 {
+    const slash = std.mem.findScalar(u8, model, '/').?;
+    const provider = model[0..slash];
+    var list: std.Io.Writer.Allocating = .init(arena);
+    var named: u32 = 0;
+    for (models) |entry| {
+        if (named == MODELS_NAMED) break;
+        if (!std.mem.eql(u8, entry.provider, provider)) continue;
+        const separator = if (named > 0) ", " else "";
+        list.writer.print("{s}{s}/{s}", .{ separator, entry.provider, entry.id }) catch
+            return error.OutOfMemory;
+        named += 1;
+    }
+    if (named == 0) for (models) |entry| {
+        if (named == MODELS_NAMED) break;
+        const prefix = try arena.print("{s}/", .{entry.provider});
+        if (std.mem.find(u8, list.written(), prefix) != null) continue;
+        const separator = if (named > 0) ", " else "";
+        list.writer.print("{s}{s}/...", .{ separator, entry.provider }) catch
+            return error.OutOfMemory;
+        named += 1;
+    };
+    const connected = if (named > 0) list.written() else "none connected";
+    return arena.print(
+        "worker model: unknown model {s}/{s} (not among the models of the connected " ++
+            "providers); connected: {s}",
+        .{ provider, model[slash + 1 ..], connected },
+    );
+}
+
 /// worker{id, cancel?|model?|brief?}: the status of run `id` (an id, or the name of the
 /// caller's child) by default; cancel=true cancels a run the caller started; brief=true
 /// gives its task. Model or effort changes take effect at the next request boundary.
@@ -3353,6 +3393,17 @@ fn worker(
             .text = "worker model: give model, effort or both",
             .failed = true,
         };
+        // The model check comes before the worker lookup (reference:
+        // src/agent_core/workers.odin:775).
+        if (model.len > 0) {
+            const models = if (coordination.agent) |agent| try agent.models(arena) else &.{};
+            if (!agent_module.listed(models, model))
+                return .{ .text = try unknown_model_text(arena, models, model), .failed = true };
+            if (!try coordination.agent.?.usable(arena, model)) {
+                const why = "worker model: unknown or unavailable model {s}";
+                return .{ .text = try arena.print(why, .{model}), .failed = true };
+            }
+        }
     }
     const found = coordination.run_state(arena, id) catch |err|
         return failed(arena, "worker", err);
@@ -3392,17 +3443,6 @@ fn worker(
         return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
     }
     if (act_model) {
-        if (model.len > 0) {
-            const agent = coordination.agent orelse return .{
-                .text = "worker model: no model catalog",
-                .failed = true,
-            };
-            const known = agent_module.listed(try agent.models(arena), model);
-            if (!known or !try agent.usable(arena, model)) {
-                const why = "worker model: unknown or unavailable model {s}";
-                return .{ .text = try arena.print(why, .{model}), .failed = true };
-            }
-        }
         const reply = request(coordination, arena, .{
             .kind = .model,
             .id = found.id,
@@ -6935,7 +6975,8 @@ test "worker receiver validates model and effort before it looks up the worker" 
         },
         .{
             .args = "{\"id\":\"w0\",\"model\":\"fake/m\",\"effort\":\"low\"}",
-            .message = "worker: no worker w0",
+            .message = "worker model: unknown model fake/m (not among the models of the " ++
+                "connected providers); connected: none connected",
         },
         .{
             .args = "{\"id\":\"w0\",\"cancel\":true}",
@@ -6944,6 +6985,70 @@ test "worker receiver validates model and effort before it looks up the worker" 
     };
     for (cases) |case| {
         const result = try Coordination.helper_call(&coordination, arena, .worker, case.args, &stop);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case.message, result.text);
+    }
+}
+
+// reference: src/agent_core/worker_model_test.odin:7 (test_worker_model_check); text:
+// src/agent_core/workers.odin:1569; order: src/agent_core/workers.odin:775 (the model check
+// comes before the scheduler looks up the worker).
+test "worker model: an unknown model names the provider's models, else the connected providers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = root,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    });
+    defer coordination.deinit();
+    const Catalog = struct {
+        fn models(_: *anyopaque, _: Allocator) error{OutOfMemory}![]const agent_module.Model {
+            return &.{
+                .{ .provider = "openai", .id = "gpt-6" },
+                .{ .provider = "anthropic", .id = "claude-opus-4-1" },
+                .{ .provider = "zai", .id = "glm" },
+            };
+        }
+    };
+    var fake: agent_module.FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var vtable = fake.agent().vtable.*;
+    vtable.models = Catalog.models;
+    coordination.agent = .{ .context = &fake, .vtable = &vtable };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const unknown = "worker model: unknown model ";
+    const among = " (not among the models of the connected providers); connected: ";
+    const cases = [_]struct { args: []const u8, message: []const u8 }{
+        .{
+            .args = "{\"id\":\"w0\",\"model\":\"openai/nope\"}",
+            .message = unknown ++ "openai/nope" ++ among ++ "openai/gpt-6",
+        },
+        .{
+            .args = "{\"id\":\"w0\",\"model\":\"bogus/x\"}",
+            .message = unknown ++ "bogus/x" ++ among ++ "openai/..., anthropic/..., zai/...",
+        },
+        .{
+            .args = "{\"id\":\"w0\",\"model\":\"openai/gpt-6:high\"}",
+            .message = unknown ++ "openai/gpt-6:high" ++ among ++ "openai/gpt-6",
+        },
+        .{
+            .args = "{\"id\":\"w0\",\"model\":\" openai/gpt-6 \"}",
+            .message = "worker: no worker w0",
+        },
+    };
+    for (cases) |case| {
+        const result =
+            try Coordination.helper_call(&coordination, arena, .worker, case.args, &stop);
         try testing.expect(result.failed);
         try testing.expectEqualStrings(case.message, result.text);
     }
