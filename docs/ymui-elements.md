@@ -95,6 +95,12 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
   `no_tab_stop`, `control(ButtonSize)`, `size(ControlSize)`, `semantic`, `accessible_label`,
   `label`, `tooltip`, `tooltip_with`, `overflow_hidden`, `overflow_x_hidden`,
   `overflow_y_hidden`, `overflow_y_scroll`, `cached(key)`.
+- Floating (gpui's `anchored`): `anchored()` takes the box out of the parent's flow and places it
+  in window coordinates; `left(x)` and `top(y)` give the offset, `layer(Layer)` the draw order
+  (`ymui.layer.Layer`, its z), `pointer_passthrough()` lets the pointer reach the boxes under it.
+- Insets in layout units: `inset_x(v)` and `inset_y(v)` set the side insets of one axis to `v`,
+  in place of the token padding and the room for the border (a card whose inset follows the UI
+  scale, as the timeline's diff ref card).
 - Kit looks: `variant`, `primary`, `secondary`, `subtle`, `danger`, `link`, `icon`,
   `trailing_icon`, `icon_size`, `loading`, `spin`, `rotation`. The kit widgets read them.
 - Children: `child(Element)`, `children(T, items, row)` with `row: fn (*const T, u32) Element`.
@@ -216,6 +222,7 @@ pub fn put(ctx: *Context, comptime src: SourceLocation, name: []const u8, look: 
 | Element | Begin/end call |
 |---|---|
 | `div` | `ctx.open` with its Clay declaration (`div_declaration`) |
+| `anchored` | the Clay `floating` of the declaration: attach to the root, offset, z, pointer |
 | `div` with `style` | `element.resolve_hover` + `element.styled_open` (the look of a button) |
 | `control(size)` | the box rules of a button: height, side padding, centered content |
 | `text` | `ctx.text_element` with the inherited color, role, opacity and focus mark |
