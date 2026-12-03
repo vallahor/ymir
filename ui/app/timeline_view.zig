@@ -3336,14 +3336,11 @@ fn draw_user_images(
     width: f32,
     height: f32,
 ) Error!void {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = row.index },
-        .tag = "user_images",
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = height },
-        .align_x = .end,
-    });
-    defer ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const column = try tree.begin(ctx, div().key(row.index).tag("user_images").flex_col()
+        .w(.{ .percent = 1 }).h(.{ .fixed = height }).items_end().at(@src()));
+    defer column.end(ctx);
     _ = try user_images(gpa, ctx, images, row, true, width);
 }
 
@@ -4411,32 +4408,16 @@ fn draw_cite_button(
     const btn_id = try ctx.make_id(@src(), .none);
     view.selection.add_skip(btn_id);
     const hit = try ymui.element.interact(ctx, @src(), btn_id, .{});
-    try ymui.element.box_open(ctx, btn_id, .{
-        .semantic = .button,
-        .tag = "cite_selection",
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = height },
-        .fill = .surface,
-        .border = .thin,
-        .border_color = .border_focus,
-        .radius = .card,
-        .popup_shadow = true,
-        .gap = .xs,
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), ymui.command.Icon.message_square.glyph(), .{
-        .icon = .message_square,
-        .icon_size = .small,
-        .color = .muted,
-        .wrap = .none,
-    });
-    _ = try ymui.label(ctx, @src(), "Cite", .{
-        .role = .small,
-        .color = .text,
-        .wrap = .none,
-    });
-    ymui.element.box_end(ctx);
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().with_id(btn_id).semantic(.button).tag("cite_selection")
+            .w(.{ .fixed = width }).h(.{ .fixed = height }).bg(.surface).border(.thin)
+            .border_color(.border_focus).rounded(.card).popup_shadow().gap(.xs)
+            .justify_center().items_center()
+            .child(icon_text(.message_square).icon_size(.small))
+            .child(small_text(elements.text("Cite"), .text)));
+    }
     if (hit.fired()) {
         var w: std.Io.Writer = .fixed(&view.cite_bytes);
         if (view.selection.write_cite_body(timeline, &w) catch false) {
@@ -4634,30 +4615,22 @@ fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
         .begin(ctx, @src());
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "scroll_to_end",
-        .semantic = .button,
-        .accessible_label = text,
-        .height = if (pixels) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit,
-        .padding_left = if (pixels) .md else .none,
-        .padding_right = if (pixels) .lg else .none,
-        .gap = if (pixels) .sm else .none,
-        .align_y = .center,
-        .fill = if (hit.hovered) .hover else .surface,
-        .border = if (pixels) .thin else .none,
-        .border_color = .border,
-        .popup_shadow = pixels,
-        .radius = .pill,
-    });
-    const color: ColorToken = if (hit.hovered) .strong else .muted;
-    const arrow: ymui.command.Icon = .arrow_down;
-    _ = try ymui.label(ctx, @src(), arrow.glyph(), .{
-        .icon = arrow,
-        .color = color,
-        .wrap = .none,
-    });
-    _ = try ymui.label(ctx, @src(), text, .{ .role = .small, .color = color, .wrap = .none });
-    ymui.element.box_end(ctx);
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const color: ColorToken = if (hit.hovered) .strong else .muted;
+        var pill = div().with_id(id).tag("scroll_to_end").semantic(.button)
+            .accessible_label(text)
+            .h(if (pixels) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit)
+            .pl(if (pixels) .md else .none).pr(if (pixels) .lg else .none)
+            .gap(if (pixels) .sm else .none).items_center()
+            .bg(if (hit.hovered) .hover else .surface).border(if (pixels) .thin else .none)
+            .border_color(.border).rounded(.pill)
+            .child(icon_text(.arrow_down).text_color(color))
+            .child(small_text(elements.text(text), color));
+        if (pixels) pill = pill.popup_shadow();
+        try tree.lower(ctx, pill);
+    }
     ymui.Overlay.end(ctx);
     return hit.fired();
 }
@@ -5482,20 +5455,16 @@ fn draw_grid(
             grid.total,
             scale,
         );
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = i },
-            .height = .{ .fixed = pitch },
-        });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var line_box = try tree.begin(ctx, div().key(i).h(.{ .fixed = pitch }).at(@src()));
+        defer line_box.end(ctx);
         const cells = markdown.table_cells(part_of(view.line_at(@intCast(i)), row));
         for (cells.values[0..cells.count], 0..) |cell, j| {
-            const column = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = j },
-                .width = .{ .fixed = grid.widths[j] },
-                .height = .grow,
-                .align_y = .center,
-                .clip_x = true,
-            });
-            try kit.Gap.put_w(ctx, @src(), rich.TABLE_PAD_X * scale);
+            const column = try ctx.make_id(@src(), .{ .number = j });
+            var cell_box = try line_box.begin(ctx, div().with_id(column)
+                .w(.{ .fixed = grid.widths[j] }).h(.grow).items_center().overflow_x_hidden());
+            try cell_box.lower(ctx, kit.Gap.w(rich.TABLE_PAD_X * scale));
             if (i == first and initial.kind == .table_head) {
                 try marks.label(ctx, @src(), clip(cell), .{
                     .role = .bold,
@@ -5512,9 +5481,8 @@ fn draw_grid(
                 const shown = clip(cell);
                 try draw_inline(marks, ctx, site, diff, shown, 0, @intCast(shown.len));
             }
-            ymui.row_end(ctx);
+            cell_box.end(ctx);
         }
-        ymui.row_end(ctx);
     }
     ymui.column_end(ctx);
     return stop - 1;
@@ -5665,20 +5633,15 @@ fn diff_lead(ctx: *Context, solid: ColorToken) Error!void {
         return kit.Gap.put_w(ctx, @src(), @floatFromInt(ctx.metrics.space(.sm)));
     }
     const width = DIFF_BAR_WIDTH * rich_scale(ctx);
-    const options: ymui.element.BoxOptions = .{
-        .width = .{ .fixed = width },
-        .height = .grow,
-        .fill = solid,
-    };
-    // The theme's own diff ink, when it has one, covers the solid token (Targino: Zed's keys).
-    try ymui.element.styled_open(ctx, try ctx.make_id(@src(), options.key), .{
-        .states = .{},
-        .look = .{ .fill = solid },
-        .fill_override = diff_ink(ctx, solid),
-        .radius = .none,
-        .border = .none,
-    }, options);
-    ctx.close();
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var bar = div().w(.{ .fixed = width }).h(.grow).bg(solid);
+        // The theme's own diff ink, when it has one, covers the solid token (Targino: Zed's
+        // keys).
+        if (diff_ink(ctx, solid)) |ink| bar = bar.fill_override(ink);
+        try tree.lower(ctx, bar.at(@src()));
+    }
     try app_file.blank(ctx, @src(), indent(DIFF_DEPTH));
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     try kit.Gap.put_w(ctx, @src(), @max(gap - width, 0));
