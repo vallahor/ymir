@@ -36,7 +36,7 @@ fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
 }
 
 /// The counts as labels in the open element.
-pub fn draw(ctx: *Context, add: u64, del: u64, gap: f32) Error!void {
+fn draw(ctx: *Context, add: u64, del: u64, gap: f32) Error!void {
     var add_buffer: [COUNT_BYTES_MAX]u8 = undefined;
     var del_buffer: [COUNT_BYTES_MAX]u8 = undefined;
     if (add > 0) {
