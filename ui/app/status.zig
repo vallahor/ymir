@@ -659,6 +659,16 @@ pub const Status = struct {
         return context_percent_of(status.context_tokens, status.context_window);
     }
 
+    /// The unrounded context use in percent, for the ring and its color
+    /// (src/agent/api_events.odin:707); null until a measured count arrives.
+    pub fn context_share(status: *const Status) ?f64 {
+        const used = status.context_tokens orelse return null;
+        if (status.context_window <= 0) return null;
+        const tokens: f64 = @floatFromInt(@max(0, used));
+        const window: f64 = @floatFromInt(status.context_window);
+        return 100 * tokens / window;
+    }
+
     pub fn set_stats(status: *Status, stats: wire.SessionStats) void {
         status.input = stats.input;
         status.output = stats.output;
@@ -1238,12 +1248,13 @@ pub const Status = struct {
 
     fn draw_ring(status: *const Status, ctx: *Context) Error!void {
         var buffer: [PART_BYTES_MAX]u8 = undefined;
-        try draw_context_ring(ctx, status.context_percent(), status.ring_text(&buffer));
+        try draw_context_ring(ctx, status.context_share(), status.ring_text(&buffer));
     }
 };
 
 /// The context ring filled clockwise from 12 o'clock by `percent`, then `text` in its color.
-pub fn draw_context_ring(ctx: *Context, percent: ?i128, text: []const u8) Error!void {
+/// `percent` is unrounded: the color thresholds compare it, not the shown whole percent.
+pub fn draw_context_ring(ctx: *Context, percent: ?f64, text: []const u8) Error!void {
     const scale = ctx.metrics.line / 20;
     const diameter = RING_PX * scale;
     const color = ring_color(percent);
@@ -1259,11 +1270,10 @@ pub fn draw_context_ring(ctx: *Context, percent: ?i128, text: []const u8) Error!
         const radius = diameter / 2 - thick / 2;
         const track: ymui.Canvas.LineOptions = .{ .color = .border_focus, .width = thick };
         try canvas.arc(center, radius, 0, std.math.tau, track);
-        const used = percent orelse 0;
+        const used: f32 = @floatCast(std.math.clamp(percent orelse 0, 0, 100));
         if (used > 0) {
-            const fraction: f32 = @floatFromInt(@min(used, 100));
             // A sliver shows that something is used.
-            const sweep = @max(fraction / 100, 0.04) * std.math.tau;
+            const sweep = @max(used / 100, 0.04) * std.math.tau;
             const fill: ymui.Canvas.LineOptions = .{ .color = color, .width = thick };
             try canvas.arc(center, radius, -std.math.pi / 2.0, sweep, fill);
         }
@@ -1290,7 +1300,7 @@ fn count_text(buffer: *[PART_BYTES_MAX]u8, count: i64) []const u8 {
 }
 
 /// Dim under 70 %, warning under 90 %, danger above.
-pub fn ring_color(percent: ?i128) ymui.command.ColorToken {
+pub fn ring_color(percent: ?f64) ymui.command.ColorToken {
     const value = percent orelse 0;
     if (value < 70) return .muted;
     if (value < 90) return .warning;
