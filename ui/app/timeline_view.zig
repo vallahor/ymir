@@ -6758,7 +6758,8 @@ fn draw_line(
                 if (row.kind == .reasoning) {
                     try draw_thought_head(view, ctx, row, label, live_thinking);
                 } else {
-                    try tree.lower(ctx, elements.text(label).text_color(.faint).whitespace_nowrap());
+                    const kind = elements.text(label).text_color(.faint);
+                    try tree.lower(ctx, kind.whitespace_nowrap());
                     try tree.lower(ctx, muted_text(clip(if (part.len > 0) part else row.title)));
                 }
             },
@@ -7022,7 +7023,8 @@ fn draw_line(
                 }
                 if (row_hot) {
                     const open = view.open.isSet(row.index);
-                    try tree.lower(ctx, kit.Chevron.new(open).text_color(.muted).icon_size(.normal));
+                    const chevron = kit.Chevron.new(open).text_color(.muted);
+                    try tree.lower(ctx, chevron.icon_size(.normal));
                 }
             } else {
                 try tree.lower(ctx, elements.text(clip(row.title)).font_bold().whitespace_nowrap());
