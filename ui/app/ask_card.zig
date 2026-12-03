@@ -1087,15 +1087,10 @@ pub const AskCard = struct {
                 }
             }
         }
-        const chev_icon: ymui.command.Icon = if (card.collapsed) .chevron_right else .chevron_down;
-        const fold_id = try ymui.label(ctx, @src(), chev_icon.glyph(), .{
-            .tag = "ask_fold",
-            .icon = chev_icon,
-            .color = .muted,
-            .wrap = .none,
-        });
+        try ymui.components.Chevron.put(ctx, @src(), !card.collapsed, .{ .tag = "ask_fold" });
         var fold_clicked = false;
-        if (ctx.target_of(fold_id)) |target| {
+        const fold_target = if (ctx.find_tag("ask_fold")) |id| ctx.target_of(id) else null;
+        if (fold_target) |target| {
             if (ymui.element.clicked(ctx, @src(), target)) {
                 card.collapsed = !card.collapsed;
                 ctx.refresh(@src());

@@ -18,6 +18,8 @@ const IconTile = components.IconTile;
 const IconAction = components.IconAction;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
+const Chevron = components.Chevron;
+const Rule = components.Rule;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -206,4 +208,73 @@ test "kit: FoldSummary shows the dot only for a color and the count only above 0
     _ = try t.settle(ctx, &screen);
     try expect(!line_has(&t, "icon=circle_dot", ""));
     try expect(!line_has(&t, "color=faint \"", "role=small"));
+}
+
+/// Chevrons and rules in begin/end code and as elements, as the timeline and the plan draw them.
+const FoldScreen = struct {
+    open: bool = true,
+
+    pub fn run(screen: *FoldScreen, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{
+            .tag = "fold_col",
+            .width = .grow,
+            .direction = .column,
+        });
+        try Chevron.put(ctx, @src(), screen.open, .{ .tag = "fold" });
+        try Chevron.put(ctx, @src(), !screen.open, .{ .color = .faint });
+        try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
+        _ = try element.box_begin(ctx, @src(), .{ .tag = "fold_row", .height = .{ .fixed = 10 } });
+        try Rule.put_v(ctx, @src(), 2);
+        element.box_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, Chevron.new(screen.open).text_color(.accent).tag("fold_el").at(@src()));
+        element.box_end(ctx);
+    }
+};
+
+// no reference test: git grep a0301b53d -- src/ has no element Chevron; the folds of
+// src/gui/app_thinking.odin:35 and src/gui/app_ask.odin:385 draw Chevron_Down open,
+// Chevron_Right shut.
+test "kit: Chevron points down while open and right while shut, muted unless given a color" {
+    try expect_equal(@import("command.zig").Icon.chevron_down, Chevron.icon_of(true));
+    try expect_equal(@import("command.zig").Icon.chevron_right, Chevron.icon_of(false));
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: FoldScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "16x16 role=ui color=muted", "icon=chevron_down tag=fold"));
+    try expect(line_has(&t, "color=faint", "icon=chevron_right"));
+    try expect(line_has(&t, "color=accent", "icon=chevron_down tag=fold_el"));
+    screen.open = false;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "color=muted", "icon=chevron_right tag=fold"));
+    try expect(line_has(&t, "color=faint", "icon=chevron_down"));
+}
+
+// no reference test: git grep a0301b53d -- src/ has no element Rule; the plan view's step bar
+// (src/gui/app_plan.odin:204) and line (src/gui/app_plan.odin:236) are rects in THEME.border.
+test "kit: Rule fills its line in the border color, one pixel thin and none in cells" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: FoldScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    const width = try width_of(ctx, "fold_col");
+    var buffer: [64]u8 = undefined;
+    const across = try std.mem.print(&buffer, "{d}x1 color=border", .{width});
+    try expect(line_has(&t, "rectangle ", across));
+    try expect(line_has(&t, "rectangle ", "2x10 color=border"));
+
+    const cells_ctx = try Context.create(gpa, .{});
+    defer cells_ctx.destroy(gpa);
+    var cells: Testing = .init(gpa, CELLS);
+    defer cells.deinit();
+    _ = try cells.settle(cells_ctx, &screen);
+    try expect_equal(@as(f32, 0), Rule.hairline(cells_ctx));
+    try expect_equal(@as(f32, 1), Rule.hairline(ctx));
 }

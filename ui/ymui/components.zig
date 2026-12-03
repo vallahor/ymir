@@ -308,6 +308,8 @@ pub const IconTile = @import("kit/icon_tile.zig");
 pub const IconAction = @import("kit/icon_action.zig");
 pub const TextLink = @import("kit/text_link.zig");
 pub const FoldSummary = @import("kit/fold_summary.zig");
+pub const Chevron = @import("kit/chevron.zig");
+pub const Rule = @import("kit/rule.zig");
 
 /// Text input wrapping `ui/ymui/text_input.zig`.
 pub const Input = struct {

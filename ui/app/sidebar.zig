@@ -2478,7 +2478,7 @@ fn draw_session(
         base_room - detail_width - gap >= min_title;
     var room = if (show_detail) base_room - detail_width - gap else base_room;
     var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
-    const arrow: Icon = if (is_workers_collapsed(app, index)) .chevron_right else .chevron_down;
+    const arrow = kit.Chevron.icon_of(!is_workers_collapsed(app, index));
     const fold_text = if (count > 0)
         std.mem.print(&fold_buf, "{s} {d}", .{ arrow.glyph(), count }) catch unreachable
     else

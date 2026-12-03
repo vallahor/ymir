@@ -30,6 +30,8 @@ const IconTile = components.IconTile;
 const IconAction = components.IconAction;
 const TextLink = components.TextLink;
 const FoldSummary = components.FoldSummary;
+const Chevron = components.Chevron;
+const Rule = components.Rule;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -194,7 +196,15 @@ fn section_kit(window: *Window) Element {
             .child(Label.small("FoldSummary:").text_color(.muted))
             .child(FoldSummary.new(.warning, 3))
             .child(Gap.w(16))
-            .child(TextLink.new(elements.text("Show 4 more")).tag("comp_kit_link")),
+            .child(TextLink.new(elements.text("Show 4 more")).tag("comp_kit_link"))
+            .child(Gap.w(16))
+            .child(Label.small("Chevron open, shut:").text_color(.muted))
+            .child(Chevron.new(true).text_color(.muted))
+            .child(Chevron.new(false).text_color(.muted))
+            .child(Gap.w(16))
+            .child(Label.small("Rule:").text_color(.muted))
+            .child(div().w(.{ .fixed = 40 }).h(.{ .fixed = 16 }).items_center()
+            .child(Rule.h(1))),
     );
 }
 
