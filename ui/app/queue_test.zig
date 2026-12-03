@@ -405,7 +405,7 @@ test "queue controls: a queued image draws its thumbnail under the bubble" {
     }
 }
 
-// reference: app_queue.odin:484-497 (queue_bubble_text: attached images without IMG_MARK draw
+// reference: src/gui/app_queue.odin:484-497 (queue_bubble_text: attached images without IMG_MARK draw
 // image_chips above the bubble with a 6*S gap; empty text returns h without a bubble) and
 // src/gui/app_layout.odin:1138-1152 (image_chips: right-to-left, 6*S apart, stops at left)
 test "queue controls: a queued prompt with images shows chips above its bubble" {
@@ -453,7 +453,7 @@ test "queue controls: a queued prompt with images shows chips above its bubble" 
     }
 }
 
-// reference: app_queue.odin:488-497 (images-only queued prompt draws chips and skips the bubble)
+// reference: src/gui/app_queue.odin:488-497 (images-only queued prompt draws chips and skips the bubble)
 test "queue controls: a queued prompt with images only draws chips and no bubble" {
     for ([_]f32{ 1, 2 }) |density| {
         var s: Screen = undefined;
@@ -492,7 +492,7 @@ test "queue controls: a queued prompt with images only draws chips and no bubble
     }
 }
 
-// reference: app_queue.odin:488 (IMG_MARK suppresses above-bubble chips) and
+// reference: src/gui/app_queue.odin:488 (IMG_MARK suppresses above-bubble chips) and
 // src/gui/app_layout.odin:1141-1144 (width cap drops earlier chips from the left; count capped)
 test "queue controls: queued image chips cap count and width, and skip inline markers" {
     // Inline "[Image #1]" suppresses chips above the bubble.
