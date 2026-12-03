@@ -250,6 +250,11 @@ pub const Element = enum(u32) {
     pub fn border_1(e: Element) Element {
         return e.border(.thin);
     }
+    /// The sides that draw the border and keep room for it (gpui's `border_l_1` and the like).
+    pub fn border_sides(e: Element, sides: element.Sides) Element {
+        if (extra_of(e)) |x| x.border_sides = sides;
+        return e;
+    }
     pub fn border_color(e: Element, token: ColorToken) Element {
         if (node_of(e)) |n| n.border_color = token;
         return e;
@@ -787,6 +792,7 @@ const Extra = struct {
     close: ListenerIndex = .none,
     cache_key: u64 = 0,
     fill_override: ?command.Rgba = null,
+    border_sides: element.Sides = .all,
     /// The states from `Element.hit`.
     pre_states: style_file.States = .{},
 };
@@ -1136,6 +1142,17 @@ pub const Window = struct {
         const node = &window.nodes.items[@backingInt(e)];
         const x = read_extra(window, node);
         return .{ .click = node.click, .hover = x.hover_listener, .key = x.key };
+    }
+
+    /// The box of a div-like `e` from its layout and paint methods (size, insets, gap, fill,
+    /// border, clip), for a component that opens its own box.
+    pub fn box_options_of(window: *Window, e: Element) element.BoxOptions {
+        const node = &window.nodes.items[@backingInt(e)];
+        const x = read_extra(window, node);
+        var options = box_options(window.context(), window, node, x, .row);
+        options.fill_override = x.fill_override;
+        options.snap_fill_origin = node.flags.snap_fill_origin;
+        return options;
     }
 
     /// Lowers the tree of `e` into the open element and returns the id of its root.
@@ -1805,6 +1822,11 @@ fn open_div(
     return .{ .id = id, .inherit = inherit, .closes = closes + 1 };
 }
 
+/// The border of one side: none where the side draws no border.
+fn side(drawn: bool, border: BorderKind) BorderKind {
+    return if (drawn) border else .none;
+}
+
 /// The paint of a div after its style and its state tokens.
 const Look = struct {
     states: style_file.States = .{},
@@ -1842,13 +1864,19 @@ fn div_declaration(
         align_x = .center;
         align_y = .center;
     } else {
+        const sides = extra.border_sides;
         padding = .{
-            element.box_padding(frame_metrics, node.padding.left, look.border),
-            element.box_padding(frame_metrics, node.padding.right, look.border),
-            element.box_padding(frame_metrics, node.padding.top, look.border),
-            element.box_padding(frame_metrics, node.padding.bottom, look.border),
+            element.box_padding(frame_metrics, node.padding.left, side(sides.left, look.border)),
+            element.box_padding(frame_metrics, node.padding.right, side(sides.right, look.border)),
+            element.box_padding(frame_metrics, node.padding.top, side(sides.top, look.border)),
+            element.box_padding(
+                frame_metrics,
+                node.padding.bottom,
+                side(sides.bottom, look.border),
+            ),
         };
     }
+    const sides = extra.border_sides;
     const border_width = frame_metrics.border(look.border);
     var radius = frame_metrics.radius(look.radius);
     // On a small button the two pill corners meet at the center of its short side.
@@ -1897,10 +1925,10 @@ fn div_declaration(
         .border = .{
             .color = if (look.border == .none) .{} else ctx.rgba_of(look.border_color),
             .width = .{
-                .left = border_width,
-                .right = border_width,
-                .top = border_width,
-                .bottom = border_width,
+                .left = if (sides.left) border_width else 0,
+                .right = if (sides.right) border_width else 0,
+                .top = if (sides.top) border_width else 0,
+                .bottom = if (sides.bottom) border_width else 0,
             },
         },
     };
@@ -1934,6 +1962,7 @@ fn box_options(
         .fill = node.bg,
         .border = node.border,
         .border_color = node.border_color,
+        .border_sides = x.border_sides,
         .radius = node.radius,
         .align_x = if (node.direction == .row) node.justify else node.items,
         .align_y = if (node.direction == .row) node.items else node.justify,
