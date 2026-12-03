@@ -1457,6 +1457,16 @@ pub const Tree = struct {
         return outer.begin(ctx, root);
     }
 
+    /// `begin`, then frees the builders: begin/end code and a `mount` with listeners run in the
+    /// box until `end` (a mount inside an open tree queues no listener call).
+    pub fn begin_free(tree: *Tree, ctx: *Context, root: Element) Error!Tree {
+        defer if (tree.outer) {
+            tree.close();
+            tree.outer = false;
+        };
+        return tree.begin(ctx, root);
+    }
+
     pub fn end(tree: Tree, ctx: *Context) void {
         assert(!tree.outer);
         for (0..tree.closes) |_| ctx.close();

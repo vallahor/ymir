@@ -37,6 +37,7 @@ const Rule = components.Rule;
 const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
 const SideRow = components.SideRow;
+const TextLine = components.TextLine;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -241,7 +242,8 @@ fn section_kit(window: *Window) Element {
             .height = 30,
             .selected = true,
         }).tag("comp_side_selected").child(SideRow.icon(.circle, 16, .focus))
-            .child(SideRow.label("Open", .medium, .strong)).child(SideRow.meta("now", .faint)))),
+            .child(SideRow.label("Open", .medium, .strong)).child(SideRow.meta("now", .faint))))
+            .child(TextLine.new(Label.small("TextLine: a centered line").text_color(.muted), 24)),
     );
 }
 
