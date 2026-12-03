@@ -225,7 +225,7 @@ fn section_kit(window: *Window) Element {
             .child(Gap.w(16))
             .child(Label.small("Rule:").text_color(.muted))
             .child(div().w(.{ .fixed = 40 }).h(.{ .fixed = 16 }).items_center()
-            .child(Rule.h(1)))
+                .child(Rule.h(1)))
             .child(Gap.w(16))
             .child(div().w(.{ .fixed = 120 }).child(SideRow.header(head_id, .{ .id = head_id }, .{
                 .height = 30,
@@ -239,10 +239,10 @@ fn section_kit(window: *Window) Element {
                 .child(SideRow.label("Session", .medium, .strong))
                 .child(SideRow.meta("3m", .faint))))
             .child(div().w(.{ .fixed = 140 }).child(SideRow.new(picked_id, .{ .id = picked_id }, .{
-            .height = 30,
-            .selected = true,
-        }).tag("comp_side_selected").child(SideRow.icon(.circle, 16, .focus))
-            .child(SideRow.label("Open", .medium, .strong)).child(SideRow.meta("now", .faint))))
+                .height = 30,
+                .selected = true,
+            }).tag("comp_side_selected").child(SideRow.icon(.circle, 16, .focus))
+                .child(SideRow.label("Open", .medium, .strong)).child(SideRow.meta("now", .faint))))
             .child(TextLine.new(Label.small("TextLine: a centered line").text_color(.muted), 24)),
     );
 }

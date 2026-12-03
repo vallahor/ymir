@@ -1982,10 +1982,10 @@ test "workers cleanup: a kick does not read the disk again before the next sampl
     );
 }
 
+// Lesson 159: the cache keyed by the index, HEAD and merge state is better behavior, and it
+// stays. Review note N1: only a clean status serves, so deleted files free the tree at once.
 // no reference test: git grep -n -E "status --ignored" a0301b53d -- src finds
-// src/worker_host/cleanup_artifacts.odin:51, read again at each check; lesson 159: the cache
-// keyed by the index, HEAD and merge state is better behavior, and it stays. Review note N1:
-// only a clean status serves, so a tree whose files the user deleted is free at the next check.
+// src/worker_host/cleanup_artifacts.odin:51, read again at each check.
 test "workers cleanup: a clean status serves while index, HEAD and merge stay; a dirty one not" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2039,8 +2039,8 @@ test "workers cleanup: a clean status serves while index, HEAD and merge stay; a
     try testing.expect(std.mem.find(u8, s.actor.get(index).cleanup_why, held) != null);
 }
 
-// reference: src/worker_host/cleanup.odin:566 (the text) at a0301b53d; no reference test:
-// git grep -n "source changed before removal" a0301b53d -- 'src/**/*test*' (none).
+// no reference test: git grep -n "source changed before removal" a0301b53d -- 'src/**/*test*'
+// finds none. The text comes from src/worker_host/cleanup.odin:566 at a0301b53d.
 test "workers cleanup: files that come before the removal hold the tree and are named" {
     const gpa = testing.allocator;
     const io = testing.io;
