@@ -192,6 +192,8 @@ pub const Action = union(enum) {
     /// "Restore layout": the cards come back.
     restore,
     add_selection,
+    /// The selected lines and the comment as a prompt now.
+    send_selection,
     open_file: FileIndex,
     focus_terminal,
     close_terminal: TerminalTabs.Id,
@@ -2293,7 +2295,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
     // switch from the file tab the next frame draws its rows.
     if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
     const body = &view.body;
-    const add_selection = try body.draw_selection(ctx, list, g);
+    try body.draw_selection(ctx, list, g);
     body.input(ctx, list, &view.rows, g);
     body.count = 0;
     // Work backwards in section-sized steps to find the last top row that fills the list.
@@ -2363,6 +2365,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
             const row: u32 = @intCast(row_index);
             try body.draw_line(&view.rows, ctx, g, index, row, y, view.find.marks(row));
             y += g.pitch;
+            y += try body.draw_comment_box(ctx, row);
         }
     }
     try body.draw_hover_plus(ctx, list, g);
@@ -2371,7 +2374,11 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         try view.find.bar(ctx, &view.rows, area);
     } else if (view.find.shown) ctx.refresh(@src());
     if (open_file) |file| return .{ .open_file = file };
-    return if (add_selection) .add_selection else .none;
+    return switch (body.pick) {
+        .none => .none,
+        .add => .add_selection,
+        .send => .send_selection,
+    };
 }
 
 /// A file's row: the arrow, the file icon, the path, the copy and open buttons, the totals. A

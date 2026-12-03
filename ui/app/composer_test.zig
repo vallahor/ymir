@@ -131,6 +131,213 @@ test "diff selection: the prompt's diff chip draws its file icon in the pad, not
     try testing.expect(std.mem.find(u8, recorded, mention.TOK_PAD ++ "entry.zig") == null);
 }
 
+const BOX_SOURCE = "@@ -1,6 +1,6 @@\n one\n two\n-\told\n+\tnew\n three\n four\n five\n";
+/// The first selected row of the comment box tests.
+const BOX_FIRST: u32 = 2;
+
+fn tag_box(screen: *Screen, tag: []const u8) !ymui.metrics.Rect {
+    const id = screen.ctx.find_tag(tag) orelse return error.MissingTag;
+    return screen.ctx.box_of(id) orelse error.MissingTag;
+}
+
+fn line_box(screen: *Screen, row: u32) !ymui.metrics.Rect {
+    var buffer: [24]u8 = undefined;
+    const tag = std.mem.print(&buffer, "diff_line_{d}", .{row}) catch unreachable;
+    return tag_box(screen, tag);
+}
+
+/// Loads the box patch, selects `lines` rows from BOX_FIRST in the number column and clicks
+/// the toolbar button `opener`.
+fn open_box(screen: *Screen, scale: f32, lines: u32, opener: []const u8) !void {
+    try screen.init(.pixels(.{ .width = 1600 * scale, .height = 800 * scale }, scale));
+    errdefer screen.deinit();
+    try screen.app.diff.load(&.{.{ .path = "src/entry.zig", .patch = BOX_SOURCE }}, "feat", "main");
+    try screen.settle();
+    const first = try line_box(screen, BOX_FIRST);
+    try screen.t.click(.{ .x = first.x + 5 * scale, .y = first.center().y });
+    try screen.settle();
+    const selection = &(screen.app.diff.body.selection orelse return error.NoSelection);
+    selection.end.row = BOX_FIRST + lines - 1;
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, opener);
+    try screen.settle();
+}
+
+fn right(r: ymui.metrics.Rect) f32 {
+    return r.x + r.width;
+}
+
+fn bottom(r: ymui.metrics.Rect) f32 {
+    return r.y + r.height;
+}
+
+fn expect_near(expected: f32, actual: f32) !void {
+    try testing.expectApproxEqAbs(expected, actual, 0.01);
+}
+
+// reference: src/gui/app_diff_sel.odin:63 (SEL_BOX_H 128 with its margins) and :251-256 (the
+// card inset 8 and 6, its inner inset 8, the 26 px foot and the 6 px gap) and :280-288 (the
+// buttons right to left from the foot's right edge, 6 px apart)
+test "diff selection: the comment box spans the pane under the lines with its buttons inside" {
+    for ([_]f32{ 1, 2 }) |s| {
+        for ([_]u32{ 1, 3 }) |lines| {
+            var screen: Screen = .{};
+            try open_box(&screen, s, lines, "diff_selection_add");
+            defer screen.deinit();
+            const last = BOX_FIRST + lines - 1;
+            const line = try line_box(&screen, last);
+            const next = try line_box(&screen, last + 1);
+            const box = try tag_box(&screen, "diff_comment_box");
+            const card = try tag_box(&screen, "diff_comment_card");
+            const input = try tag_box(&screen, "diff_comment");
+            const foot = try tag_box(&screen, "diff_comment_foot");
+            const cancel = try tag_box(&screen, "diff_comment_cancel");
+            const send = try tag_box(&screen, "diff_comment_send");
+            const add = try tag_box(&screen, "diff_comment_add");
+            // The box is 128 px under the last selected line, as wide as the line.
+            try expect_near(128 * s, box.height);
+            try expect_near(bottom(line), box.y);
+            try expect_near(line.x, box.x);
+            try expect_near(line.width, box.width);
+            try testing.expect(next.y >= bottom(box) - 0.01);
+            // The card: 8 px from the sides, 6 px from the top and the bottom.
+            try expect_near(box.x + 8 * s, card.x);
+            try expect_near(right(box) - 8 * s, right(card));
+            try expect_near(box.y + 6 * s, card.y);
+            try expect_near(bottom(box) - 6 * s, bottom(card));
+            // The field, 6 px, then the foot, all 8 px inside the card.
+            try expect_near(card.y + 8 * s, input.y);
+            try expect_near(card.x + 8 * s, input.x);
+            try expect_near(right(card) - 8 * s, right(input));
+            try expect_near(bottom(input) + 6 * s, foot.y);
+            try expect_near(bottom(card) - 8 * s, bottom(foot));
+            // Cancel, Prompt, Add to prompt: inside the foot, 6 px apart, the last at its edge.
+            for ([_]ymui.metrics.Rect{ cancel, send, add }) |button| {
+                try testing.expect(button.x >= foot.x - 0.01);
+                try testing.expect(right(button) <= right(foot) + 0.01);
+                try testing.expect(button.y >= foot.y - 0.01);
+                try testing.expect(bottom(button) <= bottom(foot) + 0.01);
+            }
+            try expect_near(right(cancel) + 6 * s, send.x);
+            try expect_near(right(send) + 6 * s, add.x);
+            try expect_near(right(foot), right(add));
+        }
+    }
+}
+
+// reference: src/gui/app_diff.odin:962-964 (the box draws under the last selected unit and
+// pushes the next units down) and src/gui/app_diff_sel.odin:253 (an opaque surface card)
+test "diff selection: the comment box is opaque and no code draws under it" {
+    for ([_]f32{ 1, 2 }) |s| {
+        var screen: Screen = .{};
+        try open_box(&screen, s, 3, "diff_selection_add");
+        defer screen.deinit();
+        const card = try tag_box(&screen, "diff_comment_card");
+        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        var fill: ?usize = null;
+        for (frame.commands, 0..) |command, index| switch (command.kind) {
+            .rectangle => |rectangle| {
+                const same = @abs(command.box.x - card.x) < 0.5 and
+                    @abs(command.box.y - card.y) < 0.5 and
+                    @abs(command.box.width - card.width) < 0.5 and
+                    @abs(command.box.height - card.height) < 0.5;
+                if (same and rectangle.color.a == 255) fill = index;
+            },
+            else => {},
+        };
+        const fill_index = fill orelse return error.NoOpaqueFill;
+        for (frame.commands, 0..) |command, index| {
+            if (command.kind != .text) continue;
+            const b = command.box;
+            const inside = b.x < right(card) and right(b) > card.x and
+                b.y < bottom(card) and bottom(b) > card.y;
+            if (!inside) continue;
+            const text = command.kind.text;
+            const bytes = frame.text[text.text.start..][0..text.text.len];
+            try testing.expect(index > fill_index);
+            for ([_][]const u8{ "three", "four", "five" }) |code_text| {
+                try testing.expect(std.mem.find(u8, bytes, code_text) == null);
+            }
+        }
+    }
+}
+
+// reference: src/gui/app_diff_sel.odin:278-297 (the opener's button is primary at the edge,
+// Prompt needs a comment) and :216-218 (Add to prompt and Prompt open the box)
+test "diff selection: Prompt needs a comment and the opener's button is primary" {
+    {
+        var screen: Screen = .{};
+        try open_box(&screen, 1, 1, "diff_selection_add");
+        defer screen.deinit();
+        const send = try tag_box(&screen, "diff_comment_send");
+        const add = try tag_box(&screen, "diff_comment_add");
+        try testing.expect(send.x < add.x);
+        _ = screen.app.take_intent();
+        try screen.t.click_tag(screen.ctx, "diff_comment_send");
+        try screen.settle();
+        try testing.expect(screen.app.diff.body.comment_open);
+        try testing.expectEqual(.none, screen.app.take_intent());
+        // The press on the off button took the focus: the field takes it back.
+        try screen.t.click_tag(screen.ctx, "diff_comment");
+        try screen.settle();
+        try screen.t.write_text("why");
+        try screen.settle();
+        try testing.expectEqualStrings("why", screen.app.diff.body.comment());
+        try screen.t.click_tag(screen.ctx, "diff_comment_send");
+        try screen.settle();
+        try testing.expect(!screen.app.diff.body.comment_open);
+        try testing.expect(screen.app.diff.body.selection == null);
+        try testing.expectEqual(app_file.Intent{ .submit = .queue }, screen.app.take_intent());
+    }
+    {
+        var screen: Screen = .{};
+        try open_box(&screen, 1, 1, "diff_selection_now");
+        defer screen.deinit();
+        const send = try tag_box(&screen, "diff_comment_send");
+        const add = try tag_box(&screen, "diff_comment_add");
+        const cancel = try tag_box(&screen, "diff_comment_cancel");
+        try testing.expect(cancel.x < add.x);
+        try testing.expect(add.x < send.x);
+        _ = screen.app.take_intent();
+        // Cmd+Enter is the primary button: Prompt, which needs a comment.
+        try screen.t.press_key(.enter, .{ .super = true });
+        try screen.settle();
+        try testing.expect(screen.app.diff.body.comment_open);
+        try testing.expectEqual(.none, screen.app.take_intent());
+        try screen.t.write_text("why");
+        try screen.settle();
+        try screen.t.press_key(.enter, .{ .super = true });
+        try screen.settle();
+        try testing.expect(!screen.app.diff.body.comment_open);
+        try testing.expectEqual(app_file.Intent{ .submit = .queue }, screen.app.take_intent());
+    }
+}
+
+// reference: src/gui/app_diff_sel.odin:180-185 (Esc closes the box, the selection stays) and
+// :290-294 (Cancel goes back to the selection and its toolbar, like Esc)
+test "diff selection: Esc and Cancel close the box back to the selection" {
+    var screen: Screen = .{};
+    try open_box(&screen, 1, 3, "diff_selection_add");
+    defer screen.deinit();
+    try screen.t.write_text("draft");
+    try screen.settle();
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!screen.app.diff.body.comment_open);
+    try testing.expect(screen.app.diff.body.selection != null);
+    try testing.expectEqual(null, screen.ctx.find_tag("diff_comment_box"));
+    _ = try tag_box(&screen, "diff_selection_add");
+    try screen.t.click_tag(screen.ctx, "diff_selection_add");
+    try screen.settle();
+    try testing.expectEqualStrings("", screen.app.diff.body.comment());
+    try screen.t.click_tag(screen.ctx, "diff_comment_cancel");
+    try screen.settle();
+    try testing.expect(!screen.app.diff.body.comment_open);
+    try testing.expect(screen.app.diff.body.selection != null);
+    try testing.expectEqual(null, screen.ctx.find_tag("diff_comment_box"));
+    _ = try tag_box(&screen, "diff_selection_add");
+}
+
 test "file preview: a path click requests the file and draws its received text" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
