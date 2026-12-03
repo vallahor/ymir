@@ -1181,21 +1181,12 @@ pub fn format_unseen_label(
 /// Draws the optional "New since" divider above an item when `index + 1 == new_at`.
 pub fn draw_unseen_divider(ctx: *Context, label: []const u8) Error!f32 {
     const h = ctx.metrics.line;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "unseen_divider",
-        .width = .grow,
-        .height = .{ .fixed = h },
-        .align_y = .center,
-        .gap = .sm,
-    });
-    defer ymui.row_end(ctx);
-    try ymui.spacer(ctx, @src(), .none);
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .small,
-        .color = .accent,
-        .wrap = .none,
-    });
-    try ymui.spacer(ctx, @src(), .none);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).tag("unseen_divider").w(.grow).h(.{ .fixed = h })
+        .items_center().gap(.sm).child(div().size_full())
+        .child(kit.Label.small(label).text_color(.accent).whitespace_nowrap())
+        .child(div().size_full()));
     return h;
 }
 
