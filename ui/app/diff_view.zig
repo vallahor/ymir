@@ -2127,35 +2127,30 @@ fn draw_worker_source_context(
     const free = pane_width - 2 * ctx.metrics.gap(.toolbar_pad) -
         (details - 1) * ctx.metrics.gap(.md);
     const share = @max(free / details, 0);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "worker_source_context",
-        .width = .grow,
-        .height = .{ .fixed = sizes.toolbar },
-        .padding_x = .toolbar_pad,
-        .gap = .md,
-        .align_y = .center,
-        .border = .thin,
-        .border_sides = .{ .left = false, .right = false, .top = false },
-        .clip_x = true,
-    });
-    try draw_worker_source_detail(
-        ctx,
-        @src(),
-        "worker_source_help",
-        label,
-        false,
-        help,
-        share,
-    );
-    if (wt.len > 0) {
-        try draw_worker_source_detail(ctx, @src(), "worker_path", wt, true, wt, share);
-    }
-    if (base_ref.len > 0) {
-        var cmp_buf: [BRANCH_BYTES_MAX + 24]u8 = undefined;
-        const cmp = std.mem.print(&cmp_buf, "merge-base({s}, HEAD)", .{base_ref}) catch base_ref;
-        try draw_worker_source_detail(ctx, @src(), "worker_comparison", cmp, false, cmp, share);
-    }
-    ymui.row_end(ctx);
+    var clip_buf: [300]u8 = undefined;
+    var cmp_buf: [BRANCH_BYTES_MAX + 24]u8 = undefined;
+    const cmp = std.mem.print(&cmp_buf, "merge-base({s}, HEAD)", .{base_ref}) catch base_ref;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, toolbar_row(sizes).at(@src()).tag("worker_source_context").gap(.md)
+        .border(.thin).border_sides(.{ .left = false, .right = false, .top = false })
+        .child(worker_source_detail("worker_source_help", label, help, share))
+        .child(if (wt.len > 0) worker_source_detail(
+            "worker_path",
+            clip_tail_utf8(ctx, wt, share, &clip_buf),
+            wt,
+            share,
+        ) else .none)
+        .child(if (base_ref.len > 0)
+        worker_source_detail("worker_comparison", cmp, cmp, share)
+    else
+        .none));
+}
+
+/// A row of the toolbar's height: side insets, items on its center line, clipped at its edge.
+fn toolbar_row(sizes: Sizes) Element {
+    return div().w(.grow).h(.{ .fixed = sizes.toolbar }).px(.toolbar_pad).gap(.sm)
+        .items_center().overflow_x_hidden();
 }
 
 /// Tail-clips `text` at a UTF-8 boundary with binary search so `"…tail"` fits in `budget`.
@@ -2189,29 +2184,11 @@ pub fn clip_tail_utf8(
     return buffer[0 .. ellipsis.len + fit];
 }
 
-fn draw_worker_source_detail(
-    ctx: *Context,
-    src: SourceLocation,
-    tag: []const u8,
-    text: []const u8,
-    tail: bool,
-    tip: []const u8,
-    width: f32,
-) Error!void {
-    const id = try ymui.box_begin(ctx, src, .{
-        .tag = tag,
-        .width = .{ .fixed = width },
-        .clip_x = true,
-    });
-    var clip_buf: [300]u8 = undefined;
-    const shown = if (tail) clip_tail_utf8(ctx, text, width, &clip_buf) else text;
-    _ = try ymui.label(ctx, src, shown, .{
-        .role = .small,
-        .color = .muted,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
-    try ymui.Tooltip.new(id).text(if (tip.len > 0) tip else text).side(.below).show(ctx);
+/// One detail of the worker source row: `shown` clipped in a box `width` wide, `tip` below it.
+fn worker_source_detail(tag: []const u8, shown: []const u8, tip: []const u8, width: f32) Element {
+    return div().tag(tag).w(.{ .fixed = width }).overflow_x_hidden()
+        .tooltip(if (tip.len > 0) tip else shown)
+        .child(elements.text(shown).text_role(.small).text_color(.muted).whitespace_nowrap());
 }
 
 /// `head → base`: the head branch (dim, cut at `head_max`), an arrow ("vs" in a narrow pane)
