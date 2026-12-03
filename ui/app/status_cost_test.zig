@@ -166,8 +166,9 @@ test "status format: the GUI row draws an edited prefix and its live cost" {
 
 // reference: src/gui/app_ctxmeter.odin:37-44 (pen_ring: a 13 px ring, its text 5 px after it,
 // dim under 70 %, warn under 90 %, danger above) and src/gui/app_statusrow.odin:178-179 (the
-// {ctx} field). The text is the percent only (user request #8394); the counts go to the popover.
-test "status ctx: the GUI row draws the ring and the percent only" {
+// {ctx} field) and src/gui/app_ctxmeter.odin:30-34 (ctx_text: "42% · 84k/200k"). The user asked
+// for the counts again on 2026-12-03 ("the context data is missing").
+test "status ctx: the GUI row draws the ring, the percent and the counts" {
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
@@ -176,19 +177,18 @@ test "status ctx: the GUI row draws the ring and the percent only" {
         var screen: FormatScreen = .{ .format = format };
         screen.status.set_stats(.{ .context_window = 100, .context_tokens = 42 });
         const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
-        const percent = try label_box(&frame, "42%");
-        try testing.expectError(error.MissingLabel, label_box(&frame, "◔ 42% · 42/100"));
+        const percent = try label_box(&frame, "42% · 42/100");
         const ring_id = ctx.find_tag("status_ctx_ring") orelse return error.MissingRegion;
         const ring = ctx.box_of(ring_id) orelse return error.MissingBox;
         try testing.expectEqual(13, ring.width);
         try testing.expectEqual(ring.x + 13 + 5, percent.x);
-        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=muted \"42%\"") != null);
+        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=muted \"42% · 42/100\"") != null);
         screen.status.set_stats(.{ .context_window = 100, .context_tokens = 80 });
         _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
-        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=warning \"80%\"") != null);
+        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=warning \"80% · 80/100\"") != null);
         screen.status.set_stats(.{ .context_window = 100, .context_tokens = 95 });
         _ = try ymui.renderer.run_frame(ctx, &renderer, &screen);
-        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=danger \"95%\"") != null);
+        try testing.expect(std.mem.find(u8, renderer.recorded(), "color=danger \"95% · 95/100\"") != null);
     }
 }
 
@@ -198,6 +198,21 @@ test "status ctx: the GUI row draws the ring and the percent only" {
 // src/i18n/i18n.odin:1251-1257
 // no reference test: git grep -i 'popover' a0301b53d -- 'src/gui/*_test.odin'
 // finds no ctx popover test.
+// reference: src/gui/app_ctxmeter.odin:30-34 (ctx_text with the window's counts).
+test "status ctx: the session row shows the used and window counts" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    var screen: FormatScreen = .{ .format = "" };
+    screen.status.set_stats(.{ .context_window = 200_000, .context_tokens = 84_000 });
+    const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    _ = try label_box(&frame, "42% · 84k/200k");
+    screen.status.set_stats(.{ .context_window = 200_000 });
+    const unknown = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    _ = try label_box(&unknown, "–/200k");
+}
+
 test "status ctx: a click on the ring opens the popover with the counts and Compact" {
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -290,7 +305,7 @@ test "status format: the live fields use the configured order" {
     const usage = try label_box(&frame, "9%");
     const cost = try label_box(&frame, "$1.25");
     const totals = try label_box(&frame, "↑32 ↓16");
-    const context = try label_box(&frame, "42%");
+    const context = try label_box(&frame, "42% · 42/100");
     const more_id = ctx.find_tag("status_more") orelse return error.MissingRegion;
     const more = ctx.box_of(more_id) orelse return error.MissingBox;
     try testing.expect(usage.x + usage.width < cost.x);

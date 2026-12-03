@@ -987,15 +987,18 @@ pub const Status = struct {
         };
     }
 
-    /// The text after the ring: the percent, or "–/200k" while the agent has no count.
+    /// The text after the ring: "42% · 84k/200k", or "–/200k" while the agent has no count.
     fn ring_text(status: *const Status, buffer: *[PART_BYTES_MAX]u8) []const u8 {
+        const fmt_tokens = @import("worker_activity.zig").fmt_tokens;
+        var window_buffer: [@import("worker_activity.zig").TOKEN_BYTES_MAX]u8 = undefined;
+        const window = fmt_tokens(status.context_window, &window_buffer);
         if (status.context_percent()) |percent| {
-            return std.mem.print(buffer, "{d}%", .{percent}) catch unreachable;
+            var used_buffer: [@import("worker_activity.zig").TOKEN_BYTES_MAX]u8 = undefined;
+            const used = fmt_tokens(status.context_tokens.?, &used_buffer);
+            return std.mem.print(buffer, "{d}% · {s}/{s}", .{ percent, used, window }) catch
+                unreachable;
         }
-        var w: std.Io.Writer = .fixed(buffer);
-        w.writeAll("–/") catch unreachable;
-        write_count(&w, status.context_window) catch unreachable;
-        return w.buffered();
+        return std.mem.print(buffer, "–/{s}", .{window}) catch unreachable;
     }
 
     fn ring_part_width(status: *const Status, ctx: *Context) f32 {
