@@ -1709,12 +1709,9 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     const pad: f32 = @floatFromInt(ctx.metrics.space(padding));
     // A side card in cells has its line at its right.
     const border: f32 = if (cells) @floatFromInt(ctx.metrics.border(.thin)) else 0;
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "sidebar",
-        .width = if (cells) .grow else .{ .fixed = frame.width },
-        .height = .grow,
-        .padding_x = padding,
-    });
+    const width: ymui.element.Sizing = if (cells) .grow else .{ .fixed = frame.width };
+    const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("sidebar")
+        .flex_col().w(width).h(.grow).px(padding));
     // The search row starts as far below the card's top as the list's rows are from its sides.
     const top: f32 = if (cells) 0 else pad + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
     try kit.Gap.put_h(ctx, @src(), top);
@@ -1731,7 +1728,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     }
     try ymui.spacer(ctx, @src(), .none);
     try draw_foot(app, ctx, sizes);
-    ymui.column_end(ctx);
+    column.end(ctx);
 }
 
 /// Draw the deferred hovered Worker or Oracle card above all columns
