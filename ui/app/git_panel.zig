@@ -1469,8 +1469,8 @@ pub const Panel = struct {
     }
 
     fn draw_branches_tab(panel: *Panel, ctx: *Context) Error!void {
-        const branches_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_branches_tab").w(.grow).p(.sm).gap(.sm));
+        const branches_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_branches_tab"));
         defer branches_tab.end(ctx);
 
         // New branch input + Create
