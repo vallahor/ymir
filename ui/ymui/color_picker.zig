@@ -4,7 +4,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
-const sliders = @import("slider.zig");
+const Slider = @import("slider.zig");
 const id_file = @import("id.zig");
 const command = @import("command.zig");
 const metrics = @import("metrics.zig");
@@ -405,13 +405,8 @@ fn channel_row(ctx: *Context, channel: Channel, value: *f32, prefix: []const u8)
     const tag = if (prefix.len == 0) "" else std.mem.print(&tags, "{s}.{s}", .{
         prefix, @tagName(channel),
     }) catch "";
-    const changed = try sliders.slider(ctx, @src(), value, .{
-        .tag = tag,
-        .accessible_label = name,
-        .max = channel.maximum(),
-        .step = 1,
-        .width = .grow,
-    });
+    const changed = try Slider.new(.none).value(value).max(channel.maximum()).step(1)
+        .width(.grow).tag(tag).label(name).show(ctx, @src());
     var digits: [3]u8 = undefined; // A channel is at most 360.
     const display = std.mem.print(&digits, "{d}", .{@as(u16, @intFromFloat(value.*))}) catch
         unreachable;

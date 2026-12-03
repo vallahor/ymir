@@ -396,37 +396,29 @@ fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {
 
 /// Sliders, range sliders and number inputs.
 fn values(kit: *GalleryKit, ctx: *Context) Error!void {
-    const slider_file = @import("slider.zig");
+    const Slider = @import("slider.zig");
     const number_file = @import("number_input.zig");
     _ = try element.label(ctx, @src(), "Sliders and number inputs", .{ .color = .muted });
     const row: element.BoxOptions = .{ .align_y = .center, .gap = .md };
     var bytes: [32]u8 = undefined;
 
     _ = try component.row_begin(ctx, @src(), row);
-    _ = try slider_file.slider(ctx, @src(), &kit.values_level, .{
-        .tag = "values_slider",
-        .accessible_label = "Level",
-    });
+    _ = try Slider.new(.none).value(&kit.values_level).tag("values_slider").label("Level")
+        .show(ctx, @src());
     const level = std.mem.print(&bytes, "{d:.2}", .{kit.values_level}) catch unreachable;
     _ = try element.label(ctx, @src(), level, .{ .tag = "values_slider_label", .wrap = .none });
     component.row_end(ctx);
 
     _ = try component.row_begin(ctx, @src(), row);
-    _ = try slider_file.slider_int(ctx, @src(), &kit.values_steps, .{
-        .tag = "values_slider_int",
-        .accessible_label = "Steps",
-        .min = 0,
-        .max = 10,
-    });
+    _ = try Slider.new(.none).value_int(&kit.values_steps).max(10).tag("values_slider_int")
+        .label("Steps").show(ctx, @src());
     const steps = std.mem.print(&bytes, "{d}", .{kit.values_steps}) catch unreachable;
     _ = try element.label(ctx, @src(), steps, .{ .wrap = .none });
     component.row_end(ctx);
 
     _ = try component.row_begin(ctx, @src(), row);
-    _ = try slider_file.range_slider(ctx, @src(), &kit.values_low, &kit.values_high, .{
-        .tag = "values_range",
-        .accessible_label = "Range",
-    });
+    _ = try Slider.new(.none).values(&kit.values_low, &kit.values_high).tag("values_range")
+        .label("Range").show(ctx, @src());
     const range = std.mem.print(&bytes, "{d:.2} to {d:.2}", .{
         kit.values_low,
         kit.values_high,
@@ -434,11 +426,8 @@ fn values(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.label(ctx, @src(), range, .{ .wrap = .none });
     component.row_end(ctx);
 
-    _ = try slider_file.slider(ctx, @src(), &kit.values_frozen, .{
-        .tag = "values_slider_disabled",
-        .accessible_label = "Disabled",
-        .disabled = true,
-    });
+    _ = try Slider.new(.none).value(&kit.values_frozen).tag("values_slider_disabled")
+        .label("Disabled").disabled(true).show(ctx, @src());
 
     _ = try component.row_begin(ctx, @src(), row);
     _ = try number_file.number_input(ctx, @src(), &kit.values_count, .{
@@ -464,15 +453,9 @@ fn values(kit: *GalleryKit, ctx: *Context) Error!void {
 fn values_gain_slider(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try component.row_begin(ctx, @src(), .{ .align_y = .center, .gap = .md });
     defer component.row_end(ctx);
-    _ = try @import("slider.zig").slider(ctx, @src(), &kit.values_gain, .{
-        .tag = "values_gain",
-        .accessible_label = "Logarithmic gain",
-        .orientation = .vertical,
-        .scale = .logarithmic,
-        .min = 1,
-        .max = 100,
-        .height = .{ .fixed = 5 * ctx.metrics.line },
-    });
+    _ = try @import("slider.zig").new(.none).value(&kit.values_gain).tag("values_gain")
+        .label("Logarithmic gain").vertical().logarithmic().min(1).max(100)
+        .height(.{ .fixed = 5 * ctx.metrics.line }).show(ctx, @src());
     var bytes: [48]u8 = undefined;
     const label = std.mem.print(&bytes, "Logarithmic gain: {d:.1}", .{kit.values_gain});
     _ = try element.label(ctx, @src(), label catch unreachable, .{});
