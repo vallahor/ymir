@@ -754,7 +754,8 @@ pub fn run(
         role,
         chain,
     );
-    // A worker has nobody to ask: its asks are refusals.
+    // A worker's asks go up its chain to its parent (the asker below); the main session's
+    // asks show the card to its user.
     var gate: PolicyGate = .init(
         gpa,
         io,
