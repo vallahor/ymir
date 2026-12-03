@@ -102,6 +102,7 @@ fn record_box(recorded: []const u8, head: []const u8, part: []const u8) ?Rect {
 }
 
 const progress = @import("progress.zig");
+const Spinner = @import("kit/spinner.zig");
 const Tone = @import("badge.zig").Tone;
 
 const Bar = struct {
@@ -206,11 +207,11 @@ test "ymui progress: reduce motion keeps the band still at the center" {
 const Spinners = struct {
     size: metrics.ControlSize = .default,
     icon: command.Icon = .loader_circle,
-    period_ms: u32 = progress.spin_period_ms,
+    period_ms: u32 = Spinner.PERIOD_MS,
 
     pub fn run(screen: Spinners, ctx: *Context) Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .padding = .sm });
-        try progress.spinner(ctx, @src(), .{
+        try Spinner.draw(ctx, @src(), .{
             .tag = "spinner",
             .size = screen.size,
             .icon = screen.icon,
@@ -223,7 +224,7 @@ const Spinners = struct {
 test "ymui progress: the spinner turns a quarter at a time and asks for its next step" {
     var probe: Probe(Spinners) = try .init(cells, .{});
     defer probe.deinit();
-    const glyphs = progress.spin_glyphs;
+    const glyphs = Spinner.GLYPHS;
     const times = [_]u64{ 125, 375, 625, 875, 1125 };
     for (times, [_]usize{ 0, 1, 2, 3, 0 }) |clock_ms, index| {
         const frame = try probe.frame_at(clock_ms, .{});
@@ -238,7 +239,7 @@ test "ymui progress: reduce motion keeps the spinner still" {
     defer probe.deinit();
     for ([_]u64{ 0, 260, 510 }) |clock_ms| {
         const frame = try probe.frame_at(clock_ms, .{});
-        try std.testing.expect(probe.shown(progress.spin_glyphs[0]) != null);
+        try std.testing.expect(probe.shown(Spinner.GLYPHS[0]) != null);
         try std.testing.expectEqual(null, frame.wake_at_ms);
     }
 }
@@ -252,7 +253,7 @@ test "ymui progress: the spinner is a square of the control height in pixels, a 
         _ = try probe.frame_at(0, .{ .size = size });
         const box = try probe.box_of("spinner");
         try std.testing.expectEqual(Rect{ .x = 4, .y = 4, .width = side, .height = side }, box);
-        try std.testing.expectEqual(box.center(), probe.shown(progress.spin_glyphs[0]).?.center());
+        try std.testing.expectEqual(box.center(), probe.shown(Spinner.GLYPHS[0]).?.center());
     }
     var probe: Probe(Spinners) = try .init(cells, .{});
     defer probe.deinit();

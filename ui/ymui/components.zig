@@ -32,6 +32,7 @@ const Element = elements.Element;
 pub const Button = @import("kit/button.zig");
 pub const DiffStat = @import("kit/diff_stat.zig");
 pub const IconButton = @import("kit/icon_button.zig");
+pub const Spinner = @import("kit/spinner.zig");
 pub const ListRow = @import("kit/list_row.zig");
 pub const Picker = @import("kit/picker.zig");
 pub const ToastCard = @import("kit/toast_card.zig");
@@ -207,7 +208,10 @@ fn lower_icon(ctx: *Context, window: *Window, id: Id, node: Element) Error!void 
     const meta = window.meta_of(node);
     assert(meta.icon != .none);
     const icon_size = meta.icon_size orelse progress.icon_size_of(meta.control_size);
-    const face: ?progress.SpinFace = if (meta.spin) progress.spin_face(ctx, @src()) else null;
+    const face: ?Spinner.Face = if (meta.spin)
+        Spinner.face(ctx, @src(), meta.icon, Spinner.PERIOD_MS, false)
+    else
+        null;
     const glyph = if (face) |f| f.glyph else meta.icon.glyph();
     const rot = if (face) |f| f.rotation else meta.rotation;
     const file_data = window.widget_of(node).data;

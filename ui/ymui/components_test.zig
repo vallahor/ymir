@@ -35,6 +35,7 @@ const Tabs = components.Tabs;
 const DiffStat = components.DiffStat;
 const Picker = components.Picker;
 const ListRow = components.ListRow;
+const Spinner = components.Spinner;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -1153,5 +1154,39 @@ test "components: GalleryKit components page renders and handles clicks in pixel
         try t.click_tag(ctx, "comp_add_msg");
         _ = try t.settle(ctx, &kit);
         try expect_equal(@as(u32, 1), kit.components_page.clicks);
+    }
+}
+
+// no reference test: git grep -n "fn div" a0301b53d -- src has 0 hits; the reference app has
+// no element API, so the element is checked against the begin/end spinner.
+test "components: Spinner records as Spinner.draw in pixels and cells" {
+    const Old = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
+            try Spinner.draw(ctx, @src(), .{ .tag = "spin", .size = .medium });
+            try Spinner.draw(ctx, @src(), .{ .tag = "off", .disabled = true });
+            element.box_end(ctx);
+        }
+    };
+    const New = struct {
+        pub fn render(_: *@This(), _: *Window, _: *elements.Cx(@This())) Element {
+            return div().gap(.sm).p(.sm)
+                .child(Spinner.new("spin").tag("spin").size(.md))
+                .child(Spinner.new("off").tag("off").disabled(true));
+        }
+    };
+    for ([2]metrics.Metrics{ PIXELS, CELLS }) |m| {
+        const old_ctx = try Context.create(gpa, .{});
+        defer old_ctx.destroy(gpa);
+        var old_t: Testing = .init(gpa, m);
+        defer old_t.deinit();
+        _ = try old_t.settle(old_ctx, Old{});
+        const new_ctx = try Context.create(gpa, .{});
+        defer new_ctx.destroy(gpa);
+        var new_t: Testing = .init(gpa, m);
+        defer new_t.deinit();
+        var view: New = .{};
+        _ = try new_t.settle(new_ctx, elements.Root(New){ .view = &view });
+        try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
     }
 }
