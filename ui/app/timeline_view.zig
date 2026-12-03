@@ -2158,15 +2158,19 @@ pub const View = struct {
                 i += 1;
                 continue;
             }
-            if (!entry.foldable) {
+            // A call goes with the row that runs it: it never heads a group of its own.
+            // reference: src/gui/app_tool_groups.odin:29-31 (nested calls live in their item)
+            const call = parent_row(timeline.row(first)) != null;
+            if (!entry.foldable or call or calls_failed(timeline, first)) {
                 const first_row = timeline.row(first);
-                if (first_row.kind == .tool_call and first_row.state == .failed) {
+                if (!call and first_row.kind == .tool_call and first_row.state == .failed) {
                     var scan = first;
                     var failed_count: u32 = 0;
                     while (scan < count) : (scan += 1) {
                         const m = &view.rows.items[scan];
                         if (m.empty_message) continue;
                         const r = timeline.row(scan);
+                        if (parent_row(r) != null) continue;
                         if (r.kind != .tool_call or r.state != .failed) break;
                         failed_count += 1;
                     }
@@ -2209,10 +2213,13 @@ pub const View = struct {
                     starts[i + 1] = starts[i];
                     continue;
                 }
-                if (!member.foldable) break;
-                member.group = .of(first);
                 const row = timeline.row(i);
-                if (row.detail.tool.depth == 0) {
+                // A call is in the group of the row that runs it, and only there.
+                if (parent_row(row)) |parent| {
+                    if (view.rows.items[parent].group.get() != first) break;
+                } else if (!member.foldable or calls_failed(timeline, i)) break;
+                member.group = .of(first);
+                if (parent_row(row) == null) {
                     entry.tools += 1;
                     const verb = row.detail.tool.verb;
                     if (verb == .bash or verb == .shell_list) entry.commands += 1;
@@ -2901,6 +2908,23 @@ fn is_script(row: RowView) bool {
     return switch (row.detail) {
         .tool => |tool| tool.verb == .codemode,
         else => false,
+    };
+}
+
+/// Whether a call of row `index` failed: the row then stays out of a group, with its calls.
+/// reference: src/gui/app_compact_live.odin:47-49 (a failed nested call keeps its tool in view)
+fn calls_failed(timeline: *const Timeline, index: u32) bool {
+    for (index + 1..calls_end(timeline, index)) |call| {
+        if (timeline.row(@intCast(call)).state == .failed) return true;
+    }
+    return false;
+}
+
+/// The row that runs `row` as one of its calls, when the timeline has it.
+fn parent_row(row: RowView) ?u32 {
+    return switch (row.detail) {
+        .tool => |tool| tool.parent.get(),
+        else => null,
     };
 }
 

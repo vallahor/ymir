@@ -2015,6 +2015,26 @@ test "script card: code, then Executed calls (N) with a dot row per call, then O
     try testing.expect(std.mem.find(u8, output_closed, "\"Copy\"") == null);
 }
 
+// reference: src/gui/app_tool_groups.odin:29-31 (groupable: a tool item; its nested calls live
+// in that item and draw under it, app_layout.odin:710-731, never as a group of their own)
+test "script card: the calls of a script that is not in a group stay under it" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"idle\"," ++
+        "\"last_seq\":1},\"items\":[{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"failed\"," ++
+        "\"data\":{\"tool\":\"codemode\",\"args\":{\"code\":\"text(1)\"},\"output\":\"boom\"}}," ++
+        "{\"id\":\"r1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{\"tool\":" ++
+        "\"read\",\"args\":{\"path\":\"f1.zig\"},\"parent\":\"t\"}}," ++
+        "{\"id\":\"r2\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{\"tool\":" ++
+        "\"bash\",\"args\":{\"command\":\"make\"},\"parent\":\"t\"}}]}");
+    const closed = try f.record();
+    try testing.expect(std.mem.find(u8, closed, "Work · 0 tools") == null);
+    try testing.expect(std.mem.find(u8, closed, "Show Work") == null);
+    _ = try text_at(closed, "\"f1.zig\"");
+    _ = try text_at(closed, "\"make\"");
+    try testing.expectEqual(2, std.mem.count(u8, closed, "icon=circle_dot"));
+}
+
 // reference: src/gui/app_layout.odin:710-716 (NESTED_SHOWN = 8, app_layout.odin:28; a closed row
 // lists its newest calls under "%d earlier calls", i18n.odin:824)
 test "script card: a closed script lists its newest 8 calls under the count of the others" {
