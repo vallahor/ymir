@@ -4114,10 +4114,19 @@ fn sleep_wait(
     call: tools_module.Call,
 ) error{OutOfMemory}!?notes_module.SleepEnd {
     if (catalog.kind_of(call.name) != .bash) return null;
-    const command = try notes_module.command_of(arena, call.args_json);
-    const seconds = notes_module.sleep_only_seconds(command) orelse return null;
     const sources = native.notes;
+    // No live worker can end the sleep early: the call runs, and its arguments need no parse.
     if (sources.vtable.live_children(sources.context) == 0) return null;
+    const Args = struct { command: []const u8 = "", background: bool = false };
+    const args = std.json.parseFromSliceLeaky(Args, arena, call.args_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    // A background call starts a job and returns at once: it does not wait.
+    if (args.background) return null;
+    const seconds = notes_module.sleep_only_seconds(args.command) orelse return null;
     const ms_max: f64 = @floatFromInt(notes_module.SLEEP_WAIT_MS_MAX);
     const ms: u32 = @intFromFloat(@min(seconds * std.time.ms_per_s, ms_max));
     const end = sources.vtable.sleep_wait(sources.context, ms, &native.stop);

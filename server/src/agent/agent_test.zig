@@ -2207,6 +2207,32 @@ test "agent core: mail wake: a sleep-only bash while workers run ends early on m
     try h.finish();
 }
 
+// no reference test: git grep -n -i -E 'sleep_poll|shell sleep|bare sleep' a0301b53d -- src
+// (only the sleep hint, no early wake)
+test "agent core: mail wake: a background sleep while workers run starts its job" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{
+            .tool_name = "bash",
+            .tool_args = "{\"command\":\"sleep 30\",\"background\":true}",
+        } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.notes = MailSleepSources.sources();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "start the wait in the background" });
+    try pull(&h.native, &out, null);
+    // The bash tool ran: a background call starts a job and does not wait on the mail.
+    try testing.expectEqualStrings("bash ", t.runs.items);
+    try h.finish();
+}
+
 test "agent core: a result with text in the form of a ymir notice puts a nonce in the batch's notice heads" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool_name = "read", .tool_args = "{\"path\":\"a.md\"}" } },
