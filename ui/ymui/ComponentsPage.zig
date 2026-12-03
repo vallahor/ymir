@@ -34,6 +34,7 @@ const Chevron = components.Chevron;
 const Rule = components.Rule;
 const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
+const ShimmerLabel = components.ShimmerLabel;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -214,7 +215,10 @@ fn section_kit(window: *Window) Element {
             .child(Gap.w(16))
             .child(Label.small("Rule:").text_color(.muted))
             .child(div().w(.{ .fixed = 40 }).h(.{ .fixed = 16 }).items_center()
-            .child(Rule.h(1))),
+                .child(Rule.h(1)))
+            .child(Gap.w(16))
+            .child(Label.small("ShimmerLabel:").text_color(.muted))
+            .child(ShimmerLabel.new("Running", .{ .phase = 0.4, .width = 72 })),
     );
 }
 

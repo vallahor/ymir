@@ -22,6 +22,7 @@ const Chevron = components.Chevron;
 const Rule = components.Rule;
 const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
+const ShimmerLabel = components.ShimmerLabel;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -437,4 +438,38 @@ test "kit: OptionRow puts its key hint, label and description, filled when picke
     _ = try t.settle(ctx, &screen);
     try expect(line_has(&t, "color=hover", "tag=one_line"));
     try expect(line_has(&t, "color=strong", "\"SQLite\""));
+}
+
+/// A live caption with its sweep and a still one without.
+const ShimmerScreen = struct {
+    pub fn run(_: *ShimmerScreen, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const sweep: @import("command.zig").Sweep = .{ .phase = 0.5, .width = 72 };
+        try tree.lower(ctx, ShimmerLabel.new("Running", sweep).tag("live").at(@src()));
+        try tree.lower(ctx, ShimmerLabel.new("Done", null).text_color(.faint).at(@src()));
+        element.box_end(ctx);
+    }
+};
+
+// reference: src/gui/app_tools.odin:458-462 (the live verb of a running tool sweeps)
+// no reference test: git -C odin/ymir grep -n 'shimmer' a0301b53d -- 'src/gui/*test*' finds none;
+// the caption is muted ui text (timeline_view.zig `shimmer_label`, now this component).
+test "kit: ShimmerLabel sweeps a muted caption with a band and keeps a still one plain" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: ShimmerScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "role=ui color=muted \"Running\"", "tag=live"));
+    try expect(line_has(&t, "role=ui color=faint", "\"Done\""));
+    const live = try text_box(&t, "\"Running\"");
+    var buffer: [64]u8 = undefined;
+    const band = try std.mem.print(&buffer, "shimmer {d},{d} {d}x{d}", .{
+        live.x, live.y, live.width, live.height,
+    });
+    try expect(line_has(&t, band, ""));
+    try expect_equal(1, std.mem.count(u8, t.recorded(), "shimmer "));
 }
