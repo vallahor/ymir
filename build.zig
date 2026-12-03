@@ -1247,7 +1247,7 @@ fn add_gui(
     run_step.dependOn(&run.step);
     // The headless check runs the scripts on the installed ymir, with the ymir-server next to it
     // for the real-host scripts.
-    const headless = b.addRunArtifact(server_exe);
+    const headless = gate_run(b, "headless_check");
     // Keep the direct script and this step on the same guard. Do not replace an unsafe
     // override with a default. Show the resolved project paths or refusal to the caller.
     for ([_][]const u8{ "YMIR_HEADLESS_ROOT", "YMIR_HEADLESS_REAL", "YMIR_SCRATCH" }) |key| {
@@ -1255,7 +1255,6 @@ fn add_gui(
     }
     headless.stdio = .inherit;
     headless.setCwd(b.path("."));
-    headless.addArgs(&.{ "script", "tools/headless_check.lua" });
     headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
     headless.addPassthruArgs();
     headless.step.dependOn(b.getInstallStep());
@@ -1440,6 +1439,7 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "parity_ledger",
     "state_conformance",
     "smoke",
+    "headless_check",
 };
 
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1448,10 +1448,12 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    // The state check and the smoke guard their private roots like the servers do.
+    // The state check, the smoke and the headless check guard their private roots like the
+    // servers do.
     const state_check = std.mem.eql(u8, name, "state_conformance");
     const smoke = std.mem.eql(u8, name, "smoke");
-    if (state_check or smoke) {
+    const headless = std.mem.eql(u8, name, "headless_check");
+    if (state_check or smoke or headless) {
         const state_paths = b.createModule(.{
             .root_source_file = b.path("shared/state_paths.zig"),
             .target = b.graph.host,
