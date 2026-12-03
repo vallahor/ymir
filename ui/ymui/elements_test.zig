@@ -967,6 +967,52 @@ const Floating = struct {
     }
 };
 
+const Linked = struct {
+    new_api: bool,
+
+    pub fn run(linked: *Linked, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{ .width = .grow });
+        defer element.box_end(ctx);
+        const options: element.LabelOptions = .{
+            .key = .{ .number = 3 },
+            .role = .mono,
+            .color = .accent,
+            .mods = .{ .underline = true, .italic = true },
+            .wrap = .none,
+            .text_width = .advance,
+            .link = "https://example.com/a",
+        };
+        if (linked.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, elements.label("site", options));
+        }
+        _ = try element.label(ctx, @src(), "site", options);
+    }
+};
+
+fn linked_record(new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 240, .height = 60 }, 1));
+    defer t.deinit();
+    var linked: Linked = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &linked);
+    _ = try renderer.run_frame(ctx, &t, &linked);
+    return gpa.dupe(u8, t.recorded());
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n 'LabelOptions' a0301b53d -- src/gui` none.
+test "elements: a label with options and a link records as element.label" {
+    const old = try linked_record(false);
+    defer gpa.free(old);
+    const new = try linked_record(true);
+    defer gpa.free(new);
+    try std.testing.expect(std.mem.find(u8, old, " link=") != null);
+    try std.testing.expectEqualStrings(old, new);
+}
+
 fn floating_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
