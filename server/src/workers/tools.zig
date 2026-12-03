@@ -29,6 +29,9 @@ const age_text = @import("../agent/focus.zig").age_text;
 const clip_utf8 = @import("status_push.zig").clip_utf8;
 const policy_layers = @import("../policy/layers.zig");
 const link = @import("link.zig");
+const notes_module = @import("../agent/notes.zig");
+const harness_catalog = @import("../harness/catalog.zig");
+const status_push = @import("status_push.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -1045,6 +1048,72 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
     }
     coordinator.cancel_consultant(arena, id);
     return coordinator.refuse(arena, "consult: the consultant {s} did not end in time", .{id});
+}
+
+/// The longest one bell wait of a sleep: then the mail and the workers are read again.
+const SLEEP_SLICE_MS: i64 = 500;
+/// The most wakes of one sleep: a ring storm ends it as elapsed.
+const SLEEP_WAKES_MAX: u32 = 1 << 16;
+/// The longest sender id that the mail check of a sleep reads.
+const SLEEP_SENDER_BYTES_MAX = 512;
+
+/// A codemode bash that only sleeps: it waits on the bell of wait_mail and ends at `ms`, at
+/// mail for the caller, at the end of one of its workers, or at `stop`. No bell: refused.
+fn sleep(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    ms: u32,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!Result {
+    const wait_fn = coordinator.control.wait_fn orelse
+        return .{ .text = notes_module.SLEEP_REFUSAL, .failed = true };
+    const started_ms = coordinator.clock.wall_ms();
+    const deadline = started_ms +| ms;
+    const live_before = coordinator.sleep_live_children(arena);
+    var end: notes_module.SleepEnd = .{ .why = .elapsed };
+    for (0..SLEEP_WAKES_MAX) |_| {
+        const now = coordinator.clock.wall_ms();
+        end.waited_ms = now - started_ms;
+        if (stop.load(.acquire)) {
+            end.why = .stopped;
+            break;
+        }
+        if (coordinator.sleep_mail_waits()) {
+            end.why = .mail;
+            break;
+        }
+        if (coordinator.sleep_live_children(arena) < live_before) {
+            end.why = .worker_ended;
+            break;
+        }
+        if (now >= deadline) break;
+        wait_fn(coordinator.control.context, @min(deadline - now, SLEEP_SLICE_MS));
+    } else end.waited_ms = coordinator.clock.wall_ms() - started_ms;
+    return .{ .text = try notes_module.sleep_text(arena, end), .failed = end.why == .stopped };
+}
+
+/// A failed read counts no workers: the sleep then ends only at mail, stop or its time.
+fn sleep_live_children(coordinator: *Coordinator, arena: Allocator) u32 {
+    return status_push.live_children(arena, coordinator.db, coordinator.caller.id) catch |err| {
+        std.log.warn("coordination: the workers of a sleep were not counted: {t}", .{err});
+        return 0;
+    };
+}
+
+/// An unread message waits for the caller. A failed read is no mail: the sleep goes on.
+fn sleep_mail_waits(coordinator: *Coordinator) bool {
+    var buffer: [SLEEP_SENDER_BYTES_MAX]u8 = undefined;
+    const me = coordinator.caller.id;
+    const sender = db_module.mail_pending(coordinator.db, &buffer, me, "", 0) catch |err|
+        switch (err) {
+            // The row is there; only its sender is too long to copy.
+            error.BadRow => return true,
+            else => |other| {
+                std.log.warn("coordination: the mail of a sleep was not read: {t}", .{other});
+                return false;
+            },
+        };
+    return sender != null;
 }
 
 /// Both a caller stop and a wait limit end the child through the scheduler.
@@ -3315,7 +3384,11 @@ pub const CoordCatalog = struct {
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const coord: *CoordCatalog = @ptrCast(@alignCast(context));
-        const tool = std.meta.stringToEnum(Name, name) orelse {
+        const slot_call: SlotCall = if (std.meta.stringToEnum(Name, name)) |tool|
+            .{ .tool = tool }
+        else if (coord.sleep_only_ms(name, args_json)) |ms|
+            .{ .sleep_ms = ms }
+        else {
             const id = try coord.inner.start_with(name, args_json, options, stop);
             std.debug.assert(@backingInt(id) & COORD_BIT == 0);
             return id;
@@ -3323,6 +3396,7 @@ pub const CoordCatalog = struct {
         for (&coord.slots, 0..) |*slot, index| {
             if (slot.used) continue;
             _ = slot.memory.reset(.retain_capacity);
+            const slot_arena = slot.memory.allocator();
             coord.coordinator.stop = stop;
             defer coord.coordinator.stop = null;
             coord.coordinator.in_script = options.script;
@@ -3330,12 +3404,32 @@ pub const CoordCatalog = struct {
             defer coord.coordinator.wait_scope = null;
             slot.result = if (stop.load(.acquire))
                 .{ .text = "interrupted", .failed = true }
-            else
-                try coord.coordinator.call(slot.memory.allocator(), tool, args_json);
+            else switch (slot_call) {
+                .tool => |tool| try coord.coordinator.call(slot_arena, tool, args_json),
+                .sleep_ms => |ms| try coord.coordinator.sleep(slot_arena, ms, stop),
+            };
             slot.used = true;
             return @fromBackingInt(COORD_BIT | @as(u32, @intCast(index)));
         }
         return error.OutOfMemory;
+    }
+
+    /// A coordination tool, or a bash call that only sleeps: the coordination waits for it.
+    const SlotCall = union(enum) { tool: Name, sleep_ms: u32 };
+
+    /// The milliseconds of a bash call whose command only sleeps 5 s or more; else null. A
+    /// call whose arguments do not parse goes to the inner catalog, which refuses it.
+    fn sleep_only_ms(coord: *CoordCatalog, name: []const u8, args_json: []const u8) ?u32 {
+        if (harness_catalog.kind_of(name) != .bash) return null;
+        const Args = struct { command: []const u8 = "", background: bool = false };
+        const parsed = std.json.parseFromSlice(Args, coord.gpa, args_json, .{
+            .ignore_unknown_fields = true,
+        }) catch return null;
+        defer parsed.deinit();
+        if (parsed.value.background) return null;
+        const seconds = notes_module.sleep_only_seconds(parsed.value.command) orelse return null;
+        const ms_max: f64 = @floatFromInt(notes_module.SLEEP_WAIT_MS_MAX);
+        return @intFromFloat(@min(seconds * std.time.ms_per_s, ms_max));
     }
 
     fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {

@@ -7485,6 +7485,45 @@ const Empty = struct {
     }
 };
 
+// no reference test: git grep -n -i -E 'sleep_poll|shell sleep|bare sleep' a0301b53d -- src
+test "runner coordination: mail wake: a codemode sleep bash ends on mail; no bell refuses it" {
+    const notes = @import("../agent/notes.zig");
+    var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    // A short sleep is a plain bash: the inner catalog gets it.
+    try testing.expectError(
+        error.UnknownTool,
+        tools_catalog.start_with("bash", "{\"command\":\"sleep 2\"}", .{}, &stop),
+    );
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .finding,
+        .sender = "yw_review",
+        .recipient = WaitReview.recipient,
+        .text = "[ymir finding] Look.",
+    }, clock.wall);
+    const sleep_30 = "{\"command\":\"sleep 30\"}";
+    const woke_id = try tools_catalog.start_with("bash", sleep_30, .{}, &stop);
+    const woke = try tools_catalog.wait(woke_id, arena);
+    try testing.expectEqualStrings(
+        "sleep: ended after 0 s: mail came. Next time " ++ notes.SLEEP_POINTER,
+        woke.text,
+    );
+    try testing.expect(!woke.failed);
+    coordination.coordinator.control.wait_fn = null;
+    const no_bell_id = try tools_catalog.start_with("bash", sleep_30, .{}, &stop);
+    const no_bell = try tools_catalog.wait(no_bell_id, arena);
+    try testing.expectEqualStrings(notes.SLEEP_REFUSAL, no_bell.text);
+    try testing.expect(no_bell.failed);
+}
+
 /// A stand-in host: a scheduler on its own thread and connection that serves the request
 /// rows and rings the caller's bell, as the host's loop does.
 const TestHost = struct {
