@@ -205,7 +205,7 @@ pub const Field = enum {
         return switch (field) {
             .model => "Default model",
             .fallback => "Fallback model",
-            .thinking => "Thinking level",
+            .thinking => "Thinking", // src/i18n/i18n.odin:2064 (set_thinking)
             .effort_escalate => "Increase effort after a failure",
             .mode => "Approval mode",
             // src/i18n/i18n.odin:1862, :1864 and :1876
@@ -236,7 +236,10 @@ pub const Field = enum {
                 "in any session",
             .fallback => "What a session runs when its model is not available here (its " ++
                 "provider is not signed in, or the model is gone)",
-            .thinking => "The thinking level of requests.",
+            // src/i18n/i18n.odin:2065 (set_thinking_note)
+            .thinking => "How much the model thinks before it answers; adaptive: the model " ++
+                "decides. A session takes it when it starts; its model menu changes a " ++
+                "session's own.",
             .effort_escalate => "After a structured failure, send the next request one " ++
                 "effort level up: on where the prompt cache keeps, force always, off never.",
             .mode => "What asks: read-only denies writes, ask asks for every action that is " ++
@@ -451,7 +454,7 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
     .{ .page = .general, .title = "Start at", .key = "row:Start at" },
     .{ .page = .general, .title = "Prefer codemode", .key = "row:Prefer codemode" },
     .{ .page = .general, .title = "Search with", .key = "row:Search with" },
-    .{ .page = .general, .title = "Thinking level", .key = "row:Thinking level" },
+    .{ .page = .general, .title = "Thinking", .key = "row:Thinking" },
     .{ .page = .providers, .title = "Connected", .key = "Connected" },
     .{ .page = .providers, .title = "Add a provider", .key = "Add a provider" },
     .{ .page = .appearance, .title = "Interface theme", .key = "row:Interface theme" },

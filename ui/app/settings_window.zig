@@ -1141,7 +1141,7 @@ pub const Window = struct {
                 &window.select,
                 &window.thinking_project,
                 project_name,
-                window.general_thinking(),
+                window.general_thinking_of(palette, main_session),
             )) {
                 .none => {},
                 .reset, .set => ctx.refresh(@src()),
@@ -1192,7 +1192,7 @@ pub const Window = struct {
         }
         if (page == .workers and pixel) {
             window.ensure_project_thinking_root(worker_opts.project_root, ctx.now_ms);
-            worker_opts.general_thinking = window.general_thinking();
+            worker_opts.general_thinking = window.general_thinking_of(palette, main_session);
             worker_opts.project_thinking = &window.thinking_project;
             const action = if (main_session)
                 try window.schema_rows(ctx, palette, status, page)
@@ -1249,7 +1249,10 @@ pub const Window = struct {
                 const schema_action = try window.schema_rows(ctx, palette, status, page);
                 if (pixel) {
                     try SettingsPages.draw_general(ctx, &window.select, client_settings);
-                    try window.draw_general_thinking(ctx, sizes.narrow);
+                    // The host's thinking row above is the General row when the schema has it.
+                    if (palette.schema.find("thinking") == null) {
+                        try window.draw_general_thinking(ctx, sizes.narrow);
+                    }
                 }
                 break :blk schema_action;
             },
@@ -1518,11 +1521,15 @@ pub const Window = struct {
                 entry.dirty(),
             .lit = lit,
             .title_tag = if (anchored) "settings_anchor" else "",
+            // The thinking select is wide: a narrow window puts it below the title, as
+            // `draw_general_thinking` does.
+            .control_below = field == .thinking and !ctx.metrics.side_panel_fits(),
         });
         defer controls.settings_row_end(ctx);
         if (anchored) window.anchor_id = line.id;
         const picked = switch (field) {
             .model, .fallback, .review_model => try window.model_select(ctx, palette, row, .{}),
+            .thinking => try window.thinking_choice(ctx, entry, row),
             .tools_mode => if (palette.model_tools.supported) blk: {
                 const tools = &palette.model_tools;
                 if (!tools.ready) {
@@ -1545,6 +1552,41 @@ pub const Window = struct {
             return .{ .chosen = .{ .reset = .{ .entry = row, .scope = reset_scope(entry) } } };
         }
         return picked;
+    }
+
+    /// The General row of the thinking level: "adaptive (default)" while unset, and adaptive
+    /// unsets it (reference: src/gui/app_thinking_levels.odin:112-124).
+    fn thinking_choice(window: *Window, ctx: *Context, entry: *const Entry, row: u8) Error!?Action {
+        const current = entry.value() orelse "";
+        const normalized = if (thinking_levels.Level.parse(current)) |level|
+            level.name()
+        else
+            current;
+        const picked = try thinking_levels.thinking_select(
+            ctx,
+            &window.select,
+            entry.key(),
+            "",
+            normalized,
+        ) orelse return null;
+        if (thinking_levels.Level.parse(picked) == .adaptive) {
+            return .{ .chosen = .{ .reset = .{ .entry = row, .scope = reset_scope(entry) } } };
+        }
+        const values = status_file.SETTINGS[entry.known].values;
+        const at = value_index(values, picked) orelse return null;
+        return .{ .chosen = .{ .setting = .{ .setting = entry.known, .value = @intCast(at) } } };
+    }
+
+    /// General's thinking value: in a main session the host's `thinking` setting, which the
+    /// General row writes; else the value this window keeps.
+    fn general_thinking_of(
+        window: *const Window,
+        palette: *const Palette,
+        main_session: bool,
+    ) []const u8 {
+        if (!main_session) return window.general_thinking();
+        const row = palette.schema.find("thinking") orelse return window.general_thinking();
+        return palette.schema.entries[row].value() orelse "";
     }
 
     fn tools_choice(edit: model_tools.Edit) Action {

@@ -11,7 +11,7 @@ const Key = @import("../id.zig").Key;
 const Context = context.Context;
 const Element = elements.Element;
 const div = elements.div;
-const IconButton = @import("../components.zig").IconButton;
+const IconButton = @import("icon_button.zig");
 
 /// The card width in pixels: 380 at the 20 point line, less where the frame is narrower.
 pub fn width(ctx: *const Context) f32 {

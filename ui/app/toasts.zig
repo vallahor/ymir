@@ -644,7 +644,7 @@ const Card = struct {
             .undo => "Undo (⌘Z)",
             .info => null,
         };
-        const box = ToastCard.new(ctx, border).id_index(card.at);
+        const box = ToastCard.new(ctx, border).key(card.at);
         if (ctx.metrics.unit == .pixel and toast.kind == .failure) {
             var height = ToastCard.height(ctx);
             const column = error_card(ctx, card, &height, button_text.?).column();

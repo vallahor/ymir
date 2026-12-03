@@ -13,8 +13,9 @@ agent {"type":"tool_execution_end","toolCallId":"script/1","parentToolCallId":"s
 agent {"type":"tool_execution_end","toolCallId":"script","toolName":"codemode","isError":false,"result":{"content":[{"type":"text","text":"Build Summary: 3 of 3 steps"}],"details":{"calls":1,"ms":10,"nestedCalls":{"calls":[{"id":"script/1","name":"edit","status":"ok","arguments":{"path":"ui/app/x.zig"},"details":{"patch":"@@ -120,3 +120,4 @@\n fn a() void {}\n-fn b() void {}\n+fn b() u8 {}\n+fn c() void {}\n fn d() void {}\n"}}],"complete":true,"omitted":0}}}}
 call end_turn
 wait "Direct edit done."
+# A finished turn with tools has no turn fold, only its tool group row (reference:
+# src/gui/app_compact_live.odin:122).
 click "Show Work · 1 tool"
-click "=Show Work"
 expect "… 7 more lines"
 expect-not "line 30"
 shot build/headless-shots/diff_fold-folded-s1.png

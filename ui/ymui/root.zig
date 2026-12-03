@@ -94,8 +94,8 @@ pub const layer_begin = layer.layer_begin;
 pub const layer_end = layer.layer_end;
 pub const tooltip = @import("tooltip.zig").request;
 pub const tooltip_styled = @import("tooltip.zig").request_styled;
-pub const checkbox = @import("checkbox.zig").checkbox;
-pub const radio_group = @import("radio.zig").radio_group;
+pub const Checkbox = @import("checkbox.zig");
+pub const RadioGroup = @import("radio.zig");
 pub const select = @import("select.zig").select;
 pub const combobox = @import("select.zig").combobox;
 pub const icon_only = buttons.icon_only;
@@ -323,4 +323,5 @@ test {
     _ = @import("elements_test.zig");
     _ = @import("components_test.zig");
     _ = @import("kit/toast_card.zig");
+    _ = @import("kit_test.zig");
 }
