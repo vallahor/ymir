@@ -9,7 +9,7 @@ no script. Run each command from the repository root.
 |---|---|
 | `zig build release_dry` | prints the plan of the release for this machine (or `-Dtarget`) and checks its inputs: the licence files, the packages, and a licence entry or a reason for each dependency (`tools/release/plan.zig`). It builds and writes nothing. |
 | `zig build release` | builds ymir with ReleaseFast for this machine (or `-Dtarget`) and makes one release |
-| `zig build release_all` | makes the releases of every system from this machine, each with and without fff |
+| `zig build release_all` | makes the releases of every system from this machine, each with and without fff. The fff library of each system comes from its npm package (`build.zig.zon`), so no Rust build is needed; a system without its library fails the step and gets no fff archive. |
 
 Options of the three steps:
 
