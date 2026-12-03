@@ -33,6 +33,9 @@ const ListItem = components.ListItem;
 const Popover = components.Popover;
 const Menu = components.Menu;
 const Tabs = components.Tabs;
+const DiffStat = components.DiffStat;
+const Picker = components.Picker;
+const ListRow = components.ListRow;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -919,6 +922,159 @@ test "components: IconButton loading is inert and ListItem matches component.lis
     try load_t.click_tag(load_ctx, "spin");
     _ = try load_t.settle(load_ctx, load_root);
     try expect_equal(@as(u32, 0), load_view.clicks);
+}
+
+// The count text of the reference's diff rows: src/gui/app_panel.odin (compact_count).
+// no reference test: git grep -n "compact_count" a0301b53d -- src/gui/ has no test of it.
+test "components: DiffStat compacts counts and hides a zero side" {
+    var buffer: [DiffStat.COUNT_BYTES_MAX]u8 = undefined;
+    try std.testing.expectEqualStrings("999", DiffStat.compact_count(&buffer, 999));
+    try std.testing.expectEqualStrings("1k", DiffStat.compact_count(&buffer, 1000));
+    try std.testing.expectEqualStrings("1.2k", DiffStat.compact_count(&buffer, 1234));
+    try std.testing.expectEqualStrings("12k", DiffStat.compact_count(&buffer, 12345));
+    try std.testing.expectEqualStrings("3.4m", DiffStat.compact_count(&buffer, 3_400_000));
+    try std.testing.expectEqualStrings("+1.2k", DiffStat.signed(&buffer, '+', 1234));
+
+    const Stats = struct {
+        add: u64,
+        del: u64,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_row().child(DiffStat.new(v.add, v.del, 4));
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Stats = .{ .add = 12, .del = 3 };
+    const root: elements.Root(Stats) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=success \"+12\""));
+    try expect(has(&t, "color=danger \"-3\""));
+    view = .{ .add = 0, .del = 5 };
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(!has(&t, "\"+0\""));
+    try expect(has(&t, "color=danger \"-5\""));
+    view = .{ .add = 0, .del = 0 };
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(!has(&t, "role=mono"));
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit IconButton row builder.
+test "components: IconButton.fixed takes its side; row has no fill at rest and lights on hover" {
+    const Row = struct {
+        selected: bool = false,
+        clicks: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_row().p(.md).gap(.md)
+                .child(IconButton.fixed("tool", .refresh, 20).tag("tool"))
+                .child(IconButton.row("copy", .copy, 18).tag("copy").selected(v.selected)
+                .on_click(cx.listener(@This().hit)));
+        }
+        fn hit(v: *@This(), _: *Cx) void {
+            v.clicks += 1;
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Row = .{};
+    const root: elements.Root(Row) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const tool = ctx.box_of(ctx.find_tag("tool").?).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 20), tool.width, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), tool.height, 0.01);
+    try expect(!has(&t, "tag=copy"));
+    try expect(has(&t, "color=faint \"⧉\" icon=copy"));
+    try t.push(.{ .motion = .{ .position = try Testing.center_of(ctx, "copy") } });
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=hover radius=chip tag=copy"));
+    try expect(has(&t, "color=text \"⧉\" icon=copy"));
+    try t.click_tag(ctx, "copy");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.clicks);
+    view.selected = true;
+    try t.push(.{ .motion = .{ .position = .{ .x = 470, .y = 230 } } });
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=success \"⧉\" icon=copy"));
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit picker builder.
+test "components: Picker shows its label and a faint chevron and fires on click" {
+    const Pick = struct {
+        opened: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().p(.md).child(Picker.new("base").tag("base").label("main")
+                .text_role(.small).h(.{ .fixed = 22 }).on_click(cx.listener(@This().open)));
+        }
+        fn open(v: *@This(), _: *Cx) void {
+            v.opened += 1;
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Pick = .{};
+    const root: elements.Root(Pick) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "role=small"));
+    try expect(has(&t, "\"main\""));
+    try expect(has(&t, "color=faint \"▾\" icon=chevron_down"));
+    const box = ctx.box_of(ctx.find_tag("base").?).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 22), box.height, 0.01);
+    try t.click_tag(ctx, "base");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.opened);
+}
+
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit list row builder.
+test "components: ListRow draws a hover bar and leaves a child's click to the child" {
+    const Rows = struct {
+        rows: u32 = 0,
+        copies: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().w_full().child(ListRow.new().id("row").tag("row").flex_row()
+                .w(.grow).h(.{ .fixed = 24 }).px(.md).items_center()
+                .child(elements.text("a.zig"))
+                .child(IconButton.row("copy", .copy, 18).tag("copy")
+                    .on_click(cx.listener(@This().copy)))
+                .on_click(cx.listener(@This().pick)));
+        }
+        fn pick(v: *@This(), _: *Cx) void {
+            v.rows += 1;
+        }
+        fn copy(v: *@This(), _: *Cx) void {
+            v.copies += 1;
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Rows = .{};
+    const root: elements.Root(Rows) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const bar = "rectangle 0,0 3x24 color=text";
+    try expect(!has(&t, bar));
+    try t.push(.{ .motion = .{ .position = .{ .x = 40, .y = 12 } } });
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, bar));
+    try t.click_tag(ctx, "copy");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.copies);
+    try expect_equal(@as(u32, 0), view.rows);
+    try t.click_tag(ctx, "row");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.rows);
 }
 
 // no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit components gallery page.
