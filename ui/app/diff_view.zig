@@ -1666,7 +1666,155 @@ pub fn worker_toolbar_width(view: *const DiffView, ctx: *const Context, sizes: S
     return w + (12 + @as(f32, @floatFromInt(n - 1)) * 4) * scale;
 }
 
-/// Draws the toolbar (one row normally, two compact rows when a worker pane is narrow);
+const ELLIPSIS = "…";
+/// The source label keeps this many logical pixels of text before the head branch shrinks.
+const SOURCE_TEXT_MIN = 48;
+
+/// How the toolbar fits its pane: two rows or one, the room of the source label's text and
+/// the width of the head branch's box.
+const ToolbarFit = struct {
+    compact: bool,
+    source: []const u8,
+    source_room: f32,
+    head_width: f32,
+};
+
+/// The children of a toolbar row: their widths and their count.
+const RowWidth = struct {
+    width: f32 = 0,
+    count: u32 = 0,
+
+    fn add(row: *RowWidth, width: f32) void {
+        row.width += width;
+        row.count += 1;
+    }
+
+    fn total(row: RowWidth, pad: f32, gap: f32) f32 {
+        assert(row.count > 0);
+        return 2 * pad + row.width + gap * @as(f32, @floatFromInt(row.count - 1));
+    }
+};
+
+/// Measures the toolbar's rows. The views move to a second row when one row does not fit
+/// (src/gui/app_panel.odin:282, toolbar_rows :312-343); in the main pane too, so that no
+/// control falls past the pane edge. Where the first row is still too wide, the source label
+/// ellipsizes, then the head branch's box (already cut at `head_max`, :360) shrinks.
+fn toolbar_fit(
+    view: *const DiffView,
+    ctx: *const Context,
+    sizes: Sizes,
+    pane_width: f32,
+    source: []const u8,
+) ToolbarFit {
+    const m = &ctx.metrics;
+    const branches = view.head_len > 0 and !view.worker.active;
+    const head_label = ctx.label_size(.{ .role = .small, .style = .caption }, view.head());
+    const head_full = @min(
+        m.text_width(head_label.width) + m.gap(.label_overhang),
+        sizes.head_max,
+    );
+    var fit: ToolbarFit = .{
+        .compact = false,
+        .source = source,
+        .source_room = std.math.inf(f32),
+        .head_width = head_full,
+    };
+    if (m.unit != .pixel) return fit;
+    const gap = m.gap(.sm);
+    const small_icon = command_icon_side(ctx, .small);
+    const picker = m.gap(.picker_lead) + gap + small_icon + m.gap(.picker_tail);
+    const source_label_size = ctx.label_size(.{ .role = .ui, .style = .body }, source);
+    const source_text = m.text_width(source_label_size.width);
+    var first: RowWidth = .{};
+    first.add(picker + source_text);
+    if (branches) {
+        first.add(head_full);
+        const vs = ctx.label_size(.{ .role = .small }, "vs").width;
+        first.add(if (pane_width <= sizes.narrow) m.text_width(vs) else small_icon);
+        const base = ctx.label_size(.{ .role = .small, .style = .caption }, view.base()).width;
+        first.add(picker + m.text_width(base));
+    }
+    first.add(0); // the spacer
+    if (view.count > 0) {
+        const t = view.totals();
+        var add_buffer: [COUNT_BYTES_MAX]u8 = undefined;
+        var del_buffer: [COUNT_BYTES_MAX]u8 = undefined;
+        const stat: ymui.metrics.LabelType = .{ .role = .mono, .style = .stat };
+        var counts_width: f32 = 0;
+        if (t.add > 0) {
+            const add_text = signed_count(&add_buffer, '+', t.add);
+            counts_width += m.text_width(ctx.label_size(stat, add_text).width);
+        }
+        if (t.del > 0) {
+            if (t.add > 0) counts_width += gap;
+            const del_text = signed_count(&del_buffer, '-', t.del);
+            counts_width += m.text_width(ctx.label_size(stat, del_text).width);
+        }
+        first.add(counts_width);
+        first.add(m.gap(.xs));
+    }
+    if (view.stale and !view.pick.recorded()) {
+        first.add(m.text_width(ctx.label_size(.{ .role = .small }, STALE_LABEL).width));
+    }
+    first.add(sizes.tool_button); // refresh
+    if (view.count > 0) first.add(sizes.tool_button); // expand or collapse all
+    var one = first;
+    one.add(3 * m.gap(.xs) + 2 * sizes.segment);
+    one.add(sizes.tool_button); // wrap
+    one.add(sizes.tool_button); // whitespace
+    if (view.tests_count > 0) one.add(sizes.tool_button);
+    one.add(sizes.tool_button); // tree
+    const pad = m.gap(.toolbar_pad);
+    fit.compact = if (view.worker.active)
+        worker_toolbar_width(view, ctx, sizes) > pane_width
+    else
+        one.total(pad, gap) > pane_width;
+    var excess = (if (fit.compact) first else one).total(pad, gap) - pane_width;
+    if (excess <= 0) return fit;
+    const scale = m.line / PIXEL_LINE;
+    const source_cut = @min(excess, @max(source_text - SOURCE_TEXT_MIN * scale, 0));
+    fit.source_room = source_text - source_cut;
+    excess -= source_cut;
+    if (branches) fit.head_width = @max(head_full - @max(excess, 0), 0);
+    return fit;
+}
+
+/// The side of an icon label of `size` in a pixel frame (ymui measures icons by this rule).
+fn command_icon_side(ctx: *const Context, size: ymui.command.IconSize) f32 {
+    assert(ctx.metrics.unit == .pixel);
+    return size.pixels(.chevron_down) * ctx.metrics.line / 20;
+}
+
+/// Keeps the head of `text` with "…" so that it fits in `max_width`, at a UTF-8 boundary.
+fn clip_head_utf8(
+    ctx: *const Context,
+    kind: ymui.metrics.LabelType,
+    text: []const u8,
+    max_width: f32,
+    buffer: []u8,
+) []const u8 {
+    assert(text.len + ELLIPSIS.len <= buffer.len);
+    const m = &ctx.metrics;
+    if (m.text_width(ctx.label_size(kind, text).width) <= max_width) return text;
+    var lo: usize = 0;
+    var hi: usize = text.len;
+    // The longest head that fits: `lo` fits, `hi + 1` does not.
+    while (lo < hi) {
+        var mid = (lo + hi + 1) / 2;
+        while (mid > lo and mid < text.len and (text[mid] & 0xC0) == 0x80) mid -= 1;
+        if (mid == lo) break;
+        @memcpy(buffer[0..mid], text[0..mid]);
+        @memcpy(buffer[mid..][0..ELLIPSIS.len], ELLIPSIS);
+        const width = m.text_width(ctx.label_size(kind, buffer[0 .. mid + ELLIPSIS.len]).width);
+        if (width <= max_width) lo = mid else hi = mid - 1;
+    }
+    while (lo > 0 and lo < text.len and (text[lo] & 0xC0) == 0x80) lo -= 1;
+    @memcpy(buffer[0..lo], text[0..lo]);
+    @memcpy(buffer[lo..][0..ELLIPSIS.len], ELLIPSIS);
+    return buffer[0 .. lo + ELLIPSIS.len];
+}
+
+/// Draws the toolbar (one row normally, two compact rows when a pane is narrow);
 /// true when a toggle changed the view.
 /// reference: src/gui/app_panel.odin:279-445 (toolbar, toolbar_rows, toolbar_items, toolbar_views)
 fn draw_toolbar(
@@ -1684,14 +1832,17 @@ fn draw_toolbar(
         view.tree,
         view.any_open(),
     };
-    const compact = view.worker.active and ctx.metrics.unit == .pixel and
-        worker_toolbar_width(view, ctx, sizes) > pane_width;
     const totals = view.totals();
     var label_buffer: [SOURCE_LABEL_BYTES_MAX]u8 = undefined;
-    const source = source_label(&label_buffer, view);
+    const fit = toolbar_fit(view, ctx, sizes, pane_width, source_label(&label_buffer, view));
+    const compact = fit.compact;
+    var fit_buffer: [SOURCE_LABEL_BYTES_MAX + ELLIPSIS.len]u8 = undefined;
+    const body: ymui.metrics.LabelType = .{ .role = .ui, .style = .body };
+    const source = clip_head_utf8(ctx, body, fit.source, fit.source_room, &fit_buffer);
     const key = view_key.hash(.{ .toolbar = .{
         .source = source,
         .width = width,
+        .head_width = fit.head_width,
         .narrow = pane_width <= sizes.narrow,
         .head = view.head(),
         .base = view.base(),
@@ -1722,7 +1873,7 @@ fn draw_toolbar(
             .border_sides = .{ .left = false, .right = false, .top = false },
             .clip_x = true,
         });
-        try draw_toolbar_items(view, ctx, sizes, pane_width, source, totals);
+        try draw_toolbar_items(view, ctx, sizes, pane_width, fit.head_width, source, totals);
         ymui.row_end(ctx);
         // The second row has no border (app_panel.odin:330-342).
         _ = try ymui.row_begin(ctx, @src(), .{
@@ -1764,7 +1915,7 @@ fn draw_toolbar(
     });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
-        try draw_toolbar_items(view, ctx, sizes, pane_width, source, totals);
+        try draw_toolbar_items(view, ctx, sizes, pane_width, fit.head_width, source, totals);
         try draw_toolbar_views(view, ctx, sizes);
     } else {
         ymui.row_end(ctx);
@@ -1789,6 +1940,7 @@ fn draw_toolbar_items(
     ctx: *Context,
     sizes: Sizes,
     pane_width: f32,
+    head_width: f32,
     source: []const u8,
     totals: DiffView.Totals,
 ) Error!void {
@@ -1801,7 +1953,9 @@ fn draw_toolbar_items(
         view.base_menu = false;
         ctx.refresh(@src());
     }
-    if (view.head_len > 0 and !view.worker.active) try draw_branches(view, ctx, sizes, pane_width);
+    if (view.head_len > 0 and !view.worker.active) {
+        try draw_branches(view, ctx, sizes, pane_width, head_width);
+    }
     try ymui.spacer(ctx, @src(), .none);
     if (view.count > 0) {
         const counts_id = try ymui.row_begin(ctx, @src(), .{
@@ -2017,16 +2171,24 @@ fn draw_worker_source_detail(
 
 /// `head → base`: the head branch (dim, cut at `head_max`), an arrow ("vs" in a narrow pane)
 /// and the base branch's picker.
-fn draw_branches(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) Error!void {
-    const label = ctx.label_size(.{ .role = .small, .style = .caption }, view.head());
-    const head = ctx.metrics.text_width(label.width);
-    const head_width = @min(head + ctx.metrics.gap(.label_overhang), sizes.head_max);
+fn draw_branches(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    pane_width: f32,
+    head_width: f32,
+) Error!void {
     _ = try ymui.box_begin(ctx, @src(), .{
         .tag = "head",
         .width = .{ .fixed = head_width },
         .clip_x = true,
     });
-    _ = try ymui.label(ctx, @src(), view.head(), .{
+    // The head ellipsizes in its box (src/gui/app_panel.odin:361-362, label_ellipsis).
+    var head_buffer: [BRANCH_BYTES_MAX + ELLIPSIS.len]u8 = undefined;
+    const caption: ymui.metrics.LabelType = .{ .role = .small, .style = .caption };
+    const room = head_width - ctx.metrics.gap(.label_overhang);
+    const head = clip_head_utf8(ctx, caption, view.head(), room, &head_buffer);
+    if (head.len > ELLIPSIS.len) _ = try ymui.label(ctx, @src(), head, .{
         .role = .small,
         .type_style = .caption,
         .color = .muted,
