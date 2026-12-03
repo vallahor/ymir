@@ -3,6 +3,7 @@ const std = @import("std");
 const ymir_app = @import("ymir_app");
 const App = ymir_app.App;
 const Renderer = @import("gui").window.Renderer;
+const Timeline = @FieldType(App, "timeline");
 
 const LOADS_PER_FRAME_MAX: u32 = 4;
 
@@ -44,20 +45,26 @@ pub fn open(app: *App, renderer: *Renderer) bool {
         changed = true;
     }
 
+    const timelines = [_]*const Timeline{ &app.timeline, &app.worker_timeline };
     for (0..LOADS_PER_FRAME_MAX) |_| {
-        const src = app.images.take_load_request() orelse break;
-        defer app.gpa.free(src);
-        const maybe_bytes = app.images.read_bytes(renderer.io, app.gpa, src) catch null;
-        const bytes = maybe_bytes orelse {
-            app.images.complete_load(
-                app.gpa,
-                src,
-                .{ .failed = .{ .retryable = false } },
-                renderer.now_ms(),
-            ) catch |err| std.log.warn("Image load state error: {t}", .{err});
+        const read = app.images.read_next(
+            app.gpa,
+            renderer.io,
+            &timelines,
+            renderer.now_ms(),
+        ) catch |err| {
+            std.log.warn("Image load state error: {t}", .{err});
             changed = true;
-            continue;
+            break;
+        } orelse break;
+        changed = true;
+        const loaded = switch (read) {
+            .ready => |loaded| loaded,
+            .completed => continue,
         };
+        const src = loaded.src;
+        const bytes = loaded.bytes;
+        defer app.gpa.free(src);
         defer app.gpa.free(bytes);
         if (renderer.register_image(bytes)) |source| {
             if (renderer.image_size(source)) |size| {

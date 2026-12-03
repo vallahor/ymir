@@ -114,6 +114,9 @@ pub const Message = struct {
     display: bool = true,
     /// `ymirNotice`: the agent's own message in the user role, not a prompt.
     notice: bool = false,
+    /// The image parts as the wire `images` array (empty: none), as the host's user item
+    /// carries them.
+    images: Span = .empty,
 };
 
 pub const Tool = struct {
@@ -488,6 +491,31 @@ const Decoder = struct {
         }
     }
 
+    /// The image parts of a content as the wire `images` JSON array; empty: none.
+    fn content_images(decoder: Decoder, content: ?Value) DecodeError!Span {
+        const value = content orelse return .empty;
+        if (value != .array) return .empty;
+        var out: std.Io.Writer.Allocating = .init(decoder.arena);
+        const w = &out.writer;
+        var count: u32 = 0;
+        for (value.array.items) |part| {
+            const object = object_of(part) orelse continue;
+            const kind = std.meta.stringToEnum(PartKind, string_of(object.get("type"))) orelse
+                return error.BadAgentLine;
+            if (kind != .image) continue;
+            const format = "{s}{{\"mime_type\":{f},\"base64\":{f}}}";
+            w.print(format, .{
+                if (count == 0) "[" else ",",
+                std.json.fmt(string_of(object.get("mimeType")), .{}),
+                std.json.fmt(string_of(object.get("data")), .{}),
+            }) catch return error.OutOfMemory;
+            count += 1;
+        }
+        if (count == 0) return .empty;
+        w.writeByte(']') catch return error.OutOfMemory;
+        return decoder.add(out.written());
+    }
+
     fn message(decoder: Decoder, value: Value) DecodeError!Message {
         const object = object_of(value) orelse return error.BadAgentLine;
         const role = std.meta.stringToEnum(Role, string_of(object.get("role"))) orelse
@@ -506,6 +534,7 @@ const Decoder = struct {
             .loaded_skill = try decoder.add(loaded_skill),
             .display = if (object.get("display")) |shown| shown != .bool or shown.bool else true,
             .notice = bool_of(object.get("ymirNotice")),
+            .images = try decoder.content_images(content),
         };
     }
 
@@ -843,10 +872,12 @@ pub const Translator = struct {
                 if (translator.users == 0) translator.users = 1;
                 const count = translator.users;
                 try line.item(.@"item.completed", "u", count, "user_message", "completed");
-                try w.print("{{\"text\":{f},\"x-ymir/notice\":{}}}", .{
+                try w.print("{{\"text\":{f},\"x-ymir/notice\":{}", .{
                     std.json.fmt(list.text(item.text), .{}),
                     item.notice,
                 });
+                if (item.images.len > 0) try w.print(",\"images\":{s}", .{list.text(item.images)});
+                try w.writeByte('}');
                 try line.end_item();
             },
             .assistant => {
@@ -1174,6 +1205,25 @@ test "headless agent: a skill marker loads a skill only in its own session" {
     try std.testing.expect(!owner.skill_loaded(&list, "tables"));
     try std.testing.expect(!other.skill_loaded(&list, "pdf"));
     try std.testing.expectEqual(1, owner.loaded_skills.items.len);
+}
+
+// no reference test: the headless agent is a capture fixture of this tree; the wire shape is
+// `UserMessageData.images` (server/src/wire/protocol.zig:206-215).
+test "headless agent: the image parts of a user message become the item's images" {
+    const gpa = std.testing.allocator;
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    const line = "{\"type\":\"message_start\",\"message\":{\"role\":\"user\",\"content\":[" ++
+        "{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"image\",\"data\":\"AA\"," ++
+        "\"mimeType\":\"image/png\"}]}}";
+    const event = try decode_line(&list, gpa, line);
+    try std.testing.expectEqualStrings(
+        "[{\"mime_type\":\"image/png\",\"base64\":\"AA\"}]",
+        list.text(list.get(event).message_start.images),
+    );
+    const plain = try decode_line(&list, gpa, "{\"type\":\"message_start\",\"message\":" ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"no\"}]}}");
+    try std.testing.expectEqual(0, list.get(plain).message_start.images.len);
 }
 
 test "headless agent: the lines of a turn decode into typed events" {
