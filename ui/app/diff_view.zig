@@ -29,6 +29,7 @@ const Element = elements.Element;
 const div = elements.div;
 const Cx = elements.Cx(DiffView);
 const DiffStat = ymui.components.DiffStat;
+const Gap = ymui.components.Gap;
 const IconButton = ymui.components.IconButton;
 const ListRow = ymui.components.ListRow;
 const Picker = ymui.components.Picker;
@@ -1026,7 +1027,7 @@ fn tab_begin(
         .panel_tab => sizes.tab_pad,
         .open_file_tab => @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1),
     };
-    try space(ctx, @src(), inset);
+    try Gap.put_w(ctx, @src(), inset);
     return id;
 }
 
@@ -1090,18 +1091,18 @@ pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) 
     const role_icon = tab.role_icon orelse .none;
     var pill = try tree.begin(ctx, div().flex_row().h(.{ .fixed = sizes.hover_height })
         .bg(if (!tab.active and hit.hovered) .hover else .none).rounded(.inner).items_center()
-        .child(blank(sizes.tab_pad))
+        .child(Gap.w(sizes.tab_pad))
         .child(tab_icon(role_icon, tab.icon_color, .normal))
-        .child(blank(if (role_icon != .none) sizes.tab_gap else 0))
+        .child(Gap.w(if (role_icon != .none) sizes.tab_gap else 0))
         .child(tab_icon(if (tab.pinned) .oct_pin else .none, .muted, .normal))
-        .child(blank(if (tab.pinned) sizes.tab_gap else 0))
+        .child(Gap.w(if (tab.pinned) sizes.tab_gap else 0))
         .child(tab_icon(tab.icon, ink, .small))
-        .child(blank(if (tab.icon != .none) sizes.tab_gap else 0))
+        .child(Gap.w(if (tab.icon != .none) sizes.tab_gap else 0))
         .child(elements.text(tab.label).text_role(.small).text_color(ink).whitespace_nowrap())
-        .child(blank(if (close_tag.len > 0) sizes.tab_gap else 0)));
+        .child(Gap.w(if (close_tag.len > 0) sizes.tab_gap else 0)));
     const closed = close_tag.len > 0 and
         try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
-    try pill.lower(ctx, blank(if (close_tag.len > 0) sizes.tab_pad / 2 else sizes.tab_pad));
+    try pill.lower(ctx, Gap.w(if (close_tag.len > 0) sizes.tab_pad / 2 else sizes.tab_pad));
     pill.end(ctx);
     if (tab.underlined) {
         const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));
@@ -1310,7 +1311,7 @@ pub fn panel_strip(
         .icon_size = .small,
         .wrap = .none,
     });
-    try space(ctx, @src(), sizes.tab_gap);
+    try Gap.put_w(ctx, @src(), sizes.tab_gap);
     const title = switch (view.surface) {
         .diff => "Diff",
         .git => if (view.git_is_jj) "jj" else "Git",
@@ -1341,11 +1342,11 @@ pub fn panel_strip(
             .wrap = .none,
         });
     }
-    try space(ctx, @src(), sizes.tab_gap);
+    try Gap.put_w(ctx, @src(), sizes.tab_gap);
     if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "tab_close")) {
         action = .close;
     }
-    try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
+    try Gap.put_w(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
     if (opened) |name| {
         // reference: src/gui/app_panel.odin:98 and app_surfaces.odin:132-135,163: the File
@@ -1361,14 +1362,14 @@ pub fn panel_strip(
             .icon_size = .small,
             .wrap = .none,
         });
-        try space(ctx, @src(), sizes.tab_gap);
+        try Gap.put_w(ctx, @src(), sizes.tab_gap);
         _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
             .color = .text,
             .role = .small,
             .type_style = .caption,
             .wrap = .none,
         });
-        try space(ctx, @src(), sizes.tab_gap);
+        try Gap.put_w(ctx, @src(), sizes.tab_gap);
         const close_tag = "file_tab_close";
         const closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
         if (closed) {
@@ -1376,7 +1377,7 @@ pub fn panel_strip(
             view.file_shown = false;
             ctx.refresh(@src());
         }
-        try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
+        try Gap.put_w(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
         ymui.row_end(ctx);
         if (!file_on and !closed) if (ctx.target_of(file_tab)) |target| {
             if (ymui.element.clicked(ctx, @src(), target)) {
@@ -1897,7 +1898,7 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
     if (view.count > 0) {
         const stat = DiffStat.new(pass.totals.add, pass.totals.del, m.gap(.sm));
         row = row.child(div().tag("diff_counts").flex_row().items_center().child(stat))
-            .child(blank(m.gap(.xs)));
+            .child(Gap.w(m.gap(.xs)));
     }
     const stale = view.stale and !view.pick.recorded();
     if (stale) {
@@ -2329,18 +2330,18 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     row = row
         .child(icon_cell(pixels, ymui.components.Chevron.new(file.open), sizes.row_icon))
         .child(icon_cell(pixels, ymui.components.Icon.file(file.icon), sizes.row_icon))
-        .child(blank(if (pixels) m.gap(.toolbar_pad) else 0))
+        .child(Gap.w(if (pixels) m.gap(.toolbar_pad) else 0))
         .child(row_path(view.path(index), path_color(view, index)))
-        .child(blank(gap))
+        .child(Gap.w(gap))
         .child(IconButton.row("copy", if (copied) .check else .copy, button)
             .tag(frame_tag(window, "copy", index)).no_tab_stop().selected(copied)
             .on_click(row_listener(cx, .copy)))
-        .child(blank(gap))
+        .child(Gap.w(gap))
         .child(IconButton.row("open", .file, button)
         .tag(frame_tag(window, "open", index)).no_tab_stop()
         .on_click(row_listener(cx, .open)));
     if (view.stage_buttons) {
-        row = row.child(blank(gap)).child(IconButton.row("stage", .plus, button)
+        row = row.child(Gap.w(gap)).child(IconButton.row("stage", .plus, button)
             .tag(frame_tag(window, "stage", index)).no_tab_stop()
             .on_click(row_listener(cx, .stage)));
     }
@@ -2348,7 +2349,7 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     const count_gap = if (pixels) m.gap(.toolbar_pad) + overhang else 0;
     return row.child(div().flex_1())
         .child(DiffStat.new(file.add, file.del, count_gap))
-        .child(blank(overhang));
+        .child(Gap.w(overhang));
 }
 
 fn row_listener(cx: *const RowCx, action: RowAction) elements.Listener {
@@ -2651,7 +2652,7 @@ fn render_tree(pass: *TreePass, window: *elements.Window, cx: *TreeCx) Element {
             .bg(if (picked) .selection else .none).rounded(.inner).overflow_x_hidden()
             .on_click(cx.listener_with(tree_pick, index));
         if (node.depth > 0) {
-            row = row.child(blank(if (pixels)
+            row = row.child(Gap.w(if (pixels)
                 @as(f32, @floatFromInt(@min(node.depth, 8))) * TREE_INDENT_PX * scale
             else
                 @as(f32, @floatFromInt(@min(node.depth, 4)))));
@@ -2889,23 +2890,10 @@ fn square(
     });
 }
 
-/// An empty element `width` wide; none for a width of 0.
-fn blank(width: f32) Element {
-    if (width <= 0) return .none;
-    return div().w(.{ .fixed = width });
-}
-
 /// A tab's icon; none for no icon.
 fn tab_icon(icon: Icon, ink: ColorToken, size: ymui.command.IconSize) Element {
     if (icon == .none) return .none;
     return ymui.components.Icon.new(icon).icon_size(size).text_color(ink);
-}
-
-/// An empty place `width` wide; none for a width of 0.
-fn space(ctx: *Context, src: SourceLocation, width: f32) Error!void {
-    if (width <= 0) return;
-    _ = try ymui.box_begin(ctx, src, .{ .width = .{ .fixed = width } });
-    ymui.box_end(ctx);
 }
 
 test "diff view: only the revealed file pulses until its deadline" {
