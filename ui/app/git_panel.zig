@@ -1738,8 +1738,8 @@ pub const Panel = struct {
     }
 
     fn draw_stash_tab(panel: *Panel, ctx: *Context) Error!void {
-        const stash_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_stash_tab").w(.grow).p(.sm).gap(.sm));
+        const stash_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_stash_tab"));
         defer stash_tab.end(ctx);
 
         // Stash composer
@@ -1811,8 +1811,8 @@ pub const Panel = struct {
         for (panel.stashes.items, 0..) |st, idx| {
             const opened = panel.is_open("z", st.ref);
             const column_id = try ctx.make_id(@src(), .{ .number = idx });
-            const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
-                .flex_col().w(.grow).gap(.xs));
+            const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+                .with_id(column_id));
             defer column.end(ctx);
 
             var lbl_buf: [256]u8 = undefined;
@@ -1829,8 +1829,8 @@ pub const Panel = struct {
             }
 
             if (opened) {
-                const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
-                    .px(.sm).gap(.xs));
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                    .at(@src()));
                 defer row.end(ctx);
 
                 if (try ymui.buttons.button(ctx, @src(), Strings.apply, .{
