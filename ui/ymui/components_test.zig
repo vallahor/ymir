@@ -355,6 +355,51 @@ test "components: IconButton parity, tooltip on hover, and loading state" {
     try expect_equal(@as(u32, 1), view.fired);
 }
 
+const PlainOld = struct {
+    pub fn run(_: @This(), ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
+        _ = try component.icon_button(ctx, @src(), .close, .{ .tag = "x", .tip = "Close" });
+        element.box_end(ctx);
+    }
+};
+
+const PlainNew = struct {
+    fired: u32 = 0,
+
+    pub fn render(plain: *PlainNew, _: *Window, cx: *elements.Cx(PlainNew)) Element {
+        _ = plain;
+        return div().gap(.sm).p(.sm).child(IconButton.plain("x", .close).tag("x")
+            .tooltip_with("Close", .{ .side = .below }).on_click(cx.listener(clicked)));
+    }
+
+    fn clicked(plain: *PlainNew, _: *elements.Cx(PlainNew)) void {
+        plain.fired += 1;
+    }
+};
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "components: IconButton.plain records as component.icon_button, and a click fires" {
+    for ([_]metrics.Metrics{ PIXELS, .cells(40, 8) }) |frame_metrics| {
+        const old_ctx = try Context.create(gpa, .{});
+        defer old_ctx.destroy(gpa);
+        var old_t: Testing = .init(gpa, frame_metrics);
+        defer old_t.deinit();
+        _ = try old_t.settle(old_ctx, PlainOld{});
+        const new_ctx = try Context.create(gpa, .{});
+        defer new_ctx.destroy(gpa);
+        var new_t: Testing = .init(gpa, frame_metrics);
+        defer new_t.deinit();
+        var view: PlainNew = .{};
+        const root: elements.Root(PlainNew) = .{ .view = &view };
+        _ = try new_t.settle(new_ctx, root);
+        try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+        try new_t.click_tag(new_ctx, "x");
+        _ = try new_t.settle(new_ctx, root);
+        try expect_equal(@as(u32, 1), view.fired);
+    }
+}
+
 // no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Input element builder.
 test "components: Input wraps text_input with change, submit, invalid, and disabled" {
     const View = struct {
@@ -368,11 +413,8 @@ test "components: Input wraps text_input with change, submit, invalid, and disab
 
         pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
             return div().flex_col().w_full().p(.xs).child(
-                Input.new("name", &v.buf, .{
-                    .placeholder = "Type name",
-                    .invalid = v.invalid,
-                    .disabled = v.disabled,
-                })
+                Input.new(.none).value(&v.buf).placeholder("Type name").invalid(v.invalid)
+                    .disabled(v.disabled).element().id("name")
                     .tag("field")
                     .on_change(cx.listener(@This().on_change))
                     .on_submit(cx.listener(@This().on_submit)),
@@ -686,7 +728,7 @@ test "components: frames after the first allocate nothing" {
             return div().flex_col().gap(.xs).p(.xs)
                 .child(Button.new("b").tag("b").label("Go").on_click(cx.listener(@This().hit)))
                 .child(IconButton.new("ib", .refresh).tooltip("Refresh"))
-                .child(Input.new("in", &v.buf, .{ .placeholder = "x" }))
+                .child(Input.new(.none).value(&v.buf).placeholder("x").element().id("in"))
                 .child(Tabs.new("t", &v.tab, &.{ "A", "B" }, .{}))
                 .child(Popover.new().element("p", &v.open, Button.new("pt").label("P")));
         }

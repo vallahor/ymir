@@ -4,25 +4,24 @@ real_approval: the fake provider has no --rules (the model's write call)
 real_reconnect: right pane: no host strip and no Restart host flow
 a11y_keys_commits: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_diff: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
-a11y_keys_menus: needs host state: workers
+a11y_keys_menus: workers fixture runs; fails at line 9: still drawn after 5000 ms
 a11y_keys_tips: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
 a11y_status: sidebar: no project groups: does not draw "No Project" (line 17)
 ask_queue_gap: does not draw "queued while it works" (line 11)
 authorized_continuation: the Working-for status: does not draw "Working for" (line 4)
-automatic_notices: needs host state: workers
 bash_progress: the tool-group row (N tools): does not draw "1 tools" (line 8)
 bash_progress_nested: does not draw "2 retained calls" (line 10)
-breadcrumb: needs host state: workers
+breadcrumb: workers fixture runs; fails at line 8: not drawn: "=launch" #1
 btw: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 13)
 btw_mode: composer: the mode picker: does not draw "=Full access · sandbox ▾" (line 6)
-btw_tabs: needs host state: workers
-center_tabs: needs host state: workers
+btw_tabs: workers fixture runs; fails at line 11: not drawn: "=/btw" #1
+center_tabs: workers fixture runs; fails at line 14: not drawn: "1 tools" #1
 claim_notices: does not draw "Working on it." (line 12)
 code_blocks: drawn 1 times, want none (line 18)
 code_run: does not draw "<Play>" (line 11)
 compact_counts_zero: the Changes view (git): does not draw "=Changes" (line 12)
 compact_live_chat: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-complete_reference_chip: needs host state: workers
+complete_reference_chip: workers fixture runs; fails at line 8: not drawn: "Worker reference" #2
 context_meter_unknown: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 context_reduction_estimates: does not draw "History summarized · ~145,123 → ~98,765 tokens" (line 7)
 context_tokens: paste file src/gui/app_tokens.odin: FileNotFound (line 5)
@@ -60,7 +59,7 @@ git_w1_commit: a git/jj view: stays skipped
 git_w1_stage: a git/jj view: stays skipped
 grammars_notice: needs host state: grammars
 held_continue: UnknownEventType agent (line 7)
-human_agent_cards: needs host state: planner
+human_agent_cards: planner fixture runs; fails at line 11: not drawn: "=worker" #1
 images: timeline: the tool-group row (N tools): does not draw "1 tools" (line 5)
 jj_conflict: a git/jj view: stays skipped
 jj_diff_readonly: a git/jj view: stays skipped
@@ -78,10 +77,10 @@ mention_symbols: the scripted host finds no files (headless_run.zig find_files):
 mic: voice input: does not draw "<Mic>" (line 8)
 mic_field: timeline: no ask_user card (Other row, line 15)
 mic_spacing: voice input: does not draw "<Mic>" (line 6)
-microui_planner: needs host state: planner
-modal_covers: needs host state: workers
+microui_planner: planner fixture runs; fails at line 14: not drawn: "https://example.invalid/microui-covered-link" #1
+modal_covers: workers fixture runs; fails at line 22: not drawn: "Keep files" #1
 more_payload: UnknownCommandType agent (line 9)
-more_profiler: needs host state: workers
+more_profiler: workers fixture runs; fails at line 6: not drawn: "Measure the session" #1
 native_executed: the tool-group row (N tools): does not draw "1 tools" (line 12)
 nested_diff_patch: the Changes view (git): does not draw "=Changes" (line 12)
 notice_batch: does not draw "yw_one · Message → me" (line 5)
@@ -101,10 +100,10 @@ p246_matrix/worker_plan: does not draw "The agent wants 64 workers" (line 4)
 palette_actions: the Actions menu: does not draw "Actions" (line 5)
 panel_btn_style: right pane: the Changes view (git): does not draw "a_big.txt" (line 6)
 panel_keep: right pane: the Changes view (git): does not draw "a01.txt" (line 8)
-panel_keep_worker: needs host state: workers
+panel_keep_worker: workers fixture runs; fails at line 9: not drawn: "a01.txt" #1
 panel_max: right pane: the Changes view (git): does not draw "a_big.txt" (line 5)
-plan_running: needs host state: planner
-plan_tab: needs host state: planner
+plan_running: planner fixture runs; fails at line 15: not drawn: "The grammar lives in parse.odin" #1
+plan_tab: planner fixture runs; fails at line 24: not drawn: "Two workers split it" #1
 plugins_client: menus: no client plugins in the palette: does not draw "A client-only palette callback" (line 6)
 pr_detail: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 pr_error: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
@@ -128,12 +127,11 @@ select_bubble: the clipboard is "" (line 23)
 select_bubble_clipped: the tool-group row (N tools): does not draw "1 tools" (line 15)
 select_units: the tool-group row (N tools): does not draw "1 tools" (line 16)
 settings_plugins: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-settings_quota_migrate: needs host state: workers
 settings_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 sidebar_dots: sidebar: no project groups: does not draw "No Project" (line 17)
 sidebar_fold_height: sidebar: no project groups: does not draw "No Project" (line 4)
 sidebar_hide: sidebar: the session context menu: does not draw "Hide session" (line 14)
-sidebar_layout_followup: needs host state: workers
+sidebar_layout_followup: workers fixture runs; times out after 180 s
 sidebar_menus: sidebar: the session context menu: does not draw "Rename" (line 7)
 # Skills Settings: install from a Git link and check for Git updates are not covered.
 skills: sidebar: the session … menu: does not draw "<Ellipsis>" (line 7)
@@ -142,15 +140,14 @@ spend_alert: needs host state: usage
 steer_images_stop: the Working-for status: does not draw "Working for" (line 5)
 storage_worktrees: settings: does not draw "<Oct_Gear>" (line 6)
 surfaces: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-tab_stops: needs host state: workers
 tabs_follow: center tabs: the reference runner's tabs-native command (line 9)
-tabs_order: needs host state: workers
-tabs_scroll: needs host state: workers
-tabs_scroll_reverse: needs host state: workers
+tabs_order: workers fixture runs; fails at line 9: item 2 is not right of the one before (54 <= 54)
+tabs_scroll: workers fixture runs; fails at line 10: not drawn: "Task number 7 for the strip" #2
+tabs_scroll_reverse: workers fixture runs; fails at line 8: not drawn: "Reverse tab scrolling" #1
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 themes_targino_source: the headless runner has no expect-fill command (line 15)
-themes_workers: needs host state: workers
+themes_workers: the Interface theme control reads "Server theme", the reference "Classic (default)" (line 11); open user question
 thinking: does not draw "0 tools" (line 12)
 tool_output: drawn 1 times, want none (line 16)
 tooltip: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
@@ -158,7 +155,7 @@ usage_gpt: needs host state: usage
 usage_gpt_error: needs host state: usage
 view_keep: right pane: no Git panel: does not draw "<Plus>" (line 13)
 vis2_agent_signal: does not draw "The agent was stopped by SIGKILL" (line 4)
-vis2_worker_result: needs host state: workers
+vis2_worker_result: workers fixture runs; fails at line 37: not drawn: "— All 12 tests pass" #1
 vis3_turn: the opened "5 tools" group does not draw "+1" (line 59)
 vis_delegate_wait: the tool-group row (N tools): does not draw "2 tools" (line 19)
 vis_working_holds: does not draw "error: 529 overloaded_error" (line 14)
@@ -167,45 +164,35 @@ wave1_pr_btns: the reference start screen (Main, the project header and Settings
 wave1_stage_btns: right pane: a git/jj view: does not draw "<Plus>" (line 5)
 wave2_diff_menus: git branches (the work folder is no git repo): does not draw "=feat" (line 17)
 wave2_menus: sidebar: the session context menu: does not draw "Mark as unread" (line 7)
-wave2_quit: needs host state: workers
-wave2_wcu: needs host state: workers
+wave2_wcu: workers fixture runs; fails at line 9: not drawn: "Keep files" #1
 wave3_end_shortcuts: sidebar: the session context menu: does not draw "=End session" (line 9)
 wave3_order: the session … menu: does not draw "<Ellipsis>" (line 8)
 wave3_surf_keys: git branches (the work folder is no git repo): does not draw "=feat" (line 18)
-worker_assigned_plan: needs host state: planner
-worker_chrome_cleanup: needs host state: workers
-worker_detail: needs host state: workers
-worker_diff_header: needs host state: workers
-worker_diff_source: needs host state: workers
-worker_limits: needs host state: workers
-worker_link: needs host state: workers
-worker_missing_cards: needs host state: workers
-worker_newer_schema: needs host state: workers
-worker_own_plan_button: needs host state: planner
-worker_plan_button: needs host state: planner
-worker_plan_footer: needs host state: planner
-worker_plan_history: needs host state: planner
-worker_plan_popup: needs host state: planner
-worker_plan_popup_close: needs host state: planner
-worker_plan_task_page: needs host state: planner
-worker_reference_chips: needs host state: workers
-worker_repo_counts: needs host state: planner
-worker_review_nest: needs host state: workers
-worker_role_icons: needs host state: workers
-worker_role_metadata: needs host state: workers
-worker_shared_diff_source: needs host state: workers
-worker_spawn_hierarchy: needs host state: workers
-worker_states: needs host state: workers
-worker_stats: needs host state: planner
-worker_truthful_progress: needs host state: planner
-worker_waiting_status: needs host state: workers
+worker_assigned_plan: planner fixture runs; fails at line 19: not drawn: "Preserve existing entries" #1
+worker_chrome_cleanup: workers fixture runs; fails at line 5: not drawn: "Cleanup pending" #1
+worker_detail: workers fixture runs; fails at line 31: not drawn: "Assigned step 2: active" #1
+worker_diff_header: workers fixture runs; fails at line 41: not drawn: "=Worktree changes" #1
+worker_limits: workers fixture runs; fails at line 8: not drawn: "Queued: at most 2 workers of this session run at once" #1
+worker_link: workers fixture runs; fails at line 15: not drawn: "=lexer" #1
+worker_missing_cards: workers fixture runs; fails at line 53: not drawn: "8% · 76k/1M" #1
+worker_plan_button: planner fixture runs; fails at line 21: not drawn: "- Read the old parser" #1
+worker_plan_footer: planner fixture runs; fails at line 12: not drawn: "Worker-owned plan" #1
+worker_plan_history: planner fixture runs; fails at line 15: not drawn: "Current content unchanged by browsing" #1
+worker_plan_popup: planner fixture runs; fails at line 11: not drawn: "The popup describes the whole plan" #1
+worker_plan_popup_close: planner fixture runs; fails at line 38: not drawn: "P1 · open" #1
+worker_plan_task_page: planner fixture runs; fails at line 14: not drawn: "Task:" #1
+worker_reference_chips: workers fixture runs; fails at line 10: not drawn: "typed-runtime-implementation" #1
+worker_role_metadata: workers fixture runs; fails at line 16: not drawn: "supervisor · review · worker" #1
+worker_shared_diff_source: workers fixture runs; fails at line 4: not drawn: "Shared fixture Main" #1
+worker_stats: planner fixture runs; fails at line 25: not drawn: "claude-sonnet-4-6 · reported $0.42 · ctx 8%" #1
+worker_truthful_progress: planner fixture runs; fails at line 6: not drawn: "=worker: Count" #2
+worker_waiting_status: workers fixture runs; fails at line 12: not drawn: "Parent plan P1 · scope unknown" #1
 workers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-workers_cleanup: needs host state: workers
-workers_cleanup_modal: needs host state: workers
-workers_cleanup_pending: needs host state: workers
-workers_cleanup_resolve: needs host state: workers
-workers_near: needs host state: workers
+workers_cleanup: workers fixture runs; fails at line 26: not drawn: "=Unnamed worker" #4
+workers_cleanup_modal: workers fixture runs; fails at line 9: not drawn: "Keep files" #1
+workers_cleanup_pending: workers fixture runs; fails at line 31: not drawn: "Keep files" #1
+workers_cleanup_resolve: workers fixture runs; fails at line 23: not drawn: "Keep files" #1
+workers_near: workers fixture runs; fails at line 5: the app sent no prompt in 5000 ms
 wrap_lines: the tool-group row (N tools): does not draw "1 tools" (line 40)
-ymir_worker_model: needs host state: workers
-ymir_workers: needs host state: workers
+ymir_worker_model: workers fixture runs; fails at line 10: not drawn: "Tune the model" #2
 ymui_buttons: right pane: the Changes view (git): does not draw "a_big.txt" (line 6)

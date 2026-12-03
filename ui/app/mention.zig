@@ -1259,7 +1259,9 @@ pub const Tokens = struct {
     /// Format a citation chip label ("Quote · first words…") from blockquote `body`.
     /// reference: src/gui/app_select.odin:501-521 (cite_label)
     pub fn cite_label(body: []const u8, use_nbsp: bool, buffer: *[LABEL_BYTES_MAX]u8) []const u8 {
-        const preview_max: usize = 28;
+        // The bytes of the quote's first words in the label (reference: CITE_LABEL_MAX,
+        // src/gui/app_select.odin:28).
+        const preview_max: usize = 24;
         const sep = if (use_nbsp) NBSP else " ";
         var w: std.Io.Writer = .fixed(buffer);
         w.writeAll("Quote") catch unreachable;
@@ -1275,13 +1277,16 @@ pub const Tokens = struct {
             var words = std.mem.tokenizeAny(u8, line, " \t\r");
             while (words.next()) |word| {
                 const extra: usize = if (word_count > 0) 1 else 0;
-                if (preview_len + extra + word.len > preview_max) {
+                // The reference counts a space before the first word too.
+                if (preview_len + 1 + word.len > preview_max) {
                     if (word_count == 0) {
+                        // One long word: up to its last rune that starts within the limit.
                         var cut: usize = 0;
                         var it = std.unicode.Utf8Iterator{ .bytes = word, .i = 0 };
-                        while (it.nextCodepointSlice()) |cp| {
-                            if (cut + cp.len > preview_max) break;
-                            cut += cp.len;
+                        while (it.i <= preview_max) {
+                            const at = it.i;
+                            _ = it.nextCodepointSlice() orelse break;
+                            cut = at;
                         }
                         w.writeAll(word[0..cut]) catch break :outer;
                     }
@@ -1839,4 +1844,15 @@ test "mention: at send a chip becomes [Context #n] and its text follows the pros
     });
     try testing.expectEqualStrings(expected, sent);
     try testing.expectEqualStrings("no chip", try tokens.expand(arena, "no chip"));
+}
+
+// reference: src/gui/app_select_test.odin:77-78 (cite_label: the first words up to
+// CITE_LABEL_MAX bytes, then "…")
+test "mention: a quote chip label takes the first words of the quote" {
+    var buffer: [LABEL_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Quote · The quick brown fox…",
+        Tokens.cite_label("The quick brown fox jumps over the lazy dog", false, &buffer),
+    );
+    try testing.expectEqualStrings("Quote · short", Tokens.cite_label("short", false, &buffer));
 }

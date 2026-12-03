@@ -1,6 +1,11 @@
-//! A text input with optional addons on either side.
+//! A text input with optional addons on either side:
+//! `InputGroup.new(key).value(&buffer).prefix(.{ .text = "$" }).show(ctx, @src())`.
+//! `.search()` makes a search field: a search icon, a clear button, and Escape clears.
+
+const InputGroup = @This();
 
 const std = @import("std");
+const Input = @import("input.zig");
 const buttons = @import("buttons.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
@@ -40,13 +45,20 @@ pub const Button = struct {
     disabled: bool = false,
 };
 
-pub const Options = struct {
-    key: ids.Key = .none,
+key: ids.Key = .none,
+/// The text; `show` needs it. It lives for the frame that draws the group.
+target: ?*text_input.TextBuffer = null,
+look: Look = .{},
+searching: bool = false,
+clear_button: Clear = .{},
+
+const Look = struct {
     tag: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
     width: element.Sizing = .grow,
-    input: text_input.InputOptions = .{},
+    /// The input; its buffer is the group's `value`.
+    input: Input = .{},
     prefix: Addon = .none,
     suffix: Addon = .none,
     /// Extra add-ons follow the legacy slot on each side, in slice order.
@@ -54,15 +66,10 @@ pub const Options = struct {
     suffixes: []const Addon = &.{},
 };
 
-pub const SearchOptions = struct {
-    key: ids.Key = .none,
+/// The clear button of a search field.
+const Clear = struct {
     tag: []const u8 = "",
-    disabled: bool = false,
-    tab_index: u16 = 0,
-    width: element.Sizing = .grow,
-    input: text_input.InputOptions = .{ .placeholder = "Search" },
-    clear_tag: []const u8 = "",
-    clear_label: []const u8 = "Clear search",
+    label: []const u8 = "Clear search",
 };
 
 pub const Result = struct {
@@ -75,55 +82,131 @@ pub const Result = struct {
     cleared: bool = false,
 };
 
-pub fn input_group(
-    ctx: *Context,
-    src: SourceLocation,
-    buffer: *text_input.TextBuffer,
-    options: Options,
-) Error!Result {
-    if (options.prefixes.len > ADDONS_MAX) return error.ElementsFull;
-    if (options.suffixes.len > ADDONS_MAX) return error.ElementsFull;
-    return draw(ctx, src, buffer, options, false);
+pub fn new(key: ids.Key) InputGroup {
+    return .{ .key = key };
 }
 
-/// The clear button and an unmodified Escape in the input clear the query.
+pub fn value(group: InputGroup, buffer: *text_input.TextBuffer) InputGroup {
+    var next = group;
+    next.target = buffer;
+    return next;
+}
+
+pub fn tag(group: InputGroup, name: []const u8) InputGroup {
+    var next = group;
+    next.look.tag = name;
+    return next;
+}
+
+/// Disables the input and every add-on.
+pub fn disabled(group: InputGroup, flag: bool) InputGroup {
+    var next = group;
+    next.look.disabled = flag;
+    return next;
+}
+
+/// A nonzero index replaces the tab index of the input.
+pub fn tab_index(group: InputGroup, index: u16) InputGroup {
+    var next = group;
+    next.look.tab_index = index;
+    return next;
+}
+
+pub fn width(group: InputGroup, sizing: element.Sizing) InputGroup {
+    var next = group;
+    next.look.width = sizing;
+    return next;
+}
+
+pub fn input(group: InputGroup, field: Input) InputGroup {
+    var next = group;
+    next.look.input = field;
+    return next;
+}
+
+pub fn prefix(group: InputGroup, face: Addon) InputGroup {
+    var next = group;
+    next.look.prefix = face;
+    return next;
+}
+
+pub fn suffix(group: InputGroup, face: Addon) InputGroup {
+    var next = group;
+    next.look.suffix = face;
+    return next;
+}
+
+/// Add-ons after the `prefix` slot, in slice order: at most `ADDONS_MAX`.
+pub fn prefixes(group: InputGroup, faces: []const Addon) InputGroup {
+    var next = group;
+    next.look.prefixes = faces;
+    return next;
+}
+
+/// Add-ons after the `suffix` slot, in slice order: at most `ADDONS_MAX`.
+pub fn suffixes(group: InputGroup, faces: []const Addon) InputGroup {
+    var next = group;
+    next.look.suffixes = faces;
+    return next;
+}
+
+/// A search field: a search icon before the input and a clear button after it, in place of
+/// the add-ons. The clear button and an unmodified Escape in the input clear the query.
 /// Escape belongs to the IME while it composes. Clearing returns focus to the input.
-pub fn search_input(
-    ctx: *Context,
-    src: SourceLocation,
-    buffer: *text_input.TextBuffer,
-    options: SearchOptions,
-) Error!Result {
-    std.debug.assert(!options.input.multiline);
-    return draw(ctx, src, buffer, .{
-        .key = options.key,
-        .tag = options.tag,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-        .width = options.width,
-        .input = options.input,
-        .prefix = .{ .icon = .search },
-        .suffix = .{ .button = .{
-            .face = .{ .icon = .{ .glyph = .close, .label = options.clear_label } },
-            .tag = options.clear_tag,
-        } },
-    }, true);
+pub fn search(group: InputGroup) InputGroup {
+    var next = group;
+    next.searching = true;
+    return next;
+}
+
+pub fn clear_tag(group: InputGroup, name: []const u8) InputGroup {
+    var next = group;
+    next.clear_button.tag = name;
+    return next;
+}
+
+/// The accessible label of the clear button.
+pub fn clear_label(group: InputGroup, text: []const u8) InputGroup {
+    var next = group;
+    next.clear_button.label = text;
+    return next;
+}
+
+pub fn show(group: InputGroup, ctx: *Context, src: SourceLocation) Error!Result {
+    const buffer = group.target orelse unreachable; // `value` sets the target.
+    var options = group.look;
+    if (!group.searching) {
+        if (options.prefixes.len > ADDONS_MAX) return error.ElementsFull;
+        if (options.suffixes.len > ADDONS_MAX) return error.ElementsFull;
+        return draw(ctx, src, group.key, buffer, options, false);
+    }
+    std.debug.assert(!options.input.look.multiline);
+    if (options.input.look.placeholder.len == 0) options.input.look.placeholder = "Search";
+    options.prefix = .{ .icon = .search };
+    options.suffix = .{ .button = .{
+        .face = .{ .icon = .{ .glyph = .close, .label = group.clear_button.label } },
+        .tag = group.clear_button.tag,
+    } };
+    options.prefixes = &.{};
+    options.suffixes = &.{};
+    return draw(ctx, src, group.key, buffer, options, true);
 }
 
 fn draw(
     ctx: *Context,
     src: SourceLocation,
+    key: ids.Key,
     buffer: *text_input.TextBuffer,
-    options: Options,
-    search: bool,
+    options: Look,
+    searching: bool,
 ) Error!Result {
-    const group_id = try ctx.make_id(src, options.key);
-    var input = options.input;
-    input.disabled = input.disabled or options.disabled;
-    if (options.tab_index != 0) input.tab_index = options.tab_index;
+    const group_id = try ctx.make_id(src, key);
+    var entry = options.input.look;
+    entry.disabled = entry.disabled or options.disabled;
+    if (options.tab_index != 0) entry.tab_index = options.tab_index;
     const input_src = @src();
     // Predict the child ID without registering it. The input registers its own ID.
-    const input_id = ids.make(group_id, input_src, input.key);
+    const input_id = ids.make(group_id, input_src, entry.key);
     var box: element.BoxOptions = .{
         .tag = options.tag,
         .semantic = .group,
@@ -131,47 +214,54 @@ fn draw(
         .gap = .xs,
         .align_y = .center,
     };
-    if (search) {
+    if (searching) {
         box.padding_x = .md;
         box.padding_y = .sm;
         box.gap = .text_pad; // One gap on either side of the editable text.
         box.overlay_border = true;
         const look = element.resolve(ctx, .input, .xs, .{
-            .disabled = input.disabled,
-            .focus = !input.disabled and (input.focus orelse (ctx.focus == input_id)),
-            .invalid = input.invalid,
+            .disabled = entry.disabled,
+            .focus = !entry.disabled and (entry.focus orelse (ctx.focus == input_id)),
+            .invalid = entry.invalid,
         });
         try element.styled_open(ctx, group_id, look, box);
-        input.embedded = true;
-        input.embedded_padding = .none;
+        entry.embedded = true;
+        entry.embedded_padding = .none;
     } else {
         try element.box_open(ctx, group_id, box);
     }
     defer ctx.close();
     var state: AddonState = .{
         .anchor = group_id,
-        .disabled = input.disabled,
-        .tab_index = input.tab_index,
+        .disabled = entry.disabled,
+        .tab_index = entry.tab_index,
         .value = buffer.text(),
     };
     const prefix_fired = try addon(ctx, @src(), options.prefix, state);
     const prefix_actions = try addons(ctx, @src(), options.prefixes, state);
-    const can_clear = search and !input.disabled and !input.read_only;
+    const can_clear = searching and !entry.disabled and !entry.read_only;
     const escape = can_clear and buffer.len > 0 and
-        (input.focus orelse (ctx.focus == input_id)) and take_escape(ctx, src);
+        (entry.focus orelse (ctx.focus == input_id)) and take_escape(ctx, src);
     var result: Result = .{
-        .input = try text_input.text_input(ctx, input_src, buffer, input),
+        .input = try with_look(options.input, buffer, entry).show(ctx, input_src),
         .prefix_fired = prefix_fired,
         .prefix_actions = prefix_actions,
     };
     state.value = buffer.text();
-    if (search) state.disabled = !can_clear or buffer.len == 0;
+    if (searching) state.disabled = !can_clear or buffer.len == 0;
     result.suffix_fired = try addon(ctx, @src(), options.suffix, state);
     result.suffix_actions = try addons(ctx, @src(), options.suffixes, state);
     if (can_clear and (escape or result.suffix_fired) and buffer.len > 0) {
-        try clear(ctx, src, buffer, input, &result);
+        try clear(ctx, src, with_look(options.input, buffer, entry), &result);
     }
     return result;
+}
+
+/// The group's input over `buffer` with the look that the group resolved.
+fn with_look(field: Input, buffer: *text_input.TextBuffer, look: text_input.InputOptions) Input {
+    var resolved = field.value(buffer);
+    resolved.look = look;
+    return resolved;
 }
 
 fn take_escape(ctx: *Context, src: SourceLocation) bool {
@@ -191,12 +281,12 @@ fn take_escape(ctx: *Context, src: SourceLocation) bool {
 fn clear(
     ctx: *Context,
     src: SourceLocation,
-    buffer: *text_input.TextBuffer,
-    options: text_input.InputOptions,
+    field: Input,
     result: *Result,
 ) Error!void {
+    const buffer = field.target orelse unreachable; // `with_look` sets the target.
     if (result.input.focused) {
-        try result.input.apply(ctx, buffer, options, .clear);
+        try result.input.apply(ctx, field, .clear);
     } else {
         buffer.set("") catch unreachable; // An empty query fits any buffer.
         result.input.caret = 0;

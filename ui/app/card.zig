@@ -383,16 +383,16 @@ pub const Card = struct {
                 (if (view.default_text.len > 0) view.default_text else "Type an answer…")
             else
                 "";
-            const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-                .tag = dialogs.dialog_widget(kind, false).tag(),
-                .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
-                .placeholder = placeholder,
-                .placeholder_focused = kind == .input,
-                .multiline = kind == .editor,
-                .enter = if (kind == .editor) .new_line else .submit,
-                .focus = true,
-                .lines = if (kind == .editor) EDITOR_LINES else 1,
-            });
+            const typed = try ymui.Input.new(.none).value(&buffer)
+                .tag(dialogs.dialog_widget(kind, false).tag())
+                .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
+                .placeholder(placeholder)
+                .placeholder_focused(kind == .input)
+                .multiline(kind == .editor)
+                .enter(if (kind == .editor) .new_line else .submit)
+                .focus(true)
+                .lines(if (kind == .editor) EDITOR_LINES else 1)
+                .show(ctx, @src());
             card.input_len = buffer.len;
             if (typed.submitted) answer = .text;
         } else {

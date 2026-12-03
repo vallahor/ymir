@@ -2,13 +2,14 @@
 //! of rows. The caller draws the controls and owns their values.
 //! `SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @src())`.
 const std = @import("std");
+const Input = @import("../input.zig");
 const command = @import("../command.zig");
 const component = @import("../component.zig");
 const context = @import("../context.zig");
 const element = @import("../element.zig");
 const id = @import("../id.zig");
 const Rect = @import("../metrics.zig").Rect;
-const input_group = @import("../input_group.zig");
+const InputGroup = @import("../input_group.zig");
 const scroll = @import("../scroll.zig");
 const scroll_area = @import("../scroll_area.zig");
 const PageColumn = @import("page_column.zig");
@@ -219,14 +220,10 @@ fn rail(
     });
     defer ctx.close();
     var bytes: TagBuffer = undefined;
-    const input = try input_group.search_input(ctx, @src(), query, .{
-        .input = .{
-            .placeholder = "Search settings",
-            .tag = part_tag(&bytes, options.tag, "search", null),
-        },
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-    });
+    const input = try InputGroup.new(.none).value(query).search()
+        .input(Input.new(.none).placeholder("Search settings")
+            .tag(part_tag(&bytes, options.tag, "search", null)))
+        .disabled(options.disabled).tab_index(options.tab_index).show(ctx, @src());
     const lookup = std.mem.trim(u8, query.text(), " \t");
     const state = try ctx.state(SearchState, rail_id, 0, .{});
     const hash = std.hash.Wyhash.hash(0, lookup);

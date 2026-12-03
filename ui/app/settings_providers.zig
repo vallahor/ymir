@@ -926,14 +926,13 @@ fn prov_field(
     _ = try SettingsRow.new(title).key(.{ .text = tag }).description(note).begin(ctx, @src());
     defer SettingsRow.end(ctx);
     var buffer: TextBuffer = .{ .bytes = bytes, .len = len.* };
-    const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .key = .{ .text = tag },
-        .tag = tag,
-        .placeholder = hint,
-        .presentation = if (mask) .password else .plain,
-        .width = .{ .fixed = controls.px(ctx, KEY_FIELD_WIDTH, 34) },
-        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
-    });
+    const typed = try ymui.Input.new(.{ .text = tag }).value(&buffer)
+        .tag(tag)
+        .placeholder(hint)
+        .presentation(if (mask) .password else .plain)
+        .width(.{ .fixed = controls.px(ctx, KEY_FIELD_WIDTH, 34) })
+        .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
+        .show(ctx, @src());
     len.* = buffer.len;
     if (slot < providers.field_ids.len) providers.field_ids[slot] = typed.id;
     return typed.submitted;
@@ -1163,14 +1162,14 @@ fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) 
 fn token_input(ctx: *ymui.Context, providers: *Providers) Error!bool {
     var empty: [0]u8 = .{};
     var buffer: TextBuffer = .init(&empty);
-    const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "provider_key",
-        .placeholder = "Paste setup token",
-        .placeholder_focused = true,
-        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
-        .disabled = providers.asked,
-        .paste_hook = .{ .context = providers, .function = token_paste },
-    });
+    const input = try ymui.Input.new(.none).value(&buffer)
+        .tag("provider_key")
+        .placeholder("Paste setup token")
+        .placeholder_focused(true)
+        .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
+        .disabled(providers.asked)
+        .paste_hook(.{ .context = providers, .function = token_paste })
+        .show(ctx, @src());
     if (input.changed) ctx.refresh(@src());
     if (providers.key_len > 0) {
         _ = try ymui.label(ctx, @src(), "Token ready to save (hidden)", .{

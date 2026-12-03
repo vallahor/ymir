@@ -1,10 +1,11 @@
 //! A swatch trigger with an anchored palette, hex input and optional channel controls.
 
 const std = @import("std");
+const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
-const sliders = @import("slider.zig");
+const Slider = @import("slider.zig");
 const id_file = @import("id.zig");
 const command = @import("command.zig");
 const metrics = @import("metrics.zig");
@@ -278,15 +279,15 @@ fn hex_input(
     var draft = text_input.TextBuffer.init(&state.draft);
     draft.len = state.len;
     if (request.reset) draft.caret_to = draft.len;
-    const input = try text_input.text_input(ctx, @src(), &draft, .{
-        .tag = options.hex_tag,
-        .role = .mono,
-        .accessible_label = "Hex color",
-        .enter = .submit,
-        .height = .{ .fixed = hex_height(ctx, options.size) },
-        .invalid = state.invalid,
-        .focus = if (request.focus) true else null,
-    });
+    const input = try Input.new(.none).value(&draft)
+        .tag(options.hex_tag)
+        .role(.mono)
+        .label("Hex color")
+        .enter(.submit)
+        .height(.{ .fixed = hex_height(ctx, options.size) })
+        .invalid(state.invalid)
+        .focus(if (request.focus) true else null)
+        .show(ctx, @src());
     state.len = @intCast(draft.len);
     const parsed = parse_hex(draft.text()) catch null;
     if (input.changed or input.submitted) {
@@ -405,13 +406,8 @@ fn channel_row(ctx: *Context, channel: Channel, value: *f32, prefix: []const u8)
     const tag = if (prefix.len == 0) "" else std.mem.print(&tags, "{s}.{s}", .{
         prefix, @tagName(channel),
     }) catch "";
-    const changed = try sliders.slider(ctx, @src(), value, .{
-        .tag = tag,
-        .accessible_label = name,
-        .max = channel.maximum(),
-        .step = 1,
-        .width = .grow,
-    });
+    const changed = try Slider.new(.none).value(value).max(channel.maximum()).step(1)
+        .width(.grow).tag(tag).label(name).show(ctx, @src());
     var digits: [3]u8 = undefined; // A channel is at most 360.
     const display = std.mem.print(&digits, "{d}", .{@as(u16, @intFromFloat(value.*))}) catch
         unreachable;

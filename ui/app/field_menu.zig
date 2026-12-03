@@ -88,11 +88,11 @@ pub const Menu = struct {
         menu: *Menu,
         ctx: *ymui.Context,
         src: std.lang.SourceLocation,
-        buffer: *input.TextBuffer,
+        field: ymui.Input,
         can_find_files: bool,
-        options: input.InputOptions,
     ) ymui.context.Error!input.InputResult {
-        var result = try input.text_input(ctx, src, buffer, options);
+        const buffer = field.target orelse unreachable; // `value` sets the target.
+        var result = try field.show(ctx, src);
         menu.field = result.id;
         if (!result.focused) menu.open = false;
         if (!menu.open) return result;
@@ -137,14 +137,14 @@ pub const Menu = struct {
             switch (row) {
                 .cut, .copy => {
                     try ctx.copy(buffer.text()[start..end]);
-                    if (row == .cut) try result.apply(ctx, buffer, options, .{
+                    if (row == .cut) try result.apply(ctx, field, .{
                         .replace_selection = "",
                     });
                 },
-                .paste => try paste(ctx, buffer, options, &result),
-                .select_all => try result.apply(ctx, buffer, options, .select_all),
-                .clear => try result.apply(ctx, buffer, options, .clear),
-                .mention => try result.apply(ctx, buffer, options, .{
+                .paste => try paste(ctx, field, &result),
+                .select_all => try result.apply(ctx, field, .select_all),
+                .clear => try result.apply(ctx, field, .clear),
+                .mention => try result.apply(ctx, field, .{
                     .replace_selection = mention_prefix(buffer.text(), start),
                 }),
                 .attach, .dictate => unreachable, // Disabled until a service can do the work.
@@ -166,15 +166,14 @@ fn mention_prefix(text: []const u8, at: u32) []const u8 {
 
 fn paste(
     ctx: *ymui.Context,
-    buffer: *input.TextBuffer,
-    options: input.InputOptions,
+    field: ymui.Input,
     result: *input.InputResult,
 ) ymui.context.Error!void {
     var scratch: [@import("composer.zig").TEXT_BYTES_MAX]u8 = undefined;
     const raw = ctx.clipboard.read(&scratch) orelse return;
     if (raw.len == 0) return;
-    const chip = if (options.paste_hook) |hook| hook.function(hook.context, raw) else null;
-    try result.apply(ctx, buffer, options, .{ .replace_selection = chip orelse raw });
+    const chip = if (field.look.paste_hook) |hook| hook.function(hook.context, raw) else null;
+    try result.apply(ctx, field, .{ .replace_selection = chip orelse raw });
 }
 
 test {

@@ -2,6 +2,7 @@
 //! each preset, and the ids of the `theme` setting.
 
 const std = @import("std");
+const Input = @import("input.zig");
 const themes = @import("themes.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
@@ -266,7 +267,9 @@ const FocusedField = struct {
     buffer: *text_input.TextBuffer,
 
     pub fn run(screen: FocusedField, ctx: *context.Context) context.Error!void {
-        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .focus = true });
+        _ = try Input.new(.none).value(screen.buffer)
+            .focus(true)
+            .show(ctx, @src());
     }
 };
 

@@ -11,10 +11,13 @@ wait "Build the doorbell" 8000
 dump
 # The sidebar rows use explicit public titles, not private tasks. Their order is, top to bottom: Another job, Build ↳ Review ↳ Look again, each right under the
 # one before, including status/counts and centered progress below each title
-expect-gap "Another job" "Build the doorbell" 38 2 2
-expect-gap "Build the doorbell" "Review the doorbell" 38 2 1
+# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
+# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
+# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
+expect-gap "Another job" "Build the doorbell" 38 1 1
+expect-gap "Build the doorbell" "Review the doorbell" 38 1 1
 expect-gap "Review the doorbell" "Look again at the doorbell" 38
 # the reviews one step right of their target
-expect-indent "Build the doorbell" 2 "Review the doorbell" 1 1
-expect-indent "Build the doorbell" 2 "Look again at the doorbell" 1 1
+expect-indent "Build the doorbell" 1 "Review the doorbell" 1 1
+expect-indent "Build the doorbell" 1 "Look again at the doorbell" 1 1
 quit
