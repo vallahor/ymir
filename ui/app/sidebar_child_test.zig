@@ -847,6 +847,26 @@ test "dismiss workers: a worker tooltip appears on hover but not through the men
     try T.expect(!s.shown("worker_card"));
 }
 
+// no reference test: git grep -n -e wcu_waiting_in -e wcu_open_project a0301b53d --
+// 'src/*_test.odin' finds none; the row is src/gui/app_ctxmenu.odin:191, its action :277
+test "project menu: the cleanup row opens the modal for the project's waiting workers" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_workers(&.{
+        .{ .session = "w_wait", .state = "done", .needs_you = true, .result = "dirty tree" },
+        .{ .session = "w_run", .state = "running" },
+    });
+    try s.open_menu("project_0");
+    try T.expect(s.shown("project_worker_cleanup"));
+    try s.click("project_worker_cleanup");
+    try T.expect(s.app.cleanup.open);
+    try T.expect(s.app.cleanup.project);
+    try T.expectEqual(1, s.app.cleanup.run_count);
+    try T.expectEqualStrings("w_wait", s.app.cleanup.items()[0].id());
+}
+
 // reference: src/gui/app_sidebar.odin:579, src/gui/app_tabs.odin:401-405,
 // src/gui/app_header.odin:673
 test "ellipsis: long worker row, worker tab, and session crumb truncate with ellipsis" {
