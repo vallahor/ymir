@@ -52,6 +52,7 @@ const Marks = find_file.Marks;
 const SelectionPosition = @import("timeline_selection.zig").Position;
 pub const Find = find_file.Find;
 const markdown = @import("markdown.zig");
+const PathCache = @import("PathCache.zig");
 const rich_block = @import("rich_block.zig");
 const rich_view = @import("rich_block_view.zig");
 const ask = @import("ask.zig");
@@ -273,6 +274,9 @@ pub const Layout = struct {
     /// Pixel body line height and vertical inner bubble edge for stepped user message folding.
     body_line: f32 = 21.5,
     bubble_inner: f32 = 8,
+    /// The answers of `x-ymir/fs/exists`: a path span is a file chip only when its file
+    /// exists. Null: every path span is a file chip.
+    paths: ?*const PathCache = null,
 };
 
 /// The cached lines of a row: `count` lines from `start` of `View.cached`, and what they come
@@ -380,6 +384,8 @@ pub const View = struct {
     user_mark: f32 = 0,
     /// The measure generation of the cached lines.
     measure_generation: u32 = 0,
+    /// The path cache generation of the cached lines: a new one lays out the file chips again.
+    paths_generation: u32 = 0,
     pixel_scale: f32 = 0,
     /// Per row: its cached lines in `cached`.
     rows: std.ArrayList(RowLines) = .empty,
@@ -1277,8 +1283,10 @@ pub const View = struct {
         // A half-built cache is not right: the next frame lays out every row.
         errdefer view.forget();
         const count = timeline.row_count();
+        const paths_generation = if (layout.paths) |paths| paths.generation else 0;
         const measure_changed = layout.measure.generation != view.measure_generation or
-            layout.user_mark != view.user_mark or layout.pixel_scale != view.pixel_scale;
+            layout.user_mark != view.user_mark or layout.pixel_scale != view.pixel_scale or
+            paths_generation != view.paths_generation;
         if (layout.width != view.wrap_width or measure_changed or view.rows.items.len > count or
             view.rich_enabled != view.chat_rich_blocks)
         {
@@ -1288,6 +1296,7 @@ pub const View = struct {
             view.user_mark = layout.user_mark;
             view.pixel_scale = layout.pixel_scale;
             view.measure_generation = layout.measure.generation;
+            view.paths_generation = paths_generation;
         }
         const changes = if (view.revision) |since| timeline.changes_since(since) else null;
         if (changes == null and view.rows.items.len > 0) view.check_from = 0;
@@ -2922,7 +2931,13 @@ fn inline_runs(
             buffer[count] = .{ .start = start, .len = @as(u32, @intCast(bytes.len)) - start };
             return buffer[0 .. count + 1];
         }
-        const role: ymui.metrics.TextRole = switch (span.kind) {
+        const text = bytes[span.start..][0..span.len];
+        // A path span whose file is not known to exist is inline code.
+        const kind: markdown.SpanKind = if (span.kind == .path and !file_known(layout.paths, text))
+            .code
+        else
+            span.kind;
+        const role: ymui.metrics.TextRole = switch (kind) {
             .code => .mono,
             .bold => .bold,
             .text, .link, .italic, .strike, .path => .ui,
@@ -2939,9 +2954,8 @@ fn inline_runs(
                     buffer[count].pad = 2 * rich.CODE_PAD * scale;
                 }
             };
-            const text = bytes[span.start..][0..span.len];
             const measure = layout.measure;
-            buffer[count].box_width = switch (span.kind) {
+            buffer[count].box_width = switch (kind) {
                 .code => measure.function(measure.renderer, .mono, text).width +
                     2 * rich.CODE_PAD * scale,
                 .path => measure_width(measure, std.fs.path.basenamePosix(text)) +
@@ -2952,6 +2966,13 @@ fn inline_runs(
         count += 1;
     }
     return buffer[0..count];
+}
+
+/// True when `text`, a path span, names a file that `paths` knows to exist; with no cache,
+/// always. reference: src/gui/app_markdown.odin:809 (md_exists of the path before its line)
+fn file_known(paths: ?*const PathCache, text: []const u8) bool {
+    const cache = paths orelse return true;
+    return cache.abs(markdown.split_line(text).path) != null;
 }
 
 fn heading_role(level: u8) ymui.metrics.TextRole {
@@ -3025,8 +3046,9 @@ pub const DrawOptions = struct {
     root: []const u8 = "",
     /// The text of a timeline with no rows; null: the prompt hint; "": none.
     empty: ?[]const u8 = null,
-    /// Optional path existence cache for output Cmd+click links (`out_link`).
-    paths: ?*@import("PathCache.zig") = null,
+    /// Optional path existence cache for output Cmd+click links (`out_link`) and the file
+    /// chips of markdown path spans.
+    paths: ?*PathCache = null,
     /// Current session id for `paths` lookup.
     session: ?[]const u8 = null,
     /// Current wall-clock Unix ms for live tool clock and silence warning (0: disabled).
@@ -3363,6 +3385,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .pixel_scale = if (cells) 0 else rich_scale(ctx),
         .density = @max(1, ctx.metrics.density),
         .root = options.root,
+        .paths = options.paths,
         .wrap_lines = options.wrap_lines,
         .body_line = if (cells) ctx.metrics.line else view.pixel_chat.body_line,
         .bubble_inner = if (cells) 0 else bubble_edge(ctx, true),
@@ -3753,7 +3776,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     break :body band(view, ctx, index);
                 },
                 .table_head, .table_body => {
-                    index = try draw_grid(view, ctx, row, index, end, options.diff);
+                    const paths = PathCheck.of(gpa, options);
+                    index = try draw_grid(view, ctx, row, index, end, options.diff, paths);
                     break :body band(view, ctx, index);
                 },
                 else => {},
@@ -5089,6 +5113,7 @@ fn draw_grid(
     first: u32,
     end: u32,
     diff: ?*DiffView,
+    paths: ?PathCheck,
 ) Error!u32 {
     const initial = view.line_at(first);
     const marks = view.marks_of(ctx, row);
@@ -5153,7 +5178,12 @@ fn draw_grid(
                     .text_width = .advance,
                 });
             } else {
-                const site: LinkSite = .{ .view = view, .row = &row, .column = column };
+                const site: LinkSite = .{
+                    .view = view,
+                    .row = &row,
+                    .column = column,
+                    .paths = paths,
+                };
                 const shown = clip(cell);
                 try draw_inline(marks, ctx, site, diff, shown, 0, @intCast(shown.len));
             }
@@ -6108,7 +6138,11 @@ fn draw_line(
     // Find marks offsets in the row's body; an input line is not a part of it.
     const marks: Marks = if (line.input) .{} else view.marks_of(ctx, row);
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
-    const site: LinkSite = .{ .view = view, .row = &row };
+    const site: LinkSite = .{
+        .view = view,
+        .row = &row,
+        .paths = PathCheck.of(gpa, draw_options),
+    };
     switch (line.kind) {
         // `draw_card` draws the card.
         .blank, .card_head, .card_node => {},
@@ -7597,10 +7631,32 @@ fn chip_begin(ctx: *Context, count: u32, file: bool) Error!ymui.Id {
 
 /// Geometry comes from the last visible layout. A changed session, row, source span or
 /// destination gets a different capture id, even if the new link occupies the same box.
+/// The path cache of one draw call: a path span is a file chip only when its file exists.
+const PathCheck = struct {
+    gpa: Allocator,
+    cache: *PathCache,
+    session: ?[]const u8,
+
+    fn of(gpa: Allocator, options: DrawOptions) ?PathCheck {
+        const cache = options.paths orelse return null;
+        return .{ .gpa = gpa, .cache = cache, .session = options.session };
+    }
+};
+
 const LinkSite = struct {
     view: *View,
     row: *const RowView,
     column: ymui.Id = .none,
+    /// Null: every path span is a file chip.
+    paths: ?PathCheck = null,
+
+    /// True when `text`, a path span, names a file that exists; an unknown path is asked
+    /// for the next frame. reference: src/gui/app_markdown.odin:809 (md_exists)
+    fn file_exists(site: LinkSite, text: []const u8) Allocator.Error!bool {
+        const check = site.paths orelse return true;
+        const path = markdown.split_line(text).path;
+        return check.cache.exists(check.gpa, check.session, path);
+    }
 
     fn link(
         site: LinkSite,
@@ -7705,7 +7761,8 @@ fn draw_inline_color(
                 continue;
             },
             .code, .path => {
-                const file = span.kind == .path and span.start >= from and span_end <= to;
+                const whole = span.start >= from and span_end <= to;
+                const file = span.kind == .path and whole and try site.file_exists(shown);
                 const chip = try chip_begin(ctx, count, file);
                 const pixels = ctx.metrics.unit == .pixel;
                 const pad: f32 = if (file) rich.FILE_PAD else rich.CODE_PAD;
@@ -7862,7 +7919,7 @@ fn output_link(
     gpa: Allocator,
     ctx: *Context,
     diff: ?*DiffView,
-    paths: ?*@import("PathCache.zig"),
+    paths: ?*PathCache,
     session: ?[]const u8,
     text_id: ymui.Id,
     part: []const u8,
