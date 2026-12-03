@@ -46,6 +46,9 @@ session_bytes: [SESSION_BYTES_MAX]u8 = undefined,
 session_len: u32 = 0,
 /// An answer came since the last `take_changed`: the frame draws again.
 changed: bool = false,
+/// One more each time a path starts or stops to be known as a file: the timeline lays out
+/// its file chips again.
+generation: u32 = 0,
 
 pub fn deinit(cache: *PathCache, gpa: Allocator) void {
     cache.entries.deinit(gpa);
@@ -56,6 +59,7 @@ pub fn deinit(cache: *PathCache, gpa: Allocator) void {
 fn clear(cache: *PathCache) void {
     cache.entries.clearRetainingCapacity();
     cache.bytes.clearRetainingCapacity();
+    cache.generation +%= 1;
 }
 
 /// Forgets every answer when `session` is not the session of the answers.
@@ -150,6 +154,7 @@ pub fn receive(
         cache.bytes.appendSliceAssumeCapacity(full_path);
         cache.bytes.appendAssumeCapacity(0);
         entry.* = .{ .state = .exists, .abs = offset };
+        cache.generation +%= 1;
     }
     cache.refuse_asked();
 }
