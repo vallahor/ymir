@@ -799,7 +799,7 @@ pub const AskCard = struct {
         const wrap = try wrap_tree.begin_free(ctx, div().key(card.cur).tag("ask_body_wrap")
             .flex_col().w(.{ .fixed = width }).h(if (scrolls) .{ .fixed = view_h } else .fit));
         const body_id = try ctx.make_id(@src(), .{ .number = card.cur });
-        try open_scroll_clip(
+        const body_clip = try open_scroll_clip(
             ctx,
             body_id,
             body_col_id,
@@ -823,7 +823,7 @@ pub const AskCard = struct {
             if (scrolls) card.body_scroll else 0,
             if (scrolls) card.body_scroll + body_cap else content_h + 1,
         );
-        close_scroll_clip(ctx);
+        close_scroll_clip(ctx, body_clip);
         if (scrolls) {
             if (wheel_scroll_box(
                 ctx,
@@ -1863,14 +1863,13 @@ fn open_scroll_clip(
     height: ymui.element.Sizing,
     clip_y: bool,
     offset_y: f32,
-) Error!void {
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .width = .{ .fixed = width },
-        .height = height,
-        .clip_x = true,
-        .clip_y = clip_y,
-    });
+) Error!ScrollClip {
+    var outer_tree = elements.open(ctx);
+    const outer_div = div().with_id(id).tag(tag).w(.{ .fixed = width }).h(height);
+    const outer = try outer_tree.begin_free(ctx, if (clip_y)
+        outer_div.overflow_hidden()
+    else
+        outer_div.overflow_x_hidden());
     const clip_id = try ctx.make_id(@src(), .none);
     var clip = ymui.element.box_declaration(ctx, .{
         .width = .{ .fixed = width },
@@ -1880,17 +1879,19 @@ fn open_scroll_clip(
     });
     clip.clip.child_offset = .{ .x = 0, .y = if (clip_y) -offset_y else 0 };
     try ctx.open(clip_id, clip, .{});
-    try ymui.element.box_open(ctx, content_id, .{
-        .direction = .column,
-        .width = .{ .fixed = width },
-        .height = .fit,
-    });
+    var content_tree = elements.open(ctx);
+    const content = try content_tree.begin_free(ctx, div().with_id(content_id).flex_col()
+        .w(.{ .fixed = width }).h(.fit));
+    return .{ .outer = outer, .content = content };
 }
 
-fn close_scroll_clip(ctx: *Context) void {
+/// The boxes that `open_scroll_clip` opens around the clip box with the scroll offset.
+const ScrollClip = struct { outer: elements.Tree, content: elements.Tree };
+
+fn close_scroll_clip(ctx: *Context, scroll_clip: ScrollClip) void {
+    scroll_clip.content.end(ctx);
     ctx.close();
-    ctx.close();
-    ctx.close();
+    scroll_clip.outer.end(ctx);
 }
 
 fn wheel_scroll_box(
