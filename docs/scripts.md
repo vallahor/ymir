@@ -3,13 +3,13 @@
 The server binary runs a Lua script with the `script` entry:
 
 ```
-ymir-server script tools/smoke.lua zig-out/bin/ymir-server
+ymir-server script server/tests/script/spawn.lua zig-out/bin/ymir-server
 ```
 
 The same file runs on macOS, Linux and Windows. No shell is needed. This page describes the `script` entry, the
 library a script gets, the exit codes and the scripts of the repository. The project checks (conformance, the doc
-check, the reference test gate and the parity ledger) are Zig programs in `tools/gate/` that `zig build` builds and
-runs.
+check, the reference test gate, the parity ledger, the state check and the smoke run) are Zig programs in
+`tools/gate/` that `zig build` builds and runs.
 
 ## The script entry
 
@@ -224,7 +224,7 @@ of `zig build conformance` covers the exit codes (`server/tests/script/exit_code
 Run a script with the Windows binary from PowerShell or cmd:
 
 ```
-ymir-server.exe script tools\smoke.lua zig-out\bin\ymir-server.exe
+ymir-server.exe script server\tests\script\spawn.lua zig-out\bin\ymir-server.exe
 ```
 
 No sh, bash or WSL is needed. Scripts build paths with `path.join` and run programs with `proc.run`, so the same
@@ -237,7 +237,7 @@ shell either.
 |---|---|---|
 | `tools/gate/conformance.zig` | runs each Lua file of `server/tests/parity` and `server/tests/script` and compares its stdout, stderr and exit code with the file's `.expected` | `zig build conformance` |
 | `tools/gate/doc_check.zig` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema; it builds the C plugin example of docs/plugins.md and runs the plugin check on it | `zig build doc_check` |
-| `tools/smoke.lua` | checks the one-shot, TUI and GUI clients with a local fake provider in a private Git project and a private non-Git project. From a non-checkout export, supply a new empty directory made with `/usr/bin/mktemp -d /tmp/yh.XXXXXXXX` as `YMIR_SMOKE_ROOT`. The script removes only its own child. | `YMIR_SMOKE_ROOT=$(/usr/bin/mktemp -d /tmp/yh.XXXXXXXX) zig build smoke` |
+| `tools/gate/smoke.zig` | checks the one-shot, TUI and GUI clients with a local fake provider in a private Git project and a private non-Git project. From a non-checkout export, supply a new empty directory made with `/usr/bin/mktemp -d /tmp/yh.XXXXXXXX` as `YMIR_SMOKE_ROOT`. The program removes only its own child. | `YMIR_SMOKE_ROOT=$(/usr/bin/mktemp -d /tmp/yh.XXXXXXXX) zig build smoke` |
 | `tools/release.lua` | builds ymir-server, ymir and ymir-tui (the clients on POSIX) with ReleaseFast for this machine and makes the release folder: the binaries, the fff library and its licence, `LICENSE`, `THIRD_PARTY.md`, the licence of each package built in, and `SHA256SUMS`. `--dry` prints the plan and checks the licence files and packages; it builds nothing. `--debug` builds Debug, to check the script. `--target aarch64-linux` or `--target x86_64-linux` builds the Linux release, also on another system; a Linux release links glibc 2.29 | `zig build release_dry` (the plan only) |
 | `tools/gate/reference_tests.zig` | checks that each test changed since BASE names its reference line, or says why it has none, and prints the ledger counts | `zig build reference_tests -- BASE` |
 | `tools/gate/parity_ledger.zig` | checks the parity ledgers of `docs/parity` and prints the counts of each area; `--scope AREA,...` and `--test-log FILE` check the selected rows against a test run | `zig build parity_ledger` |

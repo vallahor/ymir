@@ -386,7 +386,7 @@ const ScriptedSession = struct {
 };
 
 /// `--backends FILE`: the agent backends of the launch session, as a host serves a cold
-/// claude-code session (a builder writes the file: `tools/headless_fixture.lua`). The session
+/// claude-code session (a builder writes the file: `tools/gate/headless_fixture.zig`). The session
 /// runs Claude Code. Until its first prompt it lists `claude_code` and `subscription`; a session
 /// pick of a `subscription` model moves it to the native agent, as the host's settings/write
 /// does (the server runner's `move_on_pick`), and Claude Code gets no `set_model`. The native

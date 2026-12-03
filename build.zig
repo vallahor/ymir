@@ -335,11 +335,8 @@ pub fn build(b: *std.Build) void {
     b.step("reference_tests", "Check the reference lines of changed tests (BASE after --)")
         .dependOn(&reference_tests.step);
     // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
-    const state_conformance = b.addRunArtifact(exe);
-    state_conformance.setCwd(b.path("."));
-    state_conformance.addArgs(&.{ "script", "tools/state_conformance.lua" });
+    const state_conformance = gate_run(b, "state_conformance");
     state_conformance.addPassthruArgs();
-    state_conformance.has_side_effects = true;
     b.step(
         "state_conformance",
         "Check state conformance between two binaries (-- --writer BIN --reader BIN)",
@@ -369,15 +366,12 @@ pub fn build(b: *std.Build) void {
     }
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
-    const smoke = b.addRunArtifact(exe);
+    const smoke = gate_run(b, "smoke");
     for ([_][]const u8{ "YMIR_SMOKE_ROOT", "YMIR_SCRATCH" }) |key| {
         if (b.graph.environ_map.get(key)) |value| smoke.setEnvironmentVariable(key, value);
     }
-    smoke.setCwd(b.path("."));
-    smoke.addArgs(&.{ "script", "tools/smoke.lua" });
     smoke.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
     smoke.step.dependOn(b.getInstallStep());
-    smoke.has_side_effects = true;
     const smoke_text = "Run the one-shot client in a throwaway project with the fake provider";
     b.step("smoke", smoke_text).dependOn(&smoke.step);
     // `zig build release_dry`: the release plan for this machine with the inputs of this repository
@@ -1334,7 +1328,7 @@ fn add_gui(
     run_step.dependOn(&run.step);
     // The headless check runs the scripts on the installed ymir, with the ymir-server next to it
     // for the real-host scripts.
-    const headless = b.addRunArtifact(server_exe);
+    const headless = gate_run(b, "headless_check");
     // Keep the direct script and this step on the same guard. Do not replace an unsafe
     // override with a default. Show the resolved project paths or refusal to the caller.
     for ([_][]const u8{ "YMIR_HEADLESS_ROOT", "YMIR_HEADLESS_REAL", "YMIR_SCRATCH" }) |key| {
@@ -1342,7 +1336,6 @@ fn add_gui(
     }
     headless.stdio = .inherit;
     headless.setCwd(b.path("."));
-    headless.addArgs(&.{ "script", "tools/headless_check.lua" });
     headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
     headless.addPassthruArgs();
     headless.step.dependOn(b.getInstallStep());
@@ -1525,14 +1518,67 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "doc_check",
     "reference_tests",
     "parity_ledger",
+    "state_conformance",
+    "smoke",
+    "headless_check",
 };
 
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
-    return b.createModule(.{
+    const module = b.createModule(.{
         .root_source_file = b.path(b.fmt("tools/gate/{s}.zig", .{name})),
         .target = b.graph.host,
         .optimize = .Debug,
     });
+    // The state check, the smoke and the headless check guard their private roots like the
+    // servers do.
+    const state_check = std.mem.eql(u8, name, "state_conformance");
+    const smoke = std.mem.eql(u8, name, "smoke");
+    const headless = std.mem.eql(u8, name, "headless_check");
+    if (state_check or smoke or headless) {
+        const state_paths = b.createModule(.{
+            .root_source_file = b.path("shared/state_paths.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        });
+        module.addImport("safe_root", b.createModule(.{
+            .root_source_file = b.path("shared/safe_root.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+        }));
+        module.link_libc = true;
+    }
+    // The smoke drives ymir-tui in a pseudo terminal with the clients' terminal model.
+    if (smoke) {
+        const pty = b.createModule(.{
+            .root_source_file = b.path("shared/pty.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        if (b.graph.host.result.os.tag != .windows) {
+            const ghostty = b.dependency("ghostty", .{
+                .target = b.graph.host,
+                .optimize = .Debug,
+                .simd = false,
+            });
+            pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+        }
+        module.addImport("pty", pty);
+    }
+    // The state check reads the databases.
+    if (state_check) {
+        const sqlite = b.createModule(.{
+            .root_source_file = b.path("shared/sqlite.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        link_sqlite(b, &.{sqlite}, b.graph.host);
+        module.addImport("sqlite", sqlite);
+    }
+    return module;
 }
 
 /// A run of the gate program tools/gate/NAME.zig, built for this machine, from the repository
