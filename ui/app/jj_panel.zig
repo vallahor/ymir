@@ -697,14 +697,9 @@ pub const State = struct {
 
     /// Draws the jj Operations tab (`src/gui/app_git_tabs.odin:1565-1623`).
     pub fn draw_operations_tab(self: *State, ctx: *Context) Error!void {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_ops_tab",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .sm,
-            .gap = .sm,
-        });
-        defer ymui.column_end(ctx);
+        const tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new().at(@src())
+            .tag("jj_ops_tab"));
+        defer tab.end(ctx);
 
         if (try ymui.buttons.button(ctx, @src(), Strings.undo_last, .{
             .tag = "jj_undo_last",
@@ -734,12 +729,10 @@ pub const State = struct {
 
         for (self.ops.items, 0..) |op, idx| {
             const is_open = std.mem.eql(u8, self.open_op(), op.hash);
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .width = .grow,
-                .gap = .xs,
-            });
-            defer ymui.column_end(ctx);
+            const entry_id = try ctx.make_id(@src(), .{ .number = idx });
+            const entry = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+                .with_id(entry_id));
+            defer entry.end(ctx);
 
             var label_buf: [192]u8 = undefined;
             const row_label = std.mem.print(&label_buf, "{s}  {s}", .{ op.short, op.subject }) catch op.short;
@@ -755,12 +748,9 @@ pub const State = struct {
             }
 
             if (is_open and idx > 0) {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .width = .grow,
-                    .padding_x = .sm,
-                    .gap = .xs,
-                });
-                defer ymui.row_end(ctx);
+                const actions = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                    .at(@src()));
+                defer actions.end(ctx);
 
                 if (try ymui.buttons.button(ctx, @src(), Strings.restore, .{
                     .key = .{ .number = idx * 2 },
