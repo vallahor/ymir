@@ -1,4 +1,4 @@
-# The fixture (tools/headless_fixture.lua fixture_sessions): the host's sessions as wire lines.
+# The fixture (tools/gate/headless_fixture.zig fixture_sessions): the host's sessions as wire lines.
 # The sidebar lists the newest session first (the later one in the file), a session.updated
 # title names a session, and a session's lines replay when it opens. `wait-session` waits for the
 # open session's id; `agent@ID` feeds a session in the background, shown when it opens again.
