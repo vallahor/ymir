@@ -2678,6 +2678,30 @@ test "markdown: a path of an existing file is a file chip" {
     try testing.expect(std.mem.find(u8, output, "\"src/main.zig\"") == null);
 }
 
+// reference: src/gui/app_markdown.odin:854,865,873 (the chip box is the line box inset 2*S at the
+// top and the bottom: `py + 2*S`, height `lh - 4*S`; the line height `lh` does not grow)
+test "markdown: a file chip box is the line box inset 2 px, above the next line" {
+    var paths: @import("PathCache.zig") = .{};
+    defer paths.deinit(gpa);
+    var f = try MarkdownFrame.init("`src/main.zig`\n\nnext");
+    defer f.deinit();
+    _ = try file_chip_output(&f, &paths);
+    const result = try f.frame();
+    const line = try label_box(&result, "main.zig");
+    const next = try label_box(&result, "next");
+    var chip: ?ymui.metrics.Rect = null;
+    for (result.commands) |cmd| {
+        if (cmd.kind == .border and cmd.box.contains(line.center())) chip = cmd.box;
+    }
+    const box = chip orelse return error.NoChip;
+    // The text is centred in its line box: `ty = py + (lh - line_h[font])/2` (line 865).
+    const line_h = f.ctx.metrics.chat.body_line;
+    const top = line.center().y - line_h / 2;
+    try testing.expectApproxEqAbs(2, box.y - top, 0.01);
+    try testing.expectApproxEqAbs(2, (top + line_h) - (box.y + box.height), 0.01);
+    try testing.expect(box.y + box.height <= next.center().y - line_h / 2);
+}
+
 test "markdown web link: blocked targets and image labels stay inert" {
     var f = try MarkdownFrame.init(
         "[file](file:///tmp/a) [relative](doc.txt) [unsafe](javascript:bad)\n" ++
