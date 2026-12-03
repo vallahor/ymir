@@ -15,6 +15,7 @@ pub const state = @import("state.zig");
 pub const context = @import("context.zig");
 pub const element = @import("element.zig");
 pub const elements = @import("elements.zig");
+pub const components = @import("components.zig");
 pub const style = @import("style.zig");
 pub const themes = @import("themes.zig");
 pub const focus = @import("focus.zig");
@@ -321,4 +322,5 @@ test {
     _ = @import("dock_test.zig");
     _ = @import("settings_page_test.zig");
     _ = @import("elements_test.zig");
+    _ = @import("components_test.zig");
 }
