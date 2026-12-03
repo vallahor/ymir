@@ -9,6 +9,9 @@ const ImagePreview = @import("ImagePreview.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const Allocator = std.mem.Allocator;
 const Piece = ymui.text_wrap.Piece;
+const elements = ymui.elements;
+const div = elements.div;
+const Gap = ymui.components.Gap;
 pub const ROWS_MAX: u32 = 64;
 const GROUP_LIMIT = 3;
 pub const QUEUE_BUBBLE_LINES: u32 = 6;
@@ -608,20 +611,16 @@ pub const Queue = struct {
             const count = q.visible_lines(i);
             if (cursor >= window.first) {
                 if (gap > 0 and i > 0 and cursor > window.first) {
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = i },
-                        .height = .{ .fixed = gap },
-                    });
-                    ymui.row_end(ctx);
+                    const gap_id = try ctx.make_id(@src(), .{ .number = i });
+                    var gap_tree = elements.open(ctx);
+                    try gap_tree.lower(ctx, div().with_id(gap_id).h(.{ .fixed = gap }));
+                    gap_tree.close();
                 }
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = @backingInt(key) },
-                    .height = .{ .fixed = ctx.metrics.line },
-                    .width = .grow,
-                    .gap = .sm,
-                    .fill = .surface,
-                    .clip_x = true,
-                });
+                const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                var row_tree = elements.open(ctx);
+                const row = try row_tree.begin_free(ctx, div().with_id(row_id)
+                    .h(.{ .fixed = ctx.metrics.line }).w(.grow).gap(.sm).bg(.surface)
+                    .overflow_x_hidden());
                 const steer = q.modes[i] == .steer;
                 _ = try ymui.label(ctx, @src(), if (steer) "Steer" else "Queued", .{
                     .role = .small,
@@ -669,21 +668,19 @@ pub const Queue = struct {
                         ctx.refresh(@src());
                     }
                 }
-                ymui.row_end(ctx);
+                row.end(ctx);
             }
             cursor += 1;
             const start = @min(count, window.first -| cursor);
             const end = @min(count, window.end -| cursor);
             for (start..end) |j| {
                 const piece = q.pieces.items[range.at + j];
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = range.at + j },
-                    .height = .{ .fixed = ctx.metrics.line },
-                    .width = .grow,
-                    .fill = .surface,
-                });
+                const line_id = try ctx.make_id(@src(), .{ .number = range.at + j });
+                var line_tree = elements.open(ctx);
+                const line_row = try line_tree.begin_free(ctx, div().with_id(line_id)
+                    .h(.{ .fixed = ctx.metrics.line }).w(.grow).bg(.surface));
                 try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
-                ymui.row_end(ctx);
+                line_row.end(ctx);
             }
             cursor += count;
         }
@@ -717,6 +714,63 @@ pub const Queue = struct {
         const shown_n = q.shown_for(editing);
         const content_h = q.pixel_content_height(shown_n, line_h, scale, chip_h, images);
         return if (content_h > cap) cap else content_h;
+    }
+
+    /// Opens the right-aligned row and the dashed, unfilled bubble in it
+    /// (reference: src/gui/app_queue.odin:510-534); `bubble_close` ends both.
+    fn bubble_open(
+        ctx: *ymui.Context,
+        key: Key,
+        edited: bool,
+        bubble_h: f32,
+        scale: f32,
+    ) ymui.context.Error!elements.Tree {
+        const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 3 * ROWS_MAX });
+        var tree = elements.open(ctx);
+        const row = try tree.begin_free(ctx, div().with_id(row_id).w(.grow)
+            .h(.{ .fixed = bubble_h }).justify_end());
+        // The elements API has no dashed border: the bubble stays an element box.
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(key) + 4 * ROWS_MAX },
+            .tag = "queue_bubble",
+            .width = .fit,
+            .height = .{ .fixed = bubble_h },
+            .border = .thin,
+            .border_color = if (edited) .accent else .border,
+            .border_dash = .{ .on = 4 * scale, .off = 4 * scale },
+            .radius = .card,
+            .padding_x = .md,
+            .padding_y = .sm,
+            .clip_x = true,
+        });
+        return row;
+    }
+
+    fn bubble_close(ctx: *ymui.Context, row: elements.Tree) void {
+        ymui.column_end(ctx);
+        row.end(ctx);
+    }
+
+    /// One text line of bubble `i`; out of view it keeps its width and draws nothing.
+    fn draw_bubble_line(
+        q: *Queue,
+        ctx: *ymui.Context,
+        images: *Images,
+        preview: *ImagePreview,
+        i: usize,
+        j: usize,
+        visible: bool,
+    ) ImagePreview.DrawError!void {
+        const range = q.ranges[i];
+        const piece = q.pieces.items[range.at + j];
+        const message = q.text(@intCast(i));
+        const line_id = try ctx.make_id(@src(), .{ .number = range.at + j });
+        var tree = elements.open(ctx);
+        const row = try tree.begin_free(ctx, div().with_id(line_id)
+            .h(.{ .fixed = ctx.metrics.line })
+            .w(line_width(ctx, message[piece.start..piece.end], visible)));
+        if (visible) try preview.draw_queue(ctx, images, message, piece);
+        row.end(ctx);
     }
 
     /// A line out of view draws nothing but keeps its text width, so the bubble's width
@@ -799,12 +853,11 @@ pub const Queue = struct {
             QUEUE_THUMB_H,
         );
         if (!emit) return height;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(q.keys[i]) + 6 * ROWS_MAX },
-            .tag = "queue_thumbs",
-            .width = .grow,
-            .height = .{ .fixed = height },
-        });
+        const thumbs_key = @backingInt(q.keys[i]) + 6 * ROWS_MAX;
+        const thumbs_id = try ctx.make_id(@src(), .{ .number = thumbs_key });
+        var thumbs_tree = elements.open(ctx);
+        const thumbs_box = try thumbs_tree.begin_free(ctx, div().with_id(thumbs_id)
+            .tag("queue_thumbs").flex_col().w(.grow).h(.{ .fixed = height }));
         _ = try pipeline.draw_row(
             thumbs.gpa,
             ctx,
@@ -814,7 +867,7 @@ pub const Queue = struct {
             q.width,
             QUEUE_THUMB_H,
         );
-        ymui.column_end(ctx);
+        thumbs_box.end(ctx);
         return height;
     }
 
@@ -899,13 +952,9 @@ pub const Queue = struct {
         }
         q.box_scroll = std.math.clamp(q.box_scroll, 0, max_scroll);
         const list_id = try ctx.make_id(src, .{ .text = session });
-        try ymui.element.box_open(ctx, list_id, .{
-            .tag = "queue_list",
-            .width = .grow,
-            .height = .{ .fixed = view_h },
-            .clip_x = true,
-            .clip_y = true,
-        });
+        var list_tree = elements.open(ctx);
+        const list_box = try list_tree.begin_free(ctx, div().with_id(list_id).tag("queue_list")
+            .w(.grow).h(.{ .fixed = view_h }).overflow_hidden());
         const clip_id = try ctx.make_id(@src(), .none);
         var clip = ymui.element.box_declaration(ctx, .{
             .width = .grow,
@@ -915,16 +964,10 @@ pub const Queue = struct {
         });
         clip.clip.child_offset = .{ .x = 0, .y = -q.box_scroll };
         try ctx.open(clip_id, clip, .{});
-        _ = try ymui.element.box_begin(ctx, @src(), .{
-            .direction = .column,
-            .width = .grow,
-            .height = .{ .fixed = content_h },
-        });
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .height = .{ .fixed = 8 * scale },
-            .width = .grow,
-        });
-        ymui.row_end(ctx);
+        var content_tree = elements.open(ctx);
+        const content = try content_tree.begin_free(ctx, div().at(@src()).flex_col().w(.grow)
+            .h(.{ .fixed = content_h }));
+        try Gap.put_h(ctx, @src(), 8 * scale);
         var action: ?Action = null;
         var y_pos: f32 = 8 * scale;
         for (0..shown_n) |i| {
@@ -936,11 +979,12 @@ pub const Queue = struct {
                 const chips_vis = !scrolls or
                     (y_pos + chip_h > q.box_scroll + 0.5 and
                         y_pos < q.box_scroll + view_h - 0.5);
-                _ = try ymui.column_begin(ctx, @src(), .{
-                    .key = .{ .number = @backingInt(key) + 7 * ROWS_MAX },
-                    .width = .grow,
-                    .height = .{ .fixed = chip_h + 6 * scale },
+                const chips_id = try ctx.make_id(@src(), .{
+                    .number = @backingInt(key) + 7 * ROWS_MAX,
                 });
+                var chips_tree = elements.open(ctx);
+                const chips = try chips_tree.begin_free(ctx, div().with_id(chips_id).flex_col()
+                    .w(.grow).h(.{ .fixed = chip_h + 6 * scale }));
                 if (chips_vis) {
                     var srcs: [Images.COUNT_MAX][]const u8 = @splat("");
                     _ = try timeline_layout.draw_image_chips(
@@ -949,7 +993,7 @@ pub const Queue = struct {
                         @max(0, q.width),
                     );
                 }
-                ymui.column_end(ctx);
+                chips.end(ctx);
                 y_pos += chip_h + 6 * scale;
             }
             const has_text = q.text(@intCast(i)).len > 0;
@@ -961,12 +1005,10 @@ pub const Queue = struct {
                     const fold_seen = !scrolls or
                         (y_pos >= q.box_scroll - 0.5 and
                             y_pos + line_h <= q.box_scroll + view_h + 0.5);
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) },
-                        .height = .{ .fixed = line_h },
-                        .width = .grow,
-                        .fill = .surface,
-                    });
+                    const fold_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                    var fold_tree = elements.open(ctx);
+                    const fold = try fold_tree.begin_free(ctx, div().with_id(fold_id)
+                        .h(.{ .fixed = line_h }).w(.grow).bg(.surface));
                     try ymui.spacer(ctx, @src(), .none);
                     if (fold_seen) {
                         const label = if (folded) "Show more" else "Show less";
@@ -977,7 +1019,7 @@ pub const Queue = struct {
                             ctx.refresh(@src());
                         }
                     }
-                    ymui.row_end(ctx);
+                    fold.end(ctx);
                     y_pos += line_h;
                 }
                 if (folded) {
@@ -997,32 +1039,12 @@ pub const Queue = struct {
                     // reference: src/gui/app_queue.odin:510-534: the folded text scrolls inside the
                     // same right-aligned dashed, unfilled bubble; only its height is capped.
                     const bubble_h = inner_view + 16 * scale;
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) + 3 * ROWS_MAX },
-                        .width = .grow,
-                        .height = .{ .fixed = bubble_h },
-                        .align_x = .end,
-                    });
-                    _ = try ymui.column_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) + 4 * ROWS_MAX },
-                        .tag = "queue_bubble",
-                        .width = .fit,
-                        .height = .{ .fixed = bubble_h },
-                        .border = .thin,
-                        .border_color = if (key != .none and key == editing) .accent else .border,
-                        .border_dash = .{ .on = 4 * scale, .off = 4 * scale },
-                        .radius = .card,
-                        .padding_x = .md,
-                        .padding_y = .sm,
-                        .clip_x = true,
-                    });
-                    try ymui.element.box_open(ctx, bubble_id, .{
-                        .tag = "queue_bubble_scroll",
-                        .width = .fit,
-                        .height = .{ .fixed = inner_view },
-                        .clip_x = true,
-                        .clip_y = true,
-                    });
+                    const edited = key != .none and key == editing;
+                    const bubble = try bubble_open(ctx, key, edited, bubble_h, scale);
+                    var scroll_tree = elements.open(ctx);
+                    const scroll_box = try scroll_tree.begin_free(ctx, div().with_id(bubble_id)
+                        .tag("queue_bubble_scroll").w(.fit).h(.{ .fixed = inner_view })
+                        .overflow_hidden());
                     const bclip_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
                     var bclip = ymui.element.box_declaration(ctx, .{
                         .width = .fit,
@@ -1032,11 +1054,9 @@ pub const Queue = struct {
                     });
                     bclip.clip.child_offset = .{ .x = 0, .y = -q.bubble_scroll[i] };
                     try ctx.open(bclip_id, bclip, .{});
-                    _ = try ymui.element.box_begin(ctx, @src(), .{
-                        .direction = .column,
-                        .width = .fit,
-                        .height = .{ .fixed = inner_content },
-                    });
+                    var lines_tree = elements.open(ctx);
+                    const lines_box = try lines_tree.begin_free(ctx, div().at(@src()).flex_col()
+                        .w(.fit).h(.{ .fixed = inner_content }));
                     const inner_top = y_pos + 8 * scale;
                     const outer_vis = !scrolls or
                         (inner_top + inner_view > q.box_scroll + 0.5 and
@@ -1046,84 +1066,41 @@ pub const Queue = struct {
                         const inner_vis = outer_vis and
                             line_top + line_h > q.bubble_scroll[i] + 0.5 and
                             line_top < q.bubble_scroll[i] + inner_view - 0.5;
-                        const piece = q.pieces.items[range.at + j];
-                        const line_text = q.text(@intCast(i))[piece.start..piece.end];
-                        _ = try ymui.row_begin(ctx, @src(), .{
-                            .key = .{ .number = range.at + j },
-                            .height = .{ .fixed = line_h },
-                            .width = line_width(ctx, line_text, inner_vis),
-                        });
-                        if (inner_vis) {
-                            try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
-                        }
-                        ymui.row_end(ctx);
+                        try q.draw_bubble_line(ctx, images, preview, i, j, inner_vis);
                     }
+                    lines_box.end(ctx);
                     ctx.close();
-                    ctx.close();
-                    ctx.close();
-                    ymui.column_end(ctx);
-                    ymui.row_end(ctx);
+                    scroll_box.end(ctx);
+                    bubble_close(ctx, bubble);
                     y_pos += bubble_h;
                 } else {
                     const count = @max(range.len, 1);
                     const bubble_h = @as(f32, @floatFromInt(count)) * line_h + 16 * scale;
                     // reference: src/gui/app_queue.odin:481-535 (right-aligned dashed bubble).
-                    _ = try ymui.row_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) + 3 * ROWS_MAX },
-                        .width = .grow,
-                        .height = .{ .fixed = bubble_h },
-                        .align_x = .end,
-                    });
-                    _ = try ymui.column_begin(ctx, @src(), .{
-                        .key = .{ .number = @backingInt(key) + 4 * ROWS_MAX },
-                        .tag = "queue_bubble",
-                        .width = .fit,
-                        .height = .{ .fixed = bubble_h },
-                        .border = .thin,
-                        .border_color = if (key != .none and key == editing) .accent else .border,
-                        .border_dash = .{ .on = 4 * scale, .off = 4 * scale },
-                        .radius = .card,
-                        .padding_x = .md,
-                        .padding_y = .sm,
-                        .clip_x = true,
-                    });
+                    const edited = key != .none and key == editing;
+                    const bubble = try bubble_open(ctx, key, edited, bubble_h, scale);
                     for (0..range.len) |j| {
                         const line_y = y_pos + 8 * scale + @as(f32, @floatFromInt(j)) * line_h;
                         const line_vis = !scrolls or
                             (line_y + line_h > q.box_scroll + 0.5 and
                                 line_y < q.box_scroll + view_h - 0.5);
-                        const piece = q.pieces.items[range.at + j];
-                        const line_text = q.text(@intCast(i))[piece.start..piece.end];
-                        _ = try ymui.row_begin(ctx, @src(), .{
-                            .key = .{ .number = range.at + j },
-                            .height = .{ .fixed = line_h },
-                            .width = line_width(ctx, line_text, line_vis),
-                        });
-                        if (line_vis) {
-                            try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
-                        }
-                        ymui.row_end(ctx);
+                        try q.draw_bubble_line(ctx, images, preview, i, j, line_vis);
                     }
                     if (range.len == 0) {
-                        _ = try ymui.row_begin(ctx, @src(), .{
-                            .key = .{ .number = @backingInt(key) },
-                            .height = .{ .fixed = line_h },
-                            .width = .fit,
-                        });
-                        ymui.row_end(ctx);
+                        const empty_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                        var empty_tree = elements.open(ctx);
+                        try empty_tree.lower(ctx, div().with_id(empty_id).h(.{ .fixed = line_h }));
+                        empty_tree.close();
                     }
-                    ymui.column_end(ctx);
-                    ymui.row_end(ctx);
+                    bubble_close(ctx, bubble);
                     y_pos += bubble_h;
                 }
             }
             _ = try q.draw_thumbs(ctx, i, images, thumbs, true);
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = @backingInt(key) + 5 * ROWS_MAX },
-                .height = .{ .fixed = 4 * scale },
-                .width = .grow,
-            });
-            ymui.row_end(ctx);
+            const gap_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 5 * ROWS_MAX });
+            var gap_tree = elements.open(ctx);
+            try gap_tree.lower(ctx, Gap.h(4 * scale).with_id(gap_id));
+            gap_tree.close();
             y_pos += q.thumb_heights[i] + 4 * scale;
             const act_h = 24 * scale + 12 * scale;
             const act_vis = !scrolls or
@@ -1134,12 +1111,10 @@ pub const Queue = struct {
                     action = picked;
                 }
             } else {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = @backingInt(key) },
-                    .height = .{ .fixed = act_h },
-                    .width = .grow,
-                });
-                ymui.row_end(ctx);
+                const hold_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+                var hold_tree = elements.open(ctx);
+                try hold_tree.lower(ctx, Gap.h(act_h).with_id(hold_id));
+                hold_tree.close();
             }
             y_pos += act_h;
         }
@@ -1153,11 +1128,9 @@ pub const Queue = struct {
                 "Show fewer"
             else
                 std.mem.print(&group_buf, "Show all {d} queued", .{q.count}) catch unreachable;
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .height = .{ .fixed = grp_h },
-                .width = .grow,
-                .fill = .surface,
-            });
+            var group_tree = elements.open(ctx);
+            const group = try group_tree.begin_free(ctx, div().at(@src()).h(.{ .fixed = grp_h })
+                .w(.grow).bg(.surface));
             try ymui.spacer(ctx, @src(), .none);
             if (grp_vis) {
                 if (try control(ctx, @src(), title, "queue_group")) {
@@ -1166,11 +1139,11 @@ pub const Queue = struct {
                     ctx.refresh(@src());
                 }
             }
-            ymui.row_end(ctx);
+            group.end(ctx);
         }
+        content.end(ctx);
         ctx.close();
-        ctx.close();
-        ctx.close();
+        list_box.end(ctx);
         if (scrolls and wheel_scroll(
             ctx,
             src,
@@ -1191,15 +1164,10 @@ pub const Queue = struct {
         scale: f32,
     ) ymui.context.Error!?Action {
         var action: ?Action = null;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(key) },
-            .height = .{ .fixed = 24 * scale },
-            .width = .grow,
-            .gap = .sm,
-            .align_y = .center,
-            .fill = .surface,
-            .clip_x = true,
-        });
+        const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
+        var row_tree = elements.open(ctx);
+        const row = try row_tree.begin_free(ctx, div().with_id(row_id).h(.{ .fixed = 24 * scale })
+            .w(.grow).gap(.sm).items_center().bg(.surface).overflow_x_hidden());
         try ymui.spacer(ctx, @src(), .none);
         const steer = q.modes[i] == .steer;
         const edited = key != .none and key == editing;
@@ -1232,13 +1200,11 @@ pub const Queue = struct {
             if (try icon_control(ctx, @src(), .close, "Remove", "queue_remove"))
                 action = .{ .source = .local, .key = key, .kind = .remove };
         }
-        ymui.row_end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(key) + ROWS_MAX },
-            .height = .{ .fixed = 12 * scale },
-            .width = .grow,
-        });
-        ymui.row_end(ctx);
+        row.end(ctx);
+        const gap_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + ROWS_MAX });
+        var gap_tree = elements.open(ctx);
+        defer gap_tree.close();
+        try gap_tree.lower(ctx, Gap.h(12 * scale).with_id(gap_id));
         return action;
     }
 };
@@ -1382,22 +1348,16 @@ fn icon_control(
 ) ymui.context.Error!bool {
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{});
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .semantic = .button,
-        .accessible_label = tip,
-        .width = .{ .fixed = ctx.metrics.line },
-        .height = .{ .fixed = ctx.metrics.line },
-        .align_x = .center,
-        .align_y = .center,
-        .fill = if (hit.hovered or hit.focused) .hover else .none,
-    });
+    var tree = elements.open(ctx);
+    const box = try tree.begin_free(ctx, div().with_id(id).tag(tag).semantic(.button)
+        .accessible_label(tip).w(.{ .fixed = ctx.metrics.line }).h(.{ .fixed = ctx.metrics.line })
+        .justify_center().items_center().bg(if (hit.hovered or hit.focused) .hover else .none));
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .color = .muted,
         .wrap = .none,
     });
-    ymui.box_end(ctx);
+    box.end(ctx);
     try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     return hit.fired();
 }
@@ -1421,14 +1381,11 @@ fn draw_control(
 ) ymui.context.Error!bool {
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{});
-    try ymui.element.box_open(ctx, id, .{
-        .tag = options.tag,
-        .semantic = .button,
-        .height = .{ .fixed = ctx.metrics.line },
-        .fill = if (hit.hovered or hit.focused) .hover else .none,
-    });
+    var tree = elements.open(ctx);
+    const box = try tree.begin_free(ctx, div().with_id(id).tag(options.tag).semantic(.button)
+        .h(.{ .fixed = ctx.metrics.line }).bg(if (hit.hovered or hit.focused) .hover else .none));
     _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted, .wrap = .none });
-    ymui.box_end(ctx);
+    box.end(ctx);
     if (options.tip) |tip| try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     return hit.fired();
 }
