@@ -1465,13 +1465,10 @@ fn view_launcher(
     // Center the launcher in the same content lane as the tab label. Its hit box
     // remains the button size; the strip, not the icon, provides the alignment.
     const center = owner == .center;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .text = tag },
-        .height = if (center) .{ .fixed = sizes.tab_height } else .fit,
-        .insets = if (center) .{ .top = .xs, .bottom = .tab_gap } else .{},
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    const row = try elements.open(ctx).begin_and_close(ctx, div().id(tag)
+        .h(if (center) .{ .fixed = sizes.tab_height } else .fit)
+        .pt(if (center) .xs else .none).pb(if (center) .tab_gap else .none).items_center());
+    defer row.end(ctx);
     if (try square(ctx, @src(), .plus, sizes.strip_button, view.launcher == owner, false, tag)) {
         view.launcher = if (view.launcher == owner) .closed else owner;
         view.launcher_choice = null;
