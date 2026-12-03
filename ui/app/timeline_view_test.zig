@@ -1850,6 +1850,108 @@ test "lua display: an open script shows the server's display and Copy keeps the 
     try testing.expectEqual(0, std.mem.count(u8, raw, "\"x = 1\""));
 }
 
+/// A codemode row with a script of two lines, an output, and one nested edit whose patch has
+/// a hunk header and 30 added lines `+x1` to `+x30`.
+fn init_patch_script() !MarkdownFrame {
+    var patch: std.ArrayList(u8) = .empty;
+    defer patch.deinit(gpa);
+    try patch.appendSlice(gpa, "@@ -0,0 +1,30 @@\\n");
+    for (1..31) |n| try patch.print(gpa, "+x{d}\\n", .{n});
+    var fields: std.ArrayList(u8) = .empty;
+    defer fields.deinit(gpa);
+    try fields.print(gpa, "\"args\":{{\"code\":\"tools.edit{{path=\\\"a.zig\\\"}}\\n" ++
+        "local b = 2\"}},\"output\":\"Build Summary: 3 of 3 steps\"," ++
+        "\"x-ymir/call_id\":\"c_1\",\"result\":{{\"nestedCalls\":{{\"calls\":[" ++
+        "{{\"id\":\"c_1/1\",\"name\":\"edit\",\"status\":\"ok\"," ++
+        "\"arguments\":{{\"path\":\"a.zig\"}},\"details\":{{\"patch\":\"{s}\"}}}}]," ++
+        "\"complete\":true}}}}", .{patch.items});
+    var f = try MarkdownFrame.init_tool("codemode", fields.items, "completed");
+    errdefer f.deinit();
+    // Tall enough for the whole row open: the script, all the patch and the output.
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 1600 }, 1));
+    f.lines = 80;
+    return f;
+}
+
+// no reference test: `git grep -n "more line" a0301b53d -- src/gui src/i18n` finds only the
+// title's "+%d lines" (app_tools.odin:518); the reference draws no patch in a tool row.
+test "tool card: a click on a patch's hidden-line count shows the patch, not the script" {
+    var f = try init_patch_script();
+    defer f.deinit();
+    try open_group(&f);
+    const closed = try f.record();
+    try testing.expect(std.mem.find(u8, closed, "\"… 8 more lines\"") != null);
+    try testing.expect(std.mem.find(u8, closed, "\"x30\"") == null);
+    try click(&f, try label_center(&try f.frame(), "… 8 more lines"));
+    const shown = try f.record();
+    try testing.expect(std.mem.find(u8, shown, "\"x30\"") != null);
+    try testing.expect(std.mem.find(u8, shown, "more lines") == null);
+    try testing.expect(std.mem.find(u8, shown, "local b") == null);
+    try testing.expect(std.mem.find(u8, shown, "Build Summary") == null);
+}
+
+/// The x of each drawn diff sign "+" in the success color, in the order drawn.
+fn sign_xs(recorded: []const u8, out: *[8]f32) !u32 {
+    var count: u32 = 0;
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.endsWith(u8, line, "role=mono color=success \"+\"")) continue;
+        const rest = std.mem.trimStart(u8, line, " ");
+        if (!std.mem.startsWith(u8, rest, "text ")) continue;
+        const end = std.mem.findScalar(u8, rest, ',') orelse return error.NoComma;
+        if (count == out.len) return error.TooManySigns;
+        out[count] = try std.fmt.parseFloat(f32, rest["text ".len..end]);
+        count += 1;
+    }
+    return count;
+}
+
+// no reference test: `git grep -n add_bg a0301b53d -- src/gui` finds no diff in a chat row; the
+// reference draws each diff row from one gutter x at every place (app_diff.odin:1054-1064,
+// app_diff_sel.odin:47-49).
+test "tool card: a direct edit's diff and a script's nested edit's diff put the sign at one x" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 1200 }, 1));
+    f.lines = 60;
+    try f.load(
+        \\{"snapshot_seq":3,"session":{"id":"s","status":"idle","last_seq":3},"items":[
+        \\ {"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\  "args":{"path":"a.zig"},"output":"ok","x-ymir/call_id":"c_1",
+        \\  "result":{"path":"a.zig","patch":"@@ -1 +1 @@\n-one\n+two\n"}}},
+        \\ {"id":"i_2","kind":"agent_message","status":"completed","data":{"text":"Next."}},
+        \\ {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+        \\  "args":{"code":"tools.edit{path=\"ui/app/x.zig\"}"},"output":"done",
+        \\  "x-ymir/call_id":"c_2"}},
+        \\ {"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\  "args":{"path":"ui/app/x.zig"},"parent":"i_3","x-ymir/call_id":"c_2/1",
+        \\  "result":{"path":"ui/app/x.zig",
+        \\   "patch":"@@ -120,3 +120,4 @@\n fn a() void {}\n+fn c() void {}\n"}}}
+        \\]}
+    );
+    for (0..3) |_| try open_group(&f);
+    var xs: [8]f32 = undefined;
+    const count = try sign_xs(try f.record(), &xs);
+    try testing.expectEqual(2, count);
+    try testing.expectEqual(xs[0], xs[1]);
+}
+
+// reference: src/gui/app_layout.odin:688 (a click on the row opens it; open: tool_input_block,
+// app_layout.odin:740-741 tool_output_block)
+test "tool card: a click on a patched script row's line still opens the whole row" {
+    var f = try init_patch_script();
+    defer f.deinit();
+    try open_group(&f);
+    try click(&f, try label_center(&try f.frame(), "Script"));
+    const open = try f.record();
+    try testing.expect(std.mem.find(u8, open, "local b") != null);
+    try testing.expect(std.mem.find(u8, open, "Build Summary") != null);
+    try testing.expect(std.mem.find(u8, open, "\"x30\"") != null);
+    try testing.expect(std.mem.find(u8, open, "more lines") == null);
+}
+
 /// A frame of a script `t` with `calls` nested read calls `r<n>` (path `f<n>.zig`).
 fn script_card_frame(calls: u32, output: []const u8) !MarkdownFrame {
     var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
