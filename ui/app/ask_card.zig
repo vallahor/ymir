@@ -892,18 +892,13 @@ pub const AskCard = struct {
         vis_top: f32,
         vis_bot: f32,
     ) Error!?Outcome {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = .{ .fixed = width },
-            .gap = .sm,
-        });
+        var body_tree = elements.open(ctx);
+        const body = try body_tree.begin_free(ctx, div().at(@src()).flex_col()
+            .w(.{ .fixed = width }).gap(.sm));
         if (q_full > q_h + 0.5) {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = card.cur },
-                .tag = "ask_q_wrap",
-                .direction = .column,
-                .width = .{ .fixed = width },
-                .height = .{ .fixed = q_h },
-            });
+            var wrap_tree = elements.open(ctx);
+            const wrap = try wrap_tree.begin_free(ctx, div().key(card.cur).tag("ask_q_wrap")
+                .flex_col().w(.{ .fixed = width }).h(.{ .fixed = q_h }));
             const q_view = try ymui.scroll_area.scroll_area_begin(ctx, @src(), .{
                 .key = .{ .number = card.cur },
                 .tag = "ask_q",
@@ -917,7 +912,7 @@ pub const AskCard = struct {
             });
             ymui.scroll_area.scroll_area_end(ctx);
             try draw_fades(ctx, q_view.offset.y, q_h, q_full, width, scale, cells);
-            ymui.box_end(ctx);
+            wrap.end(ctx);
         } else {
             _ = try ymui.label(ctx, @src(), q.question, .{
                 .tag = "ask_question",
@@ -926,15 +921,11 @@ pub const AskCard = struct {
         }
         const note = card.notes[card.cur];
         if (note.len > 0) {
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .tag = "ask_why",
-                .width = .grow,
-                .padding = .sm,
-                .fill = .raised,
-                .radius = .inner,
-            });
-            _ = try ymui.label(ctx, @src(), note, .{ .color = .muted, .wrap = .words });
-            ymui.column_end(ctx);
+            var why_tree = elements.open(ctx);
+            try why_tree.lower(ctx, div().at(@src()).tag("ask_why").flex_col().w(.grow).p(.sm)
+                .bg(.raised).rounded(.inner)
+                .child(elements.text(note).text_color(.muted).wrap(.words)));
+            why_tree.close();
         }
         try card.draw_refs(ctx, q, width, sources);
         try card.draw_related(ctx, width, sources);
@@ -963,7 +954,7 @@ pub const AskCard = struct {
             });
         }
         if (pv_md.len > 0) try draw_preview(ctx, pv_md);
-        ymui.column_end(ctx);
+        body.end(ctx);
         return outcome;
     }
 
