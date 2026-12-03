@@ -4,6 +4,7 @@ const timeline = @import("ymir_client").timeline;
 const search = @import("timeline_find_index.zig");
 const markdown = ymui.markdown;
 const Pane = @import("app.zig").Pane;
+const PathCache = @import("PathCache.zig");
 test {
     _ = @import("timeline_find_test.zig");
 }
@@ -264,7 +265,12 @@ pub const Find = struct {
         ctx.refresh(@src());
     }
 
-    pub fn bar(view: *View, model: *const timeline.Timeline, ctx: *Context) Error!void {
+    pub fn bar(
+        view: *View,
+        model: *const timeline.Timeline,
+        ctx: *Context,
+        paths: ?*const PathCache,
+    ) Error!void {
         const find = &view.find;
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .tag("timeline_find").w(.grow).h(.{ .fixed = ctx.metrics.line }).items_center()
@@ -283,7 +289,7 @@ pub const Find = struct {
             .show(ctx, @src());
         find.len = buffer.len;
         if (edited.changed) find.index.revision = null;
-        const changed = find.index.sync(model, buffer.text());
+        const changed = find.index.sync(model, buffer.text(), paths);
         if (edited.changed) find.index.current = first_match(view, model);
         const empty = find.index.count == 0;
         if (try ymui.Button.wide(ctx, @src(), "↑", .{
