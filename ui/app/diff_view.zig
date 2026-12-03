@@ -2085,6 +2085,9 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
     const tint = try view.reveal_tint(ctx);
     const g: body_file.Geometry = .of(ctx, code_font);
     const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
+    // A list that was not in the last layout has a zero box until Clay lays it out: after a
+    // switch from the file tab the next frame draws its rows.
+    if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
     const body = &view.body;
     const add_selection = try body.draw_selection(ctx, list, g);
     body.input(ctx, list, &view.rows, g);
