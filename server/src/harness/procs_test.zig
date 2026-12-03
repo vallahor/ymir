@@ -1952,3 +1952,111 @@ test "harness reference: warm shell" {
     try testing.expectEqual(Procs.Stop.timeout, timed.stop);
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 20);
 }
+
+// reference: src/harness/pool.odin:375
+test "harness procs: command_tail shows the model command without status_export" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const worker_wire = @import("../workers/wire.zig");
+    const Run = @import("../workers/run.zig").Run;
+    const Status = @import("../workers/status.zig");
+    const StatusPush = @import("../workers/status_push.zig");
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.procs.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = fixture.system.clock(),
+        .guard = PLAIN,
+        .profiles = &.{null},
+        .root = fixture.root,
+        .env = fixture.env,
+        .spill_dir = fixture.spill,
+        .bash = BASH,
+        .worker_output = true,
+    });
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const status_path = "/var/folders/tmp/ymir-tool-status-84904-1";
+    const export_prefix =
+        "export YMIR_TOOL_STATUS='/var/folders/tmp/ymir-tool-status-84904-1'; " ++
+        "export YMIR_SCRATCH='/var/folders/tmp/ymir-scratch-1'; ";
+    const model_command =
+        "printf '%s' \"$YMIR_TOOL_STATUS\" > status_seen; echo ready; sleep 20";
+    try fixture.wait_warm(1);
+    const id = try fixture.procs.submit(.{
+        .status_export = export_prefix,
+        .command = model_command,
+        .timeout_ns = WAIT_NS,
+        .streams = .split,
+    });
+    var tail_buf: [worker_wire.TOOL_TAIL_BYTES_MAX]u8 = undefined;
+    var cmd_buf: [4 * worker_wire.TOOL_CALL_BYTES_MAX]u8 = undefined;
+    var seen_call: []const u8 = "";
+    const polls_max: u32 = 1000;
+    for (0..polls_max) |_| {
+        if (fixture.procs.command_tail(&tail_buf, &cmd_buf)) |live| {
+            if (std.mem.find(u8, live.output, "ready") != null) {
+                seen_call = try arena.dupe(u8, worker_wire.short_call(live.command));
+                break;
+            }
+        }
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    var stop: std.atomic.Value(bool) = .init(true);
+    try testing.expect(fixture.procs.wait(id, &stop, WAIT_NS, true));
+    _ = try fixture.procs.take(id, arena);
+
+    try testing.expectEqualStrings(model_command, seen_call);
+    const saved = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        try std.fs.path.join(arena, &.{ fixture.root, "status_seen" }),
+        arena,
+        .limited(256),
+    );
+    try testing.expectEqualStrings(status_path, saved);
+
+    const run: Run = .{
+        .id = "yw_8d42c60000000000",
+        .name = "HL headless set green",
+        .state = .running,
+        .tool_name = "bash",
+        .tool_call = seen_call,
+        .tool_since_ms = 1_000,
+        .long_running = true,
+        .long_check = .progress,
+    };
+    const child = try StatusPush.child_status(arena, &run, null, 0, 1_000 + 5 * 60_000);
+    try testing.expectEqualStrings(
+        "running · long running · bash (" ++ model_command ++ ") · 5 min · progress",
+        child.text,
+    );
+    var status_buf: [256]u8 = undefined;
+    var status_writer: std.Io.Writer = .fixed(&status_buf);
+    try Status.write_text(&status_writer, &run, Status.status_of(&run, .{}));
+    try testing.expectEqualStrings(
+        "running: long_running (bash " ++ model_command ++ " · progress)",
+        status_writer.buffered(),
+    );
+
+    // A later command without status_export keeps no stale offset from the wrapped one.
+    const second_command = "echo second; sleep 20";
+    try fixture.wait_warm(1);
+    const second_id = try fixture.procs.submit(.{
+        .command = second_command,
+        .timeout_ns = WAIT_NS,
+        .streams = .split,
+    });
+    var second_call: []const u8 = "";
+    for (0..polls_max) |_| {
+        if (fixture.procs.command_tail(&tail_buf, &cmd_buf)) |live| {
+            if (std.mem.find(u8, live.output, "second") != null) {
+                second_call = try arena.dupe(u8, worker_wire.short_call(live.command));
+                break;
+            }
+        }
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(fixture.procs.wait(second_id, &stop, WAIT_NS, true));
+    _ = try fixture.procs.take(second_id, arena);
+    try testing.expectEqualStrings(second_command, second_call);
+}
