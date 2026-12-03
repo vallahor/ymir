@@ -117,7 +117,7 @@ test "path cache: the link asks the host in one batch and keeps its answers" {
     for ([_][]const u8{ "a.txt", "missing.txt", "../outside.txt" }) |path| {
         try testing.expect(!try app.paths.exists(gpa, session, path));
     }
-    try link.paths_exist(&app, &client, arena);
+    try link.paths_exist(&app, &client, arena, app.current());
     try testing.expect(app.paths.take_changed());
     try testing.expect(try app.paths.exists(gpa, session, "a.txt"));
     const abs = try std.fs.path.join(arena, &.{ project_real, "a.txt" });

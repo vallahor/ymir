@@ -31,7 +31,8 @@ agent {"type":"agent_end"}
 agent {"type":"agent_settled"}
 wait "Second complete answer."
 expect "First complete answer."
-expect "1 tools" #2
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+expect "Work · 1 tool" #2
 # The existing numerical compact summary now has an explicit Show/Hide affordance.
 expect "Show Work"
 expect "=Steer"

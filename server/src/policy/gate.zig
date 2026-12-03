@@ -91,10 +91,9 @@ pub const OUT_OF_MEMORY_TEXT =
     "Blocked: the policy check ran out of memory, so the call is refused.";
 
 /// Where a worker's ask goes: its own connection to the project database, for the agent's
-/// thread, and what an ask whose next hop has no user does.
+/// thread.
 pub const Asker = struct {
     db: sqlite.Db,
-    unattended: approval.Unattended = .deny,
 };
 
 /// Takes `policy`; `deinit` frees it.
@@ -592,7 +591,9 @@ const Up = struct {
     asked: []const u8,
     /// `the <layer> policy rule "<rule>"`.
     rule_line: []const u8,
-    timeout_s: u32,
+    /// The policy's ask timeout and what an ask whose next hop has no user does.
+    timeout_ms: u32,
+    unattended: approval.Unattended,
     /// The stop of the asking turn: a stop ends the wait at once, as a deny.
     stop: ?*const std.atomic.Value(bool),
 };
@@ -795,7 +796,8 @@ fn decide_locked(
                 tool_call,
                 &outcome,
                 try gate.write_audit(arena, call, &as_ask),
-                gate.policy.ask_timeout_s,
+                gate.policy.ask_timeout_ms,
+                gate.policy.unattended,
             ),
         };
     }
@@ -962,7 +964,7 @@ fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Alloc
     // The body carries the asker's deadline: the holder's queue ends the ask there too.
     const asked_at = gate.clock.wall_ms();
     var body = up.body;
-    body.deadline = asked_at + @as(i64, up.timeout_s) * std.time.ms_per_s;
+    body.deadline = asked_at + up.timeout_ms;
     asked.begun = approval.begin(
         asker.db,
         scratch,
@@ -970,7 +972,7 @@ fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Alloc
         gate.run,
         nonce,
         body,
-        asker.unattended,
+        up.unattended,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |rest| .{ .answered = table_failed(up, rest) },
@@ -998,8 +1000,8 @@ fn ask_settle(
             gate.run,
             &asked.nonce,
             .{
-                .unattended = asker.unattended,
-                .timeout_ms = @as(u64, up.timeout_s) * std.time.ms_per_s,
+                .unattended = up.unattended,
+                .timeout_ms = up.timeout_ms,
             },
             up.stop,
         ) catch |err| switch (err) {
@@ -1072,7 +1074,7 @@ fn card_of(
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
-    var facts: approval.CardFacts = .{ .rule = null, .timeout_s = gate.policy.ask_timeout_s };
+    var facts: approval.CardFacts = .{ .rule = null, .timeout_ms = gate.policy.ask_timeout_ms };
     if (body.escalate == .user) return facts;
     const list: check_module.GrantList = .{ .items = gate.granted.items };
     switch (try approval.decide(arena, &gate.policy, list.grants(), body.actions)) {
@@ -1164,7 +1166,8 @@ fn up_of(
     tool_call: agent_module.ToolCall,
     outcome: *const check_module.Outcome,
     audit_id: i64,
-    timeout_s: u32,
+    timeout_ms: u32,
+    unattended: approval.Unattended,
 ) std.mem.Allocator.Error!PolicyGate.Up {
     assert(outcome.verdicts.len == outcome.actions.len);
     var actions: std.ArrayList([]const u8) = .empty;
@@ -1192,7 +1195,8 @@ fn up_of(
             "the {s} policy rule \"{s}\"",
             .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule },
         ),
-        .timeout_s = timeout_s,
+        .timeout_ms = timeout_ms,
+        .unattended = unattended,
         .stop = tool_call.stop,
     };
 }
@@ -2568,6 +2572,7 @@ test "policy gate: a worker's ask is a deny" {
     ));
 }
 
+// reference: src/agent_core/policy_ask_test.odin:100 (its no-user and timeout cases).
 test "policy gate: a worker's ask goes up its chain; no user, or no answer in time, is a deny" {
     const db_module = @import("../workers/db.zig");
     var clock: FakeClock = .{ .wall = 5 };
@@ -2585,7 +2590,7 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
         &.{"{\"rules\":[{\"ask\":\"exec git push *\",\"why\":\"the parent merges\"}]}"},
         .{ .workspace = "/p" },
     );
-    policy.ask_timeout_s = 0;
+    policy.ask_timeout_ms = 0;
     var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
     defer gate.deinit();
     gate.run = "yw_b";
@@ -2638,6 +2643,63 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
         try testing.expectEqualStrings("policy", statement.column_text(2));
     }
     try testing.expect(!try statement.step());
+}
+
+// reference: src/agent_core/policy_ask_test.odin:100 (its tail, lines 143-152: the worker
+// "lonely" whose top session has no process; then `"unattended":"wait"` with a 0.1 s
+// `ask_timeout_s`).
+test "policy_worker_approval: no client is a deny at once; unattended wait times out" {
+    const db_module = @import("../workers/db.zig");
+    const SystemClock = @import("../clock.zig").SystemClock;
+    var clock: SystemClock = .init(testing.io);
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    try db_module.run_put(
+        t.db,
+        testing.allocator,
+        &.{ .id = "lonely", .parent = "sup:gone", .state = .running },
+        "gone",
+        null,
+    );
+    const project = "{\"rules\":[{\"allow\":\"exec make *\"},{\"ask\":\"exec npm publish *\"}," ++
+        "{\"deny\":\"exec npm pack *\",\"why\":\"no tarballs\"}]}";
+    const chain = "{\"rules\":[{\"ask\":\"exec make *\"}]}";
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{ null, null, project, null, chain },
+        .{ .workspace = "/p" },
+    );
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
+    defer gate.deinit();
+    gate.run = "lonely";
+    gate.asker = .{ .db = t.db };
+    const call: agent_module.ToolCall = .{
+        .id = "c1",
+        .name = "bash",
+        .args = "{\"command\":\"make all\"}",
+    };
+    // nobody to ask (the top session's process is gone): a deny at once
+    const alone = gate.agent_gate().check(call);
+    try testing.expect(std.mem.find(
+        u8,
+        alone.deny,
+        "no user to ask; the policy needs approval for exec make all",
+    ) != null);
+    // unattended wait: up to ask_timeout_s, then a deny
+    const wait = "{\"unattended\":\"wait\",\"ask_timeout_s\":0.1," ++
+        "\"rules\":[{\"allow\":\"exec make *\"}]}";
+    gate.policy.deinit();
+    gate.policy = try Policy.load(
+        testing.allocator,
+        &.{ null, null, wait, null, chain },
+        .{ .workspace = "/p" },
+    );
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    const late = gate.agent_gate().check(call);
+    const spent_ms = start.untilNow(testing.io, .awake).toMilliseconds();
+    try testing.expect(std.mem.find(u8, late.deny, "nobody answered") != null);
+    try testing.expect(spent_ms >= 100);
+    try testing.expect(spent_ms < 5_000);
 }
 
 test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordination calls" {
@@ -2889,6 +2951,8 @@ fn stop_later(flag: *std.atomic.Value(bool)) void {
     testing.io.sleep(.fromMilliseconds(50), .awake) catch return;
 }
 
+// no reference test: git grep -n 'run was stopped' a0301b53d -- 'src/**/*_test.odin'
+// (no hit; the stop path is policy_ask.odin:330 approval_wait).
 test "policy gate: a stop ends a worker's open ask at once, as a deny that closes the row" {
     const db_module = @import("../workers/db.zig");
     var clock: FakeClock = .{ .wall = 5 };
@@ -2912,7 +2976,7 @@ test "policy gate: a stop ends a worker's open ask at once, as a deny that close
     gate.run = "yw_b";
     gate.asker = .{ .db = t.db };
     // The ask waits up to the default timeout (600 s); the stop comes while it is open.
-    try testing.expectEqual(layers.ASK_TIMEOUT_S_DEFAULT, gate.policy.ask_timeout_s);
+    try testing.expectEqual(layers.ASK_TIMEOUT_MS_DEFAULT, gate.policy.ask_timeout_ms);
     var stop: std.atomic.Value(bool) = .init(false);
     const thread = try std.Thread.spawn(.{}, stop_later, .{&stop});
     const start = std.Io.Timestamp.now(testing.io, .awake);

@@ -843,8 +843,11 @@ pub const App = struct {
         }
         view.order.clearRetainingCapacity();
         if (current_owner) {
+            // Main comes back when the shown worker tab closes (src/gui/app_workers.odin:835-847).
+            const left = app.diff_view_id();
             app.workers.open_count = 0;
             app.workers.active = null;
+            app.switch_diff_view(left);
             app.order_pending = false;
             if (app.intent == .worker_read) app.intent = .none;
         }
@@ -1073,7 +1076,9 @@ pub const App = struct {
             };
             list.close_tab(app.worker_tab_id(index));
         }
+        const left = app.diff_view_id();
         app.workers.close(index);
+        app.switch_diff_view(left);
     }
 
     pub fn session_count(app: *const App) u32 {
@@ -2052,9 +2057,10 @@ pub const App = struct {
     }
 
     /// The view on screen changed from `left` (a worker tab or the session). Its diff choices
-    /// are kept and the new view's come back. The recorded source is the view's own changes,
-    /// so it loads again; a Git source stays as it is, with no new layout
-    /// (src/gui/app_diff.odin:180-189, src/gui/app_workers.odin:469-472, 835-847).
+    /// are kept and the new view's come back, on every source: the recorded source is the
+    /// view's own changes, and a worker's Git source is its own worktree, so both load again
+    /// (src/gui/app_panel_keep.odin:123-160, src/gui/app_worker_git.odin:75-96,
+    /// src/gui/app_workers.odin:469-472, 835-847).
     fn switch_diff_view(app: *App, left: ?session_views.Id) void {
         const shown = app.diff_view_id() orelse return;
         if (left) |old| {
@@ -2075,7 +2081,6 @@ pub const App = struct {
         else
             .{};
         const pick = if (keep.seen) keep.pick else app.diff.pick;
-        if (!app.diff.no_git and !app.diff.pick.recorded() and !pick.recorded()) return;
         if (keep.seen) {
             app.diff.pick = pick;
             app.diff.turn = keep.turn;
@@ -4177,6 +4182,24 @@ pub const App = struct {
         }
     }
 
+    const TERMINAL_TITLE_BYTES_MAX = 24;
+
+    /// A terminal panel is named by its terminal, as a terminal tab is ("Terminal 2",
+    /// reference: src/gui/app_surfaces.odin:151 and src/gui/app_term.odin:147); another panel
+    /// by its kind.
+    fn dock_label(
+        app: *const App,
+        item: dock_file.Item,
+        buffer: *[TERMINAL_TITLE_BYTES_MAX]u8,
+    ) []const u8 {
+        if (item == .terminal) {
+            if (app.terminals.selected) |id| {
+                return std.mem.print(buffer, "Terminal {d}", .{@backingInt(id)}) catch unreachable;
+            }
+        }
+        return item.label();
+    }
+
     /// The tabs of a stack of more than one panel: a click shows one, a drag moves it.
     /// The tab strip of leaf `node`, `width` wide: each panel is a tab like the Diff tab (icon,
     /// label cut with "…" to its share of the width, × of an optional panel). False when a ×
@@ -4200,14 +4223,23 @@ pub const App = struct {
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
             app.dock_handles.set(item, id);
             var label_buffer: [64]u8 = undefined;
+            var title_buffer: [TERMINAL_TITLE_BYTES_MAX]u8 = undefined;
             const action = try diff_view.center_tab(&app.diff, ctx, sizes, .{
                 .id = id,
                 .tag = switch (item) {
                     inline else => |each| "dock_tab_" ++ @tagName(each),
                 },
-                .label = sidebar.fit_text(ctx, .small, item.label(), room, &label_buffer),
+                .label = sidebar.fit_text(
+                    ctx,
+                    .small,
+                    app.dock_label(item, &title_buffer),
+                    room,
+                    &label_buffer,
+                ),
                 .icon = dock_icon(item),
-                .close_tag = if (!item.optional()) "" else switch (item) {
+                // The views tab closes as the Changes tab does (reference:
+                // src/gui/app_panel.odin:84-86): its × hides the panel and keeps it docked.
+                .close_tag = if (!item.optional() and item != .views) "" else switch (item) {
                     inline else => |each| "dock_close_" ++ @tagName(each),
                 },
                 .active = slot == stack.active,
@@ -4226,7 +4258,17 @@ pub const App = struct {
                     picked = @intCast(slot);
                 },
                 .close => {
-                    app.dock_close(item);
+                    switch (item) {
+                        .views => app.toggle_side(.right),
+                        // The terminal tab names one terminal: its × closes that terminal
+                        // (reference: src/gui/app_panel.odin:99, surf_close), and the panel
+                        // with the last one.
+                        .terminal => if (app.terminals.selected) |terminal| {
+                            app.terminals.close(app.gpa, terminal);
+                            if (app.terminals.selected == null) app.dock_close(item);
+                        } else app.dock_close(item),
+                        else => app.dock_close(item),
+                    }
                     ctx.refresh(@src());
                     return false;
                 },
@@ -4940,7 +4982,7 @@ pub const App = struct {
                 }
             };
             const pixel_queue_h: f32 = if (pixels and local != null and queue_lines > 0)
-                local.?.pixel_view_height(ctx, queue_editing)
+                local.?.pixel_view_height(ctx, queue_editing, &app.composer.images)
             else
                 @as(f32, @floatFromInt(queue_lines)) * ctx.metrics.line;
             const pixel_other_h = @as(

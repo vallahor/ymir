@@ -2,16 +2,21 @@
 size 1400 900
 wait "Send a prompt to start"
 agent-start
-wait "s_headless_1"
+# An untitled session reads "New session" in the title and in its sidebar row (reference:
+# src/gui/app_sidebar.odin:238); the title draws first, so the row is match #2.
+wait "=New session" #2
 key tab
 key n
-wait "s_headless_2"
+wait "=New session" #3
+wait-session headless_2 3000
 agent-bg headless_1 {"type":"agent_start"}
 agent-bg headless_1 {"type":"message_start","message":{"role":"assistant","content":[]}}
 agent-bg headless_1 {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Off screen reply."}],"stopReason":"stop"}}
 agent-bg headless_1 {"type":"agent_end"}
 agent-bg headless_1 {"type":"agent_settled"}
 expect-not "Off screen reply."
-click "s_headless_1"
+# the older session is the lower row
+click "=New session" #3
+wait-session headless_1 3000
 wait "Off screen reply."
 quit

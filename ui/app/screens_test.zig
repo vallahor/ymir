@@ -358,6 +358,42 @@ fn count_tags(ctx: *const Context, comptime prefix: []const u8) !u32 {
     return count;
 }
 
+// no reference test: `git grep -n -e 'btw_row' -e 'oracle_row' a0301b53d -- src/gui` finds no
+// test of these rows; the proof is the frame record of the begin/end rows (sidebar.zig at
+// 61239bbc), equal byte for byte.
+test "sidebar: the Oracle and /btw rows of a session, at rest and on hover" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&sections_sessions);
+    try app.set_current("s_beta");
+    try sidebar.load_fixture(&app, .{
+        .now = sections_fixture.now,
+        .projects = sections_fixture.projects,
+        .rows = &.{.{ .id = "s_beta", .has_btw = true, .has_oracle = true }},
+    });
+    for ([_]Metrics{
+        .cells(150, 24),
+        .pixels(.{ .width = 1400, .height = 900 }, 1),
+        .pixels(.{ .width = 2800, .height = 1800 }, 2),
+    }) |m| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, m);
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        try testing.expect(ctx.find_tag("oracle_row") != null);
+        try testing.expect(ctx.find_tag("btw_row") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "\"Oracle\"") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "\"/btw\"") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "color=hover radius=round tag=btw_row") ==
+            null);
+        try t.move_to(ctx, "btw_row");
+        _ = try t.settle(ctx, &app);
+        try testing.expect(std.mem.find(u8, t.recorded(), "color=hover radius=round tag=btw_row") !=
+            null);
+    }
+}
+
 test "sidebar: sections, rows and worker tree" {
     var app: App = undefined;
     try sections_app(&app);

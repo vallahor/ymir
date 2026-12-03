@@ -586,6 +586,32 @@ fn eval_args(
     return handlers.parse_args(handler, outcome.returned);
 }
 
+// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
+// spec: docs/nets.md:457
+test "nets handlers: a worker takes scout recipes as JSON and a scout_skip reason" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const scouted = (try eval_args(
+        arena,
+        .worker,
+        "{task = 't', scout = {{path = 'src', queries = {{id = 'h', op = 'symbols'}}}}}",
+    )).args.worker;
+    try testing.expectEqualStrings(
+        "[{\"path\":\"src\",\"queries\":[{\"id\":\"h\",\"op\":\"symbols\"}]}]",
+        scouted.scout,
+    );
+    try testing.expectEqualStrings("", scouted.scout_skip);
+    const skipped = (try eval_args(arena, .worker, "{task = 't', scout_skip = 'no files'}"))
+        .args.worker;
+    try testing.expectEqualStrings("no files", skipped.scout_skip);
+    try testing.expectEqualStrings("", skipped.scout);
+    const bad_scout = try eval_args(arena, .worker, "{task = 't', scout = 'src'}");
+    try testing.expectEqual(.scout, bad_scout.refused.bad_value);
+    const bad_skip = try eval_args(arena, .worker, "{task = 't', scout_skip = 3}");
+    try testing.expectEqual(.scout_skip, bad_skip.refused.bad_value);
+}
+
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "nets handlers: parse_args validates all 7 effect handlers and refuses unknown arguments" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

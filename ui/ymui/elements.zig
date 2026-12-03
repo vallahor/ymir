@@ -250,8 +250,23 @@ pub const Element = enum(u32) {
     pub fn border_1(e: Element) Element {
         return e.border(.thin);
     }
+    /// The sides that draw the border and keep room for it (gpui's `border_l_1` and the like).
+    pub fn border_sides(e: Element, sides: element.Sides) Element {
+        if (extra_of(e)) |x| x.border_sides = sides;
+        return e;
+    }
     pub fn border_color(e: Element, token: ColorToken) Element {
         if (node_of(e)) |n| n.border_color = token;
+        return e;
+    }
+    /// Paint `rgba` in place of the fill token (a blend between two theme colors).
+    pub fn fill_override(e: Element, rgba: command.Rgba) Element {
+        if (extra_of(e)) |x| x.fill_override = rgba;
+        return e;
+    }
+    /// Align the fill to logical points without moving the text or the hit box.
+    pub fn snap_fill_origin(e: Element) Element {
+        if (node_of(e)) |n| n.flags.snap_fill_origin = true;
         return e;
     }
     pub fn rounded(e: Element, radius: Radius) Element {
@@ -363,10 +378,27 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.name = .{ .text = name };
         return e;
     }
-    /// A stable id from a number (a row index) in the parent's id scope: the root of a mount
-    /// per row takes it, where each root would be the first place of its scope.
-    pub fn id_index(e: Element, index: u32) Element {
-        if (node_of(e)) |n| n.name = .{ .index = index };
+    /// A stable id from a number of the data (a row's key or index) in the parent's id scope:
+    /// a list row needs no name of its own.
+    pub fn key(e: Element, value: u64) Element {
+        if (node_of(e)) |n| n.name = .{ .key = value };
+        return e;
+    }
+    /// The id that the caller made before the element, to read its input first (`hit`).
+    pub fn with_id(e: Element, value: Id) Element {
+        assert(value != .none);
+        if (node_of(e)) |n| n.name = .{ .id = value };
+        return e;
+    }
+    /// The input of the element, read by the caller with `element.interact` before the tree:
+    /// the element takes its state looks from it and reads no input itself.
+    pub fn hit(e: Element, interaction: element.Interaction) Element {
+        if (node_of(e)) |n| {
+            if (ensure_extra(window_now(), n)) |x| {
+                n.flags.pre_hit = true;
+                x.pre_states = interaction.states(false, false);
+            }
+        }
         return e;
     }
     /// The id of the call site, as the begin/end API makes it (`@src()`).
@@ -383,12 +415,12 @@ pub const Element = enum(u32) {
     }
 
     /// Opt-in subtree caching via `ui/ymui/view.zig`: skips lowering children (and child view
-    /// `render`) while `key`, view dirty state, and layout constraints stay unchanged.
-    pub fn cached(e: Element, key: u64) Element {
+    /// `render`) while `cache_key`, view dirty state, and layout constraints stay unchanged.
+    pub fn cached(e: Element, cache_key: u64) Element {
         if (node_of(e)) |node| {
             if (ensure_extra(window_now(), node)) |x| {
                 node.flags.cached = true;
-                x.cache_key = key;
+                x.cache_key = cache_key;
             }
         }
         return e;
@@ -718,7 +750,8 @@ const Name = union(enum) {
     position,
     text: []const u8,
     src: *const SourceLocation,
-    index: u32,
+    key: u64,
+    id: Id,
 };
 
 const Flags = packed struct(u32) {
@@ -743,7 +776,9 @@ const Flags = packed struct(u32) {
     overlay_border: bool = false,
     popup_shadow: bool = false,
     advance_width: bool = false,
-    _pad: u11 = 0,
+    pre_hit: bool = false,
+    snap_fill_origin: bool = false,
+    _pad: u9 = 0,
 };
 
 const Kind = enum(u8) { div, text, widget, view };
@@ -793,6 +828,10 @@ const Extra = struct {
     pick: ListenerIndex = .none,
     close: ListenerIndex = .none,
     cache_key: u64 = 0,
+    fill_override: ?command.Rgba = null,
+    border_sides: element.Sides = .all,
+    /// The states from `Element.hit`.
+    pre_states: style_file.States = .{},
 };
 
 const DEFAULT_EXTRA: Extra = .{};
@@ -1142,14 +1181,25 @@ pub const Window = struct {
         return .{ .click = node.click, .hover = x.hover_listener, .key = x.key };
     }
 
+    /// The box of a div-like `e` from its layout and paint methods (size, insets, gap, fill,
+    /// border, clip), for a component that opens its own box.
+    pub fn box_options_of(window: *Window, e: Element) element.BoxOptions {
+        const node = &window.nodes.items[@backingInt(e)];
+        const x = read_extra(window, node);
+        var options = box_options(window.context(), window, node, x, .row);
+        options.fill_override = x.fill_override;
+        options.snap_fill_origin = node.flags.snap_fill_origin;
+        return options;
+    }
+
     /// Lowers the tree of `e` into the open element and returns the id of its root.
     pub fn lower(window: *Window, e: Element) Error!Id {
-        return lower_tree_at(window.context(), window, e, 0);
+        return lower_tree_at(window.context(), window, e, .{});
     }
 
     /// Lowers the tree of `e` at sibling `position` (e.g., row index in a virtual list).
     pub fn lower_at(window: *Window, e: Element, position: u32) Error!Id {
-        return lower_tree_at(window.context(), window, e, position);
+        return lower_tree_at(window.context(), window, e, .{ .position = position });
     }
 
     /// Queues a call of `listener` with `detail`; the calls run at the end of `mount`.
@@ -1344,10 +1394,87 @@ pub fn Root(comptime V: type) type {
     };
 }
 
+/// A tree with no view: a screen part that reads its input before its boxes open
+/// (`Element.with_id`, `Element.hit`) and so needs no listener. `open` starts the builders,
+/// `lower` puts trees into the open element of the frame, `close` ends the builders.
+/// `begin` keeps a box open for begin/end calls between its tree children and `end`.
+pub const Tree = struct {
+    outer: bool,
+    /// The place of the next lowered tree among the children of the open element.
+    position: u32 = 0,
+    inherit: Inherit = .{},
+    direction: Direction = .row,
+    /// The frame elements that `begin` opened and `end` closes.
+    closes: u8 = 0,
+
+    pub fn lower(tree: *Tree, ctx: *Context, root: Element) Error!void {
+        _ = try tree.lower_id(ctx, root);
+    }
+
+    /// `lower`, and the id of the root (for `Context.align_icon_to_capital` and the like).
+    pub fn lower_id(tree: *Tree, ctx: *Context, root: Element) Error!Id {
+        const window = window_now();
+        if (window.failure) |err| return err;
+        if (root == .none) return .none;
+        const id = try lower_tree_at(ctx, window, root, .{
+            .position = tree.position,
+            .inherit = tree.inherit,
+            .direction = tree.direction,
+        });
+        tree.position += 1;
+        return id;
+    }
+
+    /// Opens the div `root` with its children; the result adds more children until `end`.
+    pub fn begin(tree: *Tree, ctx: *Context, root: Element) Error!Tree {
+        const window = window_now();
+        if (window.failure) |err| return err;
+        const node = &window.nodes.items[@backingInt(root)];
+        assert(node.kind == .div);
+        assert(!node.flags.cached);
+        const opened = try open_div(ctx, window, node, tree.position, tree.inherit, tree.direction);
+        tree.position += 1;
+        var inner: Tree = .{
+            .outer = false,
+            .inherit = opened.inherit,
+            .direction = node.direction,
+            .closes = opened.closes,
+        };
+        var child = node.first;
+        while (child != .none) : (child = window.nodes.items[@backingInt(child)].next) {
+            try inner.lower(ctx, child);
+        }
+        return inner;
+    }
+
+    pub fn end(tree: Tree, ctx: *Context) void {
+        assert(!tree.outer);
+        for (0..tree.closes) |_| ctx.close();
+    }
+
+    pub fn close(tree: Tree) void {
+        if (!tree.outer) return;
+        window_now().views.clearRetainingCapacity();
+        current_window = null;
+    }
+};
+
+pub fn open(ctx: *Context) Tree {
+    assert(ctx.in_frame);
+    const window = &ctx.window;
+    const outer = current_window == null;
+    if (outer) {
+        window.reset();
+        current_window = window;
+    } else {
+        assert(current_window == window);
+    }
+    return .{ .outer = outer };
+}
+
 // The call sites of the lowered ids: one per id form, so names and positions never meet.
 const POSITION_SRC = position_src();
 const NAME_SRC = name_src();
-const INDEX_SRC = index_src();
 const MARGIN_SRC = margin_src();
 const SCROLL_SRC = scroll_src();
 
@@ -1360,9 +1487,6 @@ fn position_src() SourceLocation {
     return @src();
 }
 fn name_src() SourceLocation {
-    return @src();
-}
-fn index_src() SourceLocation {
     return @src();
 }
 fn margin_src() SourceLocation {
@@ -1403,11 +1527,17 @@ fn make_node_id(ctx: *Context, node: *const Node, position: u32) Error!Id {
         // The seed keeps a name apart from a position.
         .text => |name| ctx.make_id_of(NAME_SRC, std.hash.Wyhash.hash(NAME_SEED, name)),
         .src => |location| ctx.make_id(location.*, .none),
-        .index => |index| ctx.make_id_of(INDEX_SRC, index),
+        // The seed keeps a key apart from a position and a name.
+        .key => |value| ctx.make_id_of(
+            NAME_SRC,
+            std.hash.Wyhash.hash(KEY_SEED, std.mem.asBytes(&value)),
+        ),
+        .id => |value| value,
     };
 }
 
 const NAME_SEED = 0x6e616d65;
+const KEY_SEED = 0x6b6579;
 
 fn src_and_key(node: *const Node, position: u32) struct { SourceLocation, Key } {
     return switch (node.name) {
@@ -1415,23 +1545,31 @@ fn src_and_key(node: *const Node, position: u32) struct { SourceLocation, Key } 
         .position => .{ position_at(position), .none },
         .text => |name| .{ NAME_SRC, .{ .text = name } },
         .src => |location| .{ location.*, .none },
-        .index => |index| .{ INDEX_SRC, .{ .number = index } },
+        .key => |value| .{ NAME_SRC, .{ .number = value } },
+        .id => |value| .{ NAME_SRC, .{ .number = @backingInt(value) } },
     };
 }
 
 /// Lowers the tree in tree order with a stack of the open elements (no recursion).
 fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
-    return lower_tree_at(ctx, window, root, 0);
+    return lower_tree_at(ctx, window, root, .{});
 }
 
-fn lower_tree_at(ctx: *Context, window: *Window, root: Element, initial_position: u32) Error!Id {
+/// Where a tree goes: its place among its siblings and what its parent gives it.
+const Start = struct {
+    position: u32 = 0,
+    inherit: Inherit = .{},
+    direction: Direction = .row,
+};
+
+fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Error!Id {
     assert(root != .none);
     var root_id: Id = .none;
     var stack_buffer: [DEPTH_MAX]Open = undefined;
     var stack: std.ArrayList(Open) = .initBuffer(&stack_buffer);
-    var inherit: Inherit = .{};
-    var direction: Direction = .row;
-    var position: u32 = initial_position;
+    var inherit = start.inherit;
+    var direction = start.direction;
+    var position: u32 = start.position;
     var current = root;
     while (true) {
         const node = &window.nodes.items[@backingInt(current)];
@@ -1636,7 +1774,11 @@ fn open_div(
         .on = node.flags.selected,
         .disabled = node.flags.disabled,
     };
-    if (listens or looks or node.flags.focusable) {
+    if (node.flags.pre_hit) {
+        states = x.pre_states;
+        states.on = node.flags.selected;
+        states.disabled = node.flags.disabled;
+    } else if (listens or looks or node.flags.focusable) {
         const hit = try element.interact(ctx, src, id, .{
             .tab = if (node.flags.focusable) .stop else null,
             .tab_index = x.tab_index,
@@ -1653,6 +1795,7 @@ fn open_div(
 
     var look: Look = .{
         .fill = node.bg,
+        .fill_override = x.fill_override,
         .border = node.border,
         .border_color = node.border_color,
         .radius = node.radius,
@@ -1665,7 +1808,7 @@ fn open_div(
         look = .{
             .states = resolved.states,
             .fill = resolved.look.fill,
-            .fill_override = resolved.fill_override,
+            .fill_override = x.fill_override orelse resolved.fill_override,
             .border = resolved.border,
             .border_color = if (resolved.look.border == .none) .border else resolved.look.border,
             .radius = resolved.radius,
@@ -1714,12 +1857,18 @@ fn open_div(
         .border = look.border,
         .radius = look.radius,
         .popup_shadow = node.flags.popup_shadow,
+        .snap_fill_origin = node.flags.snap_fill_origin,
         .tag = tag,
     });
     if (x.tooltip_text.len > 0) {
         try tooltip_file.request_with(ctx, id, x.tooltip_text, x.tooltip_options);
     }
     return .{ .id = id, .inherit = inherit, .closes = closes + 1 };
+}
+
+/// The border of one side: none where the side draws no border.
+fn side(drawn: bool, border: BorderKind) BorderKind {
+    return if (drawn) border else .none;
 }
 
 /// The paint of a div after its style and its state tokens.
@@ -1759,14 +1908,17 @@ fn div_declaration(
         align_x = .center;
         align_y = .center;
     } else {
+        const sides = extra.border_sides;
+        // An overlay border takes no room in pixels.
         const border: BorderKind = if (pixel and node.flags.overlay_border) .none else look.border;
         padding = .{
-            element.box_padding(frame_metrics, node.padding.left, border),
-            element.box_padding(frame_metrics, node.padding.right, border),
-            element.box_padding(frame_metrics, node.padding.top, border),
-            element.box_padding(frame_metrics, node.padding.bottom, border),
+            element.box_padding(frame_metrics, node.padding.left, side(sides.left, border)),
+            element.box_padding(frame_metrics, node.padding.right, side(sides.right, border)),
+            element.box_padding(frame_metrics, node.padding.top, side(sides.top, border)),
+            element.box_padding(frame_metrics, node.padding.bottom, side(sides.bottom, border)),
         };
     }
+    const sides = extra.border_sides;
     const border_width = frame_metrics.border(look.border);
     var radius = frame_metrics.radius(look.radius);
     // On a small button the two pill corners meet at the center of its short side.
@@ -1815,10 +1967,10 @@ fn div_declaration(
         .border = .{
             .color = if (look.border == .none) .{} else ctx.rgba_of(look.border_color),
             .width = .{
-                .left = border_width,
-                .right = border_width,
-                .top = border_width,
-                .bottom = border_width,
+                .left = if (sides.left) border_width else 0,
+                .right = if (sides.right) border_width else 0,
+                .top = if (sides.top) border_width else 0,
+                .bottom = if (sides.bottom) border_width else 0,
             },
         },
     };
@@ -1855,6 +2007,7 @@ fn box_options(
         .border_override = x.border_override,
         .overlay_border = node.flags.overlay_border,
         .popup_shadow = node.flags.popup_shadow,
+        .border_sides = x.border_sides,
         .radius = node.radius,
         .align_x = if (node.direction == .row) node.justify else node.items,
         .align_y = if (node.direction == .row) node.items else node.justify,

@@ -807,6 +807,8 @@ const MsgArgs = struct {
     direct: bool = false,
     /// A repeat with the same request id sends nothing (docs/nets.md, decision 11).
     request_id: []const u8 = "",
+    /// The inbox place of a net run; `to` is "net_<run>" (docs/nets.md, "Inbox").
+    place: []const u8 = "",
 };
 
 fn native_msg(
@@ -888,6 +890,17 @@ fn msg(
         .text = "msg: the text is empty",
         .failed = true,
     };
+    // A net run is no run of the workers: the coordinator puts the token, and the host's
+    // bell wakes its net driver.
+    if (args.place.len > 0 or std.mem.startsWith(u8, args.to, "net_nr_")) {
+        const put = try coordination.coordinator.helper_msg(arena, .{
+            .to = args.to,
+            .text = args.text.string,
+            .place = args.place,
+        });
+        if (!put.failed) coordination.ring_of(requests.SCHEDULER_BELL);
+        return put;
+    }
     if (args.reply == 0) {
         const given = if (args.to.len != 0) args.to else "supervisor";
         args.to = (coordination.msg_recipient(arena, given) catch |err|

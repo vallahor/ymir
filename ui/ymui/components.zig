@@ -29,23 +29,27 @@ const assert = std.debug.assert;
 const Context = context.Context;
 const Error = context.Error;
 const Element = elements.Element;
+
+pub const DiffStat = @import("kit/diff_stat.zig");
+pub const IconButton = @import("kit/icon_button.zig");
+pub const ListRow = @import("kit/list_row.zig");
+pub const Picker = @import("kit/picker.zig");
+pub const ToastCard = @import("kit/toast_card.zig");
 const Id = id_file.Id;
 const ViewIndex = elements.ViewIndex;
 const Window = elements.Window;
 
-pub const ToastCard = @import("kit/toast_card.zig");
-
 /// The most stateful widget slots that one `mount` can hold.
 pub const SLOTS_MAX: u32 = elements.SLOTS_MAX;
+
+pub const Checkbox = @import("checkbox.zig");
+pub const RadioGroup = @import("radio.zig");
 
 const STATE_HOVER: u32 = 0x434d_0001;
 
 const StyledLabelSlot = struct {
     primary: []const u8,
     options: styled_label.Options,
-};
-const IconButtonFixedSlot = struct {
-    size: f32,
 };
 const InputSlot = struct {
     buffer_ref: ViewIndex,
@@ -87,7 +91,7 @@ const TabPanelSlot = struct {
     index: u32,
 };
 
-fn variant_of(style_id: style_file.StyleId) buttons.Variant {
+pub fn variant_of(style_id: style_file.StyleId) buttons.Variant {
     return switch (style_id) {
         .tinted => .primary,
         .filled => .secondary,
@@ -99,7 +103,8 @@ fn variant_of(style_id: style_file.StyleId) buttons.Variant {
     };
 }
 
-fn queue_hit_events(
+/// Queues the click, hover and key listeners of a widget that read its own input `hit`.
+pub fn queue_hit_events(
     ctx: *Context,
     window: *Window,
     meta: elements.NodeMeta,
@@ -265,6 +270,12 @@ pub const Icon = struct {
     pub fn new(icon: command.Icon) Element {
         return elements.widget(.{ .lower = lower_icon, .data = 0 }).icon(icon);
     }
+
+    /// The icon of a file type; the plain file icon for none.
+    pub fn file(file_icon: ?command.FileIcon) Element {
+        const data: u32 = if (file_icon) |kind| @as(u32, @backingInt(kind)) + 1 else 0;
+        return elements.widget(.{ .lower = lower_icon, .data = data }).icon(.file);
+    }
 };
 
 fn lower_icon(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
@@ -274,178 +285,32 @@ fn lower_icon(ctx: *Context, window: *Window, id: Id, node: Element) Error!void 
     const face: ?progress.SpinFace = if (meta.spin) progress.spin_face(ctx, @src()) else null;
     const glyph = if (face) |f| f.glyph else meta.icon.glyph();
     const rot = if (face) |f| f.rotation else meta.rotation;
+    const file_data = window.widget_of(node).data;
+    const file_icon: ?command.FileIcon = if (file_data > 0)
+        @fromBackingInt(@as(u8, @intCast(file_data - 1)))
+    else
+        null;
     _ = try element.label(ctx, @src(), glyph, .{
         .key = .{ .number = @backingInt(id) },
         .tag = meta.tag,
         .accessible_label = meta.label,
+        .role = if (meta.role_set) meta.role else .ui,
         .color = if (meta.text_color != .none) meta.text_color else .text,
         .opacity = if (meta.opacity_set) meta.text_opacity else 255,
         .icon = meta.icon,
         .icon_size = icon_size,
         .rotation = rot,
+        .file_icon = file_icon,
         .wrap = .none,
     });
 }
 
-/// Square icon button with optional tooltip and loading spinner, wrapping `buttons.icon_only`.
-pub const IconButton = struct {
-    pub fn new(name: []const u8, icon: command.Icon) Element {
-        return elements.widget(.{ .lower = lower_icon_button, .data = 0 })
-            .id(name)
-            .icon(icon)
-            .style(.icon)
-            .size(.default)
-            .focusable()
-            .semantic(.button);
-    }
-
-    /// The frameless icon button of `component.icon_button`: the icon style, the medium side.
-    pub fn plain(name: []const u8, icon: command.Icon) Element {
-        return elements.widget(.{ .lower = lower_plain_icon_button, .data = 0 })
-            .id(name)
-            .icon(icon)
-            .focusable()
-            .semantic(.button);
-    }
-
-    /// Square icon button with an exact pixel side (e.g. a compact toolbar control).
-    pub fn fixed(name: []const u8, icon: command.Icon, px_size: f32) Element {
-        const window = elements.active_window();
-        const index = window.alloc_slot(IconButtonFixedSlot, .{
-            .size = px_size,
-        }) orelse return .none;
-        return elements.widget(.{ .lower = lower_icon_button_fixed, .data = index })
-            .id(name)
-            .icon(icon)
-            .style(.icon)
-            .semantic(.button);
-    }
-};
-
-fn lower_icon_button(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    assert(meta.icon != .none);
-    const inert = meta.disabled or meta.loading;
-    const hit = try element.interact(ctx, @src(), id, .{
-        .tab = if (meta.no_tab_stop) null else .stop,
-        .disabled = inert,
-        .tab_index = meta.tab_index,
-    });
-    const variant = variant_of(meta.style);
-    if (!meta.loading and !meta.spin and meta.icon_size == null) {
-        const fired = try buttons.icon_only(ctx, @src(), meta.icon, .{
-            .tag = meta.tag,
-            .variant = variant,
-            .size = meta.control_size,
-            .accessible_label = if (meta.label.len > 0) meta.label else null,
-            .tooltip_text = "",
-            .on = meta.selected,
-            .disabled = meta.disabled,
-            .tab_index = meta.tab_index,
-            .interaction = hit,
-        });
-        if (meta.tooltip_text.len > 0) {
-            try tooltip_file.request_with(ctx, id, meta.tooltip_text, meta.tooltip_options);
-        }
-        try queue_hit_events(ctx, window, meta, id, hit, fired);
-        return;
-    }
-    const disabled_look = meta.disabled or (meta.loading and variant != .danger);
-    const states = hit.states(meta.selected, disabled_look);
-    const resolved = try element.resolve_hover(ctx, @src(), id, variant.style(), states);
-    const height = ctx.metrics.control_height(meta.control_size);
-    const pixel = ctx.metrics.unit == .pixel;
-    try element.styled_open(ctx, id, resolved, .{
-        .tag = meta.tag,
-        .semantic = .button,
-        .accessible_label = if (meta.label.len > 0) meta.label else @tagName(meta.icon),
-        .width = if (pixel) .{ .fixed = height } else .fit,
-        .height = if (pixel) .{ .fixed = height } else .fit,
-        .padding = if (pixel) .none else .xs,
-        .align_x = .center,
-        .align_y = .center,
-        .overlay_border = true,
-    });
-    if (meta.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, id, meta.tooltip_text, meta.tooltip_options);
-    }
-    const icon_size = meta.icon_size orelse progress.icon_size_of(meta.control_size);
-    const spinning = meta.loading or meta.spin;
-    const face: ?progress.SpinFace = if (spinning) progress.spin_face(ctx, @src()) else null;
-    const draw_icon = if (meta.loading) command.Icon.loader_circle else meta.icon;
-    _ = try element.label(ctx, @src(), if (face) |f| f.glyph else draw_icon.glyph(), .{
-        .color = resolved.text(),
-        .opacity = resolved.look.text_opacity,
-        .mods = resolved.focus_mark(&ctx.metrics),
-        .icon = draw_icon,
-        .icon_size = icon_size,
-        .rotation = if (face) |f| f.rotation else meta.rotation,
-        .wrap = .none,
-    });
-    ctx.close();
-    try queue_hit_events(ctx, window, meta, id, hit, hit.fired());
-}
-
-fn lower_plain_icon_button(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    const hit = try element.interact(ctx, @src(), id, .{
-        .tab = if (meta.no_tab_stop) null else .stop,
-        .disabled = meta.disabled,
-        .tab_index = meta.tab_index,
-    });
-    const fired = try component.icon_button_at(ctx, @src(), id, hit, meta.icon, .{
-        .accessible_label = if (meta.label.len > 0) meta.label else null,
-        .tag = meta.tag,
-        .on = meta.selected,
-        .disabled = meta.disabled,
-        .tab_index = meta.tab_index,
-    });
-    if (meta.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, id, meta.tooltip_text, meta.tooltip_options);
-    }
-    try queue_hit_events(ctx, window, meta, id, hit, fired);
-}
-
-fn lower_icon_button_fixed(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    assert(meta.icon != .none);
-    const fixed_size = window.get_slot(IconButtonFixedSlot, window.widget_of(node).data).size;
-    const inert = meta.disabled or meta.loading;
-    const hit = try element.interact(ctx, @src(), id, .{
-        .tab = if (meta.no_tab_stop) null else .stop,
-        .disabled = inert,
-        .tab_index = meta.tab_index,
-    });
-    const states = hit.states(meta.selected, inert);
-    const resolved = element.resolve(ctx, meta.style, .none, states);
-    const pixel = ctx.metrics.unit == .pixel;
-    try element.styled_open(ctx, id, resolved, .{
-        .tag = meta.tag,
-        .semantic = .button,
-        .accessible_label = meta.label,
-        .width = .{ .fixed = fixed_size },
-        .height = .{ .fixed = if (pixel) fixed_size else @min(fixed_size, ctx.metrics.line) },
-        .align_x = if (pixel) .center else .start,
-        .align_y = .center,
-    });
-    const spinning = meta.loading or meta.spin;
-    const face: ?progress.SpinFace = if (spinning) progress.spin_face(ctx, @src()) else null;
-    const draw_icon = if (meta.loading) command.Icon.loader_circle else meta.icon;
-    const icon_size: command.IconSize = meta.icon_size orelse
-        if (draw_icon == .close) .small else .medium;
-    _ = try element.label(ctx, @src(), if (face) |f| f.glyph else draw_icon.glyph(), .{
-        .color = resolved.text(),
-        .icon_size = icon_size,
-        .icon = draw_icon,
-        .rotation = if (face) |f| f.rotation else meta.rotation,
-        .wrap = .none,
-    });
-    ctx.close();
-    if (meta.tooltip_text.len > 0) {
-        try tooltip_file.request_with(ctx, id, meta.tooltip_text, meta.tooltip_options);
-    }
-    try queue_hit_events(ctx, window, meta, id, hit, hit.fired());
-}
+// The kit: one component per file in `kit/`.
+pub const Gap = @import("kit/gap.zig");
+pub const IconTile = @import("kit/icon_tile.zig");
+pub const IconAction = @import("kit/icon_action.zig");
+pub const TextLink = @import("kit/text_link.zig");
+pub const FoldSummary = @import("kit/fold_summary.zig");
 
 /// Text input wrapping `ui/ymui/text_input.zig`.
 pub const Input = struct {

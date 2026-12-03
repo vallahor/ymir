@@ -6,7 +6,8 @@ call start_turn "ask"
 agent {"type":"tool_execution_start","toolCallId":"m1","toolName":"msg","args":{"to":"sup:/Users/x/.ymir/sessions/--p--/a.jsonl","action":"call","text":"T2 scope question. src/app_packs_job.odin holds the job"}}
 agent {"type":"tool_execution_end","toolCallId":"m1","toolName":"msg","result":{"content":[{"type":"text","text":"Call #56 sent to supervisor; no answer yet."}]},"isError":false}
 agent {"type":"tool_execution_start","toolCallId":"w1","toolName":"wait","args":{"seconds":600.0,"arg":"56","for":"reply"}}
-click "1 tools"
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+click "Work · 1 tool"
 wait "=Waiting for"
 expect "reply #56 · up to 10 min"
 expect "<Timer>"

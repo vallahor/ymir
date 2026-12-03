@@ -868,6 +868,11 @@ fn start_reviewer(
         .parent = run.id,
         .cwd = if (run.wt_path.len != 0) run.wt_path else run.cwd,
         .task = try brief(arena, run.id, review),
+        // Its runner clips the anchor at Focus.ANCHOR_MAX bytes.
+        .anchor = try arena.print(
+            "Risk review of {s}: {s}",
+            .{ run.id, try std.mem.join(arena, "; ", review.reasons) },
+        ),
         .agent = .reviewer,
         .role = .worker,
         .specialty = .review,
@@ -1426,6 +1431,10 @@ fn expect_end_verdict(
     try testing.expectEqual(run_module.Restart.temporary, reviewer.restart);
     try testing.expectEqualStrings("other-model", reviewer.model);
     try testing.expect(std.mem.find(u8, reviewer.task, "git diff f0 h1") != null);
+    // The anchor of src/worker_host/risk_review.odin:109. No reference test:
+    // git grep -n anchor a0301b53d -- 'src/worker_host/*_test.odin' finds none.
+    const anchor = "Risk review of yw_c: security: src/policy.zig";
+    try testing.expectEqualStrings(anchor, reviewer.anchor);
     // A step before the reviewer's end keeps the hold.
     step(&s, &reads);
     try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));

@@ -413,8 +413,332 @@ pub fn delete_regenerable(io: Io, memory: []u8, tree: []const u8) Error!?u32 {
     return deleted;
 }
 
+/// The build folders that the trim of an ended run deletes (resource-strategy.md 4.1, the
+/// `build.zig` row): only these names, only at the tree root.
+pub const BUILD_FOLDERS = [_][]const u8{ ".zig-cache", "zig-out", "zig-pkg" };
+
+/// Why a trim deletes nothing.
+pub const TrimRefusal = enum {
+    /// The run has not ended: a process can still work in its tree.
+    running,
+    /// The tree is not one folder `<worktrees>/<run>`, by its name or after links.
+    outside,
+    /// The tree or one of its build folders is a link.
+    link,
+};
+
+pub const Trim = union(enum) {
+    refused: TrimRefusal,
+    /// The build folders deleted.
+    deleted: u32,
+};
+
+/// Deletes the build folders of an ended run's tree `<worktrees>/<run>`, merged or not: each
+/// name of BUILD_FOLDERS whose marker is at the tree root (`regenerable`) and that git ignores
+/// whole, so no tracked, changed or untracked file is in it. Policy first: a running run, a
+/// tree that is not one folder of `worktrees` and a link (the tree or a build folder) refuse,
+/// and nothing is deleted. Runs on a pool thread: a deletion can take minutes.
+pub fn trim_build_folders(
+    io: Io,
+    memory: []u8,
+    worktrees: []const u8,
+    tree: []const u8,
+    ended: bool,
+) Error!Trim {
+    if (!ended) return .{ .refused = .running };
+    if (!inside_worktrees(worktrees, tree)) return .{ .refused = .outside };
+    const tree_stat = try lstat(io, tree) orelse return .{ .refused = .outside };
+    if (tree_stat.kind == .sym_link) return .{ .refused = .link };
+    if (tree_stat.kind != .directory) return .{ .refused = .outside };
+    // A link above the tree (in `worktrees` itself) is the host's own layout; the tree must
+    // still resolve to the folder of its own name in it.
+    var trees_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    var tree_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const trees_size = Io.Dir.cwd().realPathFile(io, worktrees, &trees_buffer) catch |err|
+        switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return .{ .refused = .outside },
+        };
+    const tree_size = Io.Dir.cwd().realPathFile(io, tree, &tree_buffer) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return .{ .refused = .outside },
+    };
+    if (!inside_worktrees(trees_buffer[0..trees_size], tree_buffer[0..tree_size]))
+        return .{ .refused = .outside };
+    if (!eql(u8, std.fs.path.basename(tree_buffer[0..tree_size]), std.fs.path.basename(tree)))
+        return .{ .refused = .outside };
+    // Every link refuses before anything goes.
+    var path_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
+    for (BUILD_FOLDERS) |name| {
+        const path = std.mem.print(&path_buffer, "{s}/{s}", .{ tree, name }) catch
+            return .{ .refused = .outside };
+        const stat = try lstat(io, path) orelse continue;
+        if (stat.kind == .sym_link) return .{ .refused = .link };
+    }
+    const result = retained.git(io, memory, tree, &.{
+        "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching",
+    }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return .{ .deleted = 0 },
+    };
+    const status = switch (result) {
+        .succeeded => |bytes| bytes,
+        .failed => return .{ .deleted = 0 },
+    };
+    var deleted: u32 = 0;
+    // The output is at most OUTPUT_BYTES_MAX bytes: the loop ends at its last record.
+    var entries = std.mem.splitScalar(u8, status, 0);
+    while (entries.next()) |entry| {
+        const folder = std.mem.cutPrefix(u8, entry, "!! ") orelse continue;
+        const name = std.mem.cutSuffix(u8, folder, "/") orelse continue;
+        if (!is_build_folder(name)) continue;
+        if (!try regenerable(io, tree, name)) continue;
+        const path = std.mem.print(&path_buffer, "{s}/{s}", .{ tree, name }) catch continue;
+        // The last look before the deletion: only a real folder of the tree goes.
+        const stat = try lstat(io, path) orelse continue;
+        if (stat.kind != .directory) continue;
+        Io.Dir.cwd().deleteTree(io, path) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        deleted += 1;
+    }
+    return .{ .deleted = deleted };
+}
+
+/// `tree` is one folder right in `worktrees`, by the path text: absolute, its parent is
+/// `worktrees`, and its name is not `.` or `..`.
+fn inside_worktrees(worktrees: []const u8, tree: []const u8) bool {
+    if (!std.fs.path.isAbsolute(tree)) return false;
+    const parent = std.fs.path.dirname(tree) orelse return false;
+    if (!eql(u8, parent, worktrees)) return false;
+    const name = std.fs.path.basename(tree);
+    if (name.len == 0 or eql(u8, name, ".") or eql(u8, name, "..")) return false;
+    return tree.len == parent.len + 1 + name.len;
+}
+
+fn is_build_folder(name: []const u8) bool {
+    for (BUILD_FOLDERS) |folder| if (eql(u8, folder, name)) return true;
+    return false;
+}
+
 const testing = std.testing;
 pub const TEST_OBJECT_BYTES = 72;
+const TEST_WHO = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
+
+/// A repository at `root` with a committed `build.zig` and the build folders ignored.
+pub fn test_build_repo(io: Io, memory: []u8, root: []const u8) !void {
+    if ((try retained.git(io, memory, root, &.{ "init", "-q" })) != .succeeded)
+        return error.GitFailed;
+    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const exclude = try std.mem.print(&path_buffer, "{s}/.git/info/exclude", .{root});
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = exclude,
+        .data = ".zig-cache/\nzig-out/\nzig-pkg/\n",
+    });
+    const marker = try std.mem.print(&path_buffer, "{s}/build.zig", .{root});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = "// build\n" });
+    if ((try retained.git(io, memory, root, &.{ "add", "build.zig" })) != .succeeded)
+        return error.GitFailed;
+    if ((try retained.git(io, memory, root, &(TEST_WHO ++
+        [_][]const u8{ "commit", "-q", "-m", "init" }))) != .succeeded) return error.GitFailed;
+}
+
+/// The worktree `<root>/<folder>/<id>` of the repository at `root` on the branch `ymir/<id>`,
+/// with a commit that is not merged and a file in each build folder. The path is in `buffer`.
+pub fn test_build_tree(
+    io: Io,
+    memory: []u8,
+    root: []const u8,
+    folder: []const u8,
+    id: []const u8,
+    buffer: []u8,
+) ![]const u8 {
+    const tree = try std.mem.print(buffer, "{s}/{s}/{s}", .{ root, folder, id });
+    var branch_buffer: [64]u8 = undefined;
+    const branch = try std.mem.print(&branch_buffer, "ymir/{s}", .{id});
+    if ((try retained.git(io, memory, root, &.{
+        "worktree", "add", "-q", "-b", branch, tree, "HEAD",
+    })) != .succeeded) return error.GitFailed;
+    if ((try retained.git(io, memory, tree, &(TEST_WHO ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) != .succeeded)
+        return error.GitFailed;
+    var tree_dir = try Io.Dir.cwd().openDir(io, tree, .{});
+    defer tree_dir.close(io);
+    const files = [_][2][]const u8{
+        .{ ".zig-cache/h", "manifest" },
+        .{ "zig-out/bin", "text" },
+        .{ "zig-pkg/p", ".{}" },
+    };
+    for (files) |file| {
+        try tree_dir.createDirPath(io, file[0]);
+        var file_buffer: [64]u8 = undefined;
+        const sub_path = try std.mem.print(&file_buffer, "{s}/file", .{file[0]});
+        try tree_dir.writeFile(io, .{ .sub_path = sub_path, .data = file[1] });
+    }
+    return tree;
+}
+
+fn test_exists(io: Io, path: []const u8) bool {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+const TrimFixture = struct {
+    tmp: testing.TmpDir,
+    root: [:0]const u8,
+    worktrees: []const u8,
+    memory: []u8,
+    tree_buffer: [PATH_BYTES_MAX]u8 = undefined,
+    tree: []const u8 = "",
+
+    /// A repository and the ended run's tree `<root>/.ymir/local/worktrees/yw_t`.
+    fn init(fixture: *TrimFixture) !void {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        fixture.tmp = testing.tmpDir(.{});
+        fixture.root = try fixture.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        fixture.worktrees = try std.fs.path.join(gpa, &.{ fixture.root, ".ymir/local/worktrees" });
+        fixture.memory = try gpa.alloc(u8, 4 * retained.OUTPUT_BYTES_MAX);
+        try test_build_repo(io, fixture.memory, fixture.root);
+        fixture.tree = try test_build_tree(
+            io,
+            fixture.memory,
+            fixture.root,
+            ".ymir/local/worktrees",
+            "yw_t",
+            &fixture.tree_buffer,
+        );
+    }
+
+    fn deinit(fixture: *TrimFixture) void {
+        const gpa = testing.allocator;
+        gpa.free(fixture.memory);
+        gpa.free(fixture.worktrees);
+        gpa.free(fixture.root);
+        fixture.tmp.cleanup();
+    }
+
+    fn has(fixture: *TrimFixture, tree: []const u8, rel: []const u8) bool {
+        _ = fixture;
+        var buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const path = std.mem.print(&buffer, "{s}/{s}", .{ tree, rel }) catch return false;
+        return test_exists(testing.io, path);
+    }
+};
+
+// no reference test: user decision docs/resource-strategy.md 4.1-4.2 (lesson
+// resource-strategy-approved-disk-guard-and-build-slots-wait-f); the reference has no trim.
+test "cleanup artifacts: the trim deletes the build folders of an ended tree, not its work" {
+    const io = testing.io;
+    var fixture: TrimFixture = .{ .tmp = undefined, .root = "", .worktrees = "", .memory = &.{} };
+    try fixture.init();
+    defer fixture.deinit();
+    const tree = fixture.tree;
+    var tree_dir = try Io.Dir.cwd().openDir(io, tree, .{});
+    defer tree_dir.close(io);
+    // Work: an untracked file, a tracked change, and a tracked file inside `zig-out`.
+    try tree_dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "user notes" });
+    try tree_dir.writeFile(io, .{ .sub_path = "build.zig", .data = "// changed\n" });
+    try tree_dir.writeFile(io, .{ .sub_path = "zig-out/keep", .data = "kept" });
+    try testing.expect((try retained.git(io, fixture.memory, tree, &.{
+        "add", "-f", "zig-out/keep",
+    })) == .succeeded);
+    try testing.expectEqual(
+        Trim{ .deleted = 2 },
+        try trim_build_folders(io, fixture.memory, fixture.worktrees, tree, true),
+    );
+    try testing.expect(!fixture.has(tree, ".zig-cache"));
+    try testing.expect(!fixture.has(tree, "zig-pkg"));
+    // A folder with a tracked file in it is not ignored whole: it stays with all its files.
+    try testing.expect(fixture.has(tree, "zig-out/keep"));
+    try testing.expect(fixture.has(tree, "zig-out/bin/file"));
+    try testing.expect(fixture.has(tree, "notes.txt"));
+    const marker = try tree_dir.readFile(io, "build.zig", &fixture.tree_buffer);
+    try testing.expectEqualStrings("// changed\n", marker);
+}
+
+// no reference test: user decision docs/resource-strategy.md 4.1-4.2; the reference has no trim.
+test "cleanup artifacts: the trim refuses the tree of a running run" {
+    const io = testing.io;
+    var fixture: TrimFixture = .{ .tmp = undefined, .root = "", .worktrees = "", .memory = &.{} };
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expectEqual(
+        Trim{ .refused = .running },
+        try trim_build_folders(io, fixture.memory, fixture.worktrees, fixture.tree, false),
+    );
+    for (BUILD_FOLDERS) |folder| try testing.expect(fixture.has(fixture.tree, folder));
+}
+
+// no reference test: user decision docs/resource-strategy.md 4.1-4.2; the reference has no trim.
+test "cleanup artifacts: the trim refuses a tree outside the worktrees folder" {
+    const io = testing.io;
+    var fixture: TrimFixture = .{ .tmp = undefined, .root = "", .worktrees = "", .memory = &.{} };
+    try fixture.init();
+    defer fixture.deinit();
+    // A tree of the repository that is not in `.ymir/local/worktrees`.
+    var other_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const other =
+        try test_build_tree(io, fixture.memory, fixture.root, "trees", "yw_o", &other_buffer);
+    try testing.expectEqual(
+        Trim{ .refused = .outside },
+        try trim_build_folders(io, fixture.memory, fixture.worktrees, other, true),
+    );
+    for (BUILD_FOLDERS) |folder| try testing.expect(fixture.has(other, folder));
+    // A folder under a tree is not a tree, and `..` does not climb out.
+    var nested_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const nested = try std.mem.print(&nested_buffer, "{s}/zig-out", .{fixture.tree});
+    try testing.expectEqual(
+        Trim{ .refused = .outside },
+        try trim_build_folders(io, fixture.memory, fixture.worktrees, nested, true),
+    );
+    const climb = try std.mem.print(&nested_buffer, "{s}/..", .{fixture.worktrees});
+    try testing.expectEqual(
+        Trim{ .refused = .outside },
+        try trim_build_folders(io, fixture.memory, fixture.worktrees, climb, true),
+    );
+    try testing.expectEqual(
+        Trim{ .refused = .outside },
+        try trim_build_folders(io, fixture.memory, fixture.worktrees, "trees/yw_o", true),
+    );
+    for (BUILD_FOLDERS) |folder| try testing.expect(fixture.has(fixture.tree, folder));
+}
+
+// no reference test: user decision docs/resource-strategy.md 4.1-4.2; the reference has no trim.
+test "cleanup artifacts: the trim refuses a link that points outside" {
+    const io = testing.io;
+    var fixture: TrimFixture = .{ .tmp = undefined, .root = "", .worktrees = "", .memory = &.{} };
+    try fixture.init();
+    defer fixture.deinit();
+    var other_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const other =
+        try test_build_tree(io, fixture.memory, fixture.root, "trees", "yw_o", &other_buffer);
+    // A run folder in the worktrees folder that is a link to a tree outside it.
+    var link_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const link = try std.mem.print(&link_buffer, "{s}/yw_link", .{fixture.worktrees});
+    try Io.Dir.cwd().symLink(io, other, link, .{ .is_directory = true });
+    try testing.expectEqual(
+        Trim{ .refused = .link },
+        try trim_build_folders(io, fixture.memory, fixture.worktrees, link, true),
+    );
+    for (BUILD_FOLDERS) |folder| try testing.expect(fixture.has(other, folder));
+    // A build folder of the tree that is a link to a folder outside: nothing goes.
+    var cache_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const cache = try std.mem.print(&cache_buffer, "{s}/.zig-cache", .{fixture.tree});
+    try Io.Dir.cwd().deleteTree(io, cache);
+    var outside_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const outside = try std.mem.print(&outside_buffer, "{s}/.zig-cache", .{other});
+    try Io.Dir.cwd().symLink(io, outside, cache, .{ .is_directory = true });
+    try testing.expectEqual(
+        Trim{ .refused = .link },
+        try trim_build_folders(io, fixture.memory, fixture.worktrees, fixture.tree, true),
+    );
+    try testing.expect(fixture.has(other, ".zig-cache/h/file"));
+    try testing.expect(fixture.has(fixture.tree, ".zig-cache"));
+    try testing.expect(fixture.has(fixture.tree, "zig-out/bin/file"));
+    try testing.expect(fixture.has(fixture.tree, "zig-pkg/p/file"));
+}
 
 /// The smallest header each format check accepts (the rest of a real object is not read).
 /// Another kind gives no bytes.

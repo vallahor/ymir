@@ -46,6 +46,7 @@ pub const USER_CUT = "[truncated]";
 
 /// What a call's details hold.
 const status = @import("status.zig");
+const build_gate = @import("build_gate.zig");
 
 pub const DetailsWant = struct {
     status: ?status.Observer = null,
@@ -1014,6 +1015,26 @@ pub fn run(
         result.text = try TestReuse.append_note(arena, result.text, hit.note);
         return result;
     };
+    // A heavy build: the disk floor first, then a build slot for a foreground run. The slot
+    // is freed when this call returns, whether the build passed or failed.
+    var build_slot: ?build_gate.Slot = null;
+    defer if (build_slot) |*slot| slot.release(io);
+    if (build_gate.is_heavy(command)) {
+        const gate = shells.build_gate;
+        if (build_gate.free_bytes(shells.root)) |free| {
+            if (try build_gate.floor_refusal(arena, free, gate.floor_bytes)) |text|
+                return files.fail(arena, "{s}", .{text});
+        }
+        const wait_ms = limit.ns() / std.time.ns_per_ms;
+        if (!background) switch (build_gate.take(io, gate, stop, wait_ms, want.status)) {
+            .slot => |slot| build_slot = slot,
+            .unlimited => {},
+            .stopped => return interrupted(),
+            .timed_out => return files.fail(arena, "{s}", .{
+                try build_gate.wait_refusal(arena, gate.slots, wait_ms),
+            }),
+        };
+    }
 
     const known_test = switch (options.bash_purpose) {
         .spec_test => background,
@@ -1463,6 +1484,25 @@ pub fn check(
 ) (Procs.RequestError || error{OutOfMemory})!outcome.Outcome {
     assert(timeout_s > 0);
     const limit_s = @min(timeout_s, TIMEOUT_S_MAX);
+    var build_slot: ?build_gate.Slot = null;
+    defer if (build_slot) |*slot| slot.release(shells.io);
+    if (build_gate.is_heavy(command)) {
+        const gate = shells.build_gate;
+        if (build_gate.free_bytes(shells.root)) |free| {
+            if (try build_gate.floor_refusal(arena, free, gate.floor_bytes)) |text|
+                return .{ .state = .not_started, .report = text };
+        }
+        const wait_ms = @as(u64, limit_s) * std.time.ms_per_s;
+        switch (build_gate.take(shells.io, gate, stop, wait_ms, null)) {
+            .slot => |slot| build_slot = slot,
+            .unlimited => {},
+            .stopped => return .{ .state = .interrupted, .report = outcome.INTERRUPTED },
+            .timed_out => return .{
+                .state = .not_started,
+                .report = try build_gate.wait_refusal(arena, gate.slots, wait_ms),
+            },
+        }
+    }
     const id = try shells.submit(
         .{ .command = command, .timeout_ns = @as(u64, limit_s) * std.time.ns_per_s },
     );

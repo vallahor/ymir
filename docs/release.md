@@ -8,8 +8,8 @@ no script. Run each command from the repository root.
 | Command | What it does |
 |---|---|
 | `zig build release_dry` | prints the plan of the release for this machine (or `-Dtarget`) and checks its inputs: the licence files, the packages, and a licence entry or a reason for each dependency (`tools/release/plan.zig`). It builds and writes nothing. |
-| `zig build release` | builds ymir with ReleaseFast for this machine (or `-Dtarget`) and makes one release |
-| `zig build release_all` | makes the releases of every system from this machine, each with and without fff |
+| `zig build release` | builds stripped ReleaseFast binaries for this machine (or `-Dtarget`) and makes one release |
+| `zig build release_all` | makes the releases of every system from this machine, each with and without fff. The fff library of each system comes from its npm package (`build.zig.zon`), so no Rust build is needed; a system without its library fails the step and gets no fff archive. |
 
 Options of the three steps:
 
@@ -24,7 +24,7 @@ Options of the three steps:
 | `-Drelease_repo=OWNER/REPO` | the repository of `ymir-server update --check` (default `vallahor/ymir`) |
 | `-Drelease_out=DIR` | the output folder (default `zig-out/release`) |
 | `-Drelease_jobs=N` | `-jN` for the nested build |
-| `-Drelease_gui_debug` | a tester release with a Debug GUI; the name ends in `-debug` |
+| `-Drelease_gui_debug` | a tester release with an unstripped Debug GUI; the name ends in `-debug` |
 | `-Drelease_debug` | builds Debug: a check of the steps, never a release |
 
 ## The files
@@ -39,7 +39,7 @@ share one OUT. NAME is:
 | without the fff library | `ymir-VERSION-OS-ARCH-nofff` |
 
 `ymir-server update --install` takes `ymir-VERSION-OS-ARCH.zip` of its system, the variant with fff. OS is `macos`,
-`linux` or `windows`; ARCH is `aarch64` or `x86_64`. The binaries are unsigned.
+`linux` or `windows`; ARCH is `aarch64` or `x86_64`. The binaries are stripped and unsigned.
 
 ## Publish
 

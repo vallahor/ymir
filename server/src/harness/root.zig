@@ -43,4 +43,5 @@ test {
     _ = @import("harness_test.zig");
     _ = @import("library_roots_test.zig");
     _ = @import("bash_known.zig");
+    _ = @import("build_gate.zig");
 }

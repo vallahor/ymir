@@ -6,7 +6,7 @@
 
 ## Symptom
 
-User 2026-11-25: 'sem o sandbox igual nos do pi e claude code, eh apenas 1 run ... quero esse bench com opus 5.5 high pra ter uma nocao do andamento do ymir zig'. Main had been preparing only the speed bench (tools/bench.lua).
+User 2026-11-25: 'sem o sandbox igual nos do pi e claude code, eh apenas 1 run ... quero esse bench com opus 5.5 high pra ter uma nocao do andamento do ymir zig'. Main had been preparing only the speed bench (tools/bench.lua, now tools/bench.zig).
 
 ## Cause
 

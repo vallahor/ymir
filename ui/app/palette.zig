@@ -2371,7 +2371,7 @@ const CommandRow = struct {
         const ctx = window.context();
         const row = line.row;
         const selected = line.index == line.palette.cursor;
-        const box = div().id_index(line.index).w_full().h(.{ .fixed = line.height })
+        const box = div().key(line.index).w_full().h(.{ .fixed = line.height })
             .px(.row_gap).items_center().gap(.row_gap).rounded(.round).semantic(.button)
             .accessible_label(row.label).on_click(cx.listener(click));
         if (selected) {

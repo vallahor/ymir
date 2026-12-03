@@ -68,12 +68,11 @@ pub fn draw_queue(
     whole: []const u8,
     piece: ymui.text_wrap.Piece,
 ) Error!void {
-    const mention = @import("mention.zig");
     const text = whole[piece.start..piece.end];
     var from: u32 = 0;
     var copied: u32 = 0;
     for (0..text.len) |_| {
-        const chip = mention.chip_next(text, from) orelse break;
+        const chip = images.next_chip(text, from) orelse break;
         from = chip.end;
         const image = images.image_id(text[chip.start..chip.end]) orelse continue;
         if (copied < chip.start) _ = try ymui.label(ctx, @src(), text[copied..chip.start], .{

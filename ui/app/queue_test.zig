@@ -27,6 +27,10 @@ const Screen = struct {
 
     /// `density`: physical pixels per point (s1, s2).
     fn init_at(s: *Screen, density: f32) !void {
+        return s.init_sized(1400, 900, density);
+    }
+
+    fn init_sized(s: *Screen, width: f32, height: f32, density: f32) !void {
         if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
         s.host = try .init(io);
         errdefer s.host.deinit(io);
@@ -44,7 +48,7 @@ const Screen = struct {
         errdefer s.ctx.destroy(gpa);
         s.arena = .init(gpa);
         errdefer s.arena.deinit();
-        s.view = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, density));
+        s.view = .init(gpa, .pixels(.{ .width = width, .height = height }, density));
         errdefer s.view.deinit();
         try s.frame();
     }
@@ -401,6 +405,150 @@ test "queue controls: a queued image draws its thumbnail under the bubble" {
     }
 }
 
+// reference: src/gui/app_queue.odin:484-497 (queue_bubble_text: attached images without IMG_MARK draw
+// image_chips above the bubble with a 6*S gap; empty text returns h without a bubble) and
+// src/gui/app_layout.odin:1138-1152 (image_chips: right-to-left, 6*S apart, stops at left)
+test "queue controls: a queued prompt with images shows chips above its bubble" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init_at(density);
+        defer s.deinit();
+        const q = try s.app.queues.get(gpa, "s_1");
+        try q.reserve_prompt(gpa, "Check both screenshots");
+        _ = q.push("Check both screenshots");
+        q.image_counts[0] = 2;
+        try s.frame();
+
+        const list = try bubble_box(&s, "queue_list");
+        const bubble = (try recorded_box(&s, "border ", "tag=queue_bubble") orelse
+            return error.NoBubbleBorder).box;
+        var chips: [16]Recorded = undefined;
+        const drawn = try recorded_boxes(&s, "rectangle ", "tag=image_chip", &chips);
+        try t.expectEqual(@as(usize, 2), drawn.len);
+        const first = drawn[0].box;
+        const second = drawn[1].box;
+        // Order: left-to-right "image 1", "image 2", right-aligned to the pane edge, 6*S apart.
+        try t.expect(first.x + first.width < second.x);
+        try t.expectApproxEqAbs(6 * density, second.x - (first.x + first.width), 0.5);
+        try t.expectApproxEqAbs(list.x + list.width, second.x + second.width, 0.5);
+        try t.expectApproxEqAbs(bubble.x + bubble.width, second.x + second.width, 0.5);
+        try t.expectEqual(first.y, second.y);
+        try t.expectEqual(first.height, second.height);
+        // Chips sit above the dashed bubble with a 6*S vertical gap.
+        try t.expectApproxEqAbs(6 * density, bubble.y - (first.y + first.height), 0.5);
+        // Labels "image 1" and "image 2" appear in order; no "2 images" action label.
+        const lbl1 = (try recorded_box(&s, "text ", "\"image 1\"") orelse
+            return error.NoChipLabel1).box;
+        const lbl2 = (try recorded_box(&s, "text ", "\"image 2\"") orelse
+            return error.NoChipLabel2).box;
+        try t.expect(lbl1.x < lbl2.x);
+        try t.expect(!s.visible("\"2 images\""));
+        // Single image uses "image", not "image 1".
+        q.image_counts[0] = 1;
+        try s.frame();
+        const single = try recorded_boxes(&s, "rectangle ", "tag=image_chip", &chips);
+        try t.expectEqual(@as(usize, 1), single.len);
+        try t.expect(s.visible("\"image\""));
+        try t.expect(!s.visible("\"image 1\""));
+    }
+}
+
+// reference: src/gui/app_queue.odin:488-497 (images-only queued prompt draws chips and skips the bubble)
+test "queue controls: a queued prompt with images only draws chips and no bubble" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init_at(density);
+        defer s.deinit();
+        const q = try s.app.queues.get(gpa, "s_1");
+        try q.reserve_prompt(gpa, "");
+        _ = q.push("");
+        q.image_counts[0] = 2;
+        try s.frame();
+
+        const list = try bubble_box(&s, "queue_list");
+        var chips: [16]Recorded = undefined;
+        const drawn = try recorded_boxes(&s, "rectangle ", "tag=image_chip", &chips);
+        try t.expectEqual(@as(usize, 2), drawn.len);
+        const gap = drawn[1].box.x - (drawn[0].box.x + drawn[0].box.width);
+        try t.expectApproxEqAbs(6 * density, gap, 0.5);
+        try t.expectApproxEqAbs(list.x + list.width, drawn[1].box.x + drawn[1].box.width, 0.5);
+        try t.expectEqual(null, try recorded_box(&s, "border ", "tag=queue_bubble"));
+        try t.expectEqual(null, s.ctx.find_tag("queue_bubble"));
+        const send = try bubble_box(&s, "queue_send");
+        // 6*S below chips + 4*S before actions = 10*S.
+        try t.expect(send.y >= drawn[0].box.y + drawn[0].box.height + 10 * density - 0.5);
+        try t.expectEqual(@as(u32, 0), s.ctx.duplicate_ids);
+        // Second row with text and images shares the queue without duplicate IDs.
+        try q.reserve_prompt(gpa, "with text");
+        _ = q.push("with text");
+        q.image_counts[1] = 2;
+        try s.frame();
+        const all_chips = try recorded_boxes(&s, "rectangle ", "tag=image_chip", &chips);
+        try t.expectEqual(@as(usize, 4), all_chips.len);
+        var bubbles: [4]Recorded = undefined;
+        const all_bubbles = try recorded_boxes(&s, "border ", "tag=queue_bubble", &bubbles);
+        try t.expectEqual(@as(usize, 1), all_bubbles.len);
+        try t.expectEqual(@as(u32, 0), s.ctx.duplicate_ids);
+    }
+}
+
+// reference: src/gui/app_queue.odin:488 (IMG_MARK suppresses above-bubble chips) and
+// src/gui/app_layout.odin:1141-1144 (width cap drops earlier chips from the left; count capped)
+test "queue controls: queued image chips cap count and width, and skip inline markers" {
+    // Inline "[Image #1]" suppresses chips above the bubble.
+    {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        const q = try s.app.queues.get(gpa, "s_1");
+        try q.reserve_prompt(gpa, "see [Image #1]");
+        _ = q.push("see [Image #1]");
+        q.image_counts[0] = 1;
+        try s.frame();
+        try t.expectEqual(null, s.ctx.find_tag("image_chips"));
+        try t.expectEqual(null, try recorded_box(&s, "rectangle ", "tag=image_chip"));
+    }
+    // Count cap: more than Images.COUNT_MAX (8) caps at 8 chips.
+    {
+        var s: Screen = undefined;
+        try s.init_sized(1800, 900, 1);
+        defer s.deinit();
+        s.app.client_settings.chat_width = .full;
+        const q = try s.app.queues.get(gpa, "s_1");
+        try q.reserve_prompt(gpa, "many");
+        _ = q.push("many");
+        q.image_counts[0] = 12;
+        try s.frame();
+        var chips: [16]Recorded = undefined;
+        const drawn = try recorded_boxes(&s, "rectangle ", "tag=image_chip", &chips);
+        try t.expectEqual(@as(usize, 8), drawn.len);
+        try t.expect(s.visible("\"image 8\""));
+        try t.expect(!s.visible("\"image 9\""));
+        try t.expect(!s.visible("\"image 12\""));
+    }
+    // Width cap: narrow pane keeps the rightmost chips and drops earlier ones at left edge.
+    {
+        var s: Screen = undefined;
+        try s.init_sized(520, 900, 1);
+        defer s.deinit();
+        const q = try s.app.queues.get(gpa, "s_1");
+        try q.reserve_prompt(gpa, "tight");
+        _ = q.push("tight");
+        q.image_counts[0] = 6;
+        try s.frame();
+        const list = try bubble_box(&s, "queue_list");
+        var chips: [16]Recorded = undefined;
+        const drawn = try recorded_boxes(&s, "rectangle ", "tag=image_chip", &chips);
+        try t.expect(drawn.len > 0 and drawn.len < 6);
+        try t.expect(s.visible("\"image 6\""));
+        try t.expect(!s.visible("\"image 1\""));
+        for (drawn) |chip| {
+            try t.expect(chip.box.x >= list.x - 0.5);
+            try t.expect(chip.box.x + chip.box.width <= list.x + list.width + 0.5);
+        }
+    }
+}
+
 const PNG_1X1 = "\x89PNG\r\n\x1a\n" ++
     "\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde" ++
     "\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef" ++
@@ -418,6 +566,25 @@ fn recorded_box(s: *Screen, head: []const u8, part: []const u8) !?Recorded {
         found = .{ .box = try parse_box(line[head.len..]), .line = line };
     }
     return found;
+}
+
+/// Every recorded command that starts with `head` and has `part`, in draw order.
+fn recorded_boxes(
+    s: *Screen,
+    head: []const u8,
+    part: []const u8,
+    out: []Recorded,
+) ![]Recorded {
+    var lines = std.mem.splitScalar(u8, s.view.recorded(), '\n');
+    var n: usize = 0;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, head)) continue;
+        if (std.mem.find(u8, line, part) == null) continue;
+        if (n >= out.len) return error.TooManyBoxes;
+        out[n] = .{ .box = try parse_box(line[head.len..]), .line = line };
+        n += 1;
+    }
+    return out[0..n];
 }
 
 /// "X,Y WxH ..." of a recorded command.
@@ -555,6 +722,38 @@ test "queue controls: Alt Up edits the newest item, and remove affects one id" {
     try t.expectEqual(1, s.app.local_queue().?.count);
     try t.expectEqualStrings("newest", s.app.local_queue().?.text(0));
     try s.requests(&.{});
+}
+
+// reference: testdata/headless/queue_timeline.txt:18-57 and src/gui/app_queue.odin:360-365: the
+// box offset moves only when a row comes, so after ⌥↑ and Cancel the first row's Send now
+// still shows and steers the first message.
+test "queue controls: Send now after an Alt Up edit and Cancel steers the first row" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const first = "First queued: please refactor the parser so that every token keeps its byte " ++
+        "offsets, and make sure that the error messages quote the line they were found on, " ++
+        "because right now they only give the column.\nSecond line of the first message.\n" ++
+        "Third line of the first message.";
+    try s.enqueue(first);
+    try s.enqueue("Second queued message");
+    try s.enqueue("Third queued message\nwith two lines");
+    try s.enqueue("Fourth queued message, the last one");
+    try s.click("queue_group");
+    try s.click("queue_group");
+    try s.key(.up, .{ .alt = true });
+    try t.expectEqualStrings("Fourth queued message, the last one", s.app.composer.text());
+    try s.click("queue_cancel_edit");
+    try t.expectEqual(.none, std.meta.activeTag(s.app.composer.editing));
+    try s.reply(0, ACCEPTED);
+    try s.click("queue_send");
+    const q = s.app.local_queue().?;
+    try t.expectEqual(3, q.count);
+    try t.expectEqualStrings("Second queued message", q.text(0));
+    const call: []const []const u8 = &.{
+        "turn/start", "\"mode\":\"steer\"", "Third line of the first message.",
+    };
+    try s.requests(&.{call});
 }
 
 test "queue controls: send now retains a refused row and steers only after acceptance" {

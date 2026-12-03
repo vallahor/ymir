@@ -7,8 +7,8 @@
 //! REF is the reference ymir-server, ZIG the ymir-server under test (`zig build codemode_parity
 //! -Dparity_reference=REF`). Run it from the repository root. The inputs are case data: the
 //! codemode text golden file (its tree and its scripts), the scripts of the evaluator golden file,
-//! the chunks of tools/codemode_bench.lua, tools/codemode_parity_cases.jsonl and the generated
-//! registry cases of tools/codemode_cases.jsonl. FILTER keeps the cases whose "SET/NAME" holds it.
+//! the chunks of tools/codemode_bench_chunks.lua, tools/codemode_parity_cases.jsonl and the
+//! generated registry cases of tools/codemode_cases.jsonl. FILTER keeps cases matching "SET/NAME".
 //!
 //! Each case runs once per binary in the same fresh folder under a short /tmp root: a git
 //! repository with the case tree in one commit, a private HOME, TMPDIR and state folder, and a
@@ -56,7 +56,7 @@ const USAGE = "usage: codemode_parity REF ZIG [--fake FILE] [--out DIR] [--known
     " [--record-known DECISION] [--backend fff|rg|walk|all] [--fff-lib FILE] [FILTER...]\n";
 const GOLDEN = "server/src/codemode/testdata/codemode_text/golden.jsonl";
 const VM_GOLDEN = "server/src/codemode/testdata/vm_golden.jsonl";
-const BENCH = "tools/codemode_bench.lua";
+const BENCH = "tools/codemode_bench_chunks.lua";
 const CASES_DATA = "tools/codemode_parity_cases.jsonl";
 const KNOWN_DEFAULT = "tools/codemode_parity_known.jsonl";
 const VM42_ROWS = "tools/parity_vm42.json";
@@ -3237,4 +3237,26 @@ test "codemode_parity: a usage error gives no options" {
     try testing.expectEqual(Arm.rg, o.arms[0]);
     try testing.expectEqual(1, o.filters.len);
     try testing.expectEqualStrings("vm/", o.filters[0]);
+}
+
+// no reference test: tools are not in the reference app
+// (git grep codemode_bench_chunks a0301b53d: no match)
+test "codemode_parity: bench loader reads the bench chunk data file" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const opts: Options = .{
+        .ref = "/r",
+        .zig = "/z",
+        .fake_bin = "/f",
+        .known_file = KNOWN_DEFAULT,
+    };
+    var sel: Selection = .{ .arena = arena, .options = &opts, .selected = &.{} };
+    var loader: Loader = .{ .arena = arena, .io = testing.io, .selection = &sel };
+    try loader.bench();
+    try testing.expectEqual(8, sel.cases.items.len);
+    try testing.expectEqualStrings("bench", sel.cases.items[0].set);
+    try testing.expectEqualStrings("empty", sel.cases.items[0].name);
+    try testing.expectEqualStrings("print(\"ok\")", sel.cases.items[0].codes[0]);
+    try testing.expectEqualStrings("json", sel.cases.items[7].name);
 }

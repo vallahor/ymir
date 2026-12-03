@@ -3063,7 +3063,19 @@ test "host workers: a start request row gets its reply row through the host's be
 const WorkerExitFixture = struct {
     script: []const u8,
     reason: []const u8,
+    /// The script runs as YMIR_WORKER_AGENT (`/bin/sh <script>`), not as the worker binary.
+    agent: bool = false,
 };
+
+// reference: src/worker_host/scheduler_test.odin:24 (the fixture's YMIR_WORKER_AGENT command)
+// The command replaces `<runner> --run --worker` and its pin: src/worker_host/scheduler.odin:129.
+test "host workers: YMIR_WORKER_AGENT replaces the whole worker command, with no pin" {
+    try worker_start_and_mail(.{
+        .script = "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/agent_argv\"\nexit 7\n",
+        .reason = "the agent exited (code 7) before finishing",
+        .agent = true,
+    });
+}
 
 test "host workers: the parent gets the exit code with no stderr reason" {
     try worker_start_and_mail(.{
@@ -3141,6 +3153,13 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
         try testing.expectEqual(@as(c_int, 0), c.chmod(try arena.dupeSentinel(u8, path, 0), 0o755));
         break :executable path;
     } else "";
+    // The agent script has its own file: the rename below replaces the worker binary.
+    const agent_entry: []const u8 = if (exit != null and exit.?.agent) entry: {
+        const path = try paths.join(arena, .native, &.{ root, "agent.sh" });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = exit.?.script });
+        break :entry try arena.print("YMIR_WORKER_AGENT=/bin/sh {s}", .{path});
+    } else "";
+    const worker_env: []const []const u8 = if (agent_entry.len > 0) &.{agent_entry} else &.{};
 
     // A crash record opens the scheduler before the test rings its bell.
     const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
@@ -3165,6 +3184,7 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
         .starter = stub.starter(),
         .clock = clock.clock(),
         .worker_exe = worker_exe,
+        .worker_env = worker_env,
         .records_dir = records_dir,
         .build = "test",
         .ready = Ready.on_ready,
@@ -3247,9 +3267,24 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
             try testing.expectEqualStrings(expected, mails[0].text);
             break;
         } else return error.NoNotice;
-        // The worker started from the pin of this build.
-        const pinned = try paths.join(arena, .native, &.{ pin_folder, "test", "fake_worker" });
-        _ = try std.Io.Dir.cwd().statFile(io, pinned, .{});
+        if (fixture.agent) {
+            // The agent got the run's arguments alone, and nothing was pinned.
+            const argv_path = try paths.join(arena, .native, &.{ root, "agent_argv" });
+            const argv = try std.Io.Dir.cwd().readFileAlloc(io, argv_path, arena, .limited(4096));
+            const run_folder = try paths.run_file(arena, .native, root, .run, "yw_host1");
+            const session_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
+            const expected_argv = try arena.print(
+                "--session\nyw_host1\n--cwd\n{s}\n--session-db\n{s}\n",
+                .{ root, session_db },
+            );
+            try testing.expectEqualStrings(expected_argv, argv);
+            const cwd = std.Io.Dir.cwd();
+            try testing.expectError(error.FileNotFound, cwd.statFile(io, pin_folder, .{}));
+        } else {
+            // The worker started from the pin of this build.
+            const pinned = try paths.join(arena, .native, &.{ pin_folder, "test", "fake_worker" });
+            _ = try std.Io.Dir.cwd().statFile(io, pinned, .{});
+        }
     }
 
     host.request_stop();
