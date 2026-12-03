@@ -455,6 +455,9 @@ pub const DiffView = struct {
     /// Refresh (src/gui/app_panel.odin:385).
     stale: bool = false,
     surface: Surface = .diff,
+    /// An opened file has its own tab beside Diff; true while that tab is on screen
+    /// (reference: src/gui/app_panel.odin:91-110, app_surfaces.odin:132-135).
+    file_shown: bool = false,
     git_is_jj: bool = false,
     launcher_choice: ?LauncherChoice = null,
     launcher_request: ?LauncherRequest = null,
@@ -639,6 +642,7 @@ pub const DiffView = struct {
         view.body.revealed_row = row;
         view.jump = first + if (row) |index| 1 + index - view.rows.section(file).first else 0;
         view.surface = .diff;
+        view.file_shown = false;
         return true;
     }
 
@@ -869,6 +873,8 @@ pub const DrawOptions = struct {
     code_font: i32,
     project_open: bool = false,
     terminals: ?*TerminalTabs = null,
+    /// The opened file: its tab stays beside Diff while the diff shows.
+    files: ?*@import("files_view.zig") = null,
     /// The turns with recorded changes, newest first: the picker's Runs rows.
     turns: []const TurnRef = &.{},
     /// A diff load waits.
@@ -887,7 +893,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
         .height = .grow,
     });
     const pane_width = if (ctx.box_of(pane)) |box| box.width else sizes.narrow + 1;
-    const action = try panel_strip(view, ctx, sizes, maxed, null, options.terminals);
+    const action = try panel_strip(view, ctx, sizes, maxed, options.files, options.terminals);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     if (view.worker.active) try draw_worker_source_context(view, ctx, sizes, pane_width);
@@ -1012,6 +1018,7 @@ fn tab_begin(
     ctx: *Context,
     sizes: Sizes,
     tab: PanelTab,
+    on: bool,
     insets: ymui.element.Insets,
 ) Error!ymui.Id {
     const outline = tab_outline(ctx);
@@ -1021,7 +1028,7 @@ fn tab_begin(
         .insets = insets,
         .square_bottom = ctx.metrics.unit == .pixel,
         .join = if (ctx.metrics.unit == .pixel and !outline) .flush_left else .none,
-        .fill = if (ctx.metrics.unit == .pixel) .tab_active else .raised,
+        .fill = if (!on) .none else if (ctx.metrics.unit == .pixel) .tab_active else .raised,
         .radius = if (outline) .none else .round,
         .border = if (outline) .hairline else .none,
         .border_color = .tab_outline,
@@ -1324,7 +1331,14 @@ pub fn panel_strip(
 ) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
-    const base = try tab_begin(ctx, sizes, .panel_tab, .{ .top = .xs, .bottom = .tab_gap });
+    const opened = if (files) |state| state.open_path() else null;
+    // reference: src/gui/app_panel.odin:91-110: over Diff an opened file is its own tab. A click
+    // on Diff hides the file (surf_hide), a click on the file tab shows it (surf_show).
+    const beside_diff = view.surface == .diff and opened != null;
+    const base = try tab_begin(ctx, sizes, .panel_tab, !(beside_diff and view.file_shown), .{
+        .top = .xs,
+        .bottom = .tab_gap,
+    });
     const icon: Icon = switch (view.surface) {
         .diff => .file_diff,
         .git => .git_branch,
@@ -1348,15 +1362,18 @@ pub fn panel_strip(
         .pulls => "Pull requests",
         .nets => "Nets",
     };
-    const opened = if (files) |state| state.open_path() else null;
     if (opened != null or view.pull_tab != null) {
         if (try ymui.button(ctx, @src(), title, .{
             .style = .subtle,
             .tag = "files_back",
             .role = .small,
         })) {
-            if (files) |state| state.open_len = 0;
-            view.pull_tab = null;
+            if (beside_diff) {
+                view.file_shown = false;
+            } else {
+                if (files) |state| state.open_len = 0;
+                view.pull_tab = null;
+            }
             ctx.refresh(@src());
         }
     } else {
@@ -1376,7 +1393,11 @@ pub fn panel_strip(
     if (opened) |name| {
         // reference: src/gui/app_panel.odin:98 and app_surfaces.odin:132-135,163: the File
         // tab shows the .File icon, the base name and an x that closes the file.
-        _ = try tab_begin(ctx, sizes, .open_file_tab, .{ .top = .xs, .bottom = .tab_gap });
+        const file_on = !beside_diff or view.file_shown;
+        const file_tab = try tab_begin(ctx, sizes, .open_file_tab, file_on, .{
+            .top = .xs,
+            .bottom = .tab_gap,
+        });
         _ = try ymui.label(ctx, @src(), Icon.file.glyph(), .{
             .color = .strong,
             .icon = .file,
@@ -1391,12 +1412,21 @@ pub fn panel_strip(
             .wrap = .none,
         });
         try space(ctx, @src(), sizes.tab_gap);
-        if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "file_tab_close")) {
+        const close_tag = "file_tab_close";
+        const closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
+        if (closed) {
             if (files) |state| state.open_len = 0;
+            view.file_shown = false;
             ctx.refresh(@src());
         }
         try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
         ymui.row_end(ctx);
+        if (!file_on and !closed) if (ctx.target_of(file_tab)) |target| {
+            if (ymui.element.clicked(ctx, @src(), target)) {
+                view.file_shown = true;
+                ctx.refresh(@src());
+            }
+        };
     }
     // The panel tab drags the views panel; a click on it leaves a terminal for the surface.
     view.dock_views = base;
@@ -2055,6 +2085,9 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
     const tint = try view.reveal_tint(ctx);
     const g: body_file.Geometry = .of(ctx, code_font);
     const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
+    // A list that was not in the last layout has a zero box until Clay lays it out: after a
+    // switch from the file tab the next frame draws its rows.
+    if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
     const body = &view.body;
     const add_selection = try body.draw_selection(ctx, list, g);
     body.input(ctx, list, &view.rows, g);
