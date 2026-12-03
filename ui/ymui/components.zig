@@ -35,6 +35,7 @@ pub const DiffStat = @import("kit/diff_stat.zig");
 pub const IconButton = @import("kit/icon_button.zig");
 pub const Kbd = @import("kit/kbd.zig");
 pub const Spinner = @import("kit/spinner.zig");
+pub const Toggle = @import("kit/toggle.zig");
 pub const ListRow = @import("kit/list_row.zig");
 pub const Picker = @import("kit/picker.zig");
 pub const ToastCard = @import("kit/toast_card.zig");

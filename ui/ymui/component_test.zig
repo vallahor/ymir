@@ -8,6 +8,7 @@ const Input = @import("input.zig");
 const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
+const Toggle = @import("kit/toggle.zig");
 const element = @import("element.zig");
 const renderer = @import("renderer.zig");
 const layer_file = @import("layer.zig");
@@ -57,7 +58,7 @@ const Items = struct {
         _ = try component.column_begin(ctx, @src(), .{ .padding = .xs, .gap = .xs, .width = .grow });
         _ = try component.list_item(ctx, @src(), "inbox", .{ .tag = "inbox", .selected = true, .icon = .check });
         _ = try component.list_item(ctx, @src(), "sent", .{ .tag = "sent" });
-        _ = try component.toggle(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
+        _ = try Toggle.draw(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
         component.column_end(ctx);
     }
 };
@@ -99,7 +100,7 @@ const SwitchSample = struct {
     }
 
     pub fn run(screen: *SwitchSample, ctx: *Context) Error!void {
-        _ = try component.toggle(ctx, source(), "Prompts", &screen.on, .{
+        _ = try Toggle.draw(ctx, source(), "Prompts", &screen.on, .{
             .tag = "switch",
             .size = .large,
             .label_placement = .before,
@@ -265,7 +266,7 @@ const Semantics = struct {
             .accessible_label = "Dismiss",
         });
         _ = try component.list_item(ctx, @src(), "inbox", .{ .tag = "inbox" });
-        _ = try component.toggle(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
+        _ = try Toggle.draw(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
         const choices: []const []const u8 = &.{ "a", "b" };
         _ = try component.segmented(ctx, @src(), choices, screen.selected, .{
             .tag = "choice",

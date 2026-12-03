@@ -38,6 +38,7 @@ const ListRow = components.ListRow;
 const Spinner = components.Spinner;
 const Badge = components.Badge;
 const Kbd = components.Kbd;
+const Toggle = components.Toggle;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -1226,5 +1227,51 @@ test "components: Badge and Kbd record as Badge.draw and Kbd.draw in pixels and 
         var view: New = .{};
         _ = try new_t.settle(new_ctx, elements.Root(New){ .view = &view });
         try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+    }
+}
+
+// no reference test: git grep -n "fn div" a0301b53d -- src has 0 hits; the reference app has
+// no element API, so the element is checked against the begin/end switch.
+test "components: Toggle records as Toggle.draw and its click fires the listener" {
+    const Old = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .padding = .sm });
+            var on = true;
+            _ = try Toggle.draw(ctx, @src(), "Wrap", &on, .{ .tag = "wrap" });
+            var off = false;
+            _ = try Toggle.draw(ctx, @src(), "Off", &off, .{ .tag = "off", .disabled = true });
+            element.box_end(ctx);
+        }
+    };
+    const New = struct {
+        on: bool = true,
+        clicks: u32 = 0,
+        pub fn render(view: *@This(), _: *Window, cx: *elements.Cx(@This())) Element {
+            return div().gap(.sm).p(.sm)
+                .child(Toggle.new("wrap").label("Wrap").selected(view.on).tag("wrap")
+                    .on_click(cx.listener(flip)))
+                .child(Toggle.new("off").label("Off").tag("off").disabled(true));
+        }
+        fn flip(view: *@This(), _: *elements.Cx(@This())) void {
+            view.clicks += 1;
+        }
+    };
+    for ([2]metrics.Metrics{ PIXELS, CELLS }) |m| {
+        const old_ctx = try Context.create(gpa, .{});
+        defer old_ctx.destroy(gpa);
+        var old_t: Testing = .init(gpa, m);
+        defer old_t.deinit();
+        _ = try old_t.settle(old_ctx, Old{});
+        const new_ctx = try Context.create(gpa, .{});
+        defer new_ctx.destroy(gpa);
+        var new_t: Testing = .init(gpa, m);
+        defer new_t.deinit();
+        var view: New = .{};
+        const root: elements.Root(New) = .{ .view = &view };
+        _ = try new_t.settle(new_ctx, root);
+        try std.testing.expectEqualStrings(old_t.recorded(), new_t.recorded());
+        try new_t.click_tag(new_ctx, "wrap");
+        _ = try new_t.settle(new_ctx, root);
+        try expect_equal(@as(u32, 1), view.clicks);
     }
 }

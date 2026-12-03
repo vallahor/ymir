@@ -1062,7 +1062,7 @@ fn auto_fallback_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     var auto = !config.manual;
-    if (try ymui.toggle(ctx, @src(), "", &auto, .{ .tag = "wk_auto" })) {
+    if (try ymui.Toggle.draw(ctx, @src(), "", &auto, .{ .tag = "wk_auto" })) {
         config.manual = !auto;
         profiles.changed = true;
         ctx.refresh(@src());
@@ -1547,7 +1547,7 @@ fn prewalk_row(ctx: *Context, value: *bool, def: bool) Error!void {
         value.* = def;
         ctx.refresh(@src());
     }
-    if (try ymui.toggle(ctx, @src(), "", value, .{ .tag = "wk_prewalk" })) {
+    if (try ymui.Toggle.draw(ctx, @src(), "", value, .{ .tag = "wk_prewalk" })) {
         ctx.refresh(@src());
     }
 }

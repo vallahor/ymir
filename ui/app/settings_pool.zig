@@ -787,7 +787,7 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
         defer controls.settings_row_end(ctx);
 
         const label = if (pool.allow_provider_escalation) "On" else "Off";
-        _ = try ymui.toggle(
+        _ = try ymui.Toggle.draw(
             ctx,
             @src(),
             label,
@@ -805,7 +805,7 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
         defer controls.settings_row_end(ctx);
 
         const label = if (pool.allow_cross_tier_model_escalation) "On" else "Off";
-        _ = try ymui.toggle(
+        _ = try ymui.Toggle.draw(
             ctx,
             @src(),
             label,

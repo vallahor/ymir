@@ -9,6 +9,7 @@ const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
+const Toggle = @import("kit/toggle.zig");
 const layer = @import("layer.zig");
 const elements = @import("elements.zig");
 const toast_card = @import("kit/toast_card.zig");
@@ -103,7 +104,7 @@ pub const Gallery = struct {
         try gallery.buttons(ctx);
         if (gallery.drag_demo) try gallery.drag_section(ctx);
         _ = try component.row_begin(ctx, @src(), gallery_row(ctx, 36));
-        if (try component.toggle(ctx, @src(), "Wrap lines", &gallery.wrap, .{
+        if (try Toggle.draw(ctx, @src(), "Wrap lines", &gallery.wrap, .{
             .tag = "wrap",
         })) gallery.act(.wrap);
         if (try component.checkbox(ctx, @src(), "Compact", &gallery.compact, .{
@@ -144,10 +145,10 @@ pub const Gallery = struct {
         var bytes: [32]u8 = undefined;
         const value = std.mem.print(&bytes, "Count: {d}", .{count.*}) catch unreachable;
         _ = try element.label(ctx, @src(), value, .{ .tag = "count" });
-        if (try component.toggle(ctx, @src(), "Log refresh", &ctx.options.log_refresh, .{})) {
+        if (try Toggle.draw(ctx, @src(), "Log refresh", &ctx.options.log_refresh, .{})) {
             ctx.refresh(@src());
         }
-        _ = try component.toggle(ctx, @src(), "Log match refusals", &ctx.options.log_match, .{});
+        _ = try Toggle.draw(ctx, @src(), "Log match refusals", &ctx.options.log_match, .{});
         for (ctx.build_zones.rows(), 0..) |zone, i| {
             var line: [128]u8 = undefined;
             const src = zone.source;
