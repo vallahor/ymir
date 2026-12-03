@@ -3465,6 +3465,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .width = .{ .fixed = width },
             .force_reveal = view.follow_requested or force,
             .reveal = reveal,
+            // reference: src/gui/app_layout.odin:932 (the scroll region is the whole pane)
+            .wheel_area = outer,
+            .nudge = edge_rows(ctx, view.selection.edge),
             .measured = if (!measured_rows) null else .{
                 .last_first = first_ending_at(view, ctx, count - 1, height),
                 .reveal_first = if (unseen_jump) |u_line|
@@ -3845,6 +3848,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     if (sideways != 0) view.wheel_sideways(sideways);
+    // A drag held past an edge scrolls on with no new motion, until the list ends.
+    const edge = view.selection.edge;
+    if ((edge < 0 and window.first > 0) or (edge > 0 and window.end < count)) {
+        ctx.refresh(@src());
+    }
     ymui.scroll.scroll_list_end(ctx);
     if (!cells) {
         const area = if (ctx.target_of(outer)) |target| target.box else null;
@@ -4260,6 +4268,14 @@ fn fence_icon(info: []const u8) ymui.command.FileIcon {
     return aliases.get(lower) orelse ymui.command.FileIcon.from_path(extension[0 .. lower.len + 1]);
 }
 const rich = ymui.metrics.RichText;
+
+/// The rows a selection drag `edge` past the list scrolls in one frame: half the distance, at
+/// most 40 logical px. reference: src/gui/app_select.odin:462-466
+fn edge_rows(ctx: *const Context, edge: f32) f32 {
+    if (edge == 0 or ctx.metrics.line <= 0) return 0;
+    const reach = 40 * rich_scale(ctx);
+    return std.math.clamp(edge, -reach, reach) / 2 / ctx.metrics.line;
+}
 
 fn rich_scale(ctx: *const Context) f32 {
     return ctx.metrics.line / 20;
