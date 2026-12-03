@@ -1346,7 +1346,7 @@ fn draw_part(
 ) Error!void {
     const end: u32 = start + @as(u32, @intCast(part.len));
     const chips = chips_or_null orelse return plain_part(ctx, src, part, index, label);
-    var chip = chips(text, start) orelse return plain_part(ctx, src, part, index, label);
+    var chip = chips.next(text, start) orelse return plain_part(ctx, src, part, index, label);
     if (chip.start >= end) return plain_part(ctx, src, part, index, label);
     var at = start;
     // Each pass draws one chip or the rest: at most a chip per byte, and the rest.
@@ -1371,7 +1371,7 @@ fn draw_part(
             element.box_end(ctx);
         }
         at = chip_end;
-        chip = chips(text, chip.end) orelse break;
+        chip = chips.next(text, chip.end) orelse break;
         if (chip.start >= end) break;
     }
     if (at < end) try plain_part(ctx, src, text[at..end], at, label);

@@ -770,7 +770,7 @@ pub const Queue = struct {
         var count: usize = 0;
         var from: u32 = 0;
         for (0..text_all.len) |_| {
-            const chip = @import("mention.zig").chip_next(text_all, from) orelse break;
+            const chip = images.next_chip(text_all, from) orelse break;
             from = chip.end;
             const image = images.image_id(text_all[chip.start..chip.end]) orelse continue;
             if (std.mem.findScalar(Images.ImageId, seen[0..seen_count], image) != null) continue;
