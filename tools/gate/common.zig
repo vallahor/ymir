@@ -225,6 +225,45 @@ pub fn private_root(
     return error.RootUnavailable;
 }
 
+/// The user's cache folder: LOCALAPPDATA on Windows, else XDG_CACHE_HOME or HOME/.cache. Null
+/// when the variable is not set.
+pub fn user_cache_dir(
+    arena: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+) error{OutOfMemory}!?[]const u8 {
+    if (builtin.os.tag == .windows) return environ.get("LOCALAPPDATA");
+    if (environ.get("XDG_CACHE_HOME")) |dir| {
+        if (dir.len > 0) return dir;
+    }
+    const home = environ.get("HOME") orelse return null;
+    if (home.len == 0) return null;
+    return try join(arena, &.{ home, ".cache" });
+}
+
+/// The most seconds that a clone or checkout of shared_clone takes.
+pub const CLONE_SECONDS_MAX = 600;
+
+/// A clone of repo at commit in dest (a new folder) that shares repo's objects, with commit
+/// checked out detached. Null when it worked, else the run that failed.
+pub fn shared_clone(
+    arena: std.mem.Allocator,
+    io: Io,
+    repo: []const u8,
+    commit: []const u8,
+    dest: []const u8,
+) error{OutOfMemory}!?RunResult {
+    const options: RunOptions = .{ .timeout_seconds = CLONE_SECONDS_MAX };
+    const clone = try run(arena, io, &.{
+        "git", "clone", "-q", "--shared", "--no-checkout", repo, dest,
+    }, options);
+    if (!clone.ok()) return clone;
+    const checkout = try run(arena, io, &.{
+        "git", "-C", dest, "checkout", "-q", "--detach", commit,
+    }, options);
+    if (!checkout.ok()) return checkout;
+    return null;
+}
+
 /// path.join of the script library: the parts joined by "/"; an absolute part starts again.
 pub fn join(arena: std.mem.Allocator, parts: []const []const u8) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;

@@ -27,6 +27,8 @@ Options of the three steps:
 | `-Drelease_gui_debug` | a tester release with an unstripped Debug GUI; the name ends in `-debug` |
 | `-Drelease_debug` | builds Debug: a check of the steps, never a release |
 
+A preview build of HEAD for a test before a release: `zig build preview` ([gate.md](gate.md#the-preview-build)).
+
 ## The files
 
 Each release is the folder `OUT/NAME` ([install.md](install.md#the-release-folder)), its zip `OUT/NAME.zip` and the
