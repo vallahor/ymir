@@ -268,3 +268,397 @@ test "elements: frames after the first allocate nothing" {
     }
     try expect_equal(before, counting.allocations);
 }
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: cached div replays unchanged subtree and matches uncached output" {
+    const Scene = struct {
+        use_cache: bool = true,
+        key: u64 = 1,
+        tick: u32 = 0,
+
+        const Cx = elements.Cx(@This());
+
+        pub fn render(s: *@This(), _: *Window, cx: *Cx) Element {
+            var panel = div().id("panel").flex_col().gap(.xs);
+            if (s.use_cache) panel = panel.cached(s.key);
+            for (0..4) |i| {
+                _ = panel.child(elements.Button.new(switch (i) {
+                    0 => "c0",
+                    1 => "c1",
+                    2 => "c2",
+                    else => "c3",
+                }).label("item"));
+            }
+            return div().flex_col().child(cx.fmt("Tick {d}", .{s.tick})).child(panel);
+        }
+    };
+
+    const full_ctx = try Context.create(gpa, .{});
+    defer full_ctx.destroy(gpa);
+    var full_t: Testing = .init(gpa, .pixels(.{ .width = 600, .height = 600 }, 1));
+    defer full_t.deinit();
+    const cached_ctx = try Context.create(gpa, .{});
+    defer cached_ctx.destroy(gpa);
+    var cached_t: Testing = .init(gpa, .pixels(.{ .width = 600, .height = 600 }, 1));
+    defer cached_t.deinit();
+
+    var full_scene: Scene = .{ .use_cache = false };
+    var cached_scene: Scene = .{ .use_cache = true };
+    const full_root: elements.Root(Scene) = .{ .view = &full_scene };
+    const cached_root: elements.Root(Scene) = .{ .view = &cached_scene };
+
+    for (0..3) |step| {
+        full_scene.tick = @intCast(step);
+        cached_scene.tick = @intCast(step);
+        _ = try full_t.settle(full_ctx, full_root);
+        _ = try cached_t.settle(cached_ctx, cached_root);
+        try std.testing.expectEqualStrings(full_t.recorded(), cached_t.recorded());
+    }
+    try expect(cached_ctx.views.total.replays >= 2);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: nested child views and view-local cx.notify dirty only the notified view" {
+    const Child = struct {
+        label: []const u8,
+        count: u32 = 0,
+        renders: u32 = 0,
+        notify_in_render: bool = false,
+
+        const Cx = elements.Cx(@This());
+
+        fn render(c: *@This(), _: *Window, cx: *Cx) Element {
+            c.renders += 1;
+            if (c.notify_in_render) {
+                c.notify_in_render = false;
+                cx.notify();
+            }
+            return div().flex_row().gap(.xs)
+                .child(cx.fmt("{s}:{d}", .{ c.label, c.count }))
+                .child(elements.Button.new(c.label).tag(c.label).label("inc")
+                .on_click(cx.listener(on_click)));
+        }
+
+        fn on_click(c: *@This(), cx: *Cx) void {
+            c.count += 1;
+            cx.notify();
+        }
+    };
+
+    const Parent = struct {
+        a: Child = .{ .label = "child_a" },
+        b: Child = .{ .label = "child_b" },
+
+        const Cx = elements.Cx(@This());
+
+        pub fn render(p: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().gap(.sm)
+                .child(text("header"))
+                .child(elements.view(Child, &p.a, Child.render).id("va").cached(1))
+                .child(elements.view(Child, &p.b, Child.render).id("vb").cached(1));
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(40, 12));
+    defer t.deinit();
+    var parent: Parent = .{};
+    const root: elements.Root(Parent) = .{ .view = &parent };
+
+    // Frame 0 builds both; Frame 1 replays both without calling render.
+    _ = try t.settle(ctx, root);
+    const a0 = parent.a.renders;
+    const b0 = parent.b.renders;
+    _ = try t.settle(ctx, root);
+    try expect_equal(a0, parent.a.renders);
+    try expect_equal(b0, parent.b.renders);
+
+    // Clicking child_a runs its listener, calls cx.notify() -> redo_frame updates child_a
+    // and leaves child_b unchanged in content.
+    try t.click_tag(ctx, "child_a");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), parent.a.count);
+    try expect_equal(@as(u32, 0), parent.b.count);
+    try expect(has(&t, "\"child_a:1\""));
+    try expect(has(&t, "\"child_b:0\""));
+
+    // Calling notify_view on child_a outside dispatch marks only child_a dirty without redo_frame.
+    const a_before = parent.a.renders;
+    const b_before = parent.b.renders;
+    ctx.window.notify_view(&parent.a);
+    try expect(!ctx.redo);
+    _ = try @import("renderer.zig").run_frame(ctx, &t, root);
+    try expect(!ctx.redo);
+    try expect_equal(a_before + 1, parent.a.renders);
+    try expect_equal(b_before, parent.b.renders);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: Node fits in 128 bytes or less" {
+    try expect(elements.NODE_BYTES <= 128);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: listener_with delivers its u32 tag payload with zero heap allocation" {
+    try expect(@sizeOf(elements.Listener) <= 24);
+    const List = struct {
+        last_tag: u32 = 999,
+        clicks: u32 = 0,
+
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(_: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().gap(.xs)
+                .child(elements.Button.new("r0").tag("r0").label("row 0")
+                    .on_click(cx.listener_with(on_row, 0)))
+                .child(elements.Button.new("r1").tag("r1").label("row 1")
+                    .on_click(cx.listener_with(on_row, 1)))
+                .child(elements.Button.new("r2").tag("r2").label("row 2")
+                    .on_click(cx.listener_with(on_row, 42)))
+                .child(elements.Button.new("plain").tag("plain").label("plain")
+                .on_click(cx.listener(on_row)));
+        }
+
+        fn on_row(self: *@This(), cx: *Cx) void {
+            self.clicks += 1;
+            self.last_tag = cx.tag();
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 12));
+    defer t.deinit();
+    var list: List = .{};
+    const root: elements.Root(List) = .{ .view = &list };
+    _ = try t.settle(ctx, root);
+
+    try t.click_tag(ctx, "r2");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), list.clicks);
+    try expect_equal(@as(u32, 42), list.last_tag);
+
+    try t.click_tag(ctx, "r0");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 2), list.clicks);
+    try expect_equal(@as(u32, 0), list.last_tag);
+
+    try t.click_tag(ctx, "plain");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 3), list.clicks);
+    try expect_equal(@as(u32, 0), list.last_tag);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: Refine border_kind, radius and opacity layer over .style(StyleId)" {
+    const StyledHover = struct {
+        disabled: bool = false,
+
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(s: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().gap(.sm)
+                .child(elements.Button.new("styled_btn").tag("styled_btn")
+                .style(.subtle)
+                .disabled(s.disabled)
+                .hover(.{
+                    .bg = .accent,
+                    .border_kind = .thin,
+                    .border = .accent,
+                    .radius = .pill,
+                    .opacity = 160,
+                })
+                .label("Hover me"));
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 300, .height = 120 }, 1));
+    defer t.deinit();
+    var view: StyledHover = .{};
+    const root: elements.Root(StyledHover) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(!has(&t, "color=accent"));
+
+    try t.move_to(ctx, "styled_btn");
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "color=accent"));
+    try expect(has(&t, "radius=pill"));
+    // Verify opacity applied on the text command inside the hovered styled button.
+    var saw_opacity = false;
+    for (ctx.data.items) |d| {
+        if (d.semantic == .text and d.text_opacity == 160) saw_opacity = true;
+    }
+    try expect(saw_opacity);
+
+    // Negative case: disabled styled element ignores hover refinements.
+    view.disabled = true;
+    _ = try t.settle(ctx, root);
+    try expect(!has(&t, "color=accent"));
+}
+
+/// One screen in both APIs: a row whose input is read before its box opens, with a fill override
+/// and a snapped fill origin, as the sidebar and Diff rows draw them.
+const Early = struct {
+    new_api: bool,
+
+    pub fn run(early: *Early, ctx: *Context) Error!void {
+        const id = try ctx.make_id(@src(), .{ .number = 7 });
+        const hit = try element.interact(ctx, @src(), id, .{ .tab = null });
+        const fill: @import("command.zig").Rgba = .{ .r = 10, .g = 20, .b = 30, .a = 128 };
+        const bg: elements.ColorToken = if (hit.hovered) .raised else .none;
+        if (early.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, div().with_id(id).hit(hit).tag("row").p(.sm).bg(bg)
+                .fill_override(fill).snap_fill_origin().child(text("Row")));
+        }
+        try element.box_open(ctx, id, .{
+            .tag = "row",
+            .padding = .sm,
+            .fill = bg,
+            .fill_override = fill,
+            .snap_fill_origin = true,
+        });
+        _ = try element.label(ctx, @src(), "Row", .{});
+        element.box_end(ctx);
+    }
+};
+
+fn early_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var early: Early = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &early);
+    try t.move_to(ctx, "row");
+    _ = try t.settle(ctx, &early);
+    const frame = try renderer.run_frame(ctx, &t, &early);
+    // The record has no override fields: add them from the paint data of each surface.
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try out.writer.writeAll(t.recorded());
+    for (frame.commands) |item| {
+        if (item.kind != .rectangle) continue;
+        const data = frame.user_data(&item) orelse continue;
+        try out.writer.print("\nfill_override={any} snap={any}", .{
+            data.fill_override,
+            data.snap_fill_origin,
+        });
+    }
+    return out.toOwnedSlice();
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'with_id' -e 'fill_override(' a0301b53d -- src/gui` none.
+test "elements: a box with early input, a fill override and a snapped origin as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{ .cells(30, 8), .pixels(.{
+        .width = 240,
+        .height = 120,
+    }, 1) }) |frame_metrics| {
+        const old = try early_record(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try early_record(frame_metrics, true);
+        defer gpa.free(new);
+        try std.testing.expect(std.mem.find(u8, new, "snap=true") != null);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e '\.key(' -e 'listener_with' a0301b53d -- src/gui` none.
+test "elements: a row keyed by its item keeps the focus when the list order changes" {
+    const List = struct {
+        flipped: bool = false,
+        last_tag: u32 = 0,
+
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(list: *@This(), _: *Window, cx: *Cx) Element {
+            const keys: [2]u32 = if (list.flipped) .{ 20, 10 } else .{ 10, 20 };
+            var column = div().flex_col();
+            for (keys) |key| {
+                const tag = if (key == 10) "row_a" else "row_b";
+                column = column.child(div().key(key).tag(tag).focusable()
+                    .on_key(cx.listener_with(on_key, key)).child(text(tag)));
+            }
+            return column;
+        }
+
+        fn on_key(list: *@This(), cx: *Cx) void {
+            list.last_tag = cx.tag();
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 6));
+    defer t.deinit();
+    var list: List = .{};
+    const root: elements.Root(List) = .{ .view = &list };
+    _ = try t.settle(ctx, root);
+    try t.click_tag(ctx, "row_b");
+    _ = try t.settle(ctx, root);
+    list.flipped = true;
+    _ = try t.settle(ctx, root);
+    try t.press_key(.down, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(20, list.last_tag);
+    try expect_equal(0, ctx.duplicate_ids);
+}
+
+/// A row with tree children, a begin/end child in the middle and a tree child after it, in
+/// both APIs: the shape of a tab with its close button.
+const Mixed = struct {
+    new_api: bool,
+
+    pub fn run(mixed: *Mixed, ctx: *Context) Error!void {
+        if (mixed.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().tag("lead").w(.{ .fixed = 2 }));
+            var row = try tree.begin(ctx, div().tag("pill").flex_row().gap(.sm).text_color(.muted)
+                .child(text("One")));
+            _ = try element.button(ctx, @src(), "Close", .{ .tag = "close" });
+            try row.lower(ctx, text("Two"));
+            row.end(ctx);
+            return;
+        }
+        _ = try element.box_begin(ctx, @src(), .{ .tag = "lead", .width = .{ .fixed = 2 } });
+        element.box_end(ctx);
+        _ = try element.box_begin(ctx, @src(), .{ .tag = "pill", .gap = .sm });
+        _ = try element.label(ctx, @src(), "One", .{ .color = .muted });
+        _ = try element.button(ctx, @src(), "Close", .{ .tag = "close" });
+        _ = try element.label(ctx, @src(), "Two", .{ .color = .muted });
+        element.box_end(ctx);
+    }
+};
+
+fn mixed_record(new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 4));
+    defer t.deinit();
+    var mixed: Mixed = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &mixed);
+    try expect_equal(0, ctx.duplicate_ids);
+    return gpa.dupe(u8, t.recorded());
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'tree.begin' -e 'row.end' a0301b53d -- src/gui` none.
+test "elements: a tree box kept open around begin/end children as begin/end" {
+    const old = try mixed_record(false);
+    defer gpa.free(old);
+    const new = try mixed_record(true);
+    defer gpa.free(new);
+    try expect(std.mem.find(u8, new, "\"Two\"") != null);
+    try std.testing.expectEqualStrings(old, new);
+}

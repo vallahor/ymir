@@ -24,6 +24,10 @@ const ColorToken = ymui.command.ColorToken;
 const Icon = ymui.command.Icon;
 const SourceLocation = std.lang.SourceLocation;
 const Key = @FieldType(ymui.element.BoxOptions, "key");
+const elements = ymui.elements;
+const Element = elements.Element;
+const div = elements.div;
+const Cx = elements.Cx(DiffView);
 const assert = std.debug.assert;
 
 pub const Error = ymui.context.Error;
@@ -1097,65 +1101,33 @@ pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) 
         .overlay_border = true,
     });
     if (outline) try tab_opening(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.hover_top } });
-    ymui.box_end(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .height = .{ .fixed = sizes.hover_height },
-        .fill = if (!tab.active and hit.hovered) .hover else .none,
-        .radius = .inner,
-        .align_y = .center,
-    });
-    try space(ctx, @src(), sizes.tab_pad);
-    if (tab.role_icon) |role_icon| {
-        _ = try ymui.label(ctx, @src(), role_icon.glyph(), .{
-            .icon = role_icon,
-            .color = tab.icon_color,
-        });
-        try space(ctx, @src(), sizes.tab_gap);
-    }
-    if (tab.pinned) {
-        _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{
-            .icon = .oct_pin,
-            .color = .muted,
-        });
-        try space(ctx, @src(), sizes.tab_gap);
-    }
-    if (tab.icon != .none) {
-        _ = try ymui.label(ctx, @src(), tab.icon.glyph(), .{
-            .icon = tab.icon,
-            .icon_size = .small,
-            .color = if (tab.active) .text else .muted,
-            .wrap = .none,
-        });
-        try space(ctx, @src(), sizes.tab_gap);
-    }
-    _ = try ymui.label(ctx, @src(), tab.label, .{
-        .role = .small,
-        .color = if (tab.active) .text else .muted,
-        .wrap = .none,
-    });
-    var closed = false;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().h(.{ .fixed = sizes.hover_top }));
+    const ink: ColorToken = if (tab.active) .text else .muted;
     const close_tag = if (tab.worker) "worker_close" else tab.close_tag;
-    if (close_tag.len > 0) {
-        try space(ctx, @src(), sizes.tab_gap);
-        closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
-    }
-    try space(ctx, @src(), if (close_tag.len > 0) sizes.tab_pad / 2 else sizes.tab_pad);
-    ymui.row_end(ctx);
+    const role_icon = tab.role_icon orelse .none;
+    var pill = try tree.begin(ctx, div().flex_row().h(.{ .fixed = sizes.hover_height })
+        .bg(if (!tab.active and hit.hovered) .hover else .none).rounded(.inner).items_center()
+        .child(blank(sizes.tab_pad))
+        .child(tab_icon(role_icon, tab.icon_color, .normal))
+        .child(blank(if (role_icon != .none) sizes.tab_gap else 0))
+        .child(tab_icon(if (tab.pinned) .oct_pin else .none, .muted, .normal))
+        .child(blank(if (tab.pinned) sizes.tab_gap else 0))
+        .child(tab_icon(tab.icon, ink, .small))
+        .child(blank(if (tab.icon != .none) sizes.tab_gap else 0))
+        .child(elements.text(tab.label).text_role(.small).text_color(ink).whitespace_nowrap())
+        .child(blank(if (close_tag.len > 0) sizes.tab_gap else 0)));
+    const closed = close_tag.len > 0 and
+        try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
+    try pill.lower(ctx, blank(if (close_tag.len > 0) sizes.tab_pad / 2 else sizes.tab_pad));
+    pill.end(ctx);
     if (tab.underlined) {
         const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .height = .{ .fixed = sizes.tab_height - sizes.hover_top -
-                sizes.hover_height - thickness },
-        });
-        ymui.box_end(ctx);
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .tag = "active_tab_line",
-            .width = .grow,
-            .height = .{ .fixed = thickness },
-            .fill = .accent,
-        });
-        ymui.box_end(ctx);
+        const above = sizes.tab_height - sizes.hover_top - sizes.hover_height - thickness;
+        try tree.lower(ctx, div().h(.{ .fixed = above }));
+        try tree.lower(ctx, div().tag("active_tab_line").w(.grow).h(.{ .fixed = thickness })
+            .bg(.accent));
     }
     const pin = if (tab.worker) try worker_menu(view, ctx, id, hit, tab.pinned) else false;
     ymui.box_end(ctx);
@@ -1824,14 +1796,7 @@ fn draw_toolbar(
     pane_width: f32,
     width: f32,
 ) Error!bool {
-    const before: [6]bool = .{
-        view.split,
-        view.wrap,
-        view.whitespace,
-        view.hide_tests,
-        view.tree,
-        view.any_open(),
-    };
+    const before = controls(view);
     const totals = view.totals();
     var label_buffer: [SOURCE_LABEL_BYTES_MAX]u8 = undefined;
     const fit = toolbar_fit(view, ctx, sizes, pane_width, source_label(&label_buffer, view));
@@ -1888,15 +1853,7 @@ fn draw_toolbar(
         try draw_toolbar_views(view, ctx, sizes);
         ymui.row_end(ctx);
         try tool_tips(view, ctx);
-        const after: [6]bool = .{
-            view.split,
-            view.wrap,
-            view.whitespace,
-            view.hide_tests,
-            view.tree,
-            view.any_open(),
-        };
-        return !std.meta.eql(before, after);
+        return !std.meta.eql(before, controls(view));
     }
 
     _ = try ymui.row_begin(ctx, @src(), .{
@@ -1924,15 +1881,12 @@ fn draw_toolbar(
     }
     ymui.row_end(ctx);
     try tool_tips(view, ctx);
-    const after: [6]bool = .{
-        view.split,
-        view.wrap,
-        view.whitespace,
-        view.hide_tests,
-        view.tree,
-        view.any_open(),
-    };
-    return !std.meta.eql(before, after);
+    return !std.meta.eql(before, controls(view));
+}
+
+/// The states the toolbar's toggles change.
+fn controls(view: *const DiffView) [6]bool {
+    return .{ view.split, view.wrap, view.whitespace, view.hide_tests, view.tree, view.any_open() };
 }
 
 fn draw_toolbar_items(
@@ -2005,7 +1959,7 @@ fn draw_toolbar_items(
 
 fn draw_toolbar_views(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
     _ = sizes;
-    try ymui.elements.mount(ctx, DiffView, view, render_toolbar_views);
+    try elements.mount(ctx, DiffView, view, render_toolbar_views);
     const ids = &view.tool_ids;
     ids.set(.stacked, ctx.find_tag("stacked") orelse .none);
     ids.set(.split, ctx.find_tag("split") orelse .none);
@@ -2015,14 +1969,9 @@ fn draw_toolbar_views(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
     ids.set(.tree, ctx.find_tag("tree") orelse .none);
 }
 
-fn render_toolbar_views(
-    view: *DiffView,
-    window: *ymui.elements.Window,
-    cx: *ymui.elements.Cx(DiffView),
-) ymui.elements.Element {
+fn render_toolbar_views(view: *DiffView, window: *elements.Window, cx: *Cx) Element {
     const sizes: Sizes = .of(window.metrics_of());
     const gap: ymui.metrics.Space = if (window.metrics_of().unit == .pixel) .sm else .xs;
-    const div = ymui.elements.div;
     const IconButton = ymui.components.IconButton;
     // Whitespace is a Git flag of the Branch source: recorded patches are what they are.
     const branch = view.pick == .changes;
@@ -2078,27 +2027,27 @@ fn render_toolbar_views(
     );
 }
 
-fn pick_stacked(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn pick_stacked(view: *DiffView, _: *Cx) void {
     view.split = false;
 }
 
-fn pick_split(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn pick_split(view: *DiffView, _: *Cx) void {
     view.split = true;
 }
 
-fn toggle_wrap(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn toggle_wrap(view: *DiffView, _: *Cx) void {
     view.wrap = !view.wrap;
 }
 
-fn toggle_ws(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn toggle_ws(view: *DiffView, _: *Cx) void {
     view.whitespace = !view.whitespace;
 }
 
-fn toggle_tests(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn toggle_tests(view: *DiffView, _: *Cx) void {
     view.hide_tests = !view.hide_tests;
 }
 
-fn toggle_tree(view: *DiffView, _: *ymui.elements.Cx(DiffView)) void {
+fn toggle_tree(view: *DiffView, _: *Cx) void {
     view.tree = !view.tree;
 }
 
@@ -2282,18 +2231,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
     // no load (no session yet) the panel is the session's: src/gui/app_panel.odin:192,236.
     const empty = options.project_open and view.count == 0 and !options.loading;
     if (empty and ctx.metrics.unit == .pixel) {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .grow,
-            .padding = .md,
-            .align_x = .center,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), "No recorded patches.", .{
-            .color = .faint,
-            .role = .small,
-        });
-        ymui.column_end(ctx);
+        try elements.mount(ctx, DiffView, view, render_empty);
     }
     if (view.copied != null and ctx.now_ms >= view.copied_at_ms + COPIED_MS) view.copied = null;
     if (view.copied != null) ctx.wake_at(view.copied_at_ms + COPIED_MS, @src());
@@ -2431,21 +2369,9 @@ fn file_row(
     try icon_cell(ctx, @src(), .file, file.icon, sizes.row_icon, .muted);
     if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.toolbar_pad));
     const full = view.path(index);
-    const cut = std.mem.findScalarLast(u8, full, '/');
-    const folder = if (cut) |at| full[0 .. at + 1] else "";
-    const name = if (cut) |at| full[at + 1 ..] else full;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .clip_x = true,
-        .insets = .{ .right = .label_overhang },
-    });
-    if (folder.len > 0) {
-        _ = try ymui.label(ctx, @src(), folder, .{
-            .type_style = .body,
-            .color = .muted,
-            .wrap = .none,
-        });
-    }
-    const color: ColorToken = switch (file.status) {
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, row_path(full, switch (file.status) {
         .added => .success,
         .deleted => .danger,
         .renamed => .warning,
@@ -2454,9 +2380,7 @@ fn file_row(
             .deleted => .danger,
             .changed => .strong,
         },
-    };
-    _ = try ymui.label(ctx, @src(), name, .{ .type_style = .body, .color = color, .wrap = .none });
-    ymui.row_end(ctx);
+    }));
     if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.sm));
     const copied = view.copied == index;
     const copy_icon: Icon = if (copied) .check else .copy;
@@ -2514,6 +2438,25 @@ fn file_row(
     }
     if (open_clicked) return .open;
     return if (hit.clicked or copy_clicked or stage_clicked) .changed else .none;
+}
+
+/// The list's text while no file has changes.
+fn render_empty(_: *DiffView, _: *elements.Window, _: *Cx) Element {
+    return div().flex_col().w(.grow).h(.grow).p(.md).items_center().justify_center()
+        .child(elements.text("No recorded patches.").text_color(.faint).text_role(.small));
+}
+
+/// A file row's path: its folder, then its name in the color of its change.
+fn row_path(full: []const u8, color: ColorToken) Element {
+    const cut = std.mem.findScalarLast(u8, full, '/');
+    const folder = if (cut) |at| path_text(full[0 .. at + 1], .muted) else .none;
+    const name = if (cut) |at| full[at + 1 ..] else full;
+    return div().flex_row().overflow_x_hidden().pr(.label_overhang)
+        .child(folder).child(path_text(name, color));
+}
+
+fn path_text(bytes: []const u8, color: ColorToken) Element {
+    return elements.text(bytes).type_style(.body).text_color(color).whitespace_nowrap();
 }
 
 fn header_hover(ctx: *Context, height: f32) Error!void {
@@ -3246,6 +3189,18 @@ fn icon_align(ctx: *const Context) ymui.element.Align {
         .cell => .start,
         .pixel => .center,
     };
+}
+
+/// An empty element `width` wide; none for a width of 0.
+fn blank(width: f32) Element {
+    if (width <= 0) return .none;
+    return div().w(.{ .fixed = width });
+}
+
+/// A tab's icon; none for no icon.
+fn tab_icon(icon: Icon, ink: ColorToken, size: ymui.command.IconSize) Element {
+    if (icon == .none) return .none;
+    return ymui.components.Icon.new(icon).icon_size(size).text_color(ink);
 }
 
 /// An empty place `width` wide; none for a width of 0.

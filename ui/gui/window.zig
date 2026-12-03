@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const ymui = @import("ymui");
 const c = @import("sdl");
 const paint = @import("paint.zig");
+const measure_cache = @import("measure_cache.zig");
 const ImageStore = paint.ImageStore;
 const input = @import("input.zig");
 const font = @import("font.zig");
@@ -135,6 +136,8 @@ pub const Renderer = struct {
     /// The fonts and scales of the last measure: its generation keys the caches of measured
     /// text.
     measure_state: paint.MeasureState,
+    measure_cache: measure_cache.Cache = .{},
+    placed_runs: paint.PlacedRunCache,
     theme: ymui.command.Theme = .default,
     display: settings.Display = .{},
     event_list: ymui.EventList = .empty,
@@ -244,6 +247,8 @@ pub const Renderer = struct {
         const atlas_texture = try create_atlas_texture(sdl_renderer);
         errdefer c.SDL_DestroyTexture(atlas_texture);
         atlas.request_full_upload();
+        var placed_runs: paint.PlacedRunCache = try .init(gpa);
+        errdefer placed_runs.deinit(gpa);
         var grid: damage.Grid = undefined;
         var primitives: replay.List = undefined;
         var cells: scroll.Cache = undefined;
@@ -259,6 +264,7 @@ pub const Renderer = struct {
             .grid = grid,
             .cells = cells,
             .primitives = primitives,
+            .placed_runs = placed_runs,
             .gpa = gpa,
             .io = io,
             .window = window,
@@ -345,6 +351,7 @@ pub const Renderer = struct {
             r.grid.deinit(r.gpa);
             r.cells.deinit(r.gpa);
         }
+        r.placed_runs.deinit(r.gpa);
         r.images.deinit(r.gpa);
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas.deinit(r.gpa);
@@ -529,7 +536,7 @@ pub const Renderer = struct {
             r.sample.measure_bytes += text.len;
         }
         defer r.zone_end(.measure, start);
-        return paint.measure_label(&r.fonts, kind, text, r.scale);
+        return r.measure_cache.measure(&r.measure_state, &r.fonts, kind, text, r.scale).size;
     }
 
     /// A change of the density, the ui scale or the fonts since the last frame starts a new
@@ -539,7 +546,9 @@ pub const Renderer = struct {
     }
 
     pub fn begin_frame(r: *Renderer) error{}!void {
+        const before = r.measure_state.generation;
         r.measure_state.update(&r.fonts, r.scale);
+        if (r.measure_state.generation != before) r.placed_runs.clear();
     }
 
     /// Keep the id in the view model and pass it to ymui; the encoded data stays here.
@@ -575,6 +584,7 @@ pub const Renderer = struct {
             .atlas = &r.atlas,
             .notdef_drawn = &r.notdef_drawn,
             .images = .{ .store = &r.images, .gpa = r.gpa },
+            .placed_runs = &r.placed_runs,
         };
         const source_images = r.paint_mode == .cached and has_source_images(frame);
         if (source_images) {
@@ -601,6 +611,7 @@ pub const Renderer = struct {
             try backend.clear(r.theme.rgba(.background));
             try paint.paint(frame, &backend, resources, r.scale, frame.caret_color);
         }
+        r.placed_runs.finish_frame();
         r.zone_end(.paint, paint_start);
         if (cached) {
             const start = r.zone_start();

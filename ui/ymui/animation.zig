@@ -150,7 +150,8 @@ pub fn fade(ctx: *Context, src: SourceLocation, id: Id, key: u16, on: bool, dura
         .on = on,
         .animation = .{ .start_ms = ctx.now_ms, .end_ms = ctx.now_ms, .from = target, .to = target },
     };
-    const slot = try ctx.state(Fade, id, slot_of(fade_slot, key), initial);
+    // Settled fades do not mark an enclosing cached view live; active fades call ctx.refresh.
+    const slot = try ctx.store.get(Fade, .{ .id = id, .slot = slot_of(fade_slot, key) }, initial);
     if (slot.on != on) {
         const current = slot.animation.value(ctx.now_ms);
         const duration: u64 = if (ctx.reduce_motion) 0 else duration_ms;
