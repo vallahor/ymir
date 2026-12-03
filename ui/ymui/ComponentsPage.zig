@@ -83,12 +83,12 @@ pub fn draw(page: *Page, ctx: *Context) Error!void {
     return elements.mount(ctx, Page, page, Page.render);
 }
 
-pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
+pub fn render(page: *Page, _: *Window, cx: *Cx) Element {
     return div().flex_col().size_full().gap(.md).tag("components_page")
         .child(section_buttons(page, cx))
         .child(section_labels_icons())
         .child(section_icon_buttons(page, cx))
-        .child(section_kit(window))
+        .child(section_kit())
         .child(section_inputs(page, cx))
         .child(section_lists(page, cx))
         .child(section_overlays_tabs(page, cx));
@@ -174,8 +174,7 @@ fn section_labels_icons() Element {
 }
 
 /// The kit of list rows: tiles, hover actions, the marks of a folded group and a text link.
-fn section_kit(window: *Window) Element {
-    _ = window;
+fn section_kit() Element {
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
         .child(Label.h3("Kit: list rows"))
         .child(
