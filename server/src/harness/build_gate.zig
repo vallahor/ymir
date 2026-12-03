@@ -104,6 +104,55 @@ pub fn wait_refusal(
     );
 }
 
+/// resource-strategy.md section 3: the `warn` level, one notice below 16 GiB free.
+pub const WARN_BYTES_DEFAULT: u64 = 16 * GIB;
+/// resource-strategy.md section 3: the `resume` level; a critical disk stays critical until it.
+pub const RESUME_BYTES_DEFAULT: u64 = 12 * GIB;
+
+/// The disk level of a volume. `critical` is the `hold` level of resource-strategy.md: free
+/// disk under the build floor, where `floor_refusal` refuses each heavy build.
+pub const Level = enum { ok, warn, critical };
+
+/// The level of `free` bytes after `current`, for the build floor `floor`. A critical disk
+/// stays critical until RESUME_BYTES_DEFAULT (or the floor, when it is higher), so a disk
+/// near the floor does not flap between two notices.
+pub fn level_of(current: Level, free: u64, floor: u64) Level {
+    if (free < floor) return .critical;
+    if (current == .critical and free < @max(floor, RESUME_BYTES_DEFAULT)) return .critical;
+    if (free < WARN_BYTES_DEFAULT) return .warn;
+    return .ok;
+}
+
+/// True when `next` is a worse level than `current`: only a fall sends a notice.
+pub fn worse(next: Level, current: Level) bool {
+    return @backingInt(next) > @backingInt(current);
+}
+
+/// The notice of a disk that fell to `level`; null for `ok`.
+pub fn level_notice(
+    arena: std.mem.Allocator,
+    level: Level,
+    free: u64,
+    floor: u64,
+) error{OutOfMemory}!?[]const u8 {
+    return switch (level) {
+        .ok => null,
+        .warn => try arena.print(
+            "[ymir disk] The disk has {d:.1} GiB free, below the warn level of {d:.1} GiB. " ++
+                "Builds are refused below {d:.1} GiB. Free disk space: delete the build " ++
+                "folders of ended work (.zig-cache, zig-out, zig-pkg).",
+            .{ gib(free), gib(WARN_BYTES_DEFAULT), gib(floor) },
+        ),
+        .critical => try arena.print(
+            "[ymir disk] The disk has {d:.1} GiB free, below the build floor of {d:.1} GiB. " ++
+                "New builds are refused; running builds go on. Free disk space now: delete " ++
+                "the build folders of ended work (.zig-cache, zig-out, zig-pkg), or report " ++
+                "the block.",
+            .{ gib(free), gib(floor) },
+        ),
+    };
+}
+
 fn gib(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(GIB));
 }
@@ -242,6 +291,45 @@ test "build gate: free disk under the floor refuses the build with both amounts"
     );
     try testing.expectEqual(null, try floor_refusal(arena.allocator(), 8 * GIB, 8 * GIB));
     try testing.expectEqual(null, try floor_refusal(arena.allocator(), 0, 0));
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none);
+// the levels and the order are resource-strategy.md section 3 (26151b2d).
+test "build gate: the disk warns below 16 GiB, is critical below the floor, resumes at 12 GiB" {
+    const floor = FLOOR_BYTES_DEFAULT;
+    try testing.expectEqual(Level.ok, level_of(.ok, 16 * GIB, floor));
+    try testing.expectEqual(Level.warn, level_of(.ok, 16 * GIB - 1, floor));
+    try testing.expectEqual(Level.warn, level_of(.ok, 8 * GIB, floor));
+    try testing.expectEqual(Level.critical, level_of(.warn, 8 * GIB - 1, floor));
+    // Hysteresis: a critical disk stays critical until 12 GiB, then it is a warn again.
+    try testing.expectEqual(Level.critical, level_of(.critical, 12 * GIB - 1, floor));
+    try testing.expectEqual(Level.warn, level_of(.critical, 12 * GIB, floor));
+    try testing.expectEqual(Level.warn, level_of(.warn, 9 * GIB, floor));
+    try testing.expectEqual(Level.ok, level_of(.critical, 20 * GIB, floor));
+    try testing.expect(worse(.warn, .ok));
+    try testing.expect(worse(.critical, .warn));
+    try testing.expect(!worse(.warn, .critical));
+    try testing.expect(!worse(.warn, .warn));
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
+test "build gate: the disk notices name the free space, the level and the build folders" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const floor = FLOOR_BYTES_DEFAULT;
+    try testing.expectEqualStrings(
+        "[ymir disk] The disk has 14.0 GiB free, below the warn level of 16.0 GiB. Builds " ++
+            "are refused below 8.0 GiB. Free disk space: delete the build folders of ended " ++
+            "work (.zig-cache, zig-out, zig-pkg).",
+        (try level_notice(arena.allocator(), .warn, 14 * GIB, floor)).?,
+    );
+    try testing.expectEqualStrings(
+        "[ymir disk] The disk has 7.5 GiB free, below the build floor of 8.0 GiB. New builds " ++
+            "are refused; running builds go on. Free disk space now: delete the build folders " ++
+            "of ended work (.zig-cache, zig-out, zig-pkg), or report the block.",
+        (try level_notice(arena.allocator(), .critical, 15 * GIB / 2, floor)).?,
+    );
+    try testing.expectEqual(null, try level_notice(arena.allocator(), .ok, 20 * GIB, floor));
 }
 
 // no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)

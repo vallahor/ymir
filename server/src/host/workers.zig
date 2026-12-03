@@ -196,7 +196,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         unused.close();
         return false;
     };
-    const cleaner = cleanup_module.Cleaner.init(
+    var cleaner = cleanup_module.Cleaner.init(
         h.gpa,
         h.io,
         .of_pool(h.pool),
@@ -209,6 +209,8 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         unused.close();
         return false;
     };
+    // The sweeps watch the free disk of the project's volume.
+    cleaner.disk_root = root;
     const head_token = host.token(.worker_head, index, 0, 0);
     const heads: risk_review.HeadReads = .init(h.gpa, h.io, .of_pool(h.pool), head_token);
     project.* = .{
