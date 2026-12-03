@@ -461,16 +461,6 @@ fn is_space(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
 }
 
-fn path_chip(text: []const u8) bool {
-    if (std.mem.findAny(u8, text, " \t") != null) return false;
-    const target = SourceTarget.parse(text) orelse return false;
-    const base = std.fs.path.basenamePosix(target.path);
-    if (base.len == 0) return false;
-    if (base.len < target.path.len) return true;
-    // A bare file name with a line, but not a time such as `14:03`.
-    return target.line != null and std.mem.findScalar(u8, base, '.') != null;
-}
-
 pub const SpanKind = enum(u8) { text, code, path, bold, italic, strike, link };
 
 /// A part of a line's text: its shown bytes and, for a link, its target.
@@ -567,7 +557,9 @@ pub const Inline = struct {
                 if (end > start + 1) {
                     parts.position = @intCast(end + 1);
                     const value = text[start + 1 .. end];
-                    const path = path_chip(value);
+                    // A path candidate: the view shows it as a file chip only when the
+                    // file exists (reference: src/gui/app_markdown.odin:809).
+                    const path = looks_like_path(value);
                     return .{
                         .kind = if (path) .path else .code,
                         .start = start + 1,
