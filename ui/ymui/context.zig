@@ -568,6 +568,17 @@ pub const Context = struct {
         ctx.align_icon_ink(icon, label, .capital);
     }
 
+    /// Match the icon ink center to the vertical middle of the box `box`.
+    pub fn center_icon_ink(ctx: *Context, icon: Id, box: Id) void {
+        if (ctx.metrics.unit == .cell) return;
+        assert(ctx.in_frame);
+        const icon_index = ctx.ids.get(icon).?.text_data;
+        assert(icon_index != .none);
+        const data = &ctx.data.items[@backingInt(icon_index)];
+        assert(data.icon != .none);
+        data.ink_anchor = .{ .box = box };
+    }
+
     fn align_icon_ink(ctx: *Context, icon: Id, label: Id, center: command.InkCenter) void {
         if (ctx.metrics.unit == .cell) return;
         assert(ctx.in_frame);
@@ -1488,6 +1499,10 @@ fn ink_slot(ctx: *const Context, data: UserData, box: Rect) ?command.InkSlot {
                 .kind = anchor.kind,
                 .center = anchor.center,
             };
+        },
+        .box => |id| {
+            const target = ctx.box_of(id) orelse return null;
+            return .{ .offset_y = target.y - box.y, .height = target.height, .center = .middle };
         },
     }
 }

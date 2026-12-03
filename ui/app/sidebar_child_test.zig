@@ -896,23 +896,34 @@ test "sidebar session row: a failed row centers its icon and its title over its 
     try T.expectApproxEqAbs(middle, icon.y + icon.height / 2, 1);
 }
 
-// reference: src/gui/app_sidebar.odin:599-612 (the arrow moves by the ink center of "H" in the
-// title font, not only the center of its 14 px box)
-test "sidebar worker tree: the worker arrow takes its ink center from the worker title" {
+// User layout (issue #8979) over src/gui/app_sidebar.odin:868-878, where the arrow sits on the
+// first line: [arrow on the whole row's middle] [name] {fill} [time], the state line under the
+// name.
+test "sidebar worker tree: the worker arrow takes the whole row's middle, the state goes under the name" {
     var s = try Screen.init();
     defer s.deinit();
     try s.owner();
     const title = try s.text_box("child_0_0", "Unnamed worker");
-    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    const state = try s.text_box("child_0_0", "Failed");
+    const row_id = s.ctx.find_tag("child_0_0").?;
+    const row = s.ctx.box_of(row_id).?;
     var anchor: ?ymui.command.InkAnchor = null;
+    var arrow: ?ymui.metrics.Rect = null;
     for (s.ctx.commands.items) |c| {
         if (c.kind != .text or c.data == .none) continue;
         const data = s.ctx.data.items[@backingInt(c.data)];
         if (data.icon != .corner_down_right or !row.contains(c.box.center())) continue;
         anchor = data.ink_anchor;
+        arrow = c.box;
     }
     const ink = anchor orelse return error.IconNotFound;
-    try T.expect(ink == .adjacent_text);
-    try T.expectEqual(title, s.ctx.box_of(ink.adjacent_text.id).?);
-    try T.expectEqual(.capital, ink.adjacent_text.center);
+    try T.expect(ink == .box);
+    try T.expectEqual(row_id, ink.box);
+    // The arrow tile takes the row's vertical middle, left of the name and of the state.
+    const tile = arrow.?;
+    try T.expectApproxEqAbs(row.y + row.height / 2, tile.y + tile.height / 2, 0.5);
+    try T.expect(tile.x + tile.width <= title.x);
+    // The state line starts under the name, below it.
+    try T.expectEqual(title.x, state.x);
+    try T.expect(state.y >= title.y + title.height);
 }
