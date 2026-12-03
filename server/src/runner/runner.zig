@@ -87,6 +87,7 @@ const grammars = @import("../syntax/grammars.zig");
 const Store = @import("../syntax/installer.zig");
 const Undo = @import("../agent/file_undo.zig");
 const highlight = @import("../syntax/highlight.zig");
+const lua_display_wire = @import("../syntax/lua_display_wire.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const sandbox_level = @import("../sandbox/level.zig");
 const SandboxLevel = sandbox_level.Level;
@@ -2216,6 +2217,9 @@ fn publish_tool_item(
         try highlight.tool_highlights(highlighter, arena, tool_item)
     else
         &.{};
+    // The client has no Lua grammar: a script's display goes with its started call (as an
+    // update) and with its completed item, which history keeps.
+    const display = try lua_display_wire.of_tool(arena, runner.highlighter, tool.name, tool.args);
     const now_ms = runner.clock.wall_ms();
     const ended_ms: i64 = if (event_type == .@"item.completed") now_ms else 0;
     const duration_ms: ?i64 = if (event_type == .@"item.completed" and tool.started_ms > 0)
@@ -2243,10 +2247,20 @@ fn publish_tool_item(
             .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
             .@"x-ymir/call_id" = tool.call_id,
             .@"x-ymir/highlight" = highlights,
+            .@"x-ymir/lua_display" = .{
+                .json = if (event_type == .@"item.completed") display else "",
+            },
         },
     };
     const source = session.Writer.ItemSource.event_data;
     _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, source);
+    if (event_type == .@"item.started" and display.len > 0) {
+        const update: protocol.ItemUpdatedData = .{
+            .item = tool.item,
+            .@"x-ymir/lua_display" = .{ .json = display },
+        };
+        _ = try runner.publish(.@"item.updated", runner.turn.items, tool.item, null, update, null);
+    }
 }
 
 fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {

@@ -3688,9 +3688,15 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
     );
     try testing.expectEqual(@as(usize, 2), count(lines, "\"field\":\"args.code\""));
     try testing.expectEqual(@as(usize, 0), count(lines, "\"field\":\"output\""));
+    // The script's display: an update after its started item, and its completed item.
+    const display = "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"local x = 1\"," ++
+        "\"text\":\"local x = 1\",\"map\":[[12,0,1]]," ++
+        "\"colors\":[[0,5,1],[8,9,18],[10,11,10]]}";
+    try testing.expectEqual(@as(usize, 2), count(lines, display));
     // Two updates while the message streams: after the first delta and after the fourth (120
     // ms later); the open block runs to the end of the text. The completed message has all.
-    try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"item.updated\""));
+    // The third update is the script's display.
+    try testing.expectEqual(@as(usize, 3), count(lines, "\"type\":\"item.updated\""));
     try testing.expectEqual(
         @as(usize, 1),
         count(lines, "\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":[[7,5,1]]}]}}"),

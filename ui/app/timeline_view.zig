@@ -68,6 +68,7 @@ const builtin = @import("builtin");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
+const lua_display = ymir_client.lua_display;
 const text_wrap = ymui.text_wrap;
 const Allocator = std.mem.Allocator;
 const MeasureText = ymui.context.MeasureText;
@@ -77,6 +78,23 @@ const Timeline = timeline_file.Timeline;
 const RowView = timeline_file.RowView;
 const CodeSpan = timeline_file.CodeSpan;
 const CodeRole = ymui.command.CodeRole;
+
+/// The open scripts whose display the view keeps decoded; more clears them all.
+const LUA_DISPLAYS_MAX: u32 = 256;
+
+/// A script's display as the view draws it: the text and its color spans, owned by the view.
+const LuaShown = struct {
+    /// The hash of the display's JSON and of the script it was checked against.
+    key: u64,
+    text: []const u8,
+    spans: []const CodeSpan,
+
+    fn deinit(shown: *LuaShown, gpa: Allocator) void {
+        gpa.free(shown.text);
+        gpa.free(shown.spans);
+        shown.* = undefined;
+    }
+};
 const Error = app_file.Error;
 const KeyCommand = app_file.KeyCommand;
 const assert = std.debug.assert;
@@ -234,6 +252,8 @@ pub const Line = struct {
     input: bool = false,
     /// An input line sliced from `row.executed` instead of `input_of(row)`.
     executed: bool = false,
+    /// An input line sliced from the script's display (`View.lua_displays`).
+    display: bool = false,
     /// A wrapped line (`user`, `text`, `heading`, `list`, `failure`): its piece of the
     /// line's content (the text, the heading's text, or the list item's text after its
     /// marker), as offsets in the content.
@@ -371,6 +391,9 @@ pub const View = struct {
     output_wrap_set: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Native codemode rows currently showing their executed form instead of the script.
     input_executed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// The displays of open codemode scripts that the server sent, by row; at most
+    /// `LUA_DISPLAYS_MAX`.
+    lua_displays: std.AutoHashMapUnmanaged(u32, LuaShown) = .empty,
     /// Bounded cache of ANSI-parsed, tab-expanded tool outputs (`app_tools.odin:45`).
     tool_outs: tool_row.ToolOuts = .{},
     tool_outs_reset: bool = false,
@@ -888,6 +911,8 @@ pub const View = struct {
         view.fence_wrap.deinit(gpa);
         view.code_scrolls.deinit(gpa);
         view.output_scrolls.deinit(gpa);
+        view.clear_lua_displays(gpa);
+        view.lua_displays.deinit(gpa);
         view.grids.deinit(gpa);
         view.rows.deinit(gpa);
         view.line_starts.deinit(gpa);
@@ -2601,7 +2626,14 @@ pub const View = struct {
         if (has_executed) {
             if (!try view.add(gpa, .{ .row = row.index, .kind = .input_toggle })) return false;
         }
-        const input = if (show_executed) row.executed else input_of(row);
+        // The server's display of a script shows instead of the script; Copy keeps the script.
+        const display = if (show_executed) null else try view.lua_display_of(gpa, row);
+        const input = if (show_executed)
+            row.executed
+        else if (display) |shown|
+            shown.text
+        else
+            input_of(row);
         if (input.len == 0) return true;
         const header: Line = .{
             .row = row.index,
@@ -2624,6 +2656,7 @@ pub const View = struct {
                 .kind = .code,
                 .input = true,
                 .executed = show_executed,
+                .display = display != null,
                 .start = line.start,
                 .len = line.len,
             };
@@ -2636,6 +2669,62 @@ pub const View = struct {
             if (!try view.add(gpa, base)) return false;
         }
         return true;
+    }
+
+    /// The display of script `row` that the server sent, decoded once per display; null: none,
+    /// or one that does not fit the script (the script then shows as it is).
+    fn lua_display_of(view: *View, gpa: Allocator, row: RowView) Allocator.Error!?*const LuaShown {
+        const json = row.lua_display;
+        const script = input_of(row);
+        var hasher: std.hash.Wyhash = .init(0);
+        hasher.update(json);
+        hasher.update(&.{0});
+        hasher.update(script);
+        const display_key = hasher.final();
+        if (view.lua_displays.getPtr(row.index)) |old| {
+            if (old.key == display_key) return old;
+            old.deinit(gpa);
+            _ = view.lua_displays.remove(row.index);
+        }
+        if (json.len == 0 or script.len == 0) return null;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+        const display = (try lua_display.read(arena, value, script)) orelse return null;
+        if (view.lua_displays.count() >= LUA_DISPLAYS_MAX) view.clear_lua_displays(gpa);
+        var count: usize = 0;
+        for (display.colors) |color| {
+            const role = std.enums.fromInt(wire.HighlightRole, color[2]) orelse continue;
+            if (role != .plain) count += 1;
+        }
+        const text = try gpa.dupe(u8, display.text);
+        errdefer gpa.free(text);
+        const spans = try gpa.alloc(CodeSpan, count);
+        errdefer gpa.free(spans);
+        var at: usize = 0;
+        for (display.colors) |color| {
+            const role = std.enums.fromInt(wire.HighlightRole, color[2]) orelse continue;
+            if (role == .plain) continue;
+            spans[at] = .{ .start = color[0], .len = color[1] - color[0], .role = role };
+            at += 1;
+        }
+        try view.lua_displays.put(gpa, row.index, .{
+            .key = display_key,
+            .text = text,
+            .spans = spans,
+        });
+        return view.lua_displays.getPtr(row.index);
+    }
+
+    fn clear_lua_displays(view: *View, gpa: Allocator) void {
+        var it = view.lua_displays.valueIterator();
+        while (it.next()) |shown| shown.deinit(gpa);
+        view.lua_displays.clearRetainingCapacity();
     }
 
     /// Appends a line of the row from `row_start`; false at `LINES_MAX` lines of the row.
@@ -4728,7 +4817,7 @@ fn draw_fence(
                     ctx,
                     visible,
                     line.start + line.piece_start + @as(u32, @intCast(vis.start)),
-                    code_of(line, row),
+                    code_of(view, line, row),
                 );
             } else {
                 if (!line.input and piece.len > 0) {
@@ -4749,7 +4838,7 @@ fn draw_fence(
                     ctx,
                     piece,
                     line.start + line.piece_start,
-                    code_of(line, row),
+                    code_of(view, line, row),
                 );
             }
         }
@@ -5090,7 +5179,7 @@ fn draw_output_content(
         clip(part[first_col..])
     else
         visible;
-    const spans = code_of(line, row);
+    const spans = code_of(view, line, row);
     const text_id = try ymui.row_begin(ctx, @src(), .{});
     defer ymui.row_end(ctx);
     const ansi_spans: []const tool_row.AnsiSpan = if (view.tool_outs.find(line.row)) |prep|
@@ -5378,7 +5467,12 @@ fn note_label(kind: wire.ItemKind) []const u8 {
 
 /// The part of the row's text that a line shows.
 fn part_of(line: Line, row: RowView) []const u8 {
-    if (line.input) return input_of(row)[line.start..][0..line.len];
+    if (line.input) {
+        // A display line is a part of the view's display (`view_part_of`).
+        const src = input_of(row);
+        if (line.display or line.start + line.len > src.len) return "";
+        return src[line.start..][0..line.len];
+    }
     return if (line.patch) row.patch[line.start..][0..line.len] else switch (line.kind) {
         .diff_add,
         .diff_remove,
@@ -5400,7 +5494,12 @@ fn part_of(line: Line, row: RowView) []const u8 {
 fn view_part_of(view: *const View, line: Line, row: RowView) []const u8 {
     if (line.input) {
         if (line.kind == .language) return part_of(line, row);
-        const src = if (line.executed) row.executed else input_of(row);
+        const src = if (line.executed)
+            row.executed
+        else if (line.display)
+            (if (view.lua_displays.get(line.row)) |shown| shown.text else "")
+        else
+            input_of(row);
         if (line.start + line.len <= src.len) return src[line.start..][0..line.len];
         return "";
     }
@@ -6467,7 +6566,7 @@ fn draw_line(
             );
         },
         .code => {
-            const spans = code_of(line, row);
+            const spans = code_of(view, line, row);
             if (spans.len == 0) {
                 try code_label(marks, ctx, visible, .{ .role = .mono, .wrap = .none });
             } else {
@@ -7029,7 +7128,7 @@ fn draw_line(
                 clip(part[first..])
             else
                 visible;
-            const spans = code_of(line, row);
+            const spans = code_of(view, line, row);
             const text_id = try ymui.row_begin(ctx, @src(), .{});
             defer ymui.row_end(ctx);
             const ansi_spans: []const tool_row.AnsiSpan = if (view.tool_outs.find(line.row)) |prep|
@@ -7119,7 +7218,7 @@ fn draw_line(
                 }
                 from += @intFromBool(signed);
             }
-            const spans = code_of(line, row);
+            const spans = code_of(view, line, row);
             if (spans.len == 0) {
                 if (from < text.len) {
                     try code_label(.{}, ctx, text[from..], .{ .role = .mono, .wrap = .none });
@@ -8226,9 +8325,12 @@ fn mono_index(ctx: *Context, text: []const u8, x: f32) usize {
 }
 
 /// The code spans of the text a line shows: its row's spans of that text.
-fn code_of(line: Line, row: RowView) []const CodeSpan {
+fn code_of(view: *const View, line: Line, row: RowView) []const CodeSpan {
     if (line.input) {
         if (line.executed) return &.{};
+        if (line.display) {
+            return if (view.lua_displays.get(line.row)) |shown| shown.spans else &.{};
+        }
         const script = row.detail == .tool and row.detail.tool.block_kind == .script;
         return if (script) row.block_code else &.{};
     }

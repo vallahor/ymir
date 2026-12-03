@@ -294,6 +294,9 @@ test {
     _ = @import("syntax/syntax_test.zig");
     _ = @import("syntax/highlight.zig");
     _ = @import("syntax/highlight_test.zig");
+    _ = @import("syntax/lua_display.zig");
+    _ = @import("syntax/lua_display_test.zig");
+    _ = @import("syntax/lua_display_wire.zig");
     _ = @import("scout/store.zig");
     _ = @import("store/private.zig");
     _ = @import("store/plan_profile.zig");

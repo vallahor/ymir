@@ -68,7 +68,7 @@ jj_flow: a git/jj view: stays skipped
 jj_no_git: a git/jj view: stays skipped
 jj_panel_tabs: a git/jj view: stays skipped
 jj_rewrite: a git/jj view: stays skipped
-lua_display: timeline: the tool-group row (N tools): does not draw "1 tools" (line 12)
+lua_display: timeline: draws "1 tool", not "1 tools" (line 12); its agent lines send no `x-ymir/lua_display` update and the GUI has no Lua formatter (the server formats)
 memory_release: sidebar: no "Show N more" row (line 6)
 mention_chips: composer: the composer sent no prompt (line 4: slash command, mention or queue)
 mention_kinds: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 2)

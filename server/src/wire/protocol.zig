@@ -313,6 +313,8 @@ pub const ToolCallData = struct {
     /// The calls a script ran.
     @"x-ymir/nested": Raw = .{},
     @"x-ymir/highlight": []const Highlight = &.{},
+    /// A codemode call's display of its script, on its completed item (the item of history).
+    @"x-ymir/lua_display": Raw = .{},
     /// Wall-clock milliseconds when the call started (0: unknown).
     started_ms: i64 = 0,
     /// Wall-clock milliseconds when the call ended (0: running or unknown).
@@ -322,9 +324,9 @@ pub const ToolCallData = struct {
     /// Action verb for Ymir's own tools ("Asked", "Waited for", ...); empty: derive from `tool`.
     tool_verb: []const u8 = "",
     pub const omit_empty = .{
-        "output",       "result",         "x-ymir/pending", "x-ymir/call_id",
-        "x-ymir/no_id", "x-ymir/message", "x-ymir/nested",  "x-ymir/highlight",
-        "started_ms",   "ended_ms",       "tool_verb",
+        "output",             "result",         "x-ymir/pending", "x-ymir/call_id",
+        "x-ymir/no_id",       "x-ymir/message", "x-ymir/nested",  "x-ymir/highlight",
+        "x-ymir/lua_display", "started_ms",     "ended_ms",       "tool_verb",
     };
 };
 
