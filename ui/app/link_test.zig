@@ -1327,6 +1327,49 @@ test "worker diff: each view lists its own changes and gets back its own panel c
     try testing.expect(!app.diff.files[0].open);
 }
 
+// reference: src/gui/app_surfaces.odin:13 (each open session has its own surface tabs); the user
+// asked the same per worker view (lane FT, 2026-12-03), saved in the view's panel keep.
+test "worker diff: each view keeps its own file tab and Diff state over switches" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "wx", .state = "running" });
+    // The session opens file A and shows it.
+    try testing.expect(app.files.open(.{ .path = "src/a.zig" }));
+    app.diff.file_shown = true;
+    // Session -> X: X has no file tab yet.
+    app.open_worker(0);
+    app.toggle_worker_tab_pin(0);
+    try testing.expectEqual(null, app.files.open_path());
+    try testing.expect(!app.diff.file_shown);
+    // X opens file B and goes back to its Diff.
+    try testing.expect(app.files.open(.{ .path = "src/b.zig" }));
+    app.diff.file_shown = false;
+    // X -> session: file A, shown.
+    app.activate_worker_tab(null);
+    try testing.expectEqualStrings("src/a.zig", app.files.open_path().?);
+    try testing.expect(app.diff.file_shown);
+    try testing.expect(app.files.wanted_path() != null);
+    // Session -> X: file B, with X's Diff on screen.
+    app.activate_worker_tab(0);
+    try testing.expectEqualStrings("src/b.zig", app.files.open_path().?);
+    try testing.expect(!app.diff.file_shown);
+    // X closes its file; the session keeps file A.
+    app.files.open_len = 0;
+    app.activate_worker_tab(null);
+    try testing.expectEqualStrings("src/a.zig", app.files.open_path().?);
+    app.activate_worker_tab(0);
+    try testing.expectEqual(null, app.files.open_path());
+    // A switch to another session and back keeps the session's file tab.
+    app.activate_worker_tab(null);
+    try app.set_current("other");
+    try testing.expectEqual(null, app.files.open_path());
+    try app.set_current("root");
+    try testing.expectEqualStrings("src/a.zig", app.files.open_path().?);
+    try testing.expect(app.diff.file_shown);
+}
+
 // reference: src/gui/app_diff.odin:183-186 (project Git sources keep their parked state and stay
 // as they are: no reset and no new layout on a tab switch).
 test "worker diff: a Git source stays as it is over worker tab switches" {

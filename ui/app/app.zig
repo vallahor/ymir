@@ -547,6 +547,15 @@ pub const App = struct {
         surface: diff_view.Surface = .diff,
         diff: diff_view.PanelKeep = .{},
         git: git_panel.Keep = .{},
+        file: FileKeep = .{},
+    };
+
+    /// A view's opened file tab and whether it is on screen: each view has its own surface
+    /// tabs (src/gui/app_surfaces.odin:13).
+    const FileKeep = struct {
+        len: u16 = 0,
+        bytes: [@import("markdown.zig").SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+        shown: bool = false,
     };
 
     const DiffPut = struct {
@@ -2016,6 +2025,22 @@ pub const App = struct {
         entry.surface = app.diff.surface;
         app.diff.save_keep(&entry.diff, 0, 0);
         app.git.save_keep(&entry.git);
+        app.save_file_keep(&entry.file);
+    }
+
+    fn save_file_keep(app: *const App, keep: *FileKeep) void {
+        const path = app.files.open_path() orelse "";
+        @memcpy(keep.bytes[0..path.len], path);
+        keep.len = @intCast(path.len);
+        keep.shown = app.diff.file_shown;
+    }
+
+    /// The view's file tab comes back; its source loads again when the tab shows.
+    fn load_file_keep(app: *App, keep: *const FileKeep) void {
+        app.files.open_len = 0;
+        app.diff.file_shown = false;
+        if (keep.len == 0) return;
+        if (app.files.open(.{ .path = keep.bytes[0..keep.len] })) app.diff.file_shown = keep.shown;
     }
 
     /// The view the diff panel belongs to: the active worker tab's, else the session's.
@@ -2033,8 +2058,16 @@ pub const App = struct {
         const shown = app.diff_view_id() orelse return;
         if (left) |old| {
             if (std.mem.eql(u8, old.text(), shown.text())) return;
-            if (app.panel_keep_entry(old.text())) |entry| app.diff.save_keep(&entry.diff, 0, 0);
+            if (app.panel_keep_entry(old.text())) |entry| {
+                app.diff.save_keep(&entry.diff, 0, 0);
+                app.save_file_keep(&entry.file);
+            }
         }
+        const no_file: FileKeep = .{};
+        app.load_file_keep(if (app.find_session_panel_keep(shown.text())) |i|
+            &app.session_panel_keeps.items[i].file
+        else
+            &no_file);
         app.diff_put = null;
         const keep: diff_view.PanelKeep = if (app.find_session_panel_keep(shown.text())) |i|
             app.session_panel_keeps.items[i].diff
@@ -2076,10 +2109,13 @@ pub const App = struct {
             app.diff.surface = entry.surface;
             app.diff.load_keep(&entry.diff);
             app.git.load_keep(&entry.git);
+            app.load_file_keep(&entry.file);
         } else {
             app.diff.surface = .diff;
             const empty_keep: git_panel.Keep = .{};
             app.git.load_keep(&empty_keep);
+            const no_file: FileKeep = .{};
+            app.load_file_keep(&no_file);
         }
     }
 
@@ -3816,7 +3852,9 @@ pub const App = struct {
         } else if (app.terminals.selected != null and app.dock.find_opt(.terminal) == null)
             try app.draw_terminal(ctx)
         else switch (app.diff.surface) {
-            .diff => diff: {
+            .diff => if (app.diff.file_shown and app.files.open_path() != null)
+                try app.draw_files(ctx, width)
+            else diff: {
                 const worker_active = app.active_worker_tab() != null;
                 if (app.diff.worker.active != worker_active) {
                     app.diff.worker.active = worker_active;
@@ -3836,40 +3874,12 @@ pub const App = struct {
                     .code_font = app.code_font,
                     .project_open = app.project_root_len > 0,
                     .terminals = &app.terminals,
+                    .files = &app.files,
                     .turns = turns,
                     .loading = app.diff_pending,
                 });
             },
-            .files => files: {
-                _ = try ymui.column_begin(ctx, @src(), .{
-                    .tag = "diff_view",
-                    .width = .grow,
-                    .height = .grow,
-                });
-                defer ymui.column_end(ctx);
-                const strip = try diff_view.panel_strip(
-                    &app.diff,
-                    ctx,
-                    .of(&ctx.metrics),
-                    app.panel_maxed,
-                    &app.files,
-                    &app.terminals,
-                );
-                try app.files.draw(ctx, width, .{
-                    .font = app.code_font,
-                    .focused = app.focus == .diff_view,
-                    .composer = ctx.find_tag("prompt_card") orelse .none,
-                });
-                if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
-                if (app.diff.surface == .files) {
-                    if (app.files.wanted_path() != null) {
-                        app.ask(.read_path);
-                    } else if (app.files.result == .loading and app.files.open_len == 0) {
-                        app.ask(.list_paths);
-                    }
-                }
-                break :files strip;
-            },
+            .files => try app.draw_files(ctx, width),
             .git => try app.draw_git(ctx, width),
             .plan => try app.draw_plan(ctx, width),
             .pulls => try app.draw_pulls(ctx, width),
@@ -3890,11 +3900,43 @@ pub const App = struct {
             .add_selection => try app.add_diff_selection(ctx),
             .open_file => |file| {
                 if (app.files.open(.{ .path = app.diff.path(@backingInt(file)) })) {
-                    app.show_files();
+                    app.show_file();
                 }
             },
         }
         frame_layout.card_end(ctx);
+    }
+
+    /// The Files surface, or an opened file in its own tab beside Diff.
+    fn draw_files(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_view",
+            .width = .grow,
+            .height = .grow,
+        });
+        defer ymui.column_end(ctx);
+        const strip = try diff_view.panel_strip(
+            &app.diff,
+            ctx,
+            .of(&ctx.metrics),
+            app.panel_maxed,
+            &app.files,
+            &app.terminals,
+        );
+        try app.files.draw(ctx, width, .{
+            .font = app.code_font,
+            .focused = app.focus == .diff_view,
+            .composer = ctx.find_tag("prompt_card") orelse .none,
+        });
+        if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
+        if (app.diff.surface == .files or app.diff.file_shown) {
+            if (app.files.wanted_path() != null) {
+                app.ask(.read_path);
+            } else if (app.files.result == .loading and app.files.open_len == 0) {
+                app.ask(.list_paths);
+            }
+        }
+        return strip;
     }
 
     /// The sidebar's card in `rect`.
@@ -5780,6 +5822,7 @@ pub const App = struct {
         app.diff.pick = .turn;
         app.diff.turn = turn;
         app.diff.surface = .diff;
+        app.diff.file_shown = false;
         app.diff.launcher = .closed;
         app.terminals.selected = null;
         app.composer.image_preview.shown = false;
@@ -5938,6 +5981,7 @@ pub const App = struct {
         switch (choice) {
             .diff => {
                 app.diff.surface = .diff;
+                app.diff.file_shown = false;
                 app.terminals.selected = null;
                 app.composer.image_preview.shown = false;
                 app.images.panel_on = false;
@@ -6232,7 +6276,7 @@ pub const App = struct {
         if (app.diff.focus_recorded(source.path, source.line)) {
             if (!app.panels.shown(.right)) app.toggle_side(.right);
         } else if (app.files.open(source)) {
-            app.show_files();
+            app.show_file();
             if (app.current() != null and app.diff.source == .pending) {
                 app.diff.probe_source = true;
                 app.diff_pending = true;
@@ -6255,8 +6299,22 @@ pub const App = struct {
     }
 
     fn show_files(app: *App) void {
-        app.terminals.selected = null;
+        app.show_views();
         app.diff.surface = .files;
+        app.diff.file_shown = false;
+    }
+
+    /// An opened file: over Diff it gets its own tab and Diff keeps its tab
+    /// (reference: src/gui/app_surfaces.odin:132-135, surf_show); over another view it shows
+    /// in Files.
+    fn show_file(app: *App) void {
+        if (app.diff.surface != .diff) return app.show_files();
+        app.show_views();
+        app.diff.file_shown = true;
+    }
+
+    fn show_views(app: *App) void {
+        app.terminals.selected = null;
         app.diff.launcher = .closed;
         app.composer.image_preview.shown = false;
         app.images.panel_on = false;

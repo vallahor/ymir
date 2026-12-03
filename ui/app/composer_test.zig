@@ -298,7 +298,8 @@ test "file preview: a chat chip reveals the requested line without a tree listin
         break;
     } else return error.ChipNotShown;
     try screen.settle();
-    try testing.expectEqual(.files, app.diff.surface);
+    try testing.expectEqual(.diff, app.diff.surface);
+    try testing.expect(app.diff.file_shown);
     try testing.expectEqualStrings("src/example.txt", app.files.wanted_path().?);
     try testing.expectEqual(@as(?u32, 40), app.files.reveal_line);
     var content: [1024]u8 = undefined;
@@ -312,6 +313,85 @@ test "file preview: a chat chip reveals the requested line without a tree listin
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"requested row\"") != null);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"first row\"") == null);
     try testing.expect(app.view.take_source() == null);
+}
+
+/// The texts drawn inside `box`, icons left out, each followed by "|".
+fn texts_in(frame: *const ymui.Frame, box: ymui.metrics.Rect, out: []u8) []const u8 {
+    var writer: std.Io.Writer = .fixed(out);
+    for (frame.commands) |*command| {
+        if (command.kind != .text) continue;
+        if (!box.contains(command.box.center())) continue;
+        if (frame.user_data(command)) |data| if (data.icon != .none) continue;
+        writer.print("{s}|", .{frame.bytes(command.kind.text.text)}) catch break;
+    }
+    return writer.buffered();
+}
+
+// reference: src/gui/app_panel.odin:91-110 (the Diff tab stays in the strip; a file is its own
+// surface tab: a click on Diff hides it, a click on its tab shows it, its x closes it) and
+// src/gui/app_surfaces.odin:132-135,163 (surf_show, surf_hide, surf_close)
+test "file preview: a chat chip opens the file in its own tab beside the Diff tab" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    const ctx = screen.ctx;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":1,"session":{"id":"s_alpha","status":"idle","last_seq":1},
+        \\ "items":[{"id":"i_1","kind":"agent_message","status":"completed",
+        \\ "data":{"text":"See `src/example.txt:40` for it."}}]}
+    , .{ .ignore_unknown_fields = true });
+    try app.timeline.load(scratch, snapshot);
+    const patch = "@@ -1,3 +1,3 @@\n top\n-\told\n+\tnew\n end\n";
+    try app.diff.load(&.{.{ .path = "src/entry.zig", .patch = patch }}, "feat", "main");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("diff_line_1") != null);
+    const chat = try ymui.renderer.run_frame(ctx, &screen.t, app);
+    const chip = try pane_text(&chat, "example.txt:40");
+    try screen.t.click(chip.center());
+    try screen.settle();
+    const source = "first row\nsecond row\n";
+    try app.files.receive_source(gpa, source, source.len, &.{});
+    try screen.settle();
+
+    // The file shows in its own tab; the Diff tab keeps its title.
+    var buffer: [256]u8 = undefined;
+    var frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+    const diff_tab = try pane_box(ctx, "panel_tab");
+    try testing.expectEqualStrings("Diff|", texts_in(&frame, diff_tab, &buffer));
+    try testing.expectEqualStrings(
+        "example.txt|",
+        texts_in(&frame, try pane_box(ctx, "open_file_tab"), &buffer),
+    );
+    try testing.expect(ctx.find_tag("file_source") != null);
+    try testing.expect(ctx.find_tag("diff_line_1") == null);
+
+    // A click on Diff shows the diff again; the file tab stays.
+    try screen.t.click_tag(ctx, "files_back");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("diff_line_1") != null);
+    try testing.expect(ctx.find_tag("file_source") == null);
+    try testing.expect(ctx.find_tag("open_file_tab") != null);
+    try testing.expectEqualStrings("src/example.txt", app.files.open_path().?);
+
+    // A click on the file tab shows the file again.
+    try screen.t.click_tag(ctx, "open_file_tab");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("file_source") != null);
+    try testing.expect(ctx.find_tag("diff_line_1") == null);
+
+    // Its x closes the file: Diff stays, with its title.
+    try screen.t.click_tag(ctx, "file_tab_close");
+    try screen.settle();
+    try testing.expectEqual(null, app.files.open_path());
+    try testing.expect(ctx.find_tag("open_file_tab") == null);
+    try testing.expect(ctx.find_tag("diff_line_1") != null);
+    frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+    const kept = try pane_box(ctx, "panel_tab");
+    try testing.expectEqualStrings("Diff|", texts_in(&frame, kept, &buffer));
 }
 
 test "file preview: Add to prompt appends the exact path mention and keeps the draft" {
