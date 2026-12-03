@@ -62,9 +62,7 @@ pub const Taken = enum(u2) { open = 0, code = 1, model = 2 };
 /// Who wrote an answer.
 pub const By = enum { holder, user, policy };
 
-/// What a worker that meets an ask does when the next hop is a top session with no live
-/// process: a deny at once (`deny`, the default) or a wait up to the ask timeout.
-pub const Unattended = enum { deny, wait };
+pub const Unattended = layers.Unattended;
 
 /// The asked call, as the asker's code writes it.
 pub const Body = struct {
@@ -848,8 +846,8 @@ pub const Server = struct {
 pub const CardFacts = struct {
     /// The rule of the top's policy that asks; null: none (or an escalate entry sent it).
     rule: ?layers.Verdict,
-    /// The top's `ask_timeout_s`: the longest time a card stays open.
-    timeout_s: u32,
+    /// The top's ask timeout in ms: the longest time a card stays open.
+    timeout_ms: u32,
 };
 
 /// The title of the input that follows a deny on the card.

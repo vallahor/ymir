@@ -3331,7 +3331,7 @@ fn queue_card_show(runner: *Runner, arena: std.mem.Allocator, now: i64, holder: 
     ));
     card.deny_from.clearRetainingCapacity();
     if (from_head > 1) try card.deny_from.appendSlice(runner.gpa, head.origin);
-    var timeout_ms: i64 = @as(i64, facts.timeout_s) * std.time.ms_per_s;
+    var timeout_ms: i64 = facts.timeout_ms;
     if (earliest > 0) timeout_ms = @min(timeout_ms, earliest - now);
     timeout_ms = @max(timeout_ms, 1);
     card.until_ms = now + timeout_ms;
