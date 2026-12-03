@@ -77,6 +77,8 @@ pub const Proc = struct {
         cwd: []const u8,
         /// The file that gets the child's stderr.
         stderr_path: []const u8,
+        /// Text the child reads, then the end of its stdin; null: the null device.
+        stdin: ?[]const u8 = null,
     };
 
     pub fn spawn(
@@ -84,7 +86,8 @@ pub const Proc = struct {
         io: Io,
         argv: []const []const u8,
         options: Options,
-    ) (Io.File.OpenError || std.process.SpawnError || error{OutOfMemory})!Proc {
+    ) (Io.File.OpenError || std.process.SpawnError || Io.File.Writer.Error ||
+        error{OutOfMemory})!Proc {
         // The buffer comes first: a failed allocation after the spawn would leave the child.
         const buffer = try arena.alloc(u8, LINE_BYTES_MAX);
         const err_file = try Io.Dir.cwd().createFile(io, options.stderr_path, .{});
@@ -92,12 +95,12 @@ pub const Proc = struct {
         const child = try std.process.spawn(io, .{
             .argv = argv,
             .cwd = .{ .path = options.cwd },
-            .stdin = .ignore,
+            .stdin = if (options.stdin == null) .ignore else .pipe,
             .stdout = .pipe,
             .stderr = .{ .file = err_file },
             .pgid = 0,
         });
-        return .{
+        var p: Proc = .{
             .pid = child.id.?,
             .stdout = .{
                 .fd = child.stdout.?.handle,
@@ -105,6 +108,19 @@ pub const Proc = struct {
             },
             .stderr_path = options.stderr_path,
         };
+        if (options.stdin) |bytes| {
+            const pipe = child.stdin.?;
+            defer pipe.close(io);
+            pipe.writeStreamingAll(io, bytes) catch |err| switch (err) {
+                // The child ended before it read: its stdout shows the end.
+                error.BrokenPipe => {},
+                else => |e| {
+                    p.kill();
+                    return e;
+                },
+            };
+        }
+        return p;
     }
 
     pub fn read_line(p: *Proc, io: Io, timeout_ms: u32) LineReader.Error!LineReader.Result {

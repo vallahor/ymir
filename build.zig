@@ -358,6 +358,14 @@ pub fn build(b: *std.Build) void {
     bench.has_side_effects = true;
     b.step("bench", "Speed bench of two servers (ZIG ODIN FAKE FIXTURE_GEN [pairs [UI...]])")
         .dependOn(&bench.step);
+    // `zig build backend_conformance -- [--claude-only|--agy-only] [--keep-tmp]`: the opt-in
+    // live probe of the installed Claude Code and agy backends (tool surface, overhead, times).
+    const backend_conformance = b.addRunArtifact(tool_exe(b, "backend_conformance"));
+    backend_conformance.setCwd(b.path("."));
+    backend_conformance.addPassthruArgs();
+    backend_conformance.has_side_effects = true;
+    b.step("backend_conformance", "Live probe of the installed Claude Code and agy backends")
+        .dependOn(&backend_conformance.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1579,6 +1587,7 @@ const TOOL_ROOTS = [_][]const u8{
     "hostlink_probe",
     "net_ab_bench",
     "bench",
+    "backend_conformance",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.

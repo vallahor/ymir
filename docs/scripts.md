@@ -257,7 +257,7 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 
 | Tool | Runs it | Last change | Verdict |
 |---|---|---|---|
-| backend_conformance | nothing; an opt-in live probe of the Claude Code and agy backends, run by hand | 2026-12-01 | move to Zig |
+| backend_conformance | nothing; an opt-in live probe of the Claude Code and agy backends, run by hand | 2026-12-01 | moved: `tools/backend_conformance.zig` (`zig build backend_conformance`) |
 | bench | the bench decision (docs/lessons/decisions); by hand, with the reference binaries | 2026-11-23 | moved: `tools/bench.zig` (`zig build bench`) |
 | bench_arm | nothing in this repository; the external bench runner, by hand | 2026-11-23 | moved: `tools/bench_arm.zig` |
 | capture_slash_menu | nothing; a checkpoint capture of one fixture, which `ymir --fixture --capture` makes directly | 2026-11-23 | delete as dead |
