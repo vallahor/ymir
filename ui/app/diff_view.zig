@@ -2161,13 +2161,9 @@ fn worker_source_detail(tag: []const u8, shown: []const u8, tip: []const u8, wid
 /// and the base branch's picker.
 fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions) Error!Action {
     const code_font = options.code_font;
-    const list = try ymui.column_begin(ctx, @src(), .{
-        .tag = "diff_list",
-        .width = .grow,
-        .height = .grow,
-        .clip_x = true,
-        .clip_y = true,
-    });
+    const list = try ctx.make_id(@src(), .none);
+    const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(list)
+        .tag("diff_list").flex_col().w(.grow).h(.grow).overflow_hidden());
     // While a load runs the toolbar spins; the source's own empty text shows after it. With
     // no load (no session yet) the panel is the session's: src/gui/app_panel.odin:192,236.
     const empty = options.project_open and view.count == 0 and !options.loading;
@@ -2257,7 +2253,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         }
     }
     try body.draw_hover_plus(ctx, list, g);
-    ymui.column_end(ctx);
+    column.end(ctx);
     if (ctx.box_of(list)) |area| {
         try view.find.bar(ctx, &view.rows, area);
     } else if (view.find.shown) ctx.refresh(@src());
