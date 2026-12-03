@@ -1171,8 +1171,8 @@ pub const Panel = struct {
     }
 
     fn draw_files_tab(panel: *Panel, ctx: *Context) Error!void {
-        const files_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_files_tab").w(.grow).p(.sm).gap(.sm));
+        const files_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_files_tab"));
         defer files_tab.end(ctx);
 
         const n_staged = panel.staged_count();
