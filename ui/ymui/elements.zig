@@ -30,6 +30,7 @@ const scroll = @import("scroll.zig");
 const button_kit = @import("kit/button.zig");
 const tooltip_file = @import("tooltip.zig");
 const view_file = @import("view.zig");
+const layer_file = @import("layer.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
@@ -48,6 +49,7 @@ pub const Sizing = element.Sizing;
 pub const ButtonSize = element.ButtonSize;
 pub const ControlSize = metrics.ControlSize;
 pub const Semantic = command.Semantic;
+pub const Layer = layer_file.Layer;
 
 /// The views and widget value refs that one `mount` can reach.
 pub const VIEWS_MAX = 256;
@@ -281,6 +283,45 @@ pub const Element = enum(u32) {
     /// A pixel border drawn over the content: the padding takes no room for it.
     pub fn overlay_border(e: Element) Element {
         if (node_of(e)) |n| n.flags.overlay_border = true;
+        return e;
+    }
+    /// A box out of the parent's flow, placed in window coordinates by `left` and `top` and
+    /// drawn in the order of its `layer` (gpui's `anchored`).
+    pub fn anchored(e: Element) Element {
+        if (extra_of(e)) |x| x.float.to = .root;
+        return e;
+    }
+    /// The x offset of a floating box from its attach point.
+    pub fn left(e: Element, value: f32) Element {
+        if (extra_of(e)) |x| x.float.x = value;
+        return e;
+    }
+    /// The y offset of a floating box from its attach point.
+    pub fn top(e: Element, value: f32) Element {
+        if (extra_of(e)) |x| x.float.y = value;
+        return e;
+    }
+    /// The layer of a floating box: a higher layer draws later.
+    pub fn layer(e: Element, value: Layer) Element {
+        if (extra_of(e)) |x| x.float.layer = value;
+        return e;
+    }
+    /// A floating box that lets the pointer reach the boxes under it.
+    pub fn pointer_passthrough(e: Element) Element {
+        if (extra_of(e)) |x| x.float.passthrough = true;
+        return e;
+    }
+    /// The left and right insets in layout units, in place of the token padding and the room
+    /// for the border on that axis.
+    pub fn inset_x(e: Element, value: f32) Element {
+        assert(value >= 0);
+        if (extra_of(e)) |x| x.inset_x = value;
+        return e;
+    }
+    /// The top and bottom insets in layout units, as `inset_x`.
+    pub fn inset_y(e: Element, value: f32) Element {
+        assert(value >= 0);
+        if (extra_of(e)) |x| x.inset_y = value;
         return e;
     }
     /// A popup shadow under the element's own box.
@@ -832,6 +873,19 @@ const Extra = struct {
     border_sides: element.Sides = .all,
     /// The states from `Element.hit`.
     pre_states: style_file.States = .{},
+    float: Float = .{},
+    /// The insets from `inset_x` and `inset_y`; null: the token padding.
+    inset_x: ?f32 = null,
+    inset_y: ?f32 = null,
+};
+
+/// Where a floating box attaches (`anchored`), its offset and its layer.
+const Float = struct {
+    to: clay.AttachTo = .none,
+    x: f32 = 0,
+    y: f32 = 0,
+    layer: Layer = .page,
+    passthrough: bool = false,
 };
 
 const DEFAULT_EXTRA: Extra = .{};
@@ -1938,6 +1992,9 @@ fn div_declaration(
             element.box_padding(frame_metrics, node.padding.bottom, side(sides.bottom, border)),
         };
     }
+    if (extra.inset_x) |inset| padding[0..2].* = @splat(@intFromFloat(inset));
+    if (extra.inset_y) |inset| padding[2..4].* = @splat(@intFromFloat(inset));
+    const float = extra.float;
     const sides = extra.border_sides;
     const border_width = frame_metrics.border(look.border);
     var radius = frame_metrics.radius(look.radius);
@@ -1982,6 +2039,12 @@ fn div_declaration(
             .top_right = radius,
             .bottom_left = radius,
             .bottom_right = radius,
+        },
+        .floating = if (float.to == .none) .{} else .{
+            .attach_to = float.to,
+            .offset = .{ .x = float.x, .y = float.y },
+            .z_index = float.layer.z(),
+            .pointer_capture_mode = if (float.passthrough) .passthrough else .capture,
         },
         .clip = .{ .horizontal = node.flags.clip_x, .vertical = node.flags.clip_y },
         .border = .{
