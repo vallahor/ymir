@@ -502,6 +502,8 @@ fn dismiss_owner(s: *Screen) !void {
     try s.app.set_current("root");
 }
 
+// reference: src/gui/app_workers.odin:756
+//   (dismiss_workers: drops this owner's rows and tabs; its runs go on)
 test "dismiss workers: the menu hides only this owner's rows and tabs, not its runs" {
     var s = try Screen.init();
     defer s.deinit();
@@ -556,6 +558,8 @@ test "dismiss workers: the menu hides only this owner's rows and tabs, not its r
     try T.expect(!s.shown("session_dismiss_workers"));
 }
 
+// reference: src/gui/app_workers.odin:756
+//   (dismiss_workers on a background owner: the current session's view stays)
 test "dismiss workers: a background owner loses its parked tabs without changing Main" {
     var s = try Screen.init();
     defer s.deinit();
