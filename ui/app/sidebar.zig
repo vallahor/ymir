@@ -2760,19 +2760,16 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
 /// Worker nesting arrow (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
 /// The arrow's id: its caller places its ink on the title's capitals or on the row's middle.
 fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!ymui.Id {
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = sizes.worker_arrow },
-        .height = .{ .fixed = sizes.worker_arrow },
-        .align_x = .center,
-        .align_y = .center,
-    });
+    const side: ymui.element.Sizing = .{ .fixed = sizes.worker_arrow };
+    const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(side).h(side)
+        .justify_center().items_center());
     const arrow = try ymui.label(ctx, @src(), Icon.corner_down_right.glyph(), .{
         .icon = .corner_down_right,
         .icon_size = .small,
         .color = .faint,
         .wrap = .none,
     });
-    ymui.box_end(ctx);
+    box.end(ctx);
     return arrow;
 }
 
