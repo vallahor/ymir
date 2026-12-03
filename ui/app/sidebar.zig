@@ -2827,9 +2827,8 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     }
 }
 
-/// Worker nesting arrow aligned to first-line text ink center
-/// (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
-/// The arrow's id: its caller centers its ink on the capital ink of the row's title.
+/// Worker nesting arrow (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
+/// The arrow's id: its caller places its ink on the title's capitals or on the row's middle.
 fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!ymui.Id {
     _ = try ymui.box_begin(ctx, @src(), .{
         .width = .{ .fixed = sizes.worker_arrow },
@@ -2924,9 +2923,12 @@ fn draw_child(
     const indent_depth = @min(child.depth, WORKER_INDENT_DEPTH_MAX);
     const depth_indent = @as(f32, @floatFromInt(indent_depth)) * sizes.worker_indent;
     try space(ctx, @src(), sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0);
+    // User layout (issue #8979): the arrow takes the middle of the whole two-line row, and the
+    // name, the time and the state line sit in a column right of it.
+    const arrow = try worker_arrow_icon(ctx, sizes);
+    ctx.center_icon_ink(arrow, id);
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
-    const arrow = try worker_arrow_icon(ctx, sizes);
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
     // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
     var extra_indent: f32 = 0;
@@ -2967,13 +2969,11 @@ fn draw_child(
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     try space(ctx, @src(), sizes.worker_title_left);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    const title_id = try ymui.label(ctx, @src(), shown_title, .{
+    _ = try ymui.label(ctx, @src(), shown_title, .{
         .role = .small,
         .color = if (selected or hit.hovered) .strong else .muted,
         .wrap = .none,
     });
-    // The arrow's ink takes the middle of the title's capitals (src/gui/app_sidebar.odin:599-612).
-    ctx.align_icon_to_capital(arrow, title_id);
     ymui.box_end(ctx);
     if (took.len > 0) {
         _ = try ymui.label(ctx, @src(), took, .{ .role = .small, .color = .faint, .wrap = .none });
@@ -2999,14 +2999,14 @@ fn draw_child(
         .ready = app.side.background.meta[i].diff_ready,
     };
     const progress_text = if (current) app.workers.meta[i].plan_summary.get() else "";
-    const col_width = @max(0, row_width - inset - row_left - sizes.row_right);
+    const col_width = @max(0, row_width - inset - row_left - sizes.worker_arrow - sizes.row_right);
     try sidebar_detail.draw(
         ctx,
         snap,
         counts,
         progress_text,
         col,
-        sizes.worker_arrow + extra_indent + sizes.worker_title_left,
+        extra_indent + sizes.worker_title_left,
         app.spacing.pixels(&ctx.metrics, .run),
         col_width,
     );
