@@ -8,6 +8,8 @@ const std = @import("std");
 const ymui = @import("ymui");
 
 const Allocator = std.mem.Allocator;
+const elements = ymui.elements;
+const div = elements.div;
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
 const TextRole = ymui.metrics.TextRole;
@@ -71,13 +73,11 @@ pub fn empty_label(state: EmptyState) []const u8 {
 /// First-run prompt shown under the empty timeline when no model provider is configured.
 /// Returns true when the user clicks "Set up a provider" (to open Settings -> Providers).
 pub fn draw_first_run(ctx: *Context) Error!bool {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "first_run",
-        .width = .grow,
-        .align_x = .center,
-        .gap = .md,
-    });
-    defer ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var column = try tree.begin(ctx, div().at(@src()).tag("first_run").flex_col().w(.grow)
+        .items_center().gap(.md));
+    defer column.end(ctx);
     _ = try ymui.label(
         ctx,
         @src(),
