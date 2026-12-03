@@ -2728,12 +2728,7 @@ const ThinkingBand = struct {
         });
         defer ymui.column_end(ctx);
         try picker_space(ctx, 2 * scale);
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .{ .fixed = @max(1, scale) },
-            .fill = .border,
-        });
-        ymui.box_end(ctx);
+        try ymui.components.Rule.put_h(ctx, @src(), @max(1, scale));
         try picker_space(ctx, 6 * scale - @max(1, scale));
         _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .padding_left = .row_gap });
         defer ymui.row_end(ctx);
