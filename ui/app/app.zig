@@ -488,6 +488,8 @@ pub const App = struct {
     git: git_panel.Panel,
     /// Per-session preserved surface, DiffView keep, and Git panel keep.
     session_panel_keeps: std.ArrayList(SessionPanelKeep) = .empty,
+    /// The kept diff choices of the view just put on screen, for its next diff load.
+    diff_put: ?DiffPut = null,
     /// Pending VCS RPC action emitted by `git` for the host/client layer to execute.
     pending_git_action: ?git_panel.Action = null,
     diff_pending: bool = false,
@@ -537,11 +539,17 @@ pub const App = struct {
     worker_bar_bottom: bool = false,
 
     pub const SESSION_PANEL_KEEPS_MAX = 64;
+    /// The panel choices of a session's own view, or of a worker view by its id.
     const SessionPanelKeep = struct {
         session: session_views.Id,
         surface: diff_view.Surface = .diff,
         diff: diff_view.PanelKeep = .{},
         git: git_panel.Keep = .{},
+    };
+
+    const DiffPut = struct {
+        view: session_views.Id,
+        keep: diff_view.PanelKeep,
     };
 
     pub fn init(gpa: Allocator) App {
@@ -685,7 +693,9 @@ pub const App = struct {
         }
         app.workers.cleanup_at[index] = null;
         app.workers.cleanup_plan[index] = false;
+        const left = app.diff_view_id();
         app.workers.open(index);
+        app.switch_diff_view(left);
         if (app.panel_keep.load(target_id)) |choice| {
             if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
         }
@@ -1011,10 +1021,12 @@ pub const App = struct {
 
     pub fn activate_worker_tab(app: *App, index: ?u32) void {
         if (index) |tab| if (tab >= app.worker_tab_count()) return;
+        const left = app.diff_view_id();
         if (app.workers.active != index) {
             app.save_active_worker_cache();
         }
         app.workers.active = app.workers.leave(index);
+        app.switch_diff_view(left);
         if (app.workers.active) |tab| {
             const widx = app.workers.index_at(tab);
             const id = app.workers.session_id(widx);
@@ -1983,22 +1995,77 @@ pub const App = struct {
         return null;
     }
 
+    /// The keep of view `id`, made when it has none. The oldest goes at the limit. Null: the
+    /// id does not fit, or no memory for a new keep (the view's choices are then not kept).
+    fn panel_keep_entry(app: *App, id: []const u8) ?*SessionPanelKeep {
+        if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return null;
+        if (app.find_session_panel_keep(id)) |idx| return &app.session_panel_keeps.items[idx];
+        if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
+            app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1) catch return null;
+        } else {
+            _ = app.session_panel_keeps.orderedRemove(0);
+        }
+        app.session_panel_keeps.appendAssumeCapacity(.{ .session = .of(id) });
+        return &app.session_panel_keeps.items[app.session_panel_keeps.items.len - 1];
+    }
+
     fn save_session_panel_keep(app: *App, id: []const u8) void {
-        if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return;
-        const entry: *SessionPanelKeep = if (app.find_session_panel_keep(id)) |idx|
-            &app.session_panel_keeps.items[idx]
-        else if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) blk: {
-            app.session_panel_keeps.appendAssumeCapacity(.{ .session = .of(id) });
-            break :blk &app.session_panel_keeps.items[app.session_panel_keeps.items.len - 1];
-        } else blk: {
-            var evicted = app.session_panel_keeps.orderedRemove(0);
-            evicted = .{ .session = .of(id) };
-            app.session_panel_keeps.appendAssumeCapacity(evicted);
-            break :blk &app.session_panel_keeps.items[app.session_panel_keeps.items.len - 1];
-        };
+        const entry = app.panel_keep_entry(id) orelse return;
         entry.surface = app.diff.surface;
         app.diff.save_keep(&entry.diff, 0, 0);
         app.git.save_keep(&entry.git);
+    }
+
+    /// The view the diff panel belongs to: the active worker tab's, else the session's.
+    fn diff_view_id(app: *const App) ?session_views.Id {
+        if (app.active_worker_tab()) |tab| return .of(app.worker_tab_id(tab));
+        const id = app.current() orelse return null;
+        return .of(id);
+    }
+
+    /// The view on screen changed from `left` (a worker tab or the session). Its diff choices
+    /// are kept and the new view's come back. The recorded source is the view's own changes,
+    /// so it loads again; a Git source stays as it is, with no new layout
+    /// (src/gui/app_diff.odin:180-189, src/gui/app_workers.odin:469-472, 835-847).
+    fn switch_diff_view(app: *App, left: ?session_views.Id) void {
+        const shown = app.diff_view_id() orelse return;
+        if (left) |old| {
+            if (std.mem.eql(u8, old.text(), shown.text())) return;
+            if (app.panel_keep_entry(old.text())) |entry| app.diff.save_keep(&entry.diff, 0, 0);
+        }
+        app.diff_put = null;
+        const keep: diff_view.PanelKeep = if (app.find_session_panel_keep(shown.text())) |i|
+            app.session_panel_keeps.items[i].diff
+        else
+            .{};
+        const pick = if (keep.seen) keep.pick else app.diff.pick;
+        if (!app.diff.no_git and !app.diff.pick.recorded() and !pick.recorded()) return;
+        if (keep.seen) {
+            app.diff.pick = pick;
+            app.diff.turn = keep.turn;
+            app.diff_put = .{ .view = shown, .keep = keep };
+        } else if (pick.recorded()) {
+            // diff_reset: a view never shown lists all its changes, with no choices.
+            app.diff.pick = .all;
+            app.diff.turn = 0;
+        }
+        app.diff_pending = true;
+    }
+
+    /// After a diff load: the kept choices of the view on screen go on its files. A worker
+    /// whose timeline is not read yet waits (the diff then lists the session's edits).
+    pub fn put_diff_keep(app: *App) void {
+        const kept = app.diff_put orelse return;
+        const shown = app.diff_view_id() orelse return;
+        if (!std.mem.eql(u8, kept.view.text(), shown.text())) {
+            app.diff_put = null;
+            return;
+        }
+        if (app.active_worker_tab()) |tab| {
+            if (app.diff.pick.recorded() and !app.worker_shown(tab)) return;
+        }
+        app.diff.put_keep(&kept.keep);
+        app.diff_put = null;
     }
 
     fn load_session_panel_keep(app: *App, id: []const u8) void {
@@ -2077,6 +2144,7 @@ pub const App = struct {
         app.images.close_all(app.gpa);
         app.diff.clear();
         app.diff_pending = false;
+        app.diff_put = null;
         app.turn_reveal_len = 0;
         app.session_path_len = 0;
         app.session_path_checked = false;
