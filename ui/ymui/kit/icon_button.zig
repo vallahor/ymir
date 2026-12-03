@@ -16,6 +16,7 @@ const elements = @import("../elements.zig");
 const id_file = @import("../id.zig");
 const metrics = @import("../metrics.zig");
 const progress = @import("../progress.zig");
+const Spinner = @import("spinner.zig");
 const tooltip_file = @import("../tooltip.zig");
 const Button = @import("button.zig");
 
@@ -259,8 +260,11 @@ pub fn draw(
     try tooltip_file.Tooltip.new(id).text(options.tooltip_text).with(tip).show(ctx);
     const control = options.shape == .control;
     const spinning = options.loading or options.spin;
-    const face: ?progress.SpinFace = if (spinning) progress.spin_face(ctx, @src()) else null;
     const draw_icon = if (options.loading) command.Icon.loader_circle else icon;
+    const face: ?Spinner.Face = if (spinning)
+        Spinner.face(ctx, @src(), draw_icon, Spinner.PERIOD_MS, false)
+    else
+        null;
     const icon_size: command.IconSize = options.icon_size orelse if (control)
         progress.icon_size_of(options.size)
     else if (row_shape or draw_icon == .close) .small else .medium;

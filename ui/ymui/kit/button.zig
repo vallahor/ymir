@@ -13,6 +13,7 @@ const elements = @import("../elements.zig");
 const id_file = @import("../id.zig");
 const metrics = @import("../metrics.zig");
 const progress = @import("../progress.zig");
+const Spinner = @import("spinner.zig");
 const style_file = @import("../style.zig");
 const tooltip_file = @import("../tooltip.zig");
 
@@ -210,9 +211,12 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         .overlay_border = true,
     });
     const icon_size: command.IconSize = if (is_wide) .medium else progress.icon_size_of(size);
-    const face: ?progress.SpinFace = if (options.loading) progress.spin_face(ctx, src) else null;
     const leading: command.Icon = if (options.loading) .loader_circle else options.icon;
     if (leading != .none) {
+        const face: ?Spinner.Face = if (options.loading)
+            Spinner.face(ctx, src, leading, Spinner.PERIOD_MS, false)
+        else
+            null;
         _ = try element.label(ctx, src, if (face) |f| f.glyph else leading.glyph(), .{
             .key = .{ .text = "leading" },
             .color = resolved.text(),

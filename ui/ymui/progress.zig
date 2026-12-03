@@ -1,7 +1,7 @@
-//! The status of work in progress: a spinner (the loader circle that turns) and a progress bar
-//! (a part done, or an indeterminate band that moves). Neither takes events or a tab stop.
-//! A shown spinner or indeterminate bar asks for its next animation step (`anim_step`); with
-//! reduce motion both stay still and ask for nothing.
+//! The status of work in progress: a progress bar (a part done, or an indeterminate band that
+//! moves) and a progress ring. Neither takes events or a tab stop. A shown indeterminate bar
+//! asks for its next animation step (`anim_step`); with reduce motion it stays still. The
+//! spinner is `kit/spinner.zig`.
 
 const std = @import("std");
 const metrics = @import("metrics.zig");
@@ -21,37 +21,10 @@ const ColorToken = command.ColorToken;
 const Tone = badge_file.Tone;
 const SourceLocation = std.lang.SourceLocation;
 
-/// One turn of the spinner.
-pub const spin_period_ms: u32 = 1000;
 /// The width of the indeterminate band, as a part of the track.
 pub const band_part: f32 = 0.3;
 /// The band goes from the start of the track to its end and back in this time.
 pub const band_period_ms: u32 = 1600;
-
-/// The loader circle in a quarter turns, clockwise: a terminal shows the turn with these.
-pub const spin_glyphs = [_][]const u8{ "◐", "◓", "◑", "◒" };
-
-/// The loader circle at one spin angle: the cell glyph, and the turn of the pixel icon.
-pub const SpinFace = struct {
-    glyph: []const u8,
-    /// Clockwise, in radians.
-    rotation: f32,
-
-    pub const still: SpinFace = .{ .glyph = spin_glyphs[0], .rotation = 0 };
-};
-
-/// The loader circle at the spin angle now. While shown it asks for the next step; with
-/// reduce motion it is still.
-pub fn spin_face(ctx: *Context, src: SourceLocation) SpinFace {
-    return spin_face_at(ctx, src, spin_period_ms);
-}
-
-fn spin_face_at(ctx: *Context, src: SourceLocation, period_ms: u32) SpinFace {
-    const angle = animation.spin_angle(ctx, src, period_ms);
-    std.debug.assert(angle >= 0);
-    const quarter: u32 = @intFromFloat(@floor(angle / (std.math.pi / 2.0)));
-    return .{ .glyph = spin_glyphs[@min(quarter, spin_glyphs.len - 1)], .rotation = angle };
-}
 
 /// The icon face of a control size: small up to the default size.
 pub fn icon_size_of(size: metrics.ControlSize) command.IconSize {
@@ -60,52 +33,6 @@ pub fn icon_size_of(size: metrics.ControlSize) command.IconSize {
         .medium => .medium,
         .large => .normal,
     };
-}
-
-pub const SpinnerOptions = struct {
-    key: Key = .none,
-    tag: []const u8 = "",
-    size: metrics.ControlSize = .default,
-    accessible_label: []const u8 = "Loading",
-    color: ColorToken = .muted,
-    /// A custom icon rotates in pixels and stays still in cells.
-    icon: command.Icon = .loader_circle,
-    period_ms: u32 = spin_period_ms,
-    /// A still, faint icon.
-    disabled: bool = false,
-};
-
-/// The loader circle that turns: a square of the control height in pixels, one cell in cells.
-pub fn spinner(ctx: *Context, src: SourceLocation, options: SpinnerOptions) Error!void {
-    std.debug.assert(options.accessible_label.len > 0);
-    std.debug.assert(options.icon != .none);
-    std.debug.assert(options.period_ms > 0);
-    const id = try ctx.make_id(src, options.key);
-    const side: element.Sizing = switch (ctx.metrics.unit) {
-        .cell => .fit,
-        .pixel => .{ .fixed = ctx.metrics.control_height(options.size) },
-    };
-    try element.box_open(ctx, id, .{
-        .tag = options.tag,
-        .semantic = .progress,
-        .accessible_label = options.accessible_label,
-        .width = side,
-        .height = side,
-        .align_x = .center,
-        .align_y = .center,
-    });
-    const show_motion = !options.disabled and (ctx.metrics.unit == .pixel or
-        options.icon == .loader_circle);
-    const face: SpinFace = if (show_motion) spin_face_at(ctx, src, options.period_ms) else .still;
-    const glyph = if (options.icon == .loader_circle) face.glyph else options.icon.glyph();
-    _ = try element.label(ctx, src, glyph, .{
-        .color = if (options.disabled) .faint else options.color,
-        .icon = options.icon,
-        .rotation = face.rotation,
-        .icon_size = icon_size_of(options.size),
-        .wrap = .none,
-    });
-    ctx.close();
 }
 
 pub const ProgressOptions = struct {
