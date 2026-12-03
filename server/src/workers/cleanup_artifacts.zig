@@ -274,7 +274,7 @@ fn same_copy(io: Io, scan: *Scan, file: []const u8, rel: []const u8, size: u64) 
 
 /// `dot_git` (in `dir`) is a `.git` folder or the `.git` file of a linked worktree. A link
 /// does not count: git would follow it to another repository.
-fn has_git(io: Io, dir: Io.Dir, dot_git: []const u8) Error!bool {
+pub fn has_git(io: Io, dir: Io.Dir, dot_git: []const u8) Error!bool {
     const options: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
     const stat = dir.statFile(io, dot_git, options) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
