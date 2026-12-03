@@ -159,7 +159,7 @@ usage_gpt_error: needs host state: usage
 view_keep: right pane: no Git panel: does not draw "<Plus>" (line 13)
 vis2_agent_signal: does not draw "The agent was stopped by SIGKILL" (line 4)
 vis2_worker_result: needs host state: workers
-vis3_turn: the Show Work toggle: does not draw "Show Work" (line 53)
+vis3_turn: the opened "5 tools" group does not draw "+1" (line 59)
 vis_delegate_wait: the tool-group row (N tools): does not draw "2 tools" (line 19)
 vis_working_holds: does not draw "error: 529 overloaded_error" (line 14)
 wave1_files_btns: right pane: no Files view: does not draw "=README.md" (line 6)

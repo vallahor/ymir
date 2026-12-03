@@ -1355,6 +1355,7 @@ pub const View = struct {
             view.starts_valid < count or changes == null;
         if (folds_dirty) {
             turn_fold.compute(timeline, busy, true, &view.turn_folds_open, view.folds.items);
+            turn_fold.clear_tool_turns(timeline, view.folds.items);
             if (busy_changed or count != old_count) view.starts_valid = 0;
         }
         if (changes) |found| {
@@ -2205,14 +2206,16 @@ pub const View = struct {
             entry.failed = 0;
             entry.failed_only = false;
             while (i < count) : (i += 1) {
-                if (i < view.folds.items.len and
-                    (view.folds.items[i].hidden or view.folds.items[i].head)) break;
                 const member = &view.rows.items[i];
+                // A blank reply is routine: it joins the group even when the fold drops it
+                // (reference: src/gui/app_compact_live.odin:44, compact_routine).
                 if (member.empty_message) {
                     member.group = .of(first);
                     starts[i + 1] = starts[i];
                     continue;
                 }
+                if (i < view.folds.items.len and
+                    (view.folds.items[i].hidden or view.folds.items[i].head)) break;
                 const row = timeline.row(i);
                 // A call is in the group of the row that runs it, and only there.
                 if (parent_row(row)) |parent| {
