@@ -114,8 +114,8 @@ pub fn role_color(role: model.Role) ColorToken {
         .worker => .success,
         .scout => .warning,
         .researcher => .focus,
-        .reviewer => .diff_remove,
-        .planner => .diff_add,
+        .reviewer => .danger,
+        .planner => .success,
         .oracle => .danger,
     };
 }
