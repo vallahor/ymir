@@ -350,6 +350,14 @@ pub fn build(b: *std.Build) void {
     net_ab_bench.has_side_effects = true;
     b.step("net_ab_bench", "A/B bench of BIN with and without net (BIN FAKE_PROVIDER OUT_DIR)")
         .dependOn(&net_ab_bench.step);
+    // `zig build bench -- ZIG ODIN FAKE FIXTURE_GEN [pairs [ZIG_GUI ODIN_GUI ZIG_TUI]]`: the
+    // release speed bench of two servers in pairs, one JSON record per run (macOS).
+    const bench = b.addRunArtifact(tool_exe(b, "bench"));
+    bench.setCwd(b.path("."));
+    bench.addPassthruArgs();
+    bench.has_side_effects = true;
+    b.step("bench", "Speed bench of two servers (ZIG ODIN FAKE FIXTURE_GEN [pairs [UI...]])")
+        .dependOn(&bench.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1570,6 +1578,7 @@ const TOOL_ROOTS = [_][]const u8{
     "codemode_bench",
     "hostlink_probe",
     "net_ab_bench",
+    "bench",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
@@ -1578,6 +1587,7 @@ const SAFE_ROOT_TOOLS = [_][]const u8{
     "gui_idle",
     "hostlink_probe",
     "net_ab_bench",
+    "bench",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1600,6 +1610,24 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .link_libc = true,
             .imports = &.{.{ .name = "state_paths", .module = state_paths }},
         }));
+    }
+    // The bench drives the TUI on a pseudo terminal.
+    if (std.mem.eql(u8, name, "bench")) {
+        const pty = b.createModule(.{
+            .root_source_file = b.path("shared/pty.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        if (b.graph.host.result.os.tag != .windows) {
+            const ghostty = b.dependency("ghostty", .{
+                .target = b.graph.host,
+                .optimize = .Debug,
+                .simd = false,
+            });
+            pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+        }
+        module.addImport("pty", pty);
     }
     // The idle check resizes the app window through the macOS AX API.
     if (std.mem.eql(u8, name, "gui_idle") and b.graph.host.result.os.tag == .macos) {
