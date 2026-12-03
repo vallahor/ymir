@@ -59,7 +59,7 @@ text 95,17 1x1 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
 scissor_start 97,17 1x1
 rectangle 97,17 1x1 color=text radius=pill tag=stop
-text 97,17 1x1 role=ui color=danger "■" icon=square
+text 97,17 1x1 role=ui color=surface "■" icon=square
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 border 29,15 70x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
