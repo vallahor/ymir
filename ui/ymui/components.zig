@@ -21,7 +21,6 @@ const popover_file = @import("popover.zig");
 const progress = @import("progress.zig");
 const style_file = @import("style.zig");
 const styled_label = @import("styled_label.zig");
-const tabs_file = @import("tabs.zig");
 const text_input = @import("text_input.zig");
 const tooltip_file = @import("tooltip.zig");
 
@@ -76,15 +75,6 @@ const MenuSlot = struct {
     trigger: Element,
     items: []const menu_file.Item,
     options: menu_file.MenuOptions,
-};
-const TabsSlot = struct {
-    selected_ref: ViewIndex,
-    items: []const []const u8,
-    options: Tabs.Options,
-};
-const TabPanelSlot = struct {
-    selected: u32,
-    index: u32,
 };
 
 pub fn variant_of(style_id: style_file.StyleId) buttons.Variant {
@@ -317,6 +307,7 @@ pub const SettingsPage = @import("kit/settings_page.zig");
 pub const EmptyState = @import("kit/empty_state.zig");
 pub const Card = @import("kit/card.zig");
 pub const Collapsible = @import("kit/collapsible.zig");
+pub const Tabs = @import("kit/tabs.zig");
 
 pub const Input = @import("input.zig");
 
@@ -752,86 +743,5 @@ fn lower_menu(ctx: *Context, window: *Window, id: Id, node: Element) Error!void 
     }
     if (res.closed != null and meta.close != .none) {
         try window.queue(meta.close, .{ .closed = null });
-    }
-}
-
-/// Tab strip and tab panel wrapping `ui/ymui/tabs.zig`.
-pub const Tabs = struct {
-    pub const Options = struct {
-        variant: tabs_file.Variant = .underline,
-        width: element.Sizing = .grow,
-        size: metrics.ControlSize = .medium,
-        disabled: bool = false,
-        tab_index: u16 = 0,
-        accessible_label: []const u8 = "",
-        disabled_items: ?[]const bool = null,
-        closable_items: ?[]const bool = null,
-    };
-
-    pub fn new(
-        name: []const u8,
-        selected: *u32,
-        items: []const []const u8,
-        options: Options,
-    ) Element {
-        const window = elements.active_window();
-        const sel_ref = window.add_ref(selected) orelse return .none;
-        const index = window.alloc_slot(TabsSlot, .{
-            .selected_ref = sel_ref,
-            .items = items,
-            .options = options,
-        }) orelse return .none;
-        return elements.widget(.{ .lower = lower_tabs, .data = index }).id(name);
-    }
-
-    /// Lowers its children only when `index == selected`.
-    pub fn panel(name: []const u8, selected: u32, index: u32) Element {
-        const window = elements.active_window();
-        const slot_idx = window.alloc_slot(TabPanelSlot, .{
-            .selected = selected,
-            .index = index,
-        }) orelse return .none;
-        return elements.widget(.{ .lower = lower_tab_panel, .data = slot_idx }).id(name);
-    }
-};
-
-fn lower_tabs(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    const data = window.get_slot(TabsSlot, window.widget_of(node).data);
-    const selected = window.ref_of(u32, data.selected_ref);
-    const o = data.options;
-    const res = try tabs_file.tabs(ctx, @src(), selected, data.items, .{
-        .key = .{ .number = @backingInt(id) },
-        .tag = meta.tag,
-        .disabled = o.disabled or meta.disabled,
-        .tab_index = if (meta.tab_index != 0) meta.tab_index else o.tab_index,
-        .accessible_label = if (meta.label.len > 0) meta.label else o.accessible_label,
-        .variant = o.variant,
-        .width = if (meta.width != .fit) meta.width else o.width,
-        .size = if (meta.control_size_set) meta.control_size else o.size,
-        .disabled_items = o.disabled_items,
-        .closable_items = o.closable_items,
-    });
-    if (res.changed and meta.change != .none) {
-        try window.queue(meta.change, .{ .picked = selected.* });
-    }
-    if (res.closed) |closed_idx| {
-        if (meta.close != .none) try window.queue(meta.close, .{ .closed = closed_idx });
-    }
-}
-
-fn lower_tab_panel(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    const data = window.get_slot(TabPanelSlot, window.widget_of(node).data);
-    if (!try tabs_file.tab_panel_begin(ctx, @src(), data.selected, data.index, .{
-        .key = .{ .number = @backingInt(id) },
-        .tag = meta.tag,
-        .direction = .column,
-        .width = if (meta.width != .fit) meta.width else .grow,
-    })) return;
-    defer tabs_file.tab_panel_end(ctx);
-    var child_el = window.first_child(node);
-    while (child_el != .none) : (child_el = window.next_of(child_el)) {
-        _ = try window.lower(child_el);
     }
 }
