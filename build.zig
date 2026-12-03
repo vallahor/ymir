@@ -324,6 +324,65 @@ pub fn build(b: *std.Build) void {
     net_measure.has_side_effects = true;
     b.step("net_measure", "Measure the deterministic turns of session dbs (paths after --)")
         .dependOn(&net_measure.step);
+    // `zig build codemode_bench -Doptimize=ReleaseFast -- BASE_BIN [REPS]`: the codemode chunks
+    // on this build's server and on the BASE_BIN evaluator, timed per process.
+    const codemode_bench = b.addRunArtifact(tool_exe(b, "codemode_bench"));
+    codemode_bench.setCwd(b.path("."));
+    codemode_bench.addArtifactArg(exe);
+    codemode_bench.addPassthruArgs();
+    codemode_bench.has_side_effects = true;
+    b.step("codemode_bench", "Time the codemode chunks against BASE_BIN (BASE_BIN [REPS] after --)")
+        .dependOn(&codemode_bench.step);
+    // `zig build hostlink_probe -- BIN [CASE...]`: real turns of BIN's native agent through its
+    // session host, with a fake provider and a private root under /tmp.
+    const hostlink_probe = b.addRunArtifact(tool_exe(b, "hostlink_probe"));
+    hostlink_probe.setCwd(b.path("."));
+    hostlink_probe.addPassthruArgs();
+    hostlink_probe.has_side_effects = true;
+    b.step("hostlink_probe", "Drive BIN's session host with a fake provider (BIN [CASE...])")
+        .dependOn(&hostlink_probe.step);
+
+    // `zig build net_ab_bench -- BIN FAKE_PROVIDER OUT_DIR [SCENARIO...]`: the same tasks with
+    // and without the net helper on BIN, with token, turn and guard deltas.
+    const net_ab_bench = b.addRunArtifact(tool_exe(b, "net_ab_bench"));
+    net_ab_bench.setCwd(b.path("."));
+    net_ab_bench.addPassthruArgs();
+    net_ab_bench.has_side_effects = true;
+    b.step("net_ab_bench", "A/B bench of BIN with and without net (BIN FAKE_PROVIDER OUT_DIR)")
+        .dependOn(&net_ab_bench.step);
+    // `zig build bench -- ZIG ODIN FAKE FIXTURE_GEN [pairs [ZIG_GUI ODIN_GUI ZIG_TUI]]`: the
+    // release speed bench of two servers in pairs, one JSON record per run (macOS).
+    const bench = b.addRunArtifact(tool_exe(b, "bench"));
+    bench.setCwd(b.path("."));
+    bench.addPassthruArgs();
+    bench.has_side_effects = true;
+    b.step("bench", "Speed bench of two servers (ZIG ODIN FAKE FIXTURE_GEN [pairs [UI...]])")
+        .dependOn(&bench.step);
+    // `zig build backend_conformance -- [--claude-only|--agy-only] [--keep-tmp]`: the opt-in
+    // live probe of the installed Claude Code and agy backends (tool surface, overhead, times).
+    const backend_conformance = b.addRunArtifact(tool_exe(b, "backend_conformance"));
+    backend_conformance.setCwd(b.path("."));
+    backend_conformance.addPassthruArgs();
+    backend_conformance.has_side_effects = true;
+    b.step("backend_conformance", "Live probe of the installed Claude Code and agy backends")
+        .dependOn(&backend_conformance.step);
+    // `zig build payload_parity -- REF_BIN ZIG_BIN FAKE_PROVIDER [OUT [CASE...]]`: the request
+    // bytes of two servers on the cases of tools/payload_cases.
+    const payload_parity = b.addRunArtifact(tool_exe(b, "payload_parity"));
+    payload_parity.setCwd(b.path("."));
+    payload_parity.addPassthruArgs();
+    payload_parity.has_side_effects = true;
+    b.step("payload_parity", "Compare the provider requests of two servers on the payload cases")
+        .dependOn(&payload_parity.step);
+    // `zig build replay_trace -- REF_BIN ZIG_BIN FAKE_PROVIDER MESSAGES_JSONL BASE_REPO OUT
+    // [ZIG_BIN_2] [--reps N] [--probe DIR] [--turn-s S]`: one recorded session replayed on both
+    // servers through the Anthropic fake.
+    const replay_trace = b.addRunArtifact(tool_exe(b, "replay_trace"));
+    replay_trace.setCwd(b.path("."));
+    replay_trace.addPassthruArgs();
+    replay_trace.has_side_effects = true;
+    b.step("replay_trace", "Replay a recorded session on two servers and compare each call")
+        .dependOn(&replay_trace.step);
     // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
     const parity_ledger = gate_run(b, "parity_ledger");
     parity_ledger.addPassthruArgs();
@@ -1519,12 +1578,22 @@ const TOOL_ROOTS = [_][]const u8{
     "gui_idle",
     "bench_arm",
     "net_measure",
+    "codemode_bench",
+    "hostlink_probe",
+    "net_ab_bench",
+    "bench",
+    "backend_conformance",
+    "payload_parity",
+    "replay_trace",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
 const SAFE_ROOT_TOOLS = [_][]const u8{
     "p0_driver",
     "gui_idle",
+    "hostlink_probe",
+    "net_ab_bench",
+    "bench",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1548,13 +1617,34 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .imports = &.{.{ .name = "state_paths", .module = state_paths }},
         }));
     }
+    // The bench drives the TUI on a pseudo terminal.
+    if (std.mem.eql(u8, name, "bench")) {
+        const pty = b.createModule(.{
+            .root_source_file = b.path("shared/pty.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        if (b.graph.host.result.os.tag != .windows) {
+            const ghostty = b.dependency("ghostty", .{
+                .target = b.graph.host,
+                .optimize = .Debug,
+                .simd = false,
+            });
+            pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+        }
+        module.addImport("pty", pty);
+    }
     // The idle check resizes the app window through the macOS AX API.
     if (std.mem.eql(u8, name, "gui_idle") and b.graph.host.result.os.tag == .macos) {
         module.linkFramework("ApplicationServices", .{});
         module.linkFramework("CoreFoundation", .{});
     }
-    // The net measure reads stored sessions with the server's SQLite module.
-    if (std.mem.eql(u8, name, "net_measure")) {
+    // The net measure reads stored sessions and the host link probe reads project.db with the
+    // server's SQLite module.
+    if (std.mem.eql(u8, name, "net_measure") or std.mem.eql(u8, name, "hostlink_probe") or
+        std.mem.eql(u8, name, "net_ab_bench"))
+    {
         const sqlite = b.createModule(.{
             .root_source_file = b.path("shared/sqlite.zig"),
             .target = b.graph.host,
@@ -1563,6 +1653,14 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
         });
         link_sqlite(b, &.{sqlite}, b.graph.host);
         module.addImport("sqlite", sqlite);
+    }
+    // The payload parity and the replay trace normalise texts with the server's regex engine.
+    if (std.mem.eql(u8, name, "payload_parity") or std.mem.eql(u8, name, "replay_trace")) {
+        module.addImport("regex", b.createModule(.{
+            .root_source_file = b.path("server/src/regex/call.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }));
     }
     return module;
 }

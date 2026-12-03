@@ -248,6 +248,7 @@ shell either.
 | `tools/gui_idle.zig` | the idle check of the app window in a checked private root: no build and no present for 5 or 60 s, then one input frame after a 1 px resize (macOS; docs/metrics/gui-window) | `zig build gui_idle -Dgui [-- 5\|60 [STDERR_FILE]]` |
 | `tools/bench_arm.zig` | makes the Zig server arm dir of the bench runner: a shared clone of the app checkout, its build and this server built ReleaseFast with the app's build id; `--clean DIR` removes such a dir | `zig build bench_arm -- APP_TREE DIR` |
 | `tools/net_measure.zig` | reads the agent_message table of stored session dbs read-only and counts the assistant turns that only wait, read a status, reread a log, merge after a green result or repeat an earlier statement: what a durable net could run without the model | `zig build net_measure -- SESSION_DB [MORE_DB...]` |
+| `tools/codemode_bench.zig` | runs the chunks of `tools/codemode_bench_chunks.lua` on this build's server (`script`) and on BASE_BIN (`lua`), paired and timed per process, and prints the medians, the speedup and the 95 % bootstrap upper limit of the slowdown; above 5 % is a regression | `zig build codemode_bench -Doptimize=ReleaseFast -- BASE_BIN [REPS]` |
 
 ## Lua tools that move to Zig
 
@@ -256,23 +257,23 @@ or goes away. "Runs it" names what calls the script today; "last change" is `git
 
 | Tool | Runs it | Last change | Verdict |
 |---|---|---|---|
-| backend_conformance | nothing; an opt-in live probe of the Claude Code and agy backends, run by hand | 2026-12-01 | move to Zig |
-| bench | the bench decision (docs/lessons/decisions); by hand, with the reference binaries | 2026-11-23 | move to Zig |
+| backend_conformance | nothing; an opt-in live probe of the Claude Code and agy backends, run by hand | 2026-12-01 | moved: `tools/backend_conformance.zig` (`zig build backend_conformance`) |
+| bench | the bench decision (docs/lessons/decisions); by hand, with the reference binaries | 2026-11-23 | moved: `tools/bench.zig` (`zig build bench`) |
 | bench_arm | nothing in this repository; the external bench runner, by hand | 2026-11-23 | moved: `tools/bench_arm.zig` |
 | capture_slash_menu | nothing; a checkpoint capture of one fixture, which `ymir --fixture --capture` makes directly | 2026-11-23 | delete as dead |
-| codemode_bench | by hand; codemode_parity reads its chunks as data (lane LZ3) | 2026-11-21 | move to Zig; the chunks stay as data |
+| codemode_bench | by hand; codemode_parity reads its chunks as data (lane LZ3) | 2026-11-21 | moved: `tools/codemode_bench.zig`; the chunks stay as data in `tools/codemode_bench_chunks.lua` |
 | gui_idle | docs/metrics/gui-window/README.md | 2026-11-23 | moved: `tools/gui_idle.zig` |
 | gui_pacing_probe | docs/metrics/gui-window/README.md; ui/gui/window_pacing_probe.zig | 2026-11-22 | moved: `tools/gui_pacing_probe.zig` |
 | gui_scroll_probe | docs/metrics/gui-window (README.md, fixture-gates.md); ui/gui/window_scroll_probe.zig | 2026-11-22 | moved: `tools/gui_scroll_probe.zig` |
-| hostlink_probe | docs/metrics/p9.md; docs/parity/ledger_harness.tsv | 2026-11-28 | move to Zig |
-| net_ab_bench, net_ab_bench_test | by hand; the test loads the bench as a module | 2026-12-01 | move to Zig; the test becomes Zig tests |
+| hostlink_probe | docs/metrics/p9.md; docs/parity/ledger_harness.tsv | 2026-11-28 | moved: `tools/hostlink_probe.zig`, with `tools/host_link.zig` |
+| net_ab_bench, net_ab_bench_test | by hand | 2026-12-01 | moved: `tools/net_ab_bench.zig` (`zig build net_ab_bench`); the test rows are Zig tests in it |
 | net_measure, net_measure_test | by hand; net_ab_bench reads its rules | 2026-11-30 | moved: `tools/net_measure.zig`, with a Zig test |
 | p0_driver | docs/metrics/p0.md | 2026-11-23 | moved: `tools/p0_driver.zig` |
 | p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | delete as dead |
-| payload_anthropic_fake | payload_parity and replay_trace start it | 2026-11-27 | move to Zig, with payload_parity |
-| payload_parity | by hand (parity work) | 2026-11-30 | move to Zig |
+| payload_anthropic_fake | payload_parity and replay_trace start it | 2026-11-27 | moved: `tools/payload_anthropic_fake.zig`, run as `payload_parity --anthropic-fake` or `replay_trace --anthropic-fake` |
+| payload_parity | by hand (parity work) | 2026-11-30 | moved: `tools/payload_parity.zig` (`zig build payload_parity`); the self-test rows are Zig tests in it |
 | plugin_check | docs/plugins.md; the doc check (tools/gate/doc_check.zig) runs it on the C example | 2026-11-21 | moved: `tools/plugin_check.zig` |
-| replay_trace | by hand (parity work) | 2026-11-30 | move to Zig |
+| replay_trace | by hand (parity work) | 2026-11-30 | moved: `tools/replay_trace.zig` (`zig build replay_trace`) |
 
 Each, except `tools/release/main.zig`, `tools/gate/reference_tests.zig` and `tools/gate/parity_ledger.zig`, takes the binary under test as its first argument. `zig build conformance -- NAME`
 runs only the corpus files whose name contains NAME.
