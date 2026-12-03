@@ -2369,10 +2369,9 @@ fn file_row(
     try icon_cell(ctx, @src(), .file, file.icon, sizes.row_icon, .muted);
     if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.toolbar_pad));
     const full = view.path(index);
-    const cut = std.mem.findScalarLast(u8, full, '/');
-    const folder = if (cut) |at| full[0 .. at + 1] else "";
-    const name = if (cut) |at| full[at + 1 ..] else full;
-    var row_path: RowPath = .{ .folder = folder, .name = name, .color = switch (file.status) {
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, row_path(full, switch (file.status) {
         .added => .success,
         .deleted => .danger,
         .renamed => .warning,
@@ -2381,8 +2380,7 @@ fn file_row(
             .deleted => .danger,
             .changed => .strong,
         },
-    } };
-    try elements.mount(ctx, RowPath, &row_path, RowPath.render);
+    }));
     if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.sm));
     const copied = view.copied == index;
     const copy_icon: Icon = if (copied) .check else .copy;
@@ -2449,21 +2447,17 @@ fn render_empty(_: *DiffView, _: *elements.Window, _: *Cx) Element {
 }
 
 /// A file row's path: its folder, then its name in the color of its change.
-const RowPath = struct {
-    folder: []const u8,
-    name: []const u8,
-    color: ColorToken,
+fn row_path(full: []const u8, color: ColorToken) Element {
+    const cut = std.mem.findScalarLast(u8, full, '/');
+    const folder = if (cut) |at| path_text(full[0 .. at + 1], .muted) else .none;
+    const name = if (cut) |at| full[at + 1 ..] else full;
+    return div().flex_row().overflow_x_hidden().pr(.label_overhang)
+        .child(folder).child(path_text(name, color));
+}
 
-    fn render(path: *RowPath, _: *elements.Window, _: *elements.Cx(RowPath)) Element {
-        const folder = if (path.folder.len > 0) path_text(path.folder, .muted) else .none;
-        return div().flex_row().overflow_x_hidden().pr(.label_overhang)
-            .child(folder).child(path_text(path.name, path.color));
-    }
-
-    fn path_text(bytes: []const u8, color: ColorToken) Element {
-        return elements.text(bytes).type_style(.body).text_color(color).whitespace_nowrap();
-    }
-};
+fn path_text(bytes: []const u8, color: ColorToken) Element {
+    return elements.text(bytes).type_style(.body).text_color(color).whitespace_nowrap();
+}
 
 fn header_hover(ctx: *Context, height: f32) Error!void {
     const width = 3 * ctx.metrics.line / 20;
