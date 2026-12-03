@@ -773,6 +773,22 @@ fn find_run(h: *Host, id: []const u8) ?Found {
     return null;
 }
 
+/// The run whose id is `id` for a resume: also an ended run that no entry holds.
+fn find_run_for_resume(h: *Host, id: []const u8) ?Found {
+    const count = @min(h.projects.items.len, h.workers.len);
+    for (h.projects.items[0..count], 0..) |entry, i| {
+        const index: u32 = @intCast(i);
+        if (!open_for_run(h, index, entry.root, id)) continue;
+        const scheduler = &h.workers[index].scheduler;
+        const run = scheduler.find_for_resume(id) catch |err| {
+            std.log.warn("workers: run {s} was not looked up: {t}", .{ id, err });
+            continue;
+        };
+        if (run) |run_index| return .{ .project = index, .index = run_index };
+    }
+    return null;
+}
+
 /// The bytes a reply line keeps for its envelope (`jsonrpc`, `id`, `result`) and its end.
 const REPLY_ENVELOPE_BYTES_MAX = 4096;
 /// The passes that cut a too-large list: each drops a quarter of the runs that are left.
@@ -1057,8 +1073,22 @@ pub fn serve_action(
     session: []const u8,
     action: Action,
 ) void {
-    const found = find_run(h, session) orelse
-        return host.reply_error(h, ref, id, .not_found, "no such worker");
+    const lookup = if (action == .@"resume")
+        find_run_for_resume(h, session)
+    else
+        find_run(h, session);
+    const found = lookup orelse {
+        if (action != .@"resume")
+            return host.reply_error(h, ref, id, .not_found, "no such worker");
+        // reference: src/worker_host/scheduler.odin:487
+        var text_buffer: [RUN_ID_MAX + 16]u8 = undefined;
+        const why = std.mem.print(
+            &text_buffer,
+            "no worker \"{f}\"",
+            .{std.zig.fmtString(session[0..@min(session.len, RUN_ID_MAX)])},
+        ) catch "no worker";
+        return host.reply_error(h, ref, id, .not_found, why);
+    };
     const project = &h.workers[found.project];
     const why = act(project, h.arena.allocator(), found.index, action) catch |err| switch (err) {
         error.CleanupBusy => return host.reply_error(h, ref, id, .conflict, Scheduler.CLEANUP_BUSY),
@@ -1084,11 +1114,21 @@ fn act(
     switch (action) {
         .cancel => try cancel_run(scheduler, arena, index),
         .pause => try scheduler.send(.{ .pause = .{ .run = index } }),
-        .@"resume" => {
-            const held_start = run.state == .queued and run.wait_kind == .limit;
-            if (run.state != .sleeping and !held_start)
-                return "the worker is not paused, held or asleep";
-            try scheduler.send(.{ .@"resume" = .{ .run = index, .text = RESUME_TEXT } });
+        // A person resumes any run (reference: src/worker_host/scheduler.odin:488, :528): an
+        // ended one goes on with no text, which the actor makes its retry text; a live one
+        // that is not paused or held does not change.
+        .@"resume" => switch (run.state) {
+            .done, .failed, .cancelled, .died => try scheduler.send(.{ .@"resume" = .{
+                .run = index,
+                .text = "",
+            } }),
+            .sleeping => try scheduler.send(.{ .@"resume" = .{
+                .run = index,
+                .text = RESUME_TEXT,
+            } }),
+            .queued => if (run.wait_kind == .limit)
+                try scheduler.send(.{ .@"resume" = .{ .run = index, .text = RESUME_TEXT } }),
+            .running => {},
         },
         // It ends first; then a tree it made is removed, its branch too.
         .discard => {

@@ -3759,14 +3759,44 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     );
     const after = try send_request(&client, &buffer, 116, "workers/list", "{\"session\":\"s_1\"}");
     try testing.expect(std.mem.find(u8, after, "\"model\":\"fake/after\"") != null);
-    // An ended worker does not resume; a second cancel changes nothing; an unknown one is not
-    // found.
-    const refused = try send_request(&client, &buffer, 103, "workers/resume", params);
-    try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
+    // A person resumes an ended worker: it runs again. A cancel ends it again; a second cancel
+    // changes nothing; an unknown one is not found.
+    // reference: src/worker_host/scheduler.odin:488 (a user resume needs no command right),
+    // :528 and src/worker_host/actor.odin:298 (a resume queues an ended run again).
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(
+        &client,
+        &buffer,
+        &reply_buffer,
+        103,
+        "workers/resume",
+        params,
+        "running",
+    )));
+    _ = try list_until(&client, &buffer, &id, "running");
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(
+        &client,
+        &buffer,
+        &reply_buffer,
+        117,
+        "workers/cancel",
+        params,
+        "cancelled",
+    )));
+    _ = try list_until(&client, &buffer, &id, "cancelled");
     try testing.expectEqualStrings(
         "{}",
         try result_of(try send_request(&client, &buffer, 104, "workers/cancel", params)),
     );
+    // reference: src/worker_host/scheduler.odin:487 (`no worker %q`)
+    const no_resume = try send_request(
+        &client,
+        &buffer,
+        118,
+        "workers/resume",
+        "{\"session\":\"yw_none\"}",
+    );
+    try testing.expect(std.mem.find(u8, no_resume, no_worker) != null);
+    try testing.expect(std.mem.find(u8, no_resume, "\"kind\":\"not_found\"") != null);
     const unknown = try send_request(
         &client,
         &buffer,

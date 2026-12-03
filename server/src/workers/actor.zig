@@ -511,6 +511,9 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             switch (run.state) {
                 .done, .sleeping, .failed, .cancelled, .died => {
                     if (run.cleanup == .deleted) return;
+                    // A finished run resumes only with something to do (reference:
+                    // src/worker_host/actor.odin:304).
+                    if (run.state == .done and r.text.len == 0) return;
                     // The resume starts from what the host knows of the end.
                     if (run.state.terminal()) {
                         const cut: Tool = if (run.state == .died)
@@ -520,8 +523,11 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         try actor.note_set(run, run.state, run.cause, run.@"error", cut);
                     } else try run.set(actor.gpa, "note", "");
                     if (needs_retained_check(run)) try run.set(actor.gpa, "error", "");
-                    try run.set(actor.gpa, "resume_text", r.text);
-                    run.resume_task = true;
+                    // No text: it goes on from where it was (reference:
+                    // src/worker_host/actor.odin:243, :330).
+                    const text = if (r.text.len == 0) RETRY_TEXT else r.text;
+                    try run.set(actor.gpa, "resume_text", text);
+                    run.resume_task = r.text.len != 0;
                     run.wait_kind = .none;
                     if (run.told or run.released) run.retries = .{};
                     run.told = false;
@@ -2002,6 +2008,32 @@ test "workers actor: a resume runs a failed run again, in its retry wait and aft
     try testing.expect(f.has(.{ .spawn = a }));
     try testing.expectEqual(State.running, f.state(a));
     try testing.expectEqualStrings("go on again", f.actor.get(a).resume_text);
+}
+
+// reference: src/worker_host/actor.odin:304 (a done run resumes only with something to do),
+// :243 and :330 (a resume with no text goes on with RESUME_TEXT and the note).
+test "workers actor: a resume with no text runs a failed run on; a done run stays done" {
+    var f = Fixture.init(.{});
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{});
+    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{
+        .cause = .provider,
+        .@"error" = "curl: (56) Recv failure",
+    } } } });
+    try f.send(.{ .cancel = .{ .run = a, .reason = "stop" } });
+    try testing.expect(f.state(a).terminal());
+    try f.send(.{ .@"resume" = .{ .run = a, .text = "" } });
+    try testing.expect(f.has(.{ .spawn = a }));
+    try testing.expectEqual(State.running, f.state(a));
+    try testing.expectEqualStrings(RETRY_TEXT, f.actor.get(a).resume_text);
+    try testing.expect(!f.actor.get(a).resume_task);
+
+    const d = try f.admit("yw_d", "sup:s1", .{});
+    try f.send(.{ .turn_ended = .{ .run = d, .end = .{ .done = "ok" } } });
+    try testing.expectEqual(State.done, f.state(d));
+    try f.send(.{ .@"resume" = .{ .run = d, .text = "" } });
+    try testing.expect(!f.has(.{ .spawn = d }));
+    try testing.expectEqual(State.done, f.state(d));
 }
 
 test "workers actor: usage adds to the run and its tree; a limit stops or holds a run" {
