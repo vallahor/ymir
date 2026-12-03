@@ -1608,7 +1608,7 @@ fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
     const groups = @import("input_group.zig");
     var name: text_input.TextBuffer = .init(&kit.content_entry);
     name.len = kit.content_name_len;
-    var form = try Form.form_begin(ctx, @src(), .{ .label_width = 7 * ctx.metrics.line });
+    var form = try Form.new(.none).label_width(7 * ctx.metrics.line).begin(ctx, @src());
     const invalid = name.len == 0;
     const row = try form.field_begin(ctx, @src(), @import("field.zig").new(.none)
         .label("Path").required(true).error_text(if (invalid) "Enter a path" else ""));
@@ -1618,7 +1618,7 @@ fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
     });
     kit.content_name_len = name.len;
     form.field_end(ctx, @src(), .{ .id = result.input.id, .submitted = result.input.submitted });
-    if (try form.form_end(ctx, @src(), .{ .tag = "content_submit" })) {
+    if (try form.end(ctx, @src(), .{ .tag = "content_submit" })) {
         kit.content_saved = true;
         ctx.refresh(@src());
     }
