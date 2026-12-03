@@ -13,6 +13,9 @@ const Icon = ymui.command.Icon;
 const Writer = std.Io.Writer;
 const wire = ymir_client.wire;
 const Timeline = ymir_client.timeline.Timeline;
+const elements = ymui.elements;
+const div = elements.div;
+const Rule = ymui.components.Rule;
 
 pub const PlanState = wire.PlanState;
 pub const StepState = wire.PlanStepState;
@@ -1004,6 +1007,8 @@ pub fn draw_steps(
     highlight_step: u32,
     compact: bool,
 ) DrawError!void {
+    var tree = elements.open(ctx);
+    defer tree.close();
     for (p.steps, 0..) |s, step_idx| {
         const si = step_icon(s.state);
         const title_color: ColorToken = if (highlight_step != 0 and s.n == highlight_step)
@@ -1012,76 +1017,29 @@ pub fn draw_steps(
             .faint_text
         else
             .text;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .number = step_idx },
-            .width = .grow,
-            .gap = .xs,
-        });
-        defer ymui.column_end(ctx);
-
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .gap = .sm,
-            .align_y = .start,
-        });
-        _ = try ymui.label(ctx, @src(), si.icon.glyph(), .{
-            .icon = si.icon,
-            .color = si.color,
-            .wrap = .none,
-        });
-        const heading = try gpa.print("{d}. {s}", .{ s.n, s.title });
-        defer gpa.free(heading);
-        _ = try ymui.label(ctx, @src(), heading, .{
-            .color = title_color,
-            .wrap = .words,
-        });
-        ymui.row_end(ctx);
+        const head = div().w(.grow).gap(.sm).items_start()
+            .child(elements.text(si.icon.glyph()).icon(si.icon).text_color(si.color)
+                .whitespace_nowrap())
+            .child(elements.fmt_text("{d}. {s}", .{ s.n, s.title }).text_color(title_color));
+        const column = div().flex_col().key(step_idx).w(.grow).gap(.xs).child(head);
 
         const meta = try step_meta_line(gpa, p, s, compact);
         defer gpa.free(meta);
         if (meta.len > 0) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .insets = .{ .left = .lg },
-            });
-            _ = try ymui.label(ctx, @src(), meta, .{
-                .role = .small,
-                .color = .faint_text,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
+            _ = column.child(div().w(.grow).pl(.lg).child(elements.text(meta)
+                .text_role(.small).text_color(.faint_text).whitespace_nowrap()));
         }
-
         if (!compact and s.summary.len > 0) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .insets = .{ .left = .lg },
-            });
-            _ = try ymui.label(ctx, @src(), s.summary, .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .words,
-            });
-            ymui.row_end(ctx);
+            _ = column.child(div().w(.grow).pl(.lg).child(elements.text(s.summary)
+                .text_role(.small).text_color(.muted)));
         }
-
         if (s.brief.len > 0) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .insets = .{ .left = if (compact) .lg else .xl },
-                .gap = .sm,
-            });
-            if (!compact) {
-                const bar: f32 = if (ctx.metrics.unit == .pixel) 2 else 1;
-                try ymui.components.Rule.put_v(ctx, @src(), bar);
-            }
-            _ = try ymui.label(ctx, @src(), s.brief, .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .words,
-            });
-            ymui.row_end(ctx);
+            const brief = div().w(.grow).pl(if (compact) .lg else .xl).gap(.sm);
+            if (!compact) _ = brief.child(Rule.v(if (ctx.metrics.unit == .pixel) 2 else 1));
+            _ = column.child(brief.child(elements.text(s.brief).text_role(.small)
+                .text_color(.muted)));
         }
+        try tree.lower(ctx, column);
     }
 }
 
