@@ -899,7 +899,7 @@ test "sidebar session row: a failed row centers its icon and its title over its 
 // User layout (issue #8979) over src/gui/app_sidebar.odin:868-878, where the arrow sits on the
 // first line: [arrow on the whole row's middle] [name] {fill} [time], the state line under the
 // name.
-test "sidebar worker tree: the worker arrow takes the whole row's middle, the state goes under the name" {
+test "sidebar worker tree: the worker arrow on the row's middle, the state under the name" {
     var s = try Screen.init();
     defer s.deinit();
     try s.owner();
