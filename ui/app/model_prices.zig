@@ -4,6 +4,7 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SettingsRow = ymui.components.SettingsRow;
 
 const Context = ymui.Context;
 const Allocator = std.mem.Allocator;
@@ -266,11 +267,10 @@ pub const PricesUi = struct {
     /// reference: src/gui/app_model_prices.odin:90 (prices_settings)
     pub fn draw_settings(ui_state: *PricesUi, ctx: *Context) ymui.context.Error!bool {
         var started = false;
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .tag = "settings_prices_row",
-            .title = TITLE,
-            .description = NOTE,
-        });
+        _ = try SettingsRow.new(TITLE)
+            .tag("settings_prices_row")
+            .description(NOTE)
+            .begin(ctx, @src());
         if (ui_state.busy()) {
             _ = try ymui.label(ctx, @src(), UPDATING_LABEL, .{
                 .tag = "prices_updating",
@@ -295,7 +295,7 @@ pub const PricesUi = struct {
                 .wrap = .none,
             });
         }
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
         _ = try ymui.label(ctx, @src(), COVERAGE_NOTE, .{
             .tag = "prices_coverage",
             .role = .small,

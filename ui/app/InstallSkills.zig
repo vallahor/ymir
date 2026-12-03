@@ -5,6 +5,9 @@ const InstallSkills = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const PageColumn = ymui.components.PageColumn;
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 
 const Allocator = std.mem.Allocator;
 const Error = ymui.context.Error || Allocator.Error;
@@ -302,7 +305,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
     if (!install.loaded and !install.running and install.pending_kind == .none) {
         install.pending_kind = .reload;
     }
-    try controls.section_header(ctx, @src(), "Install skills", .{ .tag = "sec_sk_src" });
+    try SectionHeader.new("Install skills").tag("sec_sk_src").show(ctx, @src());
     try controls.note(
         ctx,
         @src(),
@@ -312,13 +315,12 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
     );
     const idle = !install.running;
     {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Add a skill",
-            .description = "A git link (a repository, or a folder in it) or a path to a folder. " ++
-                "Every skill folder found is added.",
-            .control_below = true,
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new("Add a skill")
+            .description("A git link (a repository, or a folder in it) or a path to a folder. " ++
+                "Every skill folder found is added.")
+            .control_below(true)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
         defer ymui.row_end(ctx);
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &install.bytes, .len = install.len };
@@ -383,12 +385,11 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
 
         const st = install.states.get(src.name);
         {
-            _ = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = @intCast(idx) },
-                .title = src.name,
-                .description = from_text,
-            });
-            defer controls.settings_row_end(ctx);
+            _ = try SettingsRow.new(src.name)
+                .key(.{ .number = @intCast(idx) })
+                .description(from_text)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
 
             if (st) |info| {
                 const status_text: []const u8 = switch (info.kind) {
@@ -467,10 +468,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                     "{s}/{s}",
                     .{ src.name, sub },
                 ) catch sub;
-                _ = try controls.settings_row_begin(ctx, @src(), .{
-                    .key = .{ .text = sub_title },
-                    .title = sub_title,
-                });
+                _ = try SettingsRow.new(sub_title).key(.{ .text = sub_title }).begin(ctx, @src());
                 if (idle) {
                     var sub_on = !src.is_sub_off(sub);
                     if (try ymui.Toggle.draw(ctx, @src(), "", &sub_on, .{
@@ -481,7 +479,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                         ctx.refresh(@src());
                     }
                 }
-                controls.settings_row_end(ctx);
+                SettingsRow.end(ctx);
             }
         }
     }
@@ -569,8 +567,8 @@ test "install skills: job events, updatable list, and UI requests work without l
     const Probe = struct {
         ui: *InstallSkills,
         pub fn run(p: *@This(), c: *ymui.Context) Error!void {
-            _ = try controls.page_column_begin(c, @src(), .{});
-            defer controls.page_column_end(c);
+            _ = try PageColumn.new().begin(c, @src());
+            defer PageColumn.end(c);
             try p.ui.draw(gpa, c);
         }
     };

@@ -50,6 +50,11 @@ const JOB_MEMORY = 4 * OUTPUT_MAX;
 const WHY_MAX = prep_module.PATH_MAX + artifacts.HELD_BYTES_MAX + 256;
 /// Sessions that hear one disk notice.
 const DISK_RECIPIENTS_MAX = 8;
+/// The time between two disk samples. A kick starts a sweep sooner, not a disk sample: the
+/// reference samples on a schedule too (src/gui/app_disk.odin:173-175 at a0301b53d).
+pub const DISK_SAMPLE_MS: i64 = CHECK_MS;
+/// Trees whose last status the cleaner keeps; past it the oldest entry goes.
+const STATUS_CACHE_MAX = 32;
 
 /// What git says about a run's tree.
 pub const Facts = struct {
@@ -188,14 +193,45 @@ pub fn facts_of(
     held_buffer: *[artifacts.HELD_BYTES_MAX]u8,
     ended: bool,
 ) !Facts {
-    const merged = if (branch.len == 0)
-        true
-    else
-        (try git(io, memory, root, &.{ "merge-base", "--is-ancestor", branch, if (base.len == 0)
-            "HEAD"
-        else
-            base })) == .succeeded;
-    if (ended and merged) _ = try artifacts.delete_regenerable(io, memory, path);
+    const merged = try merged_of(io, memory, root, branch, base);
+    var worktrees_buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
+    const worktrees = worktrees_of(&worktrees_buffer, root) orelse return error.PathTooLong;
+    return facts_read(io, memory, worktrees, path, merged, held_buffer, ended);
+}
+
+/// The folder of the run trees of the repository at `root`. Null: the path does not fit.
+fn worktrees_of(buffer: *[prep_module.PATH_MAX + 32]u8, root: []const u8) ?[]const u8 {
+    const sep = std.fs.path.sep;
+    return std.mem.print(buffer, "{s}{c}.ymir{c}local{c}worktrees", .{ root, sep, sep, sep }) catch
+        null;
+}
+
+/// The branch is an ancestor of the base (no branch: merged).
+fn merged_of(
+    io: Io,
+    memory: []u8,
+    root: []const u8,
+    branch: []const u8,
+    base: []const u8,
+) !bool {
+    if (branch.len == 0) return true;
+    const base_ref = if (base.len == 0) "HEAD" else base;
+    return (try git(io, memory, root, &.{ "merge-base", "--is-ancestor", branch, base_ref })) ==
+        .succeeded;
+}
+
+/// The facts of a tree whose merge state is known: git status, after the deletion of the
+/// regenerable folders of a merged ended tree in `worktrees`.
+fn facts_read(
+    io: Io,
+    memory: []u8,
+    worktrees: []const u8,
+    path: []const u8,
+    merged: bool,
+    held_buffer: *[artifacts.HELD_BYTES_MAX]u8,
+    ended: bool,
+) !Facts {
+    if (ended and merged) _ = try artifacts.delete_regenerable(io, memory, worktrees, path);
     const held = (try artifacts.tree_work(io, memory, path, held_buffer)) orelse
         return error.GitFailed;
     return .{ .merged = merged, .dirty = held.len != 0, .held = held };
@@ -280,6 +316,14 @@ const Job = struct {
     error_buffer: [ERROR_MAX]u8 = undefined,
     why_buffer: [WHY_MAX]u8 = undefined,
     held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined,
+    /// The stamp of the clean status that the last check of the tree read (null: none, or a
+    /// kick asks for git). A dirty status never serves: the user can delete the files that
+    /// hold the tree without a change of the stamp.
+    cached: ?artifacts.Stamp = null,
+    /// The stamp of a status that this check read from git (null: the cache served it).
+    stamp: ?artifacts.Stamp = null,
+    /// The status that this check read holds the tree: the cache drops the tree's entry.
+    dirty: bool = false,
     /// The result.
     cleanup: Cleanup = .none,
     why: []const u8 = "",
@@ -308,6 +352,14 @@ pub const Cleaner = struct {
     /// The first sweeps after the host start also trim the trees of runs that wait for a
     /// person; later ones check only the runs whose cleanup git decides.
     trim_start: bool = true,
+    /// The next disk sample (`DISK_SAMPLE_MS`); 0: at the next sweep.
+    disk_at_ms: i64 = 0,
+    /// A kick came: the next sweep reads each tree's status from git, not from `statuses`.
+    refresh: bool = false,
+    /// The stamp of the last clean status of each tree.
+    statuses: []Status,
+    /// The entry that a new tree takes when all are used.
+    status_next: u32 = 0,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -317,6 +369,9 @@ pub const Cleaner = struct {
         token_base: Token,
     ) error{OutOfMemory}!Cleaner {
         const memory = try gpa.alloc(u8, CLEAN_MAX * JOB_MEMORY);
+        errdefer gpa.free(memory);
+        const statuses = try gpa.alloc(Status, STATUS_CACHE_MAX);
+        @memset(statuses, .{});
         return .{
             .gpa = gpa,
             .io = io,
@@ -324,18 +379,53 @@ pub const Cleaner = struct {
             .root = root,
             .token_base = token_base,
             .memory = memory,
+            .statuses = statuses,
         };
     }
 
     /// Call it after the executor has no job of this Cleaner left.
     pub fn deinit(cleaner: *Cleaner) void {
+        cleaner.gpa.free(cleaner.statuses);
         cleaner.gpa.free(cleaner.memory);
         cleaner.* = undefined;
     }
 
-    /// The next `sweep` checks at once (a run ended, a decision came).
+    /// The next `sweep` checks at once (a run ended, a decision came) and reads each tree's
+    /// status from git again.
     pub fn kick(cleaner: *Cleaner) void {
         cleaner.check_at_ms = 0;
+        cleaner.refresh = true;
+    }
+
+    fn status_of(cleaner: *const Cleaner, path: []const u8) ?*const Status {
+        for (cleaner.statuses) |*status| {
+            if (status.path_size != 0 and std.mem.eql(u8, status.path(), path)) return status;
+        }
+        return null;
+    }
+
+    /// Keeps the stamp of a clean status that a check read from git, in the tree's entry or a
+    /// new one. Null (a dirty status): the tree's entry goes, so the next check reads git.
+    fn status_put(cleaner: *Cleaner, path: []const u8, clean: ?artifacts.Stamp) void {
+        std.debug.assert(path.len <= prep_module.PATH_MAX);
+        if (path.len == 0) return;
+        const found: ?*Status = for (cleaner.statuses) |*status| {
+            if (status.path_size != 0 and std.mem.eql(u8, status.path(), path)) break status;
+        } else null;
+        const stamp = clean orelse {
+            if (found) |status| status.path_size = 0;
+            return;
+        };
+        const status: *Status = if (found) |status| status else for (cleaner.statuses) |*status| {
+            if (status.path_size == 0) break status;
+        } else taken: {
+            const status = &cleaner.statuses[cleaner.status_next];
+            cleaner.status_next = (cleaner.status_next + 1) % STATUS_CACHE_MAX;
+            break :taken status;
+        };
+        @memcpy(status.path_buffer[0..path.len], path);
+        status.path_size = @intCast(path.len);
+        status.stamp = stamp;
     }
 
     pub fn busy(cleaner: *const Cleaner) bool {
@@ -376,16 +466,21 @@ pub const Cleaner = struct {
     pub fn sweep(cleaner: *Cleaner, scheduler: *Scheduler, now_ms: i64) void {
         if (now_ms < cleaner.check_at_ms) return;
         cleaner.check_at_ms = now_ms + CHECK_MS;
-        const disk_free: ?u64 = switch (cleaner.disk) {
-            .none => null,
-            .folder => |folder| build_gate.free_bytes(folder),
-            .fixed => |free| free,
-        };
-        if (disk_free) |free| {
-            cleaner.watch_disk(scheduler, free) catch |err| std.log.warn(
-                "workers: the disk notice was not sent: {t}",
-                .{err},
-            );
+        // statvfs runs on this thread: at most once per DISK_SAMPLE_MS, a kick or not. The
+        // level of the last sample stays in `disk_level` until the next one.
+        if (cleaner.disk != .none and now_ms >= cleaner.disk_at_ms) {
+            cleaner.disk_at_ms = now_ms + DISK_SAMPLE_MS;
+            const disk_free: ?u64 = switch (cleaner.disk) {
+                .none => null,
+                .folder => |folder| build_gate.free_bytes(folder),
+                .fixed => |free| free,
+            };
+            if (disk_free) |free| {
+                cleaner.watch_disk(scheduler, free) catch |err| std.log.warn(
+                    "workers: the disk notice was not sent: {t}",
+                    .{err},
+                );
+            }
         }
         for (scheduler.actor.entries.items, 0..) |*entry, i| {
             const run = &entry.run;
@@ -408,6 +503,7 @@ pub const Cleaner = struct {
             cleaner.begin(@intCast(slot), index, run, phase, !live);
         }
         cleaner.trim_start = false;
+        cleaner.refresh = false;
     }
 
     /// Tells the session roots of the live runs when the disk falls to a worse level: one
@@ -483,6 +579,9 @@ pub const Cleaner = struct {
         job.path = copy(&job.path_buffer, run.wt_path);
         job.branch = copy(&job.branch_buffer, run.wt_branch);
         job.base = copy(&job.base_buffer, run.wt_base);
+        if (!cleaner.refresh) {
+            if (cleaner.status_of(run.wt_path)) |status| job.cached = status.stamp;
+        }
         var fixed: std.heap.FixedBufferAllocator = .init(&job.before_buffer);
         job.before = .{
             .wt_path = job.path,
@@ -521,6 +620,11 @@ pub const Cleaner = struct {
             scheduler.resume_release(index);
         };
         if (job.index >= scheduler.actor.entries.items.len or job.canceled) return;
+        // A fact about the tree, whoever owns the run now.
+        if (job.stamp) |stamp| {
+            cleaner.status_put(job.path, if (job.dirty) null else stamp);
+            job.stamp = null;
+        }
         // A trim decides nothing about the cleanup.
         if (job.phase == .trim) return;
         const run = scheduler.actor.get(job.index);
@@ -585,6 +689,17 @@ pub const Cleaner = struct {
         if (paths.is_inside(.native, buffer[0..cwd_size], source.wt_saved_path)) return .owner_changed;
         if (try uses_path(cleaner.io, cleaner.root, source.wt_saved_path, true)) return .owner_changed;
         return null;
+    }
+};
+
+/// The stamp of the last clean status of one tree (`path_size` 0: unused).
+const Status = struct {
+    path_buffer: [prep_module.PATH_MAX]u8 = undefined,
+    path_size: u16 = 0,
+    stamp: artifacts.Stamp = .{},
+
+    fn path(status: *const Status) []const u8 {
+        return status.path_buffer[0..status.path_size];
     }
 };
 
@@ -720,18 +835,7 @@ fn run_job(context: *anyopaque) void {
         }
         return;
     }
-    trim_tree(job);
-    if (job.canceled) return;
-    const facts = facts_of(
-        job.io,
-        job.memory,
-        job.root,
-        job.path,
-        job.branch,
-        job.base,
-        &job.held_buffer,
-        job.state.terminal(),
-    ) catch |err| switch (err) {
+    const facts = check_facts(job) catch |err| switch (err) {
         error.Canceled => {
             job.canceled = true;
             return;
@@ -777,15 +881,43 @@ fn run_job(context: *anyopaque) void {
     }
 }
 
+/// The facts of the job's tree. A clean status of the last check serves while the tree's
+/// index, HEAD and merge state are as that check left them; else the build folders are trimmed
+/// and git reads the status again. A dirty status is read again at each check, so files that
+/// the user deleted free the tree and the held paths stay current.
+fn check_facts(job: *Job) !Facts {
+    var stamp = (try artifacts.stamp_of(job.io, job.path)) orelse return error.NotWorktree;
+    stamp.merged = try merged_of(job.io, job.memory, job.root, job.branch, job.base);
+    if (job.cached) |cached| {
+        if (std.meta.eql(cached, stamp)) return .{ .merged = stamp.merged, .dirty = false };
+    }
+    trim_tree(job);
+    if (job.canceled) return error.Canceled;
+    var worktrees_buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
+    const worktrees = worktrees_of(&worktrees_buffer, job.root) orelse return error.PathTooLong;
+    const facts = try facts_read(
+        job.io,
+        job.memory,
+        worktrees,
+        job.path,
+        stamp.merged,
+        &job.held_buffer,
+        job.state.terminal(),
+    );
+    // git status can write the index: the next check meets the stamp after the read.
+    var after = (try artifacts.stamp_of(job.io, job.path)) orelse return facts;
+    after.merged = stamp.merged;
+    job.stamp = after;
+    job.dirty = facts.dirty;
+    return facts;
+}
+
 /// Deletes the build folders of the job's tree when no live run uses it. A refusal of the
 /// policy deletes nothing, and the check goes on as before.
 fn trim_tree(job: *Job) void {
     if (!job.trim) return;
     var buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
-    const sep = std.fs.path.sep;
-    const worktrees = std.mem.print(&buffer, "{s}{c}.ymir{c}local{c}worktrees", .{
-        job.root, sep, sep, sep,
-    }) catch return;
+    const worktrees = worktrees_of(&buffer, job.root) orelse return;
     _ = artifacts.trim_build_folders(
         job.io,
         job.memory,
@@ -799,12 +931,20 @@ fn trim_tree(job: *Job) void {
 
 fn remove_retained(job: *Job) void {
     const saved = job.source.fields(job.branch);
-    const refused = retained.ready_to_remove(job.io, job.memory, &saved) catch {
+    var held: []const u8 = "";
+    const held_buffer = &job.held_buffer;
+    const refused = retained.ready_to_remove(job.io, job.memory, &saved, held_buffer, &held) catch {
         job.canceled = true;
         return;
     };
     if (refused) |why| {
-        job.why = why.cleanup_text();
+        // The paths that hold the tree, as the reference names them
+        // (src/worker_host/cleanup.odin:566 at a0301b53d).
+        job.why = if (held.len == 0) why.cleanup_text() else std.mem.print(
+            &job.why_buffer,
+            "{s} ({s})",
+            .{ why.cleanup_text(), held },
+        ) catch unreachable;
         return;
     }
     const outcome = git(job.io, job.memory, saved.wt_repo, &.{
@@ -1427,8 +1567,9 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
     defer testing.allocator.free(root);
     var repo_buffer: [1024]u8 = undefined;
     const repo = try std.mem.print(&repo_buffer, "{s}/repo", .{root});
+    // In the worktrees folder: only there do the regenerable folders go.
     var tree_buffer: [1024]u8 = undefined;
-    const tree = try std.mem.print(&tree_buffer, "{s}/tree", .{root});
+    const tree = try std.mem.print(&tree_buffer, "{s}/{s}/tree", .{ repo, prep_module.TREES_DIR });
     try tmp.dir.createDirPath(io, "repo");
     _ = try git(io, memory, repo, &.{ "init", "-q" });
     try testing.expect((try git(io, memory, repo, &(who ++
@@ -1437,7 +1578,7 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
         "worktree", "add", "-q", "-b", "worker", tree, "HEAD",
     })) == .succeeded);
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/info/exclude", .data = case.exclude });
-    var tree_dir = try tmp.dir.openDir(io, "tree", .{});
+    var tree_dir = try Io.Dir.cwd().openDir(io, tree, .{});
     defer tree_dir.close(io);
     var repo_dir = try tmp.dir.openDir(io, "repo", .{});
     defer repo_dir.close(io);
@@ -1796,7 +1937,7 @@ test "workers cleanup: a sweep reads the disk the cleaner names; a fixed low rea
     try test_disk_mails(&t, "sup:s1", false, "");
     cleaner.disk = .{ .fixed = 14 * GIB };
     cleaner.kick();
-    cleaner.sweep(&s, 30);
+    cleaner.sweep(&s, 20 + CHECK_MS);
     try test_disk_mails(
         &t,
         "sup:s1",
@@ -1805,6 +1946,141 @@ test "workers cleanup: a sweep reads the disk the cleaner names; a fixed low rea
             "Builds are refused below 8.0 GiB. Free disk space: delete the build folders of " ++
             "ended work (.zig-cache, zig-out, zig-pkg).",
     );
+}
+
+// no reference test: git grep -n -E "statvfs|disk_free" a0301b53d -- src has no test; the
+// reference samples the disk on a schedule and keeps the value (src/gui/app_disk.odin:173-175).
+// A kick starts a sweep sooner; the disk sample keeps its own time.
+test "workers cleanup: a kick does not read the disk again before the next sample time" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const GIB = build_gate.GIB;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const live: Run = .{ .id = "yw_a", .parent = "sup:s1", .task = "t" };
+    _ = try s.start(try live.clone(gpa));
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), "/unused", 100);
+    defer cleaner.deinit();
+    cleaner.disk = .{ .fixed = 1024 * GIB };
+    cleaner.sweep(&s, 10);
+    cleaner.disk = .{ .fixed = 14 * GIB };
+    cleaner.kick();
+    cleaner.sweep(&s, 20);
+    try test_disk_mails(&t, "sup:s1", false, "");
+    cleaner.sweep(&s, 20 + CHECK_MS);
+    try test_disk_mails(
+        &t,
+        "sup:s1",
+        false,
+        "[ymir disk] The disk has 14.0 GiB free, below the warn level of 16.0 GiB. " ++
+            "Builds are refused below 8.0 GiB. Free disk space: delete the build folders of " ++
+            "ended work (.zig-cache, zig-out, zig-pkg).",
+    );
+}
+
+// no reference test: git grep -n -E "status --ignored" a0301b53d -- src finds
+// src/worker_host/cleanup_artifacts.odin:51, read again at each check; lesson 159: the cache
+// keyed by the index, HEAD and merge state is better behavior, and it stays. Review note N1:
+// only a clean status serves, so a tree whose files the user deleted is free at the next check.
+test "workers cleanup: a clean status serves while index, HEAD and merge stay; a dirty one not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    try artifacts.test_build_repo(io, memory, root);
+    var tree_buffer: [1024]u8 = undefined;
+    const trees = prep_module.TREES_DIR;
+    const tree = try artifacts.test_build_tree(io, memory, root, trees, "yw_c", &tree_buffer);
+    var tree_dir = try Io.Dir.cwd().openDir(io, tree, .{});
+    defer tree_dir.close(io);
+    try tree_dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "work" });
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const index = try test_ended_run(&s, "yw_c", tree);
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, 1), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[0]);
+    const held = "(notes.txt)";
+    try testing.expect(std.mem.find(u8, s.actor.get(index).cleanup_why, held) != null);
+    // An untracked file goes: the index and HEAD stay, but a dirty status does not serve,
+    // so the next check reads git and the tree is free.
+    try tree_dir.deleteFile(io, "notes.txt");
+    cleaner.sweep(&s, 10 + CHECK_MS);
+    try testing.expectEqual(@as(usize, 2), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[1]);
+    const unmerged = "cleanup waits for approval: the branch is not merged";
+    try testing.expectEqualStrings(unmerged, s.actor.get(index).cleanup_why);
+    // A clean status serves: a new untracked file alone does not show before a kick.
+    try tree_dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "work" });
+    cleaner.sweep(&s, 10 + 2 * CHECK_MS);
+    try testing.expectEqual(@as(usize, 3), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[2]);
+    try testing.expectEqualStrings(unmerged, s.actor.get(index).cleanup_why);
+    // A kick reads git again.
+    cleaner.kick();
+    cleaner.sweep(&s, 20 + 2 * CHECK_MS);
+    try testing.expectEqual(@as(usize, 4), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[3]);
+    try testing.expect(std.mem.find(u8, s.actor.get(index).cleanup_why, held) != null);
+}
+
+// reference: src/worker_host/cleanup.odin:566 (the text) at a0301b53d; no reference test:
+// git grep -n "source changed before removal" a0301b53d -- 'src/**/*test*' (none).
+test "workers cleanup: files that come before the removal hold the tree and are named" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    const who = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
+    _ = try git(io, memory, root, &.{ "init", "-q" });
+    try testing.expect((try git(io, memory, root, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
+    var path_buffer: [1024]u8 = undefined;
+    const tree = try std.mem.print(&path_buffer, "{s}/wt_m", .{root});
+    try testing.expect((try git(io, memory, root, &.{
+        "worktree", "add", "-q", "-b", "ymir/yw_m", tree, "HEAD",
+    })) == .succeeded);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+    const index = try test_ended_run(&s, "yw_m", tree);
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, 1), inline_executor.count);
+    // The check found the tree clean and merged; a file comes before the removal.
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt_m/notes.txt", .data = "work" });
+    try cleaner.finish(&s, inline_executor.tokens[0]);
+    try testing.expectEqual(@as(usize, 2), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[1]);
+    try testing.expectEqualStrings(
+        "cleanup pending: source changed before removal (notes.txt)",
+        s.actor.get(index).cleanup_why,
+    );
+    _ = try Io.Dir.cwd().statFile(io, tree, .{});
 }
 
 fn test_disk_mails(

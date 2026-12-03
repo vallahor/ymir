@@ -1072,12 +1072,8 @@ pub fn draw_steps(
                 .gap = .sm,
             });
             if (!compact) {
-                _ = try ymui.box_begin(ctx, @src(), .{
-                    .width = .{ .fixed = if (ctx.metrics.unit == .pixel) 2 else 1 },
-                    .height = .grow,
-                    .fill = .border,
-                });
-                ymui.box_end(ctx);
+                const bar: f32 = if (ctx.metrics.unit == .pixel) 2 else 1;
+                try ymui.components.Rule.put_v(ctx, @src(), bar);
             }
             _ = try ymui.label(ctx, @src(), s.brief, .{
                 .role = .small,
@@ -1149,10 +1145,10 @@ pub fn draw(
             .padding = .lg,
         });
         defer ymui.column_end(ctx);
-        _ = try ymui.empty_state(ctx, @src(), TEXT_NONE, .{
-            .icon = .list_todo,
-            .description = TEXT_NONE_BODY,
-        });
+        _ = try ymui.components.EmptyState.new(TEXT_NONE)
+            .icon(.list_todo)
+            .description(TEXT_NONE_BODY)
+            .show(ctx, @src());
         return .none;
     };
 
@@ -1215,12 +1211,7 @@ pub fn draw(
     ymui.row_end(ctx);
 
     // Hairline border under header bar.
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .{ .fixed = if (ctx.metrics.unit == .pixel) 1 else 0 },
-        .fill = .border,
-    });
-    ymui.box_end(ctx);
+    try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
 
     const content_h = estimate_body_height(ctx, plan, view.others.items.len);
     const pane_w = @max(1, width);

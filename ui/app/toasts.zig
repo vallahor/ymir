@@ -603,10 +603,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             },
         }
     }
-    if (lift_y > 0) {
-        _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = lift_y } });
-        ymui.box_end(ctx);
-    }
+    try ymui.components.Gap.put_h(ctx, @src(), lift_y);
     ymui.Overlay.end(ctx);
     if (undo_at) |at| {
         action = toasts.undo_toast(at);
@@ -668,8 +665,7 @@ const Card = struct {
 
 /// Settings → Recent errors section: newest first, each with Copy (src/gui/app_toasts.odin:224).
 pub fn draw_recent_errors(toasts: *const Toasts, ctx: *Context) Error!void {
-    const controls = @import("settings_controls.zig");
-    try controls.section_header(ctx, @src(), "Recent errors", .{});
+    try ymui.components.SectionHeader.new("Recent errors").show(ctx, @src());
     const hist = toasts.recent_errors();
     if (hist.len == 0) {
         _ = try ymui.label(ctx, @src(), "No errors yet", .{
@@ -688,26 +684,13 @@ pub fn draw_recent_errors(toasts: *const Toasts, ctx: *Context) Error!void {
 
 /// Draws one recent error row in Settings → Recent errors (src/gui/app_toasts.odin:233).
 fn draw_recent_error_row(ctx: *Context, index: u32, err_text: []const u8) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .tag = "recent_error_row",
-        .width = .grow,
-        .padding = .sm,
-        .gap = .md,
-        .align_y = .center,
-        .fill = .surface,
-        .border = .thin,
-        .border_color = .border,
-        .radius = .round,
-    });
-    defer ymui.row_end(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.label(ctx, @src(), err_text, .{
-        .role = .small,
-        .color = .danger,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const text = elements.text(err_text).text_role(.small).text_color(.danger).whitespace_nowrap();
+    const row = try tree.begin(ctx, div().key(index).tag("recent_error_row").w(.grow).p(.sm)
+        .gap(.md).items_center().bg(.surface).border(.thin).border_color(.border).rounded(.round)
+        .child(div().w(.grow).overflow_x_hidden().child(text)));
+    defer row.end(ctx);
     if (try ymui.Button.draw(ctx, @src(), "Copy", .{
         .key = .{ .number = index },
         .tag = "copy_err",

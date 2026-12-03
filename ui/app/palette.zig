@@ -49,6 +49,8 @@ const elements = ymui.elements;
 const Element = elements.Element;
 const Window = elements.Window;
 const div = elements.div;
+const Gap = ymui.components.Gap;
+const TextLine = ymui.components.TextLine;
 
 /// The bytes of the filter (and of a typed value).
 pub const FILTER_BYTES_MAX = 64;
@@ -1539,24 +1541,16 @@ pub const Palette = struct {
                 }
             };
             const lit = palette.access_selection == mode;
-            try ymui.element.box_open(ctx, row_id, .{
-                .tag = if (lit) "palette_selected" else "",
-                .semantic = .button,
-                .direction = .row,
-                .width = .grow,
-                .height = .{ .fixed = row_height },
-                .padding_right = .md,
-                .align_y = .center,
-                .fill = if (lit) .hover else .none,
-                .radius = .round,
-            });
-            defer ymui.box_end(ctx);
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = .{ .fixed = 26 * scale },
-                .height = .grow,
-                .align_x = .center,
-                .align_y = .center,
-            });
+            var tree = elements.open(ctx);
+            defer tree.close();
+            const row = div().with_id(row_id).semantic(.button).w(.grow)
+                .h(.{ .fixed = row_height }).pr(.md).items_center()
+                .bg(if (lit) .hover else .none).rounded(.round);
+            if (lit) _ = row.tag("palette_selected");
+            var row_box = try tree.begin(ctx, row);
+            defer row_box.end(ctx);
+            const dot_box = try row_box.begin(ctx, div().w(.{ .fixed = 26 * scale }).h(.grow)
+                .justify_center().items_center());
             if (marked) {
                 try frame_layout.dot(
                     ctx,
@@ -1565,38 +1559,15 @@ pub const Palette = struct {
                     if (mode == .full) .warning else .accent,
                 );
             }
-            ymui.box_end(ctx);
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .grow,
-                .padding_y = .toolbar_pad,
-                .clip_x = true,
-            });
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .{ .fixed = line_height },
-                .align_y = .center,
-                .clip_x = true,
-            });
-            _ = try ymui.label(ctx, @src(), label, .{
-                .role = .medium,
-                .color = if (mode == .full) .warning else .strong,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .{ .fixed = line_height },
-                .align_y = .center,
-                .clip_x = true,
-            });
-            _ = try ymui.label(ctx, @src(), status_file.mode_description_for(mode, status), .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
-            ymui.column_end(ctx);
+            dot_box.end(ctx);
+            const name = elements.text(label).text_role(.medium)
+                .text_color(if (mode == .full) .warning else .strong).whitespace_nowrap();
+            const about = elements.text(status_file.mode_description_for(mode, status))
+                .text_role(.small).text_color(.muted).whitespace_nowrap();
+            try row_box.lower(ctx, div().flex_col().w(.grow).h(.grow).py(.toolbar_pad)
+                .overflow_x_hidden()
+                .child(TextLine.new(name, line_height).overflow_x_hidden())
+                .child(TextLine.new(about, line_height).overflow_x_hidden()));
             if (hit.fired()) picked = mode_action(mode);
         }
         const action = picked orelse return null;
@@ -1605,24 +1576,13 @@ pub const Palette = struct {
     }
 
     fn draw_model_search(palette: *Palette, ctx: *Context, scale: f32) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "model_search",
-            .width = .grow,
-            .height = .{ .fixed = 32 * scale },
-            .padding_x = .md,
-            .gap = .sm,
-            .align_y = .center,
-            .clip_x = true,
-            .fill = .input,
-            .border = .thin,
-            .border_color = .border_focus,
-            .overlay_border = true,
-            .radius = .group,
-        });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.oct_search.glyph(), .{
-            .icon = .oct_search,
-            .color = .faint,
-        });
+        var tree = elements.open(ctx);
+        const icon = elements.text(ymui.command.Icon.oct_search.glyph()).icon(.oct_search)
+            .text_color(.faint);
+        const bar = try tree.begin_free(ctx, div().tag("model_search").w(.grow)
+            .h(.{ .fixed = 32 * scale }).px(.md).gap(.sm).items_center().overflow_x_hidden()
+            .bg(.input).border(.thin).border_color(.border_focus).overlay_border()
+            .rounded(.group).child(icon));
         // reference: src/gui/app_header.odin:279-282: the field holds the focus while the
         // menu is open, and a click places the caret.
         var text_buffer: ymui.text_input.TextBuffer = .{
@@ -1639,7 +1599,7 @@ pub const Palette = struct {
             .focus(true)
             .embedded(true)
             .show(ctx, @src());
-        ymui.row_end(ctx);
+        bar.end(ctx);
         palette.filter_len = @intCast(text_buffer.len);
         if (input.changed) {
             palette.cursor = 0;
@@ -1649,7 +1609,7 @@ pub const Palette = struct {
             // The rows of this frame came from the text before the edit.
             ctx.refresh(@src());
         }
-        try picker_space(ctx, 8 * scale);
+        try Gap.put_h(ctx, @src(), 8 * scale);
     }
 
     fn draw_model_view(
@@ -1693,13 +1653,10 @@ pub const Palette = struct {
         defer ctx.close();
         if (rows_now.len == 0) {
             const empty = palette.models_empty();
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .height = .{ .fixed = row_height },
-                .padding_x = .row_gap,
-                .align_y = .center,
-            });
-            _ = try ymui.label(ctx, @src(), empty, .{ .color = .faint_text, .wrap = .none });
-            ymui.row_end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            const label = elements.text(empty).text_color(.faint_text).whitespace_nowrap();
+            try tree.lower(ctx, TextLine.new(label, row_height).w(.fit).px(.row_gap));
             return null;
         }
         var y: f32 = 0;
@@ -1709,14 +1666,14 @@ pub const Palette = struct {
             if (y >= offset + height) break;
             if (picker_heading(rows_now, index)) |provider| {
                 if (y + head_height > offset) {
-                    if (!started) try picker_space(ctx, y);
+                    if (!started) try Gap.put_h(ctx, @src(), y);
                     started = true;
                     try palette.draw_picker_heading(ctx, status, provider, @intCast(index), head_height);
                 }
                 y += head_height;
             }
             if (y + row_height > offset and y < offset + height) {
-                if (!started) try picker_space(ctx, y);
+                if (!started) try Gap.put_h(ctx, @src(), y);
                 started = true;
                 if (try palette.draw_picker_row(ctx, row, @intCast(index), row_height)) {
                     picked = row.action;
@@ -1737,33 +1694,17 @@ pub const Palette = struct {
     ) Error!void {
         const active_provider, _ = std.mem.cutScalar(u8, status.model(), '/') orelse .{ "", "" };
         const active = std.mem.eql(u8, provider, active_provider);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = index },
-            .tag = "palette_provider_band",
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .padding_x = .row_gap,
-            .padding_top = .sm,
-            .align_y = .center,
-            .gap = .sm,
-            .clip_x = true,
-        });
-        defer ymui.row_end(ctx);
-        _ = try ymui.label(ctx, @src(), palette.provider_name(provider), .{
-            .tag = "palette_provider",
-            .role = .small,
-            .color = if (active) .accent else .faint_text,
-            .wrap = .none,
-        });
-        if (palette.providers.key_missing(provider)) {
-            _ = try ymui.label(ctx, @src(), NO_KEY_MARK, .{
-                .tag = "palette_no_key",
-                .role = .small,
-                .color = .warning,
-                .wrap = .none,
-            });
-        }
-        if (active) try picker_check(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const band = div().key(index).tag("palette_provider_band").w(.grow)
+            .h(.{ .fixed = height }).px(.row_gap).pt(.sm).items_center().gap(.sm)
+            .overflow_x_hidden()
+            .child(elements.text(palette.provider_name(provider)).tag("palette_provider")
+            .text_role(.small).text_color(if (active) .accent else .faint_text)
+            .whitespace_nowrap());
+        if (palette.providers.key_missing(provider)) _ = band.child(no_key_mark());
+        if (active) _ = band.child(picker_check());
+        try tree.lower(ctx, band);
     }
 
     fn draw_picker_row(
@@ -1780,35 +1721,24 @@ pub const Palette = struct {
             if (ctx.match_point(event.data.motion.position, target) == .yes) palette.cursor = index;
         };
         const lit = palette.cursor == index;
-        try ymui.element.box_open(ctx, id, .{
-            .tag = if (lit) "palette_selected" else "",
-            .semantic = .button,
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .padding_x = .row_gap,
-            .gap = .md,
-            .align_y = .center,
-            .fill = if (lit) .hover else .none,
-            .radius = .round,
-        });
-        defer ymui.box_end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .md, .clip_x = true });
+        var tree = elements.open(ctx);
+        defer tree.close();
         const provider = row_provider(row);
         const model_id = if (provider) |name| row.label[name.len + 1 ..] else row.label;
         const name = if (provider != null and row.detail.len > 0) row.detail else model_id;
-        _ = try ymui.label(ctx, @src(), name, .{
-            .color = if (row.marked) .strong else .text,
-            .wrap = .none,
-        });
+        const names = div().w(.grow).gap(.md).overflow_x_hidden()
+            .child(elements.text(name).text_color(if (row.marked) .strong else .text)
+            .whitespace_nowrap());
         if (!std.mem.eql(u8, name, model_id)) {
-            _ = try ymui.label(ctx, @src(), model_id, .{
-                .role = .small,
-                .color = .faint_text,
-                .wrap = .none,
-            });
+            _ = names.child(elements.text(model_id).text_role(.small).text_color(.faint_text)
+                .whitespace_nowrap());
         }
-        ymui.row_end(ctx);
-        if (row.marked) try picker_check(ctx);
+        const box = div().with_id(id).semantic(.button).w(.grow).h(.{ .fixed = height })
+            .px(.row_gap).gap(.md).items_center().bg(if (lit) .hover else .none)
+            .rounded(.round).child(names);
+        if (lit) _ = box.tag("palette_selected");
+        if (row.marked) _ = box.child(picker_check());
+        try tree.lower(ctx, box);
         return hit.fired();
     }
 
@@ -1932,19 +1862,12 @@ pub const Palette = struct {
         const scale = command_scale(ctx);
         const row_height = ctx.metrics.control_height(.medium);
         const header = ctx.text_size(.ui, " ").height + 22 * scale;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "palette_search_bar",
-            .width = .grow,
-            .height = .{ .fixed = header },
-            .padding_left = .xl,
-            .padding_right = .md,
-            .align_y = .center,
-            .gap = .md,
-            .border = .thin,
-            .border_color = .border_variant,
-            .border_sides = .{ .left = false, .right = false, .top = false },
-            .reserve_border = false,
-        });
+        // Pixels only (`App.window_command`): the overlaid border takes no room, as the old bar.
+        var tree = elements.open(ctx);
+        const bar = try tree.begin_free(ctx, div().tag("palette_search_bar").w(.grow)
+            .h(.{ .fixed = header }).pl(.xl).pr(.md).items_center().gap(.md).border(.thin)
+            .border_color(.border_variant).overlay_border()
+            .border_sides(.{ .left = false, .right = false, .top = false }));
         var text_buffer: ymui.text_input.TextBuffer = .{
             .bytes = &palette.filter_bytes,
             .len = palette.filter_len,
@@ -1959,15 +1882,16 @@ pub const Palette = struct {
             .embedded(true)
             .enter(.submit)
             .show(ctx, @src());
-        _ = try ymui.column_begin(ctx, @src(), .{ .height = .grow, .padding_top = .sm });
+        var close_tree = elements.open(ctx);
+        const close_box = try close_tree.begin_free(ctx, div().flex_col().h(.grow).pt(.sm));
         const close_button = try ymui.IconButton.button(ctx, @src(), .close, .{
             .size = .medium,
             .tag = "palette_close",
             .accessible_label = "Close command palette",
             .tab_index = 1,
         });
-        ymui.column_end(ctx);
-        ymui.row_end(ctx);
+        close_box.end(ctx);
+        bar.end(ctx);
         palette.command_focus = false;
         if (close_button) {
             palette.dismiss_command(ctx);
@@ -2009,8 +1933,10 @@ pub const Palette = struct {
         row_height: f32,
         scale: f32,
     ) Error!?Row {
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding = .sm });
-        defer ymui.column_end(ctx);
+        // The rows mount views with listeners: the column frees the builders.
+        var tree = elements.open(ctx);
+        const column = try tree.begin_free(ctx, div().flex_col().w(.grow).p(.sm));
+        defer column.end(ctx);
         if (listing.count() == 0) {
             try command_heading(ctx, @src(), "No match", row_height);
             return null;
@@ -2087,58 +2013,34 @@ pub const Palette = struct {
         const line = ctx.metrics.line;
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * 72, ctx.metrics.size.width - 2 * char_width);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "palette_body",
-            .width = .{ .fixed = width },
-        });
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .{ .fixed = line },
-            .gap = .sm,
-        });
         var path_buffer: [BREADCRUMB_BYTES_MAX]u8 = undefined;
         const path = palette.breadcrumb(&path_buffer);
-        const path_options: ymui.element.LabelOptions = .{
-            .tag = "palette_path",
-            .color = .accent,
-            .wrap = .none,
-        };
-        if (palette.level == .themes) {
-            _ = try ymui.box_begin(ctx, @src(), .{ .tag = "theme_chip", .fill = .raised });
-            _ = try ymui.label(ctx, @src(), path, path_options);
-            ymui.box_end(ctx);
-        } else {
-            _ = try ymui.label(ctx, @src(), path, path_options);
-        }
-        const filter_options: ymui.element.LabelOptions = .{
-            .tag = "palette_filter",
-            .wrap = .none,
-        };
-        if (palette.filter_all) {
-            _ = try ymui.box_begin(ctx, @src(), .{ .tag = "filter_all", .fill = .text_selection });
-            _ = try ymui.label(ctx, @src(), palette.filter(), filter_options);
-            ymui.box_end(ctx);
-        } else {
-            _ = try ymui.label(ctx, @src(), palette.filter(), filter_options);
-        }
-        _ = try ymui.label(ctx, @src(), "▏", .{ .color = .focus, .wrap = .none });
+        // The rows mount views with listeners: the body frees the builders.
+        var tree = elements.open(ctx);
+        const path_text = elements.text(path).tag("palette_path").text_color(.accent)
+            .whitespace_nowrap();
+        const filter_text = elements.text(palette.filter()).tag("palette_filter")
+            .whitespace_nowrap();
+        const crumbs = div().w(.grow).h(.{ .fixed = line }).gap(.sm)
+            .child(if (palette.level == .themes)
+                div().tag("theme_chip").bg(.raised).child(path_text)
+            else
+                path_text)
+            .child(if (palette.filter_all)
+                div().tag("filter_all").bg(.text_selection).child(filter_text)
+            else
+                filter_text)
+            .child(elements.text("▏").text_color(.focus).whitespace_nowrap());
         if (palette.level == .themes and palette.filter_len == 0) {
-            const placeholder: ymui.element.LabelOptions = .{
-                .tag = "theme_placeholder",
-                .color = .faint,
-                .wrap = .none,
-            };
-            _ = try ymui.label(ctx, @src(), THEME_PLACEHOLDER, placeholder);
+            _ = crumbs.child(elements.text(THEME_PLACEHOLDER).tag("theme_placeholder")
+                .text_color(.faint).whitespace_nowrap());
         }
         if (palette.level == .models and palette.filter_len == 0) {
-            const placeholder: ymui.element.LabelOptions = .{
-                .tag = "model_placeholder",
-                .color = .faint,
-                .wrap = .none,
-            };
-            _ = try ymui.label(ctx, @src(), MODEL_PLACEHOLDER, placeholder);
+            _ = crumbs.child(elements.text(MODEL_PLACEHOLDER).tag("model_placeholder")
+                .text_color(.faint).whitespace_nowrap());
         }
-        ymui.row_end(ctx);
+        const body = try tree.begin_free(ctx, div().flex_col().tag("palette_body")
+            .w(.{ .fixed = width }).child(crumbs));
         if (palette.level == .edit) {
             const about = palette.edit_about();
             _ = try ymui.label(ctx, @src(), about, .{ .color = .muted, .wrap = .none });
@@ -2191,21 +2093,15 @@ pub const Palette = struct {
                 const same = if (before) |other| std.mem.eql(u8, other, provider) else false;
                 if (!same) try palette.draw_heading(ctx, provider, @intCast(index), status);
             };
-            const row_id = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = @intCast(index) },
-                .tag = if (selected) "palette_selected" else "",
-                .width = .grow,
-                .height = .{ .fixed = row_height },
-                .gap = .sm,
-                // Give the rounded label ink room above the cap band.
-                .padding_top = if (command and ctx.metrics.unit == .pixel)
-                    .label_overhang
-                else
-                    null,
-                .align_y = if (command) .center else .start,
-                .clip_x = true,
-                .fill = if (selected) .selection else .none,
-            });
+            const row_id = try ctx.make_id(@src(), .{ .number = @intCast(index) });
+            var row_tree = elements.open(ctx);
+            const row_div = div().with_id(row_id).w(.grow).h(.{ .fixed = row_height }).gap(.sm)
+                .overflow_x_hidden().bg(if (selected) .selection else .none);
+            if (selected) _ = row_div.tag("palette_selected");
+            // Give the rounded label ink room above the cap band.
+            if (command and ctx.metrics.unit == .pixel) _ = row_div.pt(.label_overhang);
+            if (command) _ = row_div.items_center();
+            const row_box = try row_tree.begin_free(ctx, row_div);
             if (mode) |value| palette.access_targets.set(value, row_id);
             if (clickable) {
                 const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
@@ -2232,13 +2128,13 @@ pub const Palette = struct {
                 try draw_match(ctx, row.label, palette.filter(), color, .ui, style);
                 _ = try ymui.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
             }
-            ymui.row_end(ctx);
+            row_box.end(ctx);
         }
         if (palette.level == .models) {
             if (try draw_thinking(ctx, status, width)) |choice| picked = choice;
         }
         _ = try ymui.label(ctx, @src(), hint(palette.level), .{ .color = .faint, .wrap = .none });
-        ymui.column_end(ctx);
+        body.end(ctx);
         const action = picked orelse return null;
         ctx.refresh(@src());
         return palette.take(action, status);
@@ -2256,31 +2152,14 @@ pub const Palette = struct {
         const model = status.model();
         const active = model.len > provider.len and model[provider.len] == '/' and
             std.mem.startsWith(u8, model, provider);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = index },
-            .width = .grow,
-            .height = .{ .fixed = ctx.metrics.line },
-            .gap = .sm,
-        });
-        const name = palette.provider_name(provider);
-        _ = try ymui.label(ctx, @src(), name, .{
-            .tag = "palette_provider",
-            .role = .small,
-            .color = if (active) .accent else .faint,
-            .wrap = .none,
-        });
-        if (active) {
-            _ = try ymui.label(ctx, @src(), "✓", .{ .color = .accent, .wrap = .none });
-        }
-        if (palette.providers.key_missing(provider)) {
-            _ = try ymui.label(ctx, @src(), NO_KEY_MARK, .{
-                .tag = "palette_no_key",
-                .role = .small,
-                .color = .warning,
-                .wrap = .none,
-            });
-        }
-        ymui.row_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const heading = div().key(index).w(.grow).h(.{ .fixed = ctx.metrics.line }).gap(.sm)
+            .child(elements.text(palette.provider_name(provider)).tag("palette_provider")
+            .text_role(.small).text_color(if (active) .accent else .faint).whitespace_nowrap());
+        if (active) _ = heading.child(elements.text("✓").text_color(.accent).whitespace_nowrap());
+        if (palette.providers.key_missing(provider)) _ = heading.child(no_key_mark());
+        try tree.lower(ctx, heading);
     }
 
     fn has_models(palette: *const Palette) bool {
@@ -2459,18 +2338,14 @@ fn match_text(match: MatchText) Element {
 
 fn command_heading(
     ctx: *Context,
-    src: std.lang.SourceLocation,
+    comptime src: std.lang.SourceLocation,
     text: []const u8,
     height: f32,
 ) Error!void {
-    _ = try ymui.row_begin(ctx, src, .{
-        .width = .grow,
-        .height = .{ .fixed = height },
-        .padding_x = .row_gap,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, src, text, .{ .role = .small, .color = .muted, .wrap = .none });
-    ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const label = elements.text(text).text_role(.small).text_color(.muted).whitespace_nowrap();
+    try tree.lower(ctx, TextLine.new(label, height).px(.row_gap).at(src));
 }
 
 fn draw_match(
@@ -2612,7 +2487,10 @@ fn draw_thinking(ctx: *Context, status: *const Status, width: f32) Error!?Action
     }
     var row: usize = 0;
     while (row < index) : (row += limit) {
-        _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = @intCast(row) } });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var line = try tree.begin(ctx, div().key(row));
+        defer line.end(ctx);
         for (levels[row..@min(row + limit, index)]) |level| {
             if (try ymui.Button.wide(ctx, @src(), @tagName(level), .{
                 .key = .{ .number = @backingInt(level) },
@@ -2622,7 +2500,6 @@ fn draw_thinking(ctx: *Context, status: *const Status, width: f32) Error!?Action
                 .disabled = read_only,
             })) picked = thinking_action(level);
         }
-        ymui.row_end(ctx);
     }
     return picked;
 }
@@ -2648,14 +2525,13 @@ fn picker_heading(rows_now: []const Row, index: usize) ?[]const u8 {
     return if (std.mem.eql(u8, provider, previous)) null else provider;
 }
 
-fn picker_space(ctx: *Context, height: f32) Error!void {
-    if (height <= 0) return;
-    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = height } });
-    ymui.box_end(ctx);
+fn no_key_mark() Element {
+    return elements.text(NO_KEY_MARK).tag("palette_no_key").text_role(.small)
+        .text_color(.warning).whitespace_nowrap();
 }
 
-fn picker_check(ctx: *Context) Error!void {
-    _ = try ymui.label(ctx, @src(), "✓", .{ .icon = .check, .color = .accent });
+fn picker_check() Element {
+    return elements.text("✓").icon(.check).text_color(.accent);
 }
 
 const ThinkingBand = struct {
@@ -2721,57 +2597,36 @@ const ThinkingBand = struct {
 
     fn draw(band: *const ThinkingBand, ctx: *Context, scale: f32) Error!?Action {
         if (band.count == 0) return null;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "model_thinking",
-            .width = .grow,
-            .height = .{ .fixed = band.height },
-            .clip_y = true,
-        });
-        defer ymui.column_end(ctx);
-        try picker_space(ctx, 2 * scale);
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .{ .fixed = @max(1, scale) },
-            .fill = .border,
-        });
-        ymui.box_end(ctx);
-        try picker_space(ctx, 6 * scale - @max(1, scale));
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .padding_left = .row_gap });
-        defer ymui.row_end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .{ .fixed = band.label_width },
-            .height = .{ .fixed = 36 * scale },
-            .align_y = .center,
-            .clip_x = true,
-        });
-        _ = try ymui.label(ctx, @src(), band.title, .{ .role = .small, .color = .muted, .wrap = .none });
-        ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = .grow,
-            .padding = .xs,
-            .gap = .sm,
-            .fill = .input,
-            .radius = .group,
-        });
-        defer ymui.column_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const rule = ymui.components.Rule.h(@max(1, scale));
+        var column = try tree.begin(ctx, div().flex_col().tag("model_thinking").w(.grow)
+            .h(.{ .fixed = band.height }).overflow_y_hidden()
+            .child(Gap.h(2 * scale)).child(rule).child(Gap.h(6 * scale - @max(1, scale))));
+        defer column.end(ctx);
+        const title = elements.text(band.title).text_role(.small).text_color(.muted)
+            .whitespace_nowrap();
+        var row = try column.begin(ctx, div().w(.grow).pl(.row_gap).child(
+            TextLine.new(title, 36 * scale).w(.{ .fixed = band.label_width }).overflow_x_hidden(),
+        ));
+        defer row.end(ctx);
+        var choices = try row.begin(ctx, div().flex_col().w(.grow).p(.xs).gap(.sm).bg(.input)
+            .rounded(.group));
+        defer choices.end(ctx);
         var start: u8 = 0;
         var picked: ?Action = null;
         while (start < band.count) : (start += band.cols) {
-            _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = start }, .width = .grow });
-            for (0..band.cols) |column| {
-                const index = start + column;
+            var line = try choices.begin(ctx, div().key(start).w(.grow));
+            for (0..band.cols) |column_index| {
+                const index = start + column_index;
                 if (index < band.count) {
                     const level = band.levels[index];
                     if (try band.segment(ctx, level, scale)) picked = thinking_action(level);
                 } else {
-                    _ = try ymui.box_begin(ctx, @src(), .{
-                        .key = .{ .number = @intCast(column) },
-                        .width = .grow,
-                    });
-                    ymui.box_end(ctx);
+                    try line.lower(ctx, div().key(column_index).w(.grow));
                 }
             }
-            ymui.row_end(ctx);
+            line.end(ctx);
         }
         return picked;
     }
@@ -2787,24 +2642,17 @@ const ThinkingBand = struct {
         const tag = switch (level) {
             inline else => |value| "model_effort_" ++ @tagName(value),
         };
-        try ymui.element.box_open(ctx, id, .{
-            .tag = tag,
-            .semantic = .button,
-            .accessible_label = name,
-            .width = .grow,
-            .height = .{ .fixed = 32 * scale },
-            .align_x = .center,
-            .align_y = .center,
-            .clip_x = true,
-            .fill = if (on) .selection else if (hit.hovered and !band.read_only) .hover else .none,
-            .radius = .inner,
-        });
-        defer ymui.box_end(ctx);
-        _ = try ymui.label(ctx, @src(), name, .{
-            .role = .small,
-            .color = if (on) .strong else if (band.read_only) .faint_text else .muted,
-            .wrap = .none,
-        });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const fill: ColorToken = if (on) .selection else if (hit.hovered and !band.read_only)
+            .hover
+        else
+            .none;
+        const ink: ColorToken = if (on) .strong else if (band.read_only) .faint_text else .muted;
+        try tree.lower(ctx, div().with_id(id).tag(tag).semantic(.button).accessible_label(name)
+            .w(.grow).h(.{ .fixed = 32 * scale }).justify_center().items_center()
+            .overflow_x_hidden().bg(fill).rounded(.inner)
+            .child(elements.text(name).text_role(.small).text_color(ink).whitespace_nowrap()));
         // A draft can save its effective default explicitly, even when it is lit.
         return hit.fired();
     }

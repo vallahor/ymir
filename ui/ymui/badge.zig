@@ -1,5 +1,5 @@
-//! The tone of status labels, the chip look of Badge, Kbd and a tag, and a tag: a chip whose
-//! close button requests removal.
+//! Small status labels: the tone of a badge and a progress bar, the chip look that Badge,
+//! KeyHint and a tag share, and a tag: a chip whose close button requests removal.
 
 const std = @import("std");
 const IconButton = @import("kit/icon_button.zig");

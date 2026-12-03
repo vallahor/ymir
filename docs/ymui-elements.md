@@ -160,7 +160,7 @@ pub fn render(chat: *Chat, window: *elements.Window, cx: *Cx) elements.Element {
 | `Input` | `Input.new(id, &buffer, opts)` | `text_input.text_input` | `text_input.InputOptions` (placeholder, password, clear_button, multiline, invalid, read_only, disabled), `.w_full`, `.disabled`, `.on_change` (`Detail.changed`), `.on_submit` (`Detail.submitted`) |
 | `List` & `ListItem` | `List.new(id)`, `List.virtual(id, &selected, count, opts, row)`, `ListItem.new(id)`, `ListItem.menu(id, label, hint)` | `list.list_begin`/`list_end`, `component.list_item`/`menu_item` | `.label`, `.icon`, `.selected`, `.disabled`, `.on_click`, `.on_change`, `.on_pick` (`Detail.picked`) |
 | `Popover` & `Menu` | `Popover.new().width(w).element(id, &open, trigger)`, `Menu.new(id, &open, trigger, items, opts)` | `popover.Popover`, `menu.menu` | `.child(...)` (popover body), `.disabled`, `.on_pick` (`Detail.picked`), `.on_close` (`Detail.closed`) |
-| `Tabs` | `Tabs.new(id, &selected, labels, opts)`, `Tabs.panel(id, index)` | `tabs.tabs`, `tabs.tab_panel_begin`/`end` | `tabs.TabsOptions` (`.underline` / `.pill`, `disabled_items`, `closable_items`), `.size`, `.disabled`, `.on_change` (`Detail.picked`), `.on_close` (`Detail.closed`) |
+| `Tabs` | `Tabs.new(&selected, labels).element()`, `Tabs.panel(selected, index)` | `kit/tabs.zig` `show`, `panel_begin`/`panel_end` | `.variant(.underline / .pill)`, `.disabled_items`, `.closable_items`, `.content`, `.menus`, `.size`, `.disabled`, `.on_change` (`Detail.picked`), `.on_close` (`Detail.closed`) |
 
 ### Per-frame storage
 

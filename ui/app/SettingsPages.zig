@@ -5,6 +5,9 @@ const std = @import("std");
 const ymui = @import("ymui");
 const state = @import("state.zig");
 const controls = @import("settings_controls.zig");
+const PageColumn = ymui.components.PageColumn;
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 const toasts_file = @import("toasts.zig");
 
 const Context = ymui.Context;
@@ -133,14 +136,13 @@ pub fn draw_general(
     cs: *ClientSettings,
 ) Error!void {
     const start_labels = [_][]const u8{ "Launch folder", "Git root", "Home" };
-    const start_row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Start at",
+    const start_row = try SettingsRow.new("Start at")
         // src/gui/app_settings.odin:405
-        .description = "The working folder of a session opened on a folder: the launch " ++
+        .description("The working folder of a session opened on a folder: the launch " ++
             "folder (or the DIR given), or its git root. The project root (.ymir, AGENTS.md, " ++
-            "settings) is the git root either way. Applies the next time ymir starts",
-        .dirty = cs.start_at != .cwd,
-    });
+            "settings) is the git root either way. Applies the next time ymir starts")
+        .dirty(cs.start_at != .cwd)
+        .begin(ctx, @src());
     if (start_row.reset) {
         cs.start_at = .cwd;
         ctx.refresh(@src());
@@ -154,18 +156,17 @@ pub fn draw_general(
         cs.start_at = @fromBackingInt(@as(u8, @intCast(picked)));
         ctx.refresh(@src());
     }
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
 
     const notify_labels = [_][]const u8{ "Off", "Flash", "Flash + system" };
     const notify_note = if (cs.notify_env)
         "YMIR_NOTIFY in the environment overrides this"
     else
         "";
-    const notify_row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "When the agent needs you or is done",
-        .description = notify_note,
-        .dirty = cs.notify != .flash,
-    });
+    const notify_row = try SettingsRow.new("When the agent needs you or is done")
+        .description(notify_note)
+        .dirty(cs.notify != .flash)
+        .begin(ctx, @src());
     if (notify_row.reset) {
         cs.notify = .flash;
         ctx.refresh(@src());
@@ -178,14 +179,13 @@ pub fn draw_general(
         cs.notify = @fromBackingInt(@intCast(@as(u8, @intCast(notify_idx))));
         ctx.refresh(@src());
     }
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
 
     const ask_labels = [_][]const u8{ "Off", "When needed", "Prefer" };
-    const ask_row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Multiple-choice questions from the agent",
-        .description = "Applies when the agent starts again (open, switch or a new session)",
-        .dirty = cs.ask != .on,
-    });
+    const ask_row = try SettingsRow.new("Multiple-choice questions from the agent")
+        .description("Applies when the agent starts again (open, switch or a new session)")
+        .dirty(cs.ask != .on)
+        .begin(ctx, @src());
     if (ask_row.reset) {
         cs.ask = .on;
         ctx.refresh(@src());
@@ -198,7 +198,7 @@ pub fn draw_general(
         cs.ask = @fromBackingInt(@intCast(@as(u8, @intCast(ask_idx))));
         ctx.refresh(@src());
     }
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
 }
 
 /// Appearance page rows for Chat width, Outline, Interface size, and Contrast
@@ -210,11 +210,10 @@ pub fn draw_appearance(ctx: *Context, cs: *ClientSettings, contrast: *i32) Error
 
 pub fn draw_appearance_layout(ctx: *Context, cs: *ClientSettings) Error!void {
     const width_labels = [_][]const u8{ "Comfortable", "Wide", "Full" };
-    const width_row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Chat width",
-        .description = "How wide the conversation column gets. ⌘\\ cycles it",
-        .dirty = cs.chat_width != .comfortable,
-    });
+    const width_row = try SettingsRow.new("Chat width")
+        .description("How wide the conversation column gets. ⌘\\ cycles it")
+        .dirty(cs.chat_width != .comfortable)
+        .begin(ctx, @src());
     if (width_row.reset) {
         cs.chat_width = .comfortable;
         ctx.refresh(@src());
@@ -227,14 +226,13 @@ pub fn draw_appearance_layout(ctx: *Context, cs: *ClientSettings) Error!void {
         cs.chat_width = @fromBackingInt(@intCast(@as(u8, @intCast(width_idx))));
         ctx.refresh(@src());
     }
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
 
-    const outline_row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Outline (message rail)",
-        .description = "A mark per message at the chat's right edge; " ++
-            "click one to jump to that message",
-        .dirty = cs.rail_hidden,
-    });
+    const outline_row = try SettingsRow.new("Outline (message rail)")
+        .description("A mark per message at the chat's right edge; " ++
+            "click one to jump to that message")
+        .dirty(cs.rail_hidden)
+        .begin(ctx, @src());
     if (outline_row.reset) {
         cs.rail_hidden = false;
         ctx.refresh(@src());
@@ -244,7 +242,7 @@ pub fn draw_appearance_layout(ctx: *Context, cs: *ClientSettings) Error!void {
         cs.rail_hidden = !outline_on;
         ctx.refresh(@src());
     }
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
 }
 
 pub fn draw_appearance_scale(ctx: *Context, cs: *ClientSettings, contrast: *i32) Error!void {
@@ -355,13 +353,12 @@ fn text_stepper(
 /// (reference: src/gui/app_settings.odin:467-524, :691-720).
 pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Show images in the chat",
-            .description = "Attached images, image files a message names and images a tool read " ++
-                "show under their chip. Off: chips only; right click one to show it",
-            .dirty = cs.images_folded,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("Show images in the chat")
+            .description("Attached images, image files a message names and images a tool read " ++
+                "show under their chip. Off: chips only; right click one to show it")
+            .dirty(cs.images_folded)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         var shown = !cs.images_folded;
         if (row.reset) {
             cs.images_folded = false;
@@ -372,14 +369,13 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         }
     }
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Wrap long lines in the chat",
-            .description = "Code blocks and tool output. Off: each line stays whole and scrolls " ++
+        const row = try SettingsRow.new("Wrap long lines in the chat")
+            .description("Code blocks and tool output. Off: each line stays whole and scrolls " ++
                 "sideways (trackpad, Shift + wheel, the bar, or a selection drag to an edge). " ++
-                "Each block's Wrap button changes it for that block",
-            .dirty = cs.wrap_lines,
-        });
-        defer controls.settings_row_end(ctx);
+                "Each block's Wrap button changes it for that block")
+            .dirty(cs.wrap_lines)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             cs.wrap_lines = false;
             ctx.refresh(@src());
@@ -388,12 +384,11 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         }
     }
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Reverse tab scrolling",
-            .description = "The wheel over a tab strip that overflows moves its tabs the other way",
-            .dirty = cs.tabs_wheel_reverse,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("Reverse tab scrolling")
+            .description("The wheel over a tab strip that overflows moves its tabs the other way")
+            .dirty(cs.tabs_wheel_reverse)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             cs.tabs_wheel_reverse = false;
             ctx.refresh(@src());
@@ -408,14 +403,13 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         }
     }
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Worker status on top",
-            .description = "A worker's transcript is read-only: its bar " ++
+        const row = try SettingsRow.new("Worker status on top")
+            .description("A worker's transcript is read-only: its bar " ++
                 "(status, Back to session) sits above it. Off: at the bottom, " ++
-                "in the composer's place",
-            .dirty = cs.worker_bar_bottom,
-        });
-        defer controls.settings_row_end(ctx);
+                "in the composer's place")
+            .dirty(cs.worker_bar_bottom)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         var on_top = !cs.worker_bar_bottom;
         if (row.reset) {
             cs.worker_bar_bottom = false;
@@ -427,13 +421,12 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
     }
     {
         const send_labels = [_][]const u8{ "Enter", "⌘Enter" };
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Send with",
-            .description = "The other key breaks the line. " ++
-                "While the agent works, Send queues and ⌘ steers",
-            .dirty = cs.send != .enter,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("Send with")
+            .description("The other key breaks the line. " ++
+                "While the agent works, Send queues and ⌘ steers")
+            .dirty(cs.send != .enter)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             cs.send = .enter;
             ctx.refresh(@src());
@@ -449,7 +442,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
     }
 
     // Composer triggers: [symbol] → [action]
-    try controls.section_header(ctx, @src(), "Composer triggers", .{ .tag = "sec_triggers" });
+    try SectionHeader.new("Composer triggers").tag("sec_triggers").show(ctx, @src());
     try controls.note(
         ctx,
         @src(),
@@ -461,12 +454,9 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
     );
     const action_labels = [_][]const u8{ "Off", "Files", "Commands", "Skills", "Bash" };
     for (0..state.TRIGGER_ROWS) |i| {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = @intCast(i) },
-            .title = "",
-        });
+        const row = try SettingsRow.new("").key(.{ .number = @intCast(i) }).begin(ctx, @src());
         _ = row;
-        defer controls.settings_row_end(ctx);
+        defer SettingsRow.end(ctx);
         _ = try ymui.row_begin(ctx, @src(), .{
             .key = .{ .number = @intCast(i) },
             .width = .grow,
@@ -558,13 +548,12 @@ fn trig_field(ctx: *Context, cs: *ClientSettings, i: usize) Error!void {
 /// (reference: src/gui/app_settings.odin:555-569).
 pub fn draw_security_local(ctx: *Context, cs: *ClientSettings) Error!void {
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Quiet Full access",
-            .description = "Use the normal text color after the highlight period; Full access " ++
-                "permissions stay unchanged (on by default)",
-            .dirty = !cs.full_access_quiet,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("Quiet Full access")
+            .description("Use the normal text color after the highlight period; Full access " ++
+                "permissions stay unchanged (on by default)")
+            .dirty(!cs.full_access_quiet)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             cs.full_access_quiet = true;
             ctx.refresh(@src());
@@ -579,13 +568,12 @@ pub fn draw_security_local(ctx: *Context, cs: *ClientSettings) Error!void {
         }
     }
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Full access highlight duration",
-            .description = "Seconds before Full access uses the normal " ++
-                "text color (default 10; 1–300)",
-            .dirty = cs.full_access_highlight_s != 10,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("Full access highlight duration")
+            .description("Seconds before Full access uses the normal " ++
+                "text color (default 10; 1–300)")
+            .dirty(cs.full_access_highlight_s != 10)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             cs.full_access_highlight_s = 10;
             ctx.refresh(@src());
@@ -648,13 +636,12 @@ pub fn draw_projects(
     hidden_projects: *state.StringList,
 ) Error!void {
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "New projects at the end",
-            .description = "A project opened for the first time joins the sidebar at the end " ++
-                "instead of on top. Drag a project to move it",
-            .dirty = cs.projects_last,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("New projects at the end")
+            .description("A project opened for the first time joins the sidebar at the end " ++
+                "instead of on top. Drag a project to move it")
+            .dirty(cs.projects_last)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             cs.projects_last = false;
             ctx.refresh(@src());
@@ -668,17 +655,14 @@ pub fn draw_projects(
             ctx.refresh(@src());
         }
     }
-    try controls.section_header(ctx, @src(), "Hidden projects", .{ .tag = "sec_hidden_list" });
+    try SectionHeader.new("Hidden projects").tag("sec_hidden_list").show(ctx, @src());
     if (hidden_projects.items.len == 0) {
         try controls.note(ctx, @src(), "No hidden projects", .{ .tag = "no_hidden" });
         return;
     }
     var unhide: ?usize = null;
     for (hidden_projects.items, 0..) |cwd, idx| {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = @intCast(idx) },
-            .title = cwd,
-        });
+        _ = try SettingsRow.new(cwd).key(.{ .number = @intCast(idx) }).begin(ctx, @src());
         var tag_buf: [32]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "unhide_{d}", .{idx}) catch unreachable;
         if (try controls.text_button(ctx, @src(), "Unhide", .{
@@ -687,7 +671,7 @@ pub fn draw_projects(
         })) {
             unhide = idx;
         }
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
     }
     if (unhide) |idx| {
         gpa.free(hidden_projects.orderedRemove(idx));
@@ -701,12 +685,7 @@ pub fn draw_status_hidden(
     gpa: Allocator,
     hidden_status: *state.StringList,
 ) Error!void {
-    try controls.section_header(
-        ctx,
-        @src(),
-        "Hidden status items",
-        .{ .tag = "sec_hidden_status" },
-    );
+    try SectionHeader.new("Hidden status items").tag("sec_hidden_status").show(ctx, @src());
     if (hidden_status.items.len == 0) {
         try controls.note(
             ctx,
@@ -718,10 +697,7 @@ pub fn draw_status_hidden(
     }
     var show: ?usize = null;
     for (hidden_status.items, 0..) |item, idx| {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = @intCast(idx) },
-            .title = item,
-        });
+        _ = try SettingsRow.new(item).key(.{ .number = @intCast(idx) }).begin(ctx, @src());
         var tag_buf: [32]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "show_status_{d}", .{idx}) catch unreachable;
         if (try controls.text_button(ctx, @src(), "Show", .{
@@ -730,7 +706,7 @@ pub fn draw_status_hidden(
         })) {
             show = idx;
         }
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
     }
     if (show) |idx| {
         gpa.free(hidden_status.orderedRemove(idx));
@@ -746,14 +722,13 @@ pub fn draw_advanced_local(
     toasts: *const toasts_file.Toasts,
 ) Error!void {
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Tree-sitter highlighting",
-            .description = "Code is coloured by tree-sitter: grammars built in " ++
+        const row = try SettingsRow.new("Tree-sitter highlighting")
+            .description("Code is coloured by tree-sitter: grammars built in " ++
                 "(Odin, C, JSON, Markdown, Bash, Python, JS, TS), others installed " ++
-                "from the grammar notice. Off: ymir's own lexer",
-            .dirty = cs.no_tree_sitter,
-        });
-        defer controls.settings_row_end(ctx);
+                "from the grammar notice. Off: ymir's own lexer")
+            .dirty(cs.no_tree_sitter)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         var enabled = !cs.no_tree_sitter;
         if (row.reset) {
             cs.no_tree_sitter = false;
@@ -764,14 +739,13 @@ pub fn draw_advanced_local(
         }
     }
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Install grammars automatically",
-            .description = "A file of a language with no grammar downloads Zed's " ++
+        const row = try SettingsRow.new("Install grammars automatically")
+            .description("A file of a language with no grammar downloads Zed's " ++
                 "extension for it, latest version, unpinned and unchecked. Off: " ++
-                "a notice offers pinned, verified grammars",
-            .dirty = cs.grammars_auto,
-        });
-        defer controls.settings_row_end(ctx);
+                "a notice offers pinned, verified grammars")
+            .dirty(cs.grammars_auto)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             cs.grammars_auto = false;
             ctx.refresh(@src());
@@ -786,14 +760,13 @@ pub fn draw_advanced_local(
         }
     }
     {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Sync to display (vsync)",
-            .description = "Frames wait for the display's refresh: no tearing, " ++
+        const row = try SettingsRow.new("Sync to display (vsync)")
+            .description("Frames wait for the display's refresh: no tearing, " ++
                 "animations at its rate (120 Hz on ProMotion). Off: frames are shown " ++
-                "as soon as they are drawn",
-            .dirty = cs.vsync_off,
-        });
-        defer controls.settings_row_end(ctx);
+                "as soon as they are drawn")
+            .dirty(cs.vsync_off)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         var vsync_on = !cs.vsync_off;
         if (row.reset) {
             cs.vsync_off = false;
@@ -816,12 +789,11 @@ pub fn draw_advanced_local(
                 "anything (update_url in state.json changes the address)",
             .{url},
         ) catch unreachable;
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Check for updates",
-            .description = desc,
-            .dirty = cs.update_check,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("Check for updates")
+            .description(desc)
+            .dirty(cs.update_check)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) {
             cs.update_check = false;
             ctx.refresh(@src());
@@ -849,7 +821,7 @@ pub fn draw_auto_skills(
     auto_skills: *state.StringList,
     auto_skills_project: *std.array_hash_map.String(state.StringList),
 ) Error!void {
-    try controls.section_header(ctx, @src(), "Skills", .{ .tag = "sec_skills" });
+    try SectionHeader.new("Skills").tag("sec_skills").show(ctx, @src());
     try controls.note(
         ctx,
         @src(),
@@ -862,11 +834,10 @@ pub fn draw_auto_skills(
     const proj_label = std.mem.print(&proj_buf, "This project ({s})", .{base}) catch "This project";
     const scopes = [_][]const u8{ "All projects", proj_label };
     {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Applies to",
-            .description = "Whose list is shown below: every project's, or only this project's",
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new("Applies to")
+            .description("Whose list is shown below: every project's, or only this project's")
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         var scope_idx: u32 = if (cs.skills_project) 1 else 0;
         if (try ymui.segmented(ctx, @src(), &scopes, &scope_idx, .{
             .tag = "skills_scope",
@@ -879,16 +850,15 @@ pub fn draw_auto_skills(
     const cwd: []const u8 = if (cs.skills_project) project_root else "";
     if (cs.skills_project) {
         var own = auto_skills_project.contains(project_root);
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Own list for this project",
-            .description = "On: this project uses only its own list. " ++
-                "Off: the list for all projects applies.",
-        });
+        _ = try SettingsRow.new("Own list for this project")
+            .description("On: this project uses only its own list. " ++
+                "Off: the list for all projects applies.")
+            .begin(ctx, @src());
         if (try ymui.Toggle.draw(ctx, @src(), "", &own, .{ .tag = "skills_own" })) {
             try auto_skills_set_own(gpa, auto_skills, auto_skills_project, project_root, own);
             ctx.refresh(@src());
         }
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
     }
     const active_list = auto_skills_active(auto_skills, auto_skills_project, cwd);
     var names_storage: [256][]const u8 = undefined;
@@ -906,10 +876,7 @@ pub fn draw_auto_skills(
         return;
     }
     for (names.items, 0..) |name, idx| {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = @intCast(idx) },
-            .title = name,
-        });
+        _ = try SettingsRow.new(name).key(.{ .number = @intCast(idx) }).begin(ctx, @src());
         var is_on = state.is_pinned(active_list, name);
         var tag_buf: [32]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "auto_skill_{d}", .{idx}) catch unreachable;
@@ -920,7 +887,7 @@ pub fn draw_auto_skills(
             try auto_skills_toggle(gpa, auto_skills, auto_skills_project, cwd, name, is_on);
             ctx.refresh(@src());
         }
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
     }
 }
 
@@ -1078,8 +1045,8 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
         by_project: *std.array_hash_map.String(state.StringList),
         toasts: *const toasts_file.Toasts,
         pub fn run(p: *@This(), c: *Context) Error!void {
-            _ = try controls.page_column_begin(c, @src(), .{});
-            defer controls.page_column_end(c);
+            _ = try PageColumn.new().begin(c, @src());
+            defer PageColumn.end(c);
             var sel: controls.Select = .{};
             try draw_general(c, &sel, &p.cs);
             try draw_appearance(c, &p.cs, &p.contrast);

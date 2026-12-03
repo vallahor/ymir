@@ -1087,15 +1087,10 @@ pub const AskCard = struct {
                 }
             }
         }
-        const chev_icon: ymui.command.Icon = if (card.collapsed) .chevron_right else .chevron_down;
-        const fold_id = try ymui.label(ctx, @src(), chev_icon.glyph(), .{
-            .tag = "ask_fold",
-            .icon = chev_icon,
-            .color = .muted,
-            .wrap = .none,
-        });
+        try ymui.components.Chevron.put(ctx, @src(), !card.collapsed, .{ .tag = "ask_fold" });
         var fold_clicked = false;
-        if (ctx.target_of(fold_id)) |target| {
+        const fold_target = if (ctx.find_tag("ask_fold")) |id| ctx.target_of(id) else null;
+        if (fold_target) |target| {
             if (ymui.element.clicked(ctx, @src(), target)) {
                 card.collapsed = !card.collapsed;
                 ctx.refresh(@src());
@@ -1594,60 +1589,21 @@ pub const AskCard = struct {
         const row_key: ymui.id.Key = .{ .number = index };
         const row_id = try ctx.make_id(@src(), row_key);
         const hot = if (ctx.target_of(row_id)) |target| ctx.hovered(target) else false;
-        try ymui.element.box_open(ctx, row_id, .{
-            .tag = "ask_option",
-            .direction = .row,
-            .width = .grow,
-            .padding_x = .md,
-            .padding_y = .sm,
-            .gap = .sm,
-            .align_y = .center,
-            .fill = if (on or keyed) .selection else if (hot) .hover else .none,
-        });
-        if (position < DIGITS.len or q.kind == .rank) {
-            const place = if (position < DIGITS.len) DIGITS[position..][0..1] else "·";
-            try ymui.Kbd.draw(ctx, @src(), place, .{ .key = row_key });
-        }
+        const hint = if (position < DIGITS.len)
+            DIGITS[position..][0..1]
+        else if (q.kind == .rank) "·" else "";
         const opt_layout = measure_option_row(ctx, option, text_w, scale, cells);
-        const color: ymui.command.ColorToken = if (on or hot) .strong else .text;
-        if (opt_layout.inline_desc) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = row_key,
-                .width = .grow,
-                .gap = .sm,
-                .align_y = .center,
-            });
-            _ = try ymui.label(ctx, @src(), option.label, .{
-                .key = row_key,
-                .color = color,
-                .wrap = .none,
-            });
-            if (option.description.len > 0) {
-                _ = try ymui.label(ctx, @src(), option.description, .{
-                    .key = row_key,
-                    .role = .small,
-                    .color = .muted,
-                    .wrap = .none,
-                });
-            }
-            ymui.row_end(ctx);
-        } else {
-            _ = try ymui.column_begin(ctx, @src(), .{ .key = row_key, .width = .grow });
-            _ = try ymui.label(ctx, @src(), option.label, .{
-                .key = row_key,
-                .color = color,
-                .wrap = .words,
-            });
-            if (option.description.len > 0) {
-                _ = try ymui.label(ctx, @src(), option.description, .{
-                    .key = row_key,
-                    .role = .small,
-                    .color = .muted,
-                    .wrap = .words,
-                });
-            }
-            ymui.column_end(ctx);
-        }
+        var tree = ymui.elements.open(ctx);
+        defer tree.close();
+        var row = try tree.begin(ctx, ymui.components.OptionRow.new(.{
+            .hint = hint,
+            .label = option.label,
+            .description = option.description,
+            .one_line = opt_layout.inline_desc,
+            .picked = on,
+            .keyed = keyed,
+            .hot = hot,
+        }).with_id(row_id).tag("ask_option"));
         // What the option is based on, before the badge.
         const chip_max = chip_width_max(ctx, OPTION_CHIP_POINTS_MAX);
         for (option.refs, 0..) |ref, at| {
@@ -1681,7 +1637,7 @@ pub const AskCard = struct {
                 card.sync_shown();
             }
         }
-        ymui.box_end(ctx);
+        row.end(ctx);
         // A click only picks: Select or Next goes on.
         const target = ctx.target_of(row_id) orelse return;
         if (ymui.element.clicked(ctx, @src(), target)) {
@@ -1754,7 +1710,9 @@ pub const AskCard = struct {
             .gap = .sm,
             .align_y = .start,
         });
-        if (count < DIGITS.len) try ymui.Kbd.draw(ctx, @src(), DIGITS[count..][0..1], .{});
+        if (count < DIGITS.len) {
+            try ymui.components.KeyHint.put(ctx, @src(), DIGITS[count..][0..1], .{});
+        }
         const measured_lines = field_lines(ctx, draft.text(), text_w);
         const lines: u16 = if (measured_lines > 1)
             @min(OTHER_LINES_MAX, measured_lines + 1)

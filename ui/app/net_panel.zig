@@ -3,8 +3,12 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const ymir_client = @import("ymir_client");
 const controls = @import("settings_controls.zig");
+const PageColumn = ymui.components.PageColumn;
 
 const wire = ymir_client.wire;
 const nets = ymir_client.nets;
@@ -315,14 +319,9 @@ pub const Panel = struct {
 
     pub fn draw(panel: *Panel, ctx: *Context, width: f32, has_session: bool) Error!void {
         _ = width;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "net_panel",
-            .width = .grow,
-            .height = .grow,
-            .clip_x = true,
-            .clip_y = true,
-        });
-        defer ymui.column_end(ctx);
+        const pane = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("net_panel").size_full().overflow_hidden());
+        defer pane.end(ctx);
 
         if (!has_session) {
             try draw_empty(ctx, .layers, "Open a session to inspect durable nets");
@@ -397,16 +396,10 @@ pub const Panel = struct {
     }
 
     fn draw_selector_bar(panel: *Panel, ctx: *Context) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "net_toolbar",
-            .width = .grow,
-            .padding = .sm,
-            .gap = .xs,
-            .fill = .raised,
-            .align_y = .center,
-            .clip_x = true,
-        });
-        defer ymui.row_end(ctx);
+        const toolbar = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("net_toolbar").w(.grow).p(.sm).gap(.xs).items_center().bg(.raised)
+            .overflow_x_hidden());
+        defer toolbar.end(ctx);
 
         const FilterChoice = struct {
             state: ?wire.NetRunState,
@@ -451,13 +444,9 @@ pub const Panel = struct {
 
     fn draw_run_list(panel: *Panel, ctx: *Context) Error!void {
         if (panel.state.runs.items.len == 0) return;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "net_run_list",
-            .width = .grow,
-            .padding = .xs,
-            .gap = .xs,
-        });
-        defer ymui.column_end(ctx);
+        const run_list = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("net_run_list").w(.grow).p(.xs).gap(.xs));
+        defer run_list.end(ctx);
 
         const visible = @min(panel.state.runs.items.len, 6);
         for (panel.state.runs.items[0..visible], 0..) |run, idx| {
@@ -468,13 +457,10 @@ pub const Panel = struct {
             const label = std.mem.print(&label_buf, "{s}  {s}", .{ run.run, run.name }) catch
                 run.name;
 
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .width = .grow,
-                .gap = .xs,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row_id = try ctx.make_id(@src(), .{ .number = idx });
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                .with_id(row_id));
+            defer row.end(ctx);
 
             if (try ymui.Button.draw(ctx, @src(), label, .{
                 .key = .{ .number = idx },
@@ -521,15 +507,9 @@ pub const Panel = struct {
     }
 
     fn draw_detail_header(panel: *Panel, ctx: *Context, detail: *const nets.RunDetail) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "net_header",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .sm,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
+        const header = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("net_header").w(.grow).px(.sm).py(.xs).gap(.sm).items_center());
+        defer header.end(ctx);
 
         _ = try ymui.label(ctx, @src(), detail.name, .{ .role = .bold, .wrap = .none });
         _ = try ymui.label(ctx, @src(), detail.run, .{
@@ -561,15 +541,9 @@ pub const Panel = struct {
     }
 
     fn draw_controls_bar(panel: *Panel, ctx: *Context, detail: *const nets.RunDetail) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "net_controls",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .xs,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
+        const controls_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("net_controls").w(.grow).px(.sm).py(.xs).gap(.xs).items_center());
+        defer controls_row.end(ctx);
 
         const ControlButton = struct {
             action: wire.NetControlAction,
@@ -602,15 +576,9 @@ pub const Panel = struct {
     }
 
     fn draw_view_tabs(panel: *Panel, ctx: *Context, detail: *const nets.RunDetail) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "net_subtabs",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .xs,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
+        const subtabs = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("net_subtabs").w(.grow).px(.sm).py(.xs).gap(.xs).items_center());
+        defer subtabs.end(ctx);
 
         var history_buf: [32]u8 = undefined;
         const history_label = std.mem.print(
@@ -639,11 +607,11 @@ pub const Panel = struct {
     }
 
     fn draw_graph_tab(panel: *Panel, ctx: *Context, detail: *const nets.RunDetail) Error!void {
-        _ = try controls.page_column_begin(ctx, @src(), .{
-            .tag = "net_graph_view",
-            .key = .{ .text = detail.run },
-        });
-        defer controls.page_column_end(ctx);
+        _ = try PageColumn.new()
+            .tag("net_graph_view")
+            .key(.{ .text = detail.run })
+            .begin(ctx, @src());
+        defer PageColumn.end(ctx);
 
         if (detail.purpose.len > 0) {
             _ = try ymui.label(ctx, @src(), detail.purpose, .{ .color = .muted });
@@ -698,11 +666,11 @@ pub const Panel = struct {
     }
 
     fn draw_history_tab(panel: *Panel, ctx: *Context, detail: *const nets.RunDetail) Error!void {
-        _ = try controls.page_column_begin(ctx, @src(), .{
-            .tag = "net_history_view",
-            .key = .{ .text = detail.run },
-        });
-        defer controls.page_column_end(ctx);
+        _ = try PageColumn.new()
+            .tag("net_history_view")
+            .key(.{ .text = detail.run })
+            .begin(ctx, @src());
+        defer PageColumn.end(ctx);
 
         if (detail.log.len == 0) {
             _ = try ymui.label(ctx, @src(), "No log entries recorded yet.", .{ .color = .muted });
@@ -712,12 +680,8 @@ pub const Panel = struct {
         const log_count: i32 = @intCast(detail.log.len);
         var scrub_val: i32 = if (panel.replay_index) |idx| @intCast(idx) else log_count;
 
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "net_replay_bar",
-            .width = .grow,
-            .gap = .xs,
-            .align_y = .center,
-        });
+        const replay_bar = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+            .at(@src()).tag("net_replay_bar"));
         if (try ymui.Button.draw(ctx, @src(), "Prev", .{
             .tag = "net_replay_prev",
             .variant = .subtle,
@@ -753,7 +717,7 @@ pub const Panel = struct {
             panel.replay_index = null;
             ctx.refresh(@src());
         }
-        ymui.row_end(ctx);
+        replay_bar.end(ctx);
 
         if (panel.replay_index) |idx| {
             _ = panel.replay_arena.reset(.retain_capacity);
@@ -776,13 +740,10 @@ pub const Panel = struct {
             var summary_buf: [160]u8 = undefined;
             const summary = format_log_summary(&summary_buf, entry);
 
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = idx },
-                .width = .grow,
-                .gap = .xs,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row_id = try ctx.make_id(@src(), .{ .number = idx });
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                .with_id(row_id));
+            defer row.end(ctx);
 
             const kind_look = event_badge(entry.kind);
             try ymui.Badge.draw(ctx, @src(), kind_look.label, .{
@@ -805,18 +766,14 @@ pub const Panel = struct {
 
     fn draw_edit_tab(panel: *Panel, ctx: *Context, detail: *const nets.RunDetail) Error!void {
         try panel.ensure_editor_storage();
-        _ = try controls.page_column_begin(ctx, @src(), .{
-            .tag = "net_edit_view",
-            .key = .{ .text = detail.run },
-        });
-        defer controls.page_column_end(ctx);
+        _ = try PageColumn.new()
+            .tag("net_edit_view")
+            .key(.{ .text = detail.run })
+            .begin(ctx, @src());
+        defer PageColumn.end(ctx);
 
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "net_edit_bar",
-            .width = .grow,
-            .gap = .xs,
-            .align_y = .center,
-        });
+        const edit_bar = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src())
+            .tag("net_edit_bar"));
         if (try ymui.Button.draw(ctx, @src(), "Apply edit", .{
             .tag = "net_edit_save",
             .variant = .primary,
@@ -848,7 +805,7 @@ pub const Panel = struct {
             .color = .muted,
             .wrap = .none,
         });
-        ymui.row_end(ctx);
+        edit_bar.end(ctx);
 
         if (panel.editor_stale_digest) {
             const stale_res = try ymui.Alert.new(.warning)
@@ -908,15 +865,9 @@ pub const Panel = struct {
 };
 
 fn draw_empty(ctx: *Context, icon: Icon, title: []const u8) Error!void {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .grow,
-        .align_x = .center,
-        .align_y = .center,
-        .padding = .lg,
-        .gap = .sm,
-    });
-    defer ymui.column_end(ctx);
+    const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+        .size_full().p(.lg).gap(.sm).items_center().justify_center());
+    defer column.end(ctx);
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .muted });
     _ = try ymui.label(ctx, @src(), title, .{ .tag = "net_notice", .role = .bold });
 }
@@ -952,23 +903,12 @@ fn draw_place_card(
 ) Error!void {
     var tag_buf: [24]u8 = undefined;
     const tag = std.mem.print(&tag_buf, "net_place_{d}", .{idx}) catch unreachable;
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = idx },
-        .tag = tag,
-        .width = .grow,
-        .padding = .sm,
-        .gap = .xs,
-        .fill = .raised,
-        .border = .thin,
-        .radius = .round,
-    });
-    defer ymui.column_end(ctx);
+    const column_id = try ctx.make_id(@src(), .{ .number = idx });
+    const column = try elements.open(ctx).begin_and_close(ctx, kit.RaisedCard.new()
+        .with_id(column_id).tag(tag));
+    defer column.end(ctx);
 
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .xs,
-        .align_y = .center,
-    });
+    const title_row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
     _ = try ymui.label(ctx, @src(), name, .{ .role = .bold, .wrap = .none });
     var count_buf: [40]u8 = undefined;
     const count_text = if (capacity > 0)
@@ -985,7 +925,7 @@ fn draw_place_card(
     if (note.len > 0) {
         _ = try ymui.label(ctx, @src(), note, .{ .role = .small, .color = .muted });
     }
-    ymui.row_end(ctx);
+    title_row.end(ctx);
 
     if (tokens.len == 0) {
         _ = try ymui.label(ctx, @src(), "(empty)", .{ .role = .small, .color = .muted });
@@ -1020,23 +960,13 @@ fn draw_transitions(
     for (transitions, 0..) |tr, idx| {
         var tag_buf: [24]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "net_trans_{d}", .{idx}) catch unreachable;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .number = idx },
-            .tag = tag,
-            .width = .grow,
-            .padding = .sm,
-            .gap = .xs,
-            .fill = .raised,
-            .border = .thin,
-            .radius = .round,
-        });
-        defer ymui.column_end(ctx);
+        const column_id = try ctx.make_id(@src(), .{ .number = idx });
+        const column = try elements.open(ctx).begin_and_close(ctx, kit.RaisedCard.new()
+            .with_id(column_id).tag(tag));
+        defer column.end(ctx);
 
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .gap = .xs,
-            .align_y = .center,
-        });
+        const title_row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+            .at(@src()));
         _ = try ymui.label(ctx, @src(), tr.name, .{ .role = .bold, .wrap = .none });
         const h_look = handler_badge(tr.handler);
         try ymui.Badge.draw(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
@@ -1049,7 +979,7 @@ fn draw_transitions(
             const open_txt = std.mem.print(&open_buf, "{d} open", .{open_for_tr}) catch "open";
             try ymui.Badge.draw(ctx, @src(), open_txt, .{ .tone = .warning });
         }
-        ymui.row_end(ctx);
+        title_row.end(ctx);
 
         var arc_buf: [256]u8 = undefined;
         const arcs = format_arcs(&arc_buf, tr);
@@ -1064,28 +994,18 @@ fn draw_open_ops(ctx: *Context, ops: []const nets.OpenOp) Error!void {
     for (ops, 0..) |op, idx| {
         var tag_buf: [24]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "net_op_{d}", .{idx}) catch unreachable;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .number = idx },
-            .tag = tag,
-            .width = .grow,
-            .padding = .sm,
-            .gap = .xs,
-            .fill = .raised,
-            .border = .thin,
-            .radius = .round,
-        });
-        defer ymui.column_end(ctx);
+        const column_id = try ctx.make_id(@src(), .{ .number = idx });
+        const column = try elements.open(ctx).begin_and_close(ctx, kit.RaisedCard.new()
+            .with_id(column_id).tag(tag));
+        defer column.end(ctx);
 
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .gap = .xs,
-            .align_y = .center,
-        });
+        const title_row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+            .at(@src()));
         _ = try ymui.label(ctx, @src(), op.id, .{ .role = .mono, .color = .strong, .wrap = .none });
         _ = try ymui.label(ctx, @src(), op.transition, .{ .role = .bold, .wrap = .none });
         const h_look = handler_badge(op.handler);
         try ymui.Badge.draw(ctx, @src(), h_look.label, .{ .tone = h_look.tone });
-        ymui.row_end(ctx);
+        title_row.end(ctx);
 
         if (op.args.len > 0) {
             var args_buf: [TOKEN_PREVIEW_BYTES_MAX + 4]u8 = undefined;
@@ -1107,22 +1027,11 @@ fn draw_open_ops(ctx: *Context, ops: []const nets.OpenOp) Error!void {
 }
 
 fn draw_replay_card(ctx: *Context, snap: nets.ReplaySnapshot) Error!void {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "net_replay_snapshot",
-        .width = .grow,
-        .padding = .sm,
-        .gap = .xs,
-        .fill = .raised,
-        .border = .thin,
-        .radius = .round,
-    });
-    defer ymui.column_end(ctx);
+    const replay_snapshot = try elements.open(ctx).begin_and_close(ctx, kit.RaisedCard.new()
+        .at(@src()).tag("net_replay_snapshot"));
+    defer replay_snapshot.end(ctx);
 
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .xs,
-        .align_y = .center,
-    });
+    const title_row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
     var head_buf: [64]u8 = undefined;
     const head = std.mem.print(
         &head_buf,
@@ -1134,7 +1043,7 @@ fn draw_replay_card(ctx: *Context, snap: nets.ReplaySnapshot) Error!void {
     try ymui.Badge.draw(ctx, @src(), s_look.label, .{ .tone = s_look.tone });
     const k_look = event_badge(snap.kind);
     try ymui.Badge.draw(ctx, @src(), k_look.label, .{ .tone = k_look.tone });
-    ymui.row_end(ctx);
+    title_row.end(ctx);
 
     for (snap.places, 0..) |place, idx| {
         var row_buf: [96]u8 = undefined;
@@ -1156,26 +1065,16 @@ fn draw_replay_card(ctx: *Context, snap: nets.ReplaySnapshot) Error!void {
 }
 
 fn draw_refusals(ctx: *Context, refusals: []const nets.Refusal) Error!void {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "net_refusals",
-        .width = .grow,
-        .padding = .sm,
-        .gap = .xs,
-        .fill = .raised,
-        .border = .thin,
-        .radius = .round,
-    });
-    defer ymui.column_end(ctx);
+    const refusal_list = try elements.open(ctx).begin_and_close(ctx, kit.RaisedCard.new().at(@src())
+        .tag("net_refusals"));
+    defer refusal_list.end(ctx);
 
     _ = try ymui.label(ctx, @src(), "Validation refusals", .{ .role = .bold, .color = .danger });
     for (refusals, 0..) |refusal, idx| {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = idx },
-            .width = .grow,
-            .gap = .xs,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
+        const row_id = try ctx.make_id(@src(), .{ .number = idx });
+        const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+            .with_id(row_id));
+        defer row.end(ctx);
 
         const look = refusal_badge(refusal.kind);
         try ymui.Badge.draw(ctx, @src(), look.label, .{ .tone = look.tone });

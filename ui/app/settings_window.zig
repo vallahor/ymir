@@ -6,6 +6,9 @@ const std = @import("std");
 const ymui = @import("ymui");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
+const PageColumn = ymui.components.PageColumn;
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 const Spacing = @import("spacing.zig");
 const FontSettings = @import("FontSettings.zig");
 const settings_fff = @import("settings_fff.zig");
@@ -81,7 +84,7 @@ const TitleBar = struct {
             .child(div().w_full().h_full());
         if (bar.restore_shown) {
             const restore = if (bar.sizes.narrow)
-                ymui.components.IconButton.new("settings_restore", controls.RESET_ICON).size(.md)
+                ymui.components.IconButton.new("settings_restore", SettingsRow.RESET_ICON).size(.md)
                     .tooltip_with("Restore defaults", .{ .side = .below })
             else
                 ymui.components.Button.new("settings_restore").label("Restore defaults");
@@ -227,15 +230,14 @@ pub const Window = struct {
             return;
         }
         const current = window.general_thinking();
-        const line = try controls.settings_row_begin(ctx, @src(), .{
-            .tag = "thinking_general_row",
-            .title = "Thinking",
-            .description = "How much the model thinks before it answers; adaptive: the model " ++
-                "decides. A session takes it when it starts; its model menu changes a session's own.",
-            .dirty = current.len > 0,
-            .control_below = true,
-        });
-        defer controls.settings_row_end(ctx);
+        const line = try SettingsRow.new("Thinking")
+            .tag("thinking_general_row")
+            .description("How much the model thinks before it answers; adaptive: the model " ++
+                "decides. A session takes it when it starts; its model menu changes a session's own.")
+            .dirty(current.len > 0)
+            .control_below(true)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (line.reset) {
             window.set_general_thinking("");
             ctx.refresh(@src());
@@ -1072,11 +1074,11 @@ pub const Window = struct {
     ) Error!?Action {
         const page = window.schema_page orelse {
             window.reveal = 0;
-            _ = try controls.page_column_begin(ctx, @src(), .{
-                .tag = "settings_rows",
-                .max_width = controls.PAGE_WIDTH_MAX,
-            });
-            defer controls.page_column_end(ctx);
+            _ = try PageColumn.new()
+                .tag("settings_rows")
+                .max_width(controls.PAGE_WIDTH_MAX)
+                .begin(ctx, @src());
+            defer PageColumn.end(ctx);
             // With no path from the arguments, the row shows the executable path that
             // `set_executable` kept (already shortened).
             var about = window.about;
@@ -1093,21 +1095,21 @@ pub const Window = struct {
             window.reveal -= 1;
             ctx.refresh(@src());
         }
-        _ = try controls.page_column_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(page) },
-            .tag = "settings_rows",
-            .max_width = if (page == .appearance and ctx.metrics.unit == .pixel)
+        _ = try PageColumn.new()
+            .key(.{ .number = @backingInt(page) })
+            .tag("settings_rows")
+            .max_width(if (page == .appearance and ctx.metrics.unit == .pixel)
                 960
             else
-                controls.PAGE_WIDTH_MAX,
-            .reveal = reveal,
-        });
-        defer controls.page_column_end(ctx);
+                controls.PAGE_WIDTH_MAX)
+            .reveal(reveal)
+            .begin(ctx, @src());
+        defer PageColumn.end(ctx);
         ctx.tab_group_begin(2, false);
         defer ctx.tab_group_end();
         const pixel = ctx.metrics.unit == .pixel;
         if (page == .appearance and pixel) {
-            try controls.section_header(ctx, @src(), "Display", .{});
+            try SectionHeader.new("Display").show(ctx, @src());
             try SettingsPages.draw_appearance_scale(ctx, client_settings, contrast);
             try rich_blocks_row(ctx, chat_rich_blocks);
             try shadows_row(ctx, shadows);
@@ -1118,7 +1120,7 @@ pub const Window = struct {
                 null;
             try @import("settings_themes.zig").draw(ctx, &window.select, themes);
             try @import("spacing_settings.zig").draw(ctx, spacing, fonts, ui_font, code_font);
-            try controls.section_header(ctx, @src(), "Layout", .{});
+            try SectionHeader.new("Layout").show(ctx, @src());
             try SettingsPages.draw_appearance_layout(ctx, client_settings);
             return action;
         }
@@ -1294,35 +1296,32 @@ pub const Window = struct {
     }
 
     fn rich_blocks_row(ctx: *Context, enabled: *bool) Error!void {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Rich blocks in chat",
-            .description = "Show charts, plots and tables instead of their source text.",
-            .dirty = !enabled.*,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("Rich blocks in chat")
+            .description("Show charts, plots and tables instead of their source text.")
+            .dirty(!enabled.*)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) enabled.* = true;
         _ = try ymui.Toggle.draw(ctx, @src(), "", enabled, .{ .tag = "chat_rich_blocks" });
     }
 
     fn shadows_row(ctx: *Context, enabled: *bool) Error!void {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Shadows",
-            .description = "Show drop shadows under menus, popups, tab bars and cards.",
-            .dirty = !enabled.*,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("Shadows")
+            .description("Show drop shadows under menus, popups, tab bars and cards.")
+            .dirty(!enabled.*)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) enabled.* = true;
         _ = try ymui.Toggle.draw(ctx, @src(), "", enabled, .{ .tag = "shadows" });
     }
 
     fn reduce_motion_row(ctx: *Context, motion: *Motion) Error!void {
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Reduce motion",
-            .description = "No shimmer on running work, no pulsing dots, " ++
-                "jumps instead of animated scrolls. Starts as macOS's Reduce motion",
-            .dirty = motion.enabled != motion.system_default,
-        });
-        defer controls.settings_row_end(ctx);
+        const row = try SettingsRow.new("Reduce motion")
+            .description("No shimmer on running work, no pulsing dots, " ++
+                "jumps instead of animated scrolls. Starts as macOS's Reduce motion")
+            .dirty(motion.enabled != motion.system_default)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (row.reset) motion.enabled = motion.system_default;
         _ = try ymui.Toggle.draw(ctx, @src(), "", &motion.enabled, .{ .tag = "reduce_motion" });
         // The title and description also activate the switch. Its own control and the reset
@@ -1337,7 +1336,7 @@ pub const Window = struct {
         ctx: *Context,
         settings: schema_file.ContextSettings,
     ) Error!?Action {
-        try controls.section_header(ctx, @src(), "Context summary", .{});
+        try SectionHeader.new("Context summary").show(ctx, @src());
         const at = try window.context_limit(ctx, .at, settings.at);
         const keep = try window.context_limit(ctx, .keep, settings.keep);
         return at orelse keep;
@@ -1372,25 +1371,24 @@ pub const Window = struct {
             .at => "ctx_at",
             .keep => "ctx_keep",
         };
-        const row = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = @backingInt(limit) },
-            .tag = "settings_row",
-            .title = switch (limit) {
-                .at => "Summarize at",
-                .keep => "Keep",
-            },
+        const row = try SettingsRow.new(switch (limit) {
+            .at => "Summarize at",
+            .keep => "Keep",
+        })
+            .key(.{ .number = @backingInt(limit) })
+            .tag("settings_row")
             // src/i18n/i18n.odin:1955 (ctx_at_note) and :1958 (ctx_keep_note)
-            .description = switch (limit) {
+            .description(switch (limit) {
                 .at => "Context size where the model writes one summary of the older steps. " ++
                     "The default is the model's window less 15% (at least 16K), as in " ++
                     "opencode, but at most 180K; a set value may go up to that window limit. " ++
                     "Agents and workers read it at their next request",
                 .keep => "Tokens of the newest steps that stay as they are after a summary " ++
                     "(opencode: 15K). Agents and workers read it at their next request",
-            },
-            .dirty = tokens != null,
-        });
-        defer controls.settings_row_end(ctx);
+            })
+            .dirty(tokens != null)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         const picked = try controls.select(ctx, @src(), &window.select, labels, selected, .{
             .tag = key,
             .text = shown,
@@ -1431,15 +1429,10 @@ pub const Window = struct {
             const anchored = window.anchor == at or window.is_flashing(item_title, ctx.now_ms);
             switch (item) {
                 .page => unreachable,
-                .section => try controls.section_header(
-                    ctx,
-                    @src(),
-                    item_title,
-                    .{
-                        .key = .{ .number = at },
-                        .tag = if (anchored) "settings_anchor" else "settings_section",
-                    },
-                ),
+                .section => try SectionHeader.new(item_title)
+                    .key(.{ .number = at })
+                    .tag(if (anchored) "settings_anchor" else "settings_section")
+                    .show(ctx, @src()),
                 .row => |row| {
                     if (sandbox_row_hidden(palette, row)) continue;
                     const action = try window.schema_row_with_dir(
@@ -1478,7 +1471,7 @@ pub const Window = struct {
                 .context => "Context summary",
                 else => null,
             };
-            if (heading) |text| try controls.section_header(ctx, @src(), text, .{});
+            if (heading) |text| try SectionHeader.new(text).show(ctx, @src());
             _ = try ymui.label(ctx, @src(), EMPTY_PAGE, .{
                 .tag = "settings_empty",
                 .color = .muted,
@@ -1509,22 +1502,21 @@ pub const Window = struct {
             }) catch field.description()
         else
             field.description();
-        const line = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = row },
-            .tag = "settings_row",
-            .title = palette.catalog.title(&palette.schema, .{ .row = row }),
-            .description = description,
-            .dirty = if (field == .tools_mode and palette.model_tools.ready)
+        const line = try SettingsRow.new(palette.catalog.title(&palette.schema, .{ .row = row }))
+            .key(.{ .number = row })
+            .tag("settings_row")
+            .description(description)
+            .dirty(if (field == .tools_mode and palette.model_tools.ready)
                 palette.model_tools.has_default
             else
-                entry.dirty(),
-            .lit = lit,
-            .title_tag = if (anchored) "settings_anchor" else "",
+                entry.dirty())
+            .lit(lit)
+            .title_tag(if (anchored) "settings_anchor" else "")
             // The thinking select is wide: a narrow window puts it below the title, as
             // `draw_general_thinking` does.
-            .control_below = field == .thinking and !ctx.metrics.side_panel_fits(),
-        });
-        defer controls.settings_row_end(ctx);
+            .control_below(field == .thinking and !ctx.metrics.side_panel_fits())
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         if (anchored) window.anchor_id = line.id;
         const picked = switch (field) {
             .model, .fallback, .review_model => try window.model_select(ctx, palette, row, .{}),
@@ -1635,12 +1627,12 @@ pub const Window = struct {
         var label: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
         var title: [MODEL_LABEL_BYTES_MAX + "Tools for ".len]u8 = undefined;
         const shown = model_label(&label, name, catalog_name(palette, name));
-        const line = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .text = name },
-            .title = std.mem.print(&title, "Tools for {s}", .{shown}) catch unreachable,
-            .dirty = own != null,
-        });
-        defer controls.settings_row_end(ctx);
+        const row_title = std.mem.print(&title, "Tools for {s}", .{shown}) catch unreachable;
+        const line = try SettingsRow.new(row_title)
+            .key(.{ .text = name })
+            .dirty(own != null)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         const inherited = switch (tools.default) {
             .all => "Default · All",
             .codemode => "Default · Codemode",
@@ -1683,11 +1675,10 @@ pub const Window = struct {
             count += 1;
         }
         if (count == 0) return null;
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Tools for another model",
-            .description = "Adds a row for the model with the other mode",
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new("Tools for another model")
+            .description("Adds a row for the model with the other mode")
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         const items = labels[0 .. count + 1];
         const picked = try controls.select(ctx, @src(), &window.select, items, 0, .{
             .tag = "model_tools_add",
@@ -1822,21 +1813,20 @@ pub const Window = struct {
         const entry = &palette.schema.entries[row];
         const project = entry.layer == .project or entry.layer == .project_shared;
         var chosen: ?Action = null;
-        const line = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = row },
-            .tag = "settings_row",
-            .title = palette.catalog.title(&palette.schema, .{ .row = row }),
-            .description = index.Field.model.description(),
-            .dirty = entry.dirty() and !project,
-            .lit = window.anchor_lit(ctx, anchored),
-            .title_tag = if (anchored) "settings_anchor" else "",
-        });
+        const line = try SettingsRow.new(palette.catalog.title(&palette.schema, .{ .row = row }))
+            .key(.{ .number = row })
+            .tag("settings_row")
+            .description(index.Field.model.description())
+            .dirty(entry.dirty() and !project)
+            .lit(window.anchor_lit(ctx, anchored))
+            .title_tag(if (anchored) "settings_anchor" else "")
+            .begin(ctx, @src());
         if (anchored) window.anchor_id = line.id;
         const default_pick = try window.model_select(ctx, palette, row, .{
             .scope = .global,
             .shown = .global,
         });
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
         if (line.reset) {
             chosen = .{ .chosen = .{ .reset = .{ .entry = row, .scope = .global } } };
         } else chosen = default_pick;
@@ -1847,20 +1837,19 @@ pub const Window = struct {
             PROJECT_MODEL_TITLE
         else
             std.mem.print(&title_bytes, "Model for {s}", .{label}) catch PROJECT_MODEL_TITLE;
-        const own = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = PROJECT_MODEL_KEY },
-            .tag = "settings_row",
-            .title = project_title,
-            .description = PROJECT_MODEL_NOTE,
-            .dirty = project,
-        });
+        const own = try SettingsRow.new(project_title)
+            .key(.{ .number = PROJECT_MODEL_KEY })
+            .tag("settings_row")
+            .description(PROJECT_MODEL_NOTE)
+            .dirty(project)
+            .begin(ctx, @src());
         const project_pick = try window.model_select(ctx, palette, row, .{
             .scope = .project,
             .shown = .project,
             .unset = "The default model",
             .tag = "model_project",
         });
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
         if (own.reset) {
             chosen = .{ .chosen = .{ .reset = .{ .entry = row, .scope = .project } } };
         } else if (project_pick != null) chosen = project_pick;
@@ -1871,18 +1860,17 @@ pub const Window = struct {
     /// The reopen toggle: on, a session goes on with its own model; a client setting.
     /// reference: src/gui/app_settings_models.odin:69
     fn reopen_row(ctx: *Context, client: *SettingsPages.ClientSettings) Error!void {
-        const reopen = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = REOPEN_KEY },
-            .tag = "settings_row",
-            .title = REOPEN_TITLE,
-            .description = REOPEN_NOTE,
-            .dirty = client.reopen_default,
-        });
+        const reopen = try SettingsRow.new(REOPEN_TITLE)
+            .key(.{ .number = REOPEN_KEY })
+            .tag("settings_row")
+            .description(REOPEN_NOTE)
+            .dirty(client.reopen_default)
+            .begin(ctx, @src());
         var reopen_own = !client.reopen_default;
         const flipped = try ymui.Toggle.draw(ctx, @src(), "", &reopen_own, .{
             .tag = "model_reopen",
         });
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
         if (reopen.reset) {
             client.reopen_default = false;
             ctx.refresh(@src());

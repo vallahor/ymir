@@ -16,6 +16,8 @@ const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
 const TextBuffer = ymui.text_input.TextBuffer;
+const elements = ymui.elements;
+const div = elements.div;
 const RemoteError = ymir_client.client.RemoteError;
 const Timeline = ymir_client.timeline.Timeline;
 const assert = std.debug.assert;
@@ -1178,37 +1180,33 @@ pub const Composer = struct {
         link: bool,
     ) ymui.context.Error!bool {
         const pixels = ctx.metrics.unit == .pixel;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .{ .fixed = ctx.metrics.line },
-            .gap = if (pixels) .toolbar_pad else .none,
-            .align_y = .center,
-            // A clipping row does not shrink its children: in pixels the text slot clips, so
-            // the close stays at the right end.
-            .clip_x = !pixels,
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const line = div().w(.grow).h(.{ .fixed = ctx.metrics.line })
+            .gap(if (pixels) .toolbar_pad else .none).items_center();
+        // A clipping row does not shrink its children: in pixels the text slot clips, so the
+        // close stays at the right end.
+        if (!pixels) _ = line.overflow_x_hidden();
+        var row = try tree.begin(ctx, line);
+        defer row.end(ctx);
+        const notice_text = elements.text(composer.notice()).tag("notice").whitespace_nowrap()
+            .text_color(switch (composer.notice_level) {
+            .info => .muted,
+            .failure => .danger,
         });
-        defer ymui.row_end(ctx);
-        const text_slot = if (pixels) try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .clip_x = true,
-            .tag = "notice_body",
-        }) else ymui.Id.none;
+        if (!pixels) {
+            try row.lower(ctx, notice_text);
+            return false;
+        }
+        const text_slot = try ctx.make_id(@src(), .none);
         var link_fired = false;
-        if (pixels and link) {
+        if (link) {
             const hit = try ymui.element.interact(ctx, @src(), text_slot, .{ .tab = null });
             if (hit.hovered) ctx.extras.pointer = .hand;
             link_fired = hit.fired();
         }
-        _ = try ymui.label(ctx, @src(), composer.notice(), .{
-            .tag = "notice",
-            .color = switch (composer.notice_level) {
-                .info => .muted,
-                .failure => .danger,
-            },
-            .wrap = .none,
-        });
-        if (!pixels) return false;
-        ymui.row_end(ctx);
+        try row.lower(ctx, div().with_id(text_slot).tag("notice_body").w(.grow)
+            .overflow_x_hidden().child(notice_text));
         const available = width - ctx.metrics.line - ctx.metrics.gap(.toolbar_pad);
         if (ctx.text_size(.ui, composer.notice()).width > available) {
             try ymui.Tooltip.new(text_slot).text(composer.notice()).side(.above).show(ctx);
@@ -1258,74 +1256,58 @@ pub const Composer = struct {
         try composer.take_image_remove(ctx, gpa);
         if (options.height != composer.height_drawn) ctx.refresh(@src());
         composer.height_drawn = options.height;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "composer",
-            .width = .grow,
-            .height = .{ .fixed = options.height },
-            .align_y = .end,
-        });
+        // The footer mounts a view with listeners inside the card: each box frees the builders.
+        var tree = elements.open(ctx);
+        const column = try tree.begin_free(ctx, div().flex_col().tag("composer").w(.grow)
+            .h(.{ .fixed = options.height }).justify_end());
         if (!pixels and composer.notice_len > 0) {
             _ = try composer.draw_notice(ctx, options.width, false);
         }
         composer.exclude_id = .none;
         if (composer.shell()) |kind| {
             // The tag says what Enter does before the line goes.
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .{ .fixed = frame_metrics.line },
-                .clip_x = true,
-                .align_y = .center,
-                .gap = .sm,
-            });
+            var shell_tree = elements.open(ctx);
+            defer shell_tree.close();
+            var row = try shell_tree.begin(ctx, div().w(.grow).h(.{ .fixed = frame_metrics.line })
+                .overflow_x_hidden().items_center().gap(.sm));
+            defer row.end(ctx);
             composer.exclude_id = try ctx.make_id(@src(), .none);
             const hit = try ymui.element.interact(ctx, @src(), composer.exclude_id, .{
                 .disabled = !options.focused,
             });
             if (hit.fired()) composer.exclude = !composer.exclude;
-            try ymui.element.box_open(ctx, composer.exclude_id, .{
-                .tag = "shell_exclude",
-                .semantic = .toggle,
-                .padding_x = .xs,
-                .fill = if (hit.focused) .selection else if (hit.hovered) .hover else .surface,
-            });
             const label = " Exclude from model context (F6)";
             const state = if (composer.exclude) "[x]" ++ label else "[ ]" ++ label;
-            _ = try ymui.label(ctx, @src(), state, .{ .role = .small, .wrap = .none });
-            ymui.box_end(ctx);
-            _ = try ymui.label(ctx, @src(), switch (kind) {
+            const fill: ymui.command.ColorToken = if (hit.focused)
+                .selection
+            else if (hit.hovered) .hover else .surface;
+            try row.lower(ctx, div().with_id(composer.exclude_id).tag("shell_exclude")
+                .semantic(.toggle).px(.xs).bg(fill)
+                .child(elements.text(state).text_role(.small).whitespace_nowrap()));
+            const shell_tag = switch (kind) {
                 .sandboxed => "! policy and sandbox",
                 .bypass => "!! no policy check, no sandbox",
-            }, .{
-                .tag = "shell_tag",
-                .color = switch (kind) {
-                    .sandboxed => .accent,
-                    .bypass => .danger,
-                },
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
+            };
+            try row.lower(ctx, elements.text(shell_tag).tag("shell_tag").whitespace_nowrap()
+                .text_color(switch (kind) {
+                .sandboxed => .accent,
+                .bypass => .danger,
+            }));
         }
         const editing = options.focused and !composer.exclude_focused(ctx);
-        const card_id = try ymui.column_begin(ctx, @src(), .{
-            .tag = "prompt_card",
-            .width = .grow,
-            .height = .grow,
-            .padding = if (pixels) .none else .md,
-            .overlay_border = pixels,
-            .border = if (editing) .focus else .thin,
-            .border_color = if (editing) .focus else .border,
-            .fill = if (pixels) .input else .background,
-            .radius = .pill,
-            .clip_y = true,
-        });
-        if (pixels) {
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .grow,
-                .padding_x = .toolbar_pad,
-                .padding_top = .sm,
-            });
-        }
+        const card_id = try ctx.make_id(@src(), .none);
+        var card_tree = elements.open(ctx);
+        const card_box = div().with_id(card_id).flex_col().tag("prompt_card").w(.grow).h(.grow)
+            .p(if (pixels) .none else .md).border(if (editing) .focus else .thin)
+            .border_color(if (editing) .focus else .border).bg(if (pixels) .input else .background)
+            .rounded(.pill).overflow_y_hidden();
+        if (pixels) _ = card_box.overlay_border();
+        const card = try card_tree.begin_free(ctx, card_box);
+        // In cells the field box has no padding: the field sits at its top, as over a spacer.
+        var field_tree = elements.open(ctx);
+        const field_box = div().flex_col().w(.grow).h(.grow);
+        if (pixels) _ = field_box.px(.toolbar_pad).pt(.sm);
+        const field = try field_tree.begin_free(ctx, field_box);
         try composer.undo.reserve(gpa);
         var paste_chip: PasteChip = .{
             .composer = composer,
@@ -1377,7 +1359,7 @@ pub const Composer = struct {
             options.can_find_files,
         );
         try composer.image_preview.draw_menu(ctx);
-        if (pixels) ymui.column_end(ctx) else try ymui.spacer(ctx, @src(), .none);
+        field.end(ctx);
         if (paste_chip.failed) |err| return err;
         composer.len = buffer.len;
         const action = try footer.draw(
@@ -1390,14 +1372,14 @@ pub const Composer = struct {
             if (composer.image_io != null) &composer.attach_open else null,
             options.stopping,
         );
-        ymui.column_end(ctx);
+        card.end(ctx);
         composer.typed_prefix = buffer.typed_prefix;
         composer.caret_to = buffer.caret_to;
         composer.undo_kept = buffer.undo_kept;
         composer.caret = input.caret;
         if (input.changed) composer.own_text();
         if (input.prefix_since != 0 or composer.shell() == null) composer.exclude = false;
-        ymui.column_end(ctx);
+        column.end(ctx);
         // The frame placed the box for the text before the keys: the next frame fits the new
         // text.
         if (input.changed) ctx.refresh(@src());

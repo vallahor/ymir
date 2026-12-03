@@ -2,6 +2,7 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SettingsRow = ymui.components.SettingsRow;
 
 const KEY = 0x102;
 const VERSION_BYTES_MAX = 64;
@@ -108,13 +109,12 @@ pub const State = struct {
         else
             "Reading the server's fff version…";
         {
-            _ = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = KEY },
-                .tag = "settings_row",
-                .title = "fff library",
-                .description = description,
-            });
-            defer controls.settings_row_end(ctx);
+            _ = try SettingsRow.new("fff library")
+                .key(.{ .number = KEY })
+                .tag("settings_row")
+                .description(description)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
             if (state.version.len > 0) try state.buttons(ctx);
         }
         try state.notes(ctx);

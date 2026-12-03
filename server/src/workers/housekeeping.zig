@@ -255,6 +255,14 @@ fn real_path(arena: Allocator, io: Io, path: []const u8) Allocator.Error!?[]cons
 }
 
 fn dirty_of(arena: Allocator, io: Io, tree: []const u8) Allocator.Error!Dirty {
+    const options: Io.Dir.OpenOptions = .{ .follow_symlinks = false };
+    var tree_dir = Io.Dir.cwd().openDir(io, tree, options) catch return .unknown;
+    defer tree_dir.close(io);
+    // No `.git` of its own: git would walk up and report the repository above it.
+    const has_git = artifacts.has_git(io, tree_dir, ".git") catch |err| switch (err) {
+        error.Canceled => return .unknown,
+    };
+    if (!has_git) return .unknown;
     const status = (try git(arena, io, tree, &.{
         "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal",
         "--ignored=matching",
@@ -267,7 +275,7 @@ fn dirty_of(arena: Allocator, io: Io, tree: []const u8) Allocator.Error!Dirty {
         ignored = .ignored;
         // A path in a regenerable folder at the root whose marker file is there too.
         const slash = std.mem.findScalar(u8, path, '/') orelse continue;
-        const build = artifacts.regenerable(io, tree, path[0..slash]) catch |err| switch (err) {
+        const build = artifacts.regenerable(io, tree_dir, path[0..slash]) catch |err| switch (err) {
             error.Canceled => return .unknown,
         };
         if (build) ignored = .build;
@@ -1194,6 +1202,25 @@ test "workers housekeeping: the leftover rows of one ended session read its bell
     try testing.expectEqual(2, snapshot.sessions.count());
     try testing.expectEqual(true, snapshot.sessions.get("s1"));
     try testing.expectEqual(false, snapshot.sessions.get("s2"));
+}
+
+// no reference test: src/worker_host/housekeep.odin:287 at a0301b53d runs git status in the
+// tree without a `.git` check, and git grep -n "housekeep_dirty" a0301b53d -- src finds no
+// test. Lesson 159: the check is better behavior (as in cleanup_artifacts.tree_work).
+test "workers housekeeping: a folder without .git is unknown; git does not read the parent" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try artifacts.test_build_repo(io, try arena.alloc(u8, 4 * 64 * 1024), root);
+    // A clean repository above an empty folder: git there would say "clean".
+    try tmp.dir.createDirPath(io, "yw_plain");
+    const plain = try arena.print("{s}/yw_plain", .{root});
+    try testing.expectEqual(Dirty.unknown, try dirty_of(arena, io, plain));
+    try testing.expectEqual(Dirty.clean, try dirty_of(arena, io, root));
 }
 
 // no reference test: Odin runs_all in src/worker_data/db.odin has no ROWS_MAX cap;

@@ -2,6 +2,9 @@
 //! lookup, and symmetric worker footer layout.
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const client = @import("ymir_client");
 const worker_tabs = @import("worker_tabs.zig");
 const status_file = @import("status.zig");
@@ -151,6 +154,22 @@ pub const CleanupPhase = enum(u8) {
             .{ "cleaning_up", .active },
         });
         return map.get(raw) orelse .none;
+    }
+};
+
+/// Closed set of what holds a worker (the wire's `held_by`, server/src/workers/info.zig:40).
+pub const HeldBy = enum(u8) {
+    none,
+    global,
+    session,
+    tree,
+    limit,
+    user,
+    lock,
+
+    pub fn parse(raw: []const u8) HeldBy {
+        if (raw.len == 0) return .none;
+        return std.meta.stringToEnum(HeldBy, raw) orelse .none;
     }
 };
 
@@ -372,23 +391,15 @@ pub fn draw_worker_status_row(
         activity_width,
         line / 20,
     );
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "worker_status",
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = line },
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
-    const usage_id = try ymui.row_begin(ctx, @src(), .{
-        .tag = "worker_status_usage",
-        .width = .{ .fixed = slots.usage.width },
-        .height = .{ .fixed = line },
-        .gap = .sm,
-        .align_y = .center,
-        .clip_x = true,
-    });
+    const status = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("worker_status")
+        .w(.{ .fixed = width }).h(.{ .fixed = line }).items_center());
+    defer status.end(ctx);
+    const usage_id = try ctx.make_id(@src(), .none);
+    const usage = try elements.open(ctx).begin_and_close(ctx, div().with_id(usage_id)
+        .tag("worker_status_usage").w(.{ .fixed = slots.usage.width }).h(.{ .fixed = line })
+        .gap(.sm).items_center().overflow_x_hidden());
     try draw_worker_usage(ctx, snapshot);
-    ymui.row_end(ctx);
+    usage.end(ctx);
     if (slots.usage.width > 0) {
         var tip_buf: [TIP_BYTES_MAX]u8 = undefined;
         try ymui.Tooltip.new(usage_id)
@@ -396,34 +407,21 @@ pub fn draw_worker_status_row(
             .side(.above)
             .show(ctx);
     }
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = @max(0, slots.activity.x - slots.usage.width) },
-    });
-    ymui.box_end(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .tag = "worker_status_activity",
-        .width = .{ .fixed = slots.activity.width },
-        .height = .{ .fixed = line },
-    });
+    try kit.Gap.put_w(ctx, @src(), slots.activity.x - slots.usage.width);
+    const status_activity = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .tag("worker_status_activity").w(.{ .fixed = slots.activity.width }).h(.{ .fixed = line }));
     const activity_slot: Rect = .{ .width = slots.activity.width, .height = line };
     try worker_center_label(ctx, activity_slot, activity, .small, .muted);
-    ymui.box_end(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = @max(0, slots.model.x - slots.activity.x - slots.activity.width) },
-    });
-    ymui.box_end(ctx);
+    status_activity.end(ctx);
+    try kit.Gap.put_w(ctx, @src(), slots.model.x - slots.activity.x - slots.activity.width);
     var label_buf: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
     const label = worker_model_label(snapshot, &label_buf);
     var fit_buf: [MODEL_LABEL_BYTES_MAX + 8]u8 = undefined;
     const fitted = worker_chrome_fit(ctx, label, .small, slots.model.width, &fit_buf);
-    const model_id = try ymui.row_begin(ctx, @src(), .{
-        .tag = "worker_status_model",
-        .width = .{ .fixed = slots.model.width },
-        .height = .{ .fixed = line },
-        .align_x = .end,
-        .align_y = .center,
-        .clip_x = true,
-    });
+    const model_id = try ctx.make_id(@src(), .none);
+    const model = try elements.open(ctx).begin_and_close(ctx, div().with_id(model_id)
+        .tag("worker_status_model").w(.{ .fixed = slots.model.width }).h(.{ .fixed = line })
+        .justify_end().items_center().overflow_x_hidden());
     if (fitted.len > 0) {
         _ = try ymui.label(ctx, @src(), fitted, .{
             .role = .small,
@@ -431,7 +429,7 @@ pub fn draw_worker_status_row(
             .wrap = .none,
         });
     }
-    ymui.row_end(ctx);
+    model.end(ctx);
     if (slots.model.width > 0 and label.len > 0) try ymui.Tooltip.new(model_id)
         .text(label)
         .side(.above)
@@ -496,19 +494,16 @@ pub fn worker_center_label(
     if (slot.width <= 0 or text.len == 0) return;
     var buf: [256]u8 = undefined;
     const fitted = worker_chrome_fit(ctx, text, role, slot.width, &buf);
-    const id = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = slot.width },
-        .height = if (slot.height > 0) .{ .fixed = slot.height } else .fit,
-        .align_x = .center,
-        .align_y = .center,
-        .clip_x = true,
-    });
+    const id = try ctx.make_id(@src(), .none);
+    const box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
+        .w(.{ .fixed = slot.width }).h(if (slot.height > 0) .{ .fixed = slot.height } else .fit)
+        .justify_center().items_center().overflow_x_hidden());
     _ = try ymui.label(ctx, @src(), fitted, .{
         .role = role,
         .color = color,
         .wrap = .none,
     });
-    ymui.box_end(ctx);
+    box.end(ctx);
     if (!std.mem.eql(u8, fitted, text)) {
         try ymui.Tooltip.new(id).text(text).side(.above).show(ctx);
     }

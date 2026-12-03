@@ -4,6 +4,8 @@ const WorkerProfiles = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 const model = @import("workers.zig");
 const state_file = @import("state.zig");
 const palette_file = @import("palette.zig");
@@ -270,7 +272,7 @@ fn draw_profiles_section(
     status: *const status_file.Status,
 ) Error!void {
     const narrow = ctx.metrics.size.width < 640 * ctx.metrics.line / 20;
-    try controls.section_header(ctx, @src(), "Worker profiles", .{});
+    try SectionHeader.new("Worker profiles").show(ctx, @src());
     _ = try ymui.label(ctx, @src(), "Which models the agents a session starts use, by role. " ++
         "ymir fills them into delegate calls that name no model. " ++
         "A new or empty session also starts with the Main model.", .{
@@ -424,11 +426,8 @@ fn rename_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
             else => {},
         }
     }
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Name",
-        .control_width = controls.px(ctx, 240, 24),
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new("Name").control_width(controls.px(ctx, 240, 24)).begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     var buffer: ymui.text_input.TextBuffer = .{
         .bytes = &profiles.name_bytes,
         .len = profiles.name_len,
@@ -520,13 +519,12 @@ fn wk_field(
     palette: ?*const palette_file.Palette,
 ) Error!void {
     const width = controls.px(ctx, 200, 20);
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .number = @backingInt(menu_kind) },
-        .title = label,
-        .description = desc,
-        .control_width = width,
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new(label)
+        .key(.{ .number = @backingInt(menu_kind) })
+        .description(desc)
+        .control_width(width)
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     try profiles.wk_button(
         ctx,
         value,
@@ -1050,12 +1048,11 @@ fn auto_fallback_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
             "account use their fallback until it resets. Running ones are not touched.",
         .{ @as(u32, @intFromFloat(NEAR_5H)), @as(u32, @intFromFloat(NEAR_WK)), NEAR_PACE },
     ) catch "";
-    const row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Fall back near a limit",
-        .description = note,
-        .dirty = config.manual,
-    });
-    defer controls.settings_row_end(ctx);
+    const row = try SettingsRow.new("Fall back near a limit")
+        .description(note)
+        .dirty(config.manual)
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (row.reset) {
         config.manual = false;
         profiles.changed = true;
@@ -1266,7 +1263,7 @@ fn draw_limits_section(
     select_state: *controls.Select,
     options: *PageOptions,
 ) Error!void {
-    try controls.section_header(ctx, @src(), "Worker limits", .{});
+    try SectionHeader.new("Worker limits").show(ctx, @src());
     const def = PageOptions.DEFAULT;
 
     try limit_row(
@@ -1319,14 +1316,13 @@ fn limit_row(
     def: i32,
     least: i32,
 ) Error!void {
-    const row = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .text = tag },
-        .title = title,
-        .description = note,
-        .dirty = value.* != def,
-        .control_width = controls.px(ctx, 120, 14),
-    });
-    defer controls.settings_row_end(ctx);
+    const row = try SettingsRow.new(title)
+        .key(.{ .text = tag })
+        .description(note)
+        .dirty(value.* != def)
+        .control_width(controls.px(ctx, 120, 14))
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (row.reset) {
         value.* = def;
         ctx.refresh(@src());
@@ -1376,14 +1372,13 @@ fn quota_row(
     value: *i32,
     def: i32,
 ) Error!void {
-    const row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Weekly quota confirm",
-        .description = "A new worker start asks you first when its model's plan has used " ++
-            "this much of its weekly quota. Off: never asks.",
-        .dirty = value.* != def,
-        .control_width = controls.px(ctx, 120, 14),
-    });
-    defer controls.settings_row_end(ctx);
+    const row = try SettingsRow.new("Weekly quota confirm")
+        .description("A new worker start asks you first when its model's plan has used " ++
+            "this much of its weekly quota. Off: never asks.")
+        .dirty(value.* != def)
+        .control_width(controls.px(ctx, 120, 14))
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (row.reset) {
         value.* = def;
         ctx.refresh(@src());
@@ -1432,15 +1427,14 @@ fn cleanup_row(
     value: *i32,
     def: i32,
 ) Error!void {
-    const row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Clean up finished workers",
-        .description = "Finished and failed workers leave the sidebar and their tabs close " ++
+    const row = try SettingsRow.new("Clean up finished workers")
+        .description("Finished and failed workers leave the sidebar and their tabs close " ++
             "this long after each one ends (others may still work) The one on screen stays " ++
-            "until you leave it.",
-        .dirty = value.* != def,
-        .control_width = controls.px(ctx, 180, 18),
-    });
-    defer controls.settings_row_end(ctx);
+            "until you leave it.")
+        .dirty(value.* != def)
+        .control_width(controls.px(ctx, 180, 18))
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (row.reset) {
         value.* = def;
         ctx.refresh(@src());
@@ -1472,14 +1466,13 @@ fn quit_row(
     value: *state_file.QuitWorkers,
     def: state_file.QuitWorkers,
 ) Error!void {
-    const row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "On quit",
-        .description = "What quitting Ymir does with the workers of its sessions that still " ++
-            "run: ask, stop and save them (Resume later), or keep them running in the background",
-        .dirty = value.* != def,
-        .control_width = controls.px(ctx, 180, 18),
-    });
-    defer controls.settings_row_end(ctx);
+    const row = try SettingsRow.new("On quit")
+        .description("What quitting Ymir does with the workers of its sessions that still " ++
+            "run: ask, stop and save them (Resume later), or keep them running in the background")
+        .dirty(value.* != def)
+        .control_width(controls.px(ctx, 180, 18))
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (row.reset) {
         value.* = def;
         ctx.refresh(@src());
@@ -1535,14 +1528,13 @@ fn thinking_workers_row(
 }
 
 fn prewalk_row(ctx: *Context, value: *bool, def: bool) Error!void {
-    const row = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Plan on Main, edit on Worker",
-        .description = "A new session reads and plans on Main's model; at its first edit it " ++
+    const row = try SettingsRow.new("Plan on Main, edit on Worker")
+        .description("A new session reads and plans on Main's model; at its first edit it " ++
             "goes on with the Worker role's model of Settings \u{2192} Workers (cheaper, faster). " ++
-            "Applies to sessions started from now on",
-        .dirty = value.* != def,
-    });
-    defer controls.settings_row_end(ctx);
+            "Applies to sessions started from now on")
+        .dirty(value.* != def)
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     if (row.reset) {
         value.* = def;
         ctx.refresh(@src());
