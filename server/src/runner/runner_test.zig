@@ -4348,6 +4348,14 @@ const UsagePackage = @import("../plugin/package.zig");
 const UsageNative = @import("../plugin/native_plugin.zig");
 const usage_abi = @import("ymir_plugin_h");
 const usage_http = @import("../plugin/service.zig");
+const UsageClaudeLogin = @import("claude_login.zig");
+
+/// Another token than the login's: model calls take these variables, the usage read never does.
+const USAGE_SETUP_TOKEN = "setup-token-inference-only";
+
+fn usage_no_keychain(_: std.mem.Allocator, _: std.Io, _: []const u8) []const u8 {
+    @panic("a usage test reads the Claude login from its own folder, not the Keychain");
+}
 
 const UsageFixture = struct {
     session: *Fixture,
@@ -4355,6 +4363,7 @@ const UsageFixture = struct {
     host: UsageHost,
     shell: std.process.Environ.Map,
     keys: UsageKeys,
+    claude: UsageClaudeLogin,
     usage: AccountUsage,
     agent: ListAgent,
     backend: @FieldType(Runner.Options, "backend"),
@@ -4379,9 +4388,23 @@ const UsageFixture = struct {
         fixture.shell = .init(gpa);
         errdefer fixture.shell.deinit();
         for ([_][]const u8{
-            "USAGE_FIXTURE_KEY", "OPENROUTER_API_KEY",      "DEEPSEEK_API_KEY",
-            "MOONSHOT_API_KEY",  "CLAUDE_CODE_OAUTH_TOKEN",
+            "USAGE_FIXTURE_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY",
+            "MOONSHOT_API_KEY",
         }) |name| try fixture.shell.put(name, "test-key-usage-only");
+        for ([_][]const u8{
+            "CLAUDE_CODE_OAUTH_TOKEN", "YMIR_CLAUDE_ACCESS_TOKEN",
+        }) |name| try fixture.shell.put(name, USAGE_SETUP_TOKEN);
+        // The Claude Code login, in its own folder: the usage read takes its token.
+        const claude_dir = try std.fs.path.join(arena, &.{ root, "claude-config" });
+        try std.Io.Dir.cwd().createDirPath(io, claude_dir);
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ claude_dir, ".credentials.json" }),
+            .data = "{\"claudeAiOauth\":{\"accessToken\":\"test-key-usage-only\"," ++
+                "\"expiresAt\":99999999999999}}",
+        });
+        fixture.claude = .init(gpa, io, &fixture.shell);
+        fixture.claude.source.config_dir = claude_dir;
+        fixture.claude.source.secret_read = usage_no_keychain;
         const path = try std.fs.path.join(arena, &.{ root, "env" });
         fixture.keys = try .init(gpa, io, &fixture.shell, path);
         fixture.agent = .{ .fake = &fixture.session.fake, .list = &.{}, .selected = model };
@@ -4394,6 +4417,7 @@ const UsageFixture = struct {
             .keys = &fixture.keys,
             .plugins = &fixture.host,
             .transport = transport,
+            .claude_login = &fixture.claude,
         };
         return fixture;
     }
@@ -4861,8 +4885,6 @@ const PublicUsageCase = struct {
     windows: []const u8,
     backend: @FieldType(Runner.Options, "backend") = null,
     provider: ?[]const u8 = null,
-    /// A `claude setup-token` saved as YMIR_CLAUDE_ACCESS_TOKEN (inference scope only).
-    setup_token: bool = false,
 };
 
 fn expect_public_usage(case: PublicUsageCase) !void {
@@ -4873,9 +4895,6 @@ fn expect_public_usage(case: PublicUsageCase) !void {
     const fixture = try UsageFixture.init(loop.transport(), case.model);
     defer fixture.deinit();
     fixture.backend = case.backend;
-    if (case.setup_token) {
-        try fixture.keys.env.put("YMIR_CLAUDE_ACCESS_TOKEN", "setup-token-inference-only");
-    }
     var runner = try fixture.open();
     defer runner.close();
     const reply = try fixture.pull(&runner);
@@ -4961,10 +4980,10 @@ test "public provider usage: a Claude Code session with no model yet reads the C
     });
 }
 
-// reference: src/gui/app_usage.odin:121 (usage_token: CLAUDE_CODE_OAUTH_TOKEN, from
-// src/agent/usage_read.odin:83) and :191 (else Claude Code's login). A setup token in
-// YMIR_CLAUDE_ACCESS_TOKEN lacks the user:profile scope; /api/oauth/usage answers it 403.
-test "public provider usage: the Claude plan reads with Claude Code's token, not a setup token" {
+// no reference test: user decision 2026-12-03, usage reads the Claude Code login; the reference
+// reads CLAUDE_CODE_OAUTH_TOKEN first (src/gui/app_usage.odin:121-127). Both token variables
+// hold another token in the shared setup; the loopback accepts only the login's token.
+test "public provider usage: the Claude plan reads with Claude Code's login, not a token variable" {
     const body = "{\"five_hour\":{\"utilization\":25,\"resets_at\":\"2027-01-15T05:00:00Z\"}}";
     const windows = "\"windows\":[{\"kind\":\"quota\",\"label\":\"5h\",\"used_fraction\":0.25," ++
         "\"resets_at_ms\":1799989200000,\"period_ms\":18000000}]";
@@ -4974,11 +4993,33 @@ test "public provider usage: the Claude plan reads with Claude Code's token, not
         .path = "/api/oauth/usage",
         .body = body,
         .windows = windows,
-        .setup_token = true,
     };
     try expect_public_usage(probe);
     probe.model = "claude-subscription/claude-opus-5-5";
     try expect_public_usage(probe);
+}
+
+// no reference test: user decision 2026-12-03, usage reads the Claude Code login; the reference
+// reads CLAUDE_CODE_OAUTH_TOKEN first (src/gui/app_usage.odin:121-127).
+test "public provider usage: with no Claude Code login, a token variable reads no Claude plan" {
+    const body = "{\"five_hour\":{\"utilization\":25,\"resets_at\":\"2027-01-15T05:00:00Z\"}}";
+    for ([_][]const u8{ "claude-code/opus", "claude-subscription/claude-opus-5-5" }) |model| {
+        var loop = try LoopbackUsage.init("https://api.anthropic.com", "/api/oauth/usage", body);
+        defer loop.deinit();
+        const fixture = try UsageFixture.init(loop.transport(), model);
+        defer fixture.deinit();
+        try testing.expectEqualStrings(
+            USAGE_SETUP_TOKEN,
+            fixture.keys.env.get("CLAUDE_CODE_OAUTH_TOKEN").?,
+        );
+        fixture.usage.claude_login = null;
+        var runner = try fixture.open();
+        defer runner.close();
+        const reply = try fixture.pull(&runner);
+        try testing.expectEqual(0, count(reply, "\"state\":\"fresh\""));
+        try testing.expectEqual(0, count(reply, USAGE_SETUP_TOKEN));
+        try testing.expectEqual(@as(?u16, null), loop.received_status);
+    }
 }
 
 test "public provider usage: Moonshot reports available balance and omits unknown amounts" {
