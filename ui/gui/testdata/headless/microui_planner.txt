@@ -3,8 +3,11 @@
 size 1400 900
 density 1
 wait "Supervise the stats" 5000
-wait "=worker: Count" #2 5000
-click "=worker: Count" #2
+# Zig differs from the reference (app_workers.odin:662, wtabs_adopt opens a tab for each running
+# worker): a worker tab opens only when the user selects it (user decision 2026-12-02, see
+# docs/lessons/decisions/zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md).
+wait "=worker: Count" 5000
+click "=worker: Count"
 wait "planner" 8000
 expect "Covered link"
 move "Covered link"
@@ -16,10 +19,10 @@ click "=Covered link"
 expect "P1 · open"
 expect-not "https://example.invalid/microui-covered-link"
 # Hold a popup close press, release away: no activation.
-# Frozen 1400 x 900 draw dump: two tabs, Git panel, then popup X.
-move "<X>" #4
+# Zig has one opened worker tab X, Diff panel X, then popup X (user decision 2026-12-02).
+move "<X>" #3
 expect "Close (Esc)"
-down "<X>" #4
+down "<X>" #3
 wait 250
 expect-not "Close (Esc)"
 move 1380 880
@@ -35,20 +38,24 @@ expect "P1 · open"
 density 1
 size 1400 900
 expect "P1 · open"
+# Pin the worker tab (#1, in the tab strip) so it stays open across Ctrl+Shift+Tab -> Ctrl+Tab
+# (user decision 2026-12-02: leaving an unpinned preview worker tab closes it).
+rclick "=worker: Count" #1
+click "=Pin tab"
 # Press capture cannot transfer to a different worker/session view.
-down "<X>" #4
+down "<X>" #3
 key ctrl+shift+tab
 expect-not "P1 · open"
 key ctrl+tab
 # Switching views retains popup-open state, but must not retain its press.
 wait "P1 · open" 8000
-up "<X>" #4
+up "<X>" #3
 expect "P1 · open"
 # Outside navigation remains eligible (not an exclusive modal overlay).
 click "Back to main"
 expect-not "P1 · open"
-wait "=worker: Count" #2 5000
-click "=worker: Count" #2
+wait "=worker: Count" 5000
+click "=worker: Count"
 wait "planner" 8000
 click "planner"
 wait "P1 · open"

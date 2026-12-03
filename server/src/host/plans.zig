@@ -72,12 +72,18 @@ fn read(
                 .title = source.title,
                 .state = @tagName(source.state),
                 .worker = if (std.mem.startsWith(u8, source.who, "yw_")) source.who else null,
+                .brief = source.brief,
+                .notes = source.notes,
+                .needs = source.needs,
+                .uses = source.uses,
             };
         }
         try rows.append(arena, .{
             .id = record.id,
             .title = record.title,
             .state = @tagName(record.state),
+            .session = record.session,
+            .summary = record.summary,
             .steps = steps,
         });
     }

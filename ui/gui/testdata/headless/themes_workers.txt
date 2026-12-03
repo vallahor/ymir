@@ -2,18 +2,22 @@
 size 1400 1000
 wait "worker: Waiting" 8000
 expect "<Diamond>"
-expect "<Square>"
+# Zig differs from the reference (app_worker_metadata.odin:13): plain workers show no role icon
+# (user decision 2026-12-02, ui/app/worker_activity.zig:512).
+expect-not "<Square>"
 shot build/headless-shots/themes-workers-amp.png 0 30 1390 900 scale 0.75
 click "<Oct_Gear>"
 click "=Appearance"
 wait "=Interface theme"
-click "=Classic (default)"
+# Zig default Interface theme control reads "Server theme" when inheriting the default
+# Catppuccin Mocha theme (ui/app/settings_themes.zig:57).
+click "=Server theme"
 wait "=Targino"
 click "=Targino"
 click "<Oct_Gear>"
 wait "worker: Waiting"
 expect "<Diamond>"
-expect "<Square>"
+expect-not "<Square>"
 expect "Running"
 expect "=Done"
 shot build/headless-shots/themes-workers-targino.png 0 30 1390 900 scale 0.75
