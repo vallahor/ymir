@@ -26,6 +26,8 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const style_file = @import("style.zig");
 const scroll = @import("scroll.zig");
+const buttons = @import("buttons.zig");
+const tooltip_file = @import("tooltip.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
@@ -42,10 +44,11 @@ pub const ColorToken = command.ColorToken;
 pub const StyleId = style_file.StyleId;
 pub const Sizing = element.Sizing;
 pub const ButtonSize = element.ButtonSize;
+pub const ControlSize = metrics.ControlSize;
 pub const Semantic = command.Semantic;
 
-/// The views (entities) that one `mount` can reach from its listeners.
-pub const VIEWS_MAX = 64;
+/// The views and widget value refs that one `mount` can reach.
+pub const VIEWS_MAX = 256;
 /// The listener calls that one `mount` can queue.
 pub const FIRED_MAX = 256;
 /// The nesting of elements in one tree.
@@ -272,6 +275,37 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.wrap = .none;
         return e;
     }
+    pub fn wrap(e: Element, mode: element.Wrap) Element {
+        if (node_of(e)) |n| n.wrap = mode;
+        return e;
+    }
+    pub fn type_style(e: Element, value: metrics.TypeStyle) Element {
+        if (node_of(e)) |n| n.type_style = value;
+        return e;
+    }
+    pub fn italic(e: Element) Element {
+        if (node_of(e)) |n| n.text_mods.italic = true;
+        return e;
+    }
+    pub fn underline(e: Element) Element {
+        if (node_of(e)) |n| n.text_mods.underline = true;
+        return e;
+    }
+    pub fn strike(e: Element) Element {
+        if (node_of(e)) |n| n.text_mods.strike = true;
+        return e;
+    }
+    pub fn text_mods(e: Element, mods: metrics.Modifiers) Element {
+        if (node_of(e)) |n| n.text_mods = mods;
+        return e;
+    }
+    pub fn opacity(e: Element, value: u8) Element {
+        if (node_of(e)) |n| {
+            n.text_opacity = value;
+            n.flags.opacity_set = true;
+        }
+        return e;
+    }
     /// The tokens under the pointer; `.none` keeps the resting token.
     pub fn hover(e: Element, refine: Refine) Element {
         if (node_of(e)) |n| n.hover = refine;
@@ -328,10 +362,74 @@ pub const Element = enum(u32) {
     }
     /// The box rules of a button of `size`: its height, its side padding in the frame's unit,
     /// centered content.
-    pub fn control(e: Element, size: ButtonSize) Element {
+    pub fn control(e: Element, value: ButtonSize) Element {
         if (node_of(e)) |n| {
-            n.control = size;
+            n.control = value;
             n.flags.control = true;
+        }
+        return e;
+    }
+    /// Kit control size (compact 18 / default 22 / medium 28 / large 32 px; aliases xs/sm/md/lg).
+    pub fn size(e: Element, value: ControlSize) Element {
+        if (node_of(e)) |n| {
+            n.control_size = value;
+            n.flags.control_size_set = true;
+        }
+        return e;
+    }
+    pub fn variant(e: Element, value: buttons.Variant) Element {
+        return e.style(value.style());
+    }
+    pub fn primary(e: Element) Element {
+        return e.style(.tinted);
+    }
+    pub fn secondary(e: Element) Element {
+        return e.style(.filled);
+    }
+    pub fn subtle(e: Element) Element {
+        return e.style(.subtle);
+    }
+    pub fn danger(e: Element) Element {
+        return e.style(.danger);
+    }
+    pub fn link(e: Element) Element {
+        return e.style(.link);
+    }
+    pub fn icon(e: Element, value: command.Icon) Element {
+        if (node_of(e)) |n| n.icon = value;
+        return e;
+    }
+    pub fn trailing_icon(e: Element, value: command.Icon) Element {
+        if (node_of(e)) |n| n.trailing_icon = value;
+        return e;
+    }
+    pub fn icon_size(e: Element, value: command.IconSize) Element {
+        if (node_of(e)) |n| n.icon_size = value;
+        return e;
+    }
+    pub fn loading(e: Element, on: bool) Element {
+        if (node_of(e)) |n| n.flags.loading = on;
+        return e;
+    }
+    pub fn spin(e: Element, on: bool) Element {
+        if (node_of(e)) |n| n.flags.spin = on;
+        return e;
+    }
+    pub fn rotation(e: Element, radians: f32) Element {
+        if (node_of(e)) |n| n.rotation = radians;
+        return e;
+    }
+    pub fn no_tab_stop(e: Element) Element {
+        if (node_of(e)) |n| n.flags.no_tab_stop = true;
+        return e;
+    }
+    pub fn tooltip(e: Element, bytes: []const u8) Element {
+        return e.tooltip_with(bytes, .{});
+    }
+    pub fn tooltip_with(e: Element, bytes: []const u8, options: tooltip_file.Options) Element {
+        if (node_of(e)) |n| {
+            n.tooltip_text = bytes;
+            n.tooltip_options = options;
         }
         return e;
     }
@@ -343,9 +441,12 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.label = bytes;
         return e;
     }
-    /// A one-line text child; also the accessible label of the element.
+    /// A one-line text child on a div, or the label text of a widget; also the accessible label.
     pub fn label(e: Element, bytes: []const u8) Element {
-        return e.accessible_label(bytes).child(text(bytes).whitespace_nowrap());
+        const node = node_of(e) orelse return e;
+        node.label = bytes;
+        if (node.kind == .widget) return e;
+        return e.child(text(bytes).whitespace_nowrap());
     }
     pub fn on_click(e: Element, listener: Listener) Element {
         if (node_of(e)) |n| n.click = add_listener(listener);
@@ -364,13 +465,29 @@ pub const Element = enum(u32) {
         }
         return e;
     }
+    pub fn on_change(e: Element, listener: Listener) Element {
+        if (node_of(e)) |n| n.change = add_listener(listener);
+        return e;
+    }
+    pub fn on_submit(e: Element, listener: Listener) Element {
+        if (node_of(e)) |n| n.submit = add_listener(listener);
+        return e;
+    }
+    pub fn on_pick(e: Element, listener: Listener) Element {
+        if (node_of(e)) |n| n.pick = add_listener(listener);
+        return e;
+    }
+    pub fn on_close(e: Element, listener: Listener) Element {
+        if (node_of(e)) |n| n.close = add_listener(listener);
+        return e;
+    }
 
     // Children.
     pub fn child(e: Element, item: Element) Element {
         const parent = node_of(e) orelse return e;
         const added = node_of(item) orelse return e;
         assert(!added.flags.attached);
-        assert(parent.kind == .div);
+        assert(parent.kind == .div or parent.kind == .widget);
         added.flags.attached = true;
         if (parent.last == .none) {
             parent.first = item;
@@ -406,6 +523,10 @@ pub const Detail = union(enum) {
     click: event_file.Modifiers,
     hover: bool,
     key: event_file.Key,
+    changed: bool,
+    submitted,
+    picked: u32,
+    closed: ?u32,
 };
 
 pub const ViewIndex = enum(u16) { _ };
@@ -506,7 +627,11 @@ const Flags = packed struct(u16) {
     disabled: bool = false,
     focusable: bool = false,
     control: bool = false,
-    _padding: u5 = 0,
+    control_size_set: bool = false,
+    loading: bool = false,
+    spin: bool = false,
+    no_tab_stop: bool = false,
+    opacity_set: bool = false,
 };
 
 const Kind = enum(u8) { div, text, widget };
@@ -534,11 +659,21 @@ const Node = struct {
     radius: Radius = .none,
     text_color: ColorToken = .none,
     role: TextRole = .ui,
+    type_style: metrics.TypeStyle = .normal,
+    text_mods: metrics.Modifiers = .{},
+    text_opacity: u8 = 255,
     wrap: element.Wrap = .words,
     hover: Refine = .{},
     active: Refine = .{},
     style: StyleId = .subtle,
     control: ButtonSize = .medium,
+    control_size: ControlSize = .default,
+    icon: command.Icon = .none,
+    trailing_icon: command.Icon = .none,
+    icon_size: ?command.IconSize = null,
+    rotation: f32 = 0,
+    tooltip_text: []const u8 = "",
+    tooltip_options: tooltip_file.Options = .{},
     semantic: Semantic = .none,
     tab_index: u16 = 0,
     name: Name = .position,
@@ -551,7 +686,51 @@ const Node = struct {
     click: ListenerIndex = .none,
     hover_listener: ListenerIndex = .none,
     key: ListenerIndex = .none,
+    change: ListenerIndex = .none,
+    submit: ListenerIndex = .none,
+    pick: ListenerIndex = .none,
+    close: ListenerIndex = .none,
     widget: Widget = undefined,
+};
+
+/// Read-only view of a node's fields for `.widget` lowerers.
+pub const NodeMeta = struct {
+    tag: []const u8,
+    label: []const u8,
+    style: StyleId,
+    styled: bool,
+    selected: bool,
+    disabled: bool,
+    focusable: bool,
+    no_tab_stop: bool,
+    tab_index: u16,
+    width: Sizing,
+    height: Sizing,
+    control_size: ControlSize,
+    control_size_set: bool,
+    icon: command.Icon,
+    trailing_icon: command.Icon,
+    icon_size: ?command.IconSize,
+    loading: bool,
+    spin: bool,
+    rotation: f32,
+    tooltip_text: []const u8,
+    tooltip_options: tooltip_file.Options,
+    text_color: ColorToken,
+    role: TextRole,
+    role_set: bool,
+    type_style: metrics.TypeStyle,
+    text_mods: metrics.Modifiers,
+    text_opacity: u8,
+    opacity_set: bool,
+    wrap: element.Wrap,
+    click: ListenerIndex,
+    hover: ListenerIndex,
+    key: ListenerIndex,
+    change: ListenerIndex,
+    submit: ListenerIndex,
+    pick: ListenerIndex,
+    close: ListenerIndex,
 };
 
 const Fired = struct { listener: ListenerIndex, detail: Detail };
@@ -567,6 +746,7 @@ pub const Window = struct {
     /// The first full array of the build; `mount` returns it.
     failure: ?Error = null,
     notified: bool = false,
+    generation: u64 = 0,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -617,6 +797,71 @@ pub const Window = struct {
         window.fired.clearRetainingCapacity();
         window.failure = null;
         window.notified = false;
+        next_generation +%= 1;
+        if (next_generation == 0) next_generation = 1;
+        window.generation = next_generation;
+    }
+
+    pub fn fail_build(window: *Window, err: Error) void {
+        window.fail(err);
+    }
+
+    /// Stores a transient caller-owned value reference for this `mount`; cleared when `mount`
+    /// exits.
+    pub fn add_ref(window: *Window, ptr: *anyopaque) ?ViewIndex {
+        if (window.views.items.len == window.views.capacity) {
+            window.fail(error.ElementsFull);
+            return null;
+        }
+        const index: u16 = @intCast(window.views.items.len);
+        window.views.appendAssumeCapacity(ptr);
+        return @fromBackingInt(index);
+    }
+
+    pub fn ref_of(window: *Window, comptime T: type, index: ViewIndex) *T {
+        return window.view_of(T, index);
+    }
+
+    pub fn meta_of(window: *const Window, e: Element) NodeMeta {
+        const node = &window.nodes.items[@backingInt(e)];
+        return .{
+            .tag = node.tag,
+            .label = node.label,
+            .style = node.style,
+            .styled = node.flags.styled,
+            .selected = node.flags.selected,
+            .disabled = node.flags.disabled,
+            .focusable = node.flags.focusable,
+            .no_tab_stop = node.flags.no_tab_stop,
+            .tab_index = node.tab_index,
+            .width = node.width,
+            .height = node.height,
+            .control_size = node.control_size,
+            .control_size_set = node.flags.control_size_set,
+            .icon = node.icon,
+            .trailing_icon = node.trailing_icon,
+            .icon_size = node.icon_size,
+            .loading = node.flags.loading,
+            .spin = node.flags.spin,
+            .rotation = node.rotation,
+            .tooltip_text = node.tooltip_text,
+            .tooltip_options = node.tooltip_options,
+            .text_color = node.text_color,
+            .role = node.role,
+            .role_set = node.flags.role_set,
+            .type_style = node.type_style,
+            .text_mods = node.text_mods,
+            .text_opacity = node.text_opacity,
+            .opacity_set = node.flags.opacity_set,
+            .wrap = node.wrap,
+            .click = node.click,
+            .hover = node.hover_listener,
+            .key = node.key,
+            .change = node.change,
+            .submit = node.submit,
+            .pick = node.pick,
+            .close = node.close,
+        };
     }
 
     fn fail(window: *Window, err: Error) void {
@@ -686,9 +931,15 @@ pub const Window = struct {
 /// The window of the running `mount`; null outside one. The builders reach the store through
 /// it, so `div()` takes no argument.
 threadlocal var current_window: ?*Window = null;
+threadlocal var next_generation: u64 = 0;
 
 fn window_now() *Window {
     return current_window orelse unreachable;
+}
+
+/// The window of the running `mount`. Call only during `render`.
+pub fn active_window() *Window {
+    return window_now();
 }
 
 fn node_of(e: Element) ?*Node {
@@ -900,14 +1151,21 @@ fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
 
 fn lower_text(ctx: *Context, node: *const Node, position: u32, inherit: Inherit) Error!Id {
     const src, const key = src_and_key(node, position);
+    const mods: metrics.Modifiers = .{
+        .bold = inherit.mods.bold or node.text_mods.bold,
+        .italic = inherit.mods.italic or node.text_mods.italic,
+        .underline = inherit.mods.underline or node.text_mods.underline,
+        .strike = inherit.mods.strike or node.text_mods.strike,
+    };
     return element.label(ctx, src, node.bytes, .{
         .key = key,
         .tag = node.tag,
         .accessible_label = node.label,
         .role = if (node.flags.role_set) node.role else inherit.role,
+        .type_style = node.type_style,
         .color = if (node.text_color != .none) node.text_color else inherit.color,
-        .opacity = inherit.opacity,
-        .mods = inherit.mods,
+        .opacity = if (node.flags.opacity_set) node.text_opacity else inherit.opacity,
+        .mods = mods,
         .wrap = node.wrap,
     });
 }
@@ -970,6 +1228,9 @@ fn open_div(
         inherit.opacity = resolved.look.text_opacity;
         inherit.mods = resolved.focus_mark(&ctx.metrics);
         try element.styled_open(ctx, id, resolved, options);
+        if (node.tooltip_text.len > 0) {
+            try tooltip_file.request_with(ctx, id, node.tooltip_text, node.tooltip_options);
+        }
         return .{ .id = id, .inherit = inherit, .closes = closes + 1 };
     }
 
@@ -989,6 +1250,9 @@ fn open_div(
         return .{ .id = id, .inherit = inherit, .closes = closes + 2 };
     }
     try element.box_open(ctx, id, options);
+    if (node.tooltip_text.len > 0) {
+        try tooltip_file.request_with(ctx, id, node.tooltip_text, node.tooltip_options);
+    }
     return .{ .id = id, .inherit = inherit, .closes = closes + 1 };
 }
 
