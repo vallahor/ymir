@@ -36,7 +36,8 @@ pub const Shape = enum(u8) {
     fixed,
     /// `fixed` as the action of a list row: the selection shows in the icon's color.
     row,
-    /// `side` wide and high, round: a muted icon at rest, a strong icon on the hover fill.
+    /// `side` wide and high, round: a muted icon at rest, a strong icon on the hover fill. No
+    /// tab stop; the tooltip shows above.
     action,
 };
 
@@ -183,7 +184,7 @@ pub fn draw(
     if (options.shape != .control) assert(options.side > 0);
     const inert = options.disabled or options.loading;
     const interact: element.InteractOptions = .{
-        .tab = if (options.tab) .stop else null,
+        .tab = if (options.tab and options.shape != .action) .stop else null,
         .disabled = inert,
         .tab_index = options.tab_index,
     };
@@ -253,10 +254,9 @@ pub fn draw(
     }
     if (options.radius) |radius| resolved.radius = radius;
     try element.styled_open(ctx, id, resolved, box);
-    try tooltip_file.Tooltip.new(id)
-        .text(options.tooltip_text)
-        .with(options.tooltip_options)
-        .show(ctx);
+    var tip = options.tooltip_options;
+    if (options.shape == .action) tip.side = .above;
+    try tooltip_file.Tooltip.new(id).text(options.tooltip_text).with(tip).show(ctx);
     const control = options.shape == .control;
     const spinning = options.loading or options.spin;
     const face: ?progress.SpinFace = if (spinning) progress.spin_face(ctx, @src()) else null;

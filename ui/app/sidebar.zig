@@ -1894,8 +1894,6 @@ fn search_build(
         .side = sizes.search,
         .tag = "side_active_only",
         .tooltip_text = eye_tip,
-        .tooltip_options = .{ .side = .above },
-        .tab = false,
     };
     if (try kit.IconButton.button(ctx, @src(), eye, eye_look)) {
         app.side.active_only = !app.side.active_only;
@@ -1907,8 +1905,6 @@ fn search_build(
         .side = sizes.search,
         .tag = "side_open_folder",
         .tooltip_text = "Open folder",
-        .tooltip_options = .{ .side = .above },
-        .tab = false,
     };
     if (try kit.IconButton.button(ctx, @src(), .folder_plus, open_look)) {
         if (pixels) app.folder_picker_requested = true;
@@ -1918,8 +1914,6 @@ fn search_build(
         .side = sizes.search,
         .tag = "side_new_session",
         .tooltip_text = "New session",
-        .tooltip_options = .{ .side = .above },
-        .tab = false,
     };
     if (try kit.IconButton.button(ctx, @src(), .square_pen, new_look)) {
         app.intent = .create;
@@ -1941,8 +1935,6 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .side = button,
         .tag = "side_settings",
         .tooltip_text = "Settings",
-        .tooltip_options = .{ .side = .above },
-        .tab = false,
     };
     if (try kit.IconButton.button(ctx, @src(), .oct_gear, look)) {
         app.toggle_settings_window(ctx);
@@ -2254,8 +2246,6 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
             .side = side,
             .tag = "project_pin",
             .tooltip_text = pin_tip,
-            .tooltip_options = .{ .side = .above },
-            .tab = false,
         };
         if (try kit.IconButton.button(ctx, @src(), .oct_pin, pin_look)) {
             state.pinned = !state.pinned;
@@ -2266,8 +2256,6 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
             .side = side,
             .tag = "project_new",
             .tooltip_text = "New session",
-            .tooltip_options = .{ .side = .above },
-            .tab = false,
         };
         if (try kit.IconButton.button(ctx, @src(), .square_pen, new_look)) {
             try new_session_in(app, head.project);
@@ -2590,8 +2578,6 @@ fn draw_session(
                 .side = sizes.icon_tile + 4,
                 .tag = "session_pin",
                 .tooltip_text = pin_tip,
-                .tooltip_options = .{ .side = .above },
-                .tab = false,
                 .interaction = pin_hit,
             });
         } else if (ungrouped) {
