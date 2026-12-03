@@ -38,6 +38,7 @@ const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
 const SideRow = components.SideRow;
 const TextLine = components.TextLine;
+const ShimmerLabel = components.ShimmerLabel;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -243,7 +244,9 @@ fn section_kit(window: *Window) Element {
                 .selected = true,
             }).tag("comp_side_selected").child(SideRow.icon(.circle, 16, .focus))
                 .child(SideRow.label("Open", .medium, .strong)).child(SideRow.meta("now", .faint))))
-            .child(TextLine.new(Label.small("TextLine: a centered line").text_color(.muted), 24)),
+            .child(TextLine.new(Label.small("TextLine: a centered line").text_color(.muted), 24))
+            .child(Label.small("ShimmerLabel:").text_color(.muted))
+            .child(ShimmerLabel.new("Running", .{ .phase = 0.4, .width = 72 })),
     );
 }
 

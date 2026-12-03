@@ -43,18 +43,6 @@ pub fn lane(icon: command.Icon) Element {
     return elements.widget(.{ .lower = lower, .data = index }).icon(icon);
 }
 
-/// `lane` in `color` in begin/end code; the id is the lane's box, a click target.
-pub fn put_lane(
-    ctx: *Context,
-    comptime src: SourceLocation,
-    icon: command.Icon,
-    color: command.ColorToken,
-) Error!id_file.Id {
-    var tree = elements.open(ctx);
-    defer tree.close();
-    return tree.lower_id(ctx, lane(icon).text_color(color).at(src));
-}
-
 /// `inked` in `color` in begin/end code, with the id that `src` gives a box there.
 pub fn put(
     ctx: *Context,
