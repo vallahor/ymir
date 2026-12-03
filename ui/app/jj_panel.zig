@@ -487,25 +487,15 @@ pub const State = struct {
     pub fn draw_conflict_banner(self: *State, ctx: *Context) Error!void {
         if (!self.has_conflicts()) return;
 
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "jj_conflict_banner",
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .gap = .xs,
-            .fill = .code,
-            .border = .hairline,
-            .border_color = .border,
-        });
-        defer ymui.column_end(ctx);
+        const banner = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("jj_conflict_banner").w(.grow).px(.sm).py(.xs).gap(.xs).bg(.code)
+            .border(.hairline).border_color(.border));
+        defer banner.end(ctx);
 
         {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .gap = .sm,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .gap(.sm).items_center());
+            defer row.end(ctx);
 
             _ = try ymui.label(ctx, @src(), "", .{
                 .icon = .triangle_alert,
