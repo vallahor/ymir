@@ -347,13 +347,9 @@ fn profile_actions(profiles: *WorkerProfiles, ctx: *Context) Error!void {
             }
         }
     }
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .xs,
-        .padding_bottom = .sm,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs).pb(.sm).items_center());
+    defer row.end(ctx);
     if (try controls.text_button(ctx, @src(), "Duplicate", .{
         .tag = "worker_profile_duplicate",
         .style = .filled,
