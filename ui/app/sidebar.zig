@@ -1836,14 +1836,11 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     // keep their targets even when the surrounding card clips the end of the toolbar.
     const field_min = field_left + sizes.icon_tile + 2 * field_pad;
     const row_min = 2 * inset + field_min + button_count * (sizes.search + row_gap);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "side_search_row",
-        .width = if (pixels) .{ .fixed = @max(width, row_min) } else .grow,
-        .height = .{ .fixed = sizes.search },
-        .padding_x = if (pixels) .sm else .none,
-        .gap = .xs,
-        .align_y = .center,
-    });
+    const row_width: ymui.element.Sizing =
+        if (pixels) .{ .fixed = @max(width, row_min) } else .grow;
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .tag("side_search_row").flex_row().w(row_width).h(.{ .fixed = sizes.search })
+        .px(if (pixels) .sm else .none).gap(.xs).items_center());
     const key = view_key.hash(.{ .search = .{
         .width = width,
         .active_only = app.side.active_only,
@@ -1852,7 +1849,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
         defer ymui.view.end(ctx);
         try search_build(app, ctx, sizes, width, row_min, pixels);
     }
-    ymui.row_end(ctx);
+    row.end(ctx);
 }
 
 /// Build the sidebar header controls (search_build, src/gui/app_sidebar.odin:1083-1111).
