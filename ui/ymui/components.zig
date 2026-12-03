@@ -211,7 +211,7 @@ fn lower_icon(ctx: *Context, window: *Window, id: Id, node: Element) Error!void 
     assert(meta.icon != .none);
     const icon_size = meta.icon_size orelse progress.icon_size_of(meta.control_size);
     const face: ?Spinner.Face = if (meta.spin)
-        Spinner.face(ctx, @src(), meta.icon, Spinner.PERIOD_MS, false)
+        Spinner.face(ctx, @src(), Spinner.PERIOD_MS)
     else
         null;
     const glyph = if (face) |f| f.glyph else meta.icon.glyph();

@@ -214,7 +214,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const leading: command.Icon = if (options.loading) .loader_circle else options.icon;
     if (leading != .none) {
         const face: ?Spinner.Face = if (options.loading)
-            Spinner.face(ctx, src, leading, Spinner.PERIOD_MS, false)
+            Spinner.face(ctx, src, Spinner.PERIOD_MS)
         else
             null;
         _ = try element.label(ctx, src, if (face) |f| f.glyph else leading.glyph(), .{
