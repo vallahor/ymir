@@ -5,6 +5,8 @@ const StoragePage = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 
 pub const Size = union(enum) { bytes: u64, missing, unreadable, limit };
 pub const Sizes = struct { state: Size, pastes: Size };
@@ -175,7 +177,7 @@ pub fn draw(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!void {
 /// The worktrees of the projects: size, state, Remove, and all the finished ones at once.
 /// reference: src/gui/app_storage.odin:53-103 (storage_worktrees)
 fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!void {
-    try controls.section_header(ctx, @src(), "Worktrees", .{ .tag = "storage_worktrees" });
+    try SectionHeader.new("Worktrees").tag("storage_worktrees").show(ctx, @src());
     _ = try ymui.label(
         ctx,
         @src(),
@@ -224,11 +226,8 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
                 "Remove the finished worktrees ({d}, {s})? Their branches stay",
                 .{ done_n, size_str },
             ) catch "Remove finished worktrees?";
-            _ = try controls.settings_row_begin(ctx, @src(), .{
-                .tag = "storage_wt_confirm",
-                .title = confirm_title,
-            });
-            defer controls.settings_row_end(ctx);
+            _ = try SettingsRow.new(confirm_title).tag("storage_wt_confirm").begin(ctx, @src());
+            defer SettingsRow.end(ctx);
             if (try controls.text_button(ctx, @src(), "Remove", .{
                 .tag = "wt_yes",
                 .disabled = busy,
@@ -273,12 +272,8 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
             "{s} · {s} · {s} · idle {s}",
             .{ branch_name, merged_str, clean_str, idle_str },
         ) catch branch_name;
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = key,
-            .title = entry.path(),
-            .description = state_str,
-        });
-        defer controls.settings_row_end(ctx);
+        _ = try SettingsRow.new(entry.path()).key(key).description(state_str).begin(ctx, @src());
+        defer SettingsRow.end(ctx);
         var size_buf: [32]u8 = undefined;
         _ = try ymui.label(ctx, @src(), size_text(&size_buf, entry.size), .{
             .key = key,
@@ -317,19 +312,18 @@ pub fn disk_idle(buffer: *[24]u8, seconds: i64) []const u8 {
 
 fn row(page: *StoragePage, ctx: *ymui.Context, item: Item, size: ?Size) ymui.context.Error!void {
     const key: ymui.id.Key = .{ .number = @backingInt(item) };
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = key,
-        .title = switch (item) {
-            .sessions => "Sessions",
-            .pastes => "Pasted texts",
-        },
-        .description = switch (item) {
+    _ = try SettingsRow.new(switch (item) {
+        .sessions => "Sessions",
+        .pastes => "Pasted texts",
+    })
+        .key(key)
+        .description(switch (item) {
             .sessions => "Your chats. ymir never deletes them; delete old ones in Finder.",
             .pastes => "Long pastes saved as files for the agent to read. " ++
                 "Delete keeps the last day's.",
-        },
-    });
-    defer controls.settings_row_end(ctx);
+        })
+        .begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     var buffer: [32]u8 = undefined;
     const value = if (size) |found| switch (found) {
         .bytes => |bytes| size_text(&buffer, bytes),

@@ -270,6 +270,37 @@ pub fn box_open(ctx: *Context, id: Id, options: BoxOptions) Error!void {
     try box_open_fill(ctx, id, options, null);
 }
 
+/// The exact lengths of a box that the space tokens do not hold, in the frame's unit.
+pub const Exact = struct {
+    left: ?u16 = null,
+    right: ?u16 = null,
+    top: ?u16 = null,
+    bottom: ?u16 = null,
+    gap: ?u16 = null,
+    offset_y: f32 = 0,
+};
+
+/// Opens a box as `box_open` does, with the exact lengths of `exact`.
+pub fn box_open_exact(ctx: *Context, id: Id, options: BoxOptions, exact: Exact) Error!void {
+    var declaration = box_declaration(ctx, options);
+    if (exact.left) |left| declaration.layout.padding.left = left;
+    if (exact.right) |right| declaration.layout.padding.right = right;
+    if (exact.top) |top| declaration.layout.padding.top = top;
+    if (exact.bottom) |bottom| declaration.layout.padding.bottom = bottom;
+    if (exact.gap) |gap| declaration.layout.child_gap = gap;
+    declaration.clip.child_offset.y = exact.offset_y;
+    try ctx.open(id, declaration, .{
+        .semantic = options.semantic,
+        .label = try ctx.add_text(options.accessible_label),
+        .states = options.states,
+        .color = options.fill,
+        .border_color = options.border_color,
+        .border = options.border,
+        .radius = options.radius,
+        .tag = try ctx.add_tag(id, options.tag),
+    });
+}
+
 fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba) Error!void {
     const tag = try ctx.add_tag(id, options.tag);
     try ctx.open(id, box_declaration(ctx, options), .{

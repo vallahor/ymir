@@ -70,33 +70,6 @@ pub fn divider(ctx: *Context, src: SourceLocation, options: DividerOptions) Erro
     element.box_end(ctx);
 }
 
-/// A section starts with a title and a rule. Its tail includes the rule thickness.
-pub fn section(ctx: *Context, src: SourceLocation, title: []const u8) Error!void {
-    const pixel = ctx.metrics.unit == .pixel;
-    const scale = ctx.metrics.line / 20;
-    _ = try column_begin(ctx, src, .{ .width = .grow });
-    defer column_end(ctx);
-    if (pixel) {
-        _ = try element.box_begin(ctx, @src(), .{ .height = .{ .fixed = @round(14 * scale) } });
-        ctx.close();
-    }
-    _ = try row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = if (pixel) .{ .fixed = 24 * scale } else .fit,
-        .align_y = .center,
-    });
-    _ = try element.label(ctx, @src(), title, .{ .role = .bold, .color = .strong });
-    row_end(ctx);
-    try divider(ctx, @src(), .{});
-    if (pixel) {
-        const line: f32 = @floatFromInt(ctx.metrics.border(.thin));
-        _ = try element.box_begin(ctx, @src(), .{
-            .height = .{ .fixed = @max(0, @round(4 * scale - line)) },
-        });
-        ctx.close();
-    }
-}
-
 pub const IconButtonOptions = struct {
     tip: []const u8 = "",
     accessible_label: ?[]const u8 = null,

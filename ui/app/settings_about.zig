@@ -4,6 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ymui = @import("ymui");
 const controls = @import("settings_controls.zig");
+const SectionHeader = ymui.components.SectionHeader;
+const SettingsRow = ymui.components.SettingsRow;
 const wire = @import("ymir_client").wire;
 
 /// The longest executable path that the About page keeps.
@@ -153,45 +155,33 @@ pub fn draw_full(
     host_grammars: *const Grammars,
 ) ymui.context.Error!bool {
     var reveal_clicked = false;
-    try controls.section_header(ctx, @src(), "About", .{ .tag = "settings_page" });
+    try SectionHeader.new("About").tag("settings_page").show(ctx, @src());
 
     var build_buf: [384]u8 = undefined;
     const build_desc = build_description(&build_buf, info);
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .tag = "about_version",
-        .title = "ymir",
-        .description = build_desc,
-    });
-    controls.settings_row_end(ctx);
+    _ = try SettingsRow.new("ymir").tag("about_version").description(build_desc).begin(ctx, @src());
+    SettingsRow.end(ctx);
 
     var state_buf: [256]u8 = undefined;
     const state_shown = if (info.state_dir.len > 0)
         home_short(&state_buf, info.state_dir, info.home_dir)
     else
         "~/.ymir";
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .title = "Settings and state",
-        .description = state_shown,
-    });
+    _ = try SettingsRow.new("Settings and state").description(state_shown).begin(ctx, @src());
     if (try ymui.button(ctx, @src(), "Show in Finder", .{ .tag = "about_reveal_state" })) {
         reveal_clicked = true;
     }
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
 
-    try controls.section_header(ctx, @src(), "Licenses", .{ .tag = "about_credits" });
+    try SectionHeader.new("Licenses").tag("about_credits").show(ctx, @src());
     for (CREDITS, 0..) |credit, at| {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = @intCast(at) },
-            .title = credit,
-        });
-        controls.settings_row_end(ctx);
+        _ = try SettingsRow.new(credit).key(.{ .number = @intCast(at) }).begin(ctx, @src());
+        SettingsRow.end(ctx);
     }
 
     for ([_]bool{ true, false }, 0..) |installed, group_i| {
         const heading = if (installed) "Installed grammars" else "Built-in grammars";
-        try controls.section_header(ctx, @src(), heading, .{
-            .key = .{ .number = @intCast(group_i) },
-        });
+        try SectionHeader.new(heading).key(.{ .number = @intCast(group_i) }).show(ctx, @src());
         var count: u32 = 0;
         for (info.grammars, 0..) |g, gi| {
             if (g.installed != installed) continue;
@@ -205,11 +195,10 @@ pub fn draw_full(
             count += 1;
         }
         if (count == 0) {
-            _ = try controls.settings_row_begin(ctx, @src(), .{
-                .key = .{ .number = @as(u32, @intCast(0x8000 + group_i)) },
-                .title = "None installed",
-            });
-            controls.settings_row_end(ctx);
+            _ = try SettingsRow.new("None installed")
+                .key(.{ .number = @as(u32, @intCast(0x8000 + group_i)) })
+                .begin(ctx, @src());
+            SettingsRow.end(ctx);
         }
     }
     return reveal_clicked;
@@ -223,12 +212,8 @@ fn grammar_row(ctx: *ymui.Context, key: u32, g: GrammarLicense) ymui.context.Err
     const label = std.mem.print(&row_buf, "{s} · {s} · {s}", .{
         g.name, g.version, lic,
     }) catch g.name;
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .number = key },
-        .title = label,
-        .description = g.repo,
-    });
-    controls.settings_row_end(ctx);
+    _ = try SettingsRow.new(label).key(.{ .number = key }).description(g.repo).begin(ctx, @src());
+    SettingsRow.end(ctx);
 }
 
 // reference: src/gui/app_settings_nav.odin:531

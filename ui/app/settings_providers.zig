@@ -9,6 +9,8 @@ const palette_file = @import("palette.zig");
 const state_file = @import("state.zig");
 const Status = @import("status.zig").Status;
 const controls = @import("settings_controls.zig");
+const PageColumn = ymui.components.PageColumn;
+const SettingsRow = ymui.components.SettingsRow;
 pub const settings_pool = @import("settings_pool.zig");
 
 const wire = ymir_client.wire;
@@ -872,16 +874,15 @@ fn provider_tile(
             unreachable,
         .file => if (provider.sign_in) CHATGPT_IN else "Key in ymir's env file",
     };
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .title = provider.name(),
-        .description = how,
-    });
+    _ = try SettingsRow.new(provider.name())
+        .key(.{ .number = index })
+        .description(how)
+        .begin(ctx, @src());
     const opened = try ymui.button(ctx, @src(), if (auth != .none) "Manage" else "Connect", .{
         .key = .{ .number = index },
         .tag = "provider_open",
     });
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
     return opened;
 }
 
@@ -897,16 +898,15 @@ fn custom_tile(ctx: *ymui.Context, providers: *const Providers, connected: bool)
         }
         break :blk writer.buffered();
     } else CUSTOM_KIND;
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .text = "custom" },
-        .title = CUSTOM_TITLE,
-        .description = desc,
-    });
+    _ = try SettingsRow.new(CUSTOM_TITLE)
+        .key(.{ .text = "custom" })
+        .description(desc)
+        .begin(ctx, @src());
     const opened = try ymui.button(ctx, @src(), if (connected) "Manage" else "Connect", .{
         .key = .{ .text = "custom" },
         .tag = "provider_custom_open",
     });
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
     return opened;
 }
 
@@ -923,12 +923,8 @@ fn prov_field(
     hint: []const u8,
     mask: bool,
 ) Error!bool {
-    _ = try controls.settings_row_begin(ctx, @src(), .{
-        .key = .{ .text = tag },
-        .title = title,
-        .description = note,
-    });
-    defer controls.settings_row_end(ctx);
+    _ = try SettingsRow.new(title).key(.{ .text = tag }).description(note).begin(ctx, @src());
+    defer SettingsRow.end(ctx);
     var buffer: TextBuffer = .{ .bytes = bytes, .len = len.* };
     const typed = try ymui.Input.new(.{ .text = tag }).value(&buffer)
         .tag(tag)
@@ -968,10 +964,7 @@ fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
     _ = try ymui.label(ctx, @src(), manual, .{ .color = .muted });
     {
         const cmd = "claude setup-token";
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .title = "Command",
-            .description = cmd,
-        });
+        _ = try SettingsRow.new("Command").description(cmd).begin(ctx, @src());
         if (try ymui.button(ctx, @src(), "Run in Terminal", .{ .tag = "provider_run" })) {
             providers.run_cmd_len = copy(&providers.run_cmd_bytes, cmd);
             ctx.refresh(@src());
@@ -980,7 +973,7 @@ fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
             ctx.extras.clipboard = try ctx.add_text(cmd);
             ctx.refresh(@src());
         }
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
     }
     const help = "Set " ++ native_subscription.key_env ++ " in the environment that starts " ++
         "your ymir host.";
@@ -1050,24 +1043,23 @@ fn custom_form(ctx: *ymui.Context, providers: *Providers) Error!void {
         false,
     );
     const ready = providers.custom_name().len > 0 and providers.custom_url().len > 0;
-    _ = try controls.settings_row_begin(ctx, @src(), .{ .title = "" });
+    _ = try SettingsRow.new("").begin(ctx, @src());
     try ymui.spacer(ctx, @src(), .none);
     const save = try ymui.button(ctx, @src(), "Test & save", .{
         .tag = "provider_save",
         .disabled = !ready or providers.asked,
     });
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
     if (!providers.asked and ready and (save or s0 or s1 or s2 or s3)) {
         providers.ask(.custom_save);
         ctx.refresh(@src());
     }
     var remove_idx: ?u8 = null;
     for (providers.custom[0..providers.custom_count], 0..) |*entry, idx| {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .text = entry.name() },
-            .title = entry.name(),
-            .description = entry.url(),
-        });
+        _ = try SettingsRow.new(entry.name())
+            .key(.{ .text = entry.name() })
+            .description(entry.url())
+            .begin(ctx, @src());
         if (try ymui.button(ctx, @src(), "Remove key", .{
             .key = .{ .text = entry.name() },
             .tag = "provider_custom_remove",
@@ -1075,7 +1067,7 @@ fn custom_form(ctx: *ymui.Context, providers: *Providers) Error!void {
         })) {
             remove_idx = @intCast(idx);
         }
-        controls.settings_row_end(ctx);
+        SettingsRow.end(ctx);
     }
     if (remove_idx) |idx| {
         providers.custom_remove_len = copy(&providers.custom_remove_bytes, providers.custom[idx].name());
@@ -1145,7 +1137,7 @@ fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) 
             true,
         );
     };
-    _ = try controls.settings_row_begin(ctx, @src(), .{ .title = "" });
+    _ = try SettingsRow.new("").begin(ctx, @src());
     try ymui.spacer(ctx, @src(), .none);
     const empty = providers.key().len == 0;
     const save_label = if (provider.verify) "Verify & save" else "Save";
@@ -1157,7 +1149,7 @@ fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) 
         .tag = "provider_remove",
         .disabled = providers.asked,
     });
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
     if (providers.asked) return;
     var call: ?Call = null;
     if ((save or submitted) and !empty) call = .{ .set = index };
@@ -1216,7 +1208,7 @@ fn signin_form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void 
         _ = try ymui.label(ctx, @src(), shell, .{ .color = .success });
     }
     const waiting = providers.signin == .waiting;
-    _ = try controls.settings_row_begin(ctx, @src(), .{ .title = "" });
+    _ = try SettingsRow.new("").begin(ctx, @src());
     try ymui.spacer(ctx, @src(), .none);
     var cancel = false;
     var sign_in = false;
@@ -1233,7 +1225,7 @@ fn signin_form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void 
         .tag = "provider_signout",
         .disabled = providers.asked or waiting,
     });
-    controls.settings_row_end(ctx);
+    SettingsRow.end(ctx);
     if (waiting) {
         _ = try ymui.label(ctx, @src(), CHATGPT_WAIT, .{ .tag = "provider_wait", .color = .muted });
     }
@@ -1375,8 +1367,8 @@ const PageProbe = struct {
     palette: *palette_file.Palette,
 
     pub fn run(probe: PageProbe, ctx: *ymui.Context) Error!void {
-        _ = try controls.page_column_begin(ctx, @src(), .{ .max_width = controls.PAGE_WIDTH_MAX });
-        defer controls.page_column_end(ctx);
+        _ = try PageColumn.new().max_width(controls.PAGE_WIDTH_MAX).begin(ctx, @src());
+        defer PageColumn.end(ctx);
         _ = try draw(ctx, probe.palette, &.{});
     }
 };
