@@ -470,10 +470,18 @@ pub fn regenerable(io: Io, tree_dir: Io.Dir, name: []const u8) Error!bool {
 /// with tracked or untracked files in it is not one entry, so it stays). A folder that
 /// cannot be deleted stays, and the check that follows holds the tree with its paths.
 /// Runs on a pool thread: a deletion can take minutes. Null: git status failed, or the tree is
-/// a link or has no `.git` of its own. The deletions go through one handle of the tree.
-pub fn delete_regenerable(io: Io, memory: []u8, tree: []const u8) Error!?u32 {
+/// not one folder of `worktrees` (by its name or after links), is a link or has no `.git` of
+/// its own. The deletions go through one handle of the tree.
+pub fn delete_regenerable(
+    io: Io,
+    memory: []u8,
+    worktrees: []const u8,
+    tree: []const u8,
+) Error!?u32 {
+    if (!inside_worktrees(worktrees, tree)) return null;
     var tree_dir = try open_tree(io, tree) orelse return null;
     defer tree_dir.close(io);
+    if (!try real_inside_worktrees(io, worktrees, tree, tree_dir)) return null;
     if (!try has_git(io, tree_dir, ".git")) return null;
     const result = retained.git(io, memory, tree, &.{
         "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching",
@@ -551,23 +559,7 @@ pub fn trim_build_folders(
     // tree path after the look above is not followed.
     var tree_dir = try open_tree(io, tree) orelse return .{ .refused = .link };
     defer tree_dir.close(io);
-    // A link above the tree (in `worktrees` itself) is the host's own layout; the open tree
-    // must still be the folder of its own name in it.
-    var trees_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    var tree_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const trees_size = Io.Dir.cwd().realPathFile(io, worktrees, &trees_buffer) catch |err|
-        switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return .{ .refused = .outside },
-        };
-    const tree_size = tree_dir.realPath(io, &tree_buffer) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return .{ .refused = .outside },
-    };
-    if (!inside_worktrees(trees_buffer[0..trees_size], tree_buffer[0..tree_size]))
-        return .{ .refused = .outside };
-    if (!eql(u8, std.fs.path.basename(tree_buffer[0..tree_size]), std.fs.path.basename(tree)))
-        return .{ .refused = .outside };
+    if (!try real_inside_worktrees(io, worktrees, tree, tree_dir)) return .{ .refused = .outside };
     if (!try has_git(io, tree_dir, ".git")) return .{ .refused = .not_worktree };
     // Every link refuses before anything goes.
     for (BUILD_FOLDERS) |name| {
@@ -614,6 +606,30 @@ fn inside_worktrees(worktrees: []const u8, tree: []const u8) bool {
     const name = std.fs.path.basename(tree);
     if (name.len == 0 or eql(u8, name, ".") or eql(u8, name, "..")) return false;
     return tree.len == parent.len + 1 + name.len;
+}
+
+/// The open tree is one folder right in `worktrees` after links, with the name of `tree`. A
+/// link above the tree (in `worktrees` itself) is the host's own layout.
+fn real_inside_worktrees(
+    io: Io,
+    worktrees: []const u8,
+    tree: []const u8,
+    tree_dir: Io.Dir,
+) Error!bool {
+    var trees_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    var tree_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const trees_size = Io.Dir.cwd().realPathFile(io, worktrees, &trees_buffer) catch |err|
+        switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return false,
+        };
+    const tree_size = tree_dir.realPath(io, &tree_buffer) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    const real_tree = tree_buffer[0..tree_size];
+    if (!inside_worktrees(trees_buffer[0..trees_size], real_tree)) return false;
+    return eql(u8, std.fs.path.basename(real_tree), std.fs.path.basename(tree));
 }
 
 fn is_build_folder(name: []const u8) bool {
@@ -839,6 +855,30 @@ test "cleanup artifacts: the trim refuses a link that points outside" {
     try testing.expect(fixture.has(fixture.tree, "zig-pkg/p/file"));
 }
 
+// no reference test: user decision docs/resource-strategy.md 4.1-4.2; the reference deletes no
+// regenerable folders. Review note N3: the deletion checks the place of the tree as the trim does.
+test "cleanup artifacts: the regenerable folders of a tree outside the worktrees folder stay" {
+    const io = testing.io;
+    var fixture: TrimFixture = .{ .tmp = undefined, .root = "", .worktrees = "", .memory = &.{} };
+    try fixture.init();
+    defer fixture.deinit();
+    const worktrees = fixture.worktrees;
+    var other_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const other =
+        try test_build_tree(io, fixture.memory, fixture.root, "trees", "yw_o", &other_buffer);
+    try testing.expectEqual(null, try delete_regenerable(io, fixture.memory, worktrees, other));
+    for (BUILD_FOLDERS) |folder| try testing.expect(fixture.has(other, folder));
+    // `..` does not climb out of the worktrees folder.
+    var climb_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const climb = try std.mem.print(&climb_buffer, "{s}/../../../trees/yw_o", .{worktrees});
+    try testing.expectEqual(null, try delete_regenerable(io, fixture.memory, worktrees, climb));
+    for (BUILD_FOLDERS) |folder| try testing.expect(fixture.has(other, folder));
+    // The tree in the worktrees folder loses its three build folders.
+    const tree = fixture.tree;
+    try testing.expectEqual(3, try delete_regenerable(io, fixture.memory, worktrees, tree));
+    for (BUILD_FOLDERS) |folder| try testing.expect(!fixture.has(tree, folder));
+}
+
 // no reference test: git grep -n -E "symlink" a0301b53d -- src/worker_host finds only
 // src/worker_host/cleanup.odin:95 (lstat before an absence check); the reference deletes no
 // build folders. The link stands in for one swapped in after the check.
@@ -847,10 +887,11 @@ test "cleanup artifacts: a link in the place of a tree is not followed by the de
     var fixture: TrimFixture = .{ .tmp = undefined, .root = "", .worktrees = "", .memory = &.{} };
     try fixture.init();
     defer fixture.deinit();
+    const worktrees = fixture.worktrees;
     var link_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const link = try std.mem.print(&link_buffer, "{s}/yw_link", .{fixture.root});
+    const link = try std.mem.print(&link_buffer, "{s}/yw_link", .{worktrees});
     try Io.Dir.cwd().symLink(io, fixture.tree, link, .{ .is_directory = true });
-    try testing.expectEqual(null, try delete_regenerable(io, fixture.memory, link));
+    try testing.expectEqual(null, try delete_regenerable(io, fixture.memory, worktrees, link));
     for (BUILD_FOLDERS) |folder| try testing.expect(fixture.has(fixture.tree, folder));
 }
 
@@ -872,7 +913,8 @@ test "cleanup artifacts: a folder without .git is not a worktree; git does not r
     try plain_dir.createDirPath(io, ".zig-cache/h");
     var out: [HELD_BYTES_MAX]u8 = undefined;
     try testing.expectError(error.NotWorktree, tree_work(io, fixture.memory, plain, &out));
-    try testing.expectEqual(null, try delete_regenerable(io, fixture.memory, plain));
+    const worktrees = fixture.worktrees;
+    try testing.expectEqual(null, try delete_regenerable(io, fixture.memory, worktrees, plain));
     try testing.expectEqual(
         Trim{ .refused = .not_worktree },
         try trim_build_folders(io, fixture.memory, fixture.worktrees, plain, true),

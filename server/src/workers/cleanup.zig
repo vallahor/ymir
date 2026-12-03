@@ -194,7 +194,16 @@ pub fn facts_of(
     ended: bool,
 ) !Facts {
     const merged = try merged_of(io, memory, root, branch, base);
-    return facts_read(io, memory, path, merged, held_buffer, ended);
+    var worktrees_buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
+    const worktrees = worktrees_of(&worktrees_buffer, root) orelse return error.PathTooLong;
+    return facts_read(io, memory, worktrees, path, merged, held_buffer, ended);
+}
+
+/// The folder of the run trees of the repository at `root`. Null: the path does not fit.
+fn worktrees_of(buffer: *[prep_module.PATH_MAX + 32]u8, root: []const u8) ?[]const u8 {
+    const sep = std.fs.path.sep;
+    return std.mem.print(buffer, "{s}{c}.ymir{c}local{c}worktrees", .{ root, sep, sep, sep }) catch
+        null;
 }
 
 /// The branch is an ancestor of the base (no branch: merged).
@@ -212,16 +221,17 @@ fn merged_of(
 }
 
 /// The facts of a tree whose merge state is known: git status, after the deletion of the
-/// regenerable folders of a merged ended tree.
+/// regenerable folders of a merged ended tree in `worktrees`.
 fn facts_read(
     io: Io,
     memory: []u8,
+    worktrees: []const u8,
     path: []const u8,
     merged: bool,
     held_buffer: *[artifacts.HELD_BYTES_MAX]u8,
     ended: bool,
 ) !Facts {
-    if (ended and merged) _ = try artifacts.delete_regenerable(io, memory, path);
+    if (ended and merged) _ = try artifacts.delete_regenerable(io, memory, worktrees, path);
     const held = (try artifacts.tree_work(io, memory, path, held_buffer)) orelse
         return error.GitFailed;
     return .{ .merged = merged, .dirty = held.len != 0, .held = held };
@@ -883,9 +893,12 @@ fn check_facts(job: *Job) !Facts {
     }
     trim_tree(job);
     if (job.canceled) return error.Canceled;
+    var worktrees_buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
+    const worktrees = worktrees_of(&worktrees_buffer, job.root) orelse return error.PathTooLong;
     const facts = try facts_read(
         job.io,
         job.memory,
+        worktrees,
         job.path,
         stamp.merged,
         &job.held_buffer,
@@ -904,10 +917,7 @@ fn check_facts(job: *Job) !Facts {
 fn trim_tree(job: *Job) void {
     if (!job.trim) return;
     var buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
-    const sep = std.fs.path.sep;
-    const worktrees = std.mem.print(&buffer, "{s}{c}.ymir{c}local{c}worktrees", .{
-        job.root, sep, sep, sep,
-    }) catch return;
+    const worktrees = worktrees_of(&buffer, job.root) orelse return;
     _ = artifacts.trim_build_folders(
         job.io,
         job.memory,
@@ -1557,8 +1567,9 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
     defer testing.allocator.free(root);
     var repo_buffer: [1024]u8 = undefined;
     const repo = try std.mem.print(&repo_buffer, "{s}/repo", .{root});
+    // In the worktrees folder: only there do the regenerable folders go.
     var tree_buffer: [1024]u8 = undefined;
-    const tree = try std.mem.print(&tree_buffer, "{s}/tree", .{root});
+    const tree = try std.mem.print(&tree_buffer, "{s}/{s}/tree", .{ repo, prep_module.TREES_DIR });
     try tmp.dir.createDirPath(io, "repo");
     _ = try git(io, memory, repo, &.{ "init", "-q" });
     try testing.expect((try git(io, memory, repo, &(who ++
@@ -1567,7 +1578,7 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
         "worktree", "add", "-q", "-b", "worker", tree, "HEAD",
     })) == .succeeded);
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/info/exclude", .data = case.exclude });
-    var tree_dir = try tmp.dir.openDir(io, "tree", .{});
+    var tree_dir = try Io.Dir.cwd().openDir(io, tree, .{});
     defer tree_dir.close(io);
     var repo_dir = try tmp.dir.openDir(io, "repo", .{});
     defer repo_dir.close(io);
