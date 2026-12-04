@@ -999,6 +999,8 @@ pub const Status = struct {
                 std.mem.print(buffer, "${d:.2}", .{amount}) catch "$?"
             else
                 null,
+            // The name the model chip shows; absent until the session has a model.
+            .model => if (status.model_chip_name().len > 0) status.model_chip_name() else null,
             .ctx, .more, .usage, .skills, .fill => unreachable,
         };
     }

@@ -3,6 +3,8 @@
 size 1400 1000
 wait "Main"
 agent-start
+# The agent's measured context: an empty one of 200k (a new session reports no count, "–/200k").
+agent {"type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":0,"contextWindow":200000,"percent":0}}}
 click "0% · 0/200k"
 wait "=Compress"
 expect "=Compact"
