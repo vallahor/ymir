@@ -1,46 +1,47 @@
 # Open every navigation destination. The active title is a second copy, not just a rail label.
 size 1400 1400
+density 1
 wait "Send a prompt to start"
 key cmd+,
 wait "Search settings"
 click "=Appearance"
-expect "=Appearance" #2
+wait "=Appearance" #2
 click "=Chat"
-expect "=Chat" #2
+wait "=Chat" #2
 click "=Keyboard"
-expect "=Keyboard" #2
+wait "=Keyboard" #2
 click "=Providers"
-expect "=Providers" #2
+wait "=Providers" #2
 click "=Models"
-expect "=Models" #2
+wait "=Models" #2
 click "=Security"
-expect "=Security" #2
+wait "=Security" #2
 click "=Workers"
-expect "=Workers" #2
+wait "=Workers" #2
 click "=Code checks"
-expect "=Code checks" #2
+wait "=Code checks" #2
 click "=Skills"
-expect "=Skills" #2
+wait "=Skills" #2
 click "=Plugins"
-expect "=Plugins" #2
+wait "=Plugins" #2
 click "=Voice"
-expect "=Voice" #2
+wait "=Voice" #2
 click "=Context"
-expect "=Context" #2
+wait "=Context" #2
 click "=Projects"
-expect "=Projects" #2
+wait "=Projects" #2
 click "=Status bar"
-expect "=Status bar" #2
+wait "=Status bar" #2
 click "=GitHub"
-expect "=GitHub" #2
+wait "=GitHub" #2
 click "=Storage"
-expect "=Storage" #2
+wait "=Storage" #2
 click "=Advanced"
-expect "=Advanced" #2
+wait "=Advanced" #2
 click "=About"
-expect "=About" #2
+wait "=About" #2
 click "=General"
-expect "=General" #2
+wait "=General" #2
 click "=Close"
 wait-gone "Search settings"
 quit

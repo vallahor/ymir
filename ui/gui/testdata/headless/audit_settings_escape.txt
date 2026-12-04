@@ -1,5 +1,6 @@
 # audit F2: Escape leaves Settings (modal rule: Esc, Close or a backdrop press leaves).
 size 1400 900
+density 1
 wait "Send a prompt to start"
 click "<Panel_Left>"
 key cmd+,
