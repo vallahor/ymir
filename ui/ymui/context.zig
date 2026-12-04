@@ -71,6 +71,9 @@ pub const Options = struct {
     log_match: bool = false,
     /// Supply a clock to time explicit build zones by call site.
     zone_io: ?std.Io = null,
+    /// A build that runs out of elements ends early: `renderer.run_frame` closes the open
+    /// elements, draws what fits, logs the overflow once and returns the frame, not the error.
+    draw_on_overflow: bool = false,
 };
 
 /// Cap band in logical pixels relative to the top of the supplied line slot.
@@ -300,6 +303,10 @@ pub const Context = struct {
     duplicate_ids: u32 = 0,
     /// The first duplicate outside the legacy list. The testing renderer rejects the frame.
     duplicate_source: ?SourceLocation = null,
+    /// The first element of this frame that did not fit `Options.elements_max`.
+    overflow_source: ?SourceLocation = null,
+    /// The overflow is logged once per context, not once per frame.
+    overflow_logged: bool = false,
     build_zones: zones_file.Table = .{},
     scope: std.ArrayList(Id),
 
@@ -503,10 +510,18 @@ pub const Context = struct {
         ctx.duplicate_source = src;
     }
 
+    /// Keeps the first element of the frame that did not fit, for the overflow log.
+    pub fn note_overflow(ctx: *Context, src: SourceLocation) void {
+        if (ctx.overflow_source == null) ctx.overflow_source = src;
+    }
+
     /// Records `made` as an id of this frame; a second equal id gets a new one.
     fn add_id(ctx: *Context, parent: Id, src: SourceLocation, made: Id) Error!Id {
         var id = made;
-        if (ctx.ids.count() >= ctx.options.elements_max) return error.ElementsFull;
+        if (ctx.ids.count() >= ctx.options.elements_max) {
+            ctx.note_overflow(src);
+            return error.ElementsFull;
+        }
         if (ctx.ids.contains(id)) {
             ctx.duplicate_ids += 1;
             ctx.note_duplicate(src);
@@ -527,7 +542,10 @@ pub const Context = struct {
     }
 
     fn add_data(ctx: *Context, data: UserData) Error!DataIndex {
-        if (ctx.data.items.len >= ctx.options.elements_max) return error.ElementsFull;
+        if (ctx.data.items.len >= ctx.options.elements_max) {
+            if (ctx.ids.get(data.id)) |decl| ctx.note_overflow(decl.source);
+            return error.ElementsFull;
+        }
         const index: u32 = @intCast(ctx.data.items.len);
         ctx.data.appendAssumeCapacity(data);
         return @fromBackingInt(index);
@@ -1148,6 +1166,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
     ctx.duplicate_source = null;
+    ctx.overflow_source = null;
     ctx.build_zones.len = 0;
     ctx.build_zones.dropped = 0;
     ctx.extras = .{};
@@ -1407,6 +1426,19 @@ pub fn cancel(ctx: *Context) void {
     _ = clay.Clay_EndLayout(0);
     ctx.in_frame = false;
     ctx.measure = null;
+}
+
+/// Ends the build of a frame that ran out of elements and keeps the frame open for `end`:
+/// closes the open elements and drops this frame's view recordings, which can be partial.
+/// The elements built before the overflow draw; no tooltip opens, as it needs elements.
+pub fn close_overflowed(ctx: *Context) void {
+    assert(ctx.in_frame);
+    ctx.views.abandon();
+    ctx.layer_stack.clearRetainingCapacity();
+    ctx.layer = .page;
+    ctx.tooltip_request = null;
+    while (ctx.scope.items.len > 0) ctx.close();
+    assert(ctx.views.closing_depth == 0);
 }
 
 fn rgba(color: clay.Color) command.Rgba {
