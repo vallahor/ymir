@@ -379,6 +379,41 @@ pub const FrameStats = struct {
 /// No row checks its cache in the next frame.
 const CHECK_NONE: u32 = std.math.maxInt(u32);
 
+/// User choices only. Never retain a transcript or a layout cache with a closed tab.
+pub const Choices = struct {
+    open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    turn_folds_open: turn_fold.OpenSet = .empty,
+    calls_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_wrap: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_wrap_set: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    input_executed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    diff_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    user_folds: timeline_layout.UserFoldState = .{},
+    notice_open: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    card_folds: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    fence_wrap: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
+    output_scrolls: std.AutoHashMapUnmanaged(u32, OutputScroll) = .empty,
+    code_scrolls: std.AutoHashMapUnmanaged(BlockKey, markdown.CodeScroll) = .empty,
+    pub fn exchange(choices: *Choices, view: *View) void {
+        inline for (@typeInfo(Choices).@"struct".field_names) |name| {
+            std.mem.swap(@FieldType(Choices, name), &@field(choices, name), &@field(view, name));
+        }
+    }
+
+    pub fn deinit(choices: *Choices, gpa: Allocator) void {
+        choices.user_folds.deinit(gpa);
+        choices.notice_open.deinit(gpa);
+        choices.card_folds.deinit(gpa);
+        choices.fence_wrap.deinit(gpa);
+        choices.output_scrolls.deinit(gpa);
+        choices.code_scrolls.deinit(gpa);
+    }
+};
+
 pub const View = struct {
     find: Find = .{},
     selection: @import("timeline_selection.zig") = .{},
@@ -941,6 +976,13 @@ pub const View = struct {
         view.card_folds.deinit(gpa);
         view.folds.deinit(gpa);
         view.* = undefined;
+    }
+
+    pub fn reset_content(view: *View) void {
+        var choices: Choices = .{};
+        choices.exchange(view);
+        view.reset();
+        choices.exchange(view);
     }
 
     pub fn reset(view: *View) void {
