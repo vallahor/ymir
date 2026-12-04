@@ -520,6 +520,36 @@ test "headless run: dump emits FileIcon tag instead of fallback glyph when file_
     try std.testing.expectEqualStrings("\"<FileIcon:zig>\"", out.written());
 }
 
+test "headless run: Compress sends the silent prompt only for an open session" {
+    const gpa = std.testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var runner: Runner = .{
+        .gpa = gpa,
+        .io = std.testing.io,
+        .app = &app,
+        .arena_state = .init(gpa),
+        .project_root = "",
+        .state_dir = null,
+        .out = undefined,
+        .screen = undefined,
+        .ctx = undefined,
+        .script = undefined,
+        .github = undefined,
+        .options = undefined,
+    };
+    defer runner.deinit();
+    app.intent = .compress;
+    try std.testing.expectEqual(null, (try runner.log_intent()).command);
+    try app.set_current("s_1");
+    app.composer.set_text("my draft");
+    try std.testing.expectEqual(.prompt, (try runner.log_intent()).command);
+    try std.testing.expectEqualStrings(
+        \\{"type":"prompt","message":"/compact"}
+    , runner.sent_text(0));
+    try std.testing.expectEqualStrings("my draft", app.composer.text());
+}
+
 const Runner = struct {
     gpa: Allocator,
     io: std.Io,
@@ -1888,6 +1918,12 @@ const Runner = struct {
         const app = runner.app;
         switch (app.intent) {
             .compact => return runner.log_compact(),
+            .compress => {
+                if (app.current() == null) return .{};
+                // Like link.silent_command: no draft text or attachments.
+                try runner.log_sent(.prompt, "{\"type\":\"prompt\",\"message\":\"/compact\"}");
+                return .{ .command = .prompt };
+            },
             .submit => {
                 const typed = app.composer.text();
                 if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return .{};
@@ -1987,7 +2023,6 @@ const Runner = struct {
             .create,
             .start_chat,
             .start_worktree,
-            .compress,
             .held_continue,
             .continue_command,
             .stop_turn,
