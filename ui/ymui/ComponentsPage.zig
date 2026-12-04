@@ -330,10 +330,25 @@ fn section_kit_status(page: *Page) Element {
                 .accessible_label("Theme"))
             .child(Gap.w(16))
             .child(
-            ListRow.new().tag("comp_kit_list_row").h(.{ .fixed = 24 }).px(.md).bg(.raised)
-                .child(Label.small("ListRow")),
-        ),
+                ListRow.new().tag("comp_kit_list_row").h(.{ .fixed = 24 }).px(.md).bg(.raised)
+                    .child(Label.small("ListRow")),
+            )
+            .child(Gap.w(16))
+            .child(Label.small("OverlayBar:").text_color(.muted))
+            .child(elements.widget(.{ .lower = lower_overlay_bar, .data = 0 })),
     );
+}
+
+/// OverlayBar: the sideways thumb over the bottom of a code box three times as wide as its view.
+fn lower_overlay_bar(ctx: *Context, _: *Window, _: @import("id.zig").Id, _: Element) Error!void {
+    const host = try ctx.make_id(@src(), .none);
+    const bar_id = try ctx.make_id(@src(), .none);
+    const tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(host)
+        .tag("comp_kit_overlay_bar").w(.{ .fixed = 160 }).h(.{ .fixed = 24 }).bg(.code));
+    defer tree.end(ctx);
+    const target = ctx.target_of(host) orelse return;
+    const bar: components.OverlayBar = .{ .offset = 40, .view_width = 160, .content_width = 480 };
+    try components.OverlayBar.draw(ctx, bar_id, "comp_kit_overlay_thumb", target.box, true, bar);
 }
 
 fn section_icon_buttons(page: *Page, cx: *Cx) Element {
