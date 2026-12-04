@@ -2978,15 +2978,17 @@ pub const App = struct {
                     frame_layout.widths(sizes, &app.panels, frame_metrics.size.width).sidebar
                 else
                     0;
+                var side_row: ?elements.Tree = null;
                 if (side > 0) {
-                    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+                    side_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                        .w(.grow).h(.grow));
                     try sidebar.draw(app, ctx, .{
                         .width = side,
                         .height = frame_metrics.size.height,
                         .focused = false,
                     });
                 }
-                defer if (side > 0) ymui.row_end(ctx);
+                defer if (side_row) |row| row.end(ctx);
                 if (!app.settings_window.shown) return;
                 const rich_before = app.view.chat_rich_blocks;
                 var motion: settings_file.Motion = .{
