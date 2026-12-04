@@ -2774,6 +2774,90 @@ test "app Diff pixels: a sideways wheel scrolls the code of its file and the gut
     _ = try t.settle(ctx, &app);
     try testing.expect(app.diff.files[0].scroll_x > first);
 }
+
+fn thumb_drawn(t: *Testing) bool {
+    return std.mem.find(u8, t.recorded(), " tag=hbar_thumb\n") != null;
+}
+
+// no reference test: user report 2026-12-04 (the Diff bar hid while the pointer was over it)
+test "app Diff pixels: the sideways bar shows over the list and the bar, and fades outside" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const wide: [300]u8 = @splat('n');
+    const patch = "@@ -1,2 +1,2 @@\n top\n-old\n+START" ++ wide ++ "\n";
+    try app.diff.load_ordered(&.{
+        .{ .path = "src/x.lua", .add = 1, .del = 1, .patch = patch },
+    }, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    // (b) The pointer over the code of the scroll area: the bar is drawn.
+    try t.move_to(ctx, "diff_line_2");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(thumb_drawn(&t));
+    // (a) The pointer over the bar itself: the bar stays drawn.
+    const over_bar = try Testing.center_of(ctx, "diff_hbar");
+    try t.push(.{ .motion = .{ .position = over_bar } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(thumb_drawn(&t));
+    // (c) The pointer outside the list: after the fade the bar is not drawn.
+    const away: ymui.metrics.Point = .{ .x = 1, .y = 899 };
+    try t.push(.{ .motion = .{ .position = away } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!thumb_drawn(&t));
+    // (d) A drag of the thumb keeps it drawn while the pointer is away.
+    try t.move_to(ctx, "diff_line_2");
+    _ = try t.settle(ctx, &app);
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = over_bar } });
+    try t.push(.{ .motion = .{ .position = away } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(thumb_drawn(&t));
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = away } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!thumb_drawn(&t));
+}
+
+// no reference test: user report 2026-12-04 (the Diff bar covered the last row's text)
+test "app Diff pixels: the sideways bar does not cover the text of the last row" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const wide: [300]u8 = @splat('n');
+    const lines = comptime lines: {
+        var text: []const u8 = "";
+        for (0..120) |_| text = text ++ " line\n";
+        break :lines text;
+    };
+    const patch = "@@ -1,122 +1,122 @@\n top\n-old\n+START" ++ wide ++ "\n" ++ lines;
+    try app.diff.load_ordered(&.{
+        .{ .path = "src/x.lua", .add = 1, .del = 1, .patch = patch },
+    }, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.move_to(ctx, "diff_line_2");
+    _ = try t.settle(ctx, &app);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const list = try box_of(ctx, "diff_list");
+    const bar = try box_of(ctx, "diff_hbar");
+    try testing.expect(thumb_drawn(&t));
+    // The list is full: a text quad reaches the band's row.
+    var last_bottom: f32 = 0;
+    for (frame.commands) |*command| {
+        if (command.kind != .text) continue;
+        const box = command.box;
+        if (!list.contains(box.center())) continue;
+        last_bottom = @max(last_bottom, box.y + box.height);
+        // No text quad of the list reaches into the bar's band.
+        try testing.expect(box.y + box.height <= bar.y);
+    }
+    try testing.expect(last_bottom > bar.y - 40);
+}
 test "app right pane: wheel over the diff does not move the timeline" {
     var app: App = undefined;
     try frame_app(&app);
