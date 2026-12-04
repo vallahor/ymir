@@ -2262,7 +2262,6 @@ const Runner = struct {
             .continue_command,
             .stop_turn,
             .start_worktree,
-            .rename_session,
             .refresh_projects,
             .trust,
             .remove_skill,
@@ -2270,6 +2269,33 @@ const Runner = struct {
             .more_sessions,
             .btw,
             => {},
+            .rename_session => {
+                // The scripted equivalent of the host's session/update. Rename the target,
+                // not the session on screen: a closed sidebar row can also be renamed.
+                const id = app.pending_rename_id orelse return;
+                defer app.pending_rename_id = null;
+                defer app.pending_rename_len = 0;
+                const index = runner.scripted_find(id.get()) orelse return;
+                const name = app.pending_rename_title[0..app.pending_rename_len];
+                const line = try std.json.Stringify.valueAlloc(arena, .{
+                    .type = CommandType.set_session_name,
+                    .session = id.get(),
+                    .name = name,
+                }, .{});
+                try runner.log_sent(.set_session_name, line);
+                if (runner.refused(.set_session_name)) return;
+                // Replay the update after the original fixture title on the next session/read.
+                const update = try arena.print("{f}\n", .{std.json.fmt(.{
+                    .jsonrpc = "2.0",
+                    .method = "event",
+                    .params = .{
+                        .session = id.get(),
+                        .type = "session.updated",
+                        .data = .{ .title = name },
+                    },
+                }, .{})});
+                try runner.deliver(index, update);
+            },
             .load_diff => try runner.load_scripted_diff(arena),
             .queue_action => |action| try runner.take_back(action),
             // The scripted host takes the write, as the real one takes a valid one.
@@ -2964,6 +2990,24 @@ const Runner = struct {
         }
     }
 
+    /// Sample the captured RGBA surface, in the same logical coordinates as `shot`.
+    fn expect_fill(runner: *Runner, at: headless.Point, want: headless.Rgb) !void {
+        if (at.x < 0 or at.y < 0 or at.x >= runner.width or at.y >= runner.height)
+            return runner.fail("expect-fill: point outside the frame");
+        var image = try runner.screen.inner.capture(runner.gpa);
+        defer image.deinit(runner.gpa);
+        const x: u32 = @intFromFloat(@floor(at.x * runner.density));
+        const y: u32 = @intFromFloat(@floor(at.y * runner.density));
+        if (x >= image.width or y >= image.height)
+            return runner.fail("expect-fill: point outside the captured image");
+        const rgb = image.pixel(x, y);
+        if (rgb[0] != want.r or rgb[1] != want.g or rgb[2] != want.b)
+            return runner.fail(try runner.scratch().print(
+                "pixel ({d},{d}) #{x:0>2}{x:0>2}{x:0>2}, want #{x:0>2}{x:0>2}{x:0>2}",
+                .{ x, y, rgb[0], rgb[1], rgb[2], want.r, want.g, want.b },
+            ));
+    }
+
     fn shot(runner: *Runner, path: []const u8, area: ?headless.Rect, scale: f32) !void {
         var image = try runner.screen.inner.capture(runner.gpa);
         defer image.deinit(runner.gpa);
@@ -3141,6 +3185,7 @@ const Runner = struct {
                     return runner.fail("the clipboard has it");
                 }
             },
+            .expect_fill => |item| try runner.expect_fill(item.at, item.color),
             .expect_color => |item| {
                 const index = runner.find(item.target, item.nth) orelse {
                     _ = try runner.box_of(item.target, item.nth);
