@@ -463,6 +463,8 @@ const MarkdownFrame = struct {
     images_folded: bool = false,
     paths: ?*@import("PathCache.zig") = null,
     session: ?[]const u8 = null,
+    /// `DrawOptions.live`: the session runs though its timeline may name no running turn.
+    live: bool = false,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -533,6 +535,7 @@ const MarkdownFrame = struct {
             .images_folded = f.images_folded,
             .paths = f.paths,
             .session = f.session,
+            .live = f.live,
         });
     }
 
@@ -688,8 +691,9 @@ test "tool row: an edit shows its patch counts at the right" {
     try testing.expect(std.mem.find(u8, only_add, "\"-0\"") == null);
 }
 
-/// A closed turn `t1` (or a running one) that edits each of `paths` with `edits` lines.
-fn turn_frame(paths: []const []const u8, running: bool) !MarkdownFrame {
+/// Turn `t1` with status `turn` ("completed", "running"; null: the snapshot names no turn, as
+/// the read of a worker run's folder) that edits each of `paths`.
+fn turn_frame(paths: []const []const u8, turn: ?[]const u8) !MarkdownFrame {
     var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
     errdefer f.deinit();
     const arena = f.arena.allocator();
@@ -704,10 +708,14 @@ fn turn_frame(paths: []const []const u8, running: bool) !MarkdownFrame {
     }
     try items.appendSlice(arena, ",{\"id\":\"a\",\"kind\":\"agent_message\"," ++
         "\"status\":\"completed\",\"turn\":\"t1\",\"data\":{\"text\":\"Done.\"}}");
+    const turn_member = if (turn) |status|
+        try arena.print("\"turn\":{{\"id\":\"t1\",\"status\":\"{s}\"}},", .{status})
+    else
+        "";
     const json = try arena.print(
         "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
-            "\"turn\":{{\"id\":\"t1\",\"status\":\"{s}\"}},\"items\":[{s}]}}",
-        .{ if (running) "running" else "completed", items.items },
+            "{s}\"items\":[{s}]}}",
+        .{ turn_member, items.items },
     );
     try f.load(json);
     f.lines = 40;
@@ -717,7 +725,7 @@ fn turn_frame(paths: []const []const u8, running: bool) !MarkdownFrame {
 // reference: src/gui/app_turn_card.odin:90-97 (title, counts, Open diff) and 115-122 (rows);
 // src/diff/diff.odin:303-311 (folders first; a closed folder hides its children)
 test "turn card: a closed turn shows its changed files under one card" {
-    var f = try turn_frame(&.{ "src/a.zig", "src/b.zig" }, false);
+    var f = try turn_frame(&.{ "src/a.zig", "src/b.zig" }, "completed");
     defer f.deinit();
     const recorded = try f.record();
     try testing.expect(std.mem.find(u8, recorded, "\"2 changed files\"") != null);
@@ -750,7 +758,7 @@ test "turn card: a closed turn shows its changed files under one card" {
 // reference: src/gui/app_tools.odin:483-491 (the counts of an edit row and their tip) and
 // src/i18n/i18n.odin:1535 (tool_count_tip)
 test "turn card: the counts of an edit row have the tool count tip" {
-    var f = try turn_frame(&.{"a.zig"}, false);
+    var f = try turn_frame(&.{"a.zig"}, "completed");
     defer f.deinit();
     f.view.turn_folds_open.set(1);
     _ = try f.record();
@@ -768,7 +776,7 @@ test "turn card: the counts of an edit row have the tool count tip" {
 
 // reference: src/gui/app_turn_card.odin:90 (card_title_one) and src/i18n/i18n.odin:1668
 test "turn card: one file says 1 changed file" {
-    var f = try turn_frame(&.{"a.zig"}, false);
+    var f = try turn_frame(&.{"a.zig"}, "completed");
     defer f.deinit();
     f.view.turn_folds_open.set(1);
     const recorded = try f.record();
@@ -779,7 +787,7 @@ test "turn card: one file says 1 changed file" {
 
 // reference: src/gui/app_turn_card.odin:15 and 136 (more than CARD_OPEN_ROWS top rows: closed)
 test "turn card: more than six top rows start closed" {
-    var f = try turn_frame(&.{ "a", "b", "c", "d", "e", "f", "g" }, false);
+    var f = try turn_frame(&.{ "a", "b", "c", "d", "e", "f", "g" }, "completed");
     defer f.deinit();
     f.view.turn_folds_open.set(1);
     // A view tall enough for the seven patches and the card.
@@ -794,10 +802,47 @@ test "turn card: more than six top rows start closed" {
 
 // reference: src/gui/app_turn_card.odin:10 (the card comes at the end of a turn)
 test "turn card: a running turn shows no card" {
-    var f = try turn_frame(&.{"a.zig"}, true);
+    var f = try turn_frame(&.{"a.zig"}, "running");
     defer f.deinit();
     const recorded = try f.record();
     try testing.expect(std.mem.find(u8, recorded, "changed file") == null);
+}
+
+// no reference test: the user's capture of 2026-12-04 shows the card under a worker turn that
+// still runs. A worker run read from its run folder names no turn: the tab's `live` holds it.
+test "turn card: a running worker run that names no turn shows no card until it ends" {
+    var f = try turn_frame(&.{"a.zig"}, null);
+    defer f.deinit();
+    f.view.turn_folds_open.set(1);
+    f.live = true;
+    try testing.expect(std.mem.find(u8, try f.record(), "changed file") == null);
+    // The worker ended: its turn ended, the card shows.
+    f.live = false;
+    try testing.expect(std.mem.find(u8, try f.record(), "\"1 changed file\"") != null);
+}
+
+// no reference test: the user's capture of 2026-12-04 shows the card on Main under a turn that
+// still runs, above the row of a worker's result that names no turn.
+test "turn card: a row with no turn inside a running turn shows no card until the turn ends" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"running\"," ++
+        "\"last_seq\":1},\"turn\":{\"id\":\"t1\",\"status\":\"running\"},\"items\":[" ++
+        "{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\",\"turn\":\"t1\"," ++
+        "\"data\":{\"text\":\"fix\"}}," ++
+        "{\"id\":\"e\",\"kind\":\"tool_call\",\"status\":\"completed\",\"turn\":\"t1\"," ++
+        "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"a.zig\"}," ++
+        "\"result\":{\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\\n\"}}}," ++
+        "{\"id\":\"n\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Worker w finished.\",\"x-ymir/notice\":true}}]}");
+    f.lines = 40;
+    try testing.expect(std.mem.find(u8, try f.record(), "changed file") == null);
+    const arena = f.arena.allocator();
+    const ended = try std.json.parseFromSliceLeaky(wire.Event, arena,
+        \\{"session":"s","seq":2,"type":"turn.completed","data":{"status":"completed"}}
+    , .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(.applied, try f.timeline.apply(arena, ended));
+    try testing.expect(std.mem.find(u8, try f.record(), "\"1 changed file\"") != null);
 }
 
 // reference: src/gui/app_extra_rows.odin:58-100 (layout_extra), :46-56 (custom_head) and

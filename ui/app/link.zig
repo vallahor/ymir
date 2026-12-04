@@ -473,9 +473,13 @@ fn leave_worker(app: *App, client: *Client, arena: Allocator, next: ?[]const u8)
 /// Subscribes to the worker on screen with a full snapshot into its own timeline; its events
 /// follow while it runs (src/gui/app_workers.odin:867 load_worker, 902 worker_tick). A
 /// timeline already read stays: the events kept it current.
-fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+/// `run`: the worker is a run read from its run folder; no event of it comes on its own.
+fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8, run: bool) Error!void {
     if (app.worker_loaded()) |shown| {
-        if (std.mem.eql(u8, shown, id) and app.worker_load.state == .ready) return;
+        if (std.mem.eql(u8, shown, id) and app.worker_load.state == .ready) {
+            app.worker_load.polled = run;
+            return;
+        }
     }
     app.set_worker_load(id, .loading);
     const params: wire.SubscribeParams = .{ .session = id, .snapshot = .full };
@@ -497,6 +501,7 @@ fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8) Err
     try app.worker_timeline.load(arena, snapshot);
     app.worker_view.reset_content();
     app.set_worker_load(id, .ready);
+    app.worker_load.polled = run;
     // The recorded diff of a worker tab lists the edits of the timeline just read.
     if (app.diff.pick.recorded()) app.diff_pending = true;
     // A run's session/read finds no session; its own title names it until a live title.
@@ -686,7 +691,7 @@ fn perform_intent(
                 // A worker run has no session folder, so session/read finds none. Its
                 // subscribe reads the run folder and sets `.missing` when that is gone too.
                 if (err == error.Remote and client.last_error.kind == .not_found) {
-                    return load_worker(app, client, arena, id);
+                    return load_worker(app, client, arena, id, true);
                 }
                 return err;
             };
@@ -699,7 +704,24 @@ fn perform_intent(
                     break;
                 }
             }
-            try load_worker(app, client, arena, id);
+            try load_worker(app, client, arena, id, false);
+        },
+        .worker_poll => {
+            if (app.worker_load.state != .ready) return;
+            const id = try arena.dupe(u8, app.worker_loaded() orelse return);
+            const params: wire.SubscribeParams = .{
+                .session = id,
+                .after_seq = app.worker_timeline.last_seq,
+                .snapshot = .none,
+            };
+            // The events come after the reply, through `apply`; more than one reply holds
+            // comes as a resync, which reads the run again.
+            _ = client.subscribe(arena, params) catch |err| {
+                if (err == error.Remote and client.last_error.kind == .not_found) {
+                    return app.set_worker_load(id, .missing);
+                }
+                return err;
+            };
         },
         .more_sessions => try more_sessions(app, client, arena, project),
         .create => try create(app, client, arena, project, draft_backend(&app.status)),
