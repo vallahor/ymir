@@ -5235,8 +5235,9 @@ fn draw_output_content(
     else
         visible;
     const spans = code_of(view, line, row);
-    const text_id = try ymui.row_begin(ctx, @src(), .{});
-    defer ymui.row_end(ctx);
+    const text_id = try ctx.make_id(@src(), .none);
+    const text_row = try elements.open(ctx).begin_and_close(ctx, div().with_id(text_id));
+    defer text_row.end(ctx);
     const ansi_spans: []const tool_row.AnsiSpan = if (view.tool_outs.find(line.row)) |prep|
         prep.output.spans
     else
