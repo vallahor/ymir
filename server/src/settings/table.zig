@@ -470,7 +470,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .choices = std.meta.fieldNames(KeepAwake),
             .default = "\"when_working\"",
             .layers = .initOne(.global),
-            .effect = "Prevent system sleep during work.",
+            .effect = "Block system sleep.",
         },
         .idle_alarm_min = .{
             .kind = .unsigned_integer,
