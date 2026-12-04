@@ -631,8 +631,11 @@ fn stats_of(data: ?Value) ?SessionStats {
         else => null,
     };
     return .{
-        .context_tokens = if (tokens == .null) null else int_of(tokens),
-        .context_window = int_of(usage.get("contextWindow")),
+        .context_tokens = if (tokens == .integer and tokens.integer >= 0) tokens.integer else null,
+        .context_window = switch (usage.get("contextWindow") orelse return null) {
+            .integer => |window| window,
+            else => return null,
+        },
         .cost = cost,
     };
 }
@@ -803,6 +806,7 @@ pub const Translator = struct {
             .response => |response| {
                 // The host reports an agent's stats as the session's stats.
                 if (response.success) {
+                    if (response.command != .get_session_stats) return;
                     const stats = response.stats orelse return;
                     try line.begin(.@"stats.updated", null);
                     try w.writeAll("{\"context_tokens\":");
@@ -1286,6 +1290,10 @@ test "headless agent: a get_session_stats answer becomes the session's stats" {
         "{\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":" ++
             "{\"cost\":0.5,\"contextUsage\":{\"tokens\":0,\"contextWindow\":500000}}}",
         "{\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":{}}",
+        "{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":" ++
+            "{\"contextUsage\":{\"tokens\":50,\"contextWindow\":500}}}",
+        "{\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":" ++
+            "{\"contextUsage\":{\"tokens\":\"bad\",\"contextWindow\":500000}}}",
     };
     for (lines) |line| _ = try decode_line(&list, gpa, line);
     var translator: Translator = .{};
@@ -1298,6 +1306,8 @@ test "headless agent: a get_session_stats answer becomes the session's stats" {
         head ++ "{\"context_tokens\":null,\"context_window\":500000}}}\n",
         head ++ "{\"context_tokens\":0,\"context_window\":500000,\"cost\":0.5}}}\n",
         "",
+        "",
+        head ++ "{\"context_tokens\":null,\"context_window\":500000}}}\n",
     };
     for (expected, 0..) |line, index| {
         out.clearRetainingCapacity();

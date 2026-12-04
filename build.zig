@@ -1115,6 +1115,13 @@ fn add_gui(
             .{ .name = "io_threaded", .module = io_threaded },
         },
     };
+    var headless_options = main_options;
+    headless_options.root_source_file = b.path("ui/gui/headless_run.zig");
+    const headless_tests = b.addTest(.{
+        .root_module = b.createModule(headless_options),
+        .filters = test_filters,
+    });
+    ui_test.dependOn(&b.addRunArtifact(headless_tests).step);
     var terminal_options = main_options;
     terminal_options.root_source_file = b.path("ui/gui/TerminalRuntime.zig");
     const terminal_tests = b.addTest(.{
