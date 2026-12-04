@@ -4173,17 +4173,10 @@ pub const App = struct {
                 }
             },
             .settings => {
-                _ = try ymui.column_begin(ctx, @src(), .{
-                    .width = .grow,
-                    .height = .grow,
-                    .padding = .md,
-                    .gap = .sm,
-                });
-                defer ymui.column_end(ctx);
-                _ = try ymui.label(ctx, @src(), "Press ⌘, for full settings", .{
-                    .role = .small,
-                    .color = .muted,
-                });
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, div().at(@src()).flex_col().size_full().p(.md).gap(.sm)
+                    .child(kit.Label.small("Press ⌘, for full settings").text_color(.muted)));
             },
             .sidebar, .chat, .views => unreachable,
         }
