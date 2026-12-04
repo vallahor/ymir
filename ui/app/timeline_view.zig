@@ -3615,14 +3615,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.metrics.line;
     const full_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
     var row_budget = full_budget;
-    const outer = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .align_x = .center,
-        .height = .{ .fixed = outer_height },
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = top } });
-    ymui.box_end(ctx);
+    const outer = try ctx.make_id(@src(), .none);
+    const outer_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(outer)
+        .flex_col().w(.grow).items_center().h(.{ .fixed = outer_height })
+        .child(div().h(.{ .fixed = top })));
+    defer outer_tree.end(ctx);
     if (view.find.shown) {
         try Find.bar(view, timeline, ctx);
         if (view.find.closing) {
@@ -3695,16 +3692,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else view.working_since_ms = null;
     const count = message_count + @intFromBool(running);
     if (count == 0) {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .tag = "timeline",
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .direction = .column,
-        });
+        const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag("timeline")
+            .w(.grow).h(.{ .fixed = height }).flex_col());
         // A session whose rows draw no line (an open request: its card shows it) has started.
         const hint = if (timeline.row_count() > 0) "" else options.empty;
         try empty_hint(ctx, options.open, height, hint);
-        ymui.box_end(ctx);
+        empty_tree.end(ctx);
         return;
     }
     const rows_now = timeline.row_count();
@@ -3910,6 +3903,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
     var reply: ?ymui.Id = null;
+    var reply_tree: ?elements.Tree = null;
     var sideways = window.sideways;
     view.clamp_shift(ctx, timeline, window.first, end, width);
     const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
@@ -3921,10 +3915,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (last_row != line.row) {
             view.stats.rows_drawn += 1;
             if (!cells and row.kind == .agent_message and !entry.empty_message) {
-                reply = try ymui.column_begin(ctx, @src(), .{
-                    .key = .{ .number = row.index },
-                    .width = .{ .percent = 1 },
-                });
+                const group = try ctx.make_id(@src(), .{ .number = row.index });
+                reply = group;
+                reply_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(group)
+                    .flex_col().w(.{ .percent = 1 }));
             }
         }
         last_row = line.row;
@@ -4029,11 +4023,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 var bytes: [128]u8 = undefined;
                 var writer: std.Io.Writer = .fixed(&bytes);
                 failure.write(&writer) catch unreachable;
-                _ = try ymui.label(ctx, @src(), writer.buffered(), .{
-                    .key = .{ .number = index },
-                    .color = .muted,
-                    .wrap = .none,
-                });
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, elements.text(writer.buffered()).key(index)
+                    .text_color(.muted).whitespace_nowrap());
                 break :body b;
             }
             if (!cells) switch (line.kind) {
@@ -4078,14 +4071,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             };
             const selected = cells and options.focused and view.cursor == line.row and
                 line.kind != .blank;
-            const row_id = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = index },
-                // The list's width, not `.grow`: a grow row in a clipped list takes the width of
-                // the longest line.
-                .width = .{ .percent = 1 },
-                .height = .{ .fixed = b.body },
+            const fill: ColorToken = if (selected and !keeps_fill(line.kind))
+                .selection
+            else
+                fill_of(line.kind, ctx);
+            const row_id = try ctx.make_id(@src(), .{ .number = index });
+            const row_open = elements.open(ctx);
+            // The list's width, not `.grow`: a grow row in a clipped list takes the width of
+            // the longest line.
+            const row_box = div().with_id(row_id).w(.{ .percent = 1 }).h(.{ .fixed = b.body })
                 // A script line and a markdown line are their parts side by side.
-                .gap = switch (line.kind) {
+                .gap(switch (line.kind) {
                     .text, .heading, .list, .quote => .none,
                     .table_head, .table_body, .code => .none,
                     // Code spans side by side; `code_lead` keeps the gap after the indent.
@@ -4094,25 +4090,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     // start at one x: the indent only)
                     .auto_notice_body, .auto_notice_more => .none,
                     else => .sm,
-                },
-                .align_y = switch (line.kind) {
-                    .work,
-                    .turn_fold,
-                    .tool,
-                    .rule,
-                    .section,
-                    .nested,
-                    .earlier,
-                    .output_bar,
-                    .input_toggle,
-                    => .center,
-                    else => .start,
-                },
-                .fill = if (selected and !keeps_fill(line.kind))
-                    .selection
-                else
-                    fill_of(line.kind, ctx),
-            });
+                }).bg(fill);
+            switch (line.kind) {
+                .work,
+                .turn_fold,
+                .tool,
+                .rule,
+                .section,
+                .nested,
+                .earlier,
+                .output_bar,
+                .input_toggle,
+                => _ = row_box.items_center(),
+                else => {},
+            }
+            const row_tree = try row_open.begin_and_close(ctx, row_box);
             const row_hot = if (!cells and line.kind == .tool) hot: {
                 const target = ctx.target_of(row_id) orelse break :hot false;
                 break :hot ctx.hovered(target);
@@ -4135,7 +4127,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 if (view.shifted(line)) shift_width else 0,
                 thought_time(timeline, line.row),
             );
-            ymui.row_end(ctx);
+            row_tree.end(ctx);
             break :body b;
         };
         if (reply) |group| {
@@ -4153,7 +4145,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 );
             }
             if (row_end or index + 1 == end) {
-                ymui.column_end(ctx);
+                reply_tree.?.end(ctx);
+                reply_tree = null;
                 reply = null;
             }
         } else {
@@ -4210,7 +4203,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             clock(&clock_bytes, elapsed / 1000),
         }) catch unreachable;
         if (cells) {
-            _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, elements.text(caption).text_color(.muted).whitespace_nowrap());
         } else {
             const step = ymui.anim_step(ctx, @src());
             // The row is as high as the one-line label, so the dot centers on the text line.
@@ -7608,7 +7603,7 @@ fn draw_card(
                 .child(mark)
                 .child(kit.Gap.w(if (pixels) 6 * scale else 1))
                 .child(elements.text(node.name).text_role(.small)
-                .text_color(if (node.is_dir) .text else .muted).whitespace_nowrap())
+                    .text_color(if (node.is_dir) .text else .muted).whitespace_nowrap())
                 .child(div().w(.grow).h(.grow))
                 .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1))
                 .child(kit.Gap.w(if (pixels) 16 * scale else 1)));
