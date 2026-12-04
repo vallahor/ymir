@@ -636,6 +636,52 @@ test "panel tabs: a hovered Diff tab fills its pill around its x, one strip gap 
     try testing.expectEqual(strip_gap, file_tab.x - (tab.x + tab.width));
 }
 
+fn expect_current_panel_tab(screen: *Screen, tag: []const u8) !void {
+    const ctx = screen.ctx;
+    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const strip = try pane_box(ctx, "panel_tabs");
+    const current = try pane_box(ctx, tag);
+    var fills: usize = 0;
+    for (frame.commands) |*command| {
+        if (command.kind != .rectangle) continue;
+        const data = frame.user_data(command) orelse continue;
+        if (data.color != .tab_active or !strip.contains(command.box.center())) continue;
+        // Ignore the thin opening drawn along the bottom edge of an outlined tab.
+        if (command.box.height < current.height) continue;
+        try testing.expectEqual(current, command.box);
+        fills += 1;
+    }
+    try testing.expectEqual(1, fills);
+}
+
+test "right pane current tab: switch from terminal to Diff" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    try screen.app.terminals.open();
+    try screen.settle();
+    try expect_current_panel_tab(&screen, "terminal_tab");
+    try screen.t.click_tag(screen.ctx, "panel_tab");
+    try screen.settle();
+    try expect_current_panel_tab(&screen, "panel_tab");
+}
+
+test "right pane current tab: switch from terminal to the open file over Diff" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try file_beside_diff(&screen, arena.allocator());
+    try screen.app.terminals.open();
+    try screen.settle();
+    try expect_current_panel_tab(&screen, "terminal_tab");
+    try screen.t.click_tag(screen.ctx, "open_file_tab");
+    try screen.settle();
+    try expect_current_panel_tab(&screen, "open_file_tab");
+    try testing.expect(screen.ctx.find_tag("file_source") != null);
+}
+
 fn file_beside_diff(screen: *Screen, scratch: std.mem.Allocator) !void {
     const app = &screen.app;
     const ctx = screen.ctx;

@@ -6141,7 +6141,7 @@ pub const App = struct {
             ctx,
             .of(&ctx.metrics),
             app.panel_maxed,
-            null,
+            &app.files,
             &app.terminals,
         );
         try app.draw_terminal_body(ctx);
