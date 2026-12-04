@@ -94,6 +94,9 @@ Fork the same brief and base into two isolated worktrees. Pin model, effort, too
 
 ## Replay the baseline
 
+For new pilot runs, use the [one-call response table](round-table.md). It uses recorded operations
+and measured request intervals rather than the historical proxies below.
+
 Use the run IDs as stored, not directory mtimes. The label string is in ascending assistant-message `n` order (spaces group ten responses). `D` design, `E` edit, `R` read, `B` build wait, `P` poll candidate, `F` report, `X` after error, `G` Git merge, `K` disk, `M` mail, `?` unresolved. This preserves an assignment for every response, including those whose purpose the available data cannot establish.
 
 | Lane | Run | Responses | Labels |
