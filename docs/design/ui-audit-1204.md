@@ -191,6 +191,68 @@ One owner per file **within this queue**. “High” means `openai-chatgpt/gpt-6
 
 Integrator alone updates `SKIP` when a named red test is genuinely fixed. Sequence U5 and U8 with gui-gaps lane 6 (scripted link and fixtures); M4 remains there. Sequence U1 with gui-gaps lane 4 (`ctx_menu.zig`) and Q8 L7. Do not assign a second owner to `highlight.zig`. No modal implementation until the user supersedes the full-window decision.
 
+## U6 runner diff profile
+
+**Git dominated both the first diff and a repeat.** The runner now starts `ls-files` and the
+tracked patch read together. It still consumes the tracked patch first and appends untracked files
+in Git's order. A failed tracked read cancels the listing; neither child outlives the request.
+There is no new cache. Each call reads the current index and working tree.
+
+Median wall time in ms on an Apple M4, macOS 27.2.1, Git 2.56.1. Each column is a separate
+median, including the total (not a sum of medians).
+
+| Stage | First, before | First, after | Warm, before | Warm, after |
+|---|---:|---:|---:|---:|
+| Git: patch and list, including spawn, drain and join | 260.45 | 241.73 | 260.36 | 227.49 |
+| Untracked file reads and added-patch construction | 0.14 | 0.15 | 0.11 | 0.11 |
+| UTF-8 check and file metadata parse | 0.09 | 0.08 | 0.09 | 0.09 |
+| Request and attach syntax spans | 36.49 | 36.82 | 0.19 | 0.18 |
+| Encode success reply into runner output writer | 0.99 | 1.00 | 0.86 | 0.82 |
+| **Git start to encoded reply** | **298.15** | **279.80** | **261.61** | **228.65** |
+
+Before: warm tracked and listing medians were 242.26 and 17.36 ms. After: the listing wait
+*remaining* after the tracked read was under 0.01 ms. That is not its execution time. Warm Git
+ranges were 221–492 ms before and 208–326 ms after; first reads took 234–546 and 223–306 ms.
+The warm route median fell by 33 ms (13%) on this workload; the ranges overlap. No claim about
+network, click-to-frame latency or the reported two-second stall. The highlighter was left alone:
+its existing cache already makes a repeat cheap.
+
+**Method.** Both runners built with Zig 0.17.1, `zig build -j2 -Doptimize=ReleaseFast`, from
+`e5f24b3d6` with temporary `.awake` timestamps around the production `vcs_diff` stages. The
+after arm also included the Git overlap. One stderr record was written **after** encoding; no
+profiler or timing output ships. Each batch used a fresh scratch clone, detached at `9fa4b53e5`.
+Restore the worktree only (not the index) from `e5f24b3d6`: all 26 changed `ui/app/*.zig`
+files and the first four added `ui/*.zig` paths in `git diff --diff-filter=A --name-only` order.
+Ignore `/.ymir/` in the scratch repo. The result was 26 modified and four untracked Zig files.
+
+Start `ymir-server --run` with the clone as root and cwd, a private home and state, session `s_u6`
+and the fake backend. Send `session/read`, then eight identical `vcs/diff` requests against HEAD.
+Order: before/after, after/before, before/after. “First” is the first diff in each new runner
+and checkout (three samples per arm), **not** a purged OS page cache. “Warm” is requests 2–8
+(21 per arm). Git itself starts fresh processes every time. All 48 success lines matched byte for
+byte: 103,419 patch bytes, 30 file entries, 17,435 spans, 313,211 bytes including newline.
+Reply SHA-256: `a5208045fd0416d9c1a56f6b027cf09725cc9f78bf7d1a2c034d49630e060a23`.
+Raw timings, input paths, driver and binary hashes: `.ymir/local/runs/yw_05ffbc854ed89fe4/`.
+
+**Odin comparison (source, not binary timings).** At `a0301b53d` the API declaration has only a
+patch string (`src/api/methods.odin:524–531`); the desktop Changes path runs a local Git worker
+(`src/gui/app_git.odin:273`, `src/git/worker.odin:10–11`). It is not a benchmark of this RPC.
+
+| Odin technique | Zig state | Measured gain in Zig |
+|---|---|---|
+| Start independent Git children together [1] | Overlap patch and list | Warm Git −32.87 ms |
+| Probe untracked data for NUL before the full read [2] | Full bounded read | Not changed |
+| Parse patch; separate numstat for counts past cap [2] | Parse the retained patch | Not changed |
+| Color on a worker; reuse checked lines [3] | Return patch-relative spans | Not changed |
+| Patch-only API result; no span encoding there | Encode files and spans too | Not changed |
+
+[1] `src/git/run.odin:15–49` and `src/git/state.odin:94–114`. The latter overlaps `--numstat`
+and `--check`; the Changes reader itself runs patch, counts and listing sequentially. The
+private status index in `odin-compression-perf-gaps.md` addresses a different post-command walk.
+
+[2] `src/git/info.odin:183–205,300–359`. [3] `src/gui/app_diff_ts.odin:14–25,152–184`.
+Deferring or omitting Zig spans like a local GUI would change the reply, not just its latency.
+
 ## Validation
 
 The named form is `zig build headless -j2 -Dgui -- audit_changes_menu` (SKIP does not apply to an explicit name). `audit_settings_escape`, `audit_settings_routes`, `audit_menu_inset`, `audit_changes_menu` are positive coverage. `audit_usage_pace` and `audit_usage_weekly_only` are quarantined at their specific assertions (`audit: F3a`, `audit: F3b`). The latter reproduces an unconfirmed wire shape, not a production entitlement test. The menu fixture adds only a script name to `tools/gate/headless_fixture.zig`; no product behavior changed.
