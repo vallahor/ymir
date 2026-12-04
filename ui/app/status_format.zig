@@ -4,11 +4,24 @@ const std = @import("std");
 pub const DEFAULT = "{ctx} {tokens} {cost} {fill} {more} {fill} {usage}";
 pub const BYTES_MAX = @import("state.zig").STATUS_FORMAT_MAX;
 
-pub const Kind = enum(u8) { text, space, separator, ctx, tokens, cost, more, usage, skills, fill };
+pub const Kind = enum(u8) {
+    text,
+    space,
+    separator,
+    ctx,
+    tokens,
+    cost,
+    model,
+    more,
+    usage,
+    skills,
+    fill,
+};
 const fields: std.StaticStringMap(Kind) = .initComptime(.{
     .{ "ctx", .ctx },
     .{ "tokens", .tokens },
     .{ "cost", .cost },
+    .{ "model", .model },
     .{ "more", .more },
     .{ "usage", .usage },
     .{ "skills", .skills },
@@ -208,7 +221,7 @@ pub const Line = struct {
 test "status format: escapes, arguments, and unsupported fields" {
     const testing = std.testing;
     var line: Line = undefined;
-    line.parse("\\{\\|\\\\ · {usage:wk}|{fill:2}{model}{fill:0}{open");
+    line.parse("\\{\\|\\\\ · {usage:wk}|{fill:2}{branch}{fill:0}{open");
     try testing.expectEqual(10, line.count);
     try testing.expectEqualStrings("{|\\", line.text(0));
     try testing.expectEqual(.separator, line.kinds[2]);
@@ -216,11 +229,21 @@ test "status format: escapes, arguments, and unsupported fields" {
     try testing.expectEqualStrings("wk", line.text(4));
     try testing.expectEqual(1, line.weights[5]);
     try testing.expectEqual(2, line.weights[6]);
-    try testing.expectEqualStrings("{model}", line.text(7));
+    try testing.expectEqualStrings("{branch}", line.text(7));
     try testing.expectEqualStrings("{fill:0}", line.text(8));
     try testing.expectEqualStrings("{open", line.text(9));
     line.parse(&(@as([BYTES_MAX]u8, @splat('|'))));
     try testing.expectEqual(BYTES_MAX, line.count);
+}
+
+// no reference test: the field list (status_format_setting.zig FIELDS) offers {model}.
+test "status format: {model} is the model field, not text" {
+    var line: Line = undefined;
+    line.parse("{model} · x");
+    try std.testing.expectEqual(5, line.count);
+    try std.testing.expectEqualStrings("model", @tagName(line.kinds[0]));
+    try std.testing.expectEqualStrings("", line.text(0));
+    try std.testing.expectEqual(.separator, line.kinds[2]);
 }
 
 test "status format: empty fields take a separator and fills share the remainder" {

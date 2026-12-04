@@ -133,6 +133,16 @@ pub const Tool = struct {
     failed: bool = false,
     /// An update's `x-ymir/lua_display` (a script's display) as JSON text.
     lua_display: Span = .empty,
+    /// The executed structure of a native codemode run (`result.details.executed`).
+    executed: Span = .empty,
+};
+
+/// The context use of a `get_session_stats` answer (`data.contextUsage`, `data.cost`).
+pub const SessionStats = struct {
+    /// Null: not measured, which differs from 0.
+    context_tokens: ?i64 = null,
+    context_window: i64 = 0,
+    cost: ?f64 = null,
 };
 
 pub const Response = struct {
@@ -143,6 +153,8 @@ pub const Response = struct {
     data: Span = .empty,
     /// The id of the command it answers; empty: the fake's next answer to that command.
     id: Span = .empty,
+    /// A `get_session_stats` answer's context use; null: the answer has none.
+    stats: ?SessionStats = null,
 };
 
 pub const UiRequest = struct {
@@ -378,6 +390,7 @@ pub fn decode_line(list: *EventList, gpa: Allocator, line: []const u8) DecodeErr
             .message = try decoder.add(string_of(object.get("error"))),
             .data = try decoder.json(object.get("data")),
             .id = try decoder.add(string_of(object.get("id"))),
+            .stats = stats_of(object.get("data")),
         } },
         .extension_ui_request => .{ .ui_request = .{
             .id = try decoder.add(string_of(object.get("id"))),
@@ -575,6 +588,7 @@ const Decoder = struct {
                 result.text = try decoder.content_text(item.get("content"), .text);
                 if (object_of(item.get("details"))) |details| {
                     result.patch = try decoder.add(string_of(details.get("patch")));
+                    result.executed = try decoder.add(string_of(details.get("executed")));
                 }
             } else {
                 result.text = .empty;
@@ -603,6 +617,23 @@ fn bool_of(value: ?Value) bool {
     return switch (value orelse return false) {
         .bool => |flag| flag,
         else => false,
+    };
+}
+
+/// The context use of a `get_session_stats` answer's data; null without `contextUsage`.
+fn stats_of(data: ?Value) ?SessionStats {
+    const fields = object_of(data) orelse return null;
+    const usage = object_of(fields.get("contextUsage")) orelse return null;
+    const tokens = usage.get("tokens") orelse Value.null;
+    const cost: ?f64 = switch (fields.get("cost") orelse Value.null) {
+        .integer => |number| @floatFromInt(number),
+        .float => |number| number,
+        else => null,
+    };
+    return .{
+        .context_tokens = if (tokens == .null) null else int_of(tokens),
+        .context_window = int_of(usage.get("contextWindow")),
+        .cost = cost,
     };
 }
 
@@ -770,7 +801,21 @@ pub const Translator = struct {
                 try translator.tool_item(line, tool, .@"item.completed", status);
             },
             .response => |response| {
-                if (response.success) return;
+                // The host reports an agent's stats as the session's stats.
+                if (response.success) {
+                    const stats = response.stats orelse return;
+                    try line.begin(.@"stats.updated", null);
+                    try w.writeAll("{\"context_tokens\":");
+                    if (stats.context_tokens) |tokens| {
+                        try w.print("{d}", .{tokens});
+                    } else {
+                        try w.writeAll("null");
+                    }
+                    try w.print(",\"context_window\":{d}", .{stats.context_window});
+                    if (stats.cost) |cost| try w.print(",\"cost\":{d}", .{cost});
+                    try w.writeByte('}');
+                    return line.end();
+                }
                 const text = if (response.message.len > 0)
                     list.text(response.message)
                 else
@@ -976,6 +1021,9 @@ pub const Translator = struct {
         if (tool.patch.len > 0) {
             try w.print(",\"result\":{{\"patch\":{f}}}", .{std.json.fmt(list.text(tool.patch), .{})});
         }
+        if (tool.executed.len > 0) {
+            try w.print(",\"executed\":{f}", .{std.json.fmt(list.text(tool.executed), .{})});
+        }
         try w.writeAll("}");
         try line.end_item();
     }
@@ -1091,6 +1139,7 @@ const WireEvent = enum {
     @"request.opened",
     @"request.resolved",
     @"status.updated",
+    @"stats.updated",
 };
 
 /// One notification line in the making.
@@ -1222,6 +1271,60 @@ test "headless agent: a script's display becomes an item.updated of its tool" {
     const expected = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\"," ++
         "\"type\":\"item.updated\",\"data\":{\"item\":\"c0\"," ++
         "\"x-ymir/lua_display\":{\"version\":1}}}}\n";
+    try std.testing.expectEqualStrings(expected, out.written());
+}
+
+// no reference test: the Odin agent sent its stats on its own; the scripts send pi's
+// `get_session_stats` answer (`contextUsage`), which the host reports as `stats.updated`.
+test "headless agent: a get_session_stats answer becomes the session's stats" {
+    const gpa = std.testing.allocator;
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    const lines = [_][]const u8{
+        "{\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":" ++
+            "{\"contextUsage\":{\"tokens\":null,\"contextWindow\":500000,\"percent\":null}}}",
+        "{\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":" ++
+            "{\"cost\":0.5,\"contextUsage\":{\"tokens\":0,\"contextWindow\":500000}}}",
+        "{\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":{}}",
+    };
+    for (lines) |line| _ = try decode_line(&list, gpa, line);
+    var translator: Translator = .{};
+    defer translator.deinit(gpa);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const head = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\"," ++
+        "\"type\":\"stats.updated\",\"data\":";
+    const expected = [_][]const u8{
+        head ++ "{\"context_tokens\":null,\"context_window\":500000}}}\n",
+        head ++ "{\"context_tokens\":0,\"context_window\":500000,\"cost\":0.5}}}\n",
+        "",
+    };
+    for (expected, 0..) |line, index| {
+        out.clearRetainingCapacity();
+        try translator.translate(gpa, &list, @intCast(index), "s_1", &out.writer);
+        try std.testing.expectEqualStrings(line, out.written());
+    }
+}
+
+// no reference test: the details of a native codemode run (`executed`) as the host's
+// tool item carries them (wire `ToolCallData.executed`).
+test "headless agent: a native run's executed structure reaches its tool item" {
+    const gpa = std.testing.allocator;
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    _ = try decode_line(&list, gpa, "{\"type\":\"tool_execution_end\",\"toolCallId\":\"n1\"," ++
+        "\"toolName\":\"codemode\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]," ++
+        "\"details\":{\"engine\":\"native\",\"executed\":\"x = 1\\n\",\"calls\":1}}," ++
+        "\"isError\":false}");
+    var translator: Translator = .{};
+    defer translator.deinit(gpa);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try translator.translate(gpa, &list, 0, "s_1", &out.writer);
+    const expected = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\"," ++
+        "\"type\":\"item.completed\",\"item\":\"c0\",\"data\":{\"id\":\"c0\",\"kind\":\"tool_call\"," ++
+        "\"status\":\"completed\",\"data\":{\"tool\":\"codemode\",\"x-ymir/call_id\":\"n1\"," ++
+        "\"output\":\"done\",\"executed\":\"x = 1\\n\"}}}}\n";
     try std.testing.expectEqualStrings(expected, out.written());
 }
 
