@@ -139,6 +139,8 @@ const OUTPUT_COPY_START: u32 = std.math.maxInt(u32);
 const OUTPUT_SCROLL_START: u32 = std.math.maxInt(u32);
 /// The output boxes of one frame that the wheel can scroll.
 const OUTPUT_BOXES_MAX = 32;
+/// The wrapped lines of one table cell that show; a row is as tall as its tallest cell.
+const TABLE_CELL_LINES_MAX = 64;
 
 /// The body lines of a closed automatic notice part. reference: src/gui/app_notices.odin:73
 const NOTICE_BODY_LINES = 3;
@@ -277,6 +279,8 @@ pub const Line = struct {
     section: Section = .calls,
     fence_icon: ymui.command.FileIcon = .default,
     cell_width: f32 = 0,
+    /// A table row in pixels: the lines of its tallest wrapped cell.
+    table_lines: u16 = 0,
     /// Source offset of the opening fence or the table header.
     block_start: u32 = 0,
     /// The last line of an unwrapped code block or output wider than its view: the block
@@ -503,6 +507,7 @@ pub const View = struct {
     source_len: u16 = 0,
     source_line: ?u32 = null,
     copied_fence: ?struct { key: BlockKey, until_ms: u64 } = null,
+    copied_table: ?struct { key: BlockKey, format: TableCopy, until_ms: u64 } = null,
     copied_msg: ?struct { row: u32, kind: enum { copy, turn_md }, until_ms: u64 } = null,
     chat_rich_blocks: bool = true,
     rich_enabled: bool = true,
@@ -1069,6 +1074,7 @@ pub const View = struct {
         view.rows_seen = 0;
         view.copy_pending = false;
         view.copied_fence = null;
+        view.copied_table = null;
         view.card_folds.clearRetainingCapacity();
         view.open_diff_turn = 0;
         view.link_epoch +%= 1;
@@ -2511,7 +2517,7 @@ pub const View = struct {
                         var grid: Grid = .{};
                         var widest: f32 = 0;
                         if (layout.pixel_scale > 0) {
-                            grid.measure(&cells, layout, .bold);
+                            grid.measure(&cells, layout, true);
                         } else {
                             widest = widest_cell(&cells, layout.measure);
                         }
@@ -2521,7 +2527,7 @@ pub const View = struct {
                             if (next.kind != .table_body) break;
                             const values = markdown.table_cells(scan.bytes(next));
                             if (layout.pixel_scale > 0) {
-                                grid.measure(&values, layout, .ui);
+                                grid.measure(&values, layout, false);
                             } else {
                                 widest = @max(widest, widest_cell(&values, layout.measure));
                             }
@@ -2540,6 +2546,11 @@ pub const View = struct {
                     } else base.kind = .table_body;
                     base.block_start = block_start;
                     base.cell_width = cell_width;
+                    const grid_key: BlockKey = .{ .row = row.index, .start = block_start };
+                    if (layout.pixel_scale > 0) if (view.grids.get(grid_key)) |grid| {
+                        const head = line.kind == .table_head;
+                        base.table_lines = try view.table_lines(gpa, layout, &grid, part, head);
+                    };
                     try view.cached.append(gpa, base);
                     continue;
                 },
@@ -2701,6 +2712,43 @@ pub const View = struct {
             line.continued = index > 0;
             view.cached.appendAssumeCapacity(line);
         }
+    }
+
+    /// The lines of the tallest cell of a table row at the column widths of `grid`.
+    fn table_lines(
+        view: *View,
+        gpa: Allocator,
+        layout: Layout,
+        grid: *const Grid,
+        part: []const u8,
+        head: bool,
+    ) Allocator.Error!u16 {
+        const cells = markdown.table_cells(part);
+        var tallest: usize = 1;
+        for (cells.values[0..cells.count], 0..) |cell, column| {
+            try view.wrap_cell(gpa, layout, grid, column, clip(cell), head);
+            tallest = @max(tallest, view.pieces.items.len);
+        }
+        return @intCast(@min(tallest, TABLE_CELL_LINES_MAX));
+    }
+
+    /// The wrapped lines of a table cell's shown text at its column's width, in `pieces`.
+    fn wrap_cell(
+        view: *View,
+        gpa: Allocator,
+        layout: Layout,
+        grid: *const Grid,
+        column: usize,
+        shown: []const u8,
+        head: bool,
+    ) Allocator.Error!void {
+        var cell_layout = layout;
+        // An inline chip wider than its column breaks as text.
+        cell_layout.width = grid.inner(column, layout.pixel_scale);
+        var buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        const runs = cell_runs(cell_layout, shown, head, &buffer);
+        view.pieces.clearRetainingCapacity();
+        try text_wrap.wrap(gpa, layout.measure, shown, runs, cell_layout.width, &view.pieces);
     }
 
     /// The pieces of wrapped input line `content` at `width`. The text after the indent wraps
@@ -3685,7 +3733,10 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             b.body = s.action_line;
         },
         .rich_block => b.body = rich_height,
-        .table_head, .table_body => b.body += 2 * rich.TABLE_PAD_Y * scale,
+        .table_head, .table_body => {
+            const lines: f32 = @floatFromInt(@max(line.table_lines, 1));
+            b.body = lines * s.body_line + 2 * rich.TABLE_PAD_Y * scale;
+        },
         // reference: src/gui/app_thinking.odin:42-52 (an open thought starts under its head)
         .note => b.after = if (!last and view.rows.items[line.row].thought) 0 else s.notice,
         .heading => {
@@ -3856,7 +3907,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // frame is built again on the new layout.
     const width_changed = view.wrap_width > 0 and @abs(width - view.wrap_width) > 0.5;
     if (width_changed) ctx.redo_frame(@src());
-    try view.build(gpa, timeline, .{
+    const layout: Layout = .{
         .measure = ctx.measure.?,
         .width = width,
         .pixel_scale = if (cells) 0 else rich_scale(ctx),
@@ -3871,7 +3922,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             width * 0.18 + inset
         else
             width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
-    });
+    };
+    try view.build(gpa, timeline, layout);
     const sources = view.selection_sources(timeline);
     view.selected = if (cells) null else view.selection.ordered(sources);
     if (view.copy_pending) {
@@ -4267,7 +4319,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 },
                 .table_head, .table_body => {
                     const paths = PathCheck.of(gpa, options);
-                    index = try draw_grid(view, ctx, row, index, end, options.diff, paths);
+                    index = try draw_grid(
+                        view,
+                        gpa,
+                        ctx,
+                        row,
+                        index,
+                        end,
+                        options.diff,
+                        paths,
+                        layout,
+                    );
                     break :body band(view, ctx, index);
                 },
                 else => {},
@@ -5444,72 +5506,148 @@ fn grid_rule(ctx: *Context, key: usize, x: f32, y: f32, width: f32, height: f32)
 }
 
 const Grid = struct {
+    /// Each column's natural width (its cells on one line), then its width after `fit`.
     widths: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
+    /// Each column's widest unbreakable part (a word or an inline chip).
+    minimums: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
     total: f32 = 0,
 
-    fn measure(
-        grid: *Grid,
-        cells: *const markdown.TableCells,
-        layout: Layout,
-        role: ymui.metrics.TextRole,
-    ) void {
+    fn measure(grid: *Grid, cells: *const markdown.TableCells, layout: Layout, head: bool) void {
+        var buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        const role: ymui.metrics.TextRole = if (head) .bold else .ui;
+        const pads = 2 * rich.TABLE_PAD_X * layout.pixel_scale;
         for (cells.values[0..cells.count], 0..) |cell, i| {
-            const size = layout.measure.function(layout.measure.renderer, role, clip(cell));
-            const content = (@ceil(size.width * layout.density - 0.01) + rich.TABLE_BEARING) /
-                layout.density;
-            grid.widths[i] = @max(
-                grid.widths[i],
-                content + 2 * rich.TABLE_PAD_X * layout.pixel_scale,
-            );
+            const shown = clip(cell);
+            const size = layout.measure.function(layout.measure.renderer, role, shown);
+            const runs = cell_runs(layout, shown, head, &buffer);
+            const extent = runs_extent(layout.measure, shown, runs);
+            // The drawn parts (chips with their pads) can be wider than the source text.
+            const natural = cell_content(layout, @max(size.width, extent.natural)) + pads;
+            grid.widths[i] = @max(grid.widths[i], natural);
+            grid.minimums[i] = @max(grid.minimums[i], cell_content(layout, extent.word) + pads);
         }
     }
 
-    // Keep narrow columns at their natural width, then share the remaining space.
+    /// The natural widths when they fit. Else each column gets its minimum and a share of the
+    /// rest in proportion to what it needs more to be natural; when the minimums do not fit
+    /// either, each column gets a share in proportion to its minimum.
     fn fit(grid: *Grid, count: u8, width: f32) void {
-        var remaining = width;
-        var flexible = count;
-        var fixed: std.bit_set.Static(markdown.TABLE_COLUMNS_MAX) = .empty;
-        while (flexible != 0) {
-            const share = remaining / @as(f32, @floatFromInt(flexible));
-            const before = flexible;
-            for (grid.widths[0..count], 0..) |column, i| {
-                if (!fixed.isSet(i) and column <= share) {
-                    fixed.set(i);
-                    remaining -= column;
-                    flexible -= 1;
+        const widths = grid.widths[0..count];
+        const minimums = grid.minimums[0..count];
+        var natural: f32 = 0;
+        var least: f32 = 0;
+        for (widths, minimums) |column, *minimum| {
+            minimum.* = @min(minimum.*, column);
+            natural += column;
+            least += minimum.*;
+        }
+        if (natural > width) {
+            if (least >= width) {
+                for (widths, minimums) |*column, minimum| column.* = minimum * width / least;
+            } else {
+                const share = (width - least) / (natural - least);
+                for (widths, minimums) |*column, minimum| {
+                    column.* = minimum + (column.* - minimum) * share;
                 }
-            }
-            if (before == flexible) {
-                for (grid.widths[0..count], 0..) |*column, i| {
-                    if (!fixed.isSet(i)) column.* = share;
-                }
-                break;
             }
         }
-        for (grid.widths[0..count]) |column| grid.total += column;
+        grid.total = 0;
+        for (widths) |column| grid.total += column;
+    }
+
+    /// The width that column `column`'s text wraps at: the column without its side pads.
+    fn inner(grid: *const Grid, column: usize, pixel_scale: f32) f32 {
+        return @max(grid.widths[column] - 2 * rich.TABLE_PAD_X * pixel_scale, 1);
     }
 };
 
-test "rich reply: grid keeps narrow columns and shares the remaining width" {
+/// A table cell's text width in whole device pixels, with room for the last glyph's bearing.
+fn cell_content(layout: Layout, width: f32) f32 {
+    return (@ceil(width * layout.density - 0.01) + rich.TABLE_BEARING) / layout.density;
+}
+
+/// The runs of a table cell as `draw_grid` draws them: a header cell is plain bold text.
+fn cell_runs(
+    layout: Layout,
+    bytes: []const u8,
+    head: bool,
+    buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
+) []const text_wrap.Run {
+    return if (head) plain_runs(bytes, .bold, buffer) else inline_runs(layout, bytes, buffer);
+}
+
+const RunsExtent = struct {
+    /// The runs on one line.
+    natural: f32 = 0,
+    /// The widest word or inline chip.
+    word: f32 = 0,
+};
+
+fn runs_extent(measure: MeasureText, bytes: []const u8, runs: []const text_wrap.Run) RunsExtent {
+    var extent: RunsExtent = .{};
+    for (runs) |run| {
+        if (run.box_width) |box| {
+            extent.natural += box;
+            extent.word = @max(extent.word, box);
+            continue;
+        }
+        const text = bytes[run.start..][0..run.len];
+        if (text.len == 0) continue;
+        extent.natural += measure.function(measure.renderer, run.role, text).width + run.pad;
+        var words = std.mem.tokenizeScalar(u8, text, ' ');
+        while (words.next()) |word| {
+            const advance = measure.function(measure.renderer, run.role, word).width;
+            extent.word = @max(extent.word, advance + run.pad);
+        }
+    }
+    return extent;
+}
+
+test "rich reply: grid keeps natural widths that fit" {
+    var grid: Grid = .{};
+    grid.widths[0..3].* = .{ 18, 30, 40 };
+    grid.minimums[0..3].* = .{ 18, 20, 40 };
+    grid.fit(3, 96);
+    try std.testing.expectEqualSlices(f32, &.{ 18, 30, 40 }, grid.widths[0..3]);
+    try std.testing.expectEqual(88, grid.total);
+}
+
+test "rich reply: grid gives each column its minimum and shares the rest by need" {
     var grid: Grid = .{};
     grid.widths[0..3].* = .{ 18, 60, 80 };
+    grid.minimums[0..3].* = .{ 18, 20, 40 };
     grid.fit(3, 96);
-    try std.testing.expectEqualSlices(f32, &.{ 18, 39, 39 }, grid.widths[0..3]);
+    try std.testing.expectEqualSlices(f32, &.{ 18, 29, 49 }, grid.widths[0..3]);
     try std.testing.expectEqual(96, grid.total);
 }
 
+test "rich reply: grid shares by minimum when the minimums do not fit" {
+    var grid: Grid = .{};
+    grid.widths[0..3].* = .{ 60, 60, 80 };
+    grid.minimums[0..3].* = .{ 40, 40, 40 };
+    grid.fit(3, 96);
+    try std.testing.expectEqualSlices(f32, &.{ 32, 32, 32 }, grid.widths[0..3]);
+    try std.testing.expectEqual(96, grid.total);
+}
+
+/// What a table's hover buttons copy.
+const TableCopy = enum { csv, markdown };
+
 fn draw_grid(
     view: *View,
+    gpa: Allocator,
     ctx: *Context,
     row: RowView,
     first: u32,
     end: u32,
     diff: ?*DiffView,
     paths: ?PathCheck,
+    layout: Layout,
 ) Error!u32 {
     const initial = view.line_at(first);
     const marks = view.marks_of(ctx, row);
-    const grid = view.grids.getPtr(.{ .row = row.index, .start = initial.block_start }).?;
+    const key: BlockKey = .{ .row = row.index, .start = initial.block_start };
+    const grid = view.grids.get(key).?;
     const columns = markdown.table_cells(part_of(initial, row)).count;
     const scale = rich_scale(ctx);
     var stop = first + 1;
@@ -5517,8 +5655,8 @@ fn draw_grid(
         const line = view.line_at(stop);
         if (line.row != row.index or line.kind != .table_body) break;
     }
-    const pitch = band(view, ctx, first).body;
-    const height = @as(f32, @floatFromInt(stop - first)) * pitch;
+    var height: f32 = 0;
+    for (first..stop) |i| height += band(view, ctx, @intCast(i)).body;
     // The outline overlays the cells; it must not add an inset to the grid.
     var card = ymui.element.box_declaration(ctx, .{
         .direction = .column,
@@ -5529,57 +5667,146 @@ fn draw_grid(
         .radius = .round,
     });
     card.layout.padding = .{};
-    try ctx.open(try ctx.make_id(@src(), .{ .number = first }), card, .{
+    const card_id = try ctx.make_id(@src(), .{ .number = first });
+    const card_hovered = if (ctx.target_of(card_id)) |target| ctx.hovered(target) else false;
+    try ctx.open(card_id, card, .{
         .color = .surface,
         .border = .thin,
         .border_color = .border,
         .radius = .round,
     });
+    _ = try ctx.add_tag(card_id, "markdown_table");
     var x: f32 = 0;
     for (grid.widths[0 .. columns - 1], 0..) |column, i| {
         x += column;
         try grid_rule(ctx, i, x, 0, scale, height);
     }
+    var y: f32 = 0;
     for (first..stop) |i| {
-        if (i != first) try grid_rule(
-            ctx,
-            columns + i,
-            0,
-            @as(f32, @floatFromInt(i - first)) * pitch,
-            grid.total,
-            scale,
-        );
+        const pitch = band(view, ctx, @intCast(i)).body;
+        if (i != first) try grid_rule(ctx, columns + i, 0, y, grid.total, scale);
+        y += pitch;
         var tree = elements.open(ctx);
         defer tree.close();
         var line_box = try tree.begin(ctx, div().key(i).h(.{ .fixed = pitch }));
         defer line_box.end(ctx);
+        const head = i == first and initial.kind == .table_head;
         const cells = markdown.table_cells(part_of(view.line_at(@intCast(i)), row));
         for (cells.values[0..cells.count], 0..) |cell, j| {
             const column = try ctx.make_id(@src(), .{ .number = j });
             var cell_box = try line_box.begin(ctx, div().with_id(column)
-                .w(.{ .fixed = grid.widths[j] }).h(.grow).items_center().overflow_x_hidden());
+                .w(.{ .fixed = grid.widths[j] }).h(.grow).overflow_x_hidden());
             try cell_box.lower(ctx, kit.Gap.w(rich.TABLE_PAD_X * scale));
-            if (i == first and initial.kind == .table_head) {
-                try marks.label(ctx, @src(), clip(cell), .{
-                    .role = .bold,
-                    .wrap = .none,
-                    .text_width = .advance,
-                });
-            } else {
-                const site: LinkSite = .{
-                    .view = view,
-                    .row = &row,
-                    .column = column,
-                    .paths = paths,
-                };
-                const shown = clip(cell);
-                try draw_inline(marks, ctx, site, diff, shown, 0, @intCast(shown.len));
+            var text_box = try cell_box.begin(ctx, div().flex_col().w(.grow));
+            try text_box.lower(ctx, kit.Gap.h(rich.TABLE_PAD_Y * scale));
+            // Each wrapped line is a line of the row's pitch, its text centred in it.
+            const shown = clip(cell);
+            try view.wrap_cell(gpa, layout, &grid, j, shown, head);
+            const shown_lines = @min(view.pieces.items.len, TABLE_CELL_LINES_MAX);
+            for (view.pieces.items[0..shown_lines], 0..) |piece, k| {
+                var piece_box = try text_box.begin(ctx, div().key(k)
+                    .h(.{ .fixed = view.pixel_chat.body_line }).items_center());
+                if (head) {
+                    try marks.label(ctx, @src(), shown[piece.start..piece.end], .{
+                        .role = .bold,
+                        .wrap = .none,
+                        .text_width = .advance,
+                    });
+                } else {
+                    const site: LinkSite = .{
+                        .view = view,
+                        .row = &row,
+                        .column = column,
+                        .paths = paths,
+                    };
+                    try draw_inline(marks, ctx, site, diff, shown, piece.start, piece.end);
+                }
+                piece_box.end(ctx);
             }
+            text_box.end(ctx);
             cell_box.end(ctx);
         }
     }
+    try draw_table_copy(view, gpa, ctx, row, key, card_id, card_hovered);
     ymui.column_end(ctx);
     return stop - 1;
+}
+
+/// Copy as CSV and Copy as Markdown at the top right of the header row, while the pointer is
+/// on the table or holds a button, and while a copy shows its check.
+fn draw_table_copy(
+    view: *View,
+    gpa: Allocator,
+    ctx: *Context,
+    row: RowView,
+    key: BlockKey,
+    card: ymui.Id,
+    card_hovered: bool,
+) Error!void {
+    const feedback = view.copied_table;
+    const copied: ?TableCopy = if (feedback) |f|
+        (if (std.meta.eql(f.key, key) and ctx.now_ms < f.until_ms) f.format else null)
+    else
+        null;
+    const bar_src = @src();
+    const csv_src = @src();
+    const markdown_src = @src();
+    const bar = ymui.id.make(card, bar_src, .none);
+    const bar_hovered = if (ctx.target_of(bar)) |target| ctx.hovered(target) else false;
+    const held = ctx.capture != .none and
+        (ctx.capture == ymui.id.make(bar, csv_src, .none) or
+            ctx.capture == ymui.id.make(bar, markdown_src, .none));
+    if (!card_hovered and !bar_hovered and !held and copied == null) return;
+    const scale = rich_scale(ctx);
+    const gap = ctx.metrics.gap(.sm);
+    // The bar is as tall as a one-line header row and covers the header text under it.
+    var declaration = ymui.element.box_declaration(ctx, .{
+        .height = .{ .fixed = view.pixel_chat.body_line + 2 * rich.TABLE_PAD_Y * scale },
+        .fill = .surface,
+        .align_y = .center,
+    });
+    declaration.floating = .{
+        .attach_to = .parent,
+        .attach_points = .{ .element = .right_top, .parent = .right_top },
+        .clip_to = .attached_parent,
+        .offset = .{ .x = -gap, .y = 0 },
+        .z_index = ctx.layer.z() + 1,
+    };
+    try ctx.open(try ctx.make_id(bar_src, .none), declaration, .{ .color = .surface });
+    defer ctx.close();
+    if (copied != null) {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, elements.text("Copied").text_role(.small).whitespace_nowrap());
+        ctx.wake_at(feedback.?.until_ms, @src());
+    }
+    const source = markdown.table_source(row.body, key.start);
+    if (try ymui.IconButton.button(ctx, csv_src, if (copied == .csv) .check else .file, .{
+        .size = .medium,
+        .tag = "copy_table_csv",
+        .tooltip_text = if (copied == .csv) "" else "Copy as CSV",
+    })) {
+        var csv: std.Io.Writer.Allocating = .init(gpa);
+        defer csv.deinit();
+        markdown.write_table_csv(source, &csv.writer) catch return error.OutOfMemory;
+        try ctx.copy(csv.written());
+        view.copied_table = .{ .key = key, .format = .csv, .until_ms = ctx.now_ms +| COPIED_MS };
+        ctx.refresh(@src());
+    }
+    const markdown_icon: ymui.command.Icon = if (copied == .markdown) .check else .copy;
+    if (try ymui.IconButton.button(ctx, markdown_src, markdown_icon, .{
+        .size = .medium,
+        .tag = "copy_table_md",
+        .tooltip_text = if (copied == .markdown) "" else "Copy as Markdown",
+    })) {
+        try ctx.copy(source);
+        view.copied_table = .{
+            .key = key,
+            .format = .markdown,
+            .until_ms = ctx.now_ms +| COPIED_MS,
+        };
+        ctx.refresh(@src());
+    }
 }
 
 fn fill_of(kind: LineKind, ctx: *const Context) ColorToken {
