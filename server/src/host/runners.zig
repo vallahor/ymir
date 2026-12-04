@@ -67,6 +67,8 @@ pub const Runner = struct {
     outbox: frame.Outbox = undefined,
     write_watched: bool = false,
     ready: bool = false,
+    /// A new session has no history DB until its first runner initializes it.
+    creates_db: bool = false,
     /// The greatest durable seq received; fences deltas a snapshot covered.
     observed: i64 = 0,
     /// The last seq written to the session's index row.
@@ -264,6 +266,7 @@ pub fn start_session(
     };
     entry.* = .{
         .state = .launching,
+        .creates_db = after == .create,
         .gen = host.next_gen(entry.gen),
         .project = index,
         .session = session_copy,
@@ -478,7 +481,7 @@ fn publish_launch(h: *Host, slot: u32, started: host.Started) bool {
         h.config.ready_timeout_ns,
         host.token(.runner_timer, slot, gen, PART_READY),
     );
-    work.snapshot_invalidate(h, entry.session, null);
+    work.snapshot_started(h, slot);
     return true;
 }
 

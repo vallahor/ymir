@@ -1309,7 +1309,16 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         reply_error(h, ref, id, .method_not_found, method);
         return;
     };
-    if (runners.launching(h, session)) |slot| return runners.backlog_add(h, slot, ref, line);
+    if (runners.launching(h, session)) |slot| {
+        // Full snapshots need the admitted project's DB, not the runner's pipe.
+        if (index == .@"session/subscribe" and !h.runners[slot].creates_db) {
+            const mode = string_member(h, params, "snapshot") orelse "";
+            if (std.meta.stringToEnum(protocol.SnapshotMode, mode) == .full) {
+                return work.subscribe(h, ref, session, id, params, h.runners[slot].project);
+            }
+        }
+        return runners.backlog_add(h, slot, ref, line);
+    }
     if (index) |known_index| switch (known_index) {
         .@"model/list" => if (session.len == 0) {
             const project_index = project_settings.project_index(h, params, known) orelse
