@@ -10917,6 +10917,57 @@ const PoolTestRotator = struct {
     }
 };
 
+test "agent credential rotation: required model credits end a Claude worker without retry" {
+    const reason = "Usage credits are required for this model.";
+    var pool: credential_pool.CredentialPool = try .open_memory();
+    defer pool.deinit();
+    var h: Harness = undefined;
+    try h.start(&.{
+        .{ .status = .{ .code = 429, .body = "{\"error\":{\"message\":\"" ++ reason ++ "\"}}" } },
+        .{ .recorded = @embedFile("../providers/testdata/anthropic_text.sse") },
+    }, false);
+    defer h.close();
+    h.descriptor = @import("../providers/descriptor.zig").test_claude_subscription;
+    h.descriptor.base_url = h.server.url(&h.url_buffer);
+    for ([_][]const u8{ "pool:k1", "pool:k2" }) |id| try pool.upsert_slot(.{
+        .id = id,
+        .provider = h.descriptor.id,
+        .kind = .oauth_sub,
+        .secret_ref = "test-token",
+    });
+    var rot: PoolTestRotator = .{ .pool = &pool, .gpa = testing.allocator };
+    h.native.config.credential_rotator = rot.rotator();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "continue" });
+    const end: @import("../workers/wire.zig").End = end: {
+        for (0..10_000) |_| switch (agent.next() orelse return error.MissingRefusal) {
+            .pending => try testing.io.sleep(.fromMilliseconds(1), .awake),
+            .failure => |f| break :end .{
+                .status = .failed,
+                .text = f.text,
+                .provider_end = f.provider_end,
+            },
+            else => return error.ExpectedPermanentRefusal,
+        };
+        return error.Timeout;
+    };
+    try testing.expectEqualStrings("HTTP 429: " ++ reason, end.text);
+    const typed = end.provider_end orelse return error.MissingProviderEnd;
+    try testing.expectEqual(types.FailClass.permanent, typed.class);
+    try testing.expectEqual(0, typed.tried);
+    const run = @import("../workers/run.zig");
+    try testing.expectEqual(run.EndCause.provider, end.cause());
+    try testing.expectEqual(null, run.retry_delay_ms(end.cause(), 0));
+    var other = end;
+    other.text = "429 or 503 in a different provider message";
+    try testing.expectEqual(end.cause(), other.cause());
+    var untyped = end;
+    untyped.provider_end = null;
+    try testing.expectEqual(end.cause(), untyped.cause());
+    try testing.expectEqual(0, rot.rotations);
+    try testing.expectEqual(1, (try h.finish_recovery()).len);
+}
+
 test "agent credential rotation: Claude subscription backs off after WriteFailed" {
     const Cut = struct {
         var left: u8 = 2;

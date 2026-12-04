@@ -120,6 +120,8 @@ pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
         .quota => .quota,
         .auth => .login,
         .transient, .permanent => {
+            // A typed permanent 429 is not overload, regardless of the displayed text.
+            if (failure.class == .permanent and failure.status == 429) return .provider;
             const fallback: EndCause = switch (failure.status) {
                 429, 529 => .overload,
                 502, 503, 504 => .connection,
@@ -199,6 +201,10 @@ const CAUSE_KEYS = [_]struct { cause: EndCause, keys: []const []const u8 }{
 /// quota, login, context_limit, overload, connection, tool, in this order; `fallback` when
 /// no key matches.
 pub fn cause_of_text(text: []const u8, fallback: EndCause) EndCause {
+    // A runner without provider_end carries only the formatted refusal.
+    if (std.mem.eql(u8, text, "HTTP 429: " ++ provider_types.MODEL_CREDITS_REQUIRED)) {
+        return .provider;
+    }
     for (CAUSE_KEYS) |class| {
         for (class.keys) |key| {
             if (std.ascii.findIgnoreCase(text, key) != null) return class.cause;

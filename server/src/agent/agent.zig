@@ -2251,7 +2251,8 @@ fn call_with_rotation(
             return outcome;
         };
         const rotatable = can_rotate and collect.retryable_base() and
-            (end.status == 429 or end.class == .quota or end.class == .auth);
+            ((end.class == .transient and end.status == 429) or
+                end.class == .quota or end.class == .auth);
         if (rotatable) {
             const next_idx: u1 = buf_idx ^ 1;
             const failure: CredentialRotator.Failure = .{
