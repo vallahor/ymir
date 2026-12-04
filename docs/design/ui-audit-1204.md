@@ -194,3 +194,12 @@ Integrator alone updates `SKIP` when a named red test is genuinely fixed. Sequen
 ## Validation
 
 The named form is `zig build headless -j2 -Dgui -- audit_changes_menu` (SKIP does not apply to an explicit name). `audit_settings_escape`, `audit_settings_routes`, `audit_menu_inset`, `audit_changes_menu` are positive coverage. `audit_usage_pace` and `audit_usage_weekly_only` are quarantined at their specific assertions (`audit: F3a`, `audit: F3b`). The latter reproduces an unconfirmed wire shape, not a production entitlement test. The menu fixture adds only a script name to `tools/gate/headless_fixture.zig`; no product behavior changed.
+
+| Check | Result |
+|---|---|
+| `zig build check -j2 -Dgui`; `zig fmt --check tools/gate/headless_fixture.zig` | Exit 0 each. |
+| Six audit scripts, explicitly named, three observations each | Four positive flows passed; both usage tests exited 1 on their intended line 10 on each run. The first round also ran two existing quarantined menu scripts (M1). |
+| `zig build headless -j2 -Dgui` | **Exit 1: 163 passed, 1 failed, 141 skipped.** `audit_settings_routes.txt:7` did not yet draw the second “Appearance” label immediately after the click. All other unskipped scripts passed, including `themes_diff` and `sidebar_layout_followup`, which had failed in the predecessor's run. |
+| After correcting the navigation check and pinning capture densities (`6100b5a6`) | The route test now waits for the active title rather than weakening the assertion. The three affected scripts ran alone in sequence three times; **3 passed, 0 failed each time**. The full suite was not rerun: a zero-failure suite on the corrected commit remains for integration. |
+
+Not checked: live click-to-present p95 or a trace of the user's two-second stall; native traffic-light bounds, VoiceOver, live entitlement payload, and production read/command comparison. No theme or Settings layout decision was changed.
