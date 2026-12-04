@@ -53,30 +53,23 @@
   suite or other gate steps. The integrator merges a lane into main after the fast checks in the warm
   integration clone (`zig build check -Dgui`, `zig fmt --check`, the `-Dfilter` tests of the merged areas);
   the gate does not hold the merge (user decision 2026-12-03, `main-merges-on-fast-checks-gate-runs-after.md`).
-- Model-visible text: take each refusal text and the order of the argument checks from the reference lines. Compare
-  the refusal and error paths with both binaries, not only the normal case.
-- Tests of ported behavior: write the reference test itself as a Zig test, with the same fixture and the same expected
-  strings byte for byte, and a comment `reference: <file>:<line>` (the file at `a0301b53d`). Write it before the fix. A
-  test with an input that the real binary never produces, or with a similar string, proves nothing. Never change an
-  expected string of a reference test to make it pass.
-- A test without a reference line needs `no reference test: <the search that showed it>`, and then the proof is the
-  output of both binaries.
-- The integrator runs `zig build reference_tests -- <base>` in the gate and reports the ledger counts (missing,
-  differs) before and after.
-- A lane is accepted when its reference test went red, then green, and, for a model-visible row whose test does
-  not run the real route, one probe gives the same output on the reference binary and on the lane's build. A
-  measurement is needed only for a speed claim. Only policy, sandbox and trust changes get an independent
-  review; a review does not ask for more than the reference does.
-- Before a speed lane: write how the reference runs the route (file and lines), then measure, then change.
-- A review blocks only on: an acceptance criterion of the brief that fails; a model-visible byte that differs (with
-  the input and both outputs); a policy failure (a denied read, write or run takes effect, or its data shows in a
+- The port from the Odin reference is done (user decision 2026-12-03, `port-parity-checks-end.md`). The Zig
+  tests are the baseline: no parity runs, no reference ledger, no probes against the reference binary, and no
+  `reference:` marker is needed on a new test. The tests that came from the reference stay as regression tests.
+- Model-visible text: the expected strings in the tests are the contract. A change to a model-visible text or a
+  refusal is a deliberate change: the same commit updates its test, and the report names it.
+- A new behavior or a fix gets a test that fails before the change. A lane is accepted when that test went red,
+  then green. A measurement is needed only for a speed claim. Only policy, sandbox and trust changes get an
+  independent review.
+- Before a speed lane: measure the route, then change it.
+- A review blocks only on: an acceptance criterion of the brief that fails; a model-visible text that changed
+  without a reason (with the input and both outputs); a policy failure (a denied read, write or run takes effect, or its data shows in a
   result); or a regression against main (lost data, a weaker check, a weaker test). Every other finding is a note
   with an owner, and it does not hold the merge.
 - A review after a rework reads the listed blockers and the rework commits only. It does not audit the lane again.
 - New work is a new worker with a narrow brief (one topic, about 150 turns), not a resume of a long lane.
-- Before a brief or a ruling that picks a backend, a default, a text or a difference from the reference: read the
-  titles in `docs/lessons/decisions/` and cite the decision. Only the user approves a difference from the reference;
-  main records it as open and does not build on it.
+- Before a brief or a ruling that picks a backend, a default or a text: read the titles in
+  `docs/lessons/decisions/` and cite the decision.
 - An item that is a default route or a recorded user decision is never filed as "not essential" or "backlog".
 
 ## Build and test
@@ -93,10 +86,7 @@
   once, and the other lanes go on.
 - Gate step: `zig fmt --check --exclude zig-pkg .` (third-party packages).
 - Gate tests: `zig build test -Dgui --summary all`; check GUI test counts and zero leaks.
-- Also run `zig build conformance`, `zig build doc_check`, and the parity step below.
-- Hash both `a0301b53d` binaries; match the [pins](.ymir/local/runs/parity-run-recipe.md).
-- Run `zig build codemode_parity -Dparity_reference=BIN` with the recipe's adjacent `fake_provider`. It runs each
-  search case on three arms (fff, rg, the walk) and needs `YMIR_FFF_LIB` and rg in `/opt/homebrew/bin`.
+- Also run `zig build conformance`, `zig build doc_check` and `zig build headless -Dgui`.
 - The gate runs in the integration worktree with HOME and TMPDIR outside any git repository: a path inside this
   checkout lets rg, fff and marker searches see its `.gitignore` and files.
 - In the build slot, check for at least 13 GiB free and a local cache below 976562 KiB.
