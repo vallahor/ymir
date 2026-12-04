@@ -7852,12 +7852,10 @@ fn draw_inline_color(
         switch (span.kind) {
             .text => if (std.mem.trimStart(u8, shown, " ").len == 0) {
                 // A label of only spaces has no height: the spaces are a blank box.
-                _ = try ymui.box_begin(ctx, @src(), .{
-                    .key = .{ .number = count },
-                    .width = .{ .fixed = ctx.text_advance(.ui, shown) },
-                    .height = .{ .fixed = ctx.metrics.line },
-                });
-                ymui.box_end(ctx);
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, div().key(count).w(.{ .fixed = ctx.text_advance(.ui, shown) })
+                    .h(.{ .fixed = ctx.metrics.line }));
                 continue;
             },
             .code, .path => {
@@ -7867,14 +7865,15 @@ fn draw_inline_color(
                 const pixels = ctx.metrics.unit == .pixel;
                 const pad: f32 = if (file) rich.FILE_PAD else rich.CODE_PAD;
                 if (pixels) try kit.Gap.put_w(ctx, @src(), pad * rich_scale(ctx));
-                if (file) {
-                    if (pixels) _ = try ymui.row_begin(ctx, @src(), .{
-                        .width = .{ .fixed = rich.FILE_ICON_SLOT * rich_scale(ctx) },
-                    });
-                    try put_file_icon(ctx, shown);
-                    if (pixels) ymui.row_end(ctx);
-                    if (pixels) try file_chip_action(site.view, ctx, diff, chip, shown);
-                }
+                if (file and pixels) {
+                    const slot = rich.FILE_ICON_SLOT * rich_scale(ctx);
+                    {
+                        var tree = elements.open(ctx);
+                        defer tree.close();
+                        try tree.lower(ctx, div().w(.{ .fixed = slot }).child(file_icon_of(shown)));
+                    }
+                    try file_chip_action(site.view, ctx, diff, chip, shown);
+                } else if (file) try put_file_icon(ctx, shown);
                 options.role = if (file) .ui else .mono;
                 try marks.label(
                     ctx,
@@ -7911,11 +7910,10 @@ fn draw_inline_color(
             shown;
         try marks.label(ctx, @src(), body, options);
         if (body.len < shown.len) {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = count },
-                .width = .{ .fixed = ctx.text_advance(.ui, shown[body.len..]) },
-            });
-            ymui.box_end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            const rest = ctx.text_advance(.ui, shown[body.len..]);
+            try tree.lower(ctx, div().key(count).w(.{ .fixed = rest }));
         }
     }
 }
