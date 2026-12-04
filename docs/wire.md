@@ -428,7 +428,7 @@ Notes on the served methods:
   most the last 4 key characters or `oauth`/`cli`) and never expose raw credentials. Test:
   `server/src/host/pool_settings.zig` "pool_settings: CRUD, safety cap, env import, and secret masking".
 
-- The `x-ymir/net/*` methods inspect, edit and control durable nets stored in project.db (see [nets.md](nets.md)).
+- The `x-ymir/net/*` methods inspect, edit and control durable nets stored in project.db (see [workers.md](workers.md#nets)).
   `x-ymir/net/list` returns runs (`run`, `name`, `owner`, `state`, `started`, `updated`), newest updated first,
   optionally filtered by `state` (`limit` 100 by default, at most 500). `x-ymir/net/get` folds a run and returns its
   snapshot (`places` with tokens, `open` operations, `markdown`, `digest`, `seq`, `firings`, `error` and the last
