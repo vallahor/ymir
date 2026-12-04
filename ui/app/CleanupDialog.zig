@@ -11,6 +11,9 @@ const toasts_file = @import("toasts.zig");
 const clip_utf8 = @import("markdown.zig").clip_utf8;
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
+const DialogHeader = ymui.components.DialogHeader;
 const assert = std.debug.assert;
 
 pub const WCU_W: f32 = 520;
@@ -461,40 +464,25 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
         "Cleanup waits for you"
     else
         "Clean up workers";
-    {
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = inner, .align_y = .center, .gap = .md });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        _ = try ymui.label(ctx, @src(), title, .{
-            .role = .bold,
-            .color = .strong,
-            .tag = "wcu_title",
-        });
-        ymui.column_end(ctx);
-        if (try ymui.IconButton.button(ctx, @src(), .close, .{
-            .size = .medium,
-            .tag = "wcu_close",
-            .tooltip_text = "Close (Esc)",
-            .accessible_label = "Close",
-        })) {
-            if (!is_busy) {
-                if (k.confirm) {
-                    k.confirm = false;
-                } else {
-                    k.close();
-                }
-                ctx.refresh(@src());
+    if (try DialogHeader.show(ctx, @src(), title, .{
+        .width = inner,
+        .title_tag = "wcu_title",
+        .close_tag = "wcu_close",
+    })) {
+        if (!is_busy) {
+            if (k.confirm) {
+                k.confirm = false;
+            } else {
+                k.close();
             }
-            return;
+            ctx.refresh(@src());
         }
+        return;
     }
     {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = inner,
-            .gap = .sm,
-            .padding_top = .toolbar_pad,
-        });
-        defer ymui.column_end(ctx);
+        const column = try elements.open(ctx).begin_and_close(ctx, DialogHeader.body(inner)
+            .at(@src()));
+        defer column.end(ctx);
         if (k.confirm and k.run_count > 0) {
             _ = try ymui.label(ctx, @src(), k.runs[0].label(), .{
                 .role = .medium,
@@ -639,13 +627,9 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
         }
     }
 
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = inner,
-        .align_x = .end,
-        .gap = .sm,
-        .padding_top = .md,
-    });
-    defer ymui.row_end(ctx);
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(inner)
+        .justify_end().gap(.sm).pt(.md));
+    defer row.end(ctx);
 
     if (k.confirm) {
         const ready = k.plan_state == .ready;

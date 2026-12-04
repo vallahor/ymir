@@ -11,6 +11,7 @@ const state = @import("state.zig");
 const Context = ymui.Context;
 const elements = ymui.elements;
 const div = elements.div;
+const DialogHeader = ymui.components.DialogHeader;
 
 const DIALOG_W: f32 = 400;
 
@@ -87,21 +88,11 @@ pub fn draw(
     if (result.card == null) return;
     defer modal.end(ctx);
 
-    {
-        var tree = elements.open(ctx);
-        const title = elements.text("Save layout").text_role(.bold).text_color(.strong)
-            .tag("layout_save_title");
-        const row = try tree.begin_and_close(ctx, div().at(@src()).w(inner)
-            .items_center().gap(.md)
-            .child(div().at(@src()).flex_col().w(.grow).overflow_x_hidden().child(title)));
-        defer row.end(ctx);
-        if (try ymui.IconButton.button(ctx, @src(), .close, .{
-            .size = .medium,
-            .tag = "layout_save_close",
-            .tooltip_text = "Close (Esc)",
-            .accessible_label = "Close",
-        })) return dialog.close(ctx);
-    }
+    if (try DialogHeader.show(ctx, @src(), "Save layout", .{
+        .width = inner,
+        .title_tag = "layout_save_title",
+        .close_tag = "layout_save_close",
+    })) return dialog.close(ctx);
 
     var text_buffer: ymui.text_input.TextBuffer = .{
         .bytes = &dialog.name_bytes,
@@ -110,8 +101,8 @@ pub fn draw(
     };
     var submitted = false;
     {
-        const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .w(inner).gap(.sm).pt(.toolbar_pad));
+        const column = try elements.open(ctx).begin_and_close(ctx, DialogHeader.body(inner)
+            .at(@src()));
         defer column.end(ctx);
         const input = try ymui.Input.new(.none).value(&text_buffer)
             .tag("layout_name_input")
