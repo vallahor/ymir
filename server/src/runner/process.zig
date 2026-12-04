@@ -5721,7 +5721,11 @@ test "runner process: a turn that the wait tool ended writes a wait end line" {
         "\"until_ms\":1767323130000}," ++
         "\"usage\":" ++
         "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
-    try std.testing.expectEqualStrings(end, out.written());
+    // The reply's activity comes first: writing while its message is open, then requesting.
+    const idle_tool = "{\"type\":\"active_tool\",\"name\":\"\",\"output\":\"\",\"activity\":\"";
+    const writing = idle_tool ++ "writing\"}\n";
+    const requesting = idle_tool ++ "requesting\"}\n";
+    try std.testing.expectEqualStrings(writing ++ requesting ++ end, out.written());
 }
 
 test "runner process: the receiver resumes a 503 storm after 10 s and 60 s, then tells the parent" {
