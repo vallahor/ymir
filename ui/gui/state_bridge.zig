@@ -28,6 +28,7 @@ pub fn restore_with_images(
     for (entries[entries.len -| App.SESSION_PANEL_KEEPS_MAX..]) |entry| {
         if (!valid_id(entry.id.bytes)) continue;
         const keep = app.panel_keep_entry(entry.id.bytes) orelse return error.OutOfMemory;
+        keep.right_item = entry.right_item;
         keep.surface = entry.surface;
         if (entry.file.len <= keep.file.bytes.len) {
             @memcpy(keep.file.bytes[0..entry.file.len], entry.file);
@@ -517,6 +518,7 @@ fn capture_views(arena: Allocator, app: *const App) Allocator.Error![]const save
             .id = .{ .bytes = try arena.dupe(u8, id) },
             .file = try arena.dupe(u8, path),
             .file_shown = if (live) app.diff.file_shown else parked[i].file.shown,
+            .right_item = if (live) app.right_item() else parked[i].right_item,
             .surface = if (live) app.diff.surface else parked[i].surface,
             .diff_query = try arena.dupe(u8, if (live)
                 app.diff.find.query[0..app.diff.find.len]

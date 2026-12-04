@@ -68,6 +68,7 @@ pub const Dock = struct {
 };
 pub const ViewState = struct {
     id: SessionId,
+    right_item: ?@import("ymir_app").dock.Item = null,
     surface: @import("ymir_app").diff_view.Surface = .diff,
     file: []const u8 = "",
     file_shown: bool = false,

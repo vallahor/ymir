@@ -546,6 +546,7 @@ pub const App = struct {
     /// The panel choices of a session's own view, or of a worker view by its id.
     const SessionPanelKeep = struct {
         session: session_views.Id,
+        right_item: ?dock_file.Item = null,
         choices: timeline_view.Choices = .{},
         terminal: ?@import("TerminalTabs.zig").Id = null,
         surface: diff_view.Surface = .diff,
@@ -2040,6 +2041,7 @@ pub const App = struct {
     fn save_session_panel_keep(app: *App) void {
         const shown = app.diff_view_id() orelse return;
         const entry = app.panel_keep_entry(shown.text()) orelse return;
+        entry.right_item = app.right_item();
         entry.choices.exchange(app.timeline_of(shown.text()));
         entry.surface = app.diff.surface;
         entry.terminal = app.terminals.selected;
@@ -2088,6 +2090,7 @@ pub const App = struct {
         if (left) |old| {
             if (std.mem.eql(u8, old.text(), shown.text())) return;
             if (app.panel_keep_entry(old.text())) |entry| {
+                entry.right_item = app.right_item();
                 entry.choices.exchange(app.timeline_of(old.text()));
                 entry.surface = app.diff.surface;
                 entry.terminal = app.terminals.selected;
@@ -2150,12 +2153,26 @@ pub const App = struct {
         view.restore_top = view.away;
     }
 
+    pub fn right_item(app: *const App) ?dock_file.Item {
+        const right = app.dock.sides().right;
+        if (right == .none) return null;
+        return app.dock.nodes[@backingInt(right)].leaf.shown();
+    }
+
     fn restore_surface(app: *App, id: []const u8) void {
         app.diff.surface = .diff;
         app.diff.find = .{};
         app.terminals.selected = null;
         const i = app.find_session_panel_keep(id) orelse return;
         const keep = &app.session_panel_keeps.items[i];
+        if (keep.right_item) |item| {
+            const right = app.dock.sides().right;
+            if (right != .none) {
+                if (app.dock.find_opt(item)) |place| {
+                    if (place.leaf == right) app.dock.show(item);
+                } else if (item.optional()) app.dock_open(item, right);
+            }
+        }
         app.diff.surface = keep.surface;
         app.diff.find.len = keep.diff.query_len;
         app.diff.find.shown = keep.diff.finding;
