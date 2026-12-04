@@ -682,6 +682,74 @@ test "inbox lane handoff checks the send and link at the returned clean tip" {
     }
 }
 
+test "pinned verifier checks NW1 at two commits without a worker" {
+    const engine = @import("engine.zig");
+    const store = @import("../store/store.zig");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const limit = std.Io.Limit.limited(@import("markdown.zig").FILE_BYTES_MAX);
+    const path = "docs/nets/examples/pinned-verifier.md";
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit);
+    const good = try std.Io.Dir.cwd().readFileAlloc(io, "docs/nets.md", arena, limit);
+    const wrong = try std.mem.replaceOwned(u8, arena, good, "tools_test.zig#L523", "wrong.zig#L1");
+    try fixture.tmp.dir.createDirPath(io, "repo/wt/docs");
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var good_tip: []const u8 = "";
+    for ([_][]const u8{ good, wrong }, 0..) |note, i| {
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/docs/nets.md", .data = note });
+        const commit = try fixture.bash(.none, null, .{ .cmd = "git add . && " ++
+            "git -c user.name=t -c user.email=t@t commit -qm note" });
+        try testing.expectEqual(0, commit.exit_code);
+        if (i == 0) good_tip = commit.tip;
+        for (0..3) |variant| {
+            const tip = if (variant == 2) good_tip else commit.tip;
+            const token = try arena.print("{{tip = '{s}'}}", .{tip});
+            const id = try arena.print("run{d}_{d}", .{ i, variant });
+            const started = try engine.start(gpa, arena, db, id, source, &.{.{
+                .place = "candidate",
+                .token = token,
+            }}, "owner", 0);
+            try testing.expect(started == .run);
+            var run = started.run;
+            defer run.deinit(gpa);
+            var ops: std.ArrayList(u32) = .empty;
+            defer ops.deinit(gpa);
+            try testing.expectEqual(.fired, try engine.round(&run, gpa, db, 0, &ops));
+            try testing.expectEqual(1, run.ops.items.len);
+            const op = run.ops.items[0];
+            try testing.expectEqual(.bash, run.handler_of(op));
+            const parsed = try eval_args(arena, .bash, op.args);
+            try testing.expect(parsed == .args);
+            const record = try fixture.bash(.none, null, parsed.args.bash);
+            const exit: i64 = if (i == 0 or variant == 2) 0 else 1;
+            try testing.expectEqual(exit, record.exit_code);
+            try testing.expectEqualStrings(commit.tip, record.tip);
+            const actual = try engine.res_of_record(arena, record);
+            const res = if (variant == 1) "{tail = 'all checks passed'}" else actual;
+            try testing.expectEqual(.settled, try engine.settle(&run, gpa, db, op.number, res, 0));
+            try testing.expectEqual(.ended, try engine.round(&run, gpa, db, 0, &ops));
+            try testing.expectEqual(1, run.tokens.items.len);
+            const result = run.tokens.items[0];
+            const place = if (i == 0 and variant != 1) "verified" else "blocked";
+            try testing.expectEqualStrings(place, run.net.places[@backingInt(result.place)].name);
+            if (variant != 1) {
+                const receipt = try arena.print("{{exit = {d}, outcome = \"{t}\", " ++
+                    "requested = \"{s}\", tip = \"{s}\"}}", .{
+                    exit, record.outcome, tip, record.tip,
+                });
+                try testing.expectEqualStrings(receipt, result.text);
+            }
+        }
+    }
+}
+
 fn eval_args(
     arena: std.mem.Allocator,
     handler: handlers.Handler,

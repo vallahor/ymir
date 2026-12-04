@@ -684,6 +684,8 @@ Each example is a complete net in the canonical form. Copy the nearest one.
 
 - [pr-until-green](nets/examples/pr-until-green.md): watch the PR checks; a worker fixes each
   failure, at most 3 times.
+- [pinned-verifier](nets/examples/pinned-verifier.md): check the three NW1 literals at a named
+  commit without starting a reader worker. Keep semantic review on workers.
 - [inbox-lane](nets/examples/inbox-lane.md): check this inbox example at a worker’s clean commit.
 - [lane-gate-merge](nets/examples/lane-gate-merge.md): a worker lane, a gate on its commit, and a
   merge of that commit only.
