@@ -1157,6 +1157,7 @@ pub fn panel_strip(
     // reference: src/gui/app_panel.odin:91-110: over Diff an opened file is its own tab. A click
     // on Diff hides the file (surf_hide), a click on the file tab shows it (surf_show).
     const beside_diff = view.surface == .diff and opened != null;
+    const terminal_on = terminals != null and terminals.?.selected != null;
     const icon: Icon = switch (view.surface) {
         .diff => .file_diff,
         .git => .git_branch,
@@ -1176,7 +1177,7 @@ pub fn panel_strip(
         .id = try ctx.make_id(@src(), .none),
         .tag = "panel_tab",
         .label = title,
-        .active = !(beside_diff and view.file_shown),
+        .active = !terminal_on and !(beside_diff and view.file_shown),
         .icon = icon,
         .close_tag = "tab_close",
         .join = .flush_left,
@@ -1207,7 +1208,7 @@ pub fn panel_strip(
             .id = try ctx.make_id(@src(), .none),
             .tag = "open_file_tab",
             .label = std.fs.path.basenamePosix(name),
-            .active = file_on,
+            .active = file_on and !terminal_on,
             .icon = .file,
             .close_tag = "file_tab_close",
         });
@@ -1218,7 +1219,8 @@ pub fn panel_strip(
                 view.file_shown = false;
                 ctx.refresh(@src());
             },
-            .select => if (!file_on) {
+            .select => if (!file_on or terminal_on) {
+                if (terminals) |tabs| tabs.selected = null;
                 view.file_shown = true;
                 ctx.refresh(@src());
             },
