@@ -8,7 +8,7 @@ Runs `yw_0a2233d88d93fc84` (15:11 UTC) and `yw_fb6197992fe75352` (15:13 UTC) on
 `claude-subscription/claude-fable-5-2` failed after 1 turn with 0 tokens:
 `HTTP 429: Usage credits are required for this model.` In the same period
 `claude-subscription/claude-opus-5-5` works on the same route (this lane runs on it), and
-`claude -p --model claude-fable-5-2` (Claude Code 2.1.336, same account) answers.
+`claude -p --model claude-fable-5-2` (Claude Code 2.1.336, the user's own login) answers.
 
 ## Result
 
@@ -17,21 +17,48 @@ sends, the exact plugin headers and the ymir body get HTTP 200 on `claude-fable-
 (11 probes, table below). The billing line, the user agent version, the beta list,
 `?beta=true`, the effort level and the 1 h cache TTL each make no difference.
 
-The only field that the probes did not reproduce is the credential. ymir sends
-`YMIR_CLAUDE_ACCESS_TOKEN` from Settings → Providers when it is set (it wins over the login,
-`server/src/runner/claude_login.zig:24`), else the Claude Code login from the Keychain item
-`Claude Code-credentials`. A 429 that asks for usage credits means that the request was
-billed to a plan with no Fable allowance and no credits. The account behind Claude Code's
-login has the allowance: `/api/oauth/usage` (15:31 UTC) shows the Fable weekly scoped limit
-at 1.4 % (`is_active: false`), the weekly limit at 50 %, and extra usage disabled.
+The only field that the probes did not reproduce is the credential. The account behind
+Claude Code's login has the Fable allowance: `/api/oauth/usage` (15:31 UTC) shows the Fable
+weekly scoped limit at 1.4 % (`is_active: false`), the weekly limit at 50 %, no 5 h window
+(`five_hour: null`) and extra usage disabled. A 429 that asks for usage credits means that
+the request was billed to a plan with no Fable allowance and no credits.
 
-Cause (most likely): ymir sends another credential than Claude Code, probably a
-`YMIR_CLAUDE_ACCESS_TOKEN` from Settings → Providers that belongs to another account or
-plan, or that does not carry the Fable entitlement.
+Cause: ymir does not send the Claude Code login on this route. It sends the credential of
+the pool slot `claude:pro1`, a Pro account, which has no Fable allowance and no usage
+credits. The source order in the code (below) makes one pool slot win over the Claude Code
+login when no token is set in the environment.
 
-Not proved: the policy of this lane hard-locks the Keychain, `~/.claude/.credentials.json`
-and `~/.ymir/env*`, so the lane cannot see which source ymir used. A transient server fault
-between 15:11 and 15:22 UTC is also not excluded. The two checks below close both.
+Evidence for the slot (from the supervisor, not read by this lane): the user's credential
+pool holds one slot, `claude:pro1`, kept on 2026-12-03 (`main-plan-1203.md` line 127). The
+user's Claude Code login is the Ultra plan, which has no 5 h window. A worker 429 on this
+route at 15:32 UTC said "usage limit reached, resets 17:20 UTC": a 5 h window, so a Pro
+credential. The lane did not read any credential: the policy hard-locks the Keychain,
+`~/.claude/.credentials.json` and `~/.ymir/env*`.
+
+## Credential source order
+
+For a plugin provider with `credential_strategy = claude-subscription`:
+
+1. `secret` = `YMIR_CLAUDE_ACCESS_TOKEN` from ymir's environment, else `CLAUDE_CODE_OAUTH_TOKEN`
+   (`server/src/runner/process.zig:2892-2895`, `plugin_model_of`).
+2. The pool rotator is active when the pool has 2 or more slots for the provider, or 1 slot
+   and an empty `secret` (`process.zig:3909-3915`, `Models.select`).
+3. The Claude Code login (`ClaudeLogin`: `$CLAUDE_CONFIG_DIR/.credentials.json`, else the
+   Keychain item `Claude Code-credentials`, else `~/.claude/.credentials.json`) is attached
+   only when `secret` is empty (`process.zig:2124-2137`, `login_of`).
+4. Per request, an active rotator wins over the login (`server/src/agent/agent.zig:2173-2174`,
+   `call_with_login` → `call_with_rotation`): the request carries the leased slot's
+   credential. Else the login prepares the credential, else `secret` goes as it is.
+
+| Environment token | Pool slots | Credential sent |
+|---|---|---|
+| none | 0 | Claude Code login |
+| none | 1 or more | pool slot (here `claude:pro1`, Pro) |
+| set | 0 or 1 | the environment token |
+| set | 2 or more | pool slot |
+
+`claude -p` always uses the Claude Code login, so it answers on Fable while ymir gets 429.
+`claude-opus-5-5` works on both, because the Pro plan includes it.
 
 ## Method
 
@@ -87,25 +114,30 @@ binary. The server accepts Fable without the line, so the plugin does not need i
 
 ## Fix
 
-No plugin change: no field of the plugin request gates Fable, and a change without a
-failing probe would be speculative. Thus there is no commit in the plugin repo, and no
-plugin test (a test that fails before would need a request field that changes the result).
+No plugin change: no field of the plugin request gates Fable, and the plugin does not pick
+the credential (the host gives it in `credential`). Thus there is no commit in the plugin
+repo and no plugin test.
 
-Checks for the user (each one closes a gap above; none prints the token):
+Options for the user (each one is a settings change, no code):
 
-1. Retry one tiny `claude-subscription/claude-fable-5-2` run now. A pass means a transient
-   server fault at 15:11-15:13 UTC; stop there.
-2. Open Settings → Providers. If `YMIR_CLAUDE_ACCESS_TOKEN` is set, remove it (ymir then
-   uses the Claude Code login, the credential that the probes used) or replace it with a
-   token from the account with the Fable allowance (`claude setup-token` while signed in
-   to that account). Then retry the run.
-3. If the token is not set and the retry fails: ymir and Claude Code read different
-   Keychain or file logins. The next lane compares a fingerprint (the first 8 hex digits of
-   the token's SHA-256, never the token) of ymir's credential with Claude Code's.
+1. Remove the pool slot `claude:pro1`, with no `YMIR_CLAUDE_ACCESS_TOKEN` and no
+   `CLAUDE_CODE_OAUTH_TOKEN` set. ymir then sends the Claude Code login (Ultra), the
+   credential that the probes used.
+2. Keep `claude:pro1` and add the Ultra account as a second slot. Then the rotator picks
+   between them, and a Fable request can still go to the Pro slot: this does not fix Fable
+   on its own.
+3. Set `YMIR_CLAUDE_ACCESS_TOKEN` to a token of the Ultra account (`claude setup-token`
+   while signed in to it). With 1 slot, the token wins over the slot (row 3 of the table).
 
-Proposal for ymir (a deliberate model-visible text change, so it needs a decision first):
-on a provider error of `claude-subscription`, add the credential source to the error text,
-for example `HTTP 429: Usage credits are required for this model. (credential: Settings
-YMIR_CLAUDE_ACCESS_TOKEN)` or `(credential: Claude Code login)`. The test goes in
-`server/src/runner/claude_login.zig` or the provider error path: a fake 429 with each
-source gives each text. This would have named the cause of this failure in the run itself.
+Proposals for ymir (product changes, each needs a decision before a lane):
+
+- Name the credential source in the provider error, for example
+  `HTTP 429: Usage credits are required for this model. (credential: pool slot claude:pro1)`
+  or `(credential: Claude Code login)`. `call_with_rotation` knows `current_slot`, and
+  `call_with_login` knows the login. This is a model-visible text change: its test in
+  `server/src/agent/agent.zig` gives a fake 429 with each source and expects each text.
+  It would have named this cause in the failed run.
+- A setting that picks the source of `claude-subscription` (Claude Code login, environment
+  token or pool), or the Claude Code login as an implicit pool slot. A test in
+  `server/src/runner/process.zig` selects a `claude-subscription` model with 1 slot and an
+  empty secret and expects the chosen source; today it expects the rotator.
