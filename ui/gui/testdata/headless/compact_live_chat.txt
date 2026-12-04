@@ -6,7 +6,7 @@ key cmd+n
 wait "New session"
 call start_turn "Compact live candidate"
 agent {"type":"tool_execution_start","toolCallId":"compact-root","toolName":"bash","args":{"command":"echo compact-detail-marker"}}
-expect "1 tools"
+expect "1 tool"
 expect-not "compact-detail-marker"
 agent {"type":"tool_execution_update","toolCallId":"compact-root","partialResult":{"content":[{"type":"text","text":"routine-progress-0"}]}}
 agent {"type":"tool_execution_update","toolCallId":"compact-root","partialResult":{"content":[{"type":"text","text":"routine-progress-1"}]}}
@@ -208,9 +208,9 @@ agent {"type":"tool_execution_update","toolCallId":"compact-root","partialResult
 agent {"type":"tool_execution_update","toolCallId":"compact-root","partialResult":{"content":[{"type":"text","text":"routine-progress-197"}]}}
 agent {"type":"tool_execution_update","toolCallId":"compact-root","partialResult":{"content":[{"type":"text","text":"routine-progress-198"}]}}
 agent {"type":"tool_execution_update","toolCallId":"compact-root","partialResult":{"content":[{"type":"text","text":"routine-progress-199"}]}}
-expect "1 tools"
+expect "1 tool"
 expect-not "routine-progress-199"
-click "1 tools"
+click "1 tool"
 expect-not "Open complete source history"
 expect "compact-detail-marker"
 click "compact-detail-marker"
@@ -222,8 +222,8 @@ agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","del
 expect "Compact final response"
 call end_turn
 expect "compact-complete-output"
-click "1 tools"
+click "1 tool"
 expect-not "compact-complete-output"
 expect "Compact final response"
-click "1 tools"
+click "1 tool"
 expect "compact-complete-output"
