@@ -1835,6 +1835,12 @@ pub const View = struct {
         // A file change's body is its diff: the block shows it.
         if (!entry.open or row.kind == .file_change) return true;
         // reference: src/gui/app_layout.odin:740-741 (every open tool: tool_output_block)
+        if (row.detail == .tool and row.detail.tool.presentation != null and
+            patch_label(row) == null)
+        {
+            try view.add_output(gpa, row, layout);
+            return true;
+        }
         return view.add_output_lines(gpa, row, layout);
     }
 
@@ -1931,6 +1937,7 @@ pub const View = struct {
             row.title,
             row.body,
             row.body_code.len == 0,
+            if (row.detail == .tool) row.detail.tool.presentation else null,
         )).output.plain;
         if (plain.len == 0) {
             _ = view.output_scrolls.remove(row.index);
@@ -5188,6 +5195,16 @@ fn output_bar_thumb(
     ctx.close();
 }
 
+// The diff is drawn below the tool header, separate from its output message.
+fn patch_label(row: RowView) ?[]const u8 {
+    if (row.detail != .tool) return null;
+    const kind = row.detail.tool.presentation orelse return null;
+    return switch (kind) {
+        .patch, .patch_cut => tool_row.presentation_label(kind),
+        else => null,
+    };
+}
+
 fn draw_output_content(
     view: *View,
     gpa: Allocator,
@@ -6749,6 +6766,7 @@ fn draw_line(
                     tool_row.exit_code(row.body).code == null;
                 const verb_shown = if (not_run) "Failed to run" else verb_caption;
                 try tree.lower(ctx, kit.ShimmerLabel.new(verb_shown, live_sweep(ctx, step)));
+                if (patch_label(row)) |caption| try tree.lower(ctx, muted_text(caption));
                 // A shell read shows its file as a read does (app_tools.odin:568-575).
                 const shell = if (verb == .bash or verb == .shell_list)
                     tool_row.bash_kind(row.subject)
@@ -7085,7 +7103,11 @@ fn draw_line(
             const title = switch (line.section) {
                 .calls => std.mem.print(&bytes, "Executed calls ({d})", .{line.len}) catch
                     unreachable,
-                .output => "Output",
+                .output => if (row.detail == .tool and
+                    row.detail.tool.presentation != null and patch_label(row) == null)
+                    tool_row.presentation_label(row.detail.tool.presentation.?)
+                else
+                    "Output",
             };
             const id = try ctx.make_id(@src(), .none);
             const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
@@ -7109,6 +7131,7 @@ fn draw_line(
             try tree.lower(ctx, icon_text(.circle_dot).text_color(dot_color(row.state)));
             var label_bytes: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
             try tree.lower(ctx, small_text(elements.text(call_label(row, &label_bytes)), .muted));
+            if (patch_label(row)) |caption| try tree.lower(ctx, muted_text(caption));
             const subject = first_line(row.subject);
             if (subject.len > 0) {
                 try tree.lower(ctx, small_text(elements.text(clip(subject)), .faint_text));

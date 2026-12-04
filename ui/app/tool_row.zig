@@ -1017,7 +1017,21 @@ pub fn parse_ansi_plain_opts(
 /// reference: src/gui/app_tools.odin:25-114 (TOOL_OUT_CACHE_MAX, Tool_Out, Tool_Outs)
 pub const TOOL_OUT_CACHE_MAX = 64;
 
+pub fn presentation_label(kind: timeline_file.Presentation) []const u8 {
+    return switch (kind) {
+        .source => "Code",
+        .source_unknown => "Code (no grammar)",
+        .source_cut => "Code (highlight limit)",
+        .patch => "Patch",
+        .patch_cut => "Patch (highlight limit)",
+        .stdout => "Command output",
+        .stdout_ansi => "Command output (ANSI)",
+        .failed => "Failed output",
+    };
+}
+
 pub const ToolOut = struct {
+    kind: ?timeline_file.Presentation = null,
     raw_len: usize = 0,
     raw_hash: u64 = 0,
     expand_tabs: bool = true,
@@ -1028,6 +1042,30 @@ pub const ToolOut = struct {
         self.* = .{};
     }
 };
+
+fn prepare_output(
+    gpa: std.mem.Allocator,
+    tool_name: []const u8,
+    raw: []const u8,
+    expand_tabs: bool,
+    presentation: ?timeline_file.Presentation,
+) std.mem.Allocator.Error!PlainOutput {
+    const kind = presentation orelse return parse_ansi_plain_opts(gpa, tool_name, raw, expand_tabs);
+    switch (kind) {
+        .source, .source_cut, .source_unknown => {
+            // Source spans index the original bytes, including tabs. Not a terminal stream.
+            const body = std.mem.trimEnd(u8, without_guide(raw), "\n");
+            return .{ .plain = try gpa.dupe(u8, body), .raw_prefix = true, .plain_len = body.len };
+        },
+        .stdout_ansi => return parse_ansi_plain_opts(gpa, tool_name, raw, expand_tabs),
+        .stdout, .failed, .patch, .patch_cut => {
+            var clean = try parse_ansi_plain_opts(gpa, tool_name, raw, expand_tabs);
+            gpa.free(clean.spans);
+            clean.spans = &.{};
+            return clean;
+        },
+    }
+}
 
 pub const ToolOuts = struct {
     entries: std.AutoHashMapUnmanaged(u32, ToolOut) = .empty,
@@ -1054,30 +1092,35 @@ pub const ToolOuts = struct {
         tool_name: []const u8,
         raw: []const u8,
         expand_tabs: bool,
+        kind: ?timeline_file.Presentation,
     ) std.mem.Allocator.Error!*const ToolOut {
         const h = std.hash.Wyhash.hash(0, raw);
         if (self.entries.getPtr(row)) |existing| {
             if (existing.raw_len == raw.len and existing.raw_hash == h and
-                existing.expand_tabs == expand_tabs)
+                existing.expand_tabs == expand_tabs and existing.kind == kind)
             {
                 return existing;
             }
+            const output = try prepare_output(gpa, tool_name, raw, expand_tabs, kind);
             existing.deinit(gpa);
             existing.* = .{
+                .kind = kind,
                 .raw_len = raw.len,
                 .raw_hash = h,
                 .expand_tabs = expand_tabs,
-                .output = try parse_ansi_plain_opts(gpa, tool_name, raw, expand_tabs),
+                .output = output,
             };
             return existing;
         }
         if (self.entries.count() >= TOOL_OUT_CACHE_MAX) self.clear(gpa);
-        const prepared: ToolOut = .{
+        var prepared: ToolOut = .{
+            .kind = kind,
             .raw_len = raw.len,
             .raw_hash = h,
             .expand_tabs = expand_tabs,
-            .output = try parse_ansi_plain_opts(gpa, tool_name, raw, expand_tabs),
+            .output = try prepare_output(gpa, tool_name, raw, expand_tabs, kind),
         };
+        errdefer prepared.deinit(gpa);
         try self.entries.put(gpa, row, prepared);
         return self.entries.getPtr(row).?;
     }
