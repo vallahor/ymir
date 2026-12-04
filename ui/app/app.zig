@@ -12,6 +12,9 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const ymir_client = @import("ymir_client");
 const sidebar = @import("sidebar.zig");
 const session_jump = @import("session_jump.zig");
@@ -1850,26 +1853,19 @@ pub const App = struct {
     fn draw_exited_strip(app: *App, ctx: *Context) Error!void {
         if (!app.exited_strip_shown(ctx)) return;
         const id = app.current() orelse return;
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding_bottom = .sm });
-        defer ymui.column_end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ymir_exited",
-            .width = .grow,
-            .fill = .input,
-            .border = .thin,
-            .overlay_border = true,
-            .radius = .inner,
-            .padding = .xs,
-            .gap = .sm,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{ .padding_left = .sm });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var outer = try tree.begin(ctx, div().at(@src()).flex_col().w(.grow).pb(.sm));
+        defer outer.end(ctx);
+        var strip = try outer.begin(ctx, div().at(@src()).tag("ymir_exited").w(.grow).bg(.input)
+            .border(.thin).overlay_border().rounded(.inner).p(.xs).gap(.sm).items_center());
+        defer strip.end(ctx);
+        const dot_box = try strip.begin(ctx, div().at(@src()).flex_col().pl(.sm));
         try frame_layout.dot(ctx, @src(), 7 * ctx.metrics.line / 20, .danger);
-        ymui.column_end(ctx);
-        const text_slot = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        _ = try ymui.label(ctx, @src(), "The agent exited", .{ .wrap = .none, .color = .danger });
-        ymui.column_end(ctx);
+        dot_box.end(ctx);
+        const text_slot = try strip.lower_id(ctx, div().at(@src()).flex_col().w(.grow)
+            .overflow_x_hidden()
+            .child(kit.Label.new("The agent exited").whitespace_nowrap().text_color(.danger)));
         try ymui.Tooltip.new(text_slot).text("The agent exited").side(.above).show(ctx);
         const clicked = try ymui.Button.wide(ctx, @src(), "Restart", .{ .tag = "ymir_restart" });
         if (ctx.find_tag("ymir_restart")) |restart_id| {
