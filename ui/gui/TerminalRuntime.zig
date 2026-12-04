@@ -164,7 +164,10 @@ fn receive(
     const updated = process.poll_output(0);
     if (!dirty and !updated and !input_lost) return false;
     const screen = try process.screen_text(gpa);
-    if (tab.screen) |old| gpa.free(old);
+    if (tab.screen) |old| {
+        if (!std.mem.eql(u8, screen, old)) tab.clear_selection();
+        gpa.free(old);
+    }
     tab.screen = screen;
     const cursor = &process.terminal.screens.active.cursor;
     tab.cursor = .{ .column = cursor.x, .row = cursor.y };

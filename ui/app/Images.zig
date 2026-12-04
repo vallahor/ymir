@@ -712,6 +712,14 @@ pub fn restore_markers(
     return out.toOwnedSlice(arena);
 }
 
+/// A Finder paste contains the URL representation, not a display name or a POSIX path.
+pub fn clipboard_file_path(buf: []u8, url: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, url, "file://")) return null;
+    const path = parse_file_path(buf, url) orelse return null;
+    if (std.mem.startsWith(u8, path, "//") or !std.unicode.utf8ValidateSlice(path)) return null;
+    return path;
+}
+
 /// Parse a dropped or pasted local path (`file://` URI or absolute `/` path).
 /// reference: src/attach/attach.odin:142 (`file_path`)
 pub fn parse_file_path(buf: []u8, text: []const u8) ?[]const u8 {

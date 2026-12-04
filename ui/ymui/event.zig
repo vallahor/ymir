@@ -135,7 +135,7 @@ pub const Drop = struct {
     position: Point,
     source: Source = .pointer,
 
-    pub const Source = enum(u8) { pointer, file_picker, clipboard_image };
+    pub const Source = enum(u8) { pointer, file_picker, clipboard_image, clipboard_file };
 };
 
 /// A size in the renderer's unit.
@@ -272,7 +272,7 @@ pub const EventList = struct {
                 .{ std.json.fmt(list.text(compose.text), .{}), compose.cursor },
             ),
             .drop => |drop| switch (drop.source) {
-                .pointer, .file_picker => try w.print("drop {f} at {d},{d}", .{
+                .pointer, .file_picker, .clipboard_file => try w.print("drop {f} at {d},{d}", .{
                     std.json.fmt(list.text(drop.path), .{}), drop.position.x, drop.position.y,
                 }),
                 .clipboard_image => try w.print("paste image ({d} bytes)", .{drop.path.len}),

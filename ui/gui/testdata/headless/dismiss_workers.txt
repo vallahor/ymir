@@ -1,6 +1,8 @@
 # The reference uses a legacy delegate tool; this fixture uses a host worker instead.
 # A session row's right-click → Dismiss workers: its workers leave the sidebar and the center tabs (a stale running
 # one too), until one is opened again.
+# These interaction checks use logical coordinates and do not inspect Retina pixels.
+density 1
 size 1400 900
 # Use full worker titles, not font-dependent ellipses. Keep default-width geometry in the in-process tests.
 drag 260 300 640 300

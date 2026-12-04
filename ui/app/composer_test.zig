@@ -636,6 +636,52 @@ test "panel tabs: a hovered Diff tab fills its pill around its x, one strip gap 
     try testing.expectEqual(strip_gap, file_tab.x - (tab.x + tab.width));
 }
 
+fn expect_current_panel_tab(screen: *Screen, tag: []const u8) !void {
+    const ctx = screen.ctx;
+    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const strip = try pane_box(ctx, "panel_tabs");
+    const current = try pane_box(ctx, tag);
+    var fills: usize = 0;
+    for (frame.commands) |*command| {
+        if (command.kind != .rectangle) continue;
+        const data = frame.user_data(command) orelse continue;
+        if (data.color != .tab_active or !strip.contains(command.box.center())) continue;
+        // Ignore the thin opening drawn along the bottom edge of an outlined tab.
+        if (command.box.height < current.height) continue;
+        try testing.expectEqual(current, command.box);
+        fills += 1;
+    }
+    try testing.expectEqual(1, fills);
+}
+
+test "right pane current tab: switch from terminal to Diff" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    try screen.app.terminals.open();
+    try screen.settle();
+    try expect_current_panel_tab(&screen, "terminal_tab");
+    try screen.t.click_tag(screen.ctx, "panel_tab");
+    try screen.settle();
+    try expect_current_panel_tab(&screen, "panel_tab");
+}
+
+test "right pane current tab: switch from terminal to the open file over Diff" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try file_beside_diff(&screen, arena.allocator());
+    try screen.app.terminals.open();
+    try screen.settle();
+    try expect_current_panel_tab(&screen, "terminal_tab");
+    try screen.t.click_tag(screen.ctx, "open_file_tab");
+    try screen.settle();
+    try expect_current_panel_tab(&screen, "open_file_tab");
+    try testing.expect(screen.ctx.find_tag("file_source") != null);
+}
+
 fn file_beside_diff(screen: *Screen, scratch: std.mem.Allocator) !void {
     const app = &screen.app;
     const ctx = screen.ctx;
@@ -1880,6 +1926,32 @@ test "composer images: paste replaces the selection with one atomic chip" {
     try testing.expectEqualStrings("[Image #1]", input.text);
     try testing.expect(input.images != null);
     try testing.expect(std.mem.find(u8, composer.text(), "pasted-1.png") != null);
+}
+
+test "composer image paste: Finder file URL attaches the file by name" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    screen.app.composer.image_io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const png = @embedFile("testdata/clipboard-file.png");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shot.png", .data = png });
+    const abs = try tmp.dir.realPathFileAlloc(testing.io, "shot.png", gpa);
+    defer gpa.free(abs);
+    const uri = try gpa.print("file://{s}", .{abs});
+    defer gpa.free(uri);
+    try screen.settle();
+    const span = try screen.t.script.events.append_text(gpa, uri);
+    try screen.t.push(.{ .drop = .{
+        .path = span,
+        .position = .{ .x = 0, .y = 0 },
+        .source = .clipboard_file,
+    } });
+    try screen.settle();
+    const composer = &screen.app.composer;
+    try testing.expectEqual(1, composer.images.entries.len);
+    try testing.expectEqualSlices(u8, png, composer.images.content(@fromBackingInt(0)));
 }
 
 // reference: src/attach/attach.odin:131 (mention: relative to root when inside it, else absolute)

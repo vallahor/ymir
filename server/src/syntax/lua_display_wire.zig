@@ -170,7 +170,7 @@ test "lua display: the wire display of a script keeps its source and colors its 
     const wire = try std.json.parseFromSliceLeaky(Wire, arena, json, .{});
     try testing.expectEqual(VERSION, wire.version);
     try testing.expectEqualStrings(src, wire.source);
-    try testing.expect(std.mem.find(u8, wire.text, "\n  local t = {\n    a = 1,") != null);
+    try testing.expectEqualStrings(src, wire.text);
     // The runs expand to one source boundary per display boundary, up to the source's end.
     var total: u32 = 0;
     var last: u32 = 0;
@@ -197,6 +197,16 @@ test "lua display: the wire display of a script keeps its source and colors its 
         from = at + regex.len;
     }
     try testing.expectEqual(2, found);
+    // Inserted indent shifts the start of the literal; colors are in display coordinates.
+    const nested = "if x then text('a;b') end";
+    const encoded = (try encode(arena, &highlighter, nested)) orelse return error.NoDisplay;
+    const shown = try std.json.parseFromSliceLeaky(Wire, arena, encoded, .{});
+    try testing.expectEqualStrings("if x then\n  text('a;b')\nend", shown.text);
+    const literal = "'a;b'";
+    const at = std.mem.find(u8, shown.text, literal) orelse return error.NoLiteral;
+    for (shown.colors) |color| {
+        if (color[0] == at and color[1] == at + literal.len and color[2] == string_role) break;
+    } else return error.NoStringColor;
     // Another tool, a script with no display, and an oversize script send none.
     try testing.expectEqualStrings("", try of_tool(arena, &highlighter, "bash", args));
     const unfinished = "{\"code\":\"if x then\"}";

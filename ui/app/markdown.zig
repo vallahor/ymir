@@ -913,7 +913,8 @@ pub fn clipped_hit_x(op_rect: Rect, clip_rect: Rect, mouse_x: f32, mouse_y: f32)
     const clamped_x = std.math.clamp(mouse_x, visible.x, visible.x + visible.w);
     return .{
         .local_x = clamped_x - op_rect.x,
-        .score = dy * 1e4 + dx,
+        // In the gap between lines, use the nearest visible text in both axes.
+        .score = dx * dx + dy * dy,
     };
 }
 

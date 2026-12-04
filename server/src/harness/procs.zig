@@ -770,14 +770,16 @@ const SetpgidFilter = struct {
     /// result is valid until the next call.
     fn next(filter: *SetpgidFilter, rest: *[]const u8) []const u8 {
         if (rest.len == 0) return "";
-        const newline = std.mem.findScalar(u8, rest.*, '\n');
-        if (filter.passing) {
-            const end = if (newline) |n| n + 1 else rest.len;
-            filter.passing = newline == null;
+        if (filter.passing or (filter.len == 0 and rest.*[0] != SETPGID_PREFIX[0])) {
+            // Pass ordinary lines together. Splitting each line into text and newline makes
+            // the spill path mask and write twice per line while the producer waits to write.
+            const end = if (std.mem.find(u8, rest.*, "\n/")) |n| n + 1 else rest.len;
+            filter.passing = rest.*[end - 1] != '\n';
             const piece = rest.*[0..end];
             rest.* = rest.*[end..];
             return piece;
         }
+        const newline = std.mem.findScalar(u8, rest.*, '\n');
         const part = rest.*[0 .. newline orelse rest.len];
         const held: usize = filter.len;
         filter.len = 0;

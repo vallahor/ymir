@@ -726,7 +726,10 @@ pub fn run(
         session_id,
         "the session runner did not open: no temporary folder",
     );
-    // A worker writes only in its own folder (its worktree): that is its workspace.
+    // Resolve the checkout, not the scratch folder: a link under local/tmp must not
+    // redirect the permission. File actions already carry the resolved target.
+    const scratch_project = if (worker_run != null) try paths.real_path(arena, io, root) else root;
+    const run_scratch = try paths.run_file(arena, os, scratch_project, .scratch, session_id);
     const account_home = paths.account_home(arena) catch return fail.send(
         out,
         session_id,
@@ -739,6 +742,7 @@ pub fn run(
         .project = root,
         .workspace = if (worker_run != null) launch else root,
         .tmp = tmp,
+        .scratch = run_scratch,
     };
     const security_word = init.environ_map.get("YMIR_SECURITY") orelse "";
     var mode_override: ?policy_layers.Mode = null;
@@ -844,8 +848,7 @@ pub fn run(
         .stamps = loaded.stamps,
         .tree_trusted = workspace_trust.trusted,
         .walk_home = true,
-        // A worker's too: the project's `.ymir/local/tmp/<run id>`.
-        .scratch = try paths.run_file(arena, os, root, .scratch, session_id),
+        .scratch = run_scratch,
         .build_slots_dir = try std.fs.path.join(arena, &.{ layout.root, "build-slots" }),
     }) catch return fail.send(
         out,
@@ -12012,6 +12015,7 @@ const PolicyScriptRun = struct {
 
 /// The one tool call of the fake model: a codemode script by default, or a direct tool call.
 const PolicyCall = struct {
+    worker: bool = false,
     name: []const u8 = "codemode",
     arg: []const u8 = "code",
     value: []const u8 = "",
@@ -12065,11 +12069,13 @@ fn run_policy_call(
     if (call.roots_file.len != 0) stack.set(.global, .{ .members = &global });
     const roots: PolicyGate.Roots = .{
         .home = home,
-        .project = root,
+        .project = if (call.worker) base else root,
         .workspace = root,
-        .tmp = base,
+        .tmp = if (call.worker) home else base,
+        .scratch = try paths.run_file(arena, .native, base, .scratch, "s_1"),
     };
-    const loaded = try PolicyGate.load_settings(gpa, &stack, roots, call.mode, .main, null);
+    const role: policy_layers.Role = if (call.worker) .worker else .main;
+    const loaded = try PolicyGate.load_settings(gpa, &stack, roots, call.mode, role, null);
     var gate: PolicyGate = .init(gpa, io, loaded, .main, system_clock.clock());
     defer gate.deinit();
     gate.roots = roots;
@@ -12242,6 +12248,46 @@ fn policy_audit_rows(arena: std.mem.Allocator, db: sqlite.Db) ![]const []const u
         }));
     }
     return rows.items;
+}
+
+test "runner process: native worker scratch writes stay in the run folder" {
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const parent = ".ymir/local/tmp";
+    const own = parent ++ "/s_1";
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, own);
+    try tmp.dir.createDirPath(io, parent ++ "/s_10");
+    try tmp.dir.symLink(io, "../s_10", own ++ "/link", .{ .is_directory = true });
+    const code = try std.mem.concat(arena, u8, &.{
+        "local base = ", try std.json.Stringify.valueAlloc(arena, base, .{}), "\n",
+        \\local tmp = base .. '/.ymir/local/tmp'
+        \\local own = tmp .. '/s_1'
+        \\tools.write{path=own .. '/ok', content='first'}
+        \\tools.edit{path=own .. '/ok', oldText='first', newText='edited'}
+        \\for _, p in ipairs({tmp, tmp..'/shared', tmp..'/s_10/file', own..'/../s_10/file',
+        \\    own..'/link/file', base..'/home/file'}) do
+        \\    local ok, r = pcall(tools.write,{path=p,content='bad'})
+        \\    assert(not ok and tostring(r):find('a worker writes only',1,true), tostring(r))
+        \\end
+        \\return 'scratch checks passed'
+        ,
+    });
+    const result = try run_policy_call(arena, base, "{}", .{ .worker = true, .value = code });
+    errdefer std.debug.print("worker scratch: {s}\n", .{result.output});
+    try testing.expect(std.mem.startsWith(u8, result.output, "scratch checks passed"));
+    const written = try tmp.dir.readFileAlloc(io, own ++ "/ok", arena, .limited(16));
+    try testing.expectEqualStrings("edited", written);
+    for ([_][]const u8{ parent ++ "/shared", parent ++ "/s_10/file", "home/file" }) |path| {
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, path, .{}));
+    }
 }
 
 test "runner process: getenv uses the process environment on both routes" {

@@ -1164,6 +1164,18 @@ pub const Renderer = struct {
     }
 
     fn append_paste(r: *Renderer) WaitError!void {
+        // Finder also offers the filename as text. Prefer its local file URL.
+        if (builtin.os.tag == .macos and c.SDL_HasClipboardData("public.file-url")) {
+            var size: usize = 0;
+            if (c.SDL_GetClipboardData("public.file-url", &size)) |raw| {
+                defer c.SDL_free(raw);
+                if (size > 0 and size <= 3 * std.fs.max_path_bytes + 32) {
+                    const url: [*]const u8 = @ptrCast(raw);
+                    try r.append_paste_drop(.clipboard_file, url[0..size]);
+                    return;
+                }
+            }
+        }
         const raw: [*c]u8 = c.SDL_GetClipboardText();
         if (raw == null) return r.append_image_paste();
         defer c.SDL_free(raw);
@@ -1186,14 +1198,40 @@ pub const Renderer = struct {
             defer c.SDL_free(@constCast(raw));
             // Do not copy a clipboard item larger than a whole wire prompt.
             const copied = if (size <= IMAGE_PASTE_BYTES_MAX) size else 0;
-            const span = try r.event_list.append_text(r.gpa, raw[0..copied]);
-            try r.event_list.append(r.gpa, .{ .drop = .{
-                .path = span,
-                .position = .{ .x = 0, .y = 0 },
-                .source = .clipboard_image,
-            } });
-            return;
+            return r.append_paste_drop(.clipboard_image, raw[0..copied]);
         }
+        if (builtin.os.tag == .macos) {
+            for ([_][*:0]const u8{ "public.tiff", "public.heic" }) |uti| {
+                if (!c.SDL_HasClipboardData(uti)) continue;
+                var size: usize = 0;
+                const data = c.SDL_GetClipboardData(uti, &size) orelse continue;
+                defer c.SDL_free(data);
+                const bytes: [*]const u8 = @ptrCast(data);
+                const converted = @import("paste_image.zig").png(r.gpa, bytes[0..size]) catch |err|
+                    switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Unreadable, error.TooLarge => return r.append_paste_drop(
+                            .clipboard_image,
+                            "",
+                        ),
+                    };
+                defer r.gpa.free(converted);
+                return r.append_paste_drop(.clipboard_image, converted);
+            }
+        }
+    }
+
+    fn append_paste_drop(
+        r: *Renderer,
+        source: ymui.event.Drop.Source,
+        bytes: []const u8,
+    ) ymui.event.Error!void {
+        const span = try r.event_list.append_text(r.gpa, bytes);
+        try r.event_list.append(r.gpa, .{ .drop = .{
+            .path = span,
+            .position = .{ .x = 0, .y = 0 },
+            .source = source,
+        } });
     }
 
     pub fn pick_files(r: *Renderer, start: []const u8) void {

@@ -155,6 +155,7 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
             link.sync_limits(app, &connection.client, arena) catch
                 return connection.lost(app, now);
             if (link.perform(app, &connection.client, arena, connection.project)) |_| {
+                if (app.open_details != null) return;
                 link.poll_worker_diffs(app, &connection.client, arena) catch
                     connection.lost(app, now);
             } else |_| connection.lost(app, now);
@@ -289,7 +290,7 @@ fn activate(
     if (connection.attached_once or app.current() != null) {
         try link.restore_link(app, client, arena, connection.project);
     } else if (connection.startup.requested(app)) |id| {
-        try link.open(app, client, arena, try arena.dupe(u8, id));
+        try link.open_sidebar(app, client, arena, try arena.dupe(u8, id));
     } else if (folder_is_project) {
         try link.load_project_draft(app, client, arena, connection.project);
         if (connection.create_at_start and connection.startup != .continue_last) {

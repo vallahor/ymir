@@ -1409,6 +1409,47 @@ test "worker diff: each view keeps its own file tab and Diff state over switches
     try testing.expect(app.diff.file_shown);
 }
 
+test "link: fs/read worker sends the parent and worker for a preview and an ask excerpt" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-files",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .initOne(.@"fs/read");
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\"hi\",\"size\":2}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"text\":\"hi\",\"size\":2}}\n",
+    );
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "wa", .state = "done" });
+    app.open_worker(0);
+    try testing.expect(app.files.open(.{ .path = "notes" }));
+    _ = try app.card.ask.ref_text(gpa, "notes:1", "notes", 1);
+    app.intent = .read_path;
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
+    var buffer: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &buffer);
+    for ([_][]const u8{ "\"range\"", "\"line_range\"" }) |window| {
+        const req = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
+        try testing.expect(std.mem.find(u8, req, "\"method\":\"fs/read\"") != null);
+        try testing.expect(std.mem.find(u8, req, window) != null);
+        try testing.expect(std.mem.find(u8, req, "\"session\":\"root\"") != null);
+        try testing.expect(std.mem.find(u8, req, "\"worker\":\"wa\"") != null);
+    }
+}
+
 /// A `vcs/diff` reply of id `id` that lists `paths` (one added line each).
 fn git_reply(comptime id: u32, comptime paths: []const []const u8) []const u8 {
     comptime var files: []const u8 = "";
@@ -1491,6 +1532,15 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     try testing.expectEqualStrings("a.txt", app.diff.path(0));
     try testing.expect(!app.diff.files[0].open);
     try testing.expect(app.diff.files[1].open);
+    try app.workers.update(.{ .session = "wb", .state = "running" });
+    app.open_worker(1);
+    app.intent = .none;
+    try testing.expect(!app.diff.worker.active);
+    try testing.expectEqual(0, app.diff.count);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try writer.interface.writeAll(comptime git_reply(5, &.{"worker-b.txt"}));
+    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
+    try testing.expectEqualStrings("worker-b.txt", app.diff.path(0));
     // Each load asked for its own view: the worker's carries its id.
     var buffer: [8192]u8 = undefined;
     var reader = peer.reader(testing.io, &buffer);
@@ -1499,6 +1549,8 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
         try testing.expect(std.mem.find(u8, request, "\"method\":\"vcs/diff\"") != null);
         try testing.expectEqual(worker, std.mem.find(u8, request, "\"worker\":\"wa\"") != null);
     }
+    const request = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, request, "\"worker\":\"wb\"") != null);
 }
 
 // no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference
@@ -2134,6 +2186,16 @@ test "worker diff: a poll counts a running worker's recorded edits from its tran
     try testing.expect(counts.ready);
     try testing.expectEqual(6, counts.added);
     try testing.expectEqual(2, counts.deleted);
+    // A second worker's full snapshot fails. Its worktree still gives verified counts.
+    try app.workers.update(.{ .session = "other", .state = "running" });
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{" ++
+        "\"code\":-32603,\"message\":\"snapshot unavailable\"}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"diff\":\"\",\"worktree\":\"wt\"," ++
+        "\"files\":[{\"path\":\"a\",\"status\":\"modified\",\"added\":2,\"deleted\":3}]}}\n");
+    try link.poll_worker_diffs(&app, &client, arena.allocator());
+    const other = app.worker_diff.shown("other") orelse return error.MissingWorktreeCounts;
+    try testing.expectEqual(2, other.added);
+    try testing.expectEqual(3, other.deleted);
     // The read leaves the worker's session again.
     try testing.expectEqual(null, client.delivered_seq("w"));
     var buffer: [8192]u8 = undefined;
