@@ -1970,13 +1970,13 @@ pub const App = struct {
             if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
                 try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
             }
-            if (app.current()) |old| {
+            if (app.current() != null) {
                 if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
                 app.views.items[0].panel_seen = true;
                 app.views.items[0].panel_hidden = app.panels.hidden.get(.right);
                 app.views.items[0].viewed_ms = app.next_view_ms(app.toasts.live_ms orelse 0);
                 app.views.items[0].mode_highlight = app.status.mode_highlight_state;
-                app.save_session_panel_keep(old);
+                app.save_session_panel_keep();
             } else if (app.new_draft_key.len != 0 and kind == .existing) {
                 try app.composer.leave(app.gpa, app.new_draft_key);
             }
@@ -2032,8 +2032,9 @@ pub const App = struct {
         return &app.session_panel_keeps.items[app.session_panel_keeps.items.len - 1];
     }
 
-    fn save_session_panel_keep(app: *App, id: []const u8) void {
-        const entry = app.panel_keep_entry(id) orelse return;
+    fn save_session_panel_keep(app: *App) void {
+        const shown = app.diff_view_id() orelse return;
+        const entry = app.panel_keep_entry(shown.text()) orelse return;
         entry.surface = app.diff.surface;
         app.diff.save_keep(&entry.diff, 0, 0);
         app.git.save_keep(&entry.git);
@@ -2072,10 +2073,15 @@ pub const App = struct {
         if (left) |old| {
             if (std.mem.eql(u8, old.text(), shown.text())) return;
             if (app.panel_keep_entry(old.text())) |entry| {
+                entry.surface = app.diff.surface;
                 app.diff.save_keep(&entry.diff, 0, 0);
                 app.save_file_keep(&entry.file);
             }
         }
+        app.diff.surface = if (app.find_session_panel_keep(shown.text())) |i|
+            app.session_panel_keeps.items[i].surface
+        else
+            .diff;
         const no_file: FileKeep = .{};
         app.load_file_keep(if (app.find_session_panel_keep(shown.text())) |i|
             &app.session_panel_keeps.items[i].file
@@ -2148,14 +2154,14 @@ pub const App = struct {
     /// its draft, its queue and its worker order as a switch keeps them, and goes on at the
     /// host. No session is open after it.
     pub fn leave_session(app: *App) queue_file.Error!void {
-        const old = app.current() orelse return;
+        if (app.current() == null) return;
         try app.put_away();
         if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
         if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
             try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
         }
         errdefer comptime unreachable;
-        app.save_session_panel_keep(old);
+        app.save_session_panel_keep();
         app.order_pending = false;
         app.shell_item_len = 0;
         app.current_len = 0;

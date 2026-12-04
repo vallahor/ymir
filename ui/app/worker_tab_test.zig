@@ -187,6 +187,23 @@ fn has(icons: []const Icon, icon: Icon) bool {
 
 // no reference test: the user asked on 2026-12-02 that a worker tab opens only on selection;
 // the reference opens running workers by themselves (src/gui/app_workers.odin, wtab_adopt).
+test "view keep: worker right surface" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.diff.surface = .files;
+    app.open_worker(1);
+    app.diff.surface = .plan;
+    app.open_worker(0);
+    try T.expectEqual(.files, app.diff.surface);
+    try app.set_current("other");
+    try app.set_current("root");
+    try T.expectEqual(.diff, app.diff.surface);
+}
+
 test "worker tab rules: a running worker opens no tab until the user selects it" {
     var app: App = .init(gpa);
     defer app.deinit();
