@@ -28,26 +28,95 @@ pub const DiffFiles = struct {
 
 pub const Error = std.mem.Allocator.Error || error{ BadPatch, TooManyFiles };
 
-/// Git emits a/ and b/ with the same path because the server disables rename detection.
-/// Split at their midpoint: either name may itself contain spaces or the text " b/".
-fn path_of(names: []const u8) error{BadPatch}![]const u8 {
+/// The path of a `diff --git a/X b/Y` header when both sides name the same file. The server
+/// runs Git with rename detection (-M), so the sides differ for a rename or a copy: then null,
+/// and the `rename to`, `copy to` or `+++` line names the file. Split at the midpoint: either
+/// name may itself contain spaces or the text " b/".
+fn same_path(names: []const u8) ?[]const u8 {
     const half = names.len / 2;
-    if (half < 3 or names.len % 2 == 0 or names[half] != ' ') return error.BadPatch;
+    if (half < 3 or names.len % 2 == 0 or names[half] != ' ') return null;
     const a = names[0..half];
     const b = names[half + 1 ..];
     const quoted = a[0] == '"';
     const i: usize = @intFromBool(quoted);
-    if (quoted and (b[0] != '"' or a[half - 1] != '"')) return error.BadPatch;
+    if (quoted and (b[0] != '"' or a[half - 1] != '"')) return null;
     if (a[i] != 'a' or b[i] != 'b' or a[i + 1] != '/' or
-        !std.mem.eql(u8, a[i + 1 ..], b[i + 1 ..])) return error.BadPatch;
+        !std.mem.eql(u8, a[i + 1 ..], b[i + 1 ..])) return null;
     // Keep Git's escaped spelling of control bytes in display paths.
-    if (half - i <= i + 2) return error.BadPatch;
+    if (half - i <= i + 2) return null;
     return a[i + 2 .. half - i];
 }
 
-pub fn files(arena: std.mem.Allocator, patch: []const u8, limit: usize) Error![]const FileInput {
-    if (patch.len > wire.MESSAGE_BYTES_MAX) return error.BadPatch;
+/// The path in a `rename to`, `copy from` or `+++ b/` value, after `prefix`. Git quotes a name
+/// with special bytes (keep its escaped spelling, drop the quotes) and ends a `---` or `+++`
+/// name that has a space with a tab.
+fn line_path(value: []const u8, prefix: []const u8) ?[]const u8 {
+    var name = std.mem.trimEnd(u8, value, "\t");
+    if (name.len >= 2 and name[0] == '"' and name[name.len - 1] == '"') {
+        name = name[1 .. name.len - 1];
+    }
+    if (!std.mem.startsWith(u8, name, prefix) or name.len == prefix.len) return null;
+    return name[prefix.len..];
+}
+
+/// The longest start of `patch` within `bytes_max` that ends before a file header, or else
+/// at the end of a line.
+fn cut_patch(patch: []const u8, bytes_max: usize) []const u8 {
+    std.debug.assert(patch.len > bytes_max);
+    const head = patch[0 .. bytes_max + 1];
+    if (std.mem.findLast(u8, head, "\ndiff --git ")) |at| return patch[0 .. at + 1];
+    if (std.mem.findLast(u8, head[0..bytes_max], "\n")) |at| return patch[0 .. at + 1];
+    return patch[0..0];
+}
+
+/// Apply one header line (before the first hunk) of a Git file section to `file`.
+fn header_line(file: *FileInput, line: []const u8) void {
+    if (std.mem.startsWith(u8, line, "rename from ")) {
+        file.status = .renamed;
+        file.old_path = line_path(line["rename from ".len..], "") orelse file.old_path;
+    } else if (std.mem.startsWith(u8, line, "rename to ")) {
+        file.status = .renamed;
+        file.path = line_path(line["rename to ".len..], "") orelse file.path;
+    } else if (std.mem.startsWith(u8, line, "copy from ")) {
+        file.status = .added;
+        file.old_path = line_path(line["copy from ".len..], "") orelse file.old_path;
+    } else if (std.mem.startsWith(u8, line, "copy to ")) {
+        file.status = .added;
+        file.path = line_path(line["copy to ".len..], "") orelse file.path;
+    } else if (std.mem.startsWith(u8, line, "new file mode ")) {
+        file.status = .added;
+    } else if (std.mem.startsWith(u8, line, "deleted file mode ")) {
+        file.status = .deleted;
+    } else if (std.mem.startsWith(u8, line, "+++ ") and file.path.len == 0) {
+        file.path = line_path(line["+++ ".len..], "b/") orelse "";
+    }
+}
+
+/// Add `file` (when there is one) with its section `text`; false: it has no path, so it is
+/// left out.
+fn keep(
+    arena: std.mem.Allocator,
+    result: *std.ArrayList(FileInput),
+    file: ?FileInput,
+    text: []const u8,
+    limit: usize,
+) Error!bool {
+    var done = file orelse return true;
+    done.patch = text;
+    if (done.path.len == 0) return false;
+    if (result.items.len == limit) return error.TooManyFiles;
+    try result.append(arena, done);
+    return true;
+}
+
+/// The file sections of a Git patch. A section whose file has no path is left out, and a
+/// patch over wire.MESSAGE_BYTES_MAX keeps the whole files that fit: both mark `truncated`.
+pub fn files(arena: std.mem.Allocator, whole: []const u8, limit: usize) Error!DiffFiles {
+    const over = whole.len > wire.MESSAGE_BYTES_MAX;
+    const patch = if (over) cut_patch(whole, wire.MESSAGE_BYTES_MAX) else whole;
+    var truncated = over;
     var result: std.ArrayList(FileInput) = .empty;
+    var current: ?FileInput = null;
     var offset: usize = 0;
     var start: usize = 0;
     var hunk = false;
@@ -56,29 +125,29 @@ pub fn files(arena: std.mem.Allocator, patch: []const u8, limit: usize) Error![]
         const line = patch[offset..end];
         const prefix = "diff --git ";
         if (std.mem.startsWith(u8, line, prefix)) {
-            if (result.items.len == limit) return error.TooManyFiles;
-            if (result.items.len != 0) {
-                result.items[result.items.len - 1].patch = patch[start..offset];
-            }
+            if (!try keep(arena, &result, current, patch[start..offset], limit)) truncated = true;
             start = offset;
             hunk = false;
-            try result.append(arena, .{ .path = try path_of(line[prefix.len..]) });
-        } else if (result.items.len == 0) {
-            return error.BadPatch;
-        } else if (std.mem.startsWith(u8, line, "@@ ")) {
-            hunk = true;
-        } else if (hunk and line.len > 0) {
-            const file = &result.items[result.items.len - 1];
-            switch (line[0]) {
-                '+' => file.add += 1,
-                '-' => file.del += 1,
-                else => {},
+            current = .{ .path = same_path(line[prefix.len..]) orelse "" };
+        } else if (current) |*file| {
+            if (std.mem.startsWith(u8, line, "@@ ")) {
+                hunk = true;
+            } else if (!hunk) {
+                header_line(file, line);
+            } else if (line.len > 0) {
+                switch (line[0]) {
+                    '+' => file.add += 1,
+                    '-' => file.del += 1,
+                    else => {},
+                }
             }
+        } else {
+            return error.BadPatch;
         }
         offset = end + 1;
     }
-    if (result.items.len > 0) result.items[result.items.len - 1].patch = patch[start..];
-    return result.items;
+    if (!try keep(arena, &result, current, patch[start..], limit)) truncated = true;
+    return .{ .files = result.items, .truncated = truncated };
 }
 
 /// Parse `result.diff` and enrich each file with S8 `result.files` metadata (`status`,
@@ -89,11 +158,12 @@ pub fn files_from_result(
     result: wire.VcsDiffResult,
     limit: usize,
 ) Error!DiffFiles {
-    const parsed = try files(arena, result.diff, limit);
-    if (result.files.len == 0) return .{ .files = parsed, .truncated = false };
+    const parsed_all = try files(arena, result.diff, limit);
+    const parsed = parsed_all.files;
+    if (result.files.len == 0) return parsed_all;
     var out: std.ArrayList(FileInput) = .empty;
     try out.ensureTotalCapacity(arena, @min(@max(parsed.len, result.files.len), limit));
-    var truncated = false;
+    var truncated = parsed_all.truncated;
     for (result.files) |meta| {
         if (out.items.len >= limit) {
             truncated = true;
@@ -524,7 +594,7 @@ test "vcs/diff: split file sections including metadata and count only hunk lines
     const one = "diff --git a/one b/two b/one b/two\n" ++
         "--- a/one b/two\n+++ b/one b/two\n@@ -1 +1 @@\n---old\n+++new\n";
     const two = "diff --git a/x b/x\ndeleted file mode 100644\n";
-    const found = try files(state.allocator(), one ++ two, 2);
+    const found = (try files(state.allocator(), one ++ two, 2)).files;
     try std.testing.expectEqual(2, found.len);
     try std.testing.expectEqualStrings("one b/two", found[0].path);
     try std.testing.expectEqualStrings(one, found[0].patch);
@@ -532,7 +602,7 @@ test "vcs/diff: split file sections including metadata and count only hunk lines
     try std.testing.expectEqual(1, found[0].add);
     try std.testing.expectEqual(1, found[0].del);
     try std.testing.expectError(error.TooManyFiles, files(state.allocator(), one ++ two, 1));
-    try std.testing.expectError(error.BadPatch, files(state.allocator(), "diff --git ?", 1));
+    try std.testing.expectError(error.BadPatch, files(state.allocator(), "text\n" ++ two, 1));
 }
 
 // no reference test: git grep -n recorded_files a0301b53d -- 'src/*_test.odin'
@@ -667,4 +737,136 @@ test "diff: files_from_result preserves validated wire highlight spans" {
     try testing.expectEqual(pkg_pos, out.files[0].spans[0].start);
     try testing.expectEqual(@as(u32, "package".len), out.files[0].spans[0].len);
     try testing.expectEqual(wire.HighlightRole.keyword, out.files[0].spans[0].role);
+}
+
+// no reference test: rename, copy and size cases of the Git diff parser are Zig client behavior
+fn git_files(arena: std.mem.Allocator, patch: []const u8) Error!DiffFiles {
+    return files_from_result(arena, .{ .diff = patch }, 8);
+}
+
+test "diff: git rename with edits takes the new path and the old path" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const patch = "diff --git a/src/old.zig b/src/new.zig\n" ++
+        "similarity index 80%\nrename from src/old.zig\nrename to src/new.zig\n" ++
+        "index 1111111..2222222 100644\n--- a/src/old.zig\n+++ b/src/new.zig\n" ++
+        "@@ -1,2 +1,2 @@\n const a = 1;\n-const b = 2;\n+const b = 3;\n";
+    const found = try git_files(state.allocator(), patch);
+    try std.testing.expectEqual(1, found.files.len);
+    try std.testing.expect(!found.truncated);
+    try std.testing.expectEqualStrings("src/new.zig", found.files[0].path);
+    try std.testing.expectEqualStrings("src/old.zig", found.files[0].old_path);
+    try std.testing.expectEqual(wire.VcsFileStatus.renamed, found.files[0].status);
+    try std.testing.expectEqual(1, found.files[0].add);
+    try std.testing.expectEqual(1, found.files[0].del);
+    try std.testing.expectEqualStrings(patch, found.files[0].patch);
+}
+
+test "diff: git pure rename with no hunks is listed" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const patch = "diff --git a/a.txt b/b.txt\n" ++
+        "similarity index 100%\nrename from a.txt\nrename to b.txt\n";
+    const found = try git_files(state.allocator(), patch);
+    try std.testing.expectEqual(1, found.files.len);
+    try std.testing.expectEqualStrings("b.txt", found.files[0].path);
+    try std.testing.expectEqualStrings("a.txt", found.files[0].old_path);
+    try std.testing.expectEqual(wire.VcsFileStatus.renamed, found.files[0].status);
+    try std.testing.expectEqual(0, found.files[0].add);
+    try std.testing.expectEqual(0, found.files[0].del);
+}
+
+test "diff: git copy takes the new path and keeps the source as the old path" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const patch = "diff --git a/a.zig b/c.zig\n" ++
+        "similarity index 90%\ncopy from a.zig\ncopy to c.zig\n" ++
+        "index 1111111..2222222 100644\n--- a/a.zig\n+++ b/c.zig\n@@ -1 +1 @@\n-x\n+y\n";
+    const found = try git_files(state.allocator(), patch);
+    try std.testing.expectEqual(1, found.files.len);
+    try std.testing.expectEqualStrings("c.zig", found.files[0].path);
+    try std.testing.expectEqualStrings("a.zig", found.files[0].old_path);
+    try std.testing.expectEqual(wire.VcsFileStatus.added, found.files[0].status);
+    try std.testing.expectEqual(1, found.files[0].add);
+    try std.testing.expectEqual(1, found.files[0].del);
+}
+
+test "diff: git rename whose names contain spaces" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const patch = "diff --git a/my dir/old name.zig b/my dir/new b/name.zig\n" ++
+        "similarity index 90%\nrename from my dir/old name.zig\n" ++
+        "rename to my dir/new b/name.zig\nindex 1111111..2222222 100644\n" ++
+        "--- a/my dir/old name.zig\t\n+++ b/my dir/new b/name.zig\t\n@@ -1 +1 @@\n-x\n+y\n";
+    const found = try git_files(state.allocator(), patch);
+    try std.testing.expectEqual(1, found.files.len);
+    try std.testing.expectEqualStrings("my dir/new b/name.zig", found.files[0].path);
+    try std.testing.expectEqualStrings("my dir/old name.zig", found.files[0].old_path);
+    try std.testing.expectEqual(wire.VcsFileStatus.renamed, found.files[0].status);
+}
+
+test "diff: git rename among normal files lists every file with its counts" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const modified = "diff --git a/one.zig b/one.zig\nindex 1..2 100644\n" ++
+        "--- a/one.zig\n+++ b/one.zig\n@@ -1,2 +1,3 @@\n-a\n+b\n+c\n d\n";
+    const renamed = "diff --git a/old.zig b/new.zig\nsimilarity index 75%\n" ++
+        "rename from old.zig\nrename to new.zig\nindex 3..4 100644\n" ++
+        "--- a/old.zig\n+++ b/new.zig\n@@ -1,2 +1 @@\n-x\n-y\n+z\n";
+    const deleted = "diff --git a/gone.zig b/gone.zig\ndeleted file mode 100644\n" ++
+        "index 5..0\n--- a/gone.zig\n+++ /dev/null\n@@ -1 +0,0 @@\n-q\n";
+    const added = "diff --git a/new file.txt b/new file.txt\nnew file mode 100644\n" ++
+        "--- /dev/null\n+++ b/new file.txt\n@@ -0,0 +1 @@\n+w\n";
+    const found = try git_files(state.allocator(), modified ++ renamed ++ deleted ++ added);
+    try std.testing.expectEqual(4, found.files.len);
+    try std.testing.expect(!found.truncated);
+    const paths = [_][]const u8{ "one.zig", "new.zig", "gone.zig", "new file.txt" };
+    const adds = [_]u32{ 2, 1, 0, 1 };
+    const dels = [_]u32{ 1, 2, 1, 0 };
+    const statuses = [_]wire.VcsFileStatus{ .modified, .renamed, .deleted, .added };
+    for (found.files, paths, adds, dels, statuses) |file, path, add, del, status| {
+        try std.testing.expectEqualStrings(path, file.path);
+        try std.testing.expectEqual(add, file.add);
+        try std.testing.expectEqual(del, file.del);
+        try std.testing.expectEqual(status, file.status);
+    }
+    try std.testing.expectEqualStrings(renamed, found.files[1].patch);
+}
+
+test "diff: git bad file header skips that file, keeps the rest and marks truncated" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const good = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+    const found = try git_files(state.allocator(), "diff --git ?\n@@ -1 +1 @@\n+no\n" ++ good);
+    try std.testing.expectEqual(1, found.files.len);
+    try std.testing.expect(found.truncated);
+    try std.testing.expectEqualStrings("x", found.files[0].path);
+    try std.testing.expectEqual(1, found.files[0].add);
+}
+
+test "diff: git over-size patch keeps the whole files that fit and marks truncated" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const first = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n";
+    const second = "diff --git a/big b/big\n--- a/big\n+++ b/big\n@@ -0,0 +1 @@\n";
+    const line = "+0123456789abcdef\n";
+    const count = wire.MESSAGE_BYTES_MAX / line.len + 1;
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, first ++ second);
+    for (0..count) |_| try text.appendSlice(arena, line);
+    try std.testing.expect(text.items.len > wire.MESSAGE_BYTES_MAX);
+    const found = try git_files(arena, text.items);
+    try std.testing.expect(found.truncated);
+    try std.testing.expectEqual(1, found.files.len);
+    try std.testing.expectEqualStrings("a", found.files[0].path);
+    try std.testing.expectEqualStrings(first, found.files[0].patch);
+
+    // One file over the limit keeps its whole lines.
+    const one = try git_files(arena, text.items[first.len..]);
+    try std.testing.expect(one.truncated);
+    try std.testing.expectEqual(1, one.files.len);
+    try std.testing.expectEqualStrings("big", one.files[0].path);
+    try std.testing.expect(one.files[0].patch.len <= wire.MESSAGE_BYTES_MAX);
+    try std.testing.expect(std.mem.endsWith(u8, one.files[0].patch, "\n"));
 }

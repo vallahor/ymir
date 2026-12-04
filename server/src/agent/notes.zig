@@ -72,6 +72,8 @@ pub const Sources = struct {
         take_mail: TakeSteers = none_steers,
         /// The live task anchor, borrowed until the next focus update.
         fold_anchor: *const fn (context: *anyopaque) []const u8 = none_anchor,
+        /// A fold took the old tool results out of the context.
+        folded: *const fn (context: *anyopaque) void = none_folded,
         /// Waits up to `ms` and ends early when mail comes for this agent or one of its
         /// workers ends, or at `stop`.
         sleep_wait: *const fn (
@@ -122,6 +124,8 @@ fn none_steers(_: *anyopaque, _: Allocator) Allocator.Error![]const []const u8 {
 fn none_anchor(_: *anyopaque) []const u8 {
     return "";
 }
+
+fn none_folded(_: *anyopaque) void {}
 
 fn none_sleep(_: *anyopaque, _: u32, _: *const std.atomic.Value(bool)) SleepEnd {
     return .{ .why = .unavailable };

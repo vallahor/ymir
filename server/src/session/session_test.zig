@@ -952,13 +952,14 @@ test "session: a snapshot keeps the newest workers that fit in one message" {
         defer gpa.free(task);
         @memset(task, 'x');
         try db.exec("BEGIN");
+        // Running rows: the snapshot lists live workers only.
         for (0..worker_db.ROWS_MAX + 1) |n| {
             var id_buffer: [16]u8 = undefined;
             const run: Run = .{
                 .id = try std.mem.print(&id_buffer, "yw_{d:0>6}", .{n}),
                 .parent = "sup:s_1",
                 .task = task,
-                .state = .done,
+                .state = .running,
                 .created_ms = @intCast(n + 1),
             };
             try worker_db.run_put(db, gpa, &run, "s_1", null);

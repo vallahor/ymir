@@ -943,6 +943,8 @@ fn app_loop(
     var frames: u32 = 0;
     // The open folder chooser is for Settings > Plugins, not for a project.
     var picking_plugin = false;
+    // A frame over its budget is logged once; the window keeps its last frame.
+    var budget_logged = false;
     var floats: @import("float_windows.zig") = .{
         .display = renderer.display,
         .paint_mode = renderer.paint_mode,
@@ -985,13 +987,28 @@ fn app_loop(
         app.window_origin = .{ .x = @floatFromInt(origin.x), .y = @floatFromInt(origin.y) };
         if (app.take_dock_redraw()) pending = pending orelse .intent;
         const main_drew = renderer.frame_delay(schedule, pending != null) == 0;
-        if (main_drew) {
+        if (main_drew) drew: {
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
             @import("session_path.zig").find(app, renderer.io, .{ .project = folder });
             app.composer.dialog_open = renderer.file_dialog_open or renderer.folder_dialog_open;
             app.wall_ms = std.Io.Timestamp.now(renderer.io, .real).toMilliseconds();
-            const frame = try renderer.draw(ctx, app, loop.report, reason);
+            const frame = renderer.draw(ctx, app, loop.report, reason) catch |err| switch (err) {
+                // A full budget after the build (the commands, a canvas) must not end the
+                // program. The window keeps its last frame; the next event draws again.
+                error.ElementsFull, error.CommandsFull, error.TextFull => {
+                    if (!budget_logged) std.log.warn("the frame is over its budget: {t}", .{err});
+                    budget_logged = true;
+                    schedule = .{};
+                    pending = if (frames_max != null) .forced else null;
+                    frames += 1;
+                    if (frames_max) |limit| {
+                        if (frames >= limit) return .closed;
+                    }
+                    break :drew;
+                },
+                else => |other| return other,
+            };
             const image_opened = @import("composer_image.zig").open(app, renderer);
             if (app.take_folder_picker()) {
                 picking_plugin = false;

@@ -111,6 +111,8 @@ pub const Intent = union(enum) {
     more_sessions,
     /// Read the selected worker's identity without switching the root subscription.
     worker_read,
+    /// Ask for the events of the worker on screen after its last one (`WorkerLoad.polled`).
+    worker_poll,
     /// Make a session in the project, then open it.
     create,
     /// Start chat on the start view: make a session with the model and thinking level picked
@@ -258,7 +260,17 @@ pub const SessionEntry = struct {
 pub const WorkerLoad = struct {
     id: ?worker_tabs.RunId = null,
     state: worker_tabs.Load = .loading,
+    /// Read from its run folder: no runner on the host sends its events, so the tab asks for
+    /// the events after its last one (`follow_worker_run`).
+    polled: bool = false,
+    /// When the next ask is due, in frame ms; 0: not set yet.
+    poll_ms: u64 = 0,
+    /// The ask after the worker's end went out: its last events are in.
+    end_read: bool = false,
 };
+
+/// How often a worker tab asks for the new events of a run read from its run folder.
+pub const WORKER_POLL_MS: u64 = 1000;
 
 pub const RowStatus = enum(u8) { idle, running, waiting, failed };
 pub const CloseOutcome = enum(u8) { closed, switched, kept_empty, blocked, not_open };
@@ -832,6 +844,12 @@ pub const App = struct {
         return app.side.background.range(app.session_id(owner));
     }
 
+    /// The workers of `owner` with no row each: past the slots, or waiting on a person.
+    pub fn worker_counts(app: *const App, owner: u32) worker_tabs.Counts {
+        if (app.is_current(owner)) return app.workers.counts;
+        return app.side.background.counts_of(app.session_id(owner));
+    }
+
     fn worker_id(app: *const App, current_owner: bool, index: u32) []const u8 {
         if (current_owner) return app.workers.session_id(index);
         return app.side.background.ids[index].get();
@@ -902,7 +920,8 @@ pub const App = struct {
     pub fn update_worker(app: *App, row: wire.WorkerUpdatedData) worker_tabs.Error!void {
         try app.workers.update(row);
         app.side.forest_cache.invalidate();
-        const worker = app.workers.find(row.session).?;
+        // A worker past the slots only changes the counts.
+        const worker = app.workers.find(row.session) orelse return;
         const dismissed = &app.views.items[0].dismissed;
         dismissed.update(&app.workers, worker);
     }
@@ -2488,6 +2507,7 @@ pub const App = struct {
             .open,
             .create,
             .worker_read,
+            .worker_poll,
             .list_paths,
             .read_path,
             .read_plan,
@@ -2936,6 +2956,7 @@ pub const App = struct {
         app.take_launcher_request(ctx);
         app.files.dismiss_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
+        app.follow_worker_run(ctx);
         const worker_view = app.active_worker_tab() != null;
         {
             var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
@@ -3221,7 +3242,7 @@ pub const App = struct {
         else if (app.skills_shown() and
             app.status.more.card == .none and !app.status.more.requested)
             .skills
-        else if (app.composer.field_menu.open)
+        else if (app.composer.field_menu.edit.open)
             .none
         else if (app.menu_shown())
             .menu
@@ -3680,6 +3701,7 @@ pub const App = struct {
                     .images = &app.images,
                     .images_folded = app.client_settings.images_folded,
                     .worker_view = true,
+                    .live = worker_live(app.workers.states[app.workers.index_at(tab)]),
                 },
             );
         }
@@ -3702,6 +3724,33 @@ pub const App = struct {
         if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
         if (app.workers.active != active) return;
         try app.draw_worker_plan_popup(ctx, tab);
+    }
+
+    /// A worker run read from its run folder has no runner on the host, so no event of it comes
+    /// on its own: while the tab shows it and it runs, the frame asks for the events after the
+    /// last one every `WORKER_POLL_MS`, and once more after its end for its last events.
+    fn follow_worker_run(app: *App, ctx: *Context) void {
+        const tab = app.active_worker_tab() orelse return;
+        if (!app.worker_shown(tab)) return;
+        const load = &app.worker_load;
+        if (load.state != .ready or !load.polled or load.end_read) return;
+        if (load.poll_ms == 0) load.poll_ms = ctx.now_ms +| WORKER_POLL_MS;
+        if (ctx.now_ms < load.poll_ms) return ctx.wake_at(load.poll_ms, @src());
+        // Another request goes first; the ask comes on a later frame.
+        if (app.intent != .none) return ctx.wake_at(ctx.now_ms +| 100, @src());
+        app.intent = .worker_poll;
+        load.poll_ms = ctx.now_ms +| WORKER_POLL_MS;
+        load.end_read = !worker_live(app.workers.states[app.workers.index_at(tab)]);
+        if (!load.end_read) ctx.wake_at(load.poll_ms, @src());
+    }
+
+    /// The worker has not ended: its run goes on. A failed row ends it as far as the tab
+    /// knows (`State.known_end` cannot say whether the scheduler recorded its end).
+    fn worker_live(state: worker_tabs.State) bool {
+        return switch (state) {
+            .queued, .running, .sleeping => true,
+            .done, .failed, .cancelled, .died => false,
+        };
     }
 
     fn draw_worker_plan_popup(app: *App, ctx: *Context, tab: u32) Error!void {
@@ -3903,7 +3952,7 @@ pub const App = struct {
         const pane_action: diff_view.Action = if (app.composer.image_preview.shown) image: {
             try app.composer.image_preview.draw(app.gpa, &app.images, ctx, width);
             break :image .none;
-        } else if (app.terminals.selected != null and app.dock.find_opt(.terminal) == null)
+        } else if (app.terminals.selected != null)
             try app.draw_terminal(ctx)
         else switch (app.diff.surface) {
             .diff => if (app.diff.file_shown and app.files.open_path() != null)
@@ -4126,7 +4175,7 @@ pub const App = struct {
                 try app.draw_center(ctx, center);
             },
             .views => try app.draw_views_card(ctx, rect.width),
-            .files, .file, .terminal, .plan, .worker, .settings => try app.draw_dock_panel(
+            .files, .file, .plan, .worker, .settings => try app.draw_dock_panel(
                 ctx,
                 item,
                 rect,
@@ -4159,8 +4208,8 @@ pub const App = struct {
         app.dock_redraw = true;
     }
 
-    /// Draws an optional dockable panel (`files`, `file`, `terminal`, `nets`, `plan`, `worker`,
-    /// `settings`) with its own draggable tab bar when alone in its leaf.
+    /// Draws an optional dockable panel (`files`, `file`, `plan`, `worker`, `settings`) with its
+    /// own draggable tab bar when alone in its leaf.
     fn draw_dock_panel(
         app: *App,
         ctx: *Context,
@@ -4191,16 +4240,6 @@ pub const App = struct {
                     app.ask(.list_paths);
                 }
             },
-            .terminal => {
-                if (app.terminals.selected != null) {
-                    try app.draw_terminal_body(ctx);
-                } else {
-                    _ = try ymui.label(ctx, @src(), "No active terminal", .{
-                        .role = .small,
-                        .color = .muted,
-                    });
-                }
-            },
             .plan => try app.draw_plan_body(ctx, rect.width),
             .worker => {
                 if (app.active_worker_tab() orelse
@@ -4224,24 +4263,6 @@ pub const App = struct {
             },
             .sidebar, .chat, .views => unreachable,
         }
-    }
-
-    const TERMINAL_TITLE_BYTES_MAX = 24;
-
-    /// A terminal panel is named by its terminal, as a terminal tab is ("Terminal 2",
-    /// reference: src/gui/app_surfaces.odin:151 and src/gui/app_term.odin:147); another panel
-    /// by its kind.
-    fn dock_label(
-        app: *const App,
-        item: dock_file.Item,
-        buffer: *[TERMINAL_TITLE_BYTES_MAX]u8,
-    ) []const u8 {
-        if (item == .terminal) {
-            if (app.terminals.selected) |id| {
-                return std.mem.print(buffer, "Terminal {d}", .{@backingInt(id)}) catch unreachable;
-            }
-        }
-        return item.label();
     }
 
     /// The tabs of a stack of more than one panel: a click shows one, a drag moves it.
@@ -4268,7 +4289,6 @@ pub const App = struct {
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
             app.dock_handles.set(item, id);
             var label_buffer: [64]u8 = undefined;
-            var title_buffer: [TERMINAL_TITLE_BYTES_MAX]u8 = undefined;
             const tab = try ymui.components.Tab.begin(ctx, .{
                 .id = id,
                 .tag = switch (item) {
@@ -4277,7 +4297,7 @@ pub const App = struct {
                 .label = sidebar.fit_text(
                     ctx,
                     .small,
-                    app.dock_label(item, &title_buffer),
+                    item.label(),
                     room,
                     &label_buffer,
                 ),
@@ -4306,13 +4326,6 @@ pub const App = struct {
                 .close => {
                     switch (item) {
                         .views => app.toggle_side(.right),
-                        // The terminal tab names one terminal: its × closes that terminal
-                        // (reference: src/gui/app_panel.odin:99, surf_close), and the panel
-                        // with the last one.
-                        .terminal => if (app.terminals.selected) |terminal| {
-                            app.terminals.close(app.gpa, terminal);
-                            if (app.terminals.selected == null) app.dock_close(item);
-                        } else app.dock_close(item),
                         else => app.dock_close(item),
                     }
                     ctx.refresh(@src());
@@ -4335,7 +4348,6 @@ pub const App = struct {
             .views => .file_diff,
             .files => .folder,
             .file => .file,
-            .terminal => .terminal,
             .plan => .list_todo,
             .worker => .bot,
             .settings => .settings,
@@ -4759,10 +4771,9 @@ pub const App = struct {
         try ctx.set_title(switch (window.panel) {
             .sidebar => "ymir: Explorer",
             .chat => "ymir: Chat",
-            .views => "ymir: Views",
+            .views => "ymir: Diff",
             .files => "ymir: Files",
             .file => "ymir: File",
-            .terminal => "ymir: Terminal",
             .plan => "ymir: Plan",
             .worker => "ymir: Worker",
             .settings => "ymir: Settings",
@@ -6116,7 +6127,10 @@ pub const App = struct {
         };
         app.composer.image_preview.shown = false;
         app.images.panel_on = false;
-        if (app.dock.find_opt(.terminal) == null and !app.panels.shown(.right)) {
+        if (app.dock.find_opt(.views)) |place| {
+            app.dock.show(.views);
+            app.ensure_dock_leaf_shown(place.leaf);
+        } else if (!app.panels.shown(.right)) {
             app.toggle_side(.right);
         }
         app.focus_terminal(ctx);
@@ -6172,11 +6186,7 @@ pub const App = struct {
                 app.ask(.read_plan);
                 app.focus = .diff_view;
             },
-            .terminal => {
-                app.dock_open(.terminal, target);
-                if (app.dock.find_opt(.terminal)) |place| app.ensure_dock_leaf_shown(place.leaf);
-                app.show_terminal(ctx, .new);
-            },
+            .terminal => app.show_terminal(ctx, .new),
         }
         ctx.refresh(@src());
     }
@@ -6231,7 +6241,7 @@ pub const App = struct {
     fn draw_terminal_body(app: *App, ctx: *Context) Error!void {
         try frame_layout.body_begin(ctx, @src());
         defer ymui.column_end(ctx);
-        try app.terminals.draw(ctx, app.focus == .diff_view and !app.modal_shown);
+        try app.terminals.draw(ctx, app.gpa, app.focus == .diff_view and !app.modal_shown);
     }
 
     fn draw_plan(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {

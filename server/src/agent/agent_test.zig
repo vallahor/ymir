@@ -8256,6 +8256,17 @@ test "agent core: a fold reads the latest live focus anchor" {
     };
     defer sources.deinit();
     try sources.focus.?.state.set_anchor("Original task.");
+    // A read before the fold: the fold takes its text out, so Focus forgets it.
+    var note_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer note_arena.deinit();
+    var drifts: std.ArrayList(@import("focus.zig").Drift) = .empty;
+    _ = try sources.focus.?.state.note(note_arena.allocator(), "/p", &.{.{
+        .name = "read",
+        .args_json = "{\"path\":\"a.zig\",\"offset\":1}",
+        .text = "",
+        .is_error = false,
+    }}, &.{}, 0, &drifts);
+    try testing.expectEqual(1, sources.focus.?.state.reads.count());
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "summary" } },
@@ -8277,6 +8288,7 @@ test "agent core: a fold reads the latest live focus anchor" {
     try h.native.agent().prompt(.{ .text = "Ordinary follow-up." });
     try pull(&h.native, &out, null);
     try testing.expectEqual(1, h.native.folds);
+    try testing.expectEqual(0, sources.focus.?.state.reads.count());
     try h.finish();
     try testing.expect(std.mem.find(
         u8,

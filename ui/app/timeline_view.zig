@@ -308,6 +308,8 @@ pub const Layout = struct {
     /// The answers of `x-ymir/fs/exists`: a path span is a file chip only when its file
     /// exists. Null: every path span is a file chip.
     paths: ?*const PathCache = null,
+    /// `DrawOptions.live`.
+    live: bool = false,
 };
 
 /// The cached lines of a row: `count` lines from `start` of `View.cached`, and what they come
@@ -1470,9 +1472,14 @@ pub const View = struct {
         if (changes == null and view.rows.items.len > 0) view.check_from = 0;
         const old_count: u32 = @intCast(view.rows.items.len);
         // A new row or the end of the run can end the turn of the last row: its card shows.
-        const busy = timeline.busy();
+        // The end of the run can end a turn whose rows a row with no turn follows.
+        const running = turn_card.running_turn(timeline, layout.live);
+        const busy = running.len > 0 or timeline.busy();
         const busy_changed = busy != view.built_busy;
-        if (old_count > 0 and (count > old_count or busy_changed)) {
+        if (old_count > 0 and busy_changed) {
+            view.check_from = @min(view.check_from, turn_card.last_turn_start(timeline, old_count));
+        }
+        if (old_count > 0 and count > old_count) {
             view.check_from = @min(view.check_from, old_count - 1);
         }
         view.built_busy = busy;
@@ -1492,15 +1499,17 @@ pub const View = struct {
         if (changes) |found| {
             var rows = found;
             while (rows.next()) |row| {
-                if (row < old_count) try view.lay_out(gpa, timeline, row, layout);
+                if (row < old_count) try view.lay_out(gpa, timeline, row, layout, running);
             }
         }
         // The rows new since the last build; then the rows to check. A row the check lays out
         // again can move `check_from` only past itself.
-        for (old_count..count) |row| try view.lay_out(gpa, timeline, @intCast(row), layout);
+        for (old_count..count) |row| {
+            try view.lay_out(gpa, timeline, @intCast(row), layout, running);
+        }
         if (view.check_from < old_count) {
             for (view.check_from..old_count) |row| {
-                try view.lay_out(gpa, timeline, @intCast(row), layout);
+                try view.lay_out(gpa, timeline, @intCast(row), layout, running);
             }
         }
         view.check_from = CHECK_NONE;
@@ -1555,6 +1564,7 @@ pub const View = struct {
         timeline: *const Timeline,
         index: u32,
         layout: Layout,
+        running: []const u8,
     ) Allocator.Error!void {
         view.stats.rows_checked += 1;
         const row = timeline.row(index);
@@ -1576,7 +1586,7 @@ pub const View = struct {
                 0,
             .details_open = row.kind == .notice and view.notice_details_open.isSet(index),
             .notice_open = if (row.automatic) view.notice_open.get(index) orelse 0 else 0,
-            .card = turn_card.ends_turn(timeline, index),
+            .card = turn_card.ends_turn(timeline, index, running),
             .script = view.script_key(timeline, row),
             .output = view.output_flags(index, layout.wrap_lines),
             .empty_response = index < view.folds.items.len and
@@ -1978,7 +1988,7 @@ pub const View = struct {
             const wraps = view.fence_wraps(.{
                 .row = head.row,
                 .start = head.block_start,
-            }, layout.wrap_lines);
+            }, layout.wrap_lines or head.input);
             var widest: f32 = 0;
             var j = i;
             while (j < lines.len) : (j += 1) {
@@ -2693,6 +2703,39 @@ pub const View = struct {
         }
     }
 
+    /// The pieces of wrapped input line `content` at `width`. The text after the indent wraps
+    /// at the width less the hang (`input_hang`): the first piece keeps the indent, each
+    /// continuation piece draws at the hang, and no piece passes `width`.
+    fn add_input_pieces(
+        view: *View,
+        gpa: Allocator,
+        measure: MeasureText,
+        base: Line,
+        content: []const u8,
+        width: f32,
+    ) Allocator.Error!void {
+        var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        const cell_w = measure.function(measure.renderer, .mono, " ").width;
+        const hang = input_hang(content, cell_w, width);
+        if (hang == 0) {
+            const runs = plain_runs(content, .mono, &runs_buffer);
+            return view.add_pieces(gpa, measure, base, content, runs, width);
+        }
+        const lead: u32 = @intCast(input_indent(content));
+        const tail = content[lead..];
+        const runs = plain_runs(tail, .mono, &runs_buffer);
+        view.pieces.clearRetainingCapacity();
+        try text_wrap.wrap(gpa, measure, tail, runs, width - hang, &view.pieces);
+        try view.cached.ensureUnusedCapacity(gpa, view.pieces.items.len);
+        for (view.pieces.items, 0..) |piece, index| {
+            var line = base;
+            line.piece_start = if (index == 0) 0 else lead + piece.start;
+            line.piece_end = lead + piece.end;
+            line.continued = index > 0;
+            view.cached.appendAssumeCapacity(line);
+        }
+    }
+
     /// The body's lines; false at `LINES_MAX`.
     fn add_lines(view: *View, gpa: Allocator, row: RowView, kind: LineKind, with_markdown: bool) Allocator.Error!bool {
         var lines: markdown.Lines = .init(row.body, with_markdown);
@@ -2804,9 +2847,10 @@ pub const View = struct {
         };
         if (!try view.add(gpa, header)) return false;
         const fence: BlockKey = .{ .row = row.index, .start = 0 };
-        const wrapped = layout.pixel_scale > 0 and view.fence_wraps(fence, layout.wrap_lines);
+        // A script line wraps unless its fence's Wrap is off: an edit's text must not hide
+        // past the card's edge.
+        const wrapped = layout.pixel_scale > 0 and view.fence_wraps(fence, true);
         const inner = layout.width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
-        var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
         var lines: markdown.Lines = .init(input, false);
         while (lines.next()) |line| {
             if (view.cached.items.len - view.row_start >= LINES_MAX) return false;
@@ -2821,8 +2865,7 @@ pub const View = struct {
                 .len = line.len,
             };
             if (wrapped) {
-                const runs = plain_runs(content, .mono, &runs_buffer);
-                try view.add_pieces(gpa, layout.measure, base, content, runs, inner);
+                try view.add_input_pieces(gpa, layout.measure, base, content, inner);
                 continue;
             }
             base.piece_end = line.len;
@@ -3329,6 +3372,26 @@ pub fn copy_text(row: RowView) []const u8 {
     return markdown.clip_utf8(text, COPY_BYTES_MAX);
 }
 
+/// The columns a continuation piece of a wrapped input line starts right of the line's indent:
+/// the hanging indent that marks it as a continuation.
+const INPUT_HANG_COLUMNS: u32 = 2;
+
+/// The x from the text's left edge where the continuation pieces of wrapped input line
+/// `content` start: its indent and INPUT_HANG_COLUMNS. Zero, no hang: the line has only its
+/// indent, or the hang leaves less than half of `width` to the text.
+fn input_hang(content: []const u8, cell_w: f32, width: f32) f32 {
+    const lead = input_indent(content);
+    if (lead == content.len) return 0;
+    const columns = markdown.tab_fwd(content, lead) + INPUT_HANG_COLUMNS;
+    const hang = @as(f32, @floatFromInt(columns)) * cell_w;
+    return if (hang * 2 > width) 0 else hang;
+}
+
+/// The bytes of the indent of `content`: its leading spaces and tabs.
+fn input_indent(content: []const u8) usize {
+    return std.mem.findNone(u8, content, " \t") orelse content.len;
+}
+
 /// The piece of `content` that a wrapped line shows.
 fn piece_of(content: []const u8, line: Line) []const u8 {
     return content[line.piece_start..line.piece_end];
@@ -3400,6 +3463,9 @@ pub const DrawOptions = struct {
     images_folded: bool = false,
     /// The view is a worker's: its images keep their own shown state.
     worker_view: bool = false,
+    /// The session runs. A worker run read from its run folder has no runner, so its
+    /// timeline names no running turn: its last turn runs while this is set.
+    live: bool = false,
 };
 
 /// What `user_images` needs of the draw options.
@@ -3799,6 +3865,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .root = options.root,
         .paths = options.paths,
         .wrap_lines = options.wrap_lines,
+        .live = options.live,
         .body_line = if (cells) ctx.metrics.line else view.pixel_chat.body_line,
         .bubble_inner = if (cells) 0 else bubble_edge(ctx, true),
         .user_mark = if (cells)
@@ -4779,7 +4846,7 @@ fn draw_fence(
     const pad_x = rich.FENCE_PAD_X * scale;
     const view_w = @max(width - 2 * pad_x, 0);
     const cell_w = ctx.text_advance(.mono, " ");
-    const wrapped = view.fence_wraps(key, wrap_lines);
+    const wrapped = view.fence_wraps(key, wrap_lines or initial.input);
     const card = try ctx.make_id(@src(), .{ .number = first });
     const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card)
         .tag("markdown_fence").flex_col().bg(ctx.options.theme.title_fill).rounded(.card)
@@ -4950,6 +5017,15 @@ fn draw_fence(
                     code_of(view, line, row),
                 );
             } else {
+                const hang = if (line.input and line.continued)
+                    input_hang(view_part_of(view, line, row), cell_w, view_w)
+                else
+                    0;
+                if (hang > 0) {
+                    var tree = elements.open(ctx);
+                    defer tree.close();
+                    try tree.lower(ctx, div().w(.{ .fixed = hang }));
+                }
                 if (piece.len > 0) {
                     view.selection.add_run(.{
                         .box = lane,
@@ -4961,7 +5037,7 @@ fn draw_fence(
                         },
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
                         .role = .mono,
-                        .left_inset = pad_x,
+                        .left_inset = pad_x + hang,
                     });
                 }
                 try draw_fence_code(
@@ -6045,8 +6121,12 @@ fn message_footer(
 ) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
-    var footer = try tree.begin(ctx, div().h(.{ .fixed = height }).gap(.md).items_center()
-        .at(@src()));
+    const footer_id = try ctx.make_id(@src(), .none);
+    // The selection input runs before the timeline draws, and its hit pad around the text
+    // above reaches into this row: the row's buttons take their presses first.
+    view.selection.add_skip(footer_id);
+    var footer = try tree.begin(ctx, div().with_id(footer_id).h(.{ .fixed = height }).gap(.md)
+        .items_center());
     defer footer.end(ctx);
     const retry_row: ?u32 = if (row.kind == .agent_message)
         if (timeline) |tl| failed_turn_prompt_row(tl, row) else null

@@ -1,5 +1,5 @@
 //! The worker tab rules: a tab opens only when the user selects its worker, leaving an
-//! unpinned tab closes it, and only a supervisor or an oracle shows a role icon.
+//! unpinned tab closes it, and each role shows its own icon.
 const std = @import("std");
 const ymui = @import("ymui");
 const client = @import("ymir_client");
@@ -368,9 +368,9 @@ test "worker tab rules: leaving an unpinned tab closes it, a pinned tab stays" {
     try T.expectEqualStrings("w_b", app.worker_tab_id(app.active_worker_tab().?));
 }
 
-// reference: src/gui/app_worker_metadata.odin:10-19 (Supervisor -> Diamond) and
-// src/gui/app_tabs.odin:377-383; the user removed the plain worker's square on 2026-12-02.
-test "worker tab rules: a plain worker has no role icon, a supervisor has the diamond" {
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: supervisor
+// workflow, worker diamond, reviewer eye, oracle glasses.
+test "worker tab rules: each role shows its own icon in its tab and its sidebar row" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -386,30 +386,59 @@ test "worker tab rules: a plain worker has no role icon, a supervisor has the di
         arena.allocator(),
         \\[{"session":"w_plain","state":"running","role":"worker"},
         \\ {"session":"w_sup","state":"running","agent":"worker","role":"supervisor"},
-        \\ {"session":"w_oracle","state":"running","role":"oracle"}]
+        \\ {"session":"w_oracle","state":"running","role":"oracle"},
+        \\ {"session":"w_review","state":"running","role":"reviewer"}]
     ,
         .{},
     );
     try T.expect(!app.load_workers(rows));
-    for (0..3) |i| {
+    for (0..4) |i| {
         app.open_worker(@intCast(i));
         app.toggle_worker_tab_pin(@intCast(i));
     }
     _ = try t.settle(ctx, &app);
     var buffer: [64]Icon = undefined;
-    // Tabs: no square anywhere; the supervisor's diamond; the oracle keeps its icon.
+    // Tabs: no square anywhere; each role its icon.
     const plain_tab = try icons_in(ctx, "worker_tab_0", &buffer);
     try T.expect(!has(plain_tab, .square));
-    try T.expect(!has(plain_tab, .diamond));
-    try T.expect(has(try icons_in(ctx, "worker_tab_1", &buffer), .diamond));
-    try T.expect(has(try icons_in(ctx, "worker_tab_2", &buffer), .box));
+    try T.expect(has(plain_tab, .diamond));
+    try T.expect(has(try icons_in(ctx, "worker_tab_1", &buffer), .workflow));
+    try T.expect(has(try icons_in(ctx, "worker_tab_2", &buffer), .glasses));
+    try T.expect(has(try icons_in(ctx, "worker_tab_3", &buffer), .eye));
     try T.expect(!has(try icons_in(ctx, "center_tabs", &buffer), .square));
-    // Sidebar rows: the plain worker shows only the arrow; the others add their role icon.
+    // Sidebar rows: the role icon takes the arrow's place; no arrow is left.
     const plain_row = try icons_in(ctx, "child_0_0", &buffer);
-    try T.expectEqual(1, plain_row.len);
-    try T.expectEqual(.corner_down_right, plain_row[0]);
-    try T.expect(has(try icons_in(ctx, "child_0_1", &buffer), .diamond));
-    try T.expect(has(try icons_in(ctx, "child_0_2", &buffer), .box));
+    try T.expect(has(plain_row, .diamond));
+    try T.expect(!has(plain_row, .corner_down_right));
+    try T.expect(has(try icons_in(ctx, "child_0_1", &buffer), .workflow));
+    try T.expect(has(try icons_in(ctx, "child_0_2", &buffer), .glasses));
+    try T.expect(has(try icons_in(ctx, "child_0_3", &buffer), .eye));
+}
+
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
+test "worker tab rules: the row's activity line has its kind icon and no raw JSON" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+    try update_from_json(
+        &app,
+        "{\"session\":\"w_build\",\"state\":\"running\",\"activity\":\"tool\"," ++
+            "\"running_tool\":{\"call\":\"{\\\"command\\\":\\\"zig build -Dgui\\\"}\"," ++
+            "\"since_ms\":10000}}",
+    );
+    app.open_worker(0);
+    app.wall_ms = 83_000;
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "worker_bar", "73s · zig build -Dgui"));
+    try T.expect(try drawn_prefix_in(ctx, "child_0_0", "73s · zig build"));
+    try T.expect(!try drawn_prefix_in(ctx, "child_0_0", "73s · {"));
+    var buffer: [64]Icon = undefined;
+    try T.expect(has(try icons_in(ctx, "child_0_0", &buffer), .hammer));
 }
 
 // no reference test: the reference has no dock (git grep -n -i dock_open a0301b53d -- src/gui);

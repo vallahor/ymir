@@ -491,25 +491,42 @@ test "oneshot: past --max-cost the run cancels each live worker of its session" 
     var fixture: Fixture = .{};
     defer fixture.stop(testing.io);
     try fixture.start(testing.allocator, testing.io, &.{ "--replay", replay.path() });
-    var ran = try run_in(&fixture, .{ .prompt = "start workers", .format = .json, .mode = .full, .max_cost = 1.0 });
+    const options: oneshot.Options = .{
+        .prompt = "start workers",
+        .format = .@"stream-json",
+        .mode = .full,
+        .max_cost = 1.0,
+    };
+    var ran = try run_in(&fixture, options);
     defer ran.deinit();
     try testing.expectEqual(Exit.capped, ran.exit);
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, ran.out, .{});
-    defer parsed.deinit();
-    const session = parsed.value.object.get("session_id").?.string;
 
-    // The session's workers, as the host has them: each one ended by its cancel.
-    const gpa = testing.allocator;
-    var client: Client = try .init(gpa, testing.io, .{ .name = "oneshot-test", .timeout_ms = TIMEOUT_MS });
-    defer client.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    // The session's workers, as the host sent them: each one ended by its cancel. An ended
+    // worker leaves `workers/list`, so its last `worker.updated` event holds its end state.
+    const Seen = struct { id: []const u8, state: []const u8 };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try client.connect(fixture.host.?.socket_path());
-    _ = try client.handshake(arena);
-    const listed = try client.call(arena, .@"workers/list", .{ .session = session });
-    try testing.expect(listed.workers.len > 0);
-    for (listed.workers) |worker| try testing.expectEqualStrings("cancelled", worker.state);
+    var seen: std.ArrayList(Seen) = .empty;
+    var lines = std.mem.splitScalar(u8, ran.out, '\n');
+    for (0..LINES_MAX) |_| {
+        const line = lines.next() orelse break;
+        if (line.len == 0) continue;
+        const event = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const kind = event.object.get("type") orelse return error.NoType;
+        if (!std.mem.eql(u8, kind.string, "worker.updated")) continue;
+        const data = (event.object.get("data") orelse return error.NoData).object;
+        const id = (data.get("session") orelse return error.NoWorker).string;
+        const state = (data.get("state") orelse return error.NoState).string;
+        for (seen.items) |*worker| {
+            if (std.mem.eql(u8, worker.id, id)) {
+                worker.state = state;
+                break;
+            }
+        } else try seen.append(arena, .{ .id = id, .state = state });
+    } else return error.TooManyLines;
+    try testing.expect(seen.items.len > 0);
+    for (seen.items) |worker| try testing.expectEqualStrings("cancelled", worker.state);
 }
 
 test "oneshot: an approval is answered no; the run goes on and exits 0" {

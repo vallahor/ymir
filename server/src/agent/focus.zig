@@ -27,8 +27,12 @@ tokens: std.ArrayList([]const u8) = .empty,
 dirs: std.ArrayList([]const u8) = .empty,
 /// The /tmp/<name> folders the agent made itself (its scratch, not an outside use).
 own_tmp: std.ArrayList([]const u8) = .empty,
-/// "path offset limit" of each read since that file's last edit.
+/// "path offset limit" of each read since the last progress or fold: the text the model
+/// still has.
 reads: std.StringHashMapUnmanaged(void) = .empty,
+/// The read keys of the last round when one of its scripts failed: a script sent again
+/// repeats them, and they are not rereads.
+retry_reads: std.ArrayList([]const u8) = .empty,
 count: std.EnumArray(Signal, u32) = .initFill(0),
 level: std.EnumArray(Signal, u2) = .initFill(0),
 round: u32 = 0,
@@ -63,7 +67,7 @@ const TOKEN_MIN: usize = 4;
 const ALWAYS = [_][]const u8{"AGENTS.md"};
 /// Words of a task that make outside uses its work.
 const EXTERNAL_ASKS = [_][]const u8{ "/tmp", "http", "clone", "web", "upstream" };
-/// Parts of a shell command that build, test or commit.
+/// Parts of a shell command that build, test, commit or change files.
 const PROGRESS_WORDS = [_][]const u8{
     ".sh",
     "zig build",
@@ -79,6 +83,12 @@ const PROGRESS_WORDS = [_][]const u8{
     "npm test",
     "pytest",
     "git commit",
+    "git merge",
+    "git checkout",
+    "git stash",
+    "git rebase",
+    "git pull",
+    "zig fmt",
 };
 /// Parts of a shell command that fetch from outside.
 const EXTERNAL_WORDS = [_][]const u8{ "curl ", "wget " };
@@ -330,7 +340,29 @@ pub fn deinit(focus: *Focus) void {
     var keys = focus.reads.keyIterator();
     while (keys.next()) |key| focus.gpa.free(key.*);
     focus.reads.deinit(focus.gpa);
+    for (focus.retry_reads.items) |key| focus.gpa.free(key);
+    focus.retry_reads.deinit(focus.gpa);
     focus.* = undefined;
+}
+
+/// A fold took the read text out of the context: the next read of a range brings it back
+/// and is not a reread.
+pub fn folded(focus: *Focus) void {
+    focus.forget_reads();
+}
+
+fn forget_reads(focus: *Focus) void {
+    var keys = focus.reads.keyIterator();
+    while (keys.next()) |key| focus.gpa.free(key.*);
+    focus.reads.clearRetainingCapacity();
+    assert(focus.reads.count() == 0);
+}
+
+fn is_retry(focus: *const Focus, key: []const u8) bool {
+    for (focus.retry_reads.items) |retry| {
+        if (std.mem.eql(u8, retry, key)) return true;
+    }
+    return false;
 }
 
 pub fn set_anchor(focus: *Focus, anchor: []const u8) Allocator.Error!void {
@@ -439,7 +471,10 @@ fn step(
     now_ms: i64,
 ) Allocator.Error![]const Cross {
     var round: Round = .{};
+    var script_failed = false;
     for (calls) |call| {
+        if (call.is_error and std.meta.stringToEnum(CallKind, call.name) == .codemode)
+            script_failed = true;
         try focus.round_call(arena, &round, cwd, call.name, call.args_json);
         for (call.nested) |nested| try focus.round_call(
             arena,
@@ -456,7 +491,7 @@ fn step(
         if (!focus.on_brief(read.path, always)) focus.count.getPtr(.off_brief).* += 1;
         if (read.key.len == 0) continue;
         if (focus.reads.contains(read.key)) {
-            focus.count.getPtr(.reread).* += 1;
+            if (!focus.is_retry(read.key)) focus.count.getPtr(.reread).* += 1;
         } else if (focus.reads.count() < READS_MAX) {
             const key = try focus.gpa.dupe(u8, read.key);
             focus.reads.put(focus.gpa, key, {}) catch |err| {
@@ -465,13 +500,29 @@ fn step(
             };
         }
     }
+    for (focus.retry_reads.items) |key| focus.gpa.free(key);
+    focus.retry_reads.clearRetainingCapacity();
+    if (script_failed and !round.progress) {
+        for (round.reads.items) |read| {
+            if (read.key.len == 0 or focus.retry_reads.items.len >= READS_MAX) continue;
+            const key = try focus.gpa.dupe(u8, read.key);
+            focus.retry_reads.append(focus.gpa, key) catch |err| {
+                focus.gpa.free(key);
+                return err;
+            };
+        }
+    }
     if (!focus.asks_external) focus.count.getPtr(.external).* += round.external;
     if (round.progress) {
+        // The model works on new text now: only rereads between two progress rounds drift.
+        focus.forget_reads();
         focus.progress_seen = true;
         focus.count.set(.idle, 0);
         focus.count.set(.off_brief, 0);
+        focus.count.set(.reread, 0);
         focus.level.set(.idle, 0);
         focus.level.set(.off_brief, 0);
+        focus.level.set(.reread, 0);
         focus.idle_ms = 0;
     } else {
         focus.count.getPtr(.idle).* += 1;
@@ -521,7 +572,6 @@ fn round_call(
         .check, .tests, .headless, .replace_all, .edit_files => round.progress = true,
         .fetch => round.external += 1,
         .edit, .write => try focus.round_edit(
-            arena,
             round,
             cwd,
             (try Args.parse(arena, args_json)).string("path"),
@@ -566,28 +616,16 @@ fn round_read(
     try round.reads.append(arena, .{ .path = rel, .key = key });
 }
 
-/// An edit is progress; its file's reads start again and its folder joins the task.
+/// An edit is progress (its round forgets all reads); its folder joins the task.
 fn round_edit(
     focus: *Focus,
-    arena: Allocator,
     round: *Round,
     cwd: []const u8,
     path: []const u8,
 ) Allocator.Error!void {
     round.progress = true;
     if (path.len == 0) return;
-    const rel = relative(cwd, path);
-    try add_path(focus.gpa, &focus.dirs, dir_of(rel));
-    var drop: std.ArrayList([]const u8) = .empty;
-    var keys = focus.reads.keyIterator();
-    while (keys.next()) |key| {
-        if (std.mem.startsWith(u8, key.*, rel)) try drop.append(arena, key.*);
-    }
-    for (drop.items) |key| {
-        const removed = focus.reads.remove(key);
-        assert(removed);
-        focus.gpa.free(key);
-    }
+    try add_path(focus.gpa, &focus.dirs, dir_of(relative(cwd, path)));
 }
 
 /// A build, test or commit is progress; a fetch or a clone is an outside use; a /tmp folder
@@ -860,6 +898,84 @@ test "focus: an edit of a file starts its reads again" {
     _ = try t.round(&.{read_a}, 0);
     try testing.expectEqual(0, t.focus.count.get(.reread));
     _ = try t.round(&.{read_a}, 0);
+    try testing.expectEqual(1, t.focus.count.get(.reread));
+}
+
+test "focus: a fold forgets the reads: the first read after it is not a reread" {
+    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    defer t.deinit();
+    const read_a: notes.Call = test_call("read", "{\"path\":\"src/a.zig\",\"offset\":1}");
+    _ = try t.round(&.{read_a}, 0);
+    t.focus.folded();
+    _ = try t.round(&.{read_a}, 0);
+    try testing.expectEqual(0, t.focus.count.get(.reread));
+    _ = try t.round(&.{read_a}, 0);
+    try testing.expectEqual(1, t.focus.count.get(.reread));
+}
+
+test "focus: progress forgets the reads and resets the rereads and their level" {
+    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    defer t.deinit();
+    const read_b: notes.Call = test_call(
+        "read",
+        "{\"path\":\"lib/b.zig\",\"offset\":1,\"limit\":9}",
+    );
+    for (0..5) |_| _ = try t.round(&.{read_b}, 0);
+    try testing.expectEqual(1, t.focus.level.get(.reread));
+    _ = try t.round(&.{test_call("check", "{}")}, 0);
+    try testing.expectEqual(0, t.focus.count.get(.reread));
+    try testing.expectEqual(0, t.focus.level.get(.reread));
+    _ = try t.round(&.{read_b}, 0);
+    try testing.expectEqual(0, t.focus.count.get(.reread));
+    _ = try t.round(&.{read_b}, 0);
+    try testing.expectEqual(1, t.focus.count.get(.reread));
+}
+
+test "focus: a command that changes files is progress: its reads start again" {
+    const commands = [_][]const u8{
+        "{\"command\":\"git merge --ff-only int/x\"}",
+        "{\"command\":\"git checkout main\"}",
+        "{\"command\":\"git stash pop\"}",
+        "{\"command\":\"git rebase main\"}",
+        "{\"command\":\"git pull\"}",
+        "{\"command\":\"zig fmt src/a.zig\"}",
+    };
+    for (commands) |command| {
+        var t = try Fixture.init(.worker, "Fix src/a.zig.");
+        defer t.deinit();
+        const read_a: notes.Call = test_call("read", "{\"path\":\"src/a.zig\",\"offset\":1}");
+        _ = try t.round(&.{read_a}, 0);
+        _ = try t.round(&.{test_call("bash", command)}, 0);
+        try testing.expectEqual(0, t.focus.count.get(.idle));
+        _ = try t.round(&.{read_a}, 0);
+        try testing.expectEqual(0, t.focus.count.get(.reread));
+    }
+}
+
+test "focus: a script sent again after a failed script repeats its reads; they are not rereads" {
+    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    defer t.deinit();
+    const nested_read: []const notes.Nested =
+        &.{.{ .name = "read", .args_json = "{\"path\":\"src/a.zig\",\"offset\":1}" }};
+    const failed: notes.Call = .{
+        .name = "codemode",
+        .args_json = "{}",
+        .text = "",
+        .is_error = true,
+        .nested = nested_read,
+    };
+    const passed: notes.Call = .{
+        .name = "codemode",
+        .args_json = "{}",
+        .text = "",
+        .is_error = false,
+        .nested = nested_read,
+    };
+    _ = try t.round(&.{failed}, 0);
+    _ = try t.round(&.{passed}, 0);
+    try testing.expectEqual(0, t.focus.count.get(.reread));
+    // After a script that worked, the same read is a reread.
+    _ = try t.round(&.{passed}, 0);
     try testing.expectEqual(1, t.focus.count.get(.reread));
 }
 

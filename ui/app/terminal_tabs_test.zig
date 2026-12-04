@@ -1,0 +1,151 @@
+const std = @import("std");
+const ymui = @import("ymui");
+const TerminalTabs = @import("TerminalTabs.zig");
+const testing = std.testing;
+const gpa = testing.allocator;
+
+const Screen = struct {
+    tabs: TerminalTabs = .{},
+    ctx: *ymui.Context,
+    t: ymui.testing.Testing,
+
+    fn init(screen: *Screen, scale: f32) !void {
+        screen.tabs = .{};
+        try screen.tabs.open();
+        const first = screen.tabs.active().?;
+        first.state = .running;
+        first.screen = try gpa.dupe(u8, "one two\nthree");
+        errdefer screen.tabs.deinit(gpa);
+        screen.ctx = try ymui.Context.create(gpa, .{});
+        errdefer screen.ctx.destroy(gpa);
+        screen.t = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, scale));
+        errdefer screen.t.deinit();
+        try screen.settle();
+    }
+
+    fn deinit(screen: *Screen) void {
+        screen.t.deinit();
+        screen.ctx.destroy(gpa);
+        screen.tabs.deinit(gpa);
+    }
+
+    pub fn run(screen: *Screen, ctx: *ymui.Context) !void {
+        try screen.tabs.input(ctx, gpa);
+        try screen.tabs.draw(ctx, gpa, true);
+    }
+
+    fn settle(screen: *Screen) !void {
+        _ = try screen.t.settle(screen.ctx, screen);
+    }
+
+    fn tab(screen: *Screen) *TerminalTabs.Tab {
+        return screen.tabs.active().?;
+    }
+
+    fn right_click(screen: *Screen, point: ymui.metrics.Point) !void {
+        for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
+            try screen.t.push(.{ .mouse = .{
+                .button = .right,
+                .action = action,
+                .position = point,
+            } });
+        }
+        try screen.settle();
+    }
+
+    fn output(screen: *Screen) ymui.metrics.Rect {
+        return screen.ctx.box_of(screen.ctx.find_tag("terminal_output").?).?;
+    }
+
+    fn menu(screen: *Screen) ?ymui.metrics.Rect {
+        const id = screen.ctx.find_tag("terminal_menu") orelse return null;
+        return screen.ctx.box_of(id);
+    }
+
+    fn pick(screen: *Screen, tag: []const u8) !void {
+        try screen.t.click_tag(screen.ctx, tag);
+        try screen.settle();
+    }
+};
+
+// no reference test: the user asked for the edit menu in the terminal (2026-12-04, lesson 203)
+test "terminal: a right click opens the edit menu at the pointer, inside the window" {
+    for ([_]f32{ 1, 2 }) |scale| {
+        var screen: Screen = undefined;
+        try screen.init(scale);
+        defer screen.deinit();
+        const box = screen.output();
+        const point: ymui.metrics.Point = .{ .x = @floor(box.x + 30), .y = @floor(box.y + 20) };
+        try screen.right_click(point);
+        const card = screen.menu() orelse return error.TagNotFound;
+        try testing.expectEqual(point.x, card.x);
+        try testing.expectEqual(point.y, card.y);
+        for ([_][]const u8{ "Cut", "Copy", "Paste", "Select All" }) |label| {
+            try testing.expect(std.mem.find(u8, screen.t.recorded(), label) != null);
+        }
+        try screen.t.press_key(.escape, .{});
+        try screen.settle();
+        try testing.expect(screen.menu() == null);
+        const window = screen.ctx.metrics.size;
+        const corner: ymui.metrics.Point = .{
+            .x = @floor(box.x + box.width - 2),
+            .y = @floor(box.y + box.height - 2),
+        };
+        try screen.right_click(corner);
+        const clamped = screen.menu() orelse return error.TagNotFound;
+        try testing.expect(clamped.x >= 0 and clamped.y >= 0);
+        try testing.expect(clamped.x + clamped.width <= window.width);
+        try testing.expect(clamped.y + clamped.height <= window.height);
+        try testing.expectEqualStrings("", screen.tab().input.items);
+    }
+}
+
+test "terminal: the edit menu copies the selection, selects all and pastes to the pty" {
+    var screen: Screen = undefined;
+    try screen.init(1);
+    defer screen.deinit();
+    const box = screen.output();
+    const point: ymui.metrics.Point = .{ .x = @floor(box.x + 30), .y = @floor(box.y + 20) };
+    screen.tab().anchor = 4;
+    screen.tab().caret = 7;
+    try screen.right_click(point);
+    try screen.pick("field_copy");
+    try testing.expectEqualStrings("two", screen.t.clipboard_text());
+    try testing.expect(screen.menu() == null);
+
+    // The output is read-only: Cut stays shown, cannot be picked and leaves the clipboard.
+    screen.t.clipboard_set("ls -la\n");
+    try screen.right_click(point);
+    try screen.pick("field_cut");
+    try testing.expect(screen.menu() != null);
+    try testing.expectEqualStrings("ls -la\n", screen.t.clipboard_text());
+    try screen.pick("field_paste");
+    try testing.expectEqualStrings("ls -la\n", screen.tab().input.items);
+    try testing.expect(screen.menu() == null);
+
+    try screen.right_click(point);
+    try screen.pick("field_select_all");
+    try screen.right_click(point);
+    try screen.pick("field_copy");
+    try testing.expectEqualStrings("one two\nthree", screen.t.clipboard_text());
+}
+
+test "terminal: Ctrl and Cmd with Backspace and Delete send the shell's kill keys" {
+    var screen: Screen = undefined;
+    try screen.init(1);
+    defer screen.deinit();
+    const Case = struct { code: ymui.event.KeyCode, mods: ymui.event.Modifiers, bytes: []const u8 };
+    for ([_]Case{
+        .{ .code = .backspace, .mods = .{}, .bytes = "\x7f" },
+        .{ .code = .backspace, .mods = .{ .ctrl = true }, .bytes = "\x1b\x7f" },
+        .{ .code = .backspace, .mods = .{ .super = true }, .bytes = "\x15" },
+        .{ .code = .delete, .mods = .{}, .bytes = "\x1b[3~" },
+        .{ .code = .delete, .mods = .{ .ctrl = true }, .bytes = "\x1bd" },
+        .{ .code = .delete, .mods = .{ .super = true }, .bytes = "\x0b" },
+    }) |case| {
+        screen.tab().input.clearRetainingCapacity();
+        try screen.t.press_key(case.code, case.mods);
+        try screen.settle();
+        try testing.expectEqualSlices(u8, case.bytes, screen.tab().input.items);
+    }
+}

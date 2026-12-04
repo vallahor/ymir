@@ -80,6 +80,56 @@ test "highlight lua: keywords, a string, a number, a comment and a builtin" {
     try testing.expectEqual(Role.plain, role_at(found, source, "name ="));
 }
 
+/// Each byte of `needle`'s first place in `source` has role `want`.
+fn expect_role_over(
+    found: []const Span,
+    source: []const u8,
+    needle: []const u8,
+    want: Role,
+) !void {
+    const at = std.mem.find(u8, source, needle) orelse return error.NoNeedle;
+    for (at..at + needle.len) |byte| {
+        var role: Role = .plain;
+        for (found) |span| {
+            if (span.start <= byte and byte < span.start + span.len) role = span.role;
+        }
+        try testing.expectEqual(want, role);
+    }
+}
+
+test "highlight lua: a long string or comment over lines is one token at its level" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const level_one = "[=[\nif x then\n  return 1\nend ]] ]==] still\n]=]";
+    const comment = "--[[ if\nreturn ]]";
+    const comment_two = "--[==[ then\n]] return\n]==]";
+    // A script that streams, or one whose closer has the wrong level: the string runs to the
+    // end, as Lua reads it, and no `]=]` or `]]` closes a level-2 string.
+    const open = "[==[\nif (y) then\n  return 2 ]=] ]] ]===]\nend\n";
+    const source = "local s = " ++ level_one ++ "\n" ++ comment ++ "\n" ++ comment_two ++
+        "\nlocal n = 1\nlocal q = '[[' .. \"--[[\" -- line\nlocal t = " ++ open;
+    const found = try spans_of(arena, &highlighter, "a.lua", source);
+    try expect_sorted(found);
+    try expect_role_over(found, source, level_one, .string);
+    try expect_role_over(found, source, comment, .comment);
+    try expect_role_over(found, source, comment_two, .comment);
+    try testing.expectEqual(Role.keyword, role_at(found, source, "local n"));
+    // A bracket in a short string or a line comment opens nothing.
+    try testing.expectEqual(Role.keyword, role_at(found, source, "local t"));
+    try expect_role_over(found, source, open, .string);
+    // The script path colors its source the same way.
+    const wire = try highlight.script_spans(&highlighter, arena, source);
+    const at = std.mem.find(u8, source, "return 2") orelse return error.NoNeedle;
+    for (wire) |span| {
+        if (span[0] <= at and at < span[0] + span[1]) {
+            try testing.expectEqual(@backingInt(Role.string), span[2]);
+        }
+    }
+}
+
 test "highlight odin: a procedure, a string and a comment" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

@@ -12,4 +12,14 @@ key ctrl+c
 type "echo af''ter"
 key enter
 wait "=after" 10000
+# Ctrl+Backspace kills the word before the cursor; Cmd+Backspace the line before it.
+type "echo ki''lled dropped"
+key ctrl+backspace
+key enter
+wait "=killed" 10000
+type "echo dropped"
+key cmd+backspace
+type "echo li''ne"
+key enter
+wait "=line" 10000
 quit
