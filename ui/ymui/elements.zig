@@ -339,6 +339,18 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |extra| extra.child_offset = .{ .x = x, .y = y };
         return e;
     }
+    /// Paints the fill and the border `value` in from the top and the bottom; the layout box
+    /// and the hit box keep their size (a chip inside its line).
+    pub fn paint_inset_y(e: Element, value: f32) Element {
+        assert(value >= 0);
+        if (extra_of(e)) |x| x.paint_inset_y = value;
+        return e;
+    }
+    /// The largest alpha of the painted fill (a fill token drawn as a faint tint).
+    pub fn fill_alpha_max(e: Element, alpha: u8) Element {
+        if (extra_of(e)) |x| x.fill_alpha_max = alpha;
+        return e;
+    }
     /// A popup shadow under the element's own box.
     pub fn popup_shadow(e: Element) Element {
         if (node_of(e)) |n| n.flags.popup_shadow = true;
@@ -912,6 +924,10 @@ const Extra = struct {
     inset_y: ?f32 = null,
     /// The caller's scroll offset of the children (`child_offset`).
     child_offset: clay.Vector2 = .{},
+    /// The paint inset from `paint_inset_y`.
+    paint_inset_y: f32 = 0,
+    /// The fill alpha cap from `fill_alpha_max`.
+    fill_alpha_max: u8 = 255,
 };
 
 /// Where a floating box attaches (`anchored`), its offset and its layer.
@@ -1991,6 +2007,8 @@ fn open_div(
         .border_dash = x.border_dash,
         .border = look.border,
         .radius = look.radius,
+        .paint_inset_y = x.paint_inset_y,
+        .fill_alpha_max = x.fill_alpha_max,
         .popup_shadow = node.flags.popup_shadow,
         .snap_fill_origin = node.flags.snap_fill_origin,
         .tag = tag,

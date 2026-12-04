@@ -95,7 +95,9 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
   `hover(Refine)`, `active(Refine)`, `focus(Refine)`. Text color and role pass down to the
   texts below. `border_dash(.{ .on = a, .off = b })` dashes the border (lengths in layout
   units); a dashed box has no fill (the queue bubble). `.fill_override(rgba)` paints a mixed color in place of the fill token;
-  `.snap_fill_origin()` puts the fill on whole logical points.
+  `.snap_fill_origin()` puts the fill on whole logical points. `.paint_inset_y(v)` paints the fill
+  and the border `v` in from the top and the bottom, and keeps the layout and hit box (a chip
+  inside its line). `.fill_alpha_max(a)` caps the alpha of the painted fill (a faint code tint).
 - Behavior: `tag`, `style(StyleId)`, `selected`, `disabled`, `focusable`, `tab_index`,
   `no_tab_stop`, `control(ControlSize)`, `size(ControlSize)`, `semantic`, `accessible_label`,
   `label`, `tooltip`, `tooltip_with`, `overflow_hidden`, `overflow_x_hidden`,
