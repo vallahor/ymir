@@ -174,6 +174,16 @@ pub fn start_evidence(
     mapped: bool,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error![]const u8 {
+    return tool.start_targets(arena, mapped, stop, null);
+}
+
+fn start_targets(
+    tool: *AgentTool,
+    arena: Allocator,
+    mapped: bool,
+    stop: *const std.atomic.Value(bool),
+    targets: ?*[]const explore_module.Found,
+) Allocator.Error![]const u8 {
     if (!tool.explore.pieces.contains(.handoff)) return "";
     const folder = tool.root();
     var body: []const u8 = "";
@@ -186,7 +196,13 @@ pub fn start_evidence(
             .root = folder,
             .finder = tool.explore.finder,
         };
-        body = try explore_module.handoff_block(arena, &context, tool.explore.request, stop);
+        body = try explore_module.handoff_targets(
+            arena,
+            &context,
+            tool.explore.request,
+            stop,
+            targets,
+        );
     }
     return explore_module.start_section(arena, body, mapped);
 }
@@ -196,11 +212,12 @@ pub fn worker_evidence(
     tool: *AgentTool,
     arena: Allocator,
     brief: []const u8,
+    targets: *[]const explore_module.Found,
     mapped: bool,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error![]const u8 {
     tool.set_request(brief);
-    return tool.start_evidence(arena, mapped, stop);
+    return tool.start_targets(arena, mapped, stop, targets);
 }
 
 /// A worker's start notice: `prompt` (its brief and mail), its `scout_map` (the parent's
