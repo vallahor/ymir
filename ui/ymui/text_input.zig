@@ -1536,7 +1536,7 @@ fn keys(
                         if (ctx.match(event, target, src) != .yes) continue;
                     },
                     .file_picker => {},
-                    .clipboard_image => {
+                    .clipboard_image, .clipboard_file => {
                         if (!focused) continue;
                         start, end = edit.selection();
                     },
