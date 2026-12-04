@@ -7,6 +7,8 @@ const mention = @import("mention.zig");
 const markdown = @import("markdown.zig");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
+const elements = ymui.elements;
+const div = elements.div;
 
 entries: std.MultiArrayList(Entry) = .empty,
 bytes: std.ArrayList(u8) = .empty,
@@ -380,6 +382,8 @@ pub fn draw_chip(
     };
     var border = ctx.options.theme.rgba(.accent);
     border.a = 90;
+    var tree = elements.open(ctx);
+    defer tree.close();
     try ctx.open(id, ymui.element.box_declaration(ctx, options), .{
         .tag = try ctx.add_tag(id, look.tag),
         .color = .accent,
@@ -390,20 +394,15 @@ pub fn draw_chip(
         .fill_alpha_max = 40,
         .paint_inset_y = scale,
     });
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = lead },
-        .height = .{ .fixed = height },
-        .align_y = .center,
-    });
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = 5 * scale } });
-    ymui.box_end(ctx);
+    const lead_box = try tree.begin(ctx, div().at(@src()).w(.{ .fixed = lead })
+        .h(.{ .fixed = height }).items_center().child(div().w(.{ .fixed = 5 * scale })));
     if (look.remove == null) _ = try ymui.label(ctx, @src(), ymui.command.Icon.file.glyph(), .{
         .icon = .file,
         .file_icon = look.file_icon,
         .color = .accent,
         .wrap = .none,
     });
-    ymui.box_end(ctx);
+    lead_box.end(ctx);
     _ = try ymui.label(ctx, @src(), name, .{
         .type_style = .editor,
         .color = look.ink,
@@ -431,8 +430,7 @@ pub fn draw_chip(
         ctx.close();
     }
     ctx.close();
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = inset } });
-    ymui.box_end(ctx);
+    try tree.lower(ctx, div().at(@src()).w(.{ .fixed = inset }));
 }
 
 /// The first chip of a stored image in `text` that starts at or after `from`. A broken chip or

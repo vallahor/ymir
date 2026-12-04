@@ -31,6 +31,7 @@ const TabBody = components.TabBody;
 const FoldEntry = components.FoldEntry;
 const ShimmerLabel = components.ShimmerLabel;
 const Select = components.Select;
+const DialogHeader = components.DialogHeader;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -818,4 +819,54 @@ test "kit: Select element opens on a click, picks a row and calls on_change with
     try expect(ctx.find_tag("kit_sel.list") == null);
     try expect_equal(@as(u32, 2), view.selected);
     try expect_equal(@as(?u32, 2), view.picked);
+}
+
+const HeaderScreen = struct {
+    closed: u32 = 0,
+
+    pub fn run(screen: *HeaderScreen, ctx: *Context) Error!void {
+        const width: element.Sizing = .{ .fixed = if (ctx.metrics.unit == .pixel) 300 else 30 };
+        var tree = elements.open(ctx);
+        const column = try tree.begin_and_close(ctx, div().flex_col().tag("col"));
+        defer column.end(ctx);
+        if (try DialogHeader.show(ctx, @src(), "Save layout", .{
+            .width = width,
+            .title_tag = "head_title",
+            .close_tag = "head_close",
+        })) screen.closed += 1;
+        var body_tree = elements.open(ctx);
+        defer body_tree.close();
+        try body_tree.lower(ctx, DialogHeader.body(width).tag("head_body")
+            .child(elements.text("Body")));
+    }
+};
+
+// The save layout, End session and cleanup dialogs open with this row.
+test "kit: DialogHeader puts the bold title left, the close button right, and fires on a click" {
+    for ([_]metrics.Metrics{ PIXELS, CELLS }) |frame| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, frame);
+        defer t.deinit();
+        var screen: HeaderScreen = .{};
+        _ = try t.settle(ctx, &screen);
+        const pixel = frame.unit == .pixel;
+        const col = try box_of(ctx, "col");
+        try expect_equal(@as(f32, if (pixel) 300 else 30), col.width);
+        try expect(line_has(&t, "role=bold color=strong \"Save layout\"", "tag=head_title"));
+        const title = try box_of(ctx, "head_title");
+        try expect_equal(col.x, title.x);
+        const button = try box_of(ctx, "head_close");
+        try expect_equal(col.x + col.width, button.x + button.width);
+        try expect(button.x >= title.x + title.width);
+        const body = try box_of(ctx, "head_body");
+        try expect_equal(col.width, body.width);
+        const pad: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad));
+        const body_text = try text_box(&t, "\"Body\"");
+        try expect_equal(body.y + pad, body_text.y);
+        try expect_equal(@as(u32, 0), screen.closed);
+        try t.click_tag(ctx, "head_close");
+        _ = try t.settle(ctx, &screen);
+        try expect_equal(@as(u32, 1), screen.closed);
+    }
 }

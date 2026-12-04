@@ -8,6 +8,8 @@ const controls = @import("settings_controls.zig");
 const PageColumn = ymui.components.PageColumn;
 const SectionHeader = ymui.components.SectionHeader;
 const SettingsRow = ymui.components.SettingsRow;
+const elements = ymui.elements;
+const div = elements.div;
 
 const Allocator = std.mem.Allocator;
 const Error = ymui.context.Error || Allocator.Error;
@@ -321,8 +323,9 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
             .control_below(true)
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
-        defer ymui.row_end(ctx);
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .gap(.sm).items_center());
+        defer row.end(ctx);
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &install.bytes, .len = install.len };
         const input = try ymui.Input.new(.none).value(&buffer)
             .tag("skill_install_path")
@@ -496,12 +499,9 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
     }
 
     if (has_git and idle) {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .padding_top = .sm,
-            .gap = .sm,
-            .align_y = .center,
-        });
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .pt(.sm).gap(.sm).items_center());
+        defer row.end(ctx);
         if (try controls.text_button(ctx, @src(), "Check for updates", .{
             .tag = "skill_check_all",
         })) {
@@ -518,7 +518,6 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                 ctx.refresh(@src());
             }
         }
-        ymui.row_end(ctx);
     }
 }
 
