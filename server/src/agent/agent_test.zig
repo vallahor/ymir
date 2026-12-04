@@ -5540,7 +5540,8 @@ fn expect_stream_proof(wire: @import("../providers/descriptor.zig").Wire, env: [
     try testing.expectEqual(1, ops.array.items.len);
     const op = ops.array.items[0].object;
     try testing.expectEqual(5, op.count());
-    try testing.expectEqualStrings("proof", op.get("tool").?.string);
+    // An extension name is not part of the closed transcript vocabulary.
+    try testing.expectEqualStrings("other", op.get("tool").?.string);
     try testing.expectEqualStrings("ok", op.get("outcome").?.string);
     try testing.expect(op.get("duration_ms").?.integer >= 50);
     try testing.expectEqual(2, op.get("bytes_in").?.integer);
