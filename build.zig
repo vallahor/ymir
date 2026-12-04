@@ -1,4 +1,5 @@
 const std = @import("std");
+const impact = @import("tools/test_impact.zig");
 const Version = @import("shared/Version.zig");
 
 pub fn build(b: *std.Build) void {
@@ -7,7 +8,10 @@ pub fn build(b: *std.Build) void {
     // benchmarks and profiling only.
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug information from the binaries");
-    const gui_enabled = b.option(bool, "gui", "Build ymir with SDL3 and its fonts") orelse false;
+    const base = b.option([]const u8, "base", "test_impact: compare BASE...HEAD (e.g. main)");
+    const selected = if (base) |ref| impact.changed_roots(b, ref) else impact.Roots.empty;
+    const gui_option = b.option(bool, "gui", "Build ymir with SDL3 and its fonts");
+    const gui_enabled = (gui_option orelse false) or selected.contains(.gui);
     const build_id = b.option([]const u8, "build_id", "Build id that the server reports") orelse
         "dev";
     // Without -Dversion a build is a local build, `dev`: the same commit gives the same binary,
@@ -269,6 +273,8 @@ pub fn build(b: *std.Build) void {
 
     const server_tests = b.addTest(.{ .root_module = server_test, .filters = test_filters });
     const test_step = b.step("test", "Run the tests");
+    // TV2 can pass this same binary to its shard driver without another test compile.
+    b.addNamedLazyPath("server_tests", server_tests.getEmittedBin());
     test_step.dependOn(&b.addRunArtifact(server_tests).step);
     const safe_root_tests = b.addTest(.{ .root_module = safe_root, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(safe_root_tests).step);
@@ -532,14 +538,35 @@ pub fn build(b: *std.Build) void {
     const slowest = b.option(u32, "test_times_count", "test_times: the slowest tests shown " ++
         "(default 25)") orelse 25;
     test_times.addArg(b.fmt("{d}", .{slowest}));
-    add_test_binaries(test_times, test_step);
+    const runs = test_runs(b, test_step);
+    for (runs) |run| {
+        const compile = run.producer.?;
+        test_times.addArg(compile.root_module.root_source_file.?.getDisplayName());
+        test_times.addArtifactArg(compile);
+    }
+    const driver = tool_exe(b, "test_impact");
+    inline for (@typeInfo(impact.Root).@"enum".field_names) |name| {
+        const step = b.step("test_" ++ name, "Run the " ++ name ++ " test roots");
+        const root: impact.Root = @field(impact.Root, name);
+        if (root == .gui and !gui_enabled) {
+            step.dependOn(&b.addFail("test_gui needs -Dgui").step);
+        } else {
+            impact.attach(b, step, runs, .initOne(root), driver, test_filters);
+        }
+    }
+    const lane = b.step("test_impact", "Run tests for git diff BASE...HEAD (-Dbase=BASE)");
+    if (base != null) {
+        impact.attach(b, lane, runs, selected, driver, test_filters);
+    } else {
+        lane.dependOn(&b.addFail("test_impact needs -Dbase=BASE (e.g. main)").step);
+    }
     b.step("test_times", "Time each test of the test step alone, the slowest first")
         .dependOn(&test_times.step);
 }
 
-/// Adds LABEL BIN to `run` for each test binary that `test_step` runs, also through the
-/// steps it depends on (ui_test). LABEL is the root source file of the test module.
-fn add_test_binaries(run: *std.Build.Step.Run, test_step: *std.Build.Step) void {
+/// Share the full gate's test binaries and fixture edges with the lane and timing steps.
+fn test_runs(b: *std.Build, test_step: *std.Build.Step) []const *std.Build.Step.Run {
+    var runs: std.ArrayList(*std.Build.Step.Run) = .empty;
     const DEPTH_MAX = 4;
     var stack: [DEPTH_MAX]*std.Build.Step = undefined;
     stack[0] = test_step;
@@ -550,9 +577,7 @@ fn add_test_binaries(run: *std.Build.Step.Run, test_step: *std.Build.Step) void 
             if (dependency.cast(std.Build.Step.Run)) |test_run| {
                 const compile = test_run.producer orelse continue;
                 if (compile.kind != .@"test") continue;
-                const root = compile.root_module.root_source_file orelse continue;
-                run.addArg(root.getDisplayName());
-                run.addArtifactArg(compile);
+                runs.append(b.allocator, test_run) catch @panic("OOM");
             } else if (dependency.tag == .top_level) {
                 if (depth == DEPTH_MAX) std.process.fatal("test_times: steps nest too deep", .{});
                 stack[depth] = dependency;
@@ -560,6 +585,7 @@ fn add_test_binaries(run: *std.Build.Step.Run, test_step: *std.Build.Step) void 
             }
         }
     }
+    return runs.items;
 }
 
 /// The step that installs fff, the file finder library that ymir-server loads from beside its
@@ -1631,6 +1657,7 @@ fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
 const TOOL_ROOTS = [_][]const u8{
     "plugin_check",
     "test_times",
+    "test_impact",
     "gui_pacing_probe",
     "gui_scroll_probe",
     "p0_driver",
