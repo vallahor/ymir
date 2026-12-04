@@ -40,6 +40,7 @@ pub const Action = enum(u8) {
     show_hidden_sessions,
     worker_cleanup,
     copy_selection,
+    copy_selection_markdown,
     cite_selection,
     toggle_image_inline,
     open_image_panel,
@@ -444,6 +445,7 @@ pub const CtxMenu = struct {
     ) []const MenuItem {
         var n: usize = 0;
         append_item(out, &n, .{ .label = "Copy", .action = .copy_selection });
+        append_item(out, &n, .{ .label = "Copy as Markdown", .action = .copy_selection_markdown });
         if (!menu.diff_sel and sel.citable) {
             const fits = sel.codepoint_count <= CITE_MAX;
             append_item(out, &n, .{
@@ -730,9 +732,11 @@ test "ctx menu: popup clamps to viewport and disabled reasons match reference" {
     menu.open_selection(false, .{ .x = 950, .y = 780 });
     var buf: [ROWS_MAX]MenuItem = undefined;
     const rows = menu.selection_rows(.{ .citable = true, .codepoint_count = CITE_MAX + 1 }, &buf);
-    try testing.expectEqual(@as(usize, 2), rows.len);
-    try testing.expect(!rows[1].enabled);
-    try testing.expectEqualStrings("Shorten selection", rows[1].disabled_tip);
+    try testing.expectEqual(3, rows.len);
+    try testing.expectEqualStrings("Copy", rows[0].label);
+    try testing.expectEqualStrings("Copy as Markdown", rows[1].label);
+    try testing.expect(!rows[2].enabled);
+    try testing.expectEqualStrings("Shorten selection", rows[2].disabled_tip);
 
     const pop = menu.popup_rect(rows.len, 1000, 800, 1.0);
     try testing.expect(pop.x + pop.width <= 1000 - MARGIN + 0.01);

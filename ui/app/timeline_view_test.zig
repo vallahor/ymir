@@ -1868,6 +1868,31 @@ test "timeline wheel: the pane's side margins and top pad scroll the list at bot
     try testing.expect(!try shows(&f, "\"Streamed paragraph 1.\""));
 }
 
+test "timeline selection: a press above a bullet glyph uses its source offset" {
+    const body = "- abcdefghi\n- **Cards:** U1, U3 and TOb\n- Next bullet";
+    for ([_]f32{ 1, 2 }) |scale| {
+        var f = try MarkdownFrame.init(body);
+        defer f.deinit();
+        f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, scale));
+        f.select = true;
+        const drawn = try f.frame();
+        const label = try label_box(&drawn, " U1, U3 and TOb");
+        const previous = try label_box(&drawn, "abcdefghi");
+        const press: ymui.event.Point = .{
+            .x = label.x + label.width * 4 / " U1, U3 and TOb".len,
+            .y = (previous.y + previous.height + label.y) / 2 - 0.25,
+        };
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = press,
+        } });
+        _ = try f.frame();
+        const anchor = f.view.selection.anchor orelse return error.MissingSelectionStart;
+        try testing.expectEqual("- abcdefghi\n- **Cards:** U1,".len, anchor.byte);
+    }
+}
+
 const SELECTION_MARKDOWN = "**bold** `inline code` [link](https://example.com/long) plain";
 
 // Use the drawn label boxes, not the source lengths, to put the mouse on each edge.

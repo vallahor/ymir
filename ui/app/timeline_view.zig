@@ -3727,7 +3727,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (view.copy_pending) {
         view.copy_pending = false;
         if (view.selection.ordered(timeline) != null) {
-            _ = try view.selection.copy_selected(ctx, timeline);
+            _ = try view.selection.copy_selected(ctx, timeline, .plain);
         } else if (view.cursor) |row| {
             if (row < timeline.row_count()) try ctx.copy(copy_text(timeline.row(row)));
         }
@@ -4327,8 +4327,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         const chosen = view.ctx_menu.take_input(ctx, items, options.has_dialog) orelse
             try view.ctx_menu.draw(ctx, items);
         if (chosen) |action| switch (action) {
-            .copy_selection => {
-                _ = try view.selection.copy_selected(ctx, timeline);
+            .copy_selection, .copy_selection_markdown => {
+                const format: @import("timeline_selection.zig").Format =
+                    if (action == .copy_selection) .plain else .markdown;
+                _ = try view.selection.copy_selected(ctx, timeline, format);
             },
             .open_image_panel => {
                 if (view.ctx_menu.path().len > 0) view.request_open_image(view.ctx_menu.path());

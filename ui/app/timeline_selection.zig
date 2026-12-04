@@ -150,10 +150,12 @@ fn hit(
         const row = timeline.row(@backingInt(r.start.row));
         if (r.end > row.body.len or r.start.byte > r.end) continue;
         const bytes = row.body[r.start.byte..r.end];
-        const line = if (r.line_box == .none)
+        const band = if (r.line_box == .none)
             target.box
         else
             ctx.box_of(r.line_box) orelse continue;
+        // Rank actual glyph runs, not the extra leading in their line bands.
+        const line = if (target.box.height > 0) target.box else band;
         const base_x = target.box.x + r.left_inset;
         const op_r: markdown.Rect = if (r.clipped_code) .{
             .x = base_x - r.scroll_x,
@@ -190,7 +192,7 @@ fn hit(
                 ctx.metrics.space(.lg) + 4
             else
                 12;
-            const pad_y: f32 = 4;
+            const pad_y = @max(4, band.height / 2);
             if (mouse_y < vis.y - pad_y or mouse_y > vis.y + vis.h + pad_y) continue;
             if (p.x < vis.x - pad_x or p.x > vis.x + vis.w + pad_x) continue;
         }
@@ -292,19 +294,22 @@ pub fn end_box(s: *const Selection, ctx: *Context, timeline: *const model.Timeli
     return matched;
 }
 
+pub const Format = enum { plain, markdown };
+
 /// Copies the current selection into `ctx.extras.clipboard`, returning `false` if empty or over
 /// `COPY_BYTES_MAX` without leaving a partial write in `ctx.text`.
-/// The text is what the rows draw: a reply's Markdown marks do not show.
+/// Plain text omits Markdown marks. Markdown keeps the selected source bytes.
 /// reference: src/gui/app_select.odin:480 (clip_set of sel_text)
 pub fn copy_selected(
     s: *const Selection,
     ctx: *Context,
     timeline: *const model.Timeline,
+    format: Format,
 ) Error!bool {
     // Write into the free capacity of `ctx.text`; only a whole copy takes the bytes.
     const free = ctx.text.unusedCapacitySlice();
     var out: std.Io.Writer = .fixed(free[0..@min(free.len, view_file.COPY_BYTES_MAX)]);
-    s.write_text(timeline, &out) catch |err| switch (err) {
+    s.write_text(timeline, &out, format) catch |err| switch (err) {
         error.WriteFailed => return false,
     };
     const size = out.end;
@@ -322,6 +327,7 @@ fn write_text(
     s: *const Selection,
     timeline: *const model.Timeline,
     out: *std.Io.Writer,
+    format: Format,
 ) std.Io.Writer.Error!void {
     const first, const last = s.ordered(timeline) orelse return;
     const first_i = @backingInt(first.row);
@@ -336,7 +342,7 @@ fn write_text(
         const before = out.end;
         if (before > 0) try out.writeAll("\n\n");
         const text_start = out.end;
-        if (row.kind == .agent_message) {
+        if (format == .plain and row.kind == .agent_message) {
             try markdown.write_plain(row.body, lo, hi, out);
         } else {
             try out.writeAll(row.body[lo..hi]);
@@ -358,7 +364,7 @@ pub fn write_cite_body(
 ) std.Io.Writer.Error!bool {
     var plain_buffer: [CITE_PLAIN_BYTES_MAX]u8 = undefined;
     var plain: std.Io.Writer = .fixed(&plain_buffer);
-    try s.write_text(timeline, &plain);
+    try s.write_text(timeline, &plain, .plain);
     const text = std.mem.trim(u8, plain.buffered(), " \t\r\n");
     if (text.len == 0) return false;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -491,7 +497,7 @@ pub fn input(
                         continue;
                     }
                     // Reject an oversized range once, without falling back to a whole-row copy.
-                    if (!try s.copy_selected(ctx, timeline)) s.clear(ctx);
+                    if (!try s.copy_selected(ctx, timeline, .plain)) s.clear(ctx);
                 } else continue;
             },
             .focus_lost => {
@@ -564,12 +570,12 @@ test "timeline selection: refuse a copy over the byte cap without a partial writ
         .anchor = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 0 },
         .end = .{ .row = .of(1), .revision = timeline.row_revision(1), .byte = 1 },
     };
-    try t.expect(!try sel.copy_selected(ctx, &timeline));
+    try t.expect(!try sel.copy_selected(ctx, &timeline, .plain));
     try t.expectEqual(0, ctx.text.items.len);
     try t.expectEqual(null, ctx.extras.clipboard);
 
     sel.end = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 1 };
-    try t.expect(try sel.copy_selected(ctx, &timeline));
+    try t.expect(try sel.copy_selected(ctx, &timeline, .plain));
     try t.expectEqualStrings("a", ctx.event_text(ctx.extras.clipboard.?));
 }
 
@@ -674,7 +680,7 @@ test "timeline selection: copy of Markdown copies the drawn text, not its marks"
             .byte = @intCast(body.len),
         },
     };
-    try t.expect(try sel.copy_selected(ctx, &timeline));
+    try t.expect(try sel.copy_selected(ctx, &timeline, .plain));
     try t.expectEqualStrings(
         "Some bold text\n\na\n\tb",
         ctx.event_text(ctx.extras.clipboard.?),
@@ -682,6 +688,8 @@ test "timeline selection: copy of Markdown copies the drawn text, not its marks"
 
     sel.anchor.?.byte = 2;
     sel.end.?.byte = 9;
-    try t.expect(try sel.copy_selected(ctx, &timeline));
+    try t.expect(try sel.copy_selected(ctx, &timeline, .plain));
     try t.expectEqualStrings("me bo", ctx.event_text(ctx.extras.clipboard.?));
+    try t.expect(try sel.copy_selected(ctx, &timeline, .markdown));
+    try t.expectEqualStrings("me **bo", ctx.event_text(ctx.extras.clipboard.?));
 }
