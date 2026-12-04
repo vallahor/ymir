@@ -187,6 +187,30 @@ fn has(icons: []const Icon, icon: Icon) bool {
 
 // no reference test: the user asked on 2026-12-02 that a worker tab opens only on selection;
 // the reference opens running workers by themselves (src/gui/app_workers.odin, wtab_adopt).
+test "view keep: a pending diff stays with its worker" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.diff.pick = .changes;
+    try app.diff.load(&.{.{ .path = "file" }}, "", "");
+    app.diff.files[0].open = false;
+    app.diff.body.first = 3;
+    app.open_worker(1);
+    try app.diff.load(&.{.{ .path = "other" }}, "", "");
+    app.diff.files[0].open = true;
+    app.open_worker(0);
+    // Leave before A's asynchronous diff arrives. B's files still occupy the renderer.
+    app.open_worker(1);
+    app.open_worker(0);
+    try app.diff.load(&.{.{ .path = "file" }}, "", "");
+    app.put_diff_keep();
+    try T.expect(!app.diff.files[0].open);
+    try T.expectEqual(3, app.diff.body.first);
+}
+
 test "view keep: worker scroll" {
     var app: App = .init(gpa);
     defer app.deinit();
