@@ -430,7 +430,7 @@ pub fn draw_chip(
         ctx.close();
     }
     ctx.close();
-    try tree.lower(ctx, div().at(@src()).w(.{ .fixed = inset }));
+    try tree.lower(ctx, div().key(@backingInt(id)).w(.{ .fixed = inset }));
 }
 
 /// The first chip of a stored image in `text` that starts at or after `from`. A broken chip or

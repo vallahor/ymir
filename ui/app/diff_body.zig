@@ -513,7 +513,7 @@ pub const Body = struct {
         // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
         var tree = elements.open(ctx);
         defer tree.close();
-        var line_box = div().key(i).tag(tag).flex_row().w(.{ .percent = 1 }).h(height)
+        var line_box = div().id(tag).tag(tag).flex_row().w(.{ .percent = 1 }).h(height)
             .bg(row_fill);
         if (row_tint) |tint| line_box = line_box.fill_override(tint);
         var line_row = try tree.begin(ctx, line_box);
@@ -595,7 +595,7 @@ fn draw_gap_count(ctx: *Context, g: Geometry, gutter: f32, index: u32, gap: u32)
     const lead = gutter + g.separator + g.text_pad;
     var tree = elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, div().key(index).tag(tag).flex_row().w(.{ .percent = 1 })
+    try tree.lower(ctx, div().id(tag).tag(tag).flex_row().w(.{ .percent = 1 })
         .h(.{ .fixed = g.pitch }).bg(.code).items_center()
         .child(if (lead == 0) .none else div().w(.{ .fixed = lead }).h(.{ .fixed = g.pitch }))
         .child(elements.text(label).text_role(.small).text_color(.faint_text)
@@ -608,7 +608,7 @@ fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
     const dots = elements.text("⋯").text_role(.small).text_color(.faint_text).whitespace_nowrap();
-    try tree.lower(ctx, div().key(index).tag(tag).flex_col().w(.{ .percent = 1 })
+    try tree.lower(ctx, div().id(tag).tag(tag).flex_col().w(.{ .percent = 1 })
         .h(.{ .fixed = pitch }).bg(.code)
         .child(div().flex_row().size_full().justify_center().items_center().child(dots))
         .child(ymui.components.Rule.h(@floatFromInt(ctx.metrics.border(.thin)))));

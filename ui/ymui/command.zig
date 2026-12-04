@@ -798,16 +798,6 @@ pub const ScrollHint = struct {
     offset_y: f32,
 };
 
-/// The ids that a frame made twice: a call in a loop with no key, or two sibling trees with the
-/// same root name.
-pub const Duplicates = struct {
-    count: u32 = 0,
-    /// The functions that made them, one entry per function.
-    sources: []const std.lang.SourceLocation = &.{},
-    /// More functions made duplicates than `sources` holds.
-    dropped: bool = false,
-};
-
 /// One frame: valid until the next `begin` of its context.
 pub const Frame = struct {
     metrics: metrics.Metrics,
@@ -827,8 +817,8 @@ pub const Frame = struct {
     refresh: ?std.lang.SourceLocation = null,
     /// The time (ms, the clock of the input) when a frame is due, if one is.
     wake_at_ms: ?u64 = null,
-    /// The ids that the build made twice. The testing renderer fails a frame with any.
-    duplicates: Duplicates = .{},
+    /// The first duplicate id not in the named legacy list. Not part of the frame record.
+    duplicate_source: ?std.lang.SourceLocation = null,
 
     pub fn shape(frame: *const Frame, index: ShapeIndex) Shape {
         return frame.shapes[@backingInt(index)];

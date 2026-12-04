@@ -386,7 +386,8 @@ fn draw_timing(
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
     var tree = elements.open(ctx);
     defer tree.close();
-    var line = try tree.begin(ctx, div().key(index).w(.grow).h(.{ .fixed = height })
+    const id = try ctx.make_id(@src(), .{ .number = index });
+    var line = try tree.begin(ctx, div().with_id(id).w(.grow).h(.{ .fixed = height })
         .items_center());
     defer line.end(ctx);
     if (usage.pace_of_row(row)) |pace| {

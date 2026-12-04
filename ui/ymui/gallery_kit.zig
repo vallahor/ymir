@@ -2173,9 +2173,11 @@ fn shell_page(kit: *GalleryKit, ctx: *Context) Error!void {
     {
         _ = try component.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
         defer component.row_end(ctx);
-        if (kit.shell_side == .left) try kit.shell_sidebar(ctx);
+        // The sidebar can switch sides during input. Draw it once in this frame.
+        const side = kit.shell_side;
+        if (side == .left) try kit.shell_sidebar(ctx);
         try kit.shell_body(ctx);
-        if (kit.shell_side == .right) try kit.shell_sidebar(ctx);
+        if (side == .right) try kit.shell_sidebar(ctx);
     }
     try kit.shell_status(ctx);
 }

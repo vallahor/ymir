@@ -49,7 +49,34 @@ fn legacy(prev: [4]Word, current: Word) bool {
     if (current != .paren or prev[2] == .declaration) return false;
     return switch (prev[3]) {
         .open, .close => prev[1] == .ctx and prev[2] == .period,
-        .box_begin, .box_end, .row_begin, .row_end, .column_begin, .column_end, .styled_open, .scroll_list_begin, .scroll_list_end, .list_begin, .list_end, .scroll_area_begin, .scroll_area_end, .message_begin, .message_end, .bubble_begin, .bubble_end, .toolbar_begin, .toolbar_end, .sidebar_begin, .sidebar_end, .status_bar_begin, .status_bar_end, .title_bar_begin, .title_bar_end, .list_item, .menu_item => true,
+        .box_begin,
+        .box_end,
+        .row_begin,
+        .row_end,
+        .column_begin,
+        .column_end,
+        .styled_open,
+        .scroll_list_begin,
+        .scroll_list_end,
+        .list_begin,
+        .list_end,
+        .scroll_area_begin,
+        .scroll_area_end,
+        .message_begin,
+        .message_end,
+        .bubble_begin,
+        .bubble_end,
+        .toolbar_begin,
+        .toolbar_end,
+        .sidebar_begin,
+        .sidebar_end,
+        .status_bar_begin,
+        .status_bar_end,
+        .title_bar_begin,
+        .title_bar_end,
+        .list_item,
+        .menu_item,
+        => true,
         else => false,
     };
 }
@@ -108,7 +135,14 @@ fn run(init: std.process.Init) !u8 {
     for (0..ENTRY_COUNT_MAX) |_| {
         const entry = try walk.next(init.io) orelse break;
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-        const src = try entry.dir.readFileAllocOptions(init.io, entry.basename, init.gpa, .limited(SOURCE_BYTES_MAX), .of(u8), 0);
+        const src = try entry.dir.readFileAllocOptions(
+            init.io,
+            entry.basename,
+            init.gpa,
+            .limited(SOURCE_BYTES_MAX),
+            .of(u8),
+            0,
+        );
         defer init.gpa.free(src);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (entry.path.len > path_buf.len) return error.NameTooLong;

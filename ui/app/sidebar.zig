@@ -2052,7 +2052,12 @@ fn draw_line(
         .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
-        .gap => try kit.Gap.put_h(ctx, @src(), line_height(sizes, item)),
+        .gap => {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            const id = try ctx.make_id(@src(), .{ .number = at });
+            try tree.lower(ctx, kit.Gap.h(line_height(sizes, item)).with_id(id));
+        },
         .divider => {
             var line: PlainLine = .{ .sizes = sizes, .line = .divider, .at = at };
             try elements.mount(ctx, PlainLine, &line, PlainLine.render);
@@ -2684,8 +2689,9 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     for (actions) |item| {
         const src = @src();
         const tip = sidebar_actions.side_target_tip(&menu.target, &sessions, draft_state, item.act);
-        const picked = try ymui.list_item(ctx, src, item.label, .{ .tag = item.tag });
-        const item_id = ymui.id.make(layer, src, .none);
+        const key: ymui.id.Key = .{ .text = item.tag };
+        const picked = try ymui.list_item(ctx, src, item.label, .{ .tag = item.tag, .key = key });
+        const item_id = ymui.id.make(layer, src, key);
         if (tip.len > 0) try ymui.Tooltip.new(item_id).text(tip).side(.beside).show(ctx);
         if (picked) {
             var out_buf: [sidebar_actions.INSERT_BYTES_MAX]u8 = undefined;
@@ -2921,7 +2927,8 @@ fn draw_child(
 fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) Error!void {
     const owner = btw.owner;
     const session_id = app.session_id(owner);
-    const id = try ctx.make_id(@src(), .{ .text = session_id });
+    const src = if (btw.oracle) @src() else @src();
+    const id = try ctx.make_id(src, .{ .text = session_id });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     const color = status_color(row_status(app, owner));
     const ink: ColorToken = if (hit.hovered) .strong else .muted;
