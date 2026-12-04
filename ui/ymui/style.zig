@@ -102,7 +102,7 @@ pub const StyleId = enum(u8) {
     /// A row of a list: the selected row is `on`.
     list,
     /// The track of a toggle: `on` fills it with the accent.
-    toggle,
+    toggle_track_look,
     /// The frame of a segmented control.
     segmented,
     /// One option of a segmented control: the chosen one is `on`.
@@ -118,7 +118,7 @@ pub const StyleId = enum(u8) {
     /// A slider: the fill is the track, the text is the thumb; `on` is the filled part.
     slider,
     /// One tab of a tab bar: the chosen one is `on` with an accent line.
-    tab,
+    tabs_item_look,
     /// A small framed label: badges, tags and key caps.
     chip,
     /// A row of a menu: the highlighted row is `on`.
@@ -204,7 +204,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
         }),
         .radius = .round,
     },
-    .toggle = .{
+    .toggle_track_look = .{
         .looks = looks(.{
             .normal = .{ .fill = .border, .text = .strong },
             .hover = .{ .fill = .border_focus },
@@ -292,7 +292,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
         }),
         .radius = .pill,
     },
-    .tab = .{
+    .tabs_item_look = .{
         .looks = looks(.{
             .normal = .{ .text = .muted },
             .hover = .{ .fill = .hover, .text = .text },
@@ -474,7 +474,7 @@ test "ymui style: the renderer receives each control state without a focus fill"
             .radius = .none,
         },
         .{
-            .id = .toggle,
+            .id = .toggle_track_look,
             .states = .{ .hover = true },
             .fill = .border_focus,
             .text = .strong,

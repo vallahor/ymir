@@ -41,6 +41,7 @@ const Frame = command.Frame;
 const Id = id_file.Id;
 const Key = id_file.Key;
 const SourceLocation = std.lang.SourceLocation;
+const legacy_ids = @import("legacy_ids.zig");
 
 pub const Options = struct {
     /// Elements and texts of one frame (Clay's own limit is 8192).
@@ -297,6 +298,8 @@ pub const Context = struct {
     previous_ids: std.AutoHashMapUnmanaged(Id, Declaration),
     /// Ids that came twice in the frame: a call in a loop without a key (G1).
     duplicate_ids: u32 = 0,
+    /// The first duplicate outside the legacy list. The testing renderer rejects the frame.
+    duplicate_source: ?SourceLocation = null,
     build_zones: zones_file.Table = .{},
     scope: std.ArrayList(Id),
 
@@ -480,12 +483,33 @@ pub const Context = struct {
         return ctx.add_id(parent, src, @fromBackingInt(if (value == 0) 1 else value));
     }
 
+    fn note_duplicate(ctx: *Context, src: SourceLocation) void {
+        if (ctx.duplicate_source != null) return;
+        if (legacy_ids.cell_text.matches(src)) return;
+        if (legacy_ids.positional.matches(src)) {
+            // Generated ids all have one source. Check the nearest hand-written parent,
+            // not the generated source alone: two new trees at the root must still fail.
+            var depth = ctx.scope.items.len;
+            while (depth > 0) {
+                depth -= 1;
+                const parent = ctx.ids.get(ctx.scope.items[depth]) orelse continue;
+                if (std.mem.eql(u8, parent.source.file, "elements.zig")) continue;
+                for (legacy_ids.POSITIONAL_PARENTS) |site| {
+                    if (site.matches(parent.source)) return;
+                }
+                break;
+            }
+        }
+        ctx.duplicate_source = src;
+    }
+
     /// Records `made` as an id of this frame; a second equal id gets a new one.
     fn add_id(ctx: *Context, parent: Id, src: SourceLocation, made: Id) Error!Id {
         var id = made;
         if (ctx.ids.count() >= ctx.options.elements_max) return error.ElementsFull;
         if (ctx.ids.contains(id)) {
             ctx.duplicate_ids += 1;
+            ctx.note_duplicate(src);
             log.debug("{s}:{d}:{d}: the same id twice in one frame; pass a key", .{ src.file, src.line, src.column });
             var attempt: u64 = 0;
             while (ctx.ids.contains(id)) : (attempt += 1) {
@@ -1123,6 +1147,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.canvas.reset();
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
+    ctx.duplicate_source = null;
     ctx.build_zones.len = 0;
     ctx.build_zones.dropped = 0;
     ctx.extras = .{};
@@ -1314,6 +1339,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         .caret_color = ctx.options.theme.rgba(.text),
         .refresh = ctx.refresh_source,
         .wake_at_ms = ctx.wake_at_ms,
+        .duplicate_source = ctx.duplicate_source,
     };
 }
 
