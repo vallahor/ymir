@@ -4064,16 +4064,15 @@ pub const App = struct {
         const strip = diff_view.Sizes.of(&ctx.metrics).strip;
         const rect = placed.item_rect(&app.dock, item, strip);
         const tabs_shown = stack.len > 1;
+        var tabs_box: ?elements.Tree = null;
         if (tabs_shown) {
             const area = placed.rects[@backingInt(node)];
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .width = .{ .fixed = area.width },
-                .height = .{ .fixed = area.height },
-            });
+            tabs_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+                .w(.{ .fixed = area.width }).h(.{ .fixed = area.height }));
             // A closed panel goes from the tree; this frame still draws the body, as before.
             _ = try app.draw_dock_strip(ctx, node, area.width);
         }
-        defer if (tabs_shown) ymui.column_end(ctx);
+        defer if (tabs_box) |box| box.end(ctx);
         switch (item) {
             .sidebar => try app.draw_sidebar_card(ctx, rect, args.sizes),
             .chat => {
