@@ -447,7 +447,7 @@ pub const Sink = struct {
     context: *anyopaque,
     function: *const fn (context: *anyopaque, event: Event) void,
     /// False after the recipient has started work from this answer.
-    can_retry: ?*const fn (context: *anyopaque) bool = null,
+    can_retry: ?*const fn (context: *anyopaque, before_reply_loss: bool) bool = null,
     /// A failed attempt that is sent again: called before its `retry_start` and its wait, with
     /// the attempt's spans in `outcome`.
     attempt_failed: ?*const fn (
@@ -527,7 +527,7 @@ pub const Link = struct {
 /// and calls again; the transport only decides which failures it sends again.
 pub const Renewal = enum {
     /// No host-managed login: a user's own key, or a plugin provider without a credential
-    /// strategy (which also gets no transient retry).
+    /// strategy (which does not retry transient HTTP refusals).
     none,
     /// A login that the caller renews: a refusal ends the call at once.
     ready,
@@ -824,16 +824,18 @@ pub fn call(
                 }
                 // The caller renews a refused login once a request; this call sends it again
                 // only after that renewal. A user's own key has no login.
+                const before_reply_loss = failure.status == 0 and outcome.first_frame_ns == 0;
                 const may_retry = switch (failure.class) {
                     .auth => options.renewal == .spent,
-                    // A login without a renewal strategy (a plugin provider) gets no retry.
-                    .transient => options.renewal != .none or descriptor.auth != .subscription,
+                    // Losing the connection before a reply needs no credential change.
+                    .transient => before_reply_loss or options.renewal != .none or
+                        descriptor.auth != .subscription,
                     .quota, .permanent => false,
                 };
                 // A mapped request must not replay a response that has already started.
                 const clean = options.provider == null or outcome.first_frame_ns == 0;
                 const replay_allowed = may_retry and clean and
-                    (if (sink.can_retry) |can_retry| can_retry(sink.context) else true);
+                    (if (sink.can_retry) |allow| allow(sink.context, before_reply_loss) else true);
                 const step = series.next(
                     failure.class,
                     failure.wait_ms,
@@ -893,7 +895,7 @@ fn refusal_of(
     const feature = recover.first_refusal(failure.status, outcome.refusals, refused) orelse
         return null;
     if (sink.can_retry) |can_retry| {
-        if (!can_retry(sink.context)) return null;
+        if (!can_retry(sink.context, false)) return null;
     }
     return feature;
 }

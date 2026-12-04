@@ -560,6 +560,7 @@ pub const WorkerInfo = struct {
     result: []const u8 = "",
     @"error": []const u8 = "",
     plan_summary: ?WorkerPlanSummary = null,
+    running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
     pub const omit_empty = .{
         "model",      "name",        "task",     "agent",     "role",
         "phase",      "reason",      "activity", "needs_you", "paused",

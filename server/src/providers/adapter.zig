@@ -313,7 +313,12 @@ pub fn failure_of(
     now_ms: i64,
 ) std.mem.Allocator.Error!types.Failure {
     const message = try message_of(arena, body);
-    const class = try recover.classify(arena, status, body, limits);
+    // This 429 reports a missing entitlement, not a rate limit that a wait can clear.
+    const class: types.FailClass = if (status == 429 and
+        std.mem.eql(u8, message, types.MODEL_CREDITS_REQUIRED))
+        .permanent
+    else
+        try recover.classify(arena, status, body, limits);
     return .{
         .class = class,
         .message = try arena.print("HTTP {d}: {s}", .{ status, message }),

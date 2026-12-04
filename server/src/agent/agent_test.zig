@@ -10917,6 +10917,103 @@ const PoolTestRotator = struct {
     }
 };
 
+test "agent credential rotation: required model credits end a Claude worker without retry" {
+    const reason = "Usage credits are required for this model.";
+    var pool: credential_pool.CredentialPool = try .open_memory();
+    defer pool.deinit();
+    var h: Harness = undefined;
+    try h.start(&.{
+        .{ .status = .{ .code = 429, .body = "{\"error\":{\"message\":\"" ++ reason ++ "\"}}" } },
+        .{ .recorded = @embedFile("../providers/testdata/anthropic_text.sse") },
+    }, false);
+    defer h.close();
+    h.descriptor = @import("../providers/descriptor.zig").test_claude_subscription;
+    h.descriptor.base_url = h.server.url(&h.url_buffer);
+    for ([_][]const u8{ "pool:k1", "pool:k2" }) |id| try pool.upsert_slot(.{
+        .id = id,
+        .provider = h.descriptor.id,
+        .kind = .oauth_sub,
+        .secret_ref = "test-token",
+    });
+    var rot: PoolTestRotator = .{ .pool = &pool, .gpa = testing.allocator };
+    h.native.config.credential_rotator = rot.rotator();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "continue" });
+    const end: @import("../workers/wire.zig").End = end: {
+        for (0..10_000) |_| switch (agent.next() orelse return error.MissingRefusal) {
+            .pending => try testing.io.sleep(.fromMilliseconds(1), .awake),
+            .failure => |f| break :end .{
+                .status = .failed,
+                .text = f.text,
+                .provider_end = f.provider_end,
+            },
+            else => return error.ExpectedPermanentRefusal,
+        };
+        return error.Timeout;
+    };
+    try testing.expectEqualStrings("HTTP 429: " ++ reason, end.text);
+    const typed = end.provider_end orelse return error.MissingProviderEnd;
+    try testing.expectEqual(types.FailClass.permanent, typed.class);
+    try testing.expectEqual(0, typed.tried);
+    const run = @import("../workers/run.zig");
+    try testing.expectEqual(run.EndCause.provider, end.cause());
+    try testing.expectEqual(null, run.retry_delay_ms(end.cause(), 0));
+    var other = end;
+    other.text = "429 or 503 in a different provider message";
+    try testing.expectEqual(end.cause(), other.cause());
+    var untyped = end;
+    untyped.provider_end = null;
+    try testing.expectEqual(end.cause(), untyped.cause());
+    try testing.expectEqual(0, rot.rotations);
+    try testing.expectEqual(1, (try h.finish_recovery()).len);
+}
+
+test "agent credential rotation: Claude subscription backs off after WriteFailed" {
+    const Cut = struct {
+        var left: u8 = 2;
+
+        fn operate(
+            ctx: ?*anyopaque,
+            op: std.Io.Operation,
+        ) std.Io.Cancelable!std.Io.Operation.Result {
+            if (op == .net_write and left > 0) {
+                left -= 1;
+                return .{ .net_write = error.ConnectionResetByPeer };
+            }
+            return testing.io.vtable.operate(ctx, op);
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.operate = Cut.operate;
+    var pool = try credential_pool.CredentialPool.open_memory();
+    defer pool.deinit();
+    var rot: PoolTestRotator = .{ .pool = &pool, .gpa = testing.allocator };
+    var h: Harness = undefined;
+    // The fake allows one connection per reply; two connections fail before the request.
+    try h.start(&.{
+        .{ .recorded = @embedFile("../providers/testdata/anthropic_text.sse") },
+        RECOVERY_SPARE,
+        RECOVERY_SPARE,
+    }, false);
+    defer h.close();
+    h.descriptor = @import("../providers/descriptor.zig").test_claude_subscription;
+    h.descriptor.base_url = h.server.url(&h.url_buffer);
+    h.native.config.credential_rotator = rot.rotator();
+    h.native.client.io.vtable = &vtable;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "continue" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "retry 1/4 transient\nretry 2/4 transient\nstart\ndelta DONE\n" ++
+            "retry end 2 transient\nend DONE\ndone\n",
+        out.written(),
+    );
+    try testing.expectEqual(6 * std.time.ns_per_s, h.retry_clock.monotonic);
+    try testing.expectEqual(0, rot.rotations);
+    try testing.expectEqual(1, (try h.finish_recovery()).len);
+}
+
 test "agent credential rotation: 429 and 5h window swap slot transparently without retry wait" {
     // no reference test: new multi-key and 5h-window rotation feature
     const window_reply: fake.Reply = .{

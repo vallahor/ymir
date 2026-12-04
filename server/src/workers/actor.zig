@@ -521,8 +521,11 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         else
                             .{};
                         try actor.note_set(run, run.state, run.cause, run.@"error", cut);
+                        run.previous_ended_ms = @max(run.previous_ended_ms, run.ended_ms);
+                        run.ended_ms = 0;
+                        run.nudged = false;
+                        try run.set(actor.gpa, "error", "");
                     } else try run.set(actor.gpa, "note", "");
-                    if (needs_retained_check(run)) try run.set(actor.gpa, "error", "");
                     // No text: it goes on from where it was (reference:
                     // src/worker_host/actor.odin:243, :330).
                     const text = if (r.text.len == 0) RETRY_TEXT else r.text;
@@ -701,7 +704,11 @@ fn tool_seen(actor: *Actor, a: Activity, now_ms: i64, out: *Effects) Error!void 
     const same = a.tool and run.tool_since_ms > 0 and
         std.mem.eql(u8, run.tool_name, a.name) and std.mem.eql(u8, run.tool_call, a.call);
     if (!same) {
-        if (run.long_running) try out.add(.{ .persist = a.run });
+        if (a.tool or run.tool_since_ms > 0) {
+            // Publish the new call (or its end), not repeated output of the same call.
+            entry.shown = null;
+            try out.add(.{ .persist = a.run });
+        }
         long_end(run);
         try run.set(actor.gpa, "tool_name", if (a.tool) a.name else "");
         try run.set(actor.gpa, "tool_call", if (a.tool) a.call else "");

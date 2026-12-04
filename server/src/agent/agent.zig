@@ -2251,7 +2251,8 @@ fn call_with_rotation(
             return outcome;
         };
         const rotatable = can_rotate and collect.retryable_base() and
-            (end.status == 429 or end.class == .quota or end.class == .auth);
+            ((end.class == .transient and end.status == 429) or
+                end.class == .quota or end.class == .auth);
         if (rotatable) {
             const next_idx: u1 = buf_idx ^ 1;
             const failure: CredentialRotator.Failure = .{
@@ -4762,8 +4763,9 @@ const Collect = struct {
         lines.open = true;
     }
 
-    fn can_retry(context: *anyopaque) bool {
+    fn can_retry(context: *anyopaque, before_reply_loss: bool) bool {
         const collect: *Collect = @ptrCast(@alignCast(context));
+        if (before_reply_loss) return collect.retryable_base();
         return collect.retryable();
     }
 
@@ -4986,7 +4988,7 @@ const Collect = struct {
                 native.wake.call();
             },
             .retry_end => |end| if (collect.stream) {
-                if (collect.suppress_retry_events) {
+                if (collect.suppress_retry_events and end.class == .quota) {
                     var copy = end;
                     copy.message = try arena.dupe(u8, end.message);
                     collect.deferred_retry_end = copy;

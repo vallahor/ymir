@@ -182,6 +182,9 @@ pub const FailClass = enum {
     permanent,
 };
 
+// Anthropic returns a 429 with this message for a model that needs paid usage credits.
+pub const MODEL_CREDITS_REQUIRED = "Usage credits are required for this model.";
+
 pub const Failure = struct {
     class: FailClass,
     /// The provider's text; it stays first in every text made from it.

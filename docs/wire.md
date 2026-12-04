@@ -276,6 +276,8 @@ Notes on the served methods:
   `plan`, `step`, `model`, `usage`, `name`, `task`, `agent`, `role`, `phase`, `reason`, `activity`, `needs_you`,
   `paused`, `held_by`, `held_reason`, `diff_add`, `diff_del`, `diff_files`, `diff_ready`, `parent_id`, `of`, `depth`,
   `started_ms`, `ended_ms`, `worktree`, `base`, `result`, `error` and `plan_summary`.
+  Optional `running_tool` carries the current `call` (the first line, at most 120 bytes) and
+  `since_ms` (Unix time in milliseconds). No running tool clears the previous call.
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
