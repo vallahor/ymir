@@ -2510,23 +2510,12 @@ fn draw_session(
 fn side_target_button(ctx: *Context, show: bool, size: f32) Error!ymui.element.Interaction {
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "target_actions",
-        .semantic = .button,
-        .width = .{ .fixed = size },
-        .height = .{ .fixed = size },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    if (show) {
-        _ = try ymui.label(ctx, @src(), Icon.more.glyph(), .{
-            .icon = .more,
-            .icon_size = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-    }
-    ymui.element.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const more = ymui.components.Icon.new(.more).icon_size(.small).text_color(.muted);
+    try tree.lower(ctx, div().with_id(id).tag("target_actions").semantic(.button)
+        .w(.{ .fixed = size }).h(.{ .fixed = size }).justify_center().items_center()
+        .child(if (show) more else .none));
     if (hit.hovered) try ymui.Tooltip.new(id).text("Actions").side(.above).show(ctx);
     return hit;
 }
