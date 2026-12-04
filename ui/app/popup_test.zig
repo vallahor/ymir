@@ -219,7 +219,12 @@ test "settings shortcut: Command comma toggles the page unless a card owns the k
     try screen.t.push(.{ .key = comma });
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("settings_window") != null);
-    try testing.expect(screen.ctx.find_tag("composer") == null);
+    const composer = screen.ctx.find_tag("composer") orelse return error.TagNotFound;
+    const target = screen.ctx.target_of(composer) orelse return error.TargetNotFound;
+    try testing.expectEqual(.occluded, screen.ctx.match_point(target.box.center(), target));
+    try screen.t.write_text("blocked");
+    try screen.settle();
+    try testing.expectEqualStrings("Draft,", screen.app.composer.text());
     try testing.expect(screen.ctx.find_tag("thinking") != null);
     const page = "\"General\" tag=settings_page";
     try testing.expect(std.mem.find(u8, screen.t.recorded(), page) != null);
