@@ -287,6 +287,16 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |x| x.border_dash = dash;
         return e;
     }
+    /// Square bottom corners under the rounded top ones (a tab that meets its card).
+    pub fn square_bottom(e: Element) Element {
+        if (node_of(e)) |n| n.flags.square_bottom = true;
+        return e;
+    }
+    /// The curve that joins a tab's bottom corners to the card under it.
+    pub fn join(e: Element, value: command.BottomJoin) Element {
+        if (extra_of(e)) |x| x.join = value;
+        return e;
+    }
     /// A pixel border drawn over the content: the padding takes no room for it.
     pub fn overlay_border(e: Element) Element {
         if (node_of(e)) |n| n.flags.overlay_border = true;
@@ -858,7 +868,8 @@ const Flags = packed struct(u32) {
     advance_width: bool = false,
     pre_hit: bool = false,
     snap_fill_origin: bool = false,
-    _pad: u9 = 0,
+    square_bottom: bool = false,
+    _pad: u8 = 0,
 };
 
 const Kind = enum(u8) { div, text, widget, view };
@@ -924,6 +935,8 @@ const Extra = struct {
     inset_y: ?f32 = null,
     /// The caller's scroll offset of the children (`child_offset`).
     child_offset: clay.Vector2 = .{},
+    /// The bottom join from `join`.
+    join: command.BottomJoin = .none,
     /// The paint inset from `paint_inset_y`.
     paint_inset_y: f32 = 0,
     /// The fill alpha cap from `fill_alpha_max`.
@@ -1294,6 +1307,8 @@ pub const Window = struct {
         var options = box_options(window.context(), window, node, x, .row);
         options.fill_override = x.fill_override;
         options.snap_fill_origin = node.flags.snap_fill_origin;
+        options.square_bottom = node.flags.square_bottom;
+        options.join = x.join;
         return options;
     }
 
@@ -2007,6 +2022,7 @@ fn open_div(
         .border_dash = x.border_dash,
         .border = look.border,
         .radius = look.radius,
+        .join = x.join,
         .paint_inset_y = x.paint_inset_y,
         .fill_alpha_max = x.fill_alpha_max,
         .popup_shadow = node.flags.popup_shadow,
@@ -2116,8 +2132,8 @@ fn div_declaration(
         .corner_radius = .{
             .top_left = radius,
             .top_right = radius,
-            .bottom_left = radius,
-            .bottom_right = radius,
+            .bottom_left = if (node.flags.square_bottom) 0 else radius,
+            .bottom_right = if (node.flags.square_bottom) 0 else radius,
         },
         .floating = if (float.to == .none) .{} else .{
             .attach_to = float.to,

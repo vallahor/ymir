@@ -98,6 +98,8 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
   `.snap_fill_origin()` puts the fill on whole logical points. `.paint_inset_y(v)` paints the fill
   and the border `v` in from the top and the bottom, and keeps the layout and hit box (a chip
   inside its line). `.fill_alpha_max(a)` caps the alpha of the painted fill (a faint code tint).
+  `.square_bottom()` squares the bottom corners under rounded top ones, and `.join(.curved)` or
+  `.join(.flush_left)` curves them into the card under the box (a tab on its strip).
 - Behavior: `tag`, `style(StyleId)`, `selected`, `disabled`, `focusable`, `tab_index`,
   `no_tab_stop`, `control(ControlSize)`, `size(ControlSize)`, `semantic`, `accessible_label`,
   `label`, `tooltip`, `tooltip_with`, `overflow_hidden`, `overflow_x_hidden`,
