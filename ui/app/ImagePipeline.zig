@@ -959,7 +959,7 @@ pub fn draw_row(
         var row_w: f32 = 0;
         while (j < srcs.len) : (j += 1) {
             const sz = pipeline.thumb_size(srcs[j], max_w, max_height, scale, small_h);
-            const w = sz.width + if (j > i) gap else 0;
+            const w = sz.width + 2 * thumb_border(ctx) + if (j > i) gap else 0;
             if (j > i and row_w + w > max_w) break;
             row_w += w;
         }
@@ -1007,23 +1007,30 @@ pub fn draw_thumb(
     var name_buf: [256]u8 = undefined;
     const named = pipeline.image_name(&name_buf, src);
     const cap_h: f32 = if (named != null) small_h + 2 * scale else 0;
-    const total_h = sz.height + 2 * THUMB_GAP * scale + cap_h;
+    // The border goes around the image, not over it: the native paint draws a filled box's
+    // border under its children, so an image of the whole box hid it (one side showed where
+    // the row pushed the image right by the border width).
+    const border = thumb_border(ctx);
+    const box_w = sz.width + 2 * border;
+    const box_h = sz.height + 2 * border;
+    const total_h = box_h + 2 * THUMB_GAP * scale + cap_h;
     if (!emit) return total_h;
 
     const entry = try pipeline.get(gpa, src, ctx.now_ms);
+    const shown = !entry.loading and sz.known and entry.source != null;
     const key_hash = std.hash.Wyhash.hash(scope, src);
     var tree = elements.open(ctx);
     defer tree.close();
     const column_look = div().key(key_hash).flex_col().tag("img_thumb")
-        .w(.{ .fixed = @max(sz.width, 220 * scale) }).py(.xs);
+        .w(.{ .fixed = @max(box_w, 220 * scale) }).py(.xs);
     var column = try tree.begin(ctx, if (right_aligned) column_look.items_end() else column_look);
     defer column.end(ctx);
 
-    // The image fills the box, so the border takes no room and draws over the image edge: with
-    // room, the row pushed the image 1 border right and it hid the top, right and bottom sides.
     const frame = try column.begin(ctx, div().key(key_hash ^ 1).tag("img_thumb_box")
-        .w(.{ .fixed = sz.width }).h(.{ .fixed = sz.height }).bg(.code).rounded(.card).border_1()
-        .border_color(.border).overlay_border().justify_center().items_center());
+        .w(.{ .fixed = box_w }).h(.{ .fixed = box_h }).bg(.code)
+        // A shown image is square: a rounded outline would leave its corners outside.
+        .rounded(if (shown) .none else .card).border_1()
+        .border_color(.border).justify_center().items_center());
     if (entry.loading or !sz.known) {
         _ = try ymui.label(ctx, @src(), "Loading image", .{
             .role = .small,
@@ -1069,10 +1076,15 @@ pub fn draw_thumb(
         ctx,
         src,
         scope_item(scope),
-        @max(sz.width, 220 * scale),
+        @max(box_w, 220 * scale),
         right_aligned,
     );
     return total_h;
+}
+
+/// The width of the thumbnail border on each side of the image.
+fn thumb_border(ctx: *const ymui.Context) f32 {
+    return @floatFromInt(ctx.metrics.border(.thin));
 }
 
 /// Draw an image caption and link to its original message.
