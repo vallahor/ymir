@@ -16,7 +16,8 @@ const FooterCx = elements.Cx(Footer);
 const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
     status_file.THINKING_LABEL_BYTES_MAX;
 
-pub const Action = enum { none, model, access, send, steer, stop, pick_files };
+pub const Action = enum { none, model, access, send, steer, stop, mic, pick_files };
+pub const Voice = enum(u8) { off, idle, permission, recording, decoding };
 pub const Submission = enum(u8) {
     empty,
     missing_command,

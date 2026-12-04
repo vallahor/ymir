@@ -914,6 +914,8 @@ fn app_loop(
         .origin = .{ .project = loop.project_folder },
     } };
     defer github.deinit(renderer.io);
+    var mic: @import("Microphone.zig") = .{};
+    defer mic.deinit(app.gpa, renderer.io);
     var github_root: [std.fs.max_path_bytes]u8 = undefined;
     var terminals: @import("TerminalRuntime.zig") = .{};
     defer terminals.deinit(app.gpa);
@@ -1128,6 +1130,8 @@ fn app_loop(
             .environ = loop.environ,
             .mode = .window,
         })) pending = .intent;
+        const voice_home = home orelse loop.environ.get("USERPROFILE");
+        if (mic.pump(app, renderer.io, voice_home, renderer.now_ms())) pending = .intent;
         const clock = ymir_app.ProviderUsage.Clock.read(renderer.io);
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
@@ -1139,7 +1143,8 @@ fn app_loop(
         }
         const due = renderer.frame_delay(schedule, pending != null);
         const poll_ms = @TypeOf(terminals).POLL_MS;
-        var timeout_ms = if (github.future != null or terminals.running())
+        var timeout_ms = if (github.future != null or terminals.running() or
+            mic.stream != null or mic.future != null or app.composer.voice == .permission)
             @min(due orelse poll_ms, poll_ms)
         else
             due;
