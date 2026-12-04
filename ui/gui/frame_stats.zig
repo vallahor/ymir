@@ -25,6 +25,11 @@ pub const Calls = struct {
     tint: u32 = 0,
     upload: u32 = 0,
     upload_rgba_bytes: u64 = 0,
+
+    pub fn total(calls: Calls) u32 {
+        return calls.clear + calls.draw_color + calls.fill + calls.clip + calls.flush +
+            calls.texture + calls.tint + calls.upload;
+    }
 };
 
 pub const Sample = struct {
