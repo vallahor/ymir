@@ -5305,11 +5305,13 @@ pub const App = struct {
             .empty;
         const pixels = ctx.metrics.unit == .pixel;
         var width = center.width;
+        var row: ?elements.Tree = null;
         if (pixels) {
             width = app.status_width(ctx, width);
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+            row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .justify_center());
         }
-        defer if (pixels) ymui.row_end(ctx);
+        defer if (row) |box| box.end(ctx);
         app.status.compact_blocked = app.command_running() or
             app.timeline.running_compactions > 0 or app.switching;
         app.status.held_suppressed = app.agent_exited or app.switching;
