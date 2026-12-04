@@ -507,6 +507,7 @@ fn gate_in_root(
             .case_jobs = case_jobs,
             .base = options.base,
             .reference = reference,
+            .conformance = options.steps.contains(.conformance),
         });
         const log = try common.join(arena, &.{ out, try arena.print("{t}.log", .{step}) });
         try output.print("gate: {t}\n", .{step});
@@ -566,6 +567,8 @@ const StepInputs = struct {
     case_jobs: u32,
     base: []const u8,
     reference: []const u8,
+    /// The conformance step runs too: the test step also compiles its server.
+    conformance: bool,
 };
 
 /// The command of a step, run in the clone.
@@ -575,7 +578,9 @@ fn step_argv(arena: Allocator, step: Step, in: StepInputs) error{OutOfMemory}![]
     return switch (step) {
         .fetch => arena.dupe([]const u8, &.{ z, "build", "--fetch" }),
         .fmt => arena.dupe([]const u8, &.{ z, "fmt", "--check", "--exclude", "zig-pkg", "." }),
-        .@"test" => arena.dupe([]const u8, &.{ z, "build", "test", "-Dgui", "--summary", "all", j }),
+        .@"test" => if (in.conformance) arena.dupe([]const u8, &.{
+            z, "build", "test", "conformance_server", "-Dgui", "--summary", "all", j,
+        }) else arena.dupe([]const u8, &.{ z, "build", "test", "-Dgui", "--summary", "all", j }),
         .conformance => arena.dupe([]const u8, &.{ z, "build", "conformance", j }),
         .doc_check => arena.dupe([]const u8, &.{ z, "build", "doc_check", j }),
         .reference_tests => arena.dupe(
@@ -801,7 +806,34 @@ test "gate: the headless step passes the case jobs" {
         .case_jobs = 4,
         .base = "main",
         .reference = "ref",
+        .conformance = true,
     });
     try std.testing.expectEqual(6, argv.len);
     try std.testing.expectEqualStrings("-Dheadless_jobs=4", argv[5]);
+}
+
+test "gate: the test step compiles the conformance server only when conformance runs" {
+    // no reference test: a new gate step order
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var in: StepInputs = .{
+        .zig = "zig",
+        .jobs = "-j2",
+        .case_jobs = 4,
+        .base = "main",
+        .reference = "ref",
+        .conformance = true,
+    };
+    const both = try step_argv(arena, .@"test", in);
+    const want_both = [_][]const u8{
+        "zig", "build", "test", "conformance_server", "-Dgui", "--summary", "all", "-j2",
+    };
+    try std.testing.expectEqual(want_both.len, both.len);
+    for (want_both, both) |want, got| try std.testing.expectEqualStrings(want, got);
+    in.conformance = false;
+    const alone = try step_argv(arena, .@"test", in);
+    const want_alone = [_][]const u8{ "zig", "build", "test", "-Dgui", "--summary", "all", "-j2" };
+    try std.testing.expectEqual(want_alone.len, alone.len);
+    for (want_alone, alone) |want, got| try std.testing.expectEqualStrings(want, got);
 }

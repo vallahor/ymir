@@ -287,6 +287,10 @@ pub fn build(b: *std.Build) void {
         "conformance",
         "Run the script corpus (NAME... after -- limits it)",
     ).dependOn(&conformance.step);
+    // The gate compiles this server in its test step, in the build slot that the long server
+    // test run leaves free; its conformance step then only runs the corpus.
+    b.step("conformance_server", "Compile the server that conformance runs")
+        .dependOn(&conformance_exe.step);
     const doc_check = gate_run(b, "doc_check");
     doc_check.addArtifactArg(exe);
     // The doc check builds the C plugin example of docs/plugins.md with this zig and runs the

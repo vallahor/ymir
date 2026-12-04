@@ -18,6 +18,8 @@ is `tools/gate/gate.zig`.
 4. It runs the steps in this order, each with its log file: `fetch` (`zig build --fetch`), `fmt`
    (`zig fmt --check --exclude zig-pkg .`), `test` (`zig build test -Dgui --summary all`), `conformance`,
    `doc_check` and `headless` (`zig build headless -Dgui -Dheadless_jobs=N`). Each build gets `-j2`.
+   When `conformance` runs too, the `test` step also builds `conformance_server`: its ReleaseSafe
+   compile uses the build slot that the long server test run leaves free.
    The port parity checks ended (user decision 2026-12-03,
    `docs/lessons/decisions/port-parity-checks-end.md`): `reference_tests` (with BASE) and `parity`
    (`zig build codemode_parity`) run only when `-Dgate_steps` names them. Parity runs only when both
