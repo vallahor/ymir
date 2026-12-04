@@ -3246,6 +3246,64 @@ test "message footer: keep order, gap and icon size at both densities" {
     }
 }
 
+// The app runs the selection input before the timeline draws. A press on the top of a footer
+// button is within the hit pad of the text line above it: the button must take the press, and
+// no selection may start.
+test "message footer: Copy and Copy turn as Markdown take a press near the text above" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var frame_state: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        defer frame_state.deinit();
+        frame_state.renderer.deinit();
+        const metrics = ymui.metrics.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
+        frame_state.renderer = .init(gpa, metrics.with_density(density));
+        frame_state.select = true;
+        frame_state.tz_offset_s = 0;
+        const arena = frame_state.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+            \\{"id":"u","kind":"user_message","status":"completed",
+            \\"at":"2025-10-29T14:03:22Z","data":{"text":"fix the build"}},
+            \\{"id":"a","kind":"agent_message","status":"completed",
+            \\"at":"2025-10-29T14:04:25Z","data":{"text":"Fixed the build."}}]}
+        , .{ .ignore_unknown_fields = true });
+        try frame_state.timeline.load(arena, snapshot);
+        const ctx = frame_state.ctx;
+        const layout = try ymui.renderer.run_frame(ctx, &frame_state.renderer, &frame_state);
+        const reply = try label_center(&layout, "Fixed the build.");
+        try frame_state.renderer.push(.{ .motion = .{ .position = reply } });
+        _ = try frame_state.record();
+
+        try press_top_of(&frame_state, "copy_turn_md");
+        try testing.expectEqual(null, frame_state.view.selection.anchor);
+        try testing.expectEqualStrings(
+            "## User\n\nfix the build\n\n## Assistant\n\nFixed the build.",
+            frame_state.renderer.clipboard_text(),
+        );
+        const turn_copied = try frame_state.record();
+        try testing.expect(std.mem.find(u8, turn_copied, "\"Copied\"") != null);
+
+        try press_top_of(&frame_state, "copy_message");
+        try testing.expectEqual(null, frame_state.view.selection.anchor);
+        try testing.expectEqualStrings("Fixed the build.", frame_state.renderer.clipboard_text());
+    }
+}
+
+/// A click one pixel below the top edge of the element with `tag`, press and release in one
+/// frame, as the app gets it.
+fn press_top_of(frame_state: *MarkdownFrame, tag: []const u8) !void {
+    const ctx = frame_state.ctx;
+    const id = ctx.find_tag(tag) orelse return error.MissingButton;
+    const box = ctx.box_of(id) orelse return error.MissingButtonBox;
+    const at: ymui.event.Point = .{ .x = box.center().x, .y = box.y + 1 };
+    try frame_state.renderer.push(.{ .motion = .{ .position = at } });
+    const press: ymui.event.Mouse = .{ .button = .left, .action = .press, .position = at };
+    var release = press;
+    release.action = .release;
+    try frame_state.renderer.push(.{ .mouse = press });
+    try frame_state.renderer.push(.{ .mouse = release });
+    _ = try frame_state.record();
+}
+
 // reference: src/gui/app_msg_actions.odin:89-91 (the time is local: local_offset_s, then
 // format_hm)
 test "message footer: the time is the local time of the message, not UTC" {
