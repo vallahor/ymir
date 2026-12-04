@@ -5,6 +5,10 @@
 //! an install with its steps, the `never` of the offer). A client's loop calls `perform` after
 //! each frame and `apply` for each message it reads.
 
+test {
+    _ = @import("diff_pending_test.zig");
+}
+
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
@@ -751,39 +755,71 @@ fn perform_intent(
     }
 }
 
-/// The live working tree, including staged changes. `call` queues intervening events;
-/// no other session can become current until this reply has been copied into the view.
+/// Send the Git request; only the host pump takes its result. Recorded sources stay local.
 fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = app.current() orelse return;
+    if (app.diff.request) |*pending| {
+        if (pending.id == client.diff_id and pending.current(app)) {
+            pending.refresh_again = true;
+            return;
+        }
+    }
+    app.diff.request = null;
+    client.cancel_diff();
     if (app.diff.pick.recorded()) return load_recorded(app, arena);
-    const active_worker: ?[]const u8 = if (app.active_worker_tab()) |tab|
-        app.worker_tab_id(tab)
-    else
-        null;
-    const against: []const u8 = if (app.diff.pick == .uncommitted) "HEAD" else app.diff.base();
-    const result = client.call(arena, .@"vcs/diff", .{
+    const id = client.begin_diff(.{
         .session = session,
-        .against = against,
-        .worker = active_worker,
-    }) catch |err| switch (err) {
-        error.Remote => {
-            if (client.last_error.kind == .unsupported and client.last_error.missing_git_worktree) {
-                app.diff.no_git = true;
-                app.diff.pick = .all;
-                return load_recorded(app, arena);
-            }
-            app.diff.set_error(client.last_error.message());
-            return error.Remote;
-        },
-        else => |other| return other,
+        .against = if (app.diff.pick == .uncommitted) "HEAD" else app.diff.base(),
+        .worker = if (app.active_worker_tab()) |tab| app.worker_tab_id(tab) else null,
+    }) catch |err| return diff_failure(app, client, arena, err);
+    app.diff.request = .init(app, id);
+}
+
+fn diff_failure(app: *App, client: *Client, arena: Allocator, err: Error) Error!void {
+    if (err == error.Remote) {
+        if (client.last_error.kind == .unsupported and client.last_error.missing_git_worktree) {
+            app.diff.no_git = true;
+            app.diff.pick = .all;
+            return load_recorded(app, arena);
+        }
+        app.diff.set_error(client.last_error.message());
+    }
+    return err;
+}
+
+fn finish_diff(app: *App, client: *Client, arena: Allocator) Error!bool {
+    const pending = app.diff.request orelse {
+        client.cancel_diff();
+        return false;
     };
+    if (pending.id != client.diff_id or !pending.current(app)) {
+        app.diff.request = null;
+        client.cancel_diff();
+        return true;
+    }
+    if (client.diff_wait_ms() != 0) return false;
+    app.diff.request = null;
+    if (pending.refresh_again) {
+        client.cancel_diff();
+        app.diff_pending = true;
+        return true;
+    }
+    const result = client.take_diff(arena) catch |err| {
+        try diff_failure(app, client, arena, err);
+        return true;
+    };
+    try install_diff(app, arena, result.?);
+    return true;
+}
+
+fn install_diff(app: *App, arena: Allocator, result: wire.Result(.@"vcs/diff")) Error!void {
     const files = try ymir_client.diff.files_from_result(
         arena,
         result,
         @import("diff_view.zig").FILES_MAX,
     );
     app.diff.truncated = result.truncated or files.truncated;
-    if (active_worker != null) {
+    if (app.active_worker_tab() != null) {
         app.diff.worker.set(
             true,
             result.worktree orelse "",
@@ -3018,6 +3054,12 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
     var changed = false;
     for (0..MESSAGES_PER_PASS_MAX) |_| {
         const polled = try client.poll_message(arena);
+        if (finish_diff(app, client, arena)) |finished| {
+            changed = changed or finished;
+        } else |err| {
+            try report(app, client, "load_diff", err);
+            changed = true;
+        }
         const message = polled orelse {
             if (!app.status.model_catalog_due or app.turn_running()) return changed;
             const id = try arena.dupe(u8, app.current() orelse return changed);
@@ -3102,6 +3144,7 @@ pub fn mark_disconnected(app: *App, client: *Client) void {
 
 /// Preserve the app projection while the transport is offline or stopping.
 pub fn freeze_deliveries(app: *App) void {
+    app.diff.request = null;
     app.status.usage.connected(false);
     app.card.answered = false;
     // A runner can exit during the gap. Durable replay alone cannot account for a pending
