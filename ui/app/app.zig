@@ -4816,6 +4816,7 @@ pub const App = struct {
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
         const before = app.active_worker_tab();
+        var flow: ?elements.Tree = null;
         if (pixels) {
             const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
             const underlined = before == null and empty and
@@ -4824,7 +4825,8 @@ pub const App = struct {
                 if (!app.panels.shown(.right)) app.toggle_side(.right);
             }
             try frame_layout.pane_body_begin(ctx, @src(), !underlined);
-            _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+            flow = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+                .size_full());
         } else if (center.cell_tab) {
             if (app.worker_tab_count() > 0) {
                 if (try diff_view.main_strip(&app.diff, ctx, sizes, app, false)) {
@@ -4836,8 +4838,8 @@ pub const App = struct {
         // never Main's composer or request card. On return, input resumes next frame.
         if (app.active_worker_tab() != null or before != null) {
             if (app.active_worker_tab()) |tab| try app.draw_worker(ctx, tab, center);
-            if (pixels) {
-                ymui.column_end(ctx);
+            if (flow) |box| {
+                box.end(ctx);
                 ymui.column_end(ctx);
             }
             frame_layout.card_end(ctx);
@@ -4870,7 +4872,7 @@ pub const App = struct {
                 },
                 .open => |index| app.ask(.{ .open = index }),
             }
-            ymui.column_end(ctx);
+            flow.?.end(ctx);
             ymui.column_end(ctx);
             frame_layout.card_end(ctx);
             return;
@@ -5054,9 +5056,14 @@ pub const App = struct {
             .images_folded = app.client_settings.images_folded,
         };
         const has_queue_block = steer_lines > 0 or (local != null and (queue_lines > 0 or recover_lines > 0));
+        var queue_row: ?elements.Tree = null;
+        var queue_column: ?elements.Tree = null;
         if (pixels and has_queue_block) {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
-            _ = try ymui.column_begin(ctx, @src(), .{ .width = .{ .fixed = width } });
+            var tree = elements.open(ctx);
+            queue_row = try tree.begin(ctx, div().at(@src()).w(.grow).justify_center());
+            queue_column = try queue_row.?.begin_and_close(ctx, div().at(@src()).flex_col()
+                .w(.{ .fixed = width }));
+            tree.close();
         }
         const steer = try pending.draw(
             ctx,
@@ -5146,13 +5153,11 @@ pub const App = struct {
                     .kind = .send,
                 } });
         }
-        if (pixels and has_queue_block) {
-            ymui.column_end(ctx);
-            ymui.row_end(ctx);
-        }
+        if (queue_column) |box| box.end(ctx);
+        if (queue_row) |box| box.end(ctx);
         if (finding and !app.view.find.shown) app.focus = app.view.find.saved_pane;
-        if (pixels) {
-            ymui.column_end(ctx);
+        if (flow) |box| {
+            box.end(ctx);
             if (center.notice) try app.draw_notice(ctx, center);
             if (center.status_lines > 0) try app.draw_status(ctx, center);
         }
@@ -5163,15 +5168,12 @@ pub const App = struct {
         if (popup != .none and !above and !anchored_popup and !card_above) try app.draw_popup(ctx, popup, card_row);
         // The menu, the file list, the dialog card and the grammar notice float above the
         // composer: its box is their parent.
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .align_x = .center,
-            .padding_bottom = if (pixels) .lg else .none,
-        });
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "composer_area",
-            .width = .{ .fixed = width },
-        });
+        var composer_tree = elements.open(ctx);
+        const composer_row = try composer_tree.begin(ctx, div().at(@src()).w(.grow)
+            .justify_center().pb(if (pixels) .lg else .none));
+        const composer_area = try composer_row.begin_and_close(ctx, div().at(@src())
+            .tag("composer_area").flex_col().w(.{ .fixed = width }));
+        composer_tree.close();
         const caret_menu = above and popup == .menu and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
         if (pixels) {
@@ -5234,8 +5236,8 @@ pub const App = struct {
         }
         // The model and access pickers need the chip IDs declared by the composer footer.
         if (anchored_popup or (caret_menu and typed.focused)) try app.draw_popup(ctx, popup, card_row);
-        ymui.column_end(ctx);
-        ymui.row_end(ctx);
+        composer_area.end(ctx);
+        composer_row.end(ctx);
         switch (typed.action) {
             .none => {},
             .model, .access => {
