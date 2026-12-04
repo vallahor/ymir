@@ -1,0 +1,10 @@
+# audit F1: a menu's rows sit 2 px (Space.xs) inside the card, so the hover fill touches the
+# rounded border. menu layout uses p-1 (4 px). Coverage: the menu opens and its rows hover.
+wait "Send a prompt to start"
+rclick "alpha two"
+wait "=Rename"
+move "=Rename"
+wait 200
+dump "Rename"
+dump "Reveal in Finder"
+quit

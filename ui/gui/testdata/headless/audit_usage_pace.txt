@@ -1,0 +1,11 @@
+# audit F3: the usage popover's "Under pace" text is drawn in diff_add, a diff background token
+# (#14221d in Targino), so it is near invisible on the popover. It must use a text tone (success).
+wait "Send a prompt to start"
+usage-host 1795435201000 "[\"x-ymir/usage\"]"
+usage-reply usage_data/audit_usage_pace.json
+expect "=wk"
+move "=10%"
+wait "=Claude usage"
+dump-color "pace"
+expect-color "=Under pace" #82af5f
+quit
