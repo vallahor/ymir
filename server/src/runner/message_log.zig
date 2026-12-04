@@ -13,9 +13,44 @@ db: sqlite.Db,
 /// The table exists. A session file gets `agent_message` at its first append, so a
 /// session that never had a message has no table.
 has_rows_table: bool = false,
+has_request_table: bool = false,
 
 pub fn log(message_log: *MessageLog) transcript.Log {
-    return .{ .context = message_log, .append_fn = append, .newest_fn = newest, .skills_fn = skill_rows };
+    return .{
+        .context = message_log,
+        .append_fn = append,
+        .newest_fn = newest,
+        .skills_fn = skill_rows,
+        .request_sink = .session,
+    };
+}
+
+pub fn record_request(
+    log_store: *MessageLog,
+    kind: types.RequestKind,
+    time: types.RequestTime,
+) void {
+    log_store.insert_request(kind, time) catch |err| {
+        std.log.warn("message log: provider request was not stored: {t}", .{err});
+    };
+}
+
+fn insert_request(log_store: *MessageLog, kind: types.RequestKind, time: types.RequestTime) !void {
+    const db = log_store.db;
+    db.lock();
+    defer db.unlock();
+    if (!log_store.has_request_table) {
+        try db.exec(schema.in_place.provider_request.sql);
+        log_store.has_request_table = true;
+    }
+    var stmt = try db.prepare("INSERT INTO provider_request" ++
+        " (kind, request_start_ms, request_end_ms, first_token_ms) VALUES (?,?,?,?)");
+    defer stmt.finalize();
+    try stmt.bind_text(1, @tagName(kind));
+    try stmt.bind_int(2, time.request_start_ms);
+    try stmt.bind_int(3, time.request_end_ms);
+    if (time.first_token_ms) |ms| try stmt.bind_int(4, ms);
+    _ = try stmt.step();
 }
 
 fn from(context: ?*anyopaque) *MessageLog {

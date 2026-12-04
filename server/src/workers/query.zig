@@ -108,6 +108,11 @@ const Field = enum {
     tool,
     stop,
     cache_read,
+    ops,
+    ops_dropped,
+    request_start_ms,
+    request_end_ms,
+    first_token_ms,
     key,
     value,
     author,
@@ -227,6 +232,36 @@ const entities = std.EnumArray(From, Entity).init(.{
                 .kind = .integer,
                 .column = "data",
                 .path = "$.usage.cacheRead",
+            },
+            .{
+                .name = .ops,
+                .kind = .text,
+                .column = "data",
+                .path = "$.ops",
+            },
+            .{
+                .name = .ops_dropped,
+                .kind = .integer,
+                .column = "data",
+                .path = "$.ops_dropped",
+            },
+            .{
+                .name = .request_start_ms,
+                .kind = .integer,
+                .column = "data",
+                .path = "$.request_start_ms",
+            },
+            .{
+                .name = .request_end_ms,
+                .kind = .integer,
+                .column = "data",
+                .path = "$.request_end_ms",
+            },
+            .{
+                .name = .first_token_ms,
+                .kind = .integer,
+                .column = "data",
+                .path = "$.first_token_ms",
             },
         },
         .shown = &.{ .n, .at, .role, .tool, .model },
@@ -1124,6 +1159,42 @@ pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
     return statement.step();
 }
 
+/// Project rows have a common supervisor. A worker's conversation grant follows parent
+/// links instead: sharing the supervisor does not make two workers parent and child.
+pub fn conversation_id(place: Place, id: []const u8) sqlite.Error!bool {
+    // An oracle acts for its source address; its role does not confer a wider tree.
+    if (std.mem.startsWith(u8, place.caller.id, "sup:")) return tree_id(place, id);
+    if (std.mem.eql(u8, id, place.caller.id) or std.mem.eql(u8, id, place.caller.session)) {
+        return true;
+    }
+    var row = try place.project.prepare(
+        \\WITH RECURSIVE chain(parent,depth) AS (
+        \\ SELECT parent,1 FROM main.run WHERE id=?1
+        \\ UNION ALL SELECT r.parent,c.depth+1 FROM main.run r JOIN chain c ON r.id=c.parent
+        \\ WHERE c.depth<?3
+        \\) SELECT 1 FROM chain WHERE parent=?2 LIMIT 1
+    );
+    defer row.finalize();
+    try row.bind_text(1, id);
+    try row.bind_text(2, place.caller.id);
+    try row.bind_int(3, @import("actor.zig").DEPTH_MAX);
+    return row.step();
+}
+
+/// The path and run tree authorize an id, not the file contents. Require the writer's
+/// owner row in the same database snapshot that supplies the conversation.
+pub fn session_owner(db: sqlite.Db, comptime schema: []const u8, id: []const u8) sqlite.Error!bool {
+    var meta = try db.prepare("SELECT type FROM pragma_table_list " ++
+        "WHERE schema='" ++ schema ++ "' AND name='meta' COLLATE NOCASE");
+    defer meta.finalize();
+    if (!try meta.step()) return false;
+    if (!std.mem.eql(u8, meta.column_text(0), "table")) return false;
+    var owner = try db.prepare("SELECT 1 FROM " ++ schema ++ ".meta WHERE k=0 AND id=?1");
+    defer owner.finalize();
+    try owner.bind_text(1, id);
+    return owner.step();
+}
+
 pub fn valid_id(id: []const u8) bool {
     if (id.len < 3 or id.len > 128) return false;
     for (id) |byte| {
@@ -1151,6 +1222,10 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
         const session = try session_path(place, arena, id);
         if (session.len == 0) return .{ .failed = true, .text = NO_SESSION };
         try attach(db, "ATTACH DATABASE ? AS conversation", session);
+        if (id.len != 0) {
+            try db.exec("BEGIN");
+            if (!try session_owner(db, "conversation", id)) return conversation_refusal(arena, id);
+        }
     }
     var statement = db.prepare(sql) catch |err| {
         if (builder.from == .messages and err == error.Sqlite and
@@ -1206,18 +1281,25 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
     };
     defer statement.finalize();
     try bind(statement, builder.args.items);
-    return render(arena, statement, limit, builder.scope_text);
+    return render_rows(arena, statement, limit, builder.scope_text, builder.from);
 }
 
 fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadError!Result {
     var statement = try db.prepare(sql);
     defer statement.finalize();
     try bind(statement, builder.args.items);
-    return render(builder.arena, statement, limit, builder.scope_text);
+    return render_rows(builder.arena, statement, limit, builder.scope_text, builder.from);
 }
 
 pub const NO_SESSION = "db: this agent keeps no session.db (a jsonl session); " ++
     "give a session or run id, or a path";
+
+fn conversation_refusal(arena: Allocator, id: []const u8) Allocator.Error!Result {
+    return .{ .failed = true, .text = try arena.print(
+        "query: of={s} is not of your session tree (your session and its runs)",
+        .{id},
+    ) };
+}
 
 pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
     const names = comptime blk: {
@@ -1256,11 +1338,9 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
             .failed = true,
             .text = "query: of is a session or run id (s_... or yw_...)",
         };
-        const allowed = tree_id(place, value.string) catch |err| return read_failure(arena, err);
-        if (!allowed) return .{ .failed = true, .text = try arena.print(
-            "query: of={s} is not of your session tree (your session and its runs)",
-            .{value.string},
-        ) };
+        const allowed = conversation_id(place, value.string) catch |err|
+            return read_failure(arena, err);
+        if (!allowed) return conversation_refusal(arena, value.string);
         builder.scope_text = try arena.print("session {s} (of your tree)", .{value.string});
     } else if (entities.get(from).database == .session) builder.scope_text = "your session";
     caller_step(place, &builder) catch |err| return read_failure(arena, err);
@@ -1358,16 +1438,30 @@ pub fn render(
     limit: u32,
     scope_text: []const u8,
 ) ReadError!Result {
+    return render_rows(arena, statement, limit, scope_text, null);
+}
+
+fn render_rows(
+    arena: Allocator,
+    statement: sqlite.Statement,
+    limit: u32,
+    scope_text: []const u8,
+    source: ?From,
+) ReadError!Result {
     const columns = statement.column_count();
     if (columns > COLUMNS_MAX) return error.TooBig;
     var header: [COLUMNS_MAX][]const u8 = undefined;
     var text: Writer.Allocating = .init(arena);
     var rows: Writer.Allocating = .init(arena);
+    var ops_column: ?usize = null;
     if (scope_text.len != 0) try text.writer.print("scope: {s}\n", .{scope_text});
     for (0..columns) |index| {
         if (index != 0) try text.writer.writeByte('\t');
         // A first step can reprepare the statement and free its column names.
         header[index] = try arena.dupe(u8, statement.column_name(@intCast(index)));
+        if (source == .messages and std.meta.stringToEnum(Field, header[index]) == .ops) {
+            ops_column = index;
+        }
         try text.writer.writeAll(header[index]);
     }
     try text.writer.writeByte('\n');
@@ -1387,7 +1481,20 @@ pub fn render(
                 try text.writer.writeByte('\t');
             }
             try rows.writer.print("{f}:", .{std.json.fmt(name, .{})});
-            try cell(arena, &rows.writer, &text.writer, statement, @intCast(index));
+            if (ops_column == index and statement.column_type(@intCast(index)) == .text) {
+                // json_extract returns arrays as SQL text. Only the typed query may unwrap one;
+                // a db() column aliased as "ops" must stay an ordinary bounded cell.
+                const value = statement.column_text(@intCast(index));
+                const OPS_BYTES_MAX = 16 * 1024;
+                if (value.len > OPS_BYTES_MAX) return error.TooBig;
+                if (value.len == 0 or value[0] != '[' or !try std.json.validate(arena, value)) {
+                    return error.Sqlite;
+                }
+                try rows.writer.writeAll(value);
+                try text.writer.writeAll(value);
+            } else {
+                try cell(arena, &rows.writer, &text.writer, statement, @intCast(index));
+            }
         }
         try rows.writer.writeByte('}');
         try text.writer.writeByte('\n');

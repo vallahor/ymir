@@ -673,6 +673,52 @@ pub fn call(
     sink: Sink,
     options: Options,
 ) Error!Outcome {
+    return call_measured(
+        client,
+        detached,
+        lookups,
+        gpa,
+        request,
+        descriptor,
+        credential,
+        abort,
+        sink,
+        options,
+        null,
+    );
+}
+
+/// At most one entry per logical attempt. A stale pooled connection is not a second call.
+pub const RequestTimes = struct {
+    items: [ATTEMPTS_MAX]types.RequestTime = undefined,
+    len: u32 = 0,
+
+    fn add(times: *RequestTimes, wall: i64, duration_ns: u64, first_ns: u64) void {
+        assert(times.len < ATTEMPTS_MAX);
+        assert(first_ns <= duration_ns);
+        const token_offset: i64 = @intCast(first_ns / std.time.ns_per_ms);
+        times.items[times.len] = .{
+            .request_start_ms = wall,
+            .request_end_ms = wall +| @as(i64, @intCast(duration_ns / std.time.ns_per_ms)),
+            .first_token_ms = if (first_ns == 0) null else wall +| token_offset,
+        };
+        times.len += 1;
+    }
+};
+
+pub fn call_measured(
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    lookups: *Lookups,
+    gpa: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+    credential: adapter.Credential,
+    abort: *Abort,
+    sink: Sink,
+    options: Options,
+    times: ?*RequestTimes,
+) Error!Outcome {
     const io = client.io;
     const entered = std.Io.Timestamp.now(io, .awake);
     const sent = try request_for(request, descriptor, options.mode);
@@ -739,6 +785,7 @@ pub fn call(
     // most one per attempt: the resend connects anew); the series ends before ATTEMPTS_MAX.
     // The spans of the outcome are the attempt's own, from its send.
     var attempt_start = start;
+    var attempt_wall = wall_ms(io, options);
     var reuse: Reuse = .pooled;
     while (outcome.attempts < ATTEMPTS_MAX) {
         if (abort.is_set()) {
@@ -750,6 +797,7 @@ pub fn call(
         outcome.attempts += 1;
         if (outcome.attempts > 1 and pass_reuse == .pooled) {
             attempt_start = std.Io.Timestamp.now(io, .awake);
+            attempt_wall = wall_ms(io, options);
             if (sink.attempt_again) |again| again(sink.context);
         }
         outcome.status = 0;
@@ -759,7 +807,7 @@ pub fn call(
         outcome.first_data_ns = 0;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const result = try attempt(
+        const pending = attempt(
             client,
             detached,
             lookups,
@@ -782,6 +830,12 @@ pub fn call(
             wall_ms(io, options),
             &outcome,
         );
+        // End the clock before backoff, feature recovery or a tool settled after the stream.
+        if (times) |log| {
+            const stale = if (pending) |result| result == .stale else |_| false;
+            if (!stale) log.add(attempt_wall, elapsed(io, attempt_start), outcome.first_data_ns);
+        }
+        const result = try pending;
         lookups.mark_used(io);
         switch (result) {
             .stale => {

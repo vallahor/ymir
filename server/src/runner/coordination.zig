@@ -10772,11 +10772,17 @@ const QueryFixture = struct {
                 .stop = .end_turn,
                 .cost = .unknown,
                 .usage = .{ .input = 3, .output = 4, .cache_read = 1 },
+                .request_time = .{
+                    .request_start_ms = 10,
+                    .request_end_ms = 13,
+                    .first_token_ms = 11,
+                },
             } },
             1,
         );
         try testing.expectEqual(1, rows.len);
         const session = fixture.main_db;
+        try session.exec("INSERT INTO meta (k,id,created) VALUES (0,'s_one',1)");
         try store.ensure(session, schema.in_place.agent_message, refusal);
         var statement = try session.prepare(
             "INSERT INTO agent_message (at,data) VALUES (1,?),(2,?)",
@@ -10785,7 +10791,8 @@ const QueryFixture = struct {
         try statement.bind_text(1, rows[0]);
         // This fixture supplies the stored tool name without adding an assistant tool call.
         try statement.bind_text(2,
-            \\{"role":"toolResult","content":[],"toolCallId":"c1","toolName":"read","isError":true}
+            \\{"role":"toolResult","content":[],"toolCallId":"c1","toolName":"read","isError":true,
+            \\"ops_dropped":0,"ops":[]}
         );
         _ = try statement.step();
         try session.exec("INSERT INTO setting (key,value,at) VALUES ('model','\"m/x\"',1)");
@@ -11678,6 +11685,124 @@ test "query reference: session scope for main and worker" {
     try expect_query_reference(&fixture, &QUERY_REFERENCE_WORKER);
 }
 
+test "query reference: named message projection checks its owner and preserves types" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const script =
+        \\local q=query{from='messages',of='s_one',order='n',select={
+        \\  'ops','ops_dropped','request_start_ms','request_end_ms','first_token_ms'}}
+        \\local a,b=q.rows[1],q.rows[2]; assert(#q.rows==2)
+        \\assert(a.request_start_ms==10 and a.request_end_ms==13 and a.first_token_ms==11)
+        \\assert(type(b.ops)=='table' and #b.ops==0 and b.ops_dropped==0)
+        \\assert(a.ops==nil and b.request_start_ms==nil); text('typed')
+    ;
+    const allowed = try fixture.run(script);
+    try testing.expect(!allowed.failed);
+    try testing.expectEqualStrings("typed", allowed.text);
+    try fixture.main_db.exec("UPDATE meta SET id='s_two' WHERE k=0");
+    const denied = try fixture.run(script);
+    try testing.expect(denied.failed);
+    try testing.expect(std.mem.find(u8, denied.text, "not of your session tree") != null);
+}
+
+test "explicit session paths and aliases require the current owner" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.memory.allocator();
+    const path = ".ymir/local/sessions/s_one/session.db";
+    try fixture.tmp.dir.symLink(testing.io, path, "repo/alias.db", .{});
+    const payload = "fixture-session-value";
+    try fixture.main_db.exec("INSERT INTO setting (key,value,at) VALUES " ++
+        "('probe','" ++ payload ++ "',1)");
+    for ([_][:0]const u8{
+        "SELECT 1", "UPDATE meta SET id='s_two' WHERE k=0", "DELETE FROM meta WHERE k=0",
+    }, 0..) |change, i| {
+        try fixture.main_db.exec(change);
+        for ([_][]const u8{ path, "alias.db", "session", "s_one" }) |name| {
+            const args = try std.json.Stringify.valueAlloc(arena, .{
+                .name = name,
+                .sql = "SELECT value FROM setting WHERE key='probe'",
+            }, .{});
+            const result = try fixture.db(args);
+            const visible = std.mem.find(u8, result.text, payload) != null;
+            try testing.expectEqual(i != 0, result.failed);
+            try testing.expectEqual(i == 0, visible);
+            if (i != 0) try testing.expect(std.mem.find(u8, result.details_json, payload) == null);
+        }
+    }
+}
+
+test "descendant conversation scope through transcript, db and messages" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.worker();
+    const arena = fixture.memory.allocator();
+    const ids = [_][]const u8{
+        "yw_b", "yw_grandchild", "yw_sibling", "yw_x", "yw_wrong", "yw_unknown",
+    };
+    const parents = [_][]const u8{ "yw_a", "yw_b", "sup:s_one", "sup:s_two", "yw_a", "yw_a" };
+    for (ids, parents, 0..) |id, parent_id, i| {
+        try db_module.run_put(fixture.runner.db, testing.allocator, &.{
+            .id = id,
+            .parent = parent_id,
+            .cwd = fixture.root,
+        }, if (i == 3) "s_two" else "s_one", null);
+        const path = try fixture.path(try arena.print(
+            "repo/.ymir/local/runs/{s}/session.db",
+            .{id},
+        ));
+        const Writer = @import("../session/session.zig").Writer;
+        const owner = if (i == 4) "yw_x" else id;
+        var writer = try Writer.open(testing.allocator, testing.io, path, owner, 1);
+        defer writer.close();
+        if (i == 5) try writer.db.exec("DROP TABLE meta");
+        var refusal: store.Refusal = .{};
+        try store.ensure(writer.db, schema.in_place.agent_message, &refusal);
+        try writer.db.exec(try arena.printSentinel(
+            "INSERT INTO agent_message (at,data) VALUES " ++
+                "(1,'{{\"role\":\"user\",\"model\":\"payload-{s}\"," ++
+                "\"content\":\"payload-{s}\"}}');" ++
+                "INSERT INTO setting (at,key,value) VALUES (1,'probe','payload-{s}')",
+            .{ id, id, id },
+            0,
+        ));
+    }
+    var pass = true;
+    for ([_]bool{ false, true }) |supervisor| {
+        if (supervisor) fixture.runner.coordinator.caller = .{
+            .id = "sup:s_one",
+            .session = "s_one",
+            .cwd = fixture.root,
+        };
+        for (ids, 0..) |id, i| {
+            const cases = [_][]const u8{
+                "text(transcript{{id='{s}'}}.text)",
+                "text(db{{name='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
+                "text(query{{from='messages',of='{s}',select='model'}}.rows[1].model)",
+                "text(query{{from='session_settings',of='{s}',select='value'}}.rows[1].value)",
+            };
+            inline for (cases) |source| {
+                const code = try arena.print(source, .{id});
+                const result = try fixture.run(code);
+                const allowed = i < 2 or (supervisor and i == 2);
+                const payload = try arena.print("payload-{s}", .{id});
+                const marker = if (allowed) payload else "not of your session tree";
+                const matched = std.mem.find(u8, result.text, marker) != null;
+                const leaked = !allowed and (std.mem.find(u8, result.text, payload) != null or
+                    std.mem.find(u8, result.details_json, payload) != null);
+                if (result.failed != !allowed or !matched or leaked) {
+                    std.debug.print("{s}: failed={}, {s}\n", .{ code, result.failed, result.text });
+                    pass = false;
+                }
+            }
+        }
+    }
+    try testing.expect(pass);
+}
+
 // reference: src/agent_core/query_test.odin:351
 test "query reference: oracle tree includes its own session and its main" {
     var fixture: QueryFixture = undefined;
@@ -11861,6 +11986,11 @@ const QUERY_REFERENCE_MAP = [_]struct {
             .{ .name = "input", .column = "data", .json_path = true },
             .{ .name = "output", .column = "data", .json_path = true },
             .{ .name = "cache_read", .column = "data", .json_path = true },
+            .{ .name = "ops", .column = "data", .json_path = true },
+            .{ .name = "ops_dropped", .column = "data", .json_path = true },
+            .{ .name = "request_start_ms", .column = "data", .json_path = true },
+            .{ .name = "request_end_ms", .column = "data", .json_path = true },
+            .{ .name = "first_token_ms", .column = "data", .json_path = true },
         },
     },
     .{

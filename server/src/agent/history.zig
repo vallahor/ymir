@@ -316,6 +316,8 @@ fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block 
                 .details = try arena.dupe(u8, result.details),
                 .completed_ms = result.completed_ms,
                 .script_calls = result.script_calls,
+                .ops = try arena.dupe(types.NestedOp, result.ops),
+                .ops_dropped = result.ops_dropped,
                 .file_calls = file_calls,
                 .refused = result.refused,
             } };

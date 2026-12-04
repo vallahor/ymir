@@ -456,6 +456,12 @@ pub const in_place = struct {
         \\CREATE TABLE agent_message (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
         \\ data TEXT NOT NULL, ctx_window INTEGER NOT NULL DEFAULT 0)
     };
+    /// session.db: native provider attempts, including retries and calls without an answer.
+    pub const provider_request: Object = .{ .name = "provider_request", .sql =
+        \\CREATE TABLE IF NOT EXISTS provider_request (n INTEGER PRIMARY KEY, kind TEXT NOT NULL,
+        \\ request_start_ms INTEGER NOT NULL, request_end_ms INTEGER NOT NULL,
+        \\ first_token_ms INTEGER)
+    };
     /// session.db: the audit of the user's `!!` shell lines, which bypass the policy check.
     /// Made at the first `!!` line of a session; a file without it is valid.
     pub const user_bypass: Object = .{ .name = "user_bypass", .sql =

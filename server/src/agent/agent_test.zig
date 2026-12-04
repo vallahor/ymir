@@ -2298,6 +2298,7 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
     try h.start(&replies, false);
     defer h.close();
     h.native.config.pricer = db_pricer.pricer();
+    h.retry_clock.set_wall_ms(1_800_000_000_000);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [128]u8 = undefined;
@@ -2336,11 +2337,17 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
     // Read the same rows as the benchmark, not the live totals or telemetry.
     var reader = try Sqlite.Db.open(database_path, .read_only);
     defer reader.close();
+    var attempts = try reader.prepare("SELECT request_start_ms, request_end_ms, first_token_ms " ++
+        "FROM provider_request WHERE kind='answer' ORDER BY n");
+    defer attempts.finalize();
     var rows = try reader.prepare("SELECT data FROM agent_message ORDER BY n");
     defer rows.finalize();
     const Role = enum { user, assistant, toolResult };
     const Answer = struct {
         role: Role,
+        request_start_ms: ?i64 = null,
+        request_end_ms: ?i64 = null,
+        first_token_ms: ?i64 = null,
         model: ?[]const u8 = null,
         usage: ?struct {
             input: u64,
@@ -2371,6 +2378,15 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
             try testing.expect(parsed.value.usage == null);
             continue;
         }
+        const started = parsed.value.request_start_ms orelse return error.MissingRequestStart;
+        const ended = parsed.value.request_end_ms orelse return error.MissingRequestEnd;
+        const first = parsed.value.first_token_ms orelse return error.MissingFirstToken;
+        try testing.expect(try attempts.step());
+        try testing.expectEqual(1_800_000_000_000, started);
+        try testing.expectEqual(started, attempts.column_int(0));
+        try testing.expectEqual(ended, attempts.column_int(1));
+        try testing.expectEqual(first, attempts.column_int(2));
+        try testing.expect(started <= first and first <= ended);
         const usage = parsed.value.usage orelse return error.MissingAnswerUsage;
         try testing.expectEqualStrings("fake/m", parsed.value.model orelse "");
         try testing.expectEqual(0, usage.cacheRead);
@@ -2393,6 +2409,7 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
         }
     }
     try testing.expect(!try rows.step());
+    try testing.expect(!try attempts.step());
 }
 
 // reference: src/harness/harness_test.odin:276
@@ -5534,6 +5551,19 @@ fn expect_stream_proof(wire: @import("../providers/descriptor.zig").Wire, env: [
     const assistant_row = try row_object(arena, log.rows.items[1]);
     const result_row = try row_object(arena, log.rows.items[2]);
     try testing.expectEqualStrings("toolResult", result_row.get("role").?.string);
+    try testing.expect(wire_result.get("ops") == null);
+    try testing.expect(wire_result.get("ops_dropped") == null);
+    const ops = result_row.get("ops") orelse return error.MissingNestedOps;
+    try testing.expectEqual(1, ops.array.items.len);
+    const op = ops.array.items[0].object;
+    try testing.expectEqual(5, op.count());
+    // An extension name is not part of the closed transcript vocabulary.
+    try testing.expectEqualStrings("other", op.get("tool").?.string);
+    try testing.expectEqualStrings("ok", op.get("outcome").?.string);
+    try testing.expect(op.get("duration_ms").?.integer >= 50);
+    try testing.expectEqual(2, op.get("bytes_in").?.integer);
+    try testing.expectEqual(0, op.get("bytes_out").?.integer);
+    try testing.expectEqual(0, result_row.get("ops_dropped").?.integer);
     const details = result_row.get("details").?.object;
     try testing.expectEqualStrings("native", details.get("engine").?.string);
     try testing.expectEqual(1, details.get("calls").?.integer);

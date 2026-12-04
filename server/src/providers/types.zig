@@ -32,7 +32,12 @@ pub const ToolCall = struct {
     args_note: []const u8 = "",
 };
 
+pub const NestedOp = @import("../codemode/NestedOp.zig");
+
 pub const ToolResult = struct {
+    ops: []const NestedOp = &.{},
+    ops_dropped: u32 = 0,
+
     call_id: []const u8,
     parts: []const ResultPart,
     is_error: bool = false,
@@ -152,6 +157,15 @@ pub const Reported = packed struct(u8) {
     cache_write: bool = false,
     _: u4 = 0,
 };
+
+/// Wall-clock anchor plus offsets from one monotonic clock; independent of clock corrections.
+pub const RequestTime = struct {
+    request_start_ms: i64,
+    request_end_ms: i64,
+    first_token_ms: ?i64,
+};
+
+pub const RequestKind = enum { answer, fold, ping };
 
 /// Token counts of one call. `input` never includes cached tokens on any wire, so spend and
 /// the cache ratio use one formula.

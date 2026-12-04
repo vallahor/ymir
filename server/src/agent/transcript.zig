@@ -57,6 +57,8 @@ pub const Log = struct {
         data: []const u8,
         ctx_window: u64,
     ) ?i64 = null,
+    /// Only the session store has a provider request journal. It owns `context`.
+    request_sink: enum { none, session } = .none,
     /// Gives the rows to `visit` from the newest back until it returns false. A missing table
     /// has no rows.
     newest_fn: ?*const fn (context: ?*anyopaque, visit: Visit) error{LogFailed}!void = null,
@@ -64,6 +66,17 @@ pub const Log = struct {
     skills_fn: ?*const fn (context: ?*anyopaque, visit: Visit) error{LogFailed}!void = null,
 
     pub const none: Log = .{};
+
+    pub fn record_request(log: Log, kind: types.RequestKind, time: types.RequestTime) void {
+        switch (log.request_sink) {
+            .none => {},
+            .session => {
+                const store: *@import("../runner/message_log.zig") =
+                    @ptrCast(@alignCast(log.context.?));
+                store.record_request(kind, time);
+            },
+        }
+    }
 };
 
 /// What a row records beyond the message.
@@ -88,6 +101,7 @@ pub const AnswerUsage = struct {
     usage: types.Usage,
     cost: telemetry.Cost,
     stop: ?types.StopReason,
+    request_time: ?types.RequestTime = null,
     /// Why the request's cached prefix changed.
     cache_why: cache_watch.Why = .{},
 };
@@ -209,6 +223,12 @@ fn write_answer_usage(w: *Writer, answer: *const AnswerUsage) Writer.Error!void 
             reported,
         },
     );
+    if (answer.request_time) |time| {
+        try w.print(",\"request_start_ms\":{d},\"request_end_ms\":{d}", .{
+            time.request_start_ms, time.request_end_ms,
+        });
+        if (time.first_token_ms) |ms| try w.print(",\"first_token_ms\":{d}", .{ms});
+    }
     const why = answer.cache_why;
     if (why.cause != .none) {
         try w.print(",\"cacheWhy\":\"{s}\"", .{why.cause.name()});
@@ -250,6 +270,18 @@ fn write_result(
     if (result.details.len > 0) {
         try w.writeAll(",\"details\":");
         try w.writeAll(result.details);
+    }
+    if (result.ops.len > 0 or result.ops_dropped > 0) {
+        assert(result.ops.len <= types.NestedOp.COUNT_MAX);
+        try w.writeAll(",\"ops\":[");
+        for (result.ops, 0..) |op, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print("{{\"tool\":\"{s}\",\"outcome\":\"{t}\",\"duration_ms\":{d}," ++
+                "\"bytes_in\":{d},\"bytes_out\":{d}}}", .{
+                op.tool.name(), op.outcome, op.duration_ms, op.bytes_in, op.bytes_out,
+            });
+        }
+        try w.print("],\"ops_dropped\":{d}", .{result.ops_dropped});
     }
     if (result.script_calls > 0) try w.print(",\"ymirScriptCalls\":{d}", .{result.script_calls});
     if (result.refused) try w.writeAll(",\"ymirRefused\":true");
