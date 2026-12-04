@@ -1342,6 +1342,145 @@ test "tool output: a failed call's body is danger_text, its X and exit mark stay
     try testing.expect(std.mem.find(u8, recorded, "color=danger \"×\" icon=close") != null);
 }
 
+test "output presentation frame: source read" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"x-ymir/presentation\":\"source\"," ++
+            "\"output\":\"  1\\tconst x = 2;\"," ++
+            "\"result\":{}" ++
+            ",\"x-ymir/highlight\":[{\"field\":\"output\",\"spans\":[[4,5,1]]}]",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Code\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"const\"") != null);
+}
+
+test "output presentation frame: source plugin" {
+    var f = try MarkdownFrame.init_tool(
+        "plugin",
+        "\"x-ymir/presentation\":\"source\"," ++
+            "\"output\":\"const x = 2;\"," ++
+            "\"result\":{\"source\":{\"path\":\"a.zig\"}}" ++
+            ",\"x-ymir/highlight\":[{\"field\":\"output\",\"spans\":[[0,5,1]]}]",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Code\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"const\"") != null);
+}
+
+test "output presentation frame: patch plugin" {
+    var f = try MarkdownFrame.init_tool(
+        "plugin",
+        "\"x-ymir/presentation\":\"patch\"," ++
+            "\"output\":\"edited\"," ++
+            "\"result\":{\"patch\":\"+const x = 2;\"}" ++
+            ",\"x-ymir/highlight\":[{\"field\":\"result.patch\",\"spans\":[[1,5,1]]}]",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Patch\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"const\"") != null);
+}
+
+test "output presentation frame: stdout bash" {
+    var f = try MarkdownFrame.init_tool(
+        "bash",
+        "\"x-ymir/presentation\":\"stdout\"," ++
+            "\"output\":\"const x = 2;\"," ++
+            "\"result\":{}",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Command output\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=muted \"const x = 2;\"") != null);
+}
+
+test "output presentation frame: stdout_ansi bash" {
+    var f = try MarkdownFrame.init_tool(
+        "bash",
+        "\"x-ymir/presentation\":\"stdout_ansi\"," ++
+            "\"output\":\"\\u001b[32mgreen\\u001b[0m\"," ++
+            "\"result\":{}",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Command output (ANSI)\"") != null);
+    const drawn = try f.frame();
+    for (drawn.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (!std.mem.eql(u8, drawn.bytes(cmd.kind.text.text), "green")) continue;
+        if (cmd.data == .none) return error.MissingInk;
+        const ink = f.ctx.data.items[@backingInt(cmd.data)].ink_override orelse
+            return error.MissingInk;
+        try testing.expectEqual(@import("tool_row.zig").ANSI_PALETTE[2], ink);
+        return;
+    }
+    return error.MissingOutput;
+}
+
+test "output presentation frame: failed read" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"x-ymir/presentation\":\"failed\"," ++
+            "\"output\":\"\\u001b[32mdenied\\u001b[0m\"," ++
+            "\"result\":{}",
+        "failed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Failed output\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "color=danger_text \"denied\"") != null);
+}
+
+test "output presentation frame: source_unknown read" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"x-ymir/presentation\":\"source_unknown\"," ++
+            "\"output\":\"  1\\tconst x = 2;\"," ++
+            "\"result\":{}",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Code (no grammar)\"") != null);
+}
+
+test "output presentation frame: source_cut read" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"x-ymir/presentation\":\"source_cut\"," ++
+            "\"output\":\"large\"," ++
+            "\"result\":{}",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const recorded = try f.record();
+    try testing.expect(std.mem.find(u8, recorded, "\"Code (highlight limit)\"") != null);
+}
+
 fn open_group(f: *MarkdownFrame) !void {
     // The caption of a one-call group starts so; its other parts name the call's kind.
     const group = "Show Work · 1 tool";
