@@ -298,7 +298,8 @@ pub const Find = struct {
         {
             var tree = elements.open(ctx);
             defer tree.close();
-            try tree.lower(ctx, elements.text(label).at(@src()).tag("find_count").whitespace_nowrap());
+            try tree.lower(ctx, elements.text(label).at(@src()).tag("find_count")
+                .whitespace_nowrap());
         }
         if (try ymui.Button.wide(ctx, @src(), "×", .{ .tag = "find_close" })) find.closing = true;
     }
