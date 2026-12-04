@@ -1,1 +1,0 @@
-{"name":"a1","about":"Anthropic wire: one user turn, no tool call; every request with its request line and headers","wire":"anthropic","tools":"codemode","answer":"TURN-DONE","steps":[{"turn":"S1 say hello"}]}

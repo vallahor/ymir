@@ -1,8 +1,0 @@
-{
-  "name": "a13_end_stop_empty",
-  "about": "Anthropic end_turn without a content block completes with no follow-up request",
-  "wire": "anthropic",
-  "tools": "codemode",
-  "answer": {"stop": "end_turn"},
-  "steps": [{"turn": "S13GO finish without text"}]
-}

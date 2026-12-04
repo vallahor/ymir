@@ -1,1 +1,0 @@
-{"about":"a user turn with one attached image (1x1 PNG)","answer":"TURN-DONE","name":"s10","steps":[{"images":[{"base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==","mime_type":"image/png"}],"turn":"S10 what is in the image"}],"tools":"codemode"}

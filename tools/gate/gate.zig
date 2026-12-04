@@ -1,18 +1,16 @@
-//! The gate of a revision, on macOS, Linux and Windows: `zig build gate -- REV BASE`
+//! The gate of a revision, on macOS, Linux and Windows: `zig build gate -- REV`
 //! (docs/gate.md).
 //!
-//!   gate --zig ZIG [--reference BIN] [--fff LIB] [--out DIR] [--path DIRS]
-//!        [--steps a,b] [--jobs N] [--case-jobs N] [--tag] [--keep] REV BASE
+//!   gate --zig ZIG [--fff LIB] [--out DIR] [--path DIRS]
+//!        [--steps a,b] [--jobs N] [--case-jobs N] [--tag] [--keep] REV
 //!
 //! Run it from a checkout. It makes a shared clone of the repository at REV in a new folder
 //! under the user cache folder (outside any git repository), with its own HOME and TMPDIR
-//! (USERPROFILE, TEMP and TMP on Windows). It checks the SHA-256 pins of the reference binaries,
-//! runs each step with ZIG in the clone and writes OUT/gate-SHA/: STEP.log per step, env.txt
-//! (zig, revision, folders and pins), root (the clone folder) and summary.txt with one line per
-//! step and DONE at the end. The default steps leave out parity and reference_tests (the port
-//! is done); --steps names them. Parity runs only when the pins match. --tag makes the local
-//! tag green/SHA on REV when every default step ran and passed. The clone folder is removed
-//! at the end unless --keep.
+//! (USERPROFILE, TEMP and TMP on Windows). It runs each step with ZIG in the clone and writes
+//! OUT/gate-SHA/: STEP.log per step, env.txt (zig, revision and folders), root (the clone
+//! folder) and summary.txt with one line per step and DONE at the end. --tag makes the local
+//! tag green/SHA on REV when every step ran and passed. The clone folder is removed at the end
+//! unless --keep.
 //! Exit 0 when every step exits 0, 1 when a step or the clone fails, 2 on a usage error.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -20,17 +18,10 @@ const common = @import("common.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const USAGE = "usage: gate --zig ZIG [--reference BIN] [--fff LIB] " ++
+const USAGE = "usage: gate --zig ZIG [--fff LIB] " ++
     "[--out DIR] [--path DIRS] [--steps a,b] [--jobs N] [--case-jobs N] [--tag] [--keep] " ++
-    "REV BASE\n";
+    "REV\n";
 const GIT_SECONDS_MAX = 600;
-/// The largest reference binary that the pin check reads.
-const PIN_BYTES_MAX: u64 = 1 << 30;
-/// The SHA-256 pins of the reference binaries (.ymir/local/runs/parity-run-recipe.md).
-const PIN_SERVER = "b4c63db82fd84daa189af66348eb2c605c253a6e90f6c20c7a590b5ce1f18675";
-const PIN_FAKE_PROVIDER = "fe8d9aa7542e780110b19000c942baeec0bb850ae34720b78eab6f1c9fbf09a1";
-/// The reference ymir-server, under the main checkout (AGENTS.md "Build and test").
-const REFERENCE_DEFAULT = ".ymir/local/runs/yw_3d057929e447a8cb/ref-a0301b53d/ymir-server";
 /// The folder of rg on macOS (AGENTS.md "Build and test"), put first on PATH when it exists.
 const HOMEBREW_BIN = "/opt/homebrew/bin";
 /// The fff library that ymir-server loads (server/src/search/fff.zig LIBRARY_NAME).
@@ -48,23 +39,12 @@ pub const Step = enum {
     @"test",
     conformance,
     doc_check,
-    reference_tests,
-    parity,
     headless,
 };
 pub const StepSet = std.enums.EnumSet(Step);
 
-/// The steps of a gate with no --steps: the port parity checks ended (user decision
-/// 2026-12-03, docs/lessons/decisions/port-parity-checks-end.md), so parity and
-/// reference_tests run only when --steps names them.
-pub const DEFAULT_STEPS: StepSet = .initMany(&.{
-    .fetch,
-    .fmt,
-    .@"test",
-    .conformance,
-    .doc_check,
-    .headless,
-});
+/// The steps of a gate with no --steps: all of them.
+pub const DEFAULT_STEPS: StepSet = .full;
 
 /// The steps of a comma list; an empty list is the default steps.
 pub fn parse_steps(text: []const u8) error{UnknownStep}!StepSet {
@@ -97,82 +77,6 @@ pub fn write_step_line(w: *Io.Writer, step: Step, end: StepEnd) Io.Writer.Error!
     }
 }
 
-pub const Pin = enum { ok, mismatch, unreadable };
-
-/// The summary line when parity cannot run, null when every pin matches. A file that cannot
-/// be read is a missing reference, not a hash difference.
-pub fn parity_block(pins: []const Pin) ?[]const u8 {
-    var mismatch = false;
-    for (pins) |pin| switch (pin) {
-        .ok => {},
-        .mismatch => mismatch = true,
-        .unreadable => return "parity not run: reference missing\n",
-    };
-    return if (mismatch) "parity not run: pin mismatch\n" else null;
-}
-
-/// The main checkout of a repository whose git common folder is common_dir. A lane worktree
-/// shares the common folder of the main checkout: the checkout is its parent. A shared clone
-/// (the gate's own, or main's integration clone) has its own common folder, and the first line
-/// of its objects/info/alternates names CHECKOUT/.git/objects: the checkout is two folders up.
-pub fn main_checkout(common_dir: []const u8, alternates: ?[]const u8) []const u8 {
-    if (alternates) |text| {
-        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-        if (lines.next()) |objects| {
-            const git_dir = common.dir_name(objects);
-            const is_git = std.mem.eql(u8, std.fs.path.basename(git_dir), ".git");
-            if (std.fs.path.isAbsolute(objects) and is_git) return common.dir_name(git_dir);
-        }
-    }
-    return common.dir_name(common_dir);
-}
-
-/// The reference ymir-server: the option, or the default; a relative path is under the main
-/// checkout, where the reference binaries are.
-pub fn resolve_reference(
-    arena: Allocator,
-    checkout: []const u8,
-    option: []const u8,
-) error{OutOfMemory}![]const u8 {
-    if (option.len == 0) return common.join(arena, &.{ checkout, REFERENCE_DEFAULT });
-    if (std.fs.path.isAbsolute(option)) return option;
-    return common.join(arena, &.{ checkout, option });
-}
-
-/// Compares the SHA-256 of the file at path with expected (lowercase hex).
-pub fn check_pin(io: Io, dir: Io.Dir, path: []const u8, expected: *const [64]u8) Pin {
-    const file = dir.openFile(io, path, .{}) catch return .unreadable;
-    defer file.close(io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-    var total: u64 = 0;
-    while (true) {
-        const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.ReadFailed => return .unreadable,
-        };
-        total += chunk.len;
-        if (total > PIN_BYTES_MAX) return .unreadable;
-        hash.update(chunk);
-        reader.interface.toss(chunk.len);
-    }
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return if (std.mem.eql(u8, &hex, expected)) .ok else .mismatch;
-}
-
-/// The line of `shasum -c` for a pin check.
-pub fn write_pin_line(w: *Io.Writer, path: []const u8, pin: Pin) Io.Writer.Error!void {
-    const verdict = switch (pin) {
-        .ok => "OK",
-        .mismatch => "FAILED",
-        .unreadable => "FAILED open or read",
-    };
-    try w.print("{s}: {s}\n", .{ path, verdict });
-}
-
 /// The `.global_cache_dir` string of the ZON that `zig env` prints, with its `\\` and `\"`
 /// escapes undone; null when it has none.
 pub fn global_cache_dir(arena: Allocator, zon: []const u8) error{OutOfMemory}!?[]const u8 {
@@ -196,7 +100,6 @@ pub fn global_cache_dir(arena: Allocator, zon: []const u8) error{OutOfMemory}!?[
 
 const Options = struct {
     zig: []const u8 = "",
-    reference: []const u8 = "",
     fff: []const u8 = "",
     out: []const u8 = "",
     path: []const u8 = "",
@@ -208,7 +111,6 @@ const Options = struct {
     tag: bool = false,
     keep: bool = false,
     rev: []const u8 = "",
-    base: []const u8 = "",
 };
 
 fn parse_options(args: []const []const u8) error{Usage}!Options {
@@ -219,7 +121,6 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
         const arg = args[i];
         const Flag = enum {
             @"--zig",
-            @"--reference",
             @"--fff",
             @"--out",
             @"--path",
@@ -232,7 +133,6 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
         const flag = std.meta.stringToEnum(Flag, arg) orelse {
             switch (positional) {
                 0 => o.rev = arg,
-                1 => o.base = arg,
                 else => return error.Usage,
             }
             positional += 1;
@@ -251,7 +151,6 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
         const value = args[i];
         switch (flag) {
             .@"--zig" => o.zig = value,
-            .@"--reference" => o.reference = value,
             .@"--fff" => o.fff = value,
             .@"--out" => o.out = value,
             .@"--path" => o.path = value,
@@ -264,7 +163,7 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
             .@"--keep", .@"--tag" => unreachable,
         }
     }
-    if (o.zig.len == 0 or o.rev.len == 0 or o.base.len == 0) return error.Usage;
+    if (o.zig.len == 0 or o.rev.len == 0) return error.Usage;
     return o;
 }
 pub fn main(init: std.process.Init) !u8 {
@@ -324,15 +223,6 @@ fn gate(
     });
     if (commit.len < 8) return fatal(output, "{s}: not a commit", .{options.rev});
     const sha = commit[0..8];
-    const common_dir = try git_text(arena, io, output, &.{
-        "git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir",
-    });
-    const alternates = try common.read_or_null(arena, io, cwd, try common.join(
-        arena,
-        &.{ common_dir, "objects", "info", "alternates" },
-    ));
-    const checkout = main_checkout(common_dir, alternates);
-    const reference = try resolve_reference(arena, checkout, options.reference);
     const cache = try common.user_cache_dir(arena, environ) orelse
         return fatal(output, "no user cache folder: set HOME (LOCALAPPDATA on Windows)", .{});
     const fff = if (options.fff.len > 0)
@@ -360,7 +250,6 @@ fn gate(
         .commit = commit,
         .out = out,
         .root = root,
-        .reference = reference,
         .fff = fff,
     });
     if (options.keep) {
@@ -377,7 +266,6 @@ const Places = struct {
     commit: []const u8,
     out: []const u8,
     root: []const u8,
-    reference: []const u8,
     fff: []const u8,
 };
 
@@ -392,7 +280,6 @@ fn gate_in_root(
     const cwd = Io.Dir.cwd();
     const out = places.out;
     const root = places.root;
-    const reference = places.reference;
     const fff = places.fff;
     const sha = places.commit[0..8];
     try write_file(output, io, try common.join(arena, &.{ out, "root" }), try arena.print(
@@ -458,7 +345,7 @@ fn gate_in_root(
         try env.put("PATH", try arena.print("{s}{s}{s}", .{ path_first, PATH_SEPARATOR, old }));
     }
 
-    // env.txt: the zig, the revision, the folders and the pins.
+    // env.txt: the zig, the revision and the folders.
     var env_text: Io.Writer.Allocating = .init(arena);
     const e = &env_text.writer;
     const version = try common.run(arena, io, &.{ options.zig, "version" }, .{
@@ -474,17 +361,6 @@ fn gate_in_root(
         fff,
         if (common.exists(io, cwd, fff)) "" else " (missing)",
     });
-    const fake_provider = try common.join(arena, &.{ common.dir_name(reference), "fake_provider" });
-    const pins = [_]struct { []const u8, *const [64]u8 }{
-        .{ reference, PIN_SERVER },
-        .{ fake_provider, PIN_FAKE_PROVIDER },
-    };
-    var pin_results: [pins.len]Pin = undefined;
-    for (pins, &pin_results) |pin, *result| {
-        result.* = check_pin(io, cwd, pin[0], pin[1]);
-        try write_pin_line(e, pin[0], result.*);
-    }
-    const parity_blocked = parity_block(&pin_results);
     try write_file(output, io, try common.join(arena, &.{ out, "env.txt" }), env_text.written());
 
     var failed = false;
@@ -495,18 +371,10 @@ fn gate_in_root(
         2 * @as(u32, options.jobs);
     for (std.enums.values(Step)) |step| {
         if (!options.steps.contains(step)) continue;
-        if (step == .parity and parity_blocked != null) {
-            try summary.writeAll(parity_blocked.?);
-            try summary.flush();
-            failed = true;
-            continue;
-        }
         const argv = try step_argv(arena, step, .{
             .zig = options.zig,
             .jobs = jobs,
             .case_jobs = case_jobs,
-            .base = options.base,
-            .reference = reference,
         });
         const log = try common.join(arena, &.{ out, try arena.print("{t}.log", .{step}) });
         try output.print("gate: {t}\n", .{step});
@@ -564,8 +432,6 @@ const StepInputs = struct {
     zig: []const u8,
     jobs: []const u8,
     case_jobs: u32,
-    base: []const u8,
-    reference: []const u8,
 };
 
 /// The command of a step, run in the clone.
@@ -578,14 +444,6 @@ fn step_argv(arena: Allocator, step: Step, in: StepInputs) error{OutOfMemory}![]
         .@"test" => arena.dupe([]const u8, &.{ z, "build", "test", "-Dgui", "--summary", "all", j }),
         .conformance => arena.dupe([]const u8, &.{ z, "build", "conformance", j }),
         .doc_check => arena.dupe([]const u8, &.{ z, "build", "doc_check", j }),
-        .reference_tests => arena.dupe(
-            []const u8,
-            &.{ z, "build", "reference_tests", j, "--", in.base },
-        ),
-        .parity => arena.dupe([]const u8, &.{
-            z,                                                          "build", "codemode_parity",
-            try arena.print("-Dparity_reference={s}", .{in.reference}), j,
-        }),
         .headless => arena.dupe([]const u8, &.{
             z,
             "build",
@@ -665,85 +523,11 @@ test "gate: the step list takes known names only" {
     try std.testing.expect(some.contains(.fmt));
     try std.testing.expect(some.contains(.doc_check));
     const default = try parse_steps("");
-    try std.testing.expectEqual(std.enums.values(Step).len - 2, default.count());
-    try std.testing.expect(!default.contains(.parity));
-    try std.testing.expect(!default.contains(.reference_tests));
+    try std.testing.expectEqual(std.enums.values(Step).len, default.count());
     try std.testing.expect(default.contains(.headless));
-    try std.testing.expect((try parse_steps("parity,reference_tests")).contains(.parity));
     try std.testing.expectError(error.UnknownStep, parse_steps("fmt,lint"));
-}
-
-test "gate: the pin check compares the SHA-256 of the file" {
-    // no reference test: the reference has no gate; main's gate script runs `shasum -a 256 -c`
-    // on the two reference binaries.
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "bin", .data = "abc" });
-    // The SHA-256 of "abc" (FIPS 180-2, appendix B.1).
-    const abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    const other = "0000000000000000000000000000000000000000000000000000000000000000";
-    try std.testing.expectEqual(Pin.ok, check_pin(io, tmp.dir, "bin", abc));
-    try std.testing.expectEqual(Pin.mismatch, check_pin(io, tmp.dir, "bin", other));
-    try std.testing.expectEqual(Pin.unreadable, check_pin(io, tmp.dir, "missing", abc));
-
-    var buffer: [256]u8 = undefined;
-    var w: Io.Writer = .fixed(&buffer);
-    try write_pin_line(&w, "ref/ymir-server", .ok);
-    try write_pin_line(&w, "ref/fake_provider", .mismatch);
-    try write_pin_line(&w, "ref/missing", .unreadable);
-    try std.testing.expectEqualStrings(
-        "ref/ymir-server: OK\n" ++
-            "ref/fake_provider: FAILED\n" ++
-            "ref/missing: FAILED open or read\n",
-        w.buffered(),
-    );
-}
-
-// no reference test: tools/gate is Zig-only
-// (git grep gate a0301b53d -- tools finds no gate program)
-test "gate: parity waits on the pins; a missing reference is not a pin mismatch" {
-    try std.testing.expectEqual(null, parity_block(&.{ .ok, .ok }));
-    try std.testing.expectEqualStrings(
-        "parity not run: pin mismatch\n",
-        parity_block(&.{ .ok, .mismatch }).?,
-    );
-    try std.testing.expectEqualStrings(
-        "parity not run: reference missing\n",
-        parity_block(&.{ .unreadable, .ok }).?,
-    );
-    try std.testing.expectEqualStrings(
-        "parity not run: reference missing\n",
-        parity_block(&.{ .mismatch, .unreadable }).?,
-    );
-}
-
-// no reference test: tools/gate is Zig-only
-// (git grep gate a0301b53d -- tools finds no gate program)
-test "gate: the reference path is under the main checkout of a worktree or a shared clone" {
-    const gpa = std.testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    // A lane worktree: the common folder is the main checkout's .git.
-    try std.testing.expectEqualStrings("/m", main_checkout("/m/.git", null));
-    // A shared clone: its alternates name the main checkout's objects.
-    try std.testing.expectEqualStrings(
-        "/m",
-        main_checkout("/c/int/.git", "/m/.git/objects\n"),
-    );
-    // Alternates that do not name a checkout's .git keep the clone.
-    try std.testing.expectEqualStrings(
-        "/c/int",
-        main_checkout("/c/int/.git", "/b/repo.git/objects\n"),
-    );
-    try std.testing.expectEqualStrings("/c/int", main_checkout("/c/int/.git", "objects\n"));
-    try std.testing.expectEqualStrings(
-        "/m/" ++ REFERENCE_DEFAULT,
-        try resolve_reference(arena, "/m", ""),
-    );
-    try std.testing.expectEqualStrings("/r/bin", try resolve_reference(arena, "/m", "/r/bin"));
-    try std.testing.expectEqualStrings("/m/r/bin", try resolve_reference(arena, "/m", "r/bin"));
+    try std.testing.expectError(error.UnknownStep, parse_steps("parity"));
+    try std.testing.expectError(error.UnknownStep, parse_steps("reference_tests"));
 }
 
 test "gate: the zig cache folder comes from the ZON of zig env" {
@@ -764,19 +548,23 @@ test "gate: the zig cache folder comes from the ZON of zig env" {
     try std.testing.expectEqual(null, try global_cache_dir(arena, ".{ .zig_exe = \"zig\" }"));
 }
 
-test "gate: the options take --case-jobs N and --tag; the default steps leave out parity" {
-    const plain = try parse_options(&.{ "gate", "--zig", "z", "R", "B" });
+test "gate: the options take --case-jobs N, --tag and one revision" {
+    const plain = try parse_options(&.{ "gate", "--zig", "z", "R" });
     try std.testing.expectEqual(false, plain.tag);
     try std.testing.expectEqual(0, plain.case_jobs);
     try std.testing.expect(plain.steps.eql(DEFAULT_STEPS));
     const set = try parse_options(&.{
-        "gate", "--zig", "z", "--case-jobs", "6", "--tag", "R", "B",
+        "gate", "--zig", "z", "--case-jobs", "6", "--tag", "R",
     });
     try std.testing.expectEqual(true, set.tag);
     try std.testing.expectEqual(6, set.case_jobs);
-    try std.testing.expectEqualStrings("B", set.base);
-    const no_jobs = [_][]const u8{ "gate", "--zig", "z", "--case-jobs", "0", "R", "B" };
+    try std.testing.expectEqualStrings("R", set.rev);
+    const no_jobs = [_][]const u8{ "gate", "--zig", "z", "--case-jobs", "0", "R" };
     try std.testing.expectError(error.Usage, parse_options(&no_jobs));
+    const two_revisions = [_][]const u8{ "gate", "--zig", "z", "R", "B" };
+    try std.testing.expectError(error.Usage, parse_options(&two_revisions));
+    const reference = [_][]const u8{ "gate", "--zig", "z", "--reference", "BIN", "R" };
+    try std.testing.expectError(error.Usage, parse_options(&reference));
 }
 
 test "gate: the green tag needs every default step run and passed" {
@@ -799,8 +587,6 @@ test "gate: the headless step passes the case jobs" {
         .zig = "zig",
         .jobs = "-j2",
         .case_jobs = 4,
-        .base = "main",
-        .reference = "ref",
     });
     try std.testing.expectEqual(6, argv.len);
     try std.testing.expectEqualStrings("-Dheadless_jobs=4", argv[5]);

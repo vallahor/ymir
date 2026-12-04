@@ -1,6 +1,5 @@
-//! Shared parts of the gate programs in tools/gate (conformance, doc_check, reference_tests,
-//! parity_ledger) and the tool programs in tools/: a child run with a timeout, a file read with a
-//! message, a sorted folder list, a new private folder and line output that keeps stdout and
+//! Shared parts of the gate programs in tools/gate (conformance, doc_check, smoke, gate) and
+//! the tool programs in tools/: a child run with a timeout, a file read with a message, a sorted folder list, a new private folder and line output that keeps stdout and
 //! stderr in order.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -300,29 +299,6 @@ fn is_separator(c: u8) bool {
     return c == '/' or (builtin.os.tag == .windows and c == '\\');
 }
 
-/// The lines of string.lines: split at "\n", one "\r" before it dropped, no empty last line.
-pub const LineIterator = struct {
-    text: []const u8,
-    index: usize = 0,
-
-    pub fn init(text: []const u8) LineIterator {
-        return .{ .text = text };
-    }
-
-    pub fn next(it: *LineIterator) ?[]const u8 {
-        if (it.index >= it.text.len) return null;
-        const start = it.index;
-        const end = std.mem.findScalarPos(u8, it.text, start, '\n') orelse {
-            it.index = it.text.len;
-            return it.text[start..];
-        };
-        it.index = end + 1;
-        var finish = end;
-        if (finish > start and it.text[finish - 1] == '\r') finish -= 1;
-        return it.text[start..finish];
-    }
-};
-
 /// Lua's `string.format("%q", text)`.
 pub fn lua_quote(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -361,78 +337,6 @@ pub fn is_word(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-/// json.encode of a string in the script library: '"' and '\\' escaped, \b \f \n \r \t, other
-/// control bytes as \u escapes, each run of invalid UTF-8 bytes as one U+FFFD and every other
-/// code point as it is. The library also escapes the code points that are not printable; the
-/// texts of the gate programs hold none.
-pub fn write_json_string(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
-    try w.writeByte('"');
-    var bad = false;
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-        if (c < 0x80) {
-            bad = false;
-            i += 1;
-            switch (c) {
-                '"', '\\' => try w.writeAll(&.{ '\\', c }),
-                0x08 => try w.writeAll("\\b"),
-                0x0C => try w.writeAll("\\f"),
-                '\n' => try w.writeAll("\\n"),
-                '\r' => try w.writeAll("\\r"),
-                '\t' => try w.writeAll("\\t"),
-                0x20...'!', '#'...'[', ']'...0x7E => try w.writeByte(c),
-                else => try w.print("\\u{x:0>4}", .{c}),
-            }
-            continue;
-        }
-        const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
-        const valid = n > 0 and i + n <= s.len and
-            if (std.unicode.utf8Decode(s[i..][0..n])) |_| true else |_| false;
-        if (!valid) {
-            if (!bad) try w.writeAll("\u{FFFD}");
-            bad = true;
-            i += 1;
-            continue;
-        }
-        bad = false;
-        try w.writeAll(s[i..][0..n]);
-        i += n;
-    }
-    try w.writeByte('"');
-}
-
-/// string.format("%q", s) of the script library: '"', '\\' and newline after a backslash, other
-/// control bytes as \DDD (three digits when a digit follows), every other byte as it is.
-pub fn write_lua_quoted(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
-    try w.writeByte('"');
-    for (s, 0..) |c, k| {
-        if (c == '"' or c == '\\' or c == '\n') {
-            try w.writeAll(&.{ '\\', c });
-        } else if (c < 32 or c == 127) {
-            const next_digit = k + 1 < s.len and std.ascii.isDigit(s[k + 1]);
-            if (next_digit) try w.print("\\{d:0>3}", .{c}) else try w.print("\\{d}", .{c});
-        } else {
-            try w.writeByte(c);
-        }
-    }
-    try w.writeByte('"');
-}
-
-/// A JSON string as text, for the values that arena code builds.
-pub fn json_string(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]u8 {
-    var aw: Io.Writer.Allocating = .init(arena);
-    write_json_string(&aw.writer, s) catch return error.OutOfMemory;
-    return aw.toOwnedSlice();
-}
-
-/// The %q text of s, for the values that arena code builds.
-pub fn lua_quoted(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]u8 {
-    var aw: Io.Writer.Allocating = .init(arena);
-    write_lua_quoted(&aw.writer, s) catch return error.OutOfMemory;
-    return aw.toOwnedSlice();
-}
-
 /// Lines to stdout and stderr. Each stderr write flushes stdout first, so a terminal that shows
 /// both gets them in the order they were written.
 pub const Output = struct {
@@ -459,22 +363,4 @@ test "join and dir_name follow the script library" {
     try std.testing.expectEqualStrings("docs/wire.md", joined);
     try std.testing.expectEqualStrings(".", dir_name("README.md"));
     try std.testing.expectEqualStrings("docs/nets", dir_name("docs/nets/a.md"));
-    var it: LineIterator = .init("a\r\nb\n\nc");
-    try std.testing.expectEqualStrings("a", it.next().?);
-    try std.testing.expectEqualStrings("b", it.next().?);
-    try std.testing.expectEqualStrings("", it.next().?);
-    try std.testing.expectEqualStrings("c", it.next().?);
-    try std.testing.expectEqual(null, it.next());
-}
-
-test "json and %q strings follow the script library" {
-    // no reference test: build tool moved from tools/codemode_cases.lua; proof:
-    // codemode_cases-lua.txt vs codemode_cases-zig.txt
-    const gpa = std.testing.allocator;
-    const json = try json_string(gpa, "a\"b\\\n\t\x01·\xff\xfez");
-    defer gpa.free(json);
-    try std.testing.expectEqualStrings("\"a\\\"b\\\\\\n\\t\\u0001·\u{FFFD}z\"", json);
-    const quoted = try lua_quoted(gpa, "a\"\n\x01x\x017\r");
-    defer gpa.free(quoted);
-    try std.testing.expectEqualStrings("\"a\\\"\\\n\\1x\\0017\\13\"", quoted);
 }

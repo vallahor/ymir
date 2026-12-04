@@ -352,14 +352,6 @@ pub fn build(b: *std.Build) void {
     net_ab_bench.has_side_effects = true;
     b.step("net_ab_bench", "A/B bench of BIN with and without net (BIN FAKE_PROVIDER OUT_DIR)")
         .dependOn(&net_ab_bench.step);
-    // `zig build bench -- ZIG ODIN FAKE FIXTURE_GEN [pairs [ZIG_GUI ODIN_GUI ZIG_TUI]]`: the
-    // release speed bench of two servers in pairs, one JSON record per run (macOS).
-    const bench = b.addRunArtifact(tool_exe(b, "bench"));
-    bench.setCwd(b.path("."));
-    bench.addPassthruArgs();
-    bench.has_side_effects = true;
-    b.step("bench", "Speed bench of two servers (ZIG ODIN FAKE FIXTURE_GEN [pairs [UI...]])")
-        .dependOn(&bench.step);
     // `zig build backend_conformance -- [--claude-only|--agy-only] [--keep-tmp]`: the opt-in
     // live probe of the installed Claude Code and agy backends (tool surface, overhead, times).
     const backend_conformance = b.addRunArtifact(tool_exe(b, "backend_conformance"));
@@ -368,74 +360,11 @@ pub fn build(b: *std.Build) void {
     backend_conformance.has_side_effects = true;
     b.step("backend_conformance", "Live probe of the installed Claude Code and agy backends")
         .dependOn(&backend_conformance.step);
-    // `zig build payload_parity -- REF_BIN ZIG_BIN FAKE_PROVIDER [OUT [CASE...]]`: the request
-    // bytes of two servers on the cases of tools/payload_cases.
-    const payload_parity = b.addRunArtifact(tool_exe(b, "payload_parity"));
-    payload_parity.setCwd(b.path("."));
-    payload_parity.addPassthruArgs();
-    payload_parity.has_side_effects = true;
-    b.step("payload_parity", "Compare the provider requests of two servers on the payload cases")
-        .dependOn(&payload_parity.step);
-    // `zig build replay_trace -- REF_BIN ZIG_BIN FAKE_PROVIDER MESSAGES_JSONL BASE_REPO OUT
-    // [ZIG_BIN_2] [--reps N] [--probe DIR] [--turn-s S]`: one recorded session replayed on both
-    // servers through the Anthropic fake.
-    const replay_trace = b.addRunArtifact(tool_exe(b, "replay_trace"));
-    replay_trace.setCwd(b.path("."));
-    replay_trace.addPassthruArgs();
-    replay_trace.has_side_effects = true;
-    b.step("replay_trace", "Replay a recorded session on two servers and compare each call")
-        .dependOn(&replay_trace.step);
-    // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
-    const parity_ledger = gate_run(b, "parity_ledger");
-    parity_ledger.addPassthruArgs();
-    b.step("parity_ledger", "Check the parity ledger (--scope AREA,... after --)")
-        .dependOn(&parity_ledger.step);
-    // `zig build reference_tests -- BASE [REFERENCE_REPO]`: each changed test names its reference.
-    const reference_tests = gate_run(b, "reference_tests");
-    reference_tests.addPassthruArgs();
-    b.step("reference_tests", "Check the reference lines of changed tests (BASE after --)")
-        .dependOn(&reference_tests.step);
-    // `zig build codemode_cases -- REPO REV [OUT]`: the registry cases of codemode_parity from
-    // the reference checkout REPO at REV.
-    const codemode_cases = gate_run(b, "codemode_cases");
-    codemode_cases.addPassthruArgs();
-    b.step("codemode_cases", "Write the registry cases of codemode_parity (REPO REV after --)")
-        .dependOn(&codemode_cases.step);
-    // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
-    const state_conformance = gate_run(b, "state_conformance");
-    state_conformance.addPassthruArgs();
-    b.step(
-        "state_conformance",
-        "Check state conformance between two binaries (-- --writer BIN --reader BIN)",
-    ).dependOn(&state_conformance.step);
-    // `zig build codemode_parity -Dparity_reference=BIN [-- FILTER...]`: the codemode results of
-    // this binary against the reference ymir-server BIN (tools/gate/codemode_parity.zig).
-    const parity_reference = b.option(
-        []const u8,
-        "parity_reference",
-        "The reference ymir-server of the codemode_parity step",
-    );
-    const codemode_parity_step = b.step(
-        "codemode_parity",
-        "Compare codemode results with the reference (-Dparity_reference=BIN)",
-    );
-    if (parity_reference) |reference| {
-        const codemode_parity = gate_run(b, "codemode_parity");
-        codemode_parity.addArg(reference);
-        codemode_parity.addArtifactArg(exe);
-        codemode_parity.addPassthruArgs();
-        codemode_parity_step.dependOn(&codemode_parity.step);
-    } else {
-        const missing = b.addFail("codemode_parity needs -Dparity_reference=BIN");
-        codemode_parity_step.dependOn(&missing.step);
-    }
-    // `zig build gate -- REV BASE`: the gate of REV in a shared clone with its own HOME and
+    // `zig build gate -- REV`: the gate of REV in a shared clone with its own HOME and
     // TMPDIR, one log per step and a summary (docs/gate.md, tools/gate/gate.zig).
     const gate = gate_run(b, "gate");
     gate.addArgs(&.{ "--zig", b.graph.zig_exe });
     const gate_texts = [_]struct { []const u8, []const u8, []const u8 }{
-        .{ "gate_reference", "--reference", "Gate: the reference ymir-server of the parity " ++
-            "step (default: the pinned one under the main checkout)" },
         .{ "gate_fff", "--fff", "Gate: the fff library (default: YMIR_FFF_LIB, else " ++
             "ymir-gate/current in the user cache folder)" },
         .{ "gate_out", "--out", "Gate: the folder of gate-SHA (default .ymir/local/runs)" },
@@ -1563,13 +1492,8 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "common",
     "conformance",
     "doc_check",
-    "reference_tests",
-    "parity_ledger",
-    "state_conformance",
     "smoke",
     "headless_check",
-    "codemode_cases",
-    "codemode_parity",
     "gate",
     "preview",
 };
@@ -1580,13 +1504,11 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    // The state check, the smoke, the headless check and the parity run guard their private
-    // roots (each path they write or remove) like the servers do.
-    const state_check = std.mem.eql(u8, name, "state_conformance");
+    // The smoke and the headless check guard their private roots (each path they write or
+    // remove) like the servers do.
     const smoke = std.mem.eql(u8, name, "smoke");
     const headless = std.mem.eql(u8, name, "headless_check");
-    const parity = std.mem.eql(u8, name, "codemode_parity");
-    if (state_check or smoke or headless or parity) {
+    if (smoke or headless) {
         const state_paths = b.createModule(.{
             .root_source_file = b.path("shared/state_paths.zig"),
             .target = b.graph.host,
@@ -1619,17 +1541,6 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         }
         module.addImport("pty", pty);
     }
-    // The state check reads the databases.
-    if (state_check) {
-        const sqlite = b.createModule(.{
-            .root_source_file = b.path("shared/sqlite.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-            .link_libc = true,
-        });
-        link_sqlite(b, &.{sqlite}, b.graph.host);
-        module.addImport("sqlite", sqlite);
-    }
     return module;
 }
 
@@ -1656,10 +1567,7 @@ const TOOL_ROOTS = [_][]const u8{
     "codemode_bench",
     "hostlink_probe",
     "net_ab_bench",
-    "bench",
     "backend_conformance",
-    "payload_parity",
-    "replay_trace",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
@@ -1668,7 +1576,6 @@ const SAFE_ROOT_TOOLS = [_][]const u8{
     "gui_idle",
     "hostlink_probe",
     "net_ab_bench",
-    "bench",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1692,24 +1599,6 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .imports = &.{.{ .name = "state_paths", .module = state_paths }},
         }));
     }
-    // The bench drives the TUI on a pseudo terminal.
-    if (std.mem.eql(u8, name, "bench")) {
-        const pty = b.createModule(.{
-            .root_source_file = b.path("shared/pty.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-            .link_libc = true,
-        });
-        if (b.graph.host.result.os.tag != .windows) {
-            const ghostty = b.dependency("ghostty", .{
-                .target = b.graph.host,
-                .optimize = .Debug,
-                .simd = false,
-            });
-            pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
-        }
-        module.addImport("pty", pty);
-    }
     // The idle check resizes the app window through the macOS AX API.
     if (std.mem.eql(u8, name, "gui_idle") and b.graph.host.result.os.tag == .macos) {
         module.linkFramework("ApplicationServices", .{});
@@ -1728,14 +1617,6 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
         });
         link_sqlite(b, &.{sqlite}, b.graph.host);
         module.addImport("sqlite", sqlite);
-    }
-    // The payload parity and the replay trace normalise texts with the server's regex engine.
-    if (std.mem.eql(u8, name, "payload_parity") or std.mem.eql(u8, name, "replay_trace")) {
-        module.addImport("regex", b.createModule(.{
-            .root_source_file = b.path("server/src/regex/call.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-        }));
     }
     return module;
 }
