@@ -1222,7 +1222,7 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
         const session = try session_path(place, arena, id);
         if (session.len == 0) return .{ .failed = true, .text = NO_SESSION };
         try attach(db, "ATTACH DATABASE ? AS conversation", session);
-        if (builder.from == .messages and std.mem.startsWith(u8, id, "yw_")) {
+        if (builder.from == .messages and id.len != 0) {
             try db.exec("BEGIN");
             if (!try session_owner(db, "conversation", id)) return conversation_refusal(arena, id);
         }

@@ -10782,6 +10782,7 @@ const QueryFixture = struct {
         );
         try testing.expectEqual(1, rows.len);
         const session = fixture.main_db;
+        try session.exec("INSERT INTO meta (k,id,created) VALUES (0,'s_one',1)");
         try store.ensure(session, schema.in_place.agent_message, refusal);
         var statement = try session.prepare(
             "INSERT INTO agent_message (at,data) VALUES (1,?),(2,?)",
@@ -11682,6 +11683,27 @@ test "query reference: session scope for main and worker" {
     try expect_query_no_leak(&fixture, "worker");
     try expect_query_reference(&fixture, &QUERY_REFERENCE_HIDDEN);
     try expect_query_reference(&fixture, &QUERY_REFERENCE_WORKER);
+}
+
+test "query reference: named message projection checks its owner and preserves types" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const script =
+        \\local q=query{from='messages',of='s_one',order='n',select={
+        \\  'ops','ops_dropped','request_start_ms','request_end_ms','first_token_ms'}}
+        \\local a,b=q.rows[1],q.rows[2]; assert(#q.rows==2)
+        \\assert(a.request_start_ms==10 and a.request_end_ms==13 and a.first_token_ms==11)
+        \\assert(type(b.ops)=='table' and #b.ops==0 and b.ops_dropped==0)
+        \\assert(a.ops==nil and b.request_start_ms==nil); text('typed')
+    ;
+    const allowed = try fixture.run(script);
+    try testing.expect(!allowed.failed);
+    try testing.expectEqualStrings("typed", allowed.text);
+    try fixture.main_db.exec("UPDATE meta SET id='s_two' WHERE k=0");
+    const denied = try fixture.run(script);
+    try testing.expect(denied.failed);
+    try testing.expect(std.mem.find(u8, denied.text, "not of your session tree") != null);
 }
 
 test "descendant conversation scope through transcript, db and messages" {
