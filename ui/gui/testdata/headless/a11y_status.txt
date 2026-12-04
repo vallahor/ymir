@@ -14,8 +14,7 @@ agent {"type":"message_end","message":{"role":"assistant","content":[],"stopReas
 agent {"type":"agent_end"}
 agent {"type":"agent_settled"}
 wait 300
-wait "No Project"
-click "No Project"
+# the sidebar is one flat Sessions list: scratch one has no project group to open
 wait "scratch one"
 click "scratch one"
 wait 300
