@@ -40,7 +40,23 @@ pub const HARD_LOCKS = [_][]const u8{
 /// Client-side settings edited directly in Settings pages and persisted via state_bridge.zig.
 pub const StartAt = enum(u8) { cwd, git_root, home };
 
+pub const Model = enum(u8) { @"parakeet-v3", @"whisper-turbo" };
+pub const Language = enum(u8) { auto, en, pt, de, es, fr, it, ja, zh };
+pub const Device = enum(u32) { default = 0, _ };
+pub const Devices = struct {
+    pub const MAX = 32;
+    pub const NAME_MAX = 192;
+    ids: [MAX]Device = undefined,
+    names: [MAX][NAME_MAX]u8 = undefined,
+    lengths: [MAX]u8 = undefined,
+    count: u8 = 0,
+};
 pub const ClientSettings = struct {
+    mic_enabled: bool = true,
+    mic_model: Model = .@"parakeet-v3",
+    mic_language: Language = .auto,
+    mic_device: Device = .default,
+    inputs: Devices = .{},
     start_at: StartAt = .cwd,
     notify: state.NotifyMode = .flash,
     notify_env: bool = false,
