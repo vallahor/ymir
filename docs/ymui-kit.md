@@ -77,6 +77,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `ListRow` | kit/list_row.zig | ComponentsPage.zig:286 | 1 |
 | `Picker` | kit/picker.zig | ComponentsPage.zig:283 | 2 |
 | `ToastCard` | kit/toast_card.zig | none | 5 |
+| `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs | — |
 | `DialogHeader` | kit/dialog_header.zig | ComponentsPage.zig section_kit | 6 |
 
 `SettingsPage` and `ToastCard` have no gallery entry yet.
@@ -704,6 +705,6 @@ These are gone. Use the kit component in the right column.
 These old files still draw with the begin/end API. Each gets one kit implementation later, and
 its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
 segmented, divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
-`scroll_area.zig`, `canvas.zig`, `badge.zig`, `dialog.zig`, `menu.zig`, `popover.zig`,
+`scroll_area.zig`, `canvas.zig`, `badge.zig`, `menu.zig`, `popover.zig`,
 `image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
 `measured_list.zig`, and the gallery-only files.

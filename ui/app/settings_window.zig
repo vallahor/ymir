@@ -92,7 +92,7 @@ const TitleBar = struct {
                 .tab_index(3).on_click(cx.listener_with(press, @backingInt(Press.restore))));
         }
         return row.child(ymui.components.Button.new("settings_close").tag("settings_close")
-            .label("Close").tab_index(3)
+            .label("Close (Esc)").tab_index(0)
             .on_click(cx.listener_with(press, @backingInt(Press.close))));
     }
 
@@ -119,7 +119,13 @@ pub const Motion = struct {
     system_default: bool,
 };
 
+/// Leave more room for the page in a compact viewport.
+pub fn modal_inset(m: *const ymui.Metrics) ymui.metrics.Space {
+    return if (m.side_panel_fits()) .xxxl else .sm;
+}
+
 const Sizes = struct {
+    panel: ymui.metrics.Size,
     header: f32,
     row: f32,
     rail: f32,
@@ -134,11 +140,13 @@ const Sizes = struct {
         const m = &ctx.metrics;
         const inset: f32 = @floatFromInt(m.space(.sm));
         const row = m.line + 2 * inset;
-        const narrow = !m.side_panel_fits();
+        const panel = ymui.components.Dialog.inset_size(m, modal_inset(m));
+        const narrow = panel.width < m.side_panel_frame_min;
         const search_padding: f32 = @floatFromInt(m.space(.xs));
         const scale = m.line / 20;
         const pixel = m.unit == .pixel;
         return .{
+            .panel = panel,
             .header = row + 2 * inset,
             .row = row,
             .nav_row = if (pixel) 30 * scale else m.line,
@@ -153,8 +161,8 @@ const Sizes = struct {
         };
     }
 
-    fn rows(s: Sizes, ctx: *const Context, reserve: f32, height: f32) u16 {
-        const extent = @max(0, ctx.metrics.size.height - s.header - s.search - reserve);
+    fn rows(s: Sizes, reserve: f32, height: f32) u16 {
+        const extent = @max(0, s.panel.height - s.header - s.search - reserve);
         return @intFromFloat(@min(65535, @max(1, @floor(extent / height))));
     }
 };
@@ -429,17 +437,6 @@ pub const Window = struct {
         if (palette.shown and palette.level == .settings) palette.close();
         const editing = palette.shown;
         const sizes = Sizes.of(ctx);
-        const root_id = ymui.id.make(.none, @src(), .none);
-        try ymui.element.box_open(ctx, root_id, .{
-            .direction = .column,
-            .tag = "settings_window",
-            .width = .grow,
-            .height = .grow,
-            .fill = .background,
-        });
-        defer ymui.box_end(ctx);
-        ctx.tab_group_begin(0, true);
-        defer ctx.tab_group_end();
         // The menu takes its presses and keys before the rows under it.
         _ = window.field_menu.take_input(ctx, !palette.shown);
         const pixel_settings = ctx.metrics.unit == .pixel;
@@ -576,7 +573,7 @@ pub const Window = struct {
         if (editing) {
             const keyed = palette.take_keys(ctx, status);
             if (palette.shown) {
-                const rows = sizes.rows(ctx, 3 * ctx.metrics.line, ctx.metrics.line);
+                const rows = sizes.rows(3 * ctx.metrics.line, ctx.metrics.line);
                 return palette.draw_list(ctx, status, true, @min(rows, palette_file.ROWS_SHOWN));
             }
             ctx.refresh(@src());
@@ -633,7 +630,7 @@ pub const Window = struct {
         // A clipped hit discloses its full label in the reading area, without another popup.
         if (clipped) |at| try disclosure(ctx, palette, at);
         if (searching and sizes.narrow) {
-            const width = ctx.metrics.size.width - sizes.rail;
+            const width = sizes.panel.width - sizes.rail;
             if (try window.results(ctx, palette, sizes, width)) |at| {
                 try disclosure(ctx, palette, at);
             }
@@ -899,7 +896,7 @@ pub const Window = struct {
             m.gap(.sm) + m.gap(.md) + if (sizes.narrow) 0 else sizes.row + m.gap(.toolbar_pad)
         else if (sizes.narrow) 0 else sizes.row + 2 * m.gap(.sm);
         const list = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(lines.items.len), .{
-            .rows = sizes.rows(ctx, reserve, sizes.nav_row + sizes.nav_gap),
+            .rows = sizes.rows(reserve, sizes.nav_row + sizes.nav_gap),
             .row_height = sizes.nav_row,
             .gap = .xs,
             .reveal = selected,
@@ -953,7 +950,7 @@ pub const Window = struct {
             return null;
         }
         const row_height = sizes.row + ctx.metrics.line;
-        const rows = sizes.rows(ctx, if (sizes.narrow) row_height else 0, row_height);
+        const rows = sizes.rows(if (sizes.narrow) row_height else 0, row_height);
         const list = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(hits.len), .{
             .tag = "settings_hits",
             .rows = rows,

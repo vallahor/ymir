@@ -27,7 +27,7 @@
     .{ .path = "app/rich_block_view.zig", .count = 3 },
     .{ .path = "app/settings_controls.zig", .count = 6 },
     .{ .path = "app/settings_keyboard.zig", .count = 2 },
-    .{ .path = "app/settings_window.zig", .count = 7 },
+    .{ .path = "app/settings_window.zig", .count = 6 },
     .{ .path = "app/sidebar.zig", .count = 14 },
     .{ .path = "app/sidebar_card.zig", .count = 2 },
     .{ .path = "app/skills_menu.zig", .count = 14 },
