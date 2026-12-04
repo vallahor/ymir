@@ -1,0 +1,18 @@
+# Open the source picker without a populated worktree. Select a source, then dismiss with Esc.
+size 1400 900
+wait "Send a prompt to start"
+click "=Changes"
+wait "=All recorded edits"
+expect "=Uncommitted"
+move "=Changes" #2
+dump "Changes"
+shot build/headless-shots/audit_changes-s1.png
+density 2
+shot build/headless-shots/audit_changes-s2.png
+density 1
+click "=All recorded edits"
+wait-gone "=Uncommitted"
+click "=All recorded edits"
+key esc
+wait-gone "=Uncommitted"
+quit
