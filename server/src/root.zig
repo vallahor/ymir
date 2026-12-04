@@ -174,6 +174,7 @@ pub const cli = struct {
 
 test {
     _ = nets;
+    _ = @import("catalog/model_catalog.zig");
     _ = sqlite;
     _ = home_secrets;
     _ = store;
