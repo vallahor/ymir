@@ -42,7 +42,9 @@ fn draw(r: *Renderer, app: *app_mod.App, ctx: *ymui.Context) !void {
     r.observing = recording;
     if (recording) r.sample = .{};
     const start = if (recording) now(r.io) else 0;
+    const cpu = if (recording) Io.Clock.cpu_thread.now(r.io).nanoseconds else 0;
     _ = try r.draw(ctx, app, null, .input);
+    const cpu_ns = if (recording) Io.Clock.cpu_thread.now(r.io).nanoseconds - cpu else 0;
     if (recording) frames += 1;
     if (recording) trace.put(.{
         .phase = .frame,
@@ -50,6 +52,7 @@ fn draw(r: *Renderer, app: *app_mod.App, ctx: *ymui.Context) !void {
         .id = frames,
         .start_ns = start,
         .elapsed_ns = now(r.io) - start,
+        .cpu_ns = @intCast(cpu_ns),
         .sdl_calls = r.sample.calls.total(),
         .upload_bytes = r.sample.calls.upload_rgba_bytes,
     });
@@ -61,7 +64,16 @@ const Provider = struct {
     fake: seam.FakeAgent,
     emitted: u8 = 0,
 
+    // A fixed transcript taller than the viewport gives the wheel somewhere to move.
+    const prose = comptime_prose: {
+        var bytes: [36 * 18]u8 = undefined;
+        for (0..36) |i| bytes[i * 18 ..][0..18].* = "Fixture paragraph\n".*;
+        break :comptime_prose bytes;
+    };
     const outputs = [_]seam.Output{
+        .message_start,
+        .{ .delta = &prose },
+        .{ .message_end = &prose },
         .{ .tool_start = .{ .call_id = "c1", .name = "read", .args = "{}" } },
         .{ .tool_end = .{ .call_id = "c1", .output = "first line\nsecond line" } },
     };
@@ -222,8 +234,10 @@ fn run(init: std.process.Init) !void {
             action.turn = std.hash.Wyhash.hash(0, item.turn);
         }
         app.view.cursor = row;
-        // Use the row-open operation, not Enter (which can expand the enclosing group).
-        app.view.set_open(row, true);
+        if (app.view.open.isSet(row)) return error.RowAlreadyOpen;
+        app.view.key(&app.timeline, .enter);
+        // Enter first expands a closed group; only the next Enter opens its tool row.
+        if (!app.view.open.isSet(row)) app.view.key(&app.timeline, .enter);
         if (!app.view.open.isSet(row)) return error.RowNotOpen;
         break;
     } else return error.NoToolRow;
@@ -231,12 +245,17 @@ fn run(init: std.process.Init) !void {
     begin(io, .scroll);
     const list = ctx.find_tag("timeline") orelse return error.NoTimeline;
     const box = ctx.box_of(list) orelse return error.NoTimeline;
+    const before = ctx.scroll_viewport orelse return error.NoViewport;
     try r.event_list.append(gpa, .{ .wheel = .{
         .position = .{ .x = box.x + 2, .y = box.y + 2 },
         .delta = .{ .x = 0, .y = 1 },
     } });
     try draw(&r, &app, ctx);
+    try draw(&r, &app, ctx);
+    const after = ctx.scroll_viewport orelse return error.NoViewport;
+    if (after.offset_y == before.offset_y) return error.NoScroll;
     begin(io, .changes);
+    app.panel_show();
     wire.end = 0;
     try request(&runner, 3,
         \\{"jsonrpc":"2.0","id":3,"method":"vcs/diff","params":{"session":"s_profile"}}
@@ -252,6 +271,8 @@ fn run(init: std.process.Init) !void {
         app_mod.diff_view.FILES_MAX,
     );
     try app.take_git_diff(files.files);
+    if (app.diff.count == 0) return error.EmptyPatch;
+    if (!std.mem.eql(u8, app.diff.path(0), "fixture.zig")) return error.WrongPatch;
     try draw(&r, &app, ctx);
     var buf: [8192]u8 = undefined;
     var file = Io.File.stdout().writer(io, &buf);
@@ -261,7 +282,7 @@ fn run(init: std.process.Init) !void {
     for (trace.records[0..trace.n]) |rec| {
         const action = rec.kind;
         try out.print("action={t} aid={d} phase={t} req={d} id={d} turn={d} slot={d} " ++
-            "awake_ns={d} wall_ns={d} sdl_calls={d} upload_bytes={d}\n", .{
+            "awake_ns={d} wall_ns={d} thread_cpu_ns={d} sdl_calls={d} upload_bytes={d}\n", .{
             action,
             @backingInt(rec.action),
             rec.phase,
@@ -271,6 +292,7 @@ fn run(init: std.process.Init) !void {
             rec.slot,
             rec.start_ns,
             rec.elapsed_ns,
+            rec.cpu_ns,
             rec.sdl_calls,
             rec.upload_bytes,
         });
