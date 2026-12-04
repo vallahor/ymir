@@ -1076,7 +1076,8 @@ test "sidebar worker rows: a running worker shows its git counts; no counts show
         &s.app.workers.meta[0],
         s.app.wall_ms,
     );
-    s.app.worker_diff.finish(candidate, s.app.wall_ms, .{ .counts = .{ .added = 377, .deleted = 8 } });
+    const counts: WorkerDiff.Counts = .{ .added = 377, .deleted = 8 };
+    s.app.worker_diff.finish(candidate, s.app.wall_ms, .{ .counts = counts });
     try s.frame();
     try T.expectEqual(.success, try text_color(&s, "child_0_0", "+377"));
     try T.expectEqual(.danger, try text_color(&s, "child_0_0", "-8"));

@@ -933,7 +933,8 @@ pub fn poll_worker_diffs(app: *App, client: *Client, arena: Allocator) LinkError
     const roster = app.workers.count;
     for (candidates[0..roster], 0..) |*candidate, index| {
         const i: u32 = @intCast(index);
-        candidate.* = .of(app.workers.session_id(i), app.workers.states[i], &app.workers.meta[i], now_ms);
+        const id = app.workers.session_id(i);
+        candidate.* = .of(id, app.workers.states[i], &app.workers.meta[i], now_ms);
     }
     var picks: [WorkerDiff.READS_MAX]u32 = undefined;
     for (app.worker_diff.begin(candidates[0..roster], now_ms, &picks)) |index| {

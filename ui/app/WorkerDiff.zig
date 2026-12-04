@@ -71,7 +71,12 @@ pub const Candidate = struct {
     started_ms: i64,
     class: Class,
 
-    pub fn of(id: []const u8, state: worker_tabs.State, meta: *const worker_tabs.Meta, now_ms: i64) Candidate {
+    pub fn of(
+        id: []const u8,
+        state: worker_tabs.State,
+        meta: *const worker_tabs.Meta,
+        now_ms: i64,
+    ) Candidate {
         return .{ .id = id, .started_ms = meta.started_ms, .class = .of(state, meta, now_ms) };
     }
 };
@@ -186,9 +191,13 @@ fn due(cache: *const WorkerDiff, candidate: Candidate, now_ms: i64) bool {
 /// Whether `a` is read before `b`: the lower class, then the one never read or read longest ago.
 fn before(cache: *const WorkerDiff, a: Candidate, b: Candidate) bool {
     if (a.class != b.class) return @backingInt(a.class) < @backingInt(b.class);
-    const a_at = if (cache.find(a.id)) |index| cache.entries[index].read_at_ms else std.math.minInt(i64);
-    const b_at = if (cache.find(b.id)) |index| cache.entries[index].read_at_ms else std.math.minInt(i64);
-    return a_at < b_at;
+    return cache.read_at(a.id) < cache.read_at(b.id);
+}
+
+/// The wall time of the last read of `id`; never read: the earliest.
+fn read_at(cache: *const WorkerDiff, id: []const u8) i64 {
+    const index = cache.find(id) orelse return std.math.minInt(i64);
+    return cache.entries[index].read_at_ms;
 }
 
 /// The read of `candidate` at `now_ms`. A failed read or a gone worktree keeps the last count.
@@ -239,7 +248,11 @@ pub fn take_redraw(cache: *WorkerDiff) bool {
 
 /// The counts of worker `id` for its sidebar row, without the test files when `hide_tests`
 /// (the Diff view's switch); null: no read gave them.
-pub fn shown(cache: *const WorkerDiff, id: []const u8, hide_tests: bool) ?sidebar_detail.DiffCounts {
+pub fn shown(
+    cache: *const WorkerDiff,
+    id: []const u8,
+    hide_tests: bool,
+) ?sidebar_detail.DiffCounts {
     const index = cache.find(id) orelse return null;
     const entry = &cache.entries[index];
     if (!entry.ready) return null;
@@ -288,7 +301,7 @@ fn poll_once(cache: *WorkerDiff, candidates: []const Candidate, now_ms: i64, rea
 }
 
 // no reference test: the old app's sidebar-git-counts lesson names the rule, its test is a
-//   git fixture (see link_test.zig and diff_counts_test.zig)
+//   git fixture (see link_test.zig and host_test.zig)
 test "worker diff: a running worker is read before recent and old ones; old ones wait longer" {
     var cache: WorkerDiff = .{};
     var candidates = [_]Candidate{
@@ -306,10 +319,11 @@ test "worker diff: a running worker is read before recent and old ones; old ones
     try testing.expectEqualSlices(u32, &.{ 2, 1 }, later);
     for (later) |index| cache.finish(candidates[index], NOW_MS + REFRESH_MS, .{ .counts = SOME });
     try testing.expectEqual(0, poll_once(&cache, &candidates, NOW_MS + REFRESH_MS, .failed));
-    try testing.expectEqual(1, poll_once(&cache, candidates[0..1], NOW_MS + OLD_REFRESH_MS, .failed));
+    const old = candidates[0..1];
+    try testing.expectEqual(1, poll_once(&cache, old, NOW_MS + OLD_REFRESH_MS, .failed));
 }
 
-test "worker diff: a count stays while the worker keeps its start; a late or failed read marks it pending" {
+test "worker diff: a count stays while the start stays; a late or failed read marks it pending" {
     var cache: WorkerDiff = .{};
     const ids = [_][]const u8{ "w0", "w1", "w2", "w3" };
     var candidates: [ids.len]Candidate = undefined;
@@ -329,7 +343,8 @@ test "worker diff: a count stays while the worker keeps its start; a late or fai
     }
     // The next good reads clear the mark.
     try testing.expectEqual(2, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
-    try testing.expectEqual(2, poll_once(&cache, &candidates, now + REFRESH_MS, .{ .counts = SOME }));
+    const next = now + REFRESH_MS;
+    try testing.expectEqual(2, poll_once(&cache, &candidates, next, .{ .counts = SOME }));
     for (ids[0..2]) |id| {
         const counts = cache.shown(id, false) orelse return error.TestExpectedCounts;
         try testing.expect(!counts.pending);
