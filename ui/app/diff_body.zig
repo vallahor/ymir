@@ -332,24 +332,12 @@ pub const Body = struct {
             .show(ctx, @src());
         body.comment_focus = false;
         body.comment_len = buffer.len;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "diff_comment_foot",
-            .width = .grow,
-            .gap = .toolbar_pad,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .grow,
-            .clip_x = true,
-            .padding_left = .xs,
-        });
-        _ = try ymui.label(ctx, @src(), KEYS_HINT, .{
-            .role = .small,
-            .color = .faint_text,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        const foot = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_comment_foot").flex_row().w(.grow).gap(.toolbar_pad).items_center()
+            .child(div().w(.grow).overflow_x_hidden().pl(.xs)
+            .child(elements.text(KEYS_HINT).text_role(.small).text_color(.faint_text)
+            .whitespace_nowrap())));
+        defer foot.end(ctx);
         if (try ymui.Button.draw(ctx, @src(), CANCEL_LABEL, .{
             .tag = "diff_comment_cancel",
             .variant = .subtle,
