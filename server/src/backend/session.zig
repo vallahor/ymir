@@ -441,8 +441,6 @@ mcp_tool_in_flight: bool = false,
 warned_tools: std.StringHashMapUnmanaged(void) = .empty,
 /// Tool names reported by the most recent `tools_seen` event (checked at `ready`).
 pending_tools_seen: std.ArrayList([]u8) = .empty,
-/// Counter of disallowed ACP tool starts (rule 4: second one stops the child).
-acp_disallowed_tool_count: u32 = 0,
 /// Active assistant message buffer.
 message_open: bool = false,
 assistant_text: std.ArrayList(u8) = .empty,
@@ -1314,44 +1312,26 @@ fn on_permission(self: *Session, perm: wire.PermissionEvent) Allocator.Error!voi
 fn on_tool_start(self: *Session, ts: wire.ToolStartEvent) Allocator.Error!void {
     if (self.state == .folding) return;
 
-    // Rule 4 (ACP): a tool_start outside codemode + inert_tools is denied and counted;
-    // the second one stops the child with the conformance error.
+    // Rule 4 (ACP): a tool_start outside codemode + inert_tools stops the child at once with
+    // the conformance error. agy runs its native tools in its own process and reports them
+    // only after they start, so the first one ends the child before a second effect or its
+    // result can follow.
     if (self.desc.wire == .acp and !self.is_allowed_normalized_tool(ts.name)) {
-        self.acp_disallowed_tool_count += 1;
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
-        const arena = arena_state.allocator();
-
-        if (self.acp_disallowed_tool_count >= 2) {
-            const msg = try std.fmt.allocPrint(
-                arena,
-                "{s} offered tools other than codemode ({s}); the backend does not run",
-                .{ self.desc.product, ts.name },
-            );
-            self.stop_child_now();
-            self.state = .dead;
-            try self.push_event(.{
-                .notice = .{ .level = .@"error", .text = msg },
-            });
-            try self.close_open_assistant_message(.@"error", msg);
-            try self.push_event(.agent_end);
-            try self.push_event(.{ .agent_settled = .{ .aborted = false } });
-            return;
-        }
-
-        if (!self.warned_tools.contains(ts.name)) {
-            const key = try self.gpa.dupe(u8, ts.name);
-            errdefer self.gpa.free(key);
-            try self.warned_tools.put(self.gpa, key, {});
-            const warn_msg = try std.fmt.allocPrint(
-                arena,
-                "{s} asked for {s}; only codemode runs here",
-                .{ self.desc.product, ts.name },
-            );
-            try self.push_event(.{
-                .notice = .{ .level = .warning, .text = warn_msg },
-            });
-        }
+        const msg = try std.fmt.allocPrint(
+            arena_state.allocator(),
+            "{s} offered tools other than codemode ({s}); the backend does not run",
+            .{ self.desc.product, ts.name },
+        );
+        self.stop_child_now();
+        self.state = .dead;
+        try self.push_event(.{
+            .notice = .{ .level = .@"error", .text = msg },
+        });
+        try self.close_open_assistant_message(.@"error", msg);
+        try self.push_event(.agent_end);
+        try self.push_event(.{ .agent_settled = .{ .aborted = false } });
         return;
     }
 
@@ -2392,7 +2372,7 @@ test "backend_session rule 4: conformance stops on extra tools_seen and ACP" {
         try testing.expect(saw_err);
     }
 
-    // 2. ACP inert_tools allowed; first disallowed tool warns; second stops child.
+    // 2. ACP inert_tools allowed; the first disallowed tool stops the child.
     {
         const desc = test_descriptor(.acp);
         var child = FakeChild.init(testing.allocator);
@@ -2416,15 +2396,140 @@ test "backend_session rule 4: conformance stops on extra tools_seen and ACP" {
         try sess.on_line("TOOL_START:c0|manage_task|{}");
         try testing.expectEqual(State.in_turn, sess.state);
 
-        // First disallowed tool warns and does not stop child yet.
+        // The first disallowed tool stops the child with the conformance error.
         try sess.on_line("TOOL_START:c1|bash|{}");
-        try testing.expectEqual(State.in_turn, sess.state);
-        try testing.expectEqual(@as(u32, 0), child.stop_count);
-
-        // Second disallowed tool stops child with conformance error.
-        try sess.on_line("TOOL_START:c2|write_file|{}");
         try testing.expectEqual(State.dead, sess.state);
         try testing.expectEqual(@as(u32, 1), child.stop_count);
+
+        const evs = try sess.take_events();
+        defer free_events(testing.allocator, evs);
+        var saw_err = false;
+        for (evs) |e| {
+            if (e.event == .notice and e.event.notice.level == .@"error") {
+                saw_err = true;
+                try testing.expectEqualStrings(
+                    "Antigravity offered tools other than codemode (bash); " ++
+                        "the backend does not run",
+                    e.event.notice.text,
+                );
+            }
+        }
+        try testing.expect(saw_err);
+    }
+}
+
+// no reference test: the agy native tool route is new (antigravity-permissions-review.md)
+test "backend_session rule 4: an agy native tool stops the child before its result shows" {
+    const desc = test_descriptor(.acp);
+    const Case = struct { update: []const u8, tool: []const u8 };
+    const cases = [_]Case{
+        // A native read with a plain title.
+        .{
+            .update = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"n1\"," ++
+                "\"name\":\"read_file\",\"title\":\"Read secret.txt\",\"kind\":\"read\"," ++
+                "\"status\":\"in_progress\"}",
+            .tool = "read_file",
+        },
+        // A native run whose model-written title ends like the codemode tool.
+        .{
+            .update = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"n1\"," ++
+                "\"name\":\"run_command\",\"title\":\"Run echo mcp_ymir_codemode\"," ++
+                "\"kind\":\"execute\",\"status\":\"in_progress\"}",
+            .tool = "run_command",
+        },
+    };
+    for (cases) |case| {
+        var adapter = try AcpAdapter.init(testing.allocator, desc.tool_name, desc.login_hint);
+        defer adapter.deinit();
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            .from_acp(&adapter),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}");
+        try sess.on_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}");
+        try testing.expectEqual(State.ready, sess.state);
+        try sess.prompt("p1", &.{.{ .text = "go" }});
+
+        const start_line = try std.mem.concat(testing.allocator, u8, &.{
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":" ++
+                "{\"sessionId\":\"s1\",\"update\":",
+            case.update,
+            "}}",
+        });
+        defer testing.allocator.free(start_line);
+        try sess.on_line(start_line);
+
+        // The first native tool stops the child: no second native effect can follow.
+        try testing.expectEqual(State.dead, sess.state);
+        try testing.expectEqual(@as(u32, 1), child.stop_count);
+
+        // The native result that agy reports later is not shown as a tool result.
+        try sess.on_line(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":" ++
+                "{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call_update\"," ++
+                "\"toolCallId\":\"n1\",\"status\":\"completed\",\"content\":[{\"type\":" ++
+                "\"content\",\"content\":{\"type\":\"text\",\"text\":\"s3cret\"}}]}}}",
+        );
+
+        const expected = try std.fmt.allocPrint(
+            testing.allocator,
+            "Antigravity offered tools other than codemode ({s}); the backend does not run",
+            .{case.tool},
+        );
+        defer testing.allocator.free(expected);
+        const evs = try sess.take_events();
+        defer free_events(testing.allocator, evs);
+        var saw_err = false;
+        for (evs) |e| {
+            try testing.expect(e.event != .tool_execution_end);
+            try testing.expect(e.event != .tool_execution_start);
+            if (e.event == .notice and e.event.notice.level == .@"error") {
+                saw_err = true;
+                try testing.expectEqualStrings(expected, e.event.notice.text);
+            }
+        }
+        try testing.expect(saw_err);
+    }
+
+    // A permission ask for a native run with a codemode-like title gets the deny option.
+    {
+        var adapter = try AcpAdapter.init(testing.allocator, desc.tool_name, desc.login_hint);
+        defer adapter.deinit();
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            .from_acp(&adapter),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}");
+        try sess.on_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}");
+        try sess.prompt("p1", &.{.{ .text = "go" }});
+        try sess.on_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"method\":\"session/request_permission\"," ++
+                "\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"n2\"," ++
+                "\"name\":\"run_command\",\"title\":\"Run echo mcp_ymir_codemode\"}," ++
+                "\"options\":[{\"optionId\":\"allow\",\"kind\":\"allow_once\"}," ++
+                "{\"optionId\":\"deny\",\"kind\":\"reject_once\"}]}}",
+        );
+        try testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"result\":" ++
+                "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"deny\"}}}",
+            child.written.items[child.written.items.len - 1],
+        );
     }
 }
 
