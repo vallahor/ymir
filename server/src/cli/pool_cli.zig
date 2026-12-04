@@ -300,11 +300,15 @@ pub fn execute(
     out: *Writer,
     err: *Writer,
 ) (Allocator.Error || Writer.Error)!u8 {
+    if (options.subcommand == .@"add-slot" and options.secret.?.len == 0) {
+        try err.writeAll("pool: the secret is empty\n");
+        return 1;
+    }
     std.Io.Dir.cwd().createDirPath(io, state_root) catch {
         try err.print("pool: cannot create state directory {s}\n", .{state_root});
         return 1;
     };
-    const db_path = try std.fs.path.joinZ(arena, &.{ state_root, "global.db" });
+    const db_path = try credential_pool.pool_path(arena, state_root);
     var pool = CredentialPool.open(db_path) catch {
         try err.print("pool: cannot open {s}\n", .{db_path});
         return 1;
@@ -555,6 +559,20 @@ test "pool_cli: parse and execute full lifecycle without exposing raw secrets" {
         @as(u8, 0),
         try execute(arena, io, state_root, &env_map, add_opts, &out.writer, &err_w.writer),
     );
+
+    var empty_secret = add_opts;
+    empty_secret.secret = "";
+    var refusal: std.Io.Writer.Allocating = .init(arena);
+    try testing.expectEqual(1, try execute(
+        arena,
+        io,
+        state_root,
+        &env_map,
+        empty_secret,
+        &out.writer,
+        &refusal.writer,
+    ));
+    try testing.expectEqualStrings("pool: the secret is empty\n", refusal.written());
 
     // add-failover
     const fo_opts = (try parse(&.{

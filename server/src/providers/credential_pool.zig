@@ -1,7 +1,7 @@
 //! Multi-key and multi-subscription credential pooling backed by SQLite WAL.
 //!
 //! Coordinates API keys, OAuth subscriptions, and CLI profiles across the main session and
-//! parallel workers through a shared database (`global.db` / `ymir.db`). Tracks active leases
+//! parallel workers through the shared pool in `<state>/global.db`. Tracks active leases
 //! for load spread, short RPM/TPM cooldowns, 5-hour usage window exhaustion, and auth failures
 //! requiring re-login. Supports explicit per-slot, per-batch, and per-(model, effort) failover
 //! without unconfigured escalation, plus Settings safety caps over Net routing intent.
@@ -12,6 +12,11 @@ const Allocator = std.mem.Allocator;
 const sqlite = @import("sqlite");
 const thinking = @import("../agent/thinking.zig");
 const descriptor = @import("descriptor.zig");
+
+/// Returns the owned path of the pool shared by the CLI, Settings and runners.
+pub fn pool_path(gpa: Allocator, state_root: []const u8) Allocator.Error![:0]u8 {
+    return std.fs.path.joinZ(gpa, &.{ state_root, "global.db" });
+}
 
 /// Maximum credential slots held in one pool database.
 pub const SLOTS_MAX: u32 = 256;
@@ -626,7 +631,7 @@ pub const CredentialPool = struct {
         return .{ .db = db, .owns_db = true };
     }
 
-    /// Attaches to an already-open shared `global.db` / `ymir.db` connection without owning it.
+    /// Attaches to an already-open connection without owning it.
     pub fn attach(db: sqlite.Db) Error!CredentialPool {
         try init_schema(db);
         return .{ .db = db, .owns_db = false };
@@ -1909,7 +1914,7 @@ test "credential_pool: concurrent WAL spread across 4 slots, pinned slot, and re
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(base);
-    const db_path = try std.fs.path.joinZ(gpa, &.{ base, "global.db" });
+    const db_path = try pool_path(gpa, base);
     defer gpa.free(db_path);
 
     var main_pool: CredentialPool = try .open(db_path);
@@ -2019,7 +2024,7 @@ test "credential_pool: 5h window rotation and cross-worker auth_required failove
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(base);
-    const db_path = try std.fs.path.joinZ(gpa, &.{ base, "global.db" });
+    const db_path = try pool_path(gpa, base);
     defer gpa.free(db_path);
 
     var worker_a: CredentialPool = try .open(db_path);

@@ -1152,14 +1152,16 @@ pub fn run(
     // The models read the provider keys of the shell and of ymir's env file.
     var keys: provider_keys.Keys = try .init(gpa, io, init.environ_map, secrets.env_file);
     defer keys.deinit();
-    // Multi-key / subscription credential rotation backed by ymir.db when available.
-    var pool_rotator: ?PoolRotator = if (global_db) |db|
-        PoolRotator.init(gpa, io, system_clock.clock(), db, &keys) catch |err| no_pool: {
-            std.log.warn("runner: credential pool did not open: {t}", .{err});
-            break :no_pool null;
-        }
-    else
-        null;
+    var pool_rotator: ?PoolRotator = PoolRotator.init(
+        gpa,
+        io,
+        system_clock.clock(),
+        layout.root,
+        &keys,
+    ) catch |err| no_pool: {
+        std.log.warn("runner: credential pool did not open: {t}", .{err});
+        break :no_pool null;
+    };
     defer if (pool_rotator) |*pr| pr.deinit();
     // The ChatGPT login renews its token in that file.
     var chatgpt: ChatgptLogin = .init(gpa, io, secrets.env_file);
@@ -3215,7 +3217,7 @@ const PolicyFeed = struct {
 
 /// The session's agent: the native agent with the model in force, or the fake agent when no
 /// model is usable. The `model` setting names the model; when it is not set, `YMIR_MODEL`
-/// Thread-safe `Native.CredentialRotator` backed by `CredentialPool` on `ymir.db`.
+/// Thread-safe `Native.CredentialRotator` backed by the shared credential pool.
 const PoolRotator = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -3260,10 +3262,12 @@ const PoolRotator = struct {
         gpa: std.mem.Allocator,
         io: std.Io,
         clock: Clock,
-        db: sqlite.Db,
+        state_root: []const u8,
         keys: *const provider_keys.Keys,
     ) credential_pool.Error!PoolRotator {
-        var pool = try credential_pool.CredentialPool.attach(db);
+        const path = try credential_pool.pool_path(gpa, state_root);
+        defer gpa.free(path);
+        var pool = try credential_pool.CredentialPool.open(path);
         for (IMPORT_SPECS) |spec| {
             _ = provider_keys.import_to_pool(keys, &pool, spec) catch |err| {
                 std.log.warn("runner: credential pool import for {s} skipped: {t}", .{
@@ -16175,6 +16179,45 @@ test "runner process: a bridged backend gets the native codemode description and
 }
 
 // no reference test: CredentialPool PoolRotator wiring in process.zig is new in Ymir Zig server
+test "runner: PoolRotator acquires a subscription slot added by the CLI" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var env: std.process.Environ.Map = .init(arena);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const pool_cli = @import("../cli/pool_cli.zig");
+    try testing.expectEqual(0, try pool_cli.execute(arena, io, root, &env, .{
+        .subcommand = .@"add-slot",
+        .id = "claude:pro1",
+        .provider = "claude-subscription",
+        .kind = .oauth_sub,
+        .secret = "test-token",
+    }, &out.writer, &err.writer));
+
+    const env_path = try std.fs.path.join(arena, &.{ root, "empty.env" });
+    var keys = try provider_keys.Keys.init(gpa, io, &env, env_path);
+    defer keys.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var pr = try PoolRotator.init(gpa, io, clock.clock(), root, &keys);
+    defer pr.deinit();
+    try testing.expectEqual(1, pr.slot_count_for("claude-subscription"));
+    const rot = pr.rotator();
+    var slot_buf: [Native.CredentialRotator.SLOT_BYTES_MAX]u8 = undefined;
+    var secret_buf: [credential_pool.SECRET_BYTES_MAX]u8 = undefined;
+    const lease = rot.acquire("claude-subscription", &slot_buf, &secret_buf) orelse
+        return error.MissingSubscriptionLease;
+    defer rot.release(lease.slot_id);
+    try testing.expectEqualStrings("claude:pro1", lease.slot_id);
+    try testing.expectEqualStrings("test-token", lease.credential.secret);
+}
+
 test "runner: PoolRotator imports multi-keys and rotates on HTTP 429 and 5h window" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -16195,10 +16238,7 @@ test "runner: PoolRotator imports multi-keys and rotates on HTTP 429 and 5h wind
     var keys = try provider_keys.Keys.init(gpa, io, &env, env_path);
     defer keys.deinit();
 
-    var db = try sqlite.Db.open(":memory:", .read_write);
-    defer db.close();
-
-    var pr = try PoolRotator.init(gpa, io, fake_clock.clock(), db, &keys);
+    var pr = try PoolRotator.init(gpa, io, fake_clock.clock(), path_buf[0..dir_len], &keys);
     defer pr.deinit();
 
     try testing.expectEqual(@as(u32, 2), pr.slot_count_for("anthropic"));

@@ -137,7 +137,7 @@ pub fn execute(
         err_out.* = "cannot create state directory";
         return error.PoolUnavailable;
     };
-    const db_path = try std.fs.path.joinZ(arena, &.{ state_root, "global.db" });
+    const db_path = try credential_pool.pool_path(arena, state_root);
     var pool = CredentialPool.open(db_path) catch {
         err_out.* = "cannot open global.db credential pool";
         return error.PoolUnavailable;
