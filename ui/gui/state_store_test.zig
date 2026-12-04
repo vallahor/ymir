@@ -41,6 +41,36 @@ const Fixture = struct {
     }
 };
 
+test "view keep: restart restores the active worker surface and file" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    {
+        var p = try Persistence.open(gpa, io, &f.env, false);
+        defer p.close(io);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try p.restore(&app, f.root);
+        try app.set_current("root");
+        try app.update_worker(.{ .session = "worker", .state = "running" });
+        app.open_worker(0);
+        app.diff.surface = .files;
+        try testing.expect(app.files.open(.{ .path = "README.md" }));
+        app.diff.file_shown = true;
+        try p.save(io, gpa, &app, f.root);
+    }
+    var p = try Persistence.open(gpa, io, &f.env, false);
+    defer p.close(io);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try p.restore(&app, f.root);
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "worker", .state = "running" });
+    app.open_worker(0);
+    try testing.expectEqual(.files, app.diff.surface);
+    try testing.expect(app.diff.file_shown);
+    try testing.expectEqualStrings("README.md", app.files.open_path() orelse return error.NoFile);
+}
+
 test "GUI state: a saved image draft reaches the next prompt after reopen" {
     var f = try Fixture.init();
     defer f.deinit();
