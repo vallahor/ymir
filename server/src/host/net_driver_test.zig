@@ -837,7 +837,13 @@ const NET_WAIT_TWO =
 ;
 
 /// A run that ended at `now_ms` with its end notice delivered to `owner`.
-fn seed_told_run(gpa: Allocator, db: store.Db, id: []const u8, owner: []const u8, now_ms: i64) !void {
+fn seed_told_run(
+    gpa: Allocator,
+    db: store.Db,
+    id: []const u8,
+    owner: []const u8,
+    now_ms: i64,
+) !void {
     const run: run_module.Run = .{
         .id = id,
         .parent = owner,

@@ -9,6 +9,7 @@ const Io = std.Io;
 const db_module = @import("db.zig");
 const Actor = @import("actor.zig");
 const paths = @import("../platform/paths.zig");
+const run_module = @import("run.zig");
 const search = @import("../search/search.zig");
 
 const Db = db_module.Db;
@@ -24,6 +25,9 @@ pub const BATCH_MAX: u32 = 64;
 pub const BATCHES_MAX: u32 = 1024;
 /// The file a trimmed run folder keeps.
 pub const REPORT_FILE = "report.md";
+/// The open operations of the live nets that one purge reads at most. With more, no run goes
+/// and `Outcome.truncated` says so: a run that an operation names must not go unseen.
+pub const NET_OPS_MAX: u32 = 4096;
 /// The entries of one run folder that a trim deletes at most.
 pub const ENTRIES_MAX: u32 = 4096;
 
@@ -227,13 +231,17 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
     var gone: std.ArrayList(Gone) = .empty;
     const cutoff = options.now_ms - GRACE_MS;
     const fts = try table_exists(db, "search_fts");
+    const nets = (try net_holds(db, arena)) orelse {
+        outcome.truncated = true;
+        return outcome;
+    };
     inline for (.{ Tier.whole, Tier.partial }) |tier| {
         const sql = switch (options.scope) {
             inline else => |scope| comptime select_sql(scope, tier),
         };
         // Every id of the tier before the first delete: a delete frees the parent of a run,
         // and a real purge must take the runs that its dry run counted, not more.
-        const ids = try eligible(db, arena, actor, sql, cutoff, &outcome.truncated);
+        const ids = try eligible(db, arena, actor, &nets, sql, cutoff, &outcome.truncated);
         var start: usize = 0;
         while (start < ids.len) : (start += BATCH_MAX) {
             const batch = ids[start..@min(start + BATCH_MAX, ids.len)];
@@ -262,6 +270,7 @@ fn eligible(
     db: Db,
     arena: Allocator,
     actor: *Actor,
+    nets: *const NetHolds,
     sql: [:0]const u8,
     cutoff: i64,
     truncated: *bool,
@@ -277,7 +286,7 @@ fn eligible(
         const page = try ids_page(db, arena, sql, cutoff, after);
         if (page.len == 0) break;
         after = page[page.len - 1];
-        try ids.appendSlice(arena, try held_by_none(arena, actor, page));
+        try ids.appendSlice(arena, try held_by_none(arena, actor, nets, page));
     }
     return ids.items;
 }
@@ -313,10 +322,12 @@ fn ids_page(
 }
 
 /// The ids whose actor entry, if any, agrees that the run ended, was told and was saved, and
-/// that no run of the actor has as its parent (a child with no row yet holds its parent too).
+/// that no run of the actor has as its parent (a child with no row yet holds its parent too),
+/// and that no open operation of a live net names.
 fn held_by_none(
     arena: Allocator,
     actor: *Actor,
+    nets: *const NetHolds,
     page: []const []const u8,
 ) Allocator.Error![]const []const u8 {
     var ids: std.ArrayList([]const u8) = try .initCapacity(arena, page.len);
@@ -330,6 +341,7 @@ fn held_by_none(
             if (entry.answer_unsaved != null) continue;
         }
         if (has_actor_child(actor, id)) continue;
+        if (nets.names(id)) continue;
         ids.appendAssumeCapacity(id);
     }
     return ids.items;
@@ -340,6 +352,71 @@ fn has_actor_child(actor: *const Actor, id: []const u8) bool {
         if (!entry.gone and std.mem.eql(u8, entry.run.parent, id)) return true;
     }
     return false;
+}
+
+/// The worker runs that the open operations of the live nets name. A net reads the run row to
+/// settle its operation (host/net_driver.zig, `resolve_worker`, `resolve_wait`): with the row
+/// gone a `wait` never settles, and a `worker` operation starts its worker again.
+const NetHolds = struct {
+    /// For each open operation, the run id that it starts if its handler is `worker`.
+    workers: []const []const u8 = &.{},
+    /// The arguments of each open operation: a `wait` lists its runs there.
+    args: []const []const u8 = &.{},
+
+    fn names(holds: *const NetHolds, id: []const u8) bool {
+        for (holds.workers) |worker| {
+            if (std.mem.eql(u8, worker, id)) return true;
+        }
+        for (holds.args) |args| {
+            if (std.mem.find(u8, args, id) != null) return true;
+        }
+        return false;
+    }
+};
+
+/// A net that can still settle an operation.
+const NET_LIVE = "n.state IN ('running', 'paused', 'failed')";
+/// The last checkpoint of the net: it lists the operations open at that event.
+const NET_CHECKPOINT = "coalesce((SELECT max(c.seq) FROM net_event c WHERE c.run = n.id AND " ++
+    "c.kind = 'checkpoint'), 0)";
+/// No later event settled the operation with the number that follows.
+const NET_UNSETTLED = "NOT EXISTS (SELECT 1 FROM net_event s WHERE s.run = n.id AND " ++
+    "s.kind = 'settled' AND s.seq > e.seq AND json_extract(s.data, '$.number') = ";
+/// Owner, net run, number and arguments of each open operation of the live nets: the ones in
+/// the last checkpoint, and the ones fired after it. A firing of a `lua` transition opens no
+/// operation and has no arguments.
+const NET_OPEN_OPS = "SELECT n.owner, n.id, json_extract(j.value, '$.number'), " ++
+    "json_extract(j.value, '$.args') FROM net_run n JOIN net_event e ON e.run = n.id " ++
+    "JOIN json_each(CASE WHEN json_valid(e.data) THEN e.data ELSE '{}' END, '$.ops') j " ++
+    "WHERE " ++ NET_LIVE ++ " AND e.kind = 'checkpoint' AND e.seq = " ++ NET_CHECKPOINT ++
+    " AND " ++ NET_UNSETTLED ++ "json_extract(j.value, '$.number')) " ++
+    "UNION ALL SELECT n.owner, n.id, json_extract(e.data, '$.number'), " ++
+    "json_extract(e.data, '$.args') FROM net_run n JOIN net_event e ON e.run = n.id " ++
+    "WHERE " ++ NET_LIVE ++ " AND e.kind = 'fired' AND json_valid(e.data) AND e.seq > " ++
+    NET_CHECKPOINT ++ " AND coalesce(json_extract(e.data, '$.args'), '') <> '' AND " ++
+    NET_UNSETTLED ++ "json_extract(e.data, '$.number')) LIMIT ?1";
+
+/// Reads the open operations of the live nets from the net log in project.db (docs/workers.md,
+/// "The net log"). A project.db with no net log gives none. Null: more than `NET_OPS_MAX`.
+fn net_holds(db: Db, arena: Allocator) Error!?NetHolds {
+    if (!try table_exists(db, "net_run") or !try table_exists(db, "net_event")) return .{};
+    var statement = try db.prepare(NET_OPEN_OPS);
+    defer statement.finalize();
+    try statement.bind_int(1, NET_OPS_MAX + 1);
+    var workers: std.ArrayList([]const u8) = .empty;
+    var args: std.ArrayList([]const u8) = .empty;
+    while (try statement.step()) {
+        if (workers.items.len >= NET_OPS_MAX) return null;
+        const op_id = try arena.print("{s}.{d}", .{
+            statement.column_text(1),
+            statement.column_int(2),
+        });
+        var buffer: [19]u8 = undefined;
+        const worker = run_module.request_run_id(&buffer, statement.column_text(0), op_id);
+        try workers.append(arena, try arena.dupe(u8, worker));
+        try args.append(arena, try arena.dupe(u8, statement.column_text(3)));
+    }
+    return .{ .workers = workers.items, .args = args.items };
 }
 
 fn ids_json(arena: Allocator, ids: []const []const u8) Allocator.Error![]const u8 {
@@ -480,7 +557,7 @@ pub const TrimError = error{ TooManyEntries, NotPlain } || paths.Error || Io.Dir
 // ---- tests -----------------------------------------------------------------------------
 
 const testing = std.testing;
-const Run = @import("run.zig").Run;
+const Run = run_module.Run;
 
 const NOW: i64 = 10 * std.time.ms_per_hour;
 const ENDED_AT: i64 = NOW - 2 * GRACE_MS;
