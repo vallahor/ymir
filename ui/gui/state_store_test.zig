@@ -41,6 +41,35 @@ const Fixture = struct {
     }
 };
 
+test "view keep: restart restores the terminal tab, not the old shell" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    {
+        var p = try Persistence.open(gpa, io, &f.env, false);
+        defer p.close(io);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try p.restore(&app, f.root);
+        try app.set_current("root");
+        try app.update_worker(.{ .session = "worker", .state = "running" });
+        app.open_worker(0);
+        try app.terminals.open();
+        try app.terminals.open();
+        try p.save(io, gpa, &app, f.root);
+    }
+    var p = try Persistence.open(gpa, io, &f.env, false);
+    defer p.close(io);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try p.restore(&app, f.root);
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "worker", .state = "running" });
+    app.open_worker(0);
+    const tab = app.terminals.active() orelse return error.NoTerminal;
+    try testing.expectEqual(2, @backingInt(tab.id));
+    try testing.expect(tab.state != .opening and tab.state != .running);
+}
+
 test "view keep: restart restores the active worker surface and file" {
     var f = try Fixture.init();
     defer f.deinit();
