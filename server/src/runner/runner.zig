@@ -39,6 +39,7 @@ const layers = @import("../settings/layers.zig");
 const files = @import("../settings/files.zig");
 const languages_module = @import("../settings/languages.zig");
 const Clock = @import("../clock.zig").Clock;
+const telemetry = @import("../telemetry.zig");
 const agent_module = @import("agent.zig");
 const MessageLog = @import("message_log.zig");
 const provider_types = @import("../providers/types.zig");
@@ -1773,6 +1774,8 @@ fn publish(
         try runner.out.writeByte('\n');
         return 0;
     }
+    const sink = telemetry.route_trace();
+    const started = if (sink != null) runner.clock.monotonic_ns() else 0;
     const seq = runner.writer.append(at_ms, params, item) catch |err| switch (err) {
         error.Store => {
             try runner.out.writeAll(session.EVENT_PREFIX);
@@ -1788,6 +1791,37 @@ fn publish(
         },
         else => |e| return e,
     };
+    if (sink) |trace| {
+        const stop = runner.clock.monotonic_ns();
+        const turn_id = if (turn) |value| std.hash.Wyhash.hash(0, value) else 0;
+        const slot = if (item_id) |value| std.hash.Wyhash.hash(0, value) else 0;
+        var record: telemetry.RouteTrace.Record = .{
+            .phase = .db,
+            .action = trace.current,
+            .start_ns = started,
+            .elapsed_ns = stop - started,
+            .turn = turn_id,
+            .slot = slot,
+            .id = @intCast(seq),
+        };
+        trace.put(record);
+        record.start_ns = stop;
+        record.elapsed_ns = 0;
+        const phase: ?telemetry.RouteTrace.Phase = switch (event_type) {
+            .@"turn.started" => .turn_start,
+            .@"turn.completed" => .turn_end,
+            .@"item.started", .@"item.completed" => if (@hasField(@TypeOf(data), "kind") and
+                data.kind == .tool_call) (if (event_type == .@"item.started")
+                .tool_start
+            else
+                .tool_end) else null,
+            else => null,
+        };
+        if (phase) |tag| {
+            record.phase = tag;
+            trace.put(record);
+        }
+    }
     var parts = [_][]const u8{ session.EVENT_PREFIX, runner.writer.params_json(), "}\n" };
     try runner.out.writeVecAll(&parts);
     return seq;
@@ -6342,6 +6376,8 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     ls_args[GIT_SAFE_ARGS..].* = .{
         "ls-files", "--others", "--exclude-standard", "-z", "--", params.path orelse ".",
     };
+    const sink = telemetry.route_trace();
+    const start = if (sink != null) runner.clock.monotonic_ns() else 0;
     // Both Git commands only read. Give the listing its own arena while the diff runs.
     var list_memory: std.heap.ArenaAllocator = .init(runner.gpa);
     defer list_memory.deinit();
@@ -6402,6 +6438,13 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         .worktree = worktree_out,
         .base = base_out,
         .shared = shared,
+    });
+    if (sink) |trace| trace.put(.{
+        .phase = .diff,
+        .action = trace.current,
+        .start_ns = start,
+        .elapsed_ns = runner.clock.monotonic_ns() - start,
+        .id = trace.request,
     });
 }
 

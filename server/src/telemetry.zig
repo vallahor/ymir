@@ -11,6 +11,18 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Writer = std.Io.Writer;
+pub const RouteTrace = @import("RouteTrace.zig");
+
+/// Only the single-producer in-process driver installs this sink. Normal binaries have
+/// neither a clock read nor a recorder. The driver restores the action before stepping a turn.
+pub inline fn route_trace() ?*RouteTrace {
+    const root = @import("root");
+    return if (@hasDecl(root, "active_route_trace")) root.active_route_trace() else null;
+}
+
+test {
+    _ = RouteTrace;
+}
 const codec = @import("wire/codec.zig");
 const cache_watch = @import("agent/cache_watch.zig");
 
