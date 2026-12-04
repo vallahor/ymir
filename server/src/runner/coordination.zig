@@ -11706,6 +11706,34 @@ test "query reference: named message projection checks its owner and preserves t
     try testing.expect(std.mem.find(u8, denied.text, "not of your session tree") != null);
 }
 
+test "explicit session paths and aliases require the current owner" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.memory.allocator();
+    const path = ".ymir/local/sessions/s_one/session.db";
+    try fixture.tmp.dir.symLink(testing.io, path, "repo/alias.db", .{});
+    const payload = "fixture-session-value";
+    try fixture.main_db.exec("INSERT INTO setting (key,value,at) VALUES " ++
+        "('probe','" ++ payload ++ "',1)");
+    for ([_][:0]const u8{
+        "SELECT 1", "UPDATE meta SET id='s_two' WHERE k=0", "DELETE FROM meta WHERE k=0",
+    }, 0..) |change, i| {
+        try fixture.main_db.exec(change);
+        for ([_][]const u8{ path, "alias.db", "session", "s_one" }) |name| {
+            const args = try std.json.Stringify.valueAlloc(arena, .{
+                .name = name,
+                .sql = "SELECT value FROM setting WHERE key='probe'",
+            }, .{});
+            const result = try fixture.db(args);
+            const visible = std.mem.find(u8, result.text, payload) != null;
+            try testing.expectEqual(i != 0, result.failed);
+            try testing.expectEqual(i == 0, visible);
+            if (i != 0) try testing.expect(std.mem.find(u8, result.details_json, payload) == null);
+        }
+    }
+}
+
 test "descendant conversation scope through transcript, db and messages" {
     var fixture: QueryFixture = undefined;
     try fixture.init();
@@ -11735,8 +11763,10 @@ test "descendant conversation scope through transcript, db and messages" {
         try store.ensure(writer.db, schema.in_place.agent_message, &refusal);
         try writer.db.exec(try arena.printSentinel(
             "INSERT INTO agent_message (at,data) VALUES " ++
-                "(1,'{{\"role\":\"user\",\"model\":\"{s}\",\"content\":\"{s}\"}}')",
-            .{ id, id },
+                "(1,'{{\"role\":\"user\",\"model\":\"payload-{s}\"," ++
+                "\"content\":\"payload-{s}\"}}');" ++
+                "INSERT INTO setting (at,key,value) VALUES (1,'probe','payload-{s}')",
+            .{ id, id, id },
             0,
         ));
     }
@@ -11752,14 +11782,18 @@ test "descendant conversation scope through transcript, db and messages" {
                 "text(transcript{{id='{s}'}}.text)",
                 "text(db{{name='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
                 "text(query{{from='messages',of='{s}',select='model'}}.rows[1].model)",
+                "text(query{{from='session_settings',of='{s}',select='value'}}.rows[1].value)",
             };
             inline for (cases) |source| {
                 const code = try arena.print(source, .{id});
                 const result = try fixture.run(code);
                 const allowed = i < 2 or (supervisor and i == 2);
-                const marker = if (allowed) id else "not of your session tree";
+                const payload = try arena.print("payload-{s}", .{id});
+                const marker = if (allowed) payload else "not of your session tree";
                 const matched = std.mem.find(u8, result.text, marker) != null;
-                if (result.failed != !allowed or !matched) {
+                const leaked = !allowed and (std.mem.find(u8, result.text, payload) != null or
+                    std.mem.find(u8, result.details_json, payload) != null);
+                if (result.failed != !allowed or !matched or leaked) {
                     std.debug.print("{s}: failed={}, {s}\n", .{ code, result.failed, result.text });
                     pass = false;
                 }

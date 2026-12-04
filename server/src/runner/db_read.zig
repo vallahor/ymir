@@ -610,9 +610,10 @@ fn authorize(
     return if (allowed) 0 else 1;
 }
 
-fn verify_session(connection: sqlite.Db, id: []const u8) Error!void {
-    if (id.len == 0 or std.mem.eql(u8, id, "session")) return;
-    if (!try Query.session_owner(connection, "main", id)) return error.OutsideTree;
+fn verify_session(place: Query.Place, connection: sqlite.Db, name: []const u8) Error!void {
+    if (name.len == 0) return; // No explicit source: read the runner's current transcript.
+    const owner = if (std.mem.eql(u8, name, "session")) place.caller.session else name;
+    if (!try Query.session_owner(connection, "main", owner)) return error.OutsideTree;
 }
 
 fn verify_external(connection: sqlite.Db) Error!void {
@@ -676,7 +677,7 @@ fn read_db(
         },
         .session => session: {
             try connection.exec("BEGIN");
-            try verify_session(connection, args.name);
+            try verify_session(place, connection, args.name);
             break :session .session;
         },
         .external => unreachable,
@@ -697,7 +698,9 @@ fn file_kind(connection: sqlite.Db, arena: Allocator, path: []const u8) Error!Fi
 
 fn tree_session_file(place: Query.Place, connection: sqlite.Db, path: []const u8) Error!bool {
     // The canonical, single-link file must be the caller's own or a named tree member.
-    if (std.mem.eql(u8, place.session, path)) return true;
+    if (std.mem.eql(u8, place.session, path)) {
+        return Query.session_owner(connection, "main", place.caller.session);
+    }
     const local = std.fs.path.dirname(place.project.filename()) orelse return false;
     const parent = std.fs.path.dirname(path) orelse return false;
     const collection = std.fs.path.dirname(parent) orelse return false;
@@ -706,11 +709,7 @@ fn tree_session_file(place: Query.Place, connection: sqlite.Db, path: []const u8
     if (!listed(category, &.{ "sessions", "runs" })) return false;
     const id = std.fs.path.basename(parent);
     if (!Query.valid_id(id) or !try Query.conversation_id(place, id)) return false;
-    verify_session(connection, id) catch |err| switch (err) {
-        error.OutsideTree => return false,
-        else => |other| return other,
-    };
-    return true;
+    return Query.session_owner(connection, "main", id);
 }
 
 fn read_path(
@@ -1275,7 +1274,7 @@ fn read_transcript(
     defer connection.close();
     try budget.install(connection);
     try connection.exec("BEGIN");
-    try verify_session(connection, args.id);
+    try verify_session(place, connection, args.id);
     if (!try ordinary_table(connection, "main", "agent_message")) {
         return transcript_result(arena, &.{}, false, false);
     }
@@ -2062,7 +2061,11 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
         \\CREATE TABLE session(id TEXT, title TEXT);
         \\INSERT INTO session VALUES ('s_2', 'foreign');
     );
-    try session.exec("CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT)");
+    try session.exec(
+        \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+        \\INSERT INTO meta VALUES (0,'s_1');
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+    );
     try external.exec("CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES ('ok')");
     try tmp.dir.createDirPath(testing.io, "runs/yw_2");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "runs/yw_2/session.db", .data = "" });

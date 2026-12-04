@@ -1222,7 +1222,7 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
         const session = try session_path(place, arena, id);
         if (session.len == 0) return .{ .failed = true, .text = NO_SESSION };
         try attach(db, "ATTACH DATABASE ? AS conversation", session);
-        if (builder.from == .messages and id.len != 0) {
+        if (id.len != 0) {
             try db.exec("BEGIN");
             if (!try session_owner(db, "conversation", id)) return conversation_refusal(arena, id);
         }
@@ -1338,11 +1338,8 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
             .failed = true,
             .text = "query: of is a session or run id (s_... or yw_...)",
         };
-        const admission = if (from == .messages)
-            conversation_id(place, value.string)
-        else
-            tree_id(place, value.string);
-        const allowed = admission catch |err| return read_failure(arena, err);
+        const allowed = conversation_id(place, value.string) catch |err|
+            return read_failure(arena, err);
         if (!allowed) return conversation_refusal(arena, value.string);
         builder.scope_text = try arena.print("session {s} (of your tree)", .{value.string});
     } else if (entities.get(from).database == .session) builder.scope_text = "your session";
