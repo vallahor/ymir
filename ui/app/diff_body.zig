@@ -594,49 +594,28 @@ fn diff_ink(theme: *const ymui.command.Theme, kind: patch.RowKind) ?Rgba {
 fn draw_gap_count(ctx: *Context, g: Geometry, gutter: f32, index: u32, gap: u32) Error!void {
     var tag_buffer: [24]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "diff_line_{d}", .{index}) catch unreachable;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .tag = tag,
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = g.pitch },
-        .fill = .code,
-        .align_y = .center,
-    });
-    try stripe(ctx, @src(), gutter + g.separator + g.text_pad, g.pitch, .none, null);
     var buffer: [32]u8 = undefined;
     const label = std.mem.print(&buffer, "{d} unmodified lines", .{gap}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .small,
-        .color = .faint_text,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    const lead = gutter + g.separator + g.text_pad;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().key(index).tag(tag).flex_row().w(.{ .percent = 1 })
+        .h(.{ .fixed = g.pitch }).bg(.code).items_center()
+        .child(if (lead == 0) .none else div().w(.{ .fixed = lead }).h(.{ .fixed = g.pitch }))
+        .child(elements.text(label).text_role(.small).text_color(.faint_text)
+        .whitespace_nowrap()));
 }
 
 fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
     var tag_buffer: [24]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "diff_line_{d}", .{index}) catch unreachable;
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .tag = tag,
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = pitch },
-        .fill = .code,
-    });
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .grow,
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), "⋯", .{
-        .role = .small,
-        .color = .faint_text,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
-    try ymui.components.Rule.put_h(ctx, @src(), @floatFromInt(ctx.metrics.border(.thin)));
-    ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().key(index).tag(tag).flex_col().w(.{ .percent = 1 })
+        .h(.{ .fixed = pitch }).bg(.code)
+        .child(div().flex_row().size_full().justify_center().items_center()
+        .child(elements.text("⋯").text_role(.small).text_color(.faint_text).whitespace_nowrap()))
+        .child(ymui.components.Rule.h(@floatFromInt(ctx.metrics.border(.thin)))));
 }
 
 const Rgba = ymui.command.Rgba;
