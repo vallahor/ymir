@@ -163,7 +163,14 @@ const WHEEL_PX: f32 = 40;
 /// How far the user scrolled a tall output up from its end, in lines; `hidden`: the lines
 /// above the shown ones at the end.
 const OutputScroll = struct { back: u32 = 0, hidden: u32 = 0 };
-const OutputBox = struct { id: ymui.Id, row: u32 };
+const OutputBox = struct {
+    id: ymui.Id,
+    thumb: ymui.Id,
+    row: u32,
+    // A Script's last nested call owns the cached lines for the Script output.
+    cache_row: u32,
+};
+const OUTPUT_TRACK_INSET: f32 = 4;
 
 /// A part of an open script row after its code (lessons 126 and 132).
 pub const Section = enum(u8) { calls, output };
@@ -491,6 +498,7 @@ pub const View = struct {
     output_boxes: [OUTPUT_BOXES_MAX]OutputBox = undefined,
     output_box_count: u8 = 0,
     output_wheel_remainder: f32 = 0,
+    output_thumb_grab: f32 = 0,
     grids: std.AutoHashMapUnmanaged(BlockKey, Grid) = .empty,
     shift: u32 = 0,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
@@ -1043,29 +1051,61 @@ pub const View = struct {
         return entry.value_ptr.back;
     }
 
-    /// A wheel over a tall output of the last frame moves its lines and not the list.
-    /// reference: src/ui/widgets.odin:208-222 (the innermost scroll region takes the wheel),
-    /// src/gui/app_tools.odin:748 (a tall output is a scroll region)
-    fn wheel_outputs(view: *View, ctx: *Context) void {
+    /// Route input against the last frame, before building this frame's output window.
+    fn scroll_outputs(view: *View, ctx: *Context) void {
         defer view.output_box_count = 0;
-        for (ctx.frame_events()) |*event| {
-            if (event.handled or event.data != .wheel) continue;
-            const wheel = event.data.wheel;
-            if (wheel.delta.y == 0 or !wheel.mods.is_none()) continue;
-            for (view.output_boxes[0..view.output_box_count]) |box| {
-                const target = ctx.target_of(box.id) orelse continue;
-                if (ctx.match(event, target, @src()) != .yes) continue;
-                event.handled = true;
-                const scroll = view.output_scrolls.getPtr(box.row) orelse break;
-                const rows = ymui.scroll.wheel_rows(&view.output_wheel_remainder, wheel.delta.y);
-                const back = std.math.clamp(@as(i64, scroll.back) - rows, 0, scroll.hidden);
-                if (back != scroll.back and box.row < view.rows.items.len) {
-                    scroll.back = @intCast(back);
-                    view.check_from = @min(view.check_from, box.row);
-                    view.rows.items[box.row].fence_changed = true;
-                    ctx.refresh(@src());
-                }
-                break;
+        for (view.output_boxes[0..view.output_box_count]) |box| {
+            const card = ctx.target_of(box.id) orelse continue;
+            const scroll = view.output_scrolls.getPtr(box.row) orelse continue;
+            if (box.cache_row >= view.rows.items.len) continue;
+            for (ctx.frame_events()) |*event| {
+                const back: u32 = if (event.data == .wheel) wheel: {
+                    const wheel = event.data.wheel;
+                    if (wheel.delta.y == 0 or !wheel.mods.is_none()) continue;
+                    if (ctx.match(event, card, @src()) != .yes) continue;
+                    const rows = ymui.scroll.wheel_rows(
+                        &view.output_wheel_remainder,
+                        wheel.delta.y,
+                    );
+                    const next = @as(i64, scroll.back) - rows;
+                    break :wheel @intCast(std.math.clamp(next, 0, scroll.hidden));
+                } else drag: {
+                    const thumb = ctx.target_of(box.thumb) orelse continue;
+                    if (ctx.match(event, thumb, @src()) != .yes) continue;
+                    const y = switch (event.data) {
+                        .mouse => |mouse| mouse: {
+                            if (mouse.button != .left) continue;
+                            switch (mouse.action) {
+                                .press => {
+                                    ctx.capture_set(box.thumb);
+                                    view.output_thumb_grab = mouse.position.y - thumb.box.y;
+                                },
+                                .release => {
+                                    if (ctx.capture != box.thumb) continue;
+                                    ctx.capture_release(box.thumb);
+                                },
+                            }
+                            break :mouse mouse.position.y;
+                        },
+                        .motion => |motion| if (ctx.capture == box.thumb)
+                            motion.position.y
+                        else
+                            continue,
+                        else => continue,
+                    };
+                    const inset = OUTPUT_TRACK_INSET * rich_scale(ctx);
+                    const travel = @max(1, card.box.height - 2 * inset - thumb.box.height);
+                    const top = y - view.output_thumb_grab - card.box.y - inset;
+                    const fraction = std.math.clamp(top / travel, 0, 1);
+                    const hidden: f32 = @floatFromInt(scroll.hidden);
+                    break :drag scroll.hidden - @as(u32, @intFromFloat(@round(fraction * hidden)));
+                };
+                ctx.handle(event, @src());
+                if (back == scroll.back) continue;
+                scroll.back = back;
+                view.check_from = @min(view.check_from, box.cache_row);
+                view.rows.items[box.cache_row].fence_changed = true;
+                ctx.refresh(@src());
             }
         }
     }
@@ -1885,18 +1925,15 @@ pub const View = struct {
         row: RowView,
         layout: Layout,
     ) Allocator.Error!bool {
-        if (row.body.len == 0) {
-            return view.add(gpa, .{ .row = row.index, .kind = .no_output });
-        }
-        const prepared = try view.tool_outs.get_or_prepare(
+        const plain = if (row.body.len == 0) "" else (try view.tool_outs.get_or_prepare(
             gpa,
             row.index,
             row.title,
             row.body,
             row.body_code.len == 0,
-        );
-        const plain = prepared.output.plain;
+        )).output.plain;
         if (plain.len == 0) {
+            _ = view.output_scrolls.remove(row.index);
             return view.add(gpa, .{ .row = row.index, .kind = .no_output });
         }
         const first = view.cached.items.len;
@@ -1932,7 +1969,9 @@ pub const View = struct {
         }
         const count = view.cached.items.len - first;
         const tall = count > OUTPUT_LINES_SHOWN;
-        if (tall and !view.tool_out_full(row.index)) {
+        if (!tall) {
+            _ = view.output_scrolls.remove(row.index);
+        } else if (!view.tool_out_full(row.index)) {
             const lines = view.cached.items;
             const hidden: u32 = @intCast(count - OUTPUT_LINES_SHOWN);
             const back = try view.output_back(gpa, row.index, hidden);
@@ -3637,6 +3676,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         @max(0, outer_height - top - taken)
     else
         @as(f32, @floatFromInt(row_budget)) * ctx.metrics.line;
+    view.scroll_outputs(ctx);
     // Fold against the layout the user pressed, before computing the visible range.
     if (view.last_list != .none and view.starts_valid == view.rows.items.len) {
         if (ctx.target_of(view.last_list)) |target| {
@@ -3801,7 +3841,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         null
     else
         view.reveal(count);
-    view.wheel_outputs(ctx);
     const wheel_mask = view.rich_wheels.mask_outer(ctx, view.last_list);
     var window = window: {
         defer rich_view.WheelRouter.unmask_inner(ctx, wheel_mask);
@@ -4954,6 +4993,7 @@ fn draw_output_box(
     else
         null;
     const bar_id = try ctx.make_id(@src(), .none);
+    const thumb_id = try ctx.make_id(@src(), .none);
     const vertical: ?OutputScroll = if (view.tool_out_full(row.index))
         null
     else if (view.output_scrolls.get(row.index)) |scroll|
@@ -4961,7 +5001,13 @@ fn draw_output_box(
     else
         null;
     if (vertical != null and view.output_box_count < OUTPUT_BOXES_MAX) {
-        view.output_boxes[view.output_box_count] = .{ .id = card, .row = row.index };
+        view.output_boxes[view.output_box_count] = .{
+            .id = card,
+            .thumb = thumb_id,
+            .row = row.index,
+            .cache_row = view.row_of_line(first),
+        };
+        view.selection.add_skip(thumb_id);
         view.output_box_count += 1;
     }
     const sideways_scroll = try output_sideways(view, gpa, ctx, row, first, end, .{
@@ -5003,10 +5049,12 @@ fn draw_output_box(
         lane_tree.end(ctx);
     }
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
-    if (card_box) |box| {
-        if (vertical) |scroll| try output_vertical_bar(ctx, box, scroll, scale);
-    }
     if (card_target) |target| {
+        if (card_box != null or ctx.capture == thumb_id) {
+            if (vertical) |scroll| {
+                try output_vertical_bar(ctx, thumb_id, target.box, scroll, scale);
+            }
+        }
         if (sideways_scroll) |scroll| {
             const shown = card_box != null;
             try draw_sideways_bar(ctx, bar_id, "output_hbar", target.box, shown, scroll.*);
@@ -5049,6 +5097,7 @@ fn output_sideways(
 /// reference: src/ui/ui.odin:372-379 (`scrollbar`), app_tools.odin:817
 fn output_vertical_bar(
     ctx: *Context,
+    thumb_id: ymui.Id,
     box: ymui.metrics.Rect,
     scroll: OutputScroll,
     scale: f32,
@@ -5056,13 +5105,14 @@ fn output_vertical_bar(
     assert(scroll.hidden > 0);
     const shown: f32 = @floatFromInt(OUTPUT_LINES_SHOWN);
     const total = shown + @as(f32, @floatFromInt(scroll.hidden));
-    const track = box.height - 8 * scale;
+    const inset = OUTPUT_TRACK_INSET * scale;
+    const track = box.height - 2 * inset;
     const thumb = @max(track * shown / total, 24 * scale);
     const from_top: f32 = @floatFromInt(scroll.hidden - scroll.back);
     const ratio = from_top / @as(f32, @floatFromInt(scroll.hidden));
-    try output_bar_thumb(ctx, "output_vbar", .{
+    try output_bar_thumb(ctx, thumb_id, "output_vbar", .{
         .x = box.width - 7 * scale,
-        .y = 4 * scale + (track - thumb) * ratio,
+        .y = inset + (track - thumb) * ratio,
         .width = 4 * scale,
         .height = thumb,
     }, .focus);
@@ -5168,7 +5218,8 @@ fn draw_sideways_bar(
     };
     try ctx.open(id, grab, .{ .tag = try ctx.add_tag(id, tag) });
     ctx.close();
-    try output_bar_thumb(ctx, "hbar_thumb", .{
+    const thumb_id = try ctx.make_id(@src(), .none);
+    try output_bar_thumb(ctx, thumb_id, "hbar_thumb", .{
         .x = x,
         .y = box.height - HBAR_H * scale + (HBAR_H - HBAR_THUMB) / 2 * scale,
         .width = track.thumb,
@@ -5179,6 +5230,7 @@ fn draw_sideways_bar(
 /// A thumb in `color` at `place` inside the output box, over its lines.
 fn output_bar_thumb(
     ctx: *Context,
+    id: ymui.Id,
     tag: []const u8,
     place: ymui.metrics.Rect,
     color: ColorToken,
@@ -5195,7 +5247,6 @@ fn output_bar_thumb(
         .offset = .{ .x = place.x, .y = place.y },
         .pointer_capture_mode = .passthrough,
     };
-    const id = try ctx.make_id(@src(), .{ .number = tag.len });
     try ctx.open(id, declaration, .{ .color = color, .tag = try ctx.add_tag(id, tag) });
     ctx.close();
 }
