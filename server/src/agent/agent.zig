@@ -2320,7 +2320,18 @@ fn call_once(
     call_options: transport.Options,
     abort: *transport.Abort,
 ) transport.Error!transport.Outcome {
-    return transport.call(
+    var times: transport.RequestTimes = .{};
+    defer {
+        const kind: types.RequestKind = if (collect.cut != null) .ping else if (collect.lines != null)
+            .answer
+        else
+            .fold;
+        for (times.items[0..times.len]) |time| {
+            if (native.log.request_fn) |record| record(native.log.context, kind, time);
+            collect.last_request = time;
+        }
+    }
+    return transport.call_measured(
         &native.client,
         &native.detached,
         &native.lookups,
@@ -2331,6 +2342,7 @@ fn call_once(
         abort,
         collect.sink(),
         call_options,
+        &times,
     );
 }
 
@@ -2657,6 +2669,7 @@ fn request_answer(
             .cost = cost orelse .unknown,
             .stop = collect.stop,
             .cache_why = lines.why,
+            .request_time = collect.last_request,
         },
     });
     if (collect.started) {
@@ -4611,6 +4624,7 @@ fn ping_once(native: *Native) bool {
 
 /// The sink of one call: the text, the thinking, the tool calls and the usage.
 const Collect = struct {
+    last_request: ?types.RequestTime = null,
     native: *Native,
     arena: Allocator,
     /// The text goes to the runner as it comes.

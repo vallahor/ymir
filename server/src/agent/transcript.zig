@@ -57,6 +57,8 @@ pub const Log = struct {
         data: []const u8,
         ctx_window: u64,
     ) ?i64 = null,
+    /// Records a wire attempt even when no assistant message follows it.
+    request_fn: ?*const fn (?*anyopaque, types.RequestKind, types.RequestTime) void = null,
     /// Gives the rows to `visit` from the newest back until it returns false. A missing table
     /// has no rows.
     newest_fn: ?*const fn (context: ?*anyopaque, visit: Visit) error{LogFailed}!void = null,
@@ -88,6 +90,7 @@ pub const AnswerUsage = struct {
     usage: types.Usage,
     cost: telemetry.Cost,
     stop: ?types.StopReason,
+    request_time: ?types.RequestTime = null,
     /// Why the request's cached prefix changed.
     cache_why: cache_watch.Why = .{},
 };
@@ -209,6 +212,12 @@ fn write_answer_usage(w: *Writer, answer: *const AnswerUsage) Writer.Error!void 
             reported,
         },
     );
+    if (answer.request_time) |time| {
+        try w.print(",\"request_start_ms\":{d},\"request_end_ms\":{d}", .{
+            time.request_start_ms, time.request_end_ms,
+        });
+        if (time.first_token_ms) |ms| try w.print(",\"first_token_ms\":{d}", .{ms});
+    }
     const why = answer.cache_why;
     if (why.cause != .none) {
         try w.print(",\"cacheWhy\":\"{s}\"", .{why.cause.name()});

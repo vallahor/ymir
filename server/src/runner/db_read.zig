@@ -312,7 +312,8 @@ const PLANNER_RULES: []const Rule = &.{
     .{ .name = "plan_seq" },
 };
 const SESSION_TABLES: []const []const u8 = &.{
-    "agent_message", "setting", "policy_event", "meta", "event", "item", "queue", "inbox",
+    "agent_message", "provider_request", "setting", "policy_event", "meta", "event",
+    "item",          "queue",            "inbox",
 };
 
 const SNAPSHOT_TREE = "WITH root(id) AS (SELECT " ++ Query.tree_root_sql("project") ++ ")\n" ++

@@ -10772,6 +10772,11 @@ const QueryFixture = struct {
                 .stop = .end_turn,
                 .cost = .unknown,
                 .usage = .{ .input = 3, .output = 4, .cache_read = 1 },
+                .request_time = .{
+                    .request_start_ms = 10,
+                    .request_end_ms = 13,
+                    .first_token_ms = 11,
+                },
             } },
             1,
         );
@@ -10785,7 +10790,8 @@ const QueryFixture = struct {
         try statement.bind_text(1, rows[0]);
         // This fixture supplies the stored tool name without adding an assistant tool call.
         try statement.bind_text(2,
-            \\{"role":"toolResult","content":[],"toolCallId":"c1","toolName":"read","isError":true}
+            \\{"role":"toolResult","content":[],"toolCallId":"c1","toolName":"read","isError":true,
+            \\"ops_dropped":0,"ops":[]}
         );
         _ = try statement.step();
         try session.exec("INSERT INTO setting (key,value,at) VALUES ('model','\"m/x\"',1)");
@@ -11861,6 +11867,11 @@ const QUERY_REFERENCE_MAP = [_]struct {
             .{ .name = "input", .column = "data", .json_path = true },
             .{ .name = "output", .column = "data", .json_path = true },
             .{ .name = "cache_read", .column = "data", .json_path = true },
+            .{ .name = "ops", .column = "data", .json_path = true },
+            .{ .name = "ops_dropped", .column = "data", .json_path = true },
+            .{ .name = "request_start_ms", .column = "data", .json_path = true },
+            .{ .name = "request_end_ms", .column = "data", .json_path = true },
+            .{ .name = "first_token_ms", .column = "data", .json_path = true },
         },
     },
     .{

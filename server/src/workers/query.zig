@@ -108,6 +108,11 @@ const Field = enum {
     tool,
     stop,
     cache_read,
+    ops,
+    ops_dropped,
+    request_start_ms,
+    request_end_ms,
+    first_token_ms,
     key,
     value,
     author,
@@ -227,6 +232,36 @@ const entities = std.EnumArray(From, Entity).init(.{
                 .kind = .integer,
                 .column = "data",
                 .path = "$.usage.cacheRead",
+            },
+            .{
+                .name = .ops,
+                .kind = .text,
+                .column = "data",
+                .path = "$.ops",
+            },
+            .{
+                .name = .ops_dropped,
+                .kind = .integer,
+                .column = "data",
+                .path = "$.ops_dropped",
+            },
+            .{
+                .name = .request_start_ms,
+                .kind = .integer,
+                .column = "data",
+                .path = "$.request_start_ms",
+            },
+            .{
+                .name = .request_end_ms,
+                .kind = .integer,
+                .column = "data",
+                .path = "$.request_end_ms",
+            },
+            .{
+                .name = .first_token_ms,
+                .kind = .integer,
+                .column = "data",
+                .path = "$.first_token_ms",
             },
         },
         .shown = &.{ .n, .at, .role, .tool, .model },
@@ -1206,14 +1241,14 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
     };
     defer statement.finalize();
     try bind(statement, builder.args.items);
-    return render(arena, statement, limit, builder.scope_text);
+    return render_rows(arena, statement, limit, builder.scope_text, builder.from);
 }
 
 fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadError!Result {
     var statement = try db.prepare(sql);
     defer statement.finalize();
     try bind(statement, builder.args.items);
-    return render(builder.arena, statement, limit, builder.scope_text);
+    return render_rows(builder.arena, statement, limit, builder.scope_text, builder.from);
 }
 
 pub const NO_SESSION = "db: this agent keeps no session.db (a jsonl session); " ++
@@ -1358,16 +1393,30 @@ pub fn render(
     limit: u32,
     scope_text: []const u8,
 ) ReadError!Result {
+    return render_rows(arena, statement, limit, scope_text, null);
+}
+
+fn render_rows(
+    arena: Allocator,
+    statement: sqlite.Statement,
+    limit: u32,
+    scope_text: []const u8,
+    source: ?From,
+) ReadError!Result {
     const columns = statement.column_count();
     if (columns > COLUMNS_MAX) return error.TooBig;
     var header: [COLUMNS_MAX][]const u8 = undefined;
     var text: Writer.Allocating = .init(arena);
     var rows: Writer.Allocating = .init(arena);
+    var ops_column: ?usize = null;
     if (scope_text.len != 0) try text.writer.print("scope: {s}\n", .{scope_text});
     for (0..columns) |index| {
         if (index != 0) try text.writer.writeByte('\t');
         // A first step can reprepare the statement and free its column names.
         header[index] = try arena.dupe(u8, statement.column_name(@intCast(index)));
+        if (source == .messages and std.meta.stringToEnum(Field, header[index]) == .ops) {
+            ops_column = index;
+        }
         try text.writer.writeAll(header[index]);
     }
     try text.writer.writeByte('\n');
@@ -1387,7 +1436,20 @@ pub fn render(
                 try text.writer.writeByte('\t');
             }
             try rows.writer.print("{f}:", .{std.json.fmt(name, .{})});
-            try cell(arena, &rows.writer, &text.writer, statement, @intCast(index));
+            if (ops_column == index and statement.column_type(@intCast(index)) == .text) {
+                // json_extract returns arrays as SQL text. Only the typed query may unwrap one;
+                // a db() column aliased as "ops" must stay an ordinary bounded cell.
+                const value = statement.column_text(@intCast(index));
+                const OPS_BYTES_MAX = 16 * 1024;
+                if (value.len > OPS_BYTES_MAX) return error.TooBig;
+                if (value.len == 0 or value[0] != '[' or !try std.json.validate(arena, value)) {
+                    return error.Sqlite;
+                }
+                try rows.writer.writeAll(value);
+                try text.writer.writeAll(value);
+            } else {
+                try cell(arena, &rows.writer, &text.writer, statement, @intCast(index));
+            }
         }
         try rows.writer.writeByte('}');
         try text.writer.writeByte('\n');

@@ -2341,6 +2341,9 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
     const Role = enum { user, assistant, toolResult };
     const Answer = struct {
         role: Role,
+        request_start_ms: ?i64 = null,
+        request_end_ms: ?i64 = null,
+        first_token_ms: ?i64 = null,
         model: ?[]const u8 = null,
         usage: ?struct {
             input: u64,
@@ -2371,6 +2374,11 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
             try testing.expect(parsed.value.usage == null);
             continue;
         }
+        const started = parsed.value.request_start_ms orelse return error.MissingRequestStart;
+        const ended = parsed.value.request_end_ms orelse return error.MissingRequestEnd;
+        const first = parsed.value.first_token_ms orelse return error.MissingFirstToken;
+        try testing.expect(started > 0);
+        try testing.expect(started <= first and first <= ended);
         const usage = parsed.value.usage orelse return error.MissingAnswerUsage;
         try testing.expectEqualStrings("fake/m", parsed.value.model orelse "");
         try testing.expectEqual(0, usage.cacheRead);
