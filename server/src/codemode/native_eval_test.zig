@@ -56,7 +56,12 @@ test "projected response table from the documented recipe" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const doc = try std.Io.Dir.cwd().readFileAlloc(testing.io, "docs/design/round-table.md", arena, .limited(16 * 1024));
+    const doc = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "docs/design/round-table.md",
+        arena,
+        .limited(16 * 1024),
+    );
     const open = std.mem.cut(u8, doc, "```lua\n") orelse return error.MissingRecipe;
     const close = std.mem.cut(u8, open[1], "\n```") orelse return error.UnclosedRecipe;
     const fake =
