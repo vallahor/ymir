@@ -301,28 +301,15 @@ pub const Body = struct {
         if (row != @max(selection.anchor.row, selection.end.row)) return 0;
         const height = COMMENT_BOX_HEIGHT * ctx.metrics.line / 20;
         // The card: 8 px from the sides and 6 px from the top and the bottom, 8 px inside.
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_comment_box",
-            .width = .{ .percent = 1 },
-            .height = .{ .fixed = height },
-            .padding_x = .md,
-            .padding_y = .toolbar_pad,
-        });
-        defer ymui.column_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_comment_card",
-            .width = .grow,
-            .height = .grow,
-            .padding = .md,
-            .gap = .toolbar_pad,
-            .fill = .surface,
-            .border = .thin,
-            .border_color = .border_focus,
-            .overlay_border = true,
-            .radius = .card,
-            .popup_shadow = true,
-        });
-        defer ymui.column_end(ctx);
+        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_comment_box").flex_col().w(.{ .percent = 1 }).h(.{ .fixed = height })
+            .px(.md).py(.toolbar_pad));
+        defer box.end(ctx);
+        const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_comment_card").flex_col().size_full().p(.md).gap(.toolbar_pad)
+            .bg(.surface).border_1().border_color(.border_focus).overlay_border()
+            .rounded(.card).popup_shadow());
+        defer card.end(ctx);
         try body.draw_comment(ctx);
         return height;
     }
