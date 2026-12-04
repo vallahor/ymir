@@ -2212,11 +2212,9 @@ fn publish_tool_item(
         .args = tool.args,
         .output = out.output,
         .details = out.details,
+        .failed = status == .failed,
     };
-    const highlights: []const protocol.Highlight = if (runner.highlighter) |highlighter|
-        try highlight.tool_highlights(highlighter, arena, tool_item)
-    else
-        &.{};
+    const shown = try highlight.present_tool(runner.highlighter, arena, tool_item);
     // The client has no Lua grammar: a script's display goes with its started call (as an
     // update) and with its completed item, which history keeps.
     const display = try lua_display_wire.of_tool(arena, runner.highlighter, tool.name, tool.args);
@@ -2246,7 +2244,8 @@ fn publish_tool_item(
             .tool_verb = tool_verb_of(arena, tool.name, tool.args),
             .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
             .@"x-ymir/call_id" = tool.call_id,
-            .@"x-ymir/highlight" = highlights,
+            .@"x-ymir/highlight" = shown.highlights,
+            .@"x-ymir/presentation" = if (status == .running) null else shown.presentation,
             .@"x-ymir/lua_display" = .{
                 .json = if (event_type == .@"item.completed") display else "",
             },

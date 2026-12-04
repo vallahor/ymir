@@ -405,6 +405,146 @@ fn wire_role_at(
     return .plain;
 }
 
+fn expect_presentation(
+    tool: []const u8,
+    path: []const u8,
+    output: []const u8,
+    result: []const u8,
+    expected: []const u8,
+    status: []const u8,
+    keyword_at: ?u32,
+) !void {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const raw = try std.json.Stringify.valueAlloc(arena, .{
+        .kind = "tool_call",
+        .status = status,
+        .data = .{
+            .tool = tool,
+            .args = .{ .path = path },
+            .output = output,
+            .result = try std.json.parseFromSliceLeaky(std.json.Value, arena, result, .{}),
+        },
+    }, .{});
+    const enriched = try highlight.enrich_item_json(&highlighter, arena, raw);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, enriched, .{});
+    const data = parsed.object.get("data") orelse return error.MissingData;
+    const kind = data.object.get("x-ymir/presentation") orelse return error.MissingPresentation;
+    try testing.expectEqualStrings(expected, kind.string);
+    if (keyword_at) |start| {
+        const entries = data.object.get("x-ymir/highlight") orelse return error.MissingHighlights;
+        const entry = entries.array.items[0].object;
+        const spans = entry.get("spans") orelse return error.MissingSpans;
+        const keyword = spans.array.items[0].array.items;
+        try testing.expectEqual(start, keyword[0].integer);
+        try testing.expectEqual(5, keyword[1].integer);
+        try testing.expectEqual(@backingInt(Role.keyword), keyword[2].integer);
+    } else try testing.expect(data.object.get("x-ymir/highlight") == null);
+}
+
+test "output presentation server: source read" {
+    try expect_presentation(
+        "read",
+        "a.zig",
+        "  1\tconst x = 2;",
+        "{}",
+        "source",
+        "completed",
+        4,
+    );
+}
+
+test "output presentation server: source plugin" {
+    try expect_presentation(
+        "plugin",
+        "",
+        "const x = 2;",
+        "{\"source\":{\"path\":\"a.zig\"}}",
+        "source",
+        "completed",
+        0,
+    );
+}
+
+test "output presentation server: patch plugin" {
+    try expect_presentation(
+        "plugin",
+        "a.zig",
+        "edited",
+        "{\"patch\":\"+const x = 2;\"}",
+        "patch",
+        "completed",
+        1,
+    );
+}
+
+test "output presentation server: stdout bash" {
+    try expect_presentation(
+        "bash",
+        "a.zig",
+        "const x = 2;",
+        "{}",
+        "stdout",
+        "completed",
+        null,
+    );
+}
+
+test "output presentation server: stdout_ansi bash" {
+    try expect_presentation(
+        "bash",
+        "",
+        "\x1b[32mgreen\x1b[0m",
+        "{}",
+        "stdout_ansi",
+        "completed",
+        null,
+    );
+}
+
+test "output presentation server: failed read" {
+    try expect_presentation(
+        "read",
+        "a.zig",
+        "\x1b[32mdenied\x1b[0m",
+        "{}",
+        "failed",
+        "failed",
+        null,
+    );
+}
+
+test "output presentation server: source_unknown read" {
+    try expect_presentation(
+        "read",
+        "a.unknown",
+        "  1\tconst x = 2;",
+        "{}",
+        "source_unknown",
+        "completed",
+        null,
+    );
+}
+
+test "output presentation server: source_cut read" {
+    const large = try testing.allocator.alloc(u8, highlight.INPUT_BYTES_MAX + 8);
+    defer testing.allocator.free(large);
+    @memset(large, 'a');
+    @memcpy(large[0..4], "  1\t");
+    try expect_presentation(
+        "read",
+        "a.zig",
+        large,
+        "{}",
+        "source_cut",
+        "completed",
+        null,
+    );
+}
+
 // no reference test: git grep -n nestedCalls a0301b53d -- src/*highlight*_test.odin
 test "highlight items: a script's code, a read's rows, an edit's patch and a script's nested patches" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
