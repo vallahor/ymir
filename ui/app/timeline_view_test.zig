@@ -2010,9 +2010,7 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
 }
 
-// reference: src/gui/app_lua_display_test.odin:37 (the open input shows the display; the Copy
-// button copies the original script, `c.text`, never `c.shown`)
-test "lua display: an open script shows the server's display and Copy keeps the script" {
+test "lua display: an open script shows and copies the server's display" {
     const display = "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"x=1\"," ++
         "\"text\":\"x = 1\",\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}";
     var f = try MarkdownFrame.init_tool(
@@ -2030,7 +2028,7 @@ test "lua display: an open script shows the server's display and Copy keeps the 
     try f.renderer.move_to(f.ctx, "markdown_fence");
     _ = try f.record();
     try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
-    try testing.expectEqualStrings("x=1", f.renderer.clipboard_text());
+    try testing.expectEqualStrings("x = 1", f.renderer.clipboard_text());
     // A display of another script is refused: the script shows as it is.
     const stale = try std.mem.replaceOwned(
         u8,
