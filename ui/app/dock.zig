@@ -15,7 +15,6 @@ pub const Item = enum(u8) {
     views,
     files,
     file,
-    terminal,
     plan,
     worker,
     settings,
@@ -23,7 +22,7 @@ pub const Item = enum(u8) {
     pub fn optional(item: Item) bool {
         return switch (item) {
             .sidebar, .chat, .views => false,
-            .files, .file, .terminal, .plan, .worker, .settings => true,
+            .files, .file, .plan, .worker, .settings => true,
         };
     }
 
@@ -31,10 +30,9 @@ pub const Item = enum(u8) {
         return switch (item) {
             .sidebar => "Explorer",
             .chat => "Chat",
-            .views => "Views",
+            .views => "Diff",
             .files => "Files",
             .file => "File",
-            .terminal => "Terminal",
             .plan => "Plan",
             .worker => "Worker",
             .settings => "Settings",

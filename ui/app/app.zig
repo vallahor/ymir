@@ -3952,7 +3952,7 @@ pub const App = struct {
         const pane_action: diff_view.Action = if (app.composer.image_preview.shown) image: {
             try app.composer.image_preview.draw(app.gpa, &app.images, ctx, width);
             break :image .none;
-        } else if (app.terminals.selected != null and app.dock.find_opt(.terminal) == null)
+        } else if (app.terminals.selected != null)
             try app.draw_terminal(ctx)
         else switch (app.diff.surface) {
             .diff => if (app.diff.file_shown and app.files.open_path() != null)
@@ -4175,7 +4175,7 @@ pub const App = struct {
                 try app.draw_center(ctx, center);
             },
             .views => try app.draw_views_card(ctx, rect.width),
-            .files, .file, .terminal, .plan, .worker, .settings => try app.draw_dock_panel(
+            .files, .file, .plan, .worker, .settings => try app.draw_dock_panel(
                 ctx,
                 item,
                 rect,
@@ -4208,8 +4208,8 @@ pub const App = struct {
         app.dock_redraw = true;
     }
 
-    /// Draws an optional dockable panel (`files`, `file`, `terminal`, `nets`, `plan`, `worker`,
-    /// `settings`) with its own draggable tab bar when alone in its leaf.
+    /// Draws an optional dockable panel (`files`, `file`, `plan`, `worker`, `settings`) with its
+    /// own draggable tab bar when alone in its leaf.
     fn draw_dock_panel(
         app: *App,
         ctx: *Context,
@@ -4240,16 +4240,6 @@ pub const App = struct {
                     app.ask(.list_paths);
                 }
             },
-            .terminal => {
-                if (app.terminals.selected != null) {
-                    try app.draw_terminal_body(ctx);
-                } else {
-                    _ = try ymui.label(ctx, @src(), "No active terminal", .{
-                        .role = .small,
-                        .color = .muted,
-                    });
-                }
-            },
             .plan => try app.draw_plan_body(ctx, rect.width),
             .worker => {
                 if (app.active_worker_tab() orelse
@@ -4273,24 +4263,6 @@ pub const App = struct {
             },
             .sidebar, .chat, .views => unreachable,
         }
-    }
-
-    const TERMINAL_TITLE_BYTES_MAX = 24;
-
-    /// A terminal panel is named by its terminal, as a terminal tab is ("Terminal 2",
-    /// reference: src/gui/app_surfaces.odin:151 and src/gui/app_term.odin:147); another panel
-    /// by its kind.
-    fn dock_label(
-        app: *const App,
-        item: dock_file.Item,
-        buffer: *[TERMINAL_TITLE_BYTES_MAX]u8,
-    ) []const u8 {
-        if (item == .terminal) {
-            if (app.terminals.selected) |id| {
-                return std.mem.print(buffer, "Terminal {d}", .{@backingInt(id)}) catch unreachable;
-            }
-        }
-        return item.label();
     }
 
     /// The tabs of a stack of more than one panel: a click shows one, a drag moves it.
@@ -4317,7 +4289,6 @@ pub const App = struct {
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
             app.dock_handles.set(item, id);
             var label_buffer: [64]u8 = undefined;
-            var title_buffer: [TERMINAL_TITLE_BYTES_MAX]u8 = undefined;
             const tab = try ymui.components.Tab.begin(ctx, .{
                 .id = id,
                 .tag = switch (item) {
@@ -4326,7 +4297,7 @@ pub const App = struct {
                 .label = sidebar.fit_text(
                     ctx,
                     .small,
-                    app.dock_label(item, &title_buffer),
+                    item.label(),
                     room,
                     &label_buffer,
                 ),
@@ -4355,13 +4326,6 @@ pub const App = struct {
                 .close => {
                     switch (item) {
                         .views => app.toggle_side(.right),
-                        // The terminal tab names one terminal: its × closes that terminal
-                        // (reference: src/gui/app_panel.odin:99, surf_close), and the panel
-                        // with the last one.
-                        .terminal => if (app.terminals.selected) |terminal| {
-                            app.terminals.close(app.gpa, terminal);
-                            if (app.terminals.selected == null) app.dock_close(item);
-                        } else app.dock_close(item),
                         else => app.dock_close(item),
                     }
                     ctx.refresh(@src());
@@ -4384,7 +4348,6 @@ pub const App = struct {
             .views => .file_diff,
             .files => .folder,
             .file => .file,
-            .terminal => .terminal,
             .plan => .list_todo,
             .worker => .bot,
             .settings => .settings,
@@ -4808,10 +4771,9 @@ pub const App = struct {
         try ctx.set_title(switch (window.panel) {
             .sidebar => "ymir: Explorer",
             .chat => "ymir: Chat",
-            .views => "ymir: Views",
+            .views => "ymir: Diff",
             .files => "ymir: Files",
             .file => "ymir: File",
-            .terminal => "ymir: Terminal",
             .plan => "ymir: Plan",
             .worker => "ymir: Worker",
             .settings => "ymir: Settings",
@@ -6165,7 +6127,10 @@ pub const App = struct {
         };
         app.composer.image_preview.shown = false;
         app.images.panel_on = false;
-        if (app.dock.find_opt(.terminal) == null and !app.panels.shown(.right)) {
+        if (app.dock.find_opt(.views)) |place| {
+            app.dock.show(.views);
+            app.ensure_dock_leaf_shown(place.leaf);
+        } else if (!app.panels.shown(.right)) {
             app.toggle_side(.right);
         }
         app.focus_terminal(ctx);
@@ -6221,11 +6186,7 @@ pub const App = struct {
                 app.ask(.read_plan);
                 app.focus = .diff_view;
             },
-            .terminal => {
-                app.dock_open(.terminal, target);
-                if (app.dock.find_opt(.terminal)) |place| app.ensure_dock_leaf_shown(place.leaf);
-                app.show_terminal(ctx, .new);
-            },
+            .terminal => app.show_terminal(ctx, .new),
         }
         ctx.refresh(@src());
     }

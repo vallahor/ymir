@@ -1119,7 +1119,7 @@ test "GUI state: dock tree, floating windows and saved layouts survive capture a
     var app: App = .init(gpa);
     defer app.deinit();
     var tree: screens.dock.Tree = .default;
-    try tree.open(.terminal, tree.find(.views).leaf);
+    try tree.open(.files, tree.find(.views).leaf);
     _ = try tree.float(.chat, .{ .x = 40, .y = 60, .width = 640, .height = 500 });
     app.ui_state.docks.last = tree;
     app.ui_state.docks.saved[0] = tree;
@@ -1132,7 +1132,7 @@ test "GUI state: dock tree, floating windows and saved layouts survive capture a
     defer restored.deinit();
     try restore(&restored, &decoded, "/project");
     const got = restored.ui_state.docks.last orelse return error.MissingDock;
-    try std.testing.expect(got.contains(.terminal));
+    try std.testing.expect(got.contains(.files));
     try std.testing.expect(got.float_of(got.find(.chat).leaf) != null);
     try std.testing.expect(restored.ui_state.docks.saved[0] != null);
 }
