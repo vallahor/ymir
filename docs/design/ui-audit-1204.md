@@ -135,6 +135,16 @@ Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
 | M3 | `audit_settings_escape` cannot catch a native traffic-light overlap. | Native inset comes from `window.zig:323`; without an inset the header cannot fail the same way. Add a nonzero-inset rendered frame test, retaining the zero-inset and sidebar-shown controls. | S / U2 |
 | M4 | `diff_files`, `diff_select` and `diff_copy` fail before selecting a patch. | `ui/gui/headless_run.zig:1226–1268`: the main project needs a patch; worker snapshots and recorded patches have other paths. Supply the matching project fixture, not a fake paint. `worker_diff_source`, `worker_diff_header` and `diff_fold` already test working diff paths. | M / existing gui-gaps lane 6 |
 
+### What the screenshots measure
+
+Targino, 1400 × 900 logical pixels, same picker and hover state. These are headless renderer captures, not approved baselines. PNGs are in `/Users/vallahor/projects/ymir/.ymir/local/tmp/yw_3980430027d4d890/` while retained; the two positive scripts regenerate the pairs.
+
+| Capture | Rendered evidence (physical pixels, origin top left) |
+|---|---|
+| `audit_changes-s1.png` (1400 × 900) | At y=105 the card spans x=864…1037 inclusive; selected fill spans 866…1035. At x=1000 the top frame starts at y=94, fill at 96. On left, top and right there are **2 px to the outside edge, only 1 px of exposed card inside the border**. |
+| `audit_changes-s2.png` (2800 × 1800) | At y=210 the card spans x=1728…2075, fill 1732…2071. At x=2000 the frame starts at y=188, fill at 192: **4 physical px to the outside edge, only 2 px inside the border**. The fill does not literally cross the frame. The shortfall versus a 4-logical-px inner gutter is visible at both densities. |
+| `audit_settings-s1.png`, `audit_settings-s2.png` | With sidebar hidden, the first Settings glyph ink starts at x=9 and x=17 respectively (scan first 65 logical px of header, red channel > 0x45). This establishes the small leading space, **not** the number of covered pixels on native macOS. |
+
 ### Menu and popover inset sweep (source, not a visual pass)
 
 | Family | Outer inset and disposition (paths in `ui/app/` unless stated) |

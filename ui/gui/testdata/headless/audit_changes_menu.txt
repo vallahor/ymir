@@ -1,5 +1,6 @@
 # Open the source picker without a populated worktree. Select a source, then dismiss with Esc.
 size 1400 900
+density 1
 wait "Send a prompt to start"
 click "=Changes"
 wait "=All recorded edits"
