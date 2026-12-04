@@ -644,9 +644,9 @@ fn code(
     fill: Color,
 ) Error!void {
     if (bytes.len == 0) return;
-    _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .fill = fill });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().key(at).flex_row().bg(fill));
     try timeline_view.draw_code(.{}, ctx, bytes, 0, at, spans, .text);
-    ymui.row_end(ctx);
+    row.end(ctx);
 }
 
 /// The row's code with the find hits tinted; in pixel mode uses the find highlight hue with
