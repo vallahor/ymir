@@ -32,6 +32,11 @@ open_bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined,
 reveal_line: ?u32 = null,
 active_line: ?u32 = null,
 pulse_pending: bool = false,
+/// The sideways scroll of the open file's code in px, its widest line in columns, and the
+/// thumb's grab point while its bar is dragged.
+scroll_x: f32 = 0,
+widest: u32 = 0,
+bar_grab: f32 = 0,
 preview: Preview = .loading,
 markdown: MarkdownPreview = .{},
 source: std.ArrayList(u8) = .empty,
@@ -120,6 +125,7 @@ pub fn open(files: *Files, target: SourceTarget) bool {
     files.reveal_line = target.line;
     files.active_line = if (target.line) |line| line - 1 else null;
     files.pulse_pending = target.line != null;
+    files.scroll_x = 0;
     files.menu = null;
     return true;
 }
@@ -206,8 +212,17 @@ pub fn receive_source(
     files.source.appendSliceAssumeCapacity(text);
     files.lines.clearRetainingCapacity();
     files.lines.appendAssumeCapacity(0);
+    files.widest = 0;
+    var columns: u32 = 0;
     for (text, 1..) |byte, at| {
-        if (byte == '\n') files.lines.appendAssumeCapacity(@intCast(at));
+        if (byte == '\n') {
+            files.lines.appendAssumeCapacity(@intCast(at));
+            columns = 0;
+            continue;
+        }
+        // A tab counts as 4 columns: the bar may then reach past the text, never short of it.
+        if (byte == '\t') columns += 4 else if (byte & 0xC0 != 0x80) columns += 1;
+        files.widest = @max(files.widest, columns);
     }
     if (files.lines.getLast() < text.len) files.lines.appendAssumeCapacity(@intCast(text.len));
     files.preview = .{ .ready = cut };
@@ -708,6 +723,30 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, name: []const u8, font: i32) Er
         });
     }
     const pulse = try ymui.animation.animation_value(ctx, @src(), pane, 0) orelse 0;
+    const advance = @max(1, ctx.text_advance(.mono, " "));
+    const digits = std.math.log10_int(files.lines.items.len - 1) + 1;
+    const gutter = advance + 1 + @as(f32, @floatFromInt(digits + 1)) * advance;
+    const bar_id = try ctx.make_id(@src(), .none);
+    const pane_target = ctx.target_of(pane);
+    // The pane is as wide as its widest line; the view clips it.
+    const visible: ymui.metrics.Rect = if (pane_target) |target| target.clip orelse target.box else .{};
+    // The sideways wheel and the bar go before the list: the list takes every wheel it gets.
+    var bar: kit.OverlayBar = .{
+        .offset = files.scroll_x,
+        .view_width = @max(0, visible.width - gutter),
+        .content_width = @as(f32, @floatFromInt(files.widest)) * advance,
+    };
+    if (pane_target) |target| {
+        bar.wheel(ctx, target);
+        kit.OverlayBar.drag(&files.bar_grab, ctx, bar_id, visible, &bar);
+    }
+    bar.clamp_offset(bar.offset);
+    files.scroll_x = bar.offset;
+    // A floating bar draws over the list that follows it.
+    if (pane_target) |target| {
+        const shown = ctx.hovered(target);
+        try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", visible, shown, bar);
+    }
     const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
         .key = .{ .text = name },
         .tag = "file_source",
@@ -762,8 +801,78 @@ fn draw_line(
     // reference: src/gui/app_files.odin:716: the row in its tree-sitter colors (hl_line).
     const shown = @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX);
     if (shown.len == 0) return;
+    // The sideways scroll cuts the code at the left; the line number stays.
+    const skip = ymui.text_wrap.cut_start(ctx.measure.?, .mono, shown, files.scroll_x);
     const timeline_view = @import("timeline_view.zig");
-    try timeline_view.draw_code(.{}, ctx, shown, 0, start, files.spans.items, .text);
+    try timeline_view.draw_code(.{}, ctx, shown, skip, start, files.spans.items, .text);
+}
+
+/// The x of the first drawn text command whose bytes are `bytes`, or null.
+fn text_x(frame: ymui.command.Frame, bytes: []const u8) ?f32 {
+    for (frame.commands) |command| switch (command.kind) {
+        .text => |text| {
+            const shown = frame.text[text.text.start..][0..text.text.len];
+            if (std.mem.eql(u8, shown, bytes)) return command.box.x;
+        },
+        else => {},
+    };
+    return null;
+}
+
+// no reference test: user request 2026-12-04 (sideways scroll of the file preview)
+test "files view: a sideways wheel scrolls the code and the line numbers stay" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 400 }, 1));
+    defer t.deinit();
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{"wide.txt"});
+    try testing.expect(files.open(.{ .path = "wide.txt" }));
+    const wide: [300]u8 = @splat('n');
+    const src = "START" ++ wide ++ "\nshort\n";
+    try files.receive_source(gpa, src, src.len, &.{});
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.files.draw(c, 500, .{ .font = 0, .focused = true, .composer = .none });
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+    const before = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const number = text_x(before, "1") orelse return error.TextNotFound;
+    const code = text_x(before, "START" ++ wide) orelse return error.TextNotFound;
+    // The list is as wide as its widest line: aim at the view's visible center.
+    const pane = (ctx.box_of(ctx.find_tag("files_view") orelse return error.TagNotFound) orelse
+        return error.TagNotFound).center();
+    try t.push(.{ .wheel = .{ .position = pane, .delta = .{ .x = 2, .y = 0 } } });
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(files.scroll_x > 0);
+    try testing.expect(ctx.find_tag("file_hbar") != null);
+    const after = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expectEqual(number, text_x(after, "1") orelse return error.TextNotFound);
+    try testing.expectEqual(null, text_x(after, "START" ++ wide));
+    var cut = false;
+    for (after.commands) |command| switch (command.kind) {
+        .text => |text| {
+            const shown = after.text[text.text.start..][0..text.text.len];
+            if (shown.len > 100 and shown.len < wide.len and command.box.x == code) cut = true;
+        },
+        else => {},
+    };
+    try testing.expect(cut);
+    // A Shift + wheel goes sideways as well.
+    const first = files.scroll_x;
+    try t.push(.{ .wheel = .{
+        .position = pane,
+        .mods = .{ .shift = true },
+        .delta = .{ .x = 0, .y = 1 },
+    } });
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(files.scroll_x > first);
 }
 
 // reference: src/gui/app_files.odin:233
