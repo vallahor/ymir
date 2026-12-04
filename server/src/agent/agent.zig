@@ -3221,6 +3221,8 @@ const BatchResults = struct {
                 .details = result.details,
                 .completed_ms = if (result.streamed) native.stream_answer_ms else null,
                 .script_calls = @intCast(result.nested.len),
+                .ops = result.ops,
+                .ops_dropped = result.ops_dropped,
                 .refused = slot.policy_refused,
             } };
             states[index] = slot.arena.state;
@@ -3514,6 +3516,8 @@ fn prepare_finished_batch(
             .details = slot.result.details,
             .completed_ms = if (slot.result.streamed) native.stream_answer_ms else null,
             .script_calls = @intCast(slot.result.nested.len),
+            .ops = slot.result.ops,
+            .ops_dropped = slot.result.ops_dropped,
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
             .refused = slot.policy_refused,
         } };
@@ -3585,6 +3589,8 @@ fn keep_stream_result(native: *Native, slot: *Slot, arena: Allocator) TurnError!
             .details = result.details,
             .completed_ms = if (result.streamed) native.stream_answer_ms else null,
             .script_calls = @intCast(result.nested.len),
+            .ops = result.ops,
+            .ops_dropped = result.ops_dropped,
             .file_calls = try script_file_calls(arena, result.nested, native.config.secrets),
             .refused = slot.policy_refused,
         } else .{ .call_id = id, .parts = &not_started, .is_error = true } };

@@ -251,6 +251,18 @@ fn write_result(
         try w.writeAll(",\"details\":");
         try w.writeAll(result.details);
     }
+    if (result.ops.len > 0 or result.ops_dropped > 0) {
+        assert(result.ops.len <= types.NestedOp.COUNT_MAX);
+        try w.writeAll(",\"ops\":[");
+        for (result.ops, 0..) |op, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print("{{\"tool\":\"{s}\",\"outcome\":\"{t}\",\"duration_ms\":{d}," ++
+                "\"bytes_in\":{d},\"bytes_out\":{d}}}", .{
+                op.tool.name(), op.outcome, op.duration_ms, op.bytes_in, op.bytes_out,
+            });
+        }
+        try w.print("],\"ops_dropped\":{d}", .{result.ops_dropped});
+    }
     if (result.script_calls > 0) try w.print(",\"ymirScriptCalls\":{d}", .{result.script_calls});
     if (result.refused) try w.writeAll(",\"ymirRefused\":true");
     if (result.file_calls.len > 0) {

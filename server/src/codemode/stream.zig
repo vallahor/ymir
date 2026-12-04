@@ -451,6 +451,8 @@ pub fn finish(
         .details_json = try arena.dupe(u8, result.details_json),
         .failed = result.failed,
         .nested = nested,
+        .ops = result.ops,
+        .ops_dropped = result.ops_dropped,
         .patch_coverage = result.patch_coverage,
     };
 }
@@ -867,11 +869,17 @@ fn start_reads(stream: *Stream, prefix: []const u8) Allocator.Error!void {
             continue;
         const args = try arena.dupe(u8, call.args);
         try stream.prefetched.ensureUnusedCapacity(arena, 1);
+        const started_ms = std.Io.Timestamp.now(stream.io, .awake).toMilliseconds();
         const id = stream.catalog.start(name, args, true, &stream.stop) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnknownTool => continue,
         };
-        stream.prefetched.appendAssumeCapacity(.{ .name = name, .args_json = args, .id = id });
+        stream.prefetched.appendAssumeCapacity(.{
+            .name = name,
+            .args_json = args,
+            .id = id,
+            .started_ms = started_ms,
+        });
     }
 }
 
