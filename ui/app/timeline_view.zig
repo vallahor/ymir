@@ -308,6 +308,8 @@ pub const Layout = struct {
     /// The answers of `x-ymir/fs/exists`: a path span is a file chip only when its file
     /// exists. Null: every path span is a file chip.
     paths: ?*const PathCache = null,
+    /// `DrawOptions.live`.
+    live: bool = false,
 };
 
 /// The cached lines of a row: `count` lines from `start` of `View.cached`, and what they come
@@ -1470,9 +1472,14 @@ pub const View = struct {
         if (changes == null and view.rows.items.len > 0) view.check_from = 0;
         const old_count: u32 = @intCast(view.rows.items.len);
         // A new row or the end of the run can end the turn of the last row: its card shows.
-        const busy = timeline.busy();
+        // The end of the run can end a turn whose rows a row with no turn follows.
+        const running = turn_card.running_turn(timeline, layout.live);
+        const busy = running.len > 0 or timeline.busy();
         const busy_changed = busy != view.built_busy;
-        if (old_count > 0 and (count > old_count or busy_changed)) {
+        if (old_count > 0 and busy_changed) {
+            view.check_from = @min(view.check_from, turn_card.last_turn_start(timeline, old_count));
+        }
+        if (old_count > 0 and count > old_count) {
             view.check_from = @min(view.check_from, old_count - 1);
         }
         view.built_busy = busy;
@@ -1492,15 +1499,17 @@ pub const View = struct {
         if (changes) |found| {
             var rows = found;
             while (rows.next()) |row| {
-                if (row < old_count) try view.lay_out(gpa, timeline, row, layout);
+                if (row < old_count) try view.lay_out(gpa, timeline, row, layout, running);
             }
         }
         // The rows new since the last build; then the rows to check. A row the check lays out
         // again can move `check_from` only past itself.
-        for (old_count..count) |row| try view.lay_out(gpa, timeline, @intCast(row), layout);
+        for (old_count..count) |row| {
+            try view.lay_out(gpa, timeline, @intCast(row), layout, running);
+        }
         if (view.check_from < old_count) {
             for (view.check_from..old_count) |row| {
-                try view.lay_out(gpa, timeline, @intCast(row), layout);
+                try view.lay_out(gpa, timeline, @intCast(row), layout, running);
             }
         }
         view.check_from = CHECK_NONE;
@@ -1555,6 +1564,7 @@ pub const View = struct {
         timeline: *const Timeline,
         index: u32,
         layout: Layout,
+        running: []const u8,
     ) Allocator.Error!void {
         view.stats.rows_checked += 1;
         const row = timeline.row(index);
@@ -1576,7 +1586,7 @@ pub const View = struct {
                 0,
             .details_open = row.kind == .notice and view.notice_details_open.isSet(index),
             .notice_open = if (row.automatic) view.notice_open.get(index) orelse 0 else 0,
-            .card = turn_card.ends_turn(timeline, index),
+            .card = turn_card.ends_turn(timeline, index, running),
             .script = view.script_key(timeline, row),
             .output = view.output_flags(index, layout.wrap_lines),
             .empty_response = index < view.folds.items.len and
@@ -3453,6 +3463,9 @@ pub const DrawOptions = struct {
     images_folded: bool = false,
     /// The view is a worker's: its images keep their own shown state.
     worker_view: bool = false,
+    /// The session runs. A worker run read from its run folder has no runner, so its
+    /// timeline names no running turn: its last turn runs while this is set.
+    live: bool = false,
 };
 
 /// What `user_images` needs of the draw options.
@@ -3852,6 +3865,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .root = options.root,
         .paths = options.paths,
         .wrap_lines = options.wrap_lines,
+        .live = options.live,
         .body_line = if (cells) ctx.metrics.line else view.pixel_chat.body_line,
         .bubble_inner = if (cells) 0 else bubble_edge(ctx, true),
         .user_mark = if (cells)

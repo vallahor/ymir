@@ -47,14 +47,48 @@ pub const Card = struct {
 
 pub const Error = Allocator.Error || error{TooManyNodes};
 
-/// Whether row `index` is the last row of a turn that ended and recorded a change.
-pub fn ends_turn(timeline: *const Timeline, index: u32) bool {
+/// The turn that has not ended; "" when none runs. `live`: the session runs, though its
+/// timeline may name no turn (a worker run read from its run folder): its last turn runs.
+pub fn running_turn(timeline: *const Timeline, live: bool) []const u8 {
+    if (timeline.turn.len > 0) {
+        return if (timeline.busy()) timeline.text(timeline.turn) else "";
+    }
+    if (!live and !timeline.busy()) return "";
+    var at = timeline.row_count();
+    while (at > 0) {
+        at -= 1;
+        const turn = timeline.row(at).turn;
+        if (turn.len > 0) return turn;
+    }
+    return "";
+}
+
+/// The first row of the last turn and the rows with no turn among and after its rows: the
+/// rows whose card can change when that turn ends.
+pub fn last_turn_start(timeline: *const Timeline, count: u32) u32 {
+    assert(count <= timeline.row_count());
+    var turn: []const u8 = "";
+    var at = count;
+    while (at > 0) {
+        const other = timeline.row(at - 1).turn;
+        if (other.len > 0) {
+            if (turn.len == 0) turn = other else if (!std.mem.eql(u8, other, turn)) break;
+        }
+        at -= 1;
+    }
+    return at;
+}
+
+/// Whether row `index` is the last row of a turn that ended and recorded a change. `running`:
+/// the turn that has not ended (`running_turn`).
+pub fn ends_turn(timeline: *const Timeline, index: u32, running: []const u8) bool {
     assert(index < timeline.row_count());
     const row = timeline.row(index);
     if (row.turn.len == 0) return false;
     if (index + 1 < timeline.row_count()) {
         if (std.mem.eql(u8, timeline.row(index + 1).turn, row.turn)) return false;
-    } else if (timeline.busy()) return false;
+    }
+    if (std.mem.eql(u8, row.turn, running)) return false;
     var at = index + 1;
     while (at > 0) {
         at -= 1;
