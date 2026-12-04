@@ -1068,24 +1068,16 @@ pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) 
     const id = tab.id;
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .click = false });
     const outline = tab.active and tab_outline(ctx);
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tab.tag,
-        .height = .{ .fixed = sizes.tab_height },
-        .direction = .column,
-        .fill = if (tab.active)
-            if (ctx.metrics.unit == .pixel) .tab_active else .surface
-        else
-            .none,
-        .radius = if (outline) .none else .round,
-        .square_bottom = true,
-        .join = if (!tab.active or outline)
+    var box_tree = elements.open(ctx);
+    const box = try box_tree.begin_free(ctx, div().with_id(id).tag(tab.tag).flex_col()
+        .h(.{ .fixed = sizes.tab_height })
+        .bg(if (!tab.active) .none else if (ctx.metrics.unit == .pixel) .tab_active else .surface)
+        .rounded(if (outline) .none else .round).square_bottom()
+        .join(if (!tab.active or outline)
             .none
-        else if (!tab.worker and tab.first) .flush_left else .curved,
-        .border = if (outline) .hairline else .none,
-        .border_color = .tab_outline,
-        .border_sides = .{ .bottom = false },
-        .overlay_border = true,
-    });
+        else if (!tab.worker and tab.first) .flush_left else .curved)
+        .border(if (outline) .hairline else .none).border_color(.tab_outline)
+        .border_sides(.{ .bottom = false }).overlay_border());
     if (outline) try tab_opening(ctx);
     var tree = elements.open(ctx);
     defer tree.close();
@@ -1116,7 +1108,7 @@ pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) 
             .bg(.accent));
     }
     const pin = if (tab.worker) try worker_menu(view, ctx, id, hit, tab.pinned) else false;
-    ymui.box_end(ctx);
+    box.end(ctx);
     if (pin) return .pin;
     // Dispatch the close first so its events do not also select the tab.
     if (closed) return .close;
