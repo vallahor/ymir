@@ -55,7 +55,10 @@ const SidewaysTrack = struct {
         return .{
             .x = 4 * scale,
             .width = width,
-            .thumb = @min(width, @max(width * scroll.view_width / scroll.content_width, 32 * scale)),
+            .thumb = @min(width, @max(
+                width * scroll.view_width / scroll.content_width,
+                32 * scale,
+            )),
         };
     }
 

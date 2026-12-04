@@ -2129,7 +2129,8 @@ fn draw_bar(
     }
     const file = view.bar_file orelse return;
     const bar = file_bar(view, file, g, target.box.width);
-    try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", target.box, hovered != null, bar);
+    const shown = hovered != null;
+    try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", target.box, shown, bar);
 }
 
 /// The sideways scroll of file `index`: its widest line against the code column of a list
