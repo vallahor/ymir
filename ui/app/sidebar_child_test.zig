@@ -138,14 +138,15 @@ test "sidebar session row: selection fill follows the open session" {
     try s.frame();
     try T.expect(try s.selected("session_0"));
     try T.expect(!(try s.selected("session_1")));
-    // The current row keeps the pyramid and takes the current tint; the other row has none.
+    // The current row keeps the supervisor's icon and takes the current tint; the other row
+    // has none (lesson 205).
     const current_ink = s.ctx.options.theme.session_current_ink orelse return error.NoCurrentInk;
     const current_icon = try s.row_icon("session_0");
-    try T.expectEqual(.pyramid, current_icon.icon);
+    try T.expectEqual(.workflow, current_icon.icon);
     try T.expectEqual(.focus, current_icon.color);
     try T.expectEqual(current_ink, current_icon.ink_override.?);
     const other_icon = try s.row_icon("session_1");
-    try T.expectEqual(.pyramid, other_icon.icon);
+    try T.expectEqual(.workflow, other_icon.icon);
     try T.expectEqual(null, other_icon.ink_override);
 
     try s.click("session_1");
@@ -180,10 +181,10 @@ test "sidebar worker tree: a default worker row is arrow, name, then status and 
     var s = try Screen.init();
     defer s.deinit();
     try s.owner();
-    // A default worker has no role icon: the arrow is the one icon, in the faint UI color.
+    // A default worker's role icon takes the arrow's place, in its state's color (lesson 205).
     const arrow = try s.row_icon("child_0_0");
-    try T.expectEqual(.corner_down_right, arrow.icon);
-    try T.expectEqual(.faint, arrow.color);
+    try T.expectEqual(.diamond, arrow.icon);
+    try T.expectEqual(.danger, arrow.color);
     // Title on the first line; status (i18n wbar_status) under it at the same left edge.
     const title = try s.text_box("child_0_0", "Unnamed worker");
     const status = try s.text_box("child_0_0", "Failed");
@@ -945,7 +946,7 @@ test "sidebar worker tree: the worker arrow on the row's middle, the state under
     for (s.ctx.commands.items) |c| {
         if (c.kind != .text or c.data == .none) continue;
         const data = s.ctx.data.items[@backingInt(c.data)];
-        if (data.icon != .corner_down_right or !row.contains(c.box.center())) continue;
+        if (data.icon != .diamond or !row.contains(c.box.center())) continue;
         anchor = data.ink_anchor;
         arrow = c.box;
     }

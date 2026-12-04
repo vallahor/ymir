@@ -22,7 +22,7 @@ scissor_start 2,2 7x1
 text 2,2 8x1 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 10,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
-text 2,3 1x1 role=ui color=accent "△" icon=pyramid
+text 2,3 1x1 role=ui color=accent "⧉" icon=workflow
 scissor_start 4,3.5 0x0
 scissor_end 0,0 0x0
 text 5,3 7x1 role=small color=accent "running"
@@ -31,7 +31,7 @@ text 2,4 1x1 role=ui color=focus "●"
 scissor_start 4,4.5 2x0
 scissor_end 0,0 0x0
 text 7,4 4x1 role=small color=faint "idle"
-text 2,5 1x1 role=ui color=warning "△" icon=pyramid
+text 2,5 1x1 role=ui color=warning "⧉" icon=workflow
 scissor_start 4,5.5 0x0
 scissor_end 0,0 0x0
 text 5,5 11x1 role=small color=warning "interrupted"
