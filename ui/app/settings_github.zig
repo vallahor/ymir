@@ -2,6 +2,8 @@ const std = @import("std");
 const ymui = @import("ymui");
 const gh = @import("github.zig");
 const PullRequests = @import("PullRequests.zig");
+const elements = ymui.elements;
+const div = elements.div;
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 const PLACEHOLDER = "ghp_… or github_pat_…";
@@ -21,7 +23,8 @@ pub fn draw(state: *PullRequests, ctx: *Context) Error!void {
         .environment => "From GITHUB_TOKEN / GH_TOKEN",
     };
     _ = try ymui.label(ctx, @src(), status, .{ .color = .muted });
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).gap(.sm)
+        .items_center());
     const submit = try credential(state, ctx);
     const test_clicked = try ymui.Button.draw(ctx, @src(), "Test", .{
         .tag = "github_test",
@@ -31,7 +34,7 @@ pub fn draw(state: *PullRequests, ctx: *Context) Error!void {
         .tag = "github_remove",
         .disabled = state.busy(),
     });
-    ymui.row_end(ctx);
+    row.end(ctx);
     if (submit or test_clicked or remove) {
         state.test_or_remove(remove);
         ctx.refresh(@src());
@@ -56,28 +59,18 @@ fn credential(state: *PullRequests, ctx: *Context) Error!bool {
         .disabled = state.busy(),
     });
     const submit = if (hit.focused) read_secret(&state.draft, ctx) else false;
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "github_token",
-        .width = .grow,
-        .height = .{ .fixed = ctx.metrics.line * 1.6 },
-        .align_y = .center,
-        .padding_x = .sm,
-        .fill = .input,
-        .border = .thin,
-        .border_color = if (hit.focused) .border_focus else .border,
-        .radius = .round,
-        .clip_x = true,
-        .accessible_label = "GitHub token",
-    });
-    defer ctx.close();
     var mask: [48 * "•".len]u8 = undefined;
     const count = @min(state.draft.len, 48);
     for (0..count) |at| @memcpy(mask[at * "•".len ..][0.."•".len], "•");
     const text = if (count == 0) PLACEHOLDER else mask[0 .. count * "•".len];
-    _ = try ymui.label(ctx, @src(), text, .{
-        .color = if (count == 0) .muted else .text,
-        .wrap = .none,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().with_id(id).tag("github_token").w(.grow)
+        .h(.{ .fixed = ctx.metrics.line * 1.6 }).items_center().px(.sm).bg(.input).border(.thin)
+        .border_color(if (hit.focused) .border_focus else .border).rounded(.round)
+        .overflow_x_hidden().accessible_label("GitHub token")
+        .child(elements.text(text).text_color(if (count == 0) .muted else .text)
+        .whitespace_nowrap()));
     return submit;
 }
 
