@@ -47,6 +47,8 @@ pub const CardKind = enum(u8) { worker, oracle };
 
 pub const View = struct {
     kind: []const u8,
+    /// The role's icon before `kind`, in `status_color`; `.none`: no icon.
+    role_icon: ymui.command.Icon = .none,
     title: []const u8,
     identity: []const u8,
     stats: []const u8 = "",
@@ -192,6 +194,7 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
 
     return .{
         .kind = worker_activity.worker_metadata_label(snap, &buffers.kind),
+        .role_icon = worker_activity.worker_role_icon(snap.role, snap.specialty),
         .title = worker.title,
         .identity = identity,
         .stats = stats,
@@ -307,6 +310,7 @@ pub fn oracle_view(oracle: Oracle, buffers: *Buffers) View {
 
     return .{
         .kind = "Oracle",
+        .role_icon = worker_activity.worker_role_icon(.oracle, .unknown),
         .title = title,
         .identity = identity,
         .stats = buffers.stats[0..stats_len],
@@ -484,7 +488,7 @@ const Card = struct {
         const inner = card.inner;
         const column = div().flex_col().w(.{ .fixed = inner })
             .child(space(card.pad))
-            .child(line(ctx, view.kind, .small, .muted, true, inner))
+            .child(role_line(ctx, view, inner))
             .child(line(ctx, view.title, .medium, .strong, true, inner));
         var fit_buffer: [LINE_BYTES_MAX]u8 = undefined;
         if (view.identity.len > 0) {
@@ -551,6 +555,18 @@ fn line(
     const box = div().w(.{ .fixed = width }).overflow_x_hidden();
     if (center) _ = box.justify_center();
     return box.child(elements.fmt_text("{s}", .{shown}).text_role(role).text_color(color)
+        .whitespace_nowrap());
+}
+
+/// The kind line: the role's icon, then the role and the agent, centered together.
+fn role_line(ctx: *const Context, view: *const View, width: f32) Element {
+    if (view.role_icon == .none) return line(ctx, view.kind, .small, .muted, true, width);
+    const side = view.role_icon.side(&ctx.metrics);
+    var buffer: [LINE_BYTES_MAX]u8 = undefined;
+    const shown = fit_role(ctx, .small, view.kind, @max(0, width - side), &buffer);
+    return div().w(.{ .fixed = width }).overflow_x_hidden().justify_center().items_center()
+        .child(ymui.components.IconTile.new(view.role_icon, side).text_color(view.status_color))
+        .child(elements.fmt_text("{s}", .{shown}).text_role(.small).text_color(.muted)
         .whitespace_nowrap());
 }
 

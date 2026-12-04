@@ -324,6 +324,13 @@ pub fn build(b: *std.Build) void {
     plugin_check.has_side_effects = true;
     b.step("plugin_check", "Check a plugin package (DIR and its options after --)")
         .dependOn(&plugin_check.step);
+    // `zig build lucide_glyphs`: add the glyphs the bundled Lucide subset lacks, in place.
+    const lucide_glyphs = b.addRunArtifact(tool_exe(b, "lucide_glyphs"));
+    lucide_glyphs.setCwd(b.path("."));
+    lucide_glyphs.addArg("ui/gui/icons/lucide.ttf");
+    lucide_glyphs.has_side_effects = true;
+    b.step("lucide_glyphs", "Add the missing glyphs to ui/gui/icons/lucide.ttf")
+        .dependOn(&lucide_glyphs.step);
     // `zig build p0_driver -Doptimize=ReleaseFast`: the P1 process driver on this build's
     // server, which also runs the fake provider (docs/metrics/p0.md).
     const p0_driver = b.addRunArtifact(tool_exe(b, "p0_driver"));
@@ -454,6 +461,24 @@ pub fn build(b: *std.Build) void {
         "bench_lua_parse",
         "Run the Lua parse bench (REPS and FILE... after --)",
     ).dependOn(&parse_bench_run.step);
+    // The worker list bench: the read behind workers/list on a project.db of many runs.
+    const worker_list_bench = b.addExecutable(.{
+        .name = "worker-list-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/worker_list_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ymir_server", .module = server }},
+        }),
+    });
+    const worker_list_bench_run = b.addRunArtifact(worker_list_bench);
+    worker_list_bench_run.addPassthruArgs();
+    worker_list_bench_run.setCwd(b.path("."));
+    worker_list_bench_run.has_side_effects = true;
+    b.step(
+        "bench_worker_list",
+        "Time the worker list read (RUNS, LIVE and REPS after --)",
+    ).dependOn(&worker_list_bench_run.step);
 
     // Not installed, so no binary is emitted: the fastest compile check.
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
@@ -857,6 +882,7 @@ fn add_ui(
         .app = app,
         .client_test = client_test,
         .app_test = app_test,
+        .state_db = state_db,
     };
     const state_store = settings_store(b, target, optimize, state_db, state_paths, ymui, app);
     // Print mode needs the wire client and its settings, but no terminal renderer.
@@ -1107,6 +1133,8 @@ const UiModules = struct {
     /// The client and the app with the server binary, for the real-host tests.
     client_test: *std.Build.Module,
     app_test: *std.Build.Module,
+    /// project.db for the real-host tests that write rows the host reads.
+    state_db: *std.Build.Module,
 };
 
 /// The GUI client (`ui/gui`, binary `ymir`) on SDL3, which its Zig package builds from source
@@ -1284,6 +1312,23 @@ fn add_gui(
         .filters = test_filters,
     });
     ui_test.dependOn(&b.addRunArtifact(connection_tests).step);
+    // The live worker list against a real host whose project.db the test fills.
+    const live_workers_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ui/gui/live_workers_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "ymui", .module = modules.ymui },
+                .{ .name = "ymir_app", .module = modules.app_test },
+                .{ .name = "ymir_client", .module = modules.client_test },
+                .{ .name = "state_db", .module = modules.state_db },
+            },
+        }),
+        .filters = test_filters,
+    });
+    ui_test.dependOn(&b.addRunArtifact(live_workers_tests).step);
     var skill_options = main_options;
     skill_options.root_source_file = b.path("ui/gui/skill_install.zig");
     const skill_tests = b.addTest(.{
@@ -1719,6 +1764,7 @@ const TOOL_ROOTS = [_][]const u8{
     "hostlink_probe",
     "net_ab_bench",
     "backend_conformance",
+    "lucide_glyphs",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.

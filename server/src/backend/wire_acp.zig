@@ -15,7 +15,11 @@ pub const SUBSCRIPTION_ERROR = "this Google account has no plan that includes An
 pub const REFUSAL_ERROR = "Antigravity: the model refused this request.";
 pub const STDERR_AUTH_PREFIX = "Open the following link to authenticate the ACP server: ";
 
+pub const CONVERSATION_LOST_ERROR =
+    "Antigravity: conversation not found; a new conversation starts.";
+
 const AUTH_REQUIRED_CODE: i64 = -32000;
+const RESOURCE_NOT_FOUND_CODE: i64 = -32002;
 
 /// Closed set of outbound JSON-RPC call kinds tracked by numeric `id`.
 const PendingCall = enum {
@@ -365,7 +369,7 @@ pub fn decode(
     const kind = kv.value;
 
     if (wire.json_field(root, "error")) |err_val| {
-        try self.decode_error_response(arena, kind, err_val, &events);
+        try self.decode_error_response(arena, kind, err_val, &events, &replies);
         return .{ .lines = replies.items, .events = events.items };
     }
 
@@ -757,6 +761,7 @@ fn decode_error_response(
     kind: PendingCall,
     err_val: std.json.Value,
     events: *std.ArrayList(wire.Event),
+    replies: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     const raw_err = try wire.stringify_json_value(arena, err_val);
     const code = wire.json_i64(err_val, "code");
@@ -781,6 +786,32 @@ fn decode_error_response(
         });
         return;
     }
+
+    // agy lost the conversation (another app's session, or a worker that ended): open a new
+    // one, so the next prompt does not fail on the same id again.
+    if (code == RESOURCE_NOT_FOUND_CODE) switch (kind) {
+        .initialize, .session_new => {},
+        .prompt, .set_model, .set_level => {
+            // A second lost call of the same conversation finds the new one already asked for.
+            if (self.session_id.len > 0) {
+                free_slice(self.gpa, &self.session_id);
+                self.clear_tools();
+                self.pending_config = 0;
+                self.ready_deferred = false;
+                try self.append_session_new(arena, replies);
+            }
+            if (kind == .prompt) {
+                try events.append(arena, .{
+                    .turn_end = .{ .stop = .@"error", .message = CONVERSATION_LOST_ERROR },
+                });
+            } else {
+                try events.append(arena, .{
+                    .err = .{ .class = .turn, .message = CONVERSATION_LOST_ERROR },
+                });
+            }
+            return;
+        },
+    };
 
     const display = if (msg.len > 0)
         try arena.dupe(u8, msg)
@@ -866,7 +897,12 @@ fn append_set_config(
 }
 
 fn map_tool_name(self: *const AcpAdapter, raw_name: []const u8, raw_title: []const u8) []const u8 {
-    if (raw_name.len > 0 and std.mem.eql(u8, raw_name, self.tool_name)) return wire.CODEMODE_TOOL;
+    // A present name decides: the title is written from the model's arguments, so a native
+    // tool titled "Run echo codemode" must not pass as codemode.
+    if (raw_name.len > 0) {
+        if (std.mem.eql(u8, raw_name, self.tool_name)) return wire.CODEMODE_TOOL;
+        return raw_name;
+    }
     const bare = std.mem.trimEnd(u8, raw_title, "?");
     if (std.mem.eql(u8, bare, self.tool_name) or
         std.mem.endsWith(u8, bare, self.tool_name) or
@@ -876,7 +912,6 @@ fn map_tool_name(self: *const AcpAdapter, raw_name: []const u8, raw_title: []con
     {
         return wire.CODEMODE_TOOL;
     }
-    if (raw_name.len > 0) return raw_name;
     if (bare.len > 0) return bare;
     return "tool";
 }
@@ -1177,6 +1212,56 @@ test "wire_acp: golden agy 1.5.20 trace covers init, thought_level, perm and too
 }
 
 // no reference test: src/agent/antigravity.odin does not exist at a0301b53d
+// no reference test: agy 1.5.23 answers -32002 (resource not found) for an unknown sessionId on
+// session/prompt and session/set_config_option (`agy changelog`, 1.5.23).
+test "wire_acp: -32002 on a prompt or a config change opens a new conversation" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/w" } });
+    _ = try adapter.decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    _ = try adapter.decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
+        "{\"sessionId\":\"s1\"}}");
+    try testing.expectEqualStrings("s1", adapter.current_session_id());
+
+    const blocks = [_]wire.Block{.{ .text = "hi" }};
+    _ = try adapter.encode(arena, .{ .prompt = .{ .id = "p", .blocks = &blocks } });
+    const lost = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32002,\"message\":\"not found\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), lost.events.len);
+    try testing.expectEqual(wire.TurnStop.@"error", lost.events[0].turn_end.stop);
+    try testing.expectEqualStrings(CONVERSATION_LOST_ERROR, lost.events[0].turn_end.message);
+    try testing.expectEqual(@as(usize, 1), lost.lines.len);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/new\"," ++
+            "\"params\":{\"cwd\":\"/w\",\"mcpServers\":[]}}",
+        lost.lines[0],
+    );
+    try testing.expectEqualStrings("", adapter.current_session_id());
+    const again = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"sessionId\":\"s2\"}}",
+    );
+    try testing.expectEqualStrings("s2", again.events[0].ready.session_id);
+
+    _ = try adapter.encode(arena, .{ .set_model = .{ .id = "gemini-4-carbon" } });
+    const lost_config = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32002,\"message\":\"not found\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), lost_config.events.len);
+    try testing.expectEqual(wire.ErrorClass.turn, lost_config.events[0].err.class);
+    try testing.expectEqualStrings(CONVERSATION_LOST_ERROR, lost_config.events[0].err.message);
+    try testing.expectEqual(@as(usize, 1), lost_config.lines.len);
+    try testing.expect(std.mem.find(u8, lost_config.lines[0], "\"id\":6,") != null);
+    try testing.expect(std.mem.find(u8, lost_config.lines[0], "session/new") != null);
+}
+
 test "wire_acp: synthetic 1.4.1 level, perms, -32601, stops, auth and cancel" {
     var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
     defer adapter.deinit();

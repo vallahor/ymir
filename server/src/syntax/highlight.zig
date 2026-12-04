@@ -7,6 +7,8 @@
 //! table is looked up again without its last `.part`, and a name with no entry is `plain`.
 //! Where two captures cover the same byte, the smaller node wins; for the same node, the pattern
 //! the grammar's precedence names (grammars.Precedence). A `plain` capture paints nothing.
+//! One exception to tree-sitter only: Lua long bracket strings and comments are found by the
+//! Lua lexer's rule and paint over the captures (`lua_long_tokens`).
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -408,45 +410,57 @@ pub const Highlighter = struct {
         const read = prefix_of(source, budget.bytes);
         if (read.len == 0) return &.{};
         budget.bytes -= @intCast(read.len);
-        const parser = ts.ts_parser_new() orelse return &.{};
-        defer ts.ts_parser_delete(parser);
-        if (!ts.ts_parser_set_language(parser, grammar.language)) return &.{};
         const length: u32 = @intCast(read.len);
-        const tree = ts.ts_parser_parse_string(parser, null, read.ptr, length) orelse return &.{};
-        defer ts.ts_tree_delete(tree);
-        const cursor = ts.ts_query_cursor_new() orelse return &.{};
-        defer ts.ts_query_cursor_delete(cursor);
-        ts.ts_query_cursor_exec(cursor, compiled.query.?, ts.ts_tree_root_node(tree));
-
-        var machines = try arena.alloc(?pike.Machine, compiled.programs.len);
-        @memset(machines, null);
+        const lua = grammar.language == grammars.builtin_grammar(.lua).language;
+        const long: []const LongToken = if (lua) try lua_long_tokens(arena, read) else &.{};
+        // An unclosed long bracket runs to the end (a script that streams): tree-sitter reads
+        // only the code before it, so its error recovery colors no string text as code.
+        const code = if (long.len > 0 and !long[long.len - 1].closed)
+            read[0..long[long.len - 1].start]
+        else
+            read;
         var captures: std.ArrayList(Capture) = .empty;
-        var match: ts.QueryMatch = undefined;
-        while (captures.items.len < CAPTURES_MAX) {
-            if (!ts.ts_query_cursor_next_match(cursor, &match)) break;
-            if (!try predicates_pass(arena, compiled, &machines, match, read)) continue;
-            for (match.captures[0..match.capture_count]) |capture| {
-                if (capture.index >= compiled.roles.len) continue;
-                const role = compiled.roles[capture.index];
-                if (role == .plain) continue;
-                const start = ts.ts_node_start_byte(capture.node);
-                const end = @min(ts.ts_node_end_byte(capture.node), @as(u32, @intCast(read.len)));
-                if (start >= end) continue;
-                const pattern: u32 = match.pattern_index;
-                const order = switch (compiled.precedence) {
-                    .first => compiled.pattern_count - pattern,
-                    .last => pattern,
-                };
-                try captures.append(arena, .{
-                    .start = start,
-                    .end = end,
-                    .order = order,
-                    .sequence = @intCast(captures.items.len),
-                    .role = role,
-                });
+        if (code.len > 0) {
+            const parser = ts.ts_parser_new() orelse return &.{};
+            defer ts.ts_parser_delete(parser);
+            if (!ts.ts_parser_set_language(parser, grammar.language)) return &.{};
+            const code_len: u32 = @intCast(code.len);
+            const tree = ts.ts_parser_parse_string(parser, null, code.ptr, code_len) orelse
+                return &.{};
+            defer ts.ts_tree_delete(tree);
+            const cursor = ts.ts_query_cursor_new() orelse return &.{};
+            defer ts.ts_query_cursor_delete(cursor);
+            ts.ts_query_cursor_exec(cursor, compiled.query.?, ts.ts_tree_root_node(tree));
+
+            var machines = try arena.alloc(?pike.Machine, compiled.programs.len);
+            @memset(machines, null);
+            var match: ts.QueryMatch = undefined;
+            while (captures.items.len < CAPTURES_MAX) {
+                if (!ts.ts_query_cursor_next_match(cursor, &match)) break;
+                if (!try predicates_pass(arena, compiled, &machines, match, code)) continue;
+                for (match.captures[0..match.capture_count]) |capture| {
+                    if (capture.index >= compiled.roles.len) continue;
+                    const role = compiled.roles[capture.index];
+                    if (role == .plain) continue;
+                    const start = ts.ts_node_start_byte(capture.node);
+                    const end = @min(ts.ts_node_end_byte(capture.node), code_len);
+                    if (start >= end) continue;
+                    const pattern: u32 = match.pattern_index;
+                    const order = switch (compiled.precedence) {
+                        .first => compiled.pattern_count - pattern,
+                        .last => pattern,
+                    };
+                    try captures.append(arena, .{
+                        .start = start,
+                        .end = end,
+                        .order = order,
+                        .sequence = @intCast(captures.items.len),
+                        .role = role,
+                    });
+                }
             }
         }
-        return paint(arena, captures.items, @intCast(read.len), budget);
+        return paint(arena, captures.items, long, length, budget);
     }
 
     /// Copies a hit before releasing the lock: a later insertion can evict it.
@@ -618,10 +632,12 @@ const Capture = struct {
 };
 
 /// The spans of the captures: larger nodes paint first and smaller ones over them, so the
-/// most specific capture of each byte wins; equal ranges paint in their pattern order.
+/// most specific capture of each byte wins; equal ranges paint in their pattern order. The
+/// `long` tokens paint last: each is one string or comment, whatever the captures in it say.
 fn paint(
     arena: Allocator,
     captures: []Capture,
+    long: []const LongToken,
     length: u32,
     budget: *Budget,
 ) Allocator.Error![]const Span {
@@ -629,6 +645,11 @@ fn paint(
     const roles = try arena.alloc(Role, length);
     @memset(roles, .plain);
     for (captures) |capture| @memset(roles[capture.start..capture.end], capture.role);
+    for (long) |token| {
+        assert(token.start < token.end);
+        assert(token.end <= length);
+        @memset(roles[token.start..token.end], token.role);
+    }
     var out: std.ArrayList(Span) = .empty;
     var at: u32 = 0;
     while (at < length and out.items.len < budget.spans) {
@@ -641,6 +662,106 @@ fn paint(
     if (at < length and std.mem.findNone(Role, roles[at..], &.{.plain}) != null) budget.cut = true;
     budget.spans -= @intCast(out.items.len);
     return out.items;
+}
+
+/// A Lua long bracket token: a string `[=*[ ... ]=*]` or a comment `--[=*[ ... ]=*]`.
+const LongToken = struct {
+    start: u32,
+    end: u32,
+    role: Role,
+    /// False: no closer of its level follows, and the token runs to the end of the text.
+    closed: bool,
+};
+
+/// The long bracket tokens of Lua source `source`, in order, as the Lua lexer reads them: a
+/// token ends at the first closing bracket of exactly its own level, and a bracket inside a
+/// short string or a line comment opens nothing. Tree-sitter colors a long string that is
+/// still open (a script that streams) as code; these tokens paint over it.
+fn lua_long_tokens(arena: Allocator, source: []const u8) Allocator.Error![]const LongToken {
+    assert(source.len <= std.math.maxInt(u32));
+    var out: std.ArrayList(LongToken) = .empty;
+    var at: usize = 0;
+    // Each pass moves `at` forward by at least one byte.
+    while (at < source.len) {
+        switch (source[at]) {
+            '-' => {
+                const dashes = at + 1 < source.len and source[at + 1] == '-';
+                if (!dashes) {
+                    at += 1;
+                    continue;
+                }
+                const bracket = at + 2;
+                if (bracket < source.len and source[bracket] == '[') {
+                    if (long_level(source, bracket)) |level| {
+                        const end = long_end(source, bracket, level);
+                        try out.append(arena, long_token(source, at, end, .comment));
+                        at = end.at;
+                        continue;
+                    }
+                }
+                at = std.mem.findScalarPos(u8, source, at, '\n') orelse source.len;
+            },
+            '[' => {
+                const level = long_level(source, at) orelse {
+                    at += 1;
+                    continue;
+                };
+                const end = long_end(source, at, level);
+                try out.append(arena, long_token(source, at, end, .string));
+                at = end.at;
+            },
+            '\'', '"' => at = short_string_end(source, at),
+            else => at += 1,
+        }
+    }
+    return out.items;
+}
+
+const LongEnd = struct { at: usize, closed: bool };
+
+fn long_token(source: []const u8, start: usize, end: LongEnd, role: Role) LongToken {
+    assert(start < end.at);
+    assert(end.at <= source.len);
+    return .{ .start = @intCast(start), .end = @intCast(end.at), .role = role, .closed = end.closed };
+}
+
+/// The level of the opening long bracket `[=*[` at `at` (its count of `=`), or null.
+fn long_level(source: []const u8, at: usize) ?usize {
+    assert(source[at] == '[');
+    var next = at + 1;
+    while (next < source.len and source[next] == '=') next += 1;
+    if (next < source.len and source[next] == '[') return next - at - 1;
+    return null;
+}
+
+/// The index after the closing bracket of `level` that ends the long bracket opened at
+/// `open`; the end of `source`, not closed, when none follows.
+fn long_end(source: []const u8, open: usize, level: usize) LongEnd {
+    var at = open + level + 2;
+    while (std.mem.findScalarPos(u8, source, at, ']')) |close| {
+        var next = close + 1;
+        while (next < source.len and source[next] == '=') next += 1;
+        if (next - close - 1 == level and next < source.len and source[next] == ']') {
+            return .{ .at = next + 1, .closed = true };
+        }
+        at = close + 1;
+    }
+    return .{ .at = source.len, .closed = false };
+}
+
+/// The index after the short string that opens at `open`: after its closing quote, or at
+/// the line break or the end that leaves it unfinished. A backslash takes the next byte.
+fn short_string_end(source: []const u8, open: usize) usize {
+    const quote = source[open];
+    assert(quote == '\'' or quote == '"');
+    var at = open + 1;
+    while (at < source.len) {
+        const c = source[at];
+        if (c == quote) return at + 1;
+        if (c == '\n') return at;
+        at += if (c == '\\') 2 else 1;
+    }
+    return source.len;
 }
 
 /// The longest prefix of whole lines within `bytes_max`; all of `source` when it fits.

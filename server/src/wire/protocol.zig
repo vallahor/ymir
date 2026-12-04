@@ -840,10 +840,10 @@ pub const XGrammarsInstalledData = struct {
     failed: []const XGrammarFailure,
 };
 
-/// The state of a durable net run (docs/nets.md, "Run states").
+/// The state of a durable net run (docs/workers.md, "Run states").
 pub const XNetRunState = enum { running, paused, failed, stopped, ended };
 
-/// The kind of an entry in a durable net's log (docs/nets.md, "The net log").
+/// The kind of an entry in a durable net's log (docs/workers.md, "The net log").
 pub const XNetEventKind = enum {
     started,
     fired,
@@ -858,7 +858,7 @@ pub const XNetEventKind = enum {
     messaged,
 };
 
-/// The handler of a net transition (docs/nets.md, "Handlers").
+/// The handler of a net transition (docs/workers.md, "Handlers").
 pub const XNetHandler = enum { bash, check, worker, msg, ask_user, wait, timer, lua };
 
 /// The action of `x-ymir/net/control`.

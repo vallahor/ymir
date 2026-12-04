@@ -1103,3 +1103,88 @@ test "app: shell context at a real host in cells" {
 test "app: shell context at a real host in pixels" {
     try shell_context(.pixels(.{ .width = 1400, .height = 1000 }, 1));
 }
+
+fn git_in(gpa: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []const u8) !void {
+    var argv: [12][]const u8 = undefined;
+    argv[0..7].* = .{ "git", "-C", cwd, "-c", "user.email=t@t", "-c", "user.name=t" };
+    @memcpy(argv[7..][0..args.len], args);
+    const result = try std.process.run(gpa, io, .{
+        .argv = argv[0 .. 7 + args.len],
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(TIMEOUT_MS), .clock = .awake } },
+    });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    if (!result.term.success()) return error.GitFailed;
+}
+
+// The old app's lesson docs/lessons/worker-view/sidebar-git-counts.md: its check is that the
+// sidebar counts equal the Changes view counts for one repository.
+// no reference test: the reference test is an Odin git fixture (src/git/sidebar_counts_test.odin)
+test "worker diff: a real host: the sidebar count of a vcs/diff read equals the Diff view totals" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    const project = fixture.project();
+    var dir = try std.Io.Dir.cwd().openDir(io, project, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\ntwo\nthree\n" });
+    try dir.writeFile(io, .{ .sub_path = "old.txt", .data = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n" });
+    try git_in(gpa, io, project, &.{ "add", "a.txt", "old.txt" });
+    try git_in(gpa, io, project, &.{ "commit", "-q", "-m", "base" });
+    // An edit (+2 -1), a rename with one changed line (+1 -1), an untracked file (+2), and an
+    // untracked file nobody can read: it is left out, and the other counts stay.
+    try dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\nTWO\nthree\nfour\n" });
+    try git_in(gpa, io, project, &.{ "mv", "old.txt", "new.txt" });
+    try dir.writeFile(io, .{ .sub_path = "new.txt", .data = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nL8\n" });
+    try dir.writeFile(io, .{ .sub_path = "u.txt", .data = "u1\nu2\n" });
+    try dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "s1\ns2\ns3\n" });
+    const secret = try dir.openFile(io, "secret.txt", .{});
+    defer secret.close(io);
+    try secret.setPermissions(io, .fromMode(0o000));
+
+    var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.intent = .create;
+    try link.perform(&app, &client, arena, .{ .id = hello.host.?.projects[0].id });
+    const result = try client.call(arena, .@"vcs/diff", .{
+        .session = app.current() orelse return error.NoSession,
+        .against = "HEAD",
+    });
+    var renamed = false;
+    for (result.files) |file| {
+        if (file.status == .renamed) renamed = true;
+        try testing.expect(!std.mem.eql(u8, file.path, "secret.txt"));
+    }
+    try testing.expect(renamed);
+
+    // The Diff view's totals, loaded as `install_diff` loads them.
+    const files = try ymir_client.diff.files_from_result(
+        arena,
+        result,
+        @import("diff_view.zig").FILES_MAX,
+    );
+    try app.take_git_diff(files.files);
+    const totals = app.diff.totals();
+    try testing.expectEqual(5, totals.add);
+    try testing.expectEqual(2, totals.del);
+
+    // The sidebar's count of the same read.
+    const WorkerDiff = @import("WorkerDiff.zig");
+    const candidate: WorkerDiff.Candidate = .{ .id = "w", .started_ms = 1, .class = .active };
+    var picks: [WorkerDiff.READS_MAX]u32 = undefined;
+    _ = app.worker_diff.begin(&.{candidate}, 0, &picks);
+    app.worker_diff.finish(candidate, 0, .{ .counts = try WorkerDiff.count_result(arena, result) });
+    const counts = app.worker_diff.shown("w", false) orelse return error.TestExpectedCounts;
+    try testing.expectEqual(totals.add, @as(u64, @intCast(counts.added)));
+    try testing.expectEqual(totals.del, @as(u64, @intCast(counts.deleted)));
+}

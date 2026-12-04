@@ -27,7 +27,7 @@ local tip = c.tip
 if type(tip) ~= "string" or #tip ~= 40 or not tip:match("^[0-9a-f]+$") then
   return {cmd = "exit 2"}
 end
-local at = "' " .. tip .. " -- docs/nets.md"
+local at = "' " .. tip .. " -- docs/workers.md"
 local grep = "git grep -F -q -e '"
 return {cwd = c.cwd, timeout = 30, cmd =
   grep .. [[msg{to="net_nr_2", place="job", text="by script"}]] .. at .. " && " ..

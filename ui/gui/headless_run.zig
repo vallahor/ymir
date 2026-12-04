@@ -80,6 +80,10 @@ const SENT_MAX = 10_000;
 const POLL_MS = 16;
 /// The pause between the frames of a settle.
 const SETTLE_POLL_MS = 4;
+/// The frames a settle runs before SETTLE_MS can end it: the frame that takes the input, the
+/// frame that draws its result and a redo. A Debug frame over the Settings modal can take
+/// longer than SETTLE_MS, and the drawn frame must still show what the input changed.
+const SETTLE_FRAMES_MIN = 3;
 /// The steps of a drag between its press and its release.
 const DRAG_STEPS = 8;
 /// The longest failure message.
@@ -1287,8 +1291,9 @@ const Runner = struct {
         if (runner.project_patch) |bytes| {
             const limit = ymir_app.diff_view.FILES_MAX;
             const files = try ymir_client.diff.files(arena, bytes, limit);
+            app.diff.truncated = files.truncated;
             app.diff.worker.clear();
-            app.take_diff(files);
+            app.take_diff(files.files);
             app.diff.probe_source = false;
             app.put_diff_keep();
         } else if (runner.has_worker_diffs()) {
@@ -1446,61 +1451,33 @@ const Runner = struct {
         app.toasts.push(.info, msg, now +| toasts.ERROR_MS);
     }
 
+    /// The scripted host's `vcs/diff` reply of each picked worker, counted as `link.zig`
+    /// `poll_worker_diffs` counts a live one; a worker with no reply reads as failed.
     fn poll_scripted_worker_diffs(runner: *Runner, arena: Allocator) !void {
         const app = runner.app;
         const WorkerDiff = @FieldType(App, "worker_diff");
         const roster = app.workers.count;
         if (roster == 0) return;
+        const wall_ms = app.wall_ms;
         var candidates: [WorkerDiff.ENTRIES_MAX]WorkerDiff.Candidate = undefined;
         for (candidates[0..roster], 0..) |*candidate, index| {
             const i: u32 = @intCast(index);
-            candidate.* = .{
-                .id = app.workers.session_id(i),
-                .key = .of(app.workers.states[i], &app.workers.meta[i]),
-            };
+            const id = app.workers.session_id(i);
+            candidate.* = .of(id, app.workers.states[i], &app.workers.meta[i], wall_ms);
         }
         var picks: [WorkerDiff.READS_MAX]u32 = undefined;
-        for (app.worker_diff.begin(candidates[0..roster], &picks)) |index| {
+        for (app.worker_diff.begin(candidates[0..roster], wall_ms, &picks)) |index| {
             const candidate = candidates[index];
-            if (app.workers.meta[index].diff_ready) {
-                app.worker_diff.finish(candidate, null);
-                continue;
-            }
-            const counts: ?WorkerDiff.Counts = blk: {
-                if (app.worker_loaded()) |loaded| {
-                    if (std.mem.eql(u8, loaded, candidate.id) and app.worker_load.state == .ready) {
-                        break :blk WorkerDiff.recorded_counts(
-                            arena,
-                            &app.worker_timeline,
-                            app.project_root(),
-                        ) catch null;
-                    }
+            const read: WorkerDiff.Read = read: {
+                const parsed = runner.host_state orelse break :read .failed;
+                for (parsed.value.worker_diffs) |entry| {
+                    if (!std.mem.eql(u8, entry.worker, candidate.id)) continue;
+                    if (entry.result.removed) break :read .gone;
+                    break :read .{ .counts = try WorkerDiff.count_result(arena, entry.result) };
                 }
-                const ws = runner.find_worker_session(candidate.id) orelse break :blk null;
-                if (ws.missing) break :blk null;
-                var timeline: ymir_client.timeline.Timeline = .init(runner.gpa);
-                defer timeline.deinit();
-                const snapshot: wire.Snapshot = .{
-                    .snapshot_seq = 0,
-                    .session = .{ .id = candidate.id, .status = .idle, .last_seq = 0 },
-                };
-                timeline.load(arena, snapshot) catch break :blk null;
-                for (ws.lines) |line| {
-                    if (line.len == 0) continue;
-                    const message = (runner.decode_line(line) catch continue) orelse continue;
-                    const event = switch (message) {
-                        .event => |ev| ev,
-                        .request, .unknown => continue,
-                    };
-                    _ = timeline.apply(arena, event) catch continue;
-                }
-                break :blk WorkerDiff.recorded_counts(
-                    arena,
-                    &timeline,
-                    app.project_root(),
-                ) catch null;
+                break :read .failed;
             };
-            app.worker_diff.finish(candidate, counts);
+            app.worker_diff.finish(candidate, wall_ms, read);
         }
     }
 
@@ -1859,9 +1836,10 @@ const Runner = struct {
     fn settle(runner: *Runner) !void {
         const start = runner.now_ms();
         const frames_max = headless.SETTLE_MS / SETTLE_POLL_MS + 1;
-        for (0..frames_max) |_| {
+        for (0..frames_max) |frame| {
             if (!try runner.step()) return;
-            if (runner.now_ms() - start >= headless.SETTLE_MS) return;
+            if (frame + 1 >= SETTLE_FRAMES_MIN and
+                runner.now_ms() - start >= headless.SETTLE_MS) return;
             try runner.sleep(SETTLE_POLL_MS);
         }
     }
@@ -2043,6 +2021,7 @@ const Runner = struct {
             .write_setting => |chosen| return runner.log_setting(chosen),
             .none,
             .worker_read,
+            .worker_poll,
             .more_sessions,
             .create,
             .start_chat,
@@ -2235,7 +2214,7 @@ const Runner = struct {
         // A chat path chip is a file chip when the Files host has the file.
         if (runner.files_host) |host| try link.paths_exist(app, host.client, arena, host.session);
         switch (intent) {
-            .none, .grammars_status, .grammars_install, .grammars_never => {},
+            .none, .grammars_status, .grammars_install, .grammars_never, .worker_poll => {},
             .worker_read => try runner.load_scripted_worker(arena),
             .set_worker_model => |pick| try runner.perform_scripted_set_worker_model(arena, pick),
             // The scripted host does not serve `session/close`.

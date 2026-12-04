@@ -220,6 +220,45 @@ const Budget = struct {
     }
 };
 
+/// Overflows a budget of 16 inside a view that builds, after a label that fits.
+const Overflow = struct {
+    pub fn run(_: *Overflow, ctx: *Context) context.Error!void {
+        _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        _ = try element.label(ctx, @src(), "first", .{});
+        _ = try component.row_begin(ctx, @src(), .{
+            .width = .{ .fixed = 40 },
+            .height = .{ .fixed = 1 },
+        });
+        if (try view.begin(ctx, @src(), 0)) {
+            defer view.end(ctx);
+            for (0..32) |i| {
+                _ = try element.label(ctx, @src(), "a", .{ .key = .{ .number = i } });
+            }
+        }
+        component.row_end(ctx);
+        component.column_end(ctx);
+    }
+};
+
+// no reference test: the reference app exits on a full element budget.
+test "ymui view: a frame out of elements draws what fits and returns the frame" {
+    var p = try Probe.init(.{ .elements_max = 16, .draw_on_overflow = true });
+    defer p.deinit();
+    var scene: Overflow = .{};
+    for (0..3) |_| {
+        const frame = try renderer.run_frame(p.ctx, &p.screen, &scene);
+        var first: u32 = 0;
+        for (frame.commands) |item| {
+            if (item.kind != .text) continue;
+            if (std.mem.eql(u8, frame.bytes(item.kind.text.text), "first")) first += 1;
+        }
+        try std.testing.expectEqual(1, first);
+        const source = p.ctx.overflow_source orelse return error.NoOverflowSource;
+        try std.testing.expectEqualStrings("view_test.zig", std.fs.path.basename(source.file));
+        try std.testing.expect(p.ctx.overflow_logged);
+    }
+}
+
 fn expect_budget(options: context.Options, expected: context.Error) !void {
     var p = try Probe.init(options);
     defer p.deinit();

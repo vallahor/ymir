@@ -111,6 +111,8 @@ pub const Intent = union(enum) {
     more_sessions,
     /// Read the selected worker's identity without switching the root subscription.
     worker_read,
+    /// Ask for the events of the worker on screen after its last one (`WorkerLoad.polled`).
+    worker_poll,
     /// Make a session in the project, then open it.
     create,
     /// Start chat on the start view: make a session with the model and thinking level picked
@@ -258,7 +260,17 @@ pub const SessionEntry = struct {
 pub const WorkerLoad = struct {
     id: ?worker_tabs.RunId = null,
     state: worker_tabs.Load = .loading,
+    /// Read from its run folder: no runner on the host sends its events, so the tab asks for
+    /// the events after its last one (`follow_worker_run`).
+    polled: bool = false,
+    /// When the next ask is due, in frame ms; 0: not set yet.
+    poll_ms: u64 = 0,
+    /// The ask after the worker's end went out: its last events are in.
+    end_read: bool = false,
 };
+
+/// How often a worker tab asks for the new events of a run read from its run folder.
+pub const WORKER_POLL_MS: u64 = 1000;
 
 pub const RowStatus = enum(u8) { idle, running, waiting, failed };
 pub const CloseOutcome = enum(u8) { closed, switched, kept_empty, blocked, not_open };
@@ -832,6 +844,12 @@ pub const App = struct {
         return app.side.background.range(app.session_id(owner));
     }
 
+    /// The workers of `owner` with no row each: past the slots, or waiting on a person.
+    pub fn worker_counts(app: *const App, owner: u32) worker_tabs.Counts {
+        if (app.is_current(owner)) return app.workers.counts;
+        return app.side.background.counts_of(app.session_id(owner));
+    }
+
     fn worker_id(app: *const App, current_owner: bool, index: u32) []const u8 {
         if (current_owner) return app.workers.session_id(index);
         return app.side.background.ids[index].get();
@@ -902,7 +920,8 @@ pub const App = struct {
     pub fn update_worker(app: *App, row: wire.WorkerUpdatedData) worker_tabs.Error!void {
         try app.workers.update(row);
         app.side.forest_cache.invalidate();
-        const worker = app.workers.find(row.session).?;
+        // A worker past the slots only changes the counts.
+        const worker = app.workers.find(row.session) orelse return;
         const dismissed = &app.views.items[0].dismissed;
         dismissed.update(&app.workers, worker);
     }
@@ -2488,6 +2507,7 @@ pub const App = struct {
             .open,
             .create,
             .worker_read,
+            .worker_poll,
             .list_paths,
             .read_path,
             .read_plan,
@@ -2936,6 +2956,7 @@ pub const App = struct {
         app.take_launcher_request(ctx);
         app.files.dismiss_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
+        app.follow_worker_run(ctx);
         const worker_view = app.active_worker_tab() != null;
         {
             var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
@@ -3221,7 +3242,7 @@ pub const App = struct {
         else if (app.skills_shown() and
             app.status.more.card == .none and !app.status.more.requested)
             .skills
-        else if (app.composer.field_menu.open)
+        else if (app.composer.field_menu.edit.open)
             .none
         else if (app.menu_shown())
             .menu
@@ -3680,6 +3701,7 @@ pub const App = struct {
                     .images = &app.images,
                     .images_folded = app.client_settings.images_folded,
                     .worker_view = true,
+                    .live = worker_live(app.workers.states[app.workers.index_at(tab)]),
                 },
             );
         }
@@ -3702,6 +3724,33 @@ pub const App = struct {
         if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
         if (app.workers.active != active) return;
         try app.draw_worker_plan_popup(ctx, tab);
+    }
+
+    /// A worker run read from its run folder has no runner on the host, so no event of it comes
+    /// on its own: while the tab shows it and it runs, the frame asks for the events after the
+    /// last one every `WORKER_POLL_MS`, and once more after its end for its last events.
+    fn follow_worker_run(app: *App, ctx: *Context) void {
+        const tab = app.active_worker_tab() orelse return;
+        if (!app.worker_shown(tab)) return;
+        const load = &app.worker_load;
+        if (load.state != .ready or !load.polled or load.end_read) return;
+        if (load.poll_ms == 0) load.poll_ms = ctx.now_ms +| WORKER_POLL_MS;
+        if (ctx.now_ms < load.poll_ms) return ctx.wake_at(load.poll_ms, @src());
+        // Another request goes first; the ask comes on a later frame.
+        if (app.intent != .none) return ctx.wake_at(ctx.now_ms +| 100, @src());
+        app.intent = .worker_poll;
+        load.poll_ms = ctx.now_ms +| WORKER_POLL_MS;
+        load.end_read = !worker_live(app.workers.states[app.workers.index_at(tab)]);
+        if (!load.end_read) ctx.wake_at(load.poll_ms, @src());
+    }
+
+    /// The worker has not ended: its run goes on. A failed row ends it as far as the tab
+    /// knows (`State.known_end` cannot say whether the scheduler recorded its end).
+    fn worker_live(state: worker_tabs.State) bool {
+        return switch (state) {
+            .queued, .running, .sleeping => true,
+            .done, .failed, .cancelled, .died => false,
+        };
     }
 
     fn draw_worker_plan_popup(app: *App, ctx: *Context, tab: u32) Error!void {
@@ -5253,7 +5302,7 @@ pub const App = struct {
             .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
                 app.focus == .composer and !app.layout_dialog.open and
-                !app.diff.body.comment_open and !app.status.more.focused(ctx) and
+                !app.settings_window.shown and !app.diff.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette) or
                     (popup == .card and !app.card.armed and !app.card.ask.active() and
@@ -6231,7 +6280,7 @@ pub const App = struct {
     fn draw_terminal_body(app: *App, ctx: *Context) Error!void {
         try frame_layout.body_begin(ctx, @src());
         defer ymui.column_end(ctx);
-        try app.terminals.draw(ctx, app.focus == .diff_view and !app.modal_shown);
+        try app.terminals.draw(ctx, app.gpa, app.focus == .diff_view and !app.modal_shown);
     }
 
     fn draw_plan(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {

@@ -2,7 +2,7 @@
 const TerminalTabs = @This();
 const std = @import("std");
 const ymui = @import("ymui");
-const ctx_menu = @import("ctx_menu.zig");
+const field_menu = @import("field_menu.zig");
 const Error = ymui.context.Error || Allocator.Error;
 const Allocator = std.mem.Allocator;
 
@@ -32,7 +32,7 @@ pub const Tab = struct {
     view: ymui.Id = .none,
     anchor: u32 = 0,
     caret: u32 = 0,
-    menu: ctx_menu.CtxMenu = .{},
+    menu: ymui.components.EditMenu = .{},
 
     pub fn clear_selection(tab: *Tab) void {
         tab.anchor = 0;
@@ -40,14 +40,49 @@ pub const Tab = struct {
         tab.menu.close();
     }
 
-    fn copy(tab: *const Tab, ctx: *ymui.Context, act: ctx_menu.Action) Error!void {
-        const screen = tab.screen orelse return;
-        const bytes = screen[@min(tab.anchor, tab.caret)..@max(tab.anchor, tab.caret)];
-        // Terminal text has no hidden Markdown marks. Both actions preserve the selected bytes.
-        switch (act) {
-            .copy_selection, .copy_selection_markdown => if (bytes.len > 0) try ctx.copy(bytes),
-            else => {},
+    fn text(tab: *const Tab) []const u8 {
+        return tab.screen orelse "";
+    }
+
+    fn selection(tab: *const Tab) []const u8 {
+        return tab.text()[@min(tab.anchor, tab.caret)..@max(tab.anchor, tab.caret)];
+    }
+
+    fn copy(tab: *const Tab, ctx: *ymui.Context) Error!void {
+        const bytes = tab.selection();
+        if (bytes.len > 0) try ctx.copy(bytes);
+    }
+
+    fn accepts_input(tab: *const Tab) bool {
+        return tab.state == .opening or tab.state == .running;
+    }
+
+    /// `bytes` for the pty, as typed; past `INPUT_BYTES_MAX` the input is lost.
+    fn send(tab: *Tab, gpa: Allocator, bytes: []const u8) Allocator.Error!void {
+        if (!tab.accepts_input()) return;
+        if (bytes.len > INPUT_BYTES_MAX - tab.input.items.len) {
+            tab.input_lost = true;
+            return;
         }
+        try tab.input.appendSlice(gpa, bytes);
+    }
+
+    /// Runs a row of the edit menu. The output is read-only: Cut is never enabled.
+    fn edit(tab: *Tab, ctx: *ymui.Context, gpa: Allocator, row: field_menu.Row) Error!void {
+        switch (row) {
+            .copy => try tab.copy(ctx),
+            .paste => {
+                var scratch: [INPUT_BYTES_MAX]u8 = undefined;
+                // The same bytes as a paste event of the window.
+                try tab.send(gpa, ctx.clipboard.read(&scratch) orelse return);
+            },
+            .select_all => {
+                tab.anchor = 0;
+                tab.caret = @intCast(tab.text().len);
+            },
+            .cut, .attach, .mention, .dictate, .clear => unreachable,
+        }
+        ctx.focus = tab.view;
     }
 
     fn deinit(tab: *Tab, gpa: Allocator) void {
@@ -127,9 +162,7 @@ pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void
     const tab = tabs.active() orelse return;
     const target = ctx.target_of(tab.view) orelse return;
     if (tab.menu.open) {
-        var items: [ctx_menu.ROWS_MAX]ctx_menu.MenuItem = undefined;
-        if (tab.menu.take_input(ctx, tab.menu.selection_rows(.{}, &items), false)) |act|
-            try tab.copy(ctx, act);
+        _ = tab.menu.take_input(ctx);
         return;
     }
     for (ctx.frame_events()) |*event| {
@@ -139,12 +172,16 @@ pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void
                 if (mouse.action == .press) {
                     if (ctx.match_point(mouse.position, target) != .yes) continue;
                 } else if (ctx.capture != tab.view or mouse.button != .left) continue;
-                const hit = hit_at(ctx, tab, target.box, mouse.position) orelse continue;
                 if (mouse.button == .right and mouse.action == .press) {
-                    if (tab.anchor == tab.caret or hit.byte < @min(tab.anchor, tab.caret) or
-                        hit.byte > @max(tab.anchor, tab.caret)) continue;
-                    tab.menu.open_selection(false, mouse.position);
-                } else if (mouse.button == .left) {
+                    tab.menu.open_at(mouse.position);
+                    ctx.handle(event, @src());
+                    ctx.refresh(@src());
+                    // The rest of the frame belongs to the open menu.
+                    _ = tab.menu.take_input(ctx);
+                    return;
+                }
+                const hit = hit_at(ctx, tab, target.box, mouse.position) orelse continue;
+                if (mouse.button == .left) {
                     if (mouse.action == .press) {
                         tab.anchor = hit.byte;
                         tab.caret = hit.byte;
@@ -172,7 +209,7 @@ pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void
             },
             .focus_lost => ctx.capture_release(tab.view),
             .key => |key| if (key.mods.super and key.code == .codepoint and key.codepoint == 'c') {
-                try tab.copy(ctx, .copy_selection);
+                try tab.copy(ctx);
                 ctx.handle(event, @src());
                 continue;
             },
@@ -186,12 +223,7 @@ pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void
             else => continue,
         };
         ctx.handle(event, @src());
-        if (tab.state != .opening and tab.state != .running) continue;
-        if (bytes.len > INPUT_BYTES_MAX - tab.input.items.len) {
-            tab.input_lost = true;
-            continue;
-        }
-        try tab.input.appendSlice(gpa, bytes);
+        try tab.send(gpa, bytes);
     }
 }
 
@@ -199,7 +231,7 @@ pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void
 /// the input is lost, as a typed key would be.
 pub fn type_line(tabs: *TerminalTabs, gpa: Allocator, text: []const u8) Allocator.Error!void {
     const tab = tabs.active() orelse return;
-    if (tab.state != .opening and tab.state != .running) return;
+    if (!tab.accepts_input()) return;
     if (text.len + 1 > INPUT_BYTES_MAX - tab.input.items.len) {
         tab.input_lost = true;
         return;
@@ -209,6 +241,21 @@ pub fn type_line(tabs: *TerminalTabs, gpa: Allocator, text: []const u8) Allocato
 }
 
 fn key_bytes(ctx: *ymui.Context, key: ymui.event.Key, control: *[1]u8) ?[]const u8 {
+    // The kill keys of the shell's line editor, from the default emacs bindings of GNU Readline
+    // ("Commands For Killing Text", bash(1) READLINE section; zsh's emacs keymap matches):
+    // ESC DEL is M-DEL backward-kill-word, ESC d is M-d kill-word, C-u is unix-line-discard
+    // (to the line start) and C-k is kill-line (to the line end).
+    switch (key.code) {
+        .backspace => {
+            if (key.mods.super) return "\x15";
+            if (key.mods.ctrl) return "\x1b\x7f";
+        },
+        .delete => {
+            if (key.mods.super) return "\x0b";
+            if (key.mods.ctrl) return "\x1bd";
+        },
+        else => {},
+    }
     if (key.mods.super) return null;
     if (key.mods.ctrl and key.code == .codepoint) {
         const point = key.codepoint;
@@ -271,7 +318,7 @@ fn hit_at(ctx: *ymui.Context, tab: *Tab, box: ymui.metrics.Rect, point: ymui.met
     return null;
 }
 
-pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, focused: bool) Error!void {
+pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator, focused: bool) Error!void {
     const tab = tabs.active() orelse return;
     const view = try ymui.column_begin(ctx, @src(), .{
         .tag = "terminal_output",
@@ -306,9 +353,13 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, focused: bool) Error!void {
     }
     try draw_rows(ctx, tab, pitch);
     if (tab.menu.open) {
-        var items: [ctx_menu.ROWS_MAX]ctx_menu.MenuItem = undefined;
-        if (try tab.menu.draw(ctx, tab.menu.selection_rows(.{}, &items))) |act|
-            try tab.copy(ctx, act);
+        const enabled: std.enums.EnumSet(field_menu.Row) = .init(.{
+            .copy = tab.selection().len > 0,
+            .paste = tab.accepts_input() and ctx.clipboard.available(),
+            .select_all = tab.text().len > 0,
+        });
+        if (try field_menu.draw_menu(&tab.menu, ctx, "terminal_menu", false, enabled)) |row|
+            try tab.edit(ctx, gpa, row);
     }
     var status: [48]u8 = undefined;
     const message = switch (tab.state) {
@@ -339,6 +390,10 @@ fn draw_rows(ctx: *ymui.Context, tab: *const Tab, pitch: f32) ymui.context.Error
         defer ymui.row_end(ctx);
         if (line.len != 0) try marks.label(ctx, @src(), line, .{ .role = .mono, .wrap = .none });
     }
+}
+
+test {
+    _ = @import("terminal_tabs_test.zig");
 }
 
 fn grid_count(extent: f32, cell: f32, min: u16, max: u16) u16 {

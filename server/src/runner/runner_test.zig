@@ -4964,6 +4964,41 @@ test "public provider usage: Claude Code and the Claude subscription read the Cl
     try expect_public_usage(probe);
 }
 
+// no reference test: Antigravity quota comes from `agy usage --output-format json` (agy 1.5.22);
+// decision antigravity-terms-acp-only: ymir asks the official CLI and sends no HTTP itself.
+test "public provider usage: an Antigravity session reads the quota from the agy CLI" {
+    var http: FakeUsageHttp = .{};
+    const fixture = try UsageFixture.init(http.transport(), "antigravity/gemini-4-neon");
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.memory.allocator();
+    const home = try std.fs.path.join(arena, &.{ fixture.session.root, "agy-home" });
+    const bin = try std.fs.path.join(arena, &.{ home, ".local", "bin" });
+    try std.Io.Dir.cwd().createDirPath(io, bin);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ bin, "agy" }),
+        .data = @embedFile("../backend/testdata/antigravity/usage.fixture"),
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    try fixture.keys.env.put("HOME", home);
+    try fixture.keys.env.put("PATH", "/usr/bin:/bin");
+    var runner = try fixture.open();
+    defer runner.close();
+    const reply = try fixture.pull(&runner);
+    try testing.expectEqual(1, count(reply, "\"state\":\"fresh\""));
+    try testing.expectEqual(1, count(reply, "\"provider\":\"antigravity\""));
+    try testing.expectEqual(1, count(reply, "\"label\":\"Gemini Models weekly\""));
+    try testing.expectEqual(1, count(reply, "\"resets_at_ms\":1796709829000"));
+    try testing.expectEqual(1, count(reply, "\"label\":\"Gemini Models 5h\""));
+    try testing.expectEqual(1, count(reply, "\"resets_at_ms\":1796407578000"));
+    // A reset time of 1970-01-01 means the group is not used yet: full, with no reset.
+    try testing.expectEqual(1, count(reply, "{\"kind\":\"quota\"," ++
+        "\"label\":\"Claude and GPT models weekly\",\"used_fraction\":0,\"period_ms\":604800000}"));
+    try testing.expectEqual(1, count(reply, "{\"kind\":\"quota\"," ++
+        "\"label\":\"Claude and GPT models 5h\",\"used_fraction\":0,\"period_ms\":18000000}"));
+    try testing.expectEqual(0, http.sends);
+}
+
 // reference: src/agent/usage_read.odin:19 (a Claude plan: Claude Code's login) and :38 (a
 // claude-code model reads it); src/gui/app_usage.odin:97-99 (the session's source). Before the
 // first turn a Claude Code session has no model yet; it still runs on Claude Code's login.

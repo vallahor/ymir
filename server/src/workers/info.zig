@@ -12,7 +12,24 @@ const planner = @import("planner.zig");
 
 const Run = run_module.Run;
 
-pub const ReadError = store.OpenError || db_module.Error || error{OutOfMemory};
+pub const ReadError = store.OpenError || db_module.Error || error{ OutOfMemory, TooManyRuns };
+
+/// The most live runs one session list reads; one more fails with TooManyRuns. No scheduler
+/// keeps this many runs alive, so the list never cuts a live run.
+pub const LIVE_RUNS_MAX: u32 = db_module.RUNS_ALL_MAX;
+
+/// The live runs of session ?1 (`schema.RUN_LIVE_WHERE`) in creation order, at most ?2 rows.
+/// The index `run_live` serves it with no sort where the host made it. `run_put` writes the
+/// session id in `supervisor`; a second value there makes SQLite pick `run_supervisor` and sort.
+pub const LIVE_SQL = "SELECT id, state, data FROM run WHERE supervisor = ?1" ++
+    " AND " ++ store.schema.RUN_LIVE_WHERE ++ " AND json_valid(data) ORDER BY created, id LIMIT ?2";
+
+comptime {
+    // The live condition names the prefix of a cleanup that waits for a person.
+    const needs_you = run_module.CleanupWhy.NEEDS_YOU;
+    const term = std.fmt.comptimePrint("1, {d}) = '{s}'", .{ needs_you.len, needs_you });
+    std.debug.assert(std.mem.find(u8, store.schema.RUN_LIVE_WHERE, term) != null);
+}
 
 pub fn usage_of(usage: run_module.Usage) protocol.Usage {
     return .{
@@ -125,7 +142,7 @@ pub const NetOp = struct {
 };
 
 /// The newest fired operations of the project's nets, from the net log in project.db
-/// (docs/nets.md, "The net log"). A net starts a worker with the operation id `RUN.N` as its
+/// (docs/workers.md, "The net log"). A net starts a worker with the operation id `RUN.N` as its
 /// request id, so the worker's run id is `request_run_id(owner, "RUN.N")`. A project.db with no
 /// net log gives none.
 pub fn load_net_ops(arena: std.mem.Allocator, db: store.Db) ReadError![]const NetOp {
@@ -220,9 +237,10 @@ pub fn depth_in_slice(runs: []const Run, run: *const Run) i64 {
     return depth;
 }
 
-/// Reads the workers belonging to `session_id` (or all runs in the project when `session_id` is
-/// null) from `project_db_path`, enriching each entry with tree depth and optional plan summary.
-/// Over `ROWS_MAX` runs, the newest are kept; the result is in start order.
+/// Reads the live workers of `session_id` (`LIVE_SQL`, every one of them), or the newest
+/// `ROWS_MAX` runs of the project, ended ones too, when `session_id` is null, from
+/// `project_db_path`, enriching each entry with tree depth and optional plan summary. The result
+/// is in start order. A live run whose parent ended has the depth of its nearest live parent.
 pub fn read_workers_db(
     arena: std.mem.Allocator,
     project_db_path: [:0]const u8,
@@ -244,11 +262,7 @@ pub fn read_workers_db(
     defer if (planner_db) |*p| p.close();
 
     var statement = if (session_id != null)
-        try db.prepare(
-            \\SELECT id, state, data FROM (SELECT id, state, data, created FROM run
-            \\ WHERE supervisor IN (?1, 'sup:' || ?1) AND json_valid(data)
-            \\ ORDER BY created DESC, id DESC LIMIT ?2) ORDER BY created, id
-        )
+        try db.prepare(LIVE_SQL)
     else
         try db.prepare(
             \\SELECT id, state, data FROM (SELECT id, state, data, created FROM run
@@ -258,7 +272,7 @@ pub fn read_workers_db(
     defer statement.finalize();
     if (session_id) |sid| {
         try statement.bind_text(1, sid);
-        try statement.bind_int(2, db_module.ROWS_MAX);
+        try statement.bind_int(2, LIVE_RUNS_MAX + 1);
     } else {
         try statement.bind_int(1, db_module.ROWS_MAX);
     }
@@ -273,6 +287,7 @@ pub fn read_workers_db(
         run.state = state;
         try decoded.append(arena, run);
     }
+    if (decoded.items.len > LIVE_RUNS_MAX) return error.TooManyRuns;
 
     const net_ops = try load_net_ops(arena, db);
     const out = try arena.alloc(protocol.WorkerInfo, decoded.items.len);
@@ -359,6 +374,110 @@ test "workers info: from_run maps role, phase, reason, needs_you, paused, held, 
     try testing.expectEqualStrings("S8", info.plan_summary.?.title);
     try testing.expectEqual(@as(i64, 61_200), info.context_tokens);
     try testing.expectEqual(@as(i64, 100), info.usage.?.input);
+}
+
+/// Writes `run` of session `session` to a test project.db, created `index` seconds after a
+/// fixed time.
+fn put_test_run(db: store.Db, session: []const u8, run: Run, index: usize) !void {
+    var row = run;
+    row.created_ms = 1_700_000_000_000 + @as(i64, @intCast(index)) * 1000;
+    try db_module.run_put(db, testing.allocator, &row, session, null);
+}
+
+fn test_db_path(buffer: []u8, tmp: *const testing.TmpDir) ![:0]const u8 {
+    return std.mem.printSentinel(buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+}
+
+// no reference test: the live-only list is new (user request 2026-12-04).
+test "workers info: the session list has the 3 live runs among 1000 ended ones" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try test_db_path(&buffer, &tmp);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, path, .read_write, &refusal);
+    defer db.close();
+
+    // The live runs are the oldest: a cut that keeps the newest rows drops them first.
+    const live = [_]Run{
+        .{ .id = "yw_live_queued", .parent = "sup:s_live", .state = .queued },
+        .{ .id = "yw_live_running", .parent = "sup:s_live", .state = .running },
+        .{ .id = "yw_live_sleeping", .parent = "yw_live_running", .state = .sleeping },
+    };
+    try db.exec("BEGIN");
+    for (live, 0..) |run, index| try put_test_run(db, "s_live", run, index);
+    for (0..1000) |index| {
+        var id_buffer: [32]u8 = undefined;
+        const id = try std.mem.print(&id_buffer, "yw_ended_{d:0>4}", .{index});
+        const state: run_module.State = switch (index % 3) {
+            0 => .done,
+            1 => .failed,
+            else => .cancelled,
+        };
+        const run: Run = .{ .id = id, .parent = "sup:s_live", .state = state, .cleanup = .done };
+        try put_test_run(db, "s_live", run, live.len + index);
+    }
+    try db.exec("COMMIT");
+
+    const workers = try read_workers_db(arena, path, null, "s_live");
+    try testing.expectEqual(3, workers.len);
+    for (live, workers) |run, worker| try testing.expectEqualStrings(run.id, worker.session);
+    try testing.expectEqual(1, workers[2].depth);
+}
+
+// no reference test: the live-only list is new (user request 2026-12-04).
+test "workers info: the session list keeps a retry and a cleanup that needs you, not the rest" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try test_db_path(&buffer, &tmp);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, path, .read_write, &refusal);
+    defer db.close();
+
+    const CleanupWhy = run_module.CleanupWhy;
+    const rows = [_]struct { session: []const u8, run: Run }{
+        .{ .session = "s_live", .run = .{ .id = "yw_retry", .state = .failed, .retry_at = 5 } },
+        .{ .session = "s_live", .run = .{
+            .id = "yw_needs_you",
+            .state = .done,
+            .cleanup = .waiting,
+            .cleanup_why = CleanupWhy.NEEDS_YOU ++ "the worktree holds files",
+        } },
+        .{ .session = "s_live", .run = .{
+            .id = "yw_physical",
+            .state = .done,
+            .cleanup = .waiting,
+            .cleanup_why = CleanupWhy.PHYSICAL,
+        } },
+        .{ .session = "s_live", .run = .{
+            .id = "yw_approved",
+            .state = .done,
+            .cleanup = .approved,
+            .cleanup_why = CleanupWhy.APPROVED,
+        } },
+        .{ .session = "s_live", .run = .{
+            .id = "yw_kept",
+            .state = .done,
+            .cleanup = .done,
+            .cleanup_why = CleanupWhy.NEEDS_YOU ++ "the worktree holds files",
+        } },
+        .{ .session = "s_live", .run = .{ .id = "yw_failed", .state = .failed } },
+        .{ .session = "s_other", .run = .{ .id = "yw_other", .state = .running } },
+    };
+    for (rows, 0..) |row, index| try put_test_run(db, row.session, row.run, index);
+
+    const workers = try read_workers_db(arena, path, null, "s_live");
+    try testing.expectEqual(2, workers.len);
+    try testing.expectEqualStrings("yw_retry", workers[0].session);
+    try testing.expectEqualStrings("yw_needs_you", workers[1].session);
+    try testing.expect(workers[1].needs_you);
 }
 
 // no reference test: git grep -n 'net_event' a0301b53d -- src (the net of a worker is new)
