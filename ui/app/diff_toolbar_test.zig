@@ -223,7 +223,7 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\frame pixel 540x120
         \\rectangle 0,0 540x32 color=tab_bar radius=none tag=panel_tabs
         \\rectangle 0,2 83x30 color=tab_active radius=round tag=panel_tab
-        \\text 10,10.5 12x12 role=ui color=strong "±" icon=file_diff
+        \\text 10,10.5 12x12 role=ui color=text "±" icon=file_diff
         \\text 29,9.5 28x14 role=small color=text "Diff"
         \\text 65,10.5 12x12 role=ui color=muted "×" icon=close
         \\text 494,7 14x14 role=ui color=muted "+" icon=plus

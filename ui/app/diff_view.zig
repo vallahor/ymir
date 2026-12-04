@@ -31,6 +31,7 @@ const Cx = elements.Cx(DiffView);
 const DiffStat = ymui.components.DiffStat;
 const Gap = ymui.components.Gap;
 const IconButton = ymui.components.IconButton;
+const Tab = ymui.components.Tab;
 const ListRow = ymui.components.ListRow;
 const Picker = ymui.components.Picker;
 const assert = std.debug.assert;
@@ -394,13 +395,13 @@ pub const Sizes = struct {
 
     const PIXELS: Sizes = .{
         .strip = 32,
-        .tab_height = 30,
-        .tab_pad = 10,
-        .tab_gap = 7,
-        .tab_close = 14,
+        .tab_height = Tab.Sizes.PIXELS.height,
+        .tab_pad = Tab.Sizes.PIXELS.pad,
+        .tab_gap = Tab.Sizes.PIXELS.gap,
+        .tab_close = Tab.Sizes.PIXELS.close,
         .strip_button = 24,
-        .hover_top = 2,
-        .hover_height = 25,
+        .hover_top = Tab.Sizes.PIXELS.hover_top,
+        .hover_height = Tab.Sizes.PIXELS.hover_height,
         .launcher_width = 236,
         .toolbar = 34,
         .label_button = 26,
@@ -416,13 +417,13 @@ pub const Sizes = struct {
 
     const CELLS: Sizes = .{
         .strip = 1,
-        .tab_height = 1,
-        .tab_pad = 1,
-        .tab_gap = 1,
-        .tab_close = 1,
+        .tab_height = Tab.Sizes.CELLS.height,
+        .tab_pad = Tab.Sizes.CELLS.pad,
+        .tab_gap = Tab.Sizes.CELLS.gap,
+        .tab_close = Tab.Sizes.CELLS.close,
         .strip_button = 2,
-        .hover_top = 0,
-        .hover_height = 1,
+        .hover_top = Tab.Sizes.CELLS.hover_top,
+        .hover_height = Tab.Sizes.CELLS.hover_height,
         .launcher_width = 28,
         .toolbar = 1,
         .label_button = 1,
@@ -946,41 +947,8 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     return if (action == .none) files_action else action;
 }
 
-/// The theme draws the notebook outline: its `tab_outline` color has alpha.
-fn tab_outline(ctx: *const Context) bool {
-    return ctx.metrics.unit == .pixel and ctx.options.theme.rgba(.tab_outline).a != 0;
-}
-
-/// Opens the active tab at the bottom. Clay paints a border after the children, so the strip
-/// line lies over the tab; a floating box paints after it. Its fill covers the line between
-/// the two sides, and its own side borders keep the corners where the sides meet the line.
-fn tab_opening(ctx: *Context) Error!void {
-    const id = try ctx.make_id(@src(), .none);
-    var declaration = ymui.element.box_declaration(ctx, .{
-        .width = .grow,
-        .height = .{ .fixed = 1 / ctx.metrics.density },
-        .fill = .tab_active,
-        .border = .hairline,
-        .border_color = .tab_outline,
-        .border_sides = .{ .top = false, .bottom = false },
-        .overlay_border = true,
-    });
-    declaration.floating = .{
-        .attach_to = .parent,
-        .attach_points = .{ .element = .left_bottom, .parent = .left_bottom },
-        .pointer_capture_mode = .passthrough,
-        .z_index = ctx.layer.z(),
-    };
-    try ctx.open(id, declaration, .{
-        .color = .tab_active,
-        .border = .hairline,
-        .border_color = .tab_outline,
-    });
-    ctx.close();
-}
-
 pub fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
-    const outline = tab_outline(ctx);
+    const outline = Tab.outline(ctx);
     var tree = elements.open(ctx);
     defer tree.close();
     var strip = try tree.begin(ctx, div().at(@src()).tag(tag).w(.grow)
@@ -996,132 +964,6 @@ pub fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
 pub fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
     ymui.row_end(ctx);
-}
-
-const PanelTab = enum { panel_tab, open_file_tab };
-
-fn tab_begin(
-    ctx: *Context,
-    sizes: Sizes,
-    tab: PanelTab,
-    on: bool,
-    insets: ymui.element.Insets,
-) Error!ymui.Id {
-    const outline = tab_outline(ctx);
-    const id = try ymui.row_begin(ctx, @src(), .{
-        .tag = @tagName(tab),
-        .height = .{ .fixed = sizes.tab_height },
-        .insets = insets,
-        .square_bottom = ctx.metrics.unit == .pixel,
-        .join = if (ctx.metrics.unit == .pixel and !outline) .flush_left else .none,
-        .fill = if (!on) .none else if (ctx.metrics.unit == .pixel) .tab_active else .raised,
-        .radius = if (outline) .none else .round,
-        .border = if (outline) .hairline else .none,
-        .border_color = .tab_outline,
-        .border_sides = .{ .bottom = false },
-        .overlay_border = true,
-        .align_y = .center,
-    });
-    if (outline) try tab_opening(ctx);
-    const inset = switch (tab) {
-        .panel_tab => sizes.tab_pad,
-        .open_file_tab => @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1),
-    };
-    try Gap.put_w(ctx, @src(), inset);
-    return id;
-}
-
-pub const TabAction = enum { none, select, close, pin };
-pub const CenterTab = struct {
-    id: ymui.Id,
-    tag: []const u8,
-    label: []const u8,
-    worker: bool = false,
-    /// A worker tab's role icon (a supervisor's diamond); null: none.
-    role_icon: ?Icon = null,
-    pinned: bool = false,
-    icon_color: ColorToken = .muted,
-    active: bool,
-    underlined: bool = false,
-    /// The small icon before the label (a dock panel's kind); none: no icon.
-    icon: Icon = .none,
-    /// The tag of the × that closes the tab; empty: no ×. A worker tab always has one.
-    close_tag: []const u8 = "",
-    /// The strip's first tab: its left edge is the card's.
-    first: bool = true,
-};
-
-/// The width of a tab with an icon and a × but no label: what a label leaves to the rest.
-pub fn tab_chrome(sizes: Sizes) f32 {
-    // The icon is no wider than the × button.
-    return sizes.tab_pad + sizes.tab_close + 2 * sizes.tab_gap + sizes.tab_close +
-        sizes.tab_pad / 2 + sizes.tab_gap;
-}
-
-/// The hit box stays the full height, even when its background is the shorter hover pill.
-/// reference: src/gui/app_tabs.odin:262-330 (tab_strip_tab): pad, icon, label, ×, half a pad.
-pub fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Error!TabAction {
-    const id = tab.id;
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .click = false });
-    const outline = tab.active and tab_outline(ctx);
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tab.tag,
-        .height = .{ .fixed = sizes.tab_height },
-        .direction = .column,
-        .fill = if (tab.active)
-            if (ctx.metrics.unit == .pixel) .tab_active else .surface
-        else
-            .none,
-        .radius = if (outline) .none else .round,
-        .square_bottom = true,
-        .join = if (!tab.active or outline)
-            .none
-        else if (!tab.worker and tab.first) .flush_left else .curved,
-        .border = if (outline) .hairline else .none,
-        .border_color = .tab_outline,
-        .border_sides = .{ .bottom = false },
-        .overlay_border = true,
-    });
-    if (outline) try tab_opening(ctx);
-    var tree = elements.open(ctx);
-    defer tree.close();
-    try tree.lower(ctx, div().h(.{ .fixed = sizes.hover_top }));
-    const ink: ColorToken = if (tab.active) .text else .muted;
-    const close_tag = if (tab.worker) "worker_close" else tab.close_tag;
-    const role_icon = tab.role_icon orelse .none;
-    var pill = try tree.begin(ctx, div().flex_row().h(.{ .fixed = sizes.hover_height })
-        .bg(if (!tab.active and hit.hovered) .hover else .none).rounded(.inner).items_center()
-        .child(Gap.w(sizes.tab_pad))
-        .child(tab_icon(role_icon, tab.icon_color, .normal))
-        .child(Gap.w(if (role_icon != .none) sizes.tab_gap else 0))
-        .child(tab_icon(if (tab.pinned) .oct_pin else .none, .muted, .normal))
-        .child(Gap.w(if (tab.pinned) sizes.tab_gap else 0))
-        .child(tab_icon(tab.icon, ink, .small))
-        .child(Gap.w(if (tab.icon != .none) sizes.tab_gap else 0))
-        .child(elements.text(tab.label).text_role(.small).text_color(ink).whitespace_nowrap())
-        .child(Gap.w(if (close_tag.len > 0) sizes.tab_gap else 0)));
-    const closed = close_tag.len > 0 and
-        try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
-    try pill.lower(ctx, Gap.w(if (close_tag.len > 0) sizes.tab_pad / 2 else sizes.tab_pad));
-    pill.end(ctx);
-    if (tab.underlined) {
-        const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));
-        const above = sizes.tab_height - sizes.hover_top - sizes.hover_height - thickness;
-        try tree.lower(ctx, div().h(.{ .fixed = above }));
-        try tree.lower(ctx, div().tag("active_tab_line").w(.grow).h(.{ .fixed = thickness })
-            .bg(.accent));
-    }
-    const pin = if (tab.worker) try worker_menu(view, ctx, id, hit, tab.pinned) else false;
-    ymui.box_end(ctx);
-    if (pin) return .pin;
-    // Dispatch the close first so its events do not also select the tab.
-    if (closed) return .close;
-    if (hit.target) |target| {
-        // Main drags the chat panel anywhere; a worker tab moves along its strip.
-        const axis: ymui.drag.Axis = if (tab.worker) .horizontal else .both;
-        if (ymui.drag.source(ctx, @src(), target, .tab, axis)) return .select;
-    }
-    return .none;
 }
 
 fn worker_menu(
@@ -1164,6 +1006,9 @@ fn worker_menu(
     return false;
 }
 
+/// What a click on a worker tab or its menu does.
+const TabAction = enum { none, select, close, pin };
+
 pub fn main_strip(
     view: *DiffView,
     ctx: *Context,
@@ -1174,14 +1019,17 @@ pub fn main_strip(
     try strip_begin(ctx, sizes, "center_tabs");
     const active = app.active_worker_tab();
     view.dock_main = try ctx.make_id(@src(), .none);
-    const main = try center_tab(view, ctx, sizes, .{
+    const main = try Tab.begin(ctx, .{
         .id = view.dock_main,
         .tag = "main_tab",
         .label = "Main",
         .active = active == null,
         .underlined = underlined,
+        .join = .flush_left,
+        // Main drags the chat panel anywhere; a worker tab moves along its strip.
+        .drag = .both,
     });
-    if (main == .select and active != null) {
+    if (main.end(ctx) == .select and active != null) {
         app.activate_worker_tab(null);
         ctx.refresh(@src());
     }
@@ -1197,16 +1045,25 @@ pub fn main_strip(
             .number = app.workers.view_keys[app.workers.index_at(worker)],
         });
         var label_buf: [WORKER_TAB_BYTES_MAX]u8 = undefined;
-        const result = try center_tab(view, ctx, sizes, .{
+        const pinned = app.worker_tab_pinned(worker);
+        const tab = try Tab.begin(ctx, .{
             .id = ids[i],
             .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
             .label = worker_tab_caption(app.worker_tab_label(worker), &label_buf),
             .active = active == worker,
-            .worker = true,
-            .role_icon = app.workers.role_icon(worker),
-            .icon_color = app.workers.icon_color(worker),
-            .pinned = app.worker_tab_pinned(worker),
+            .role_icon = app.workers.role_icon(worker) orelse .none,
+            .role_color = app.workers.icon_color(worker),
+            .pinned = pinned,
+            .close_tag = "worker_close",
+            .drag = .horizontal,
         });
+        const pin = try worker_menu(view, ctx, ids[i], tab.hit, pinned);
+        const ended = tab.end(ctx);
+        const result: TabAction = if (pin) .pin else switch (ended) {
+            .none => .none,
+            .select => .select,
+            .close => .close,
+        };
         if (result != .none) {
             act = result;
             index = worker;
@@ -1293,10 +1150,6 @@ pub fn panel_strip(
     // reference: src/gui/app_panel.odin:91-110: over Diff an opened file is its own tab. A click
     // on Diff hides the file (surf_hide), a click on the file tab shows it (surf_show).
     const beside_diff = view.surface == .diff and opened != null;
-    const base = try tab_begin(ctx, sizes, .panel_tab, !(beside_diff and view.file_shown), .{
-        .top = .xs,
-        .bottom = .tab_gap,
-    });
     const icon: Icon = switch (view.surface) {
         .diff => .file_diff,
         .git => .git_branch,
@@ -1305,13 +1158,6 @@ pub fn panel_strip(
         .pulls => .git_pull_request,
         .nets => .layers,
     };
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
-        .color = .strong,
-        .icon = icon,
-        .icon_size = .small,
-        .wrap = .none,
-    });
-    try Gap.put_w(ctx, @src(), sizes.tab_gap);
     const title = switch (view.surface) {
         .diff => "Diff",
         .git => if (view.git_is_jj) "jj" else "Git",
@@ -1320,84 +1166,61 @@ pub fn panel_strip(
         .pulls => "Pull requests",
         .nets => "Nets",
     };
-    if (opened != null or view.pull_tab != null) {
-        if (try ymui.Button.wide(ctx, @src(), title, .{
-            .variant = .subtle,
-            .tag = "files_back",
-            .role = .small,
-        })) {
+    // The panel tab drags the views panel; a click on it leaves a terminal for the surface.
+    const base = try Tab.begin(ctx, .{
+        .id = try ctx.make_id(@src(), .none),
+        .tag = "panel_tab",
+        .label = title,
+        .active = !(beside_diff and view.file_shown),
+        .icon = icon,
+        .close_tag = "tab_close",
+        .join = .flush_left,
+        .drag = .both,
+        .tab_stop = true,
+    });
+    view.dock_views = base.id;
+    switch (base.end(ctx)) {
+        .none => {},
+        .close => action = .close,
+        .select => {
+            if (terminals) |tabs| tabs.selected = null;
+            // Over an opened file or pull request, a click on the tab goes back to the panel.
             if (beside_diff) {
                 view.file_shown = false;
-            } else {
+            } else if (opened != null or view.pull_tab != null) {
                 if (files) |state| state.open_len = 0;
                 view.pull_tab = null;
             }
             ctx.refresh(@src());
-        }
-    } else {
-        _ = try ymui.label(ctx, @src(), title, .{
-            .color = .text,
-            .role = .small,
-            .type_style = .caption,
-            .wrap = .none,
-        });
+        },
     }
-    try Gap.put_w(ctx, @src(), sizes.tab_gap);
-    if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "tab_close")) {
-        action = .close;
-    }
-    try Gap.put_w(ctx, @src(), tab_tail(ctx, sizes));
-    ymui.row_end(ctx);
     if (opened) |name| {
         // reference: src/gui/app_panel.odin:98 and app_surfaces.odin:132-135,163: the File
         // tab shows the .File icon, the base name and an x that closes the file.
         const file_on = !beside_diff or view.file_shown;
-        const file_tab = try tab_begin(ctx, sizes, .open_file_tab, file_on, .{
-            .top = .xs,
-            .bottom = .tab_gap,
-        });
-        _ = try ymui.label(ctx, @src(), Icon.file.glyph(), .{
-            .color = .strong,
+        const file_tab = try Tab.begin(ctx, .{
+            .id = try ctx.make_id(@src(), .none),
+            .tag = "open_file_tab",
+            .label = std.fs.path.basenamePosix(name),
+            .active = file_on,
             .icon = .file,
-            .icon_size = .small,
-            .wrap = .none,
+            .close_tag = "file_tab_close",
         });
-        try Gap.put_w(ctx, @src(), sizes.tab_gap);
-        _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
-            .color = .text,
-            .role = .small,
-            .type_style = .caption,
-            .wrap = .none,
-        });
-        try Gap.put_w(ctx, @src(), sizes.tab_gap);
-        const close_tag = "file_tab_close";
-        const closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, close_tag);
-        if (closed) {
-            if (files) |state| state.open_len = 0;
-            view.file_shown = false;
-            ctx.refresh(@src());
-        }
-        try Gap.put_w(ctx, @src(), tab_tail(ctx, sizes));
-        ymui.row_end(ctx);
-        if (!file_on and !closed) if (ctx.target_of(file_tab)) |target| {
-            if (ymui.element.clicked(ctx, @src(), target)) {
+        switch (file_tab.end(ctx)) {
+            .none => {},
+            .close => {
+                if (files) |state| state.open_len = 0;
+                view.file_shown = false;
+                ctx.refresh(@src());
+            },
+            .select => if (!file_on) {
                 view.file_shown = true;
                 ctx.refresh(@src());
-            }
-        };
-    }
-    // The panel tab drags the views panel; a click on it leaves a terminal for the surface.
-    view.dock_views = base;
-    if (ctx.target_of(base)) |target| {
-        if (ymui.drag.source(ctx, @src(), target, .tab, .both) and action != .close) {
-            if (terminals) |tabs| if (tabs.selected != null) {
-                tabs.selected = null;
-                ctx.refresh(@src());
-            };
+            },
         }
     }
     if (terminals) |tabs| {
-        const tab_action = try terminal_tabs(ctx, sizes, tabs);
+        const tab_action = try terminal_tabs(ctx, tabs);
         if (action == .none) action = tab_action;
     }
     try ymui.spacer(ctx, @src(), .none);
@@ -1417,41 +1240,26 @@ pub fn panel_strip(
     return action;
 }
 
-/// The space after a tab's ×: a gap in cells, half a pad in pixels.
-fn tab_tail(ctx: *const Context, sizes: Sizes) f32 {
-    return if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2;
-}
-
-fn terminal_tabs(ctx: *Context, sizes: Sizes, tabs: *TerminalTabs) Error!Action {
+fn terminal_tabs(ctx: *Context, tabs: *TerminalTabs) Error!Action {
     var action: Action = .none;
     for (tabs.slots) |slot| {
-        const tab = slot orelse continue;
-        const number = @backingInt(tab.id);
-        const selected = tab.id == tabs.selected;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = number },
-            .height = .{ .fixed = sizes.tab_height },
-            .gap = .tab_gap,
-            .insets = .{ .left = .md, .right = .md, .top = .xs, .bottom = .tab_gap },
-            .square_bottom = true,
-            .radius = .round,
-            .fill = if (selected) ctx.options.theme.panel_fill else .none,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
+        const terminal = slot orelse continue;
+        const number = @backingInt(terminal.id);
         var title: [24]u8 = undefined;
-        const label = std.mem.print(&title, "Terminal {d}", .{number}) catch unreachable;
-        if (try ymui.Button.wide(ctx, @src(), label, .{
+        const tab = try Tab.begin(ctx, .{
+            .id = try ctx.make_id(@src(), .{ .number = number }),
             .tag = "terminal_tab",
-            .variant = .subtle,
-            .role = .small,
-            .on = selected,
-        })) {
-            tabs.selected = tab.id;
-            action = .focus_terminal;
-        }
-        if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "terminal_close")) {
-            action = .{ .close_terminal = tab.id };
+            .label = std.mem.print(&title, "Terminal {d}", .{number}) catch unreachable,
+            .active = terminal.id == tabs.selected,
+            .close_tag = "terminal_close",
+        });
+        switch (tab.end(ctx)) {
+            .none => {},
+            .select => {
+                tabs.selected = terminal.id;
+                action = .focus_terminal;
+            },
+            .close => action = .{ .close_terminal = terminal.id },
         }
     }
     return action;
@@ -2893,12 +2701,6 @@ fn square(
         .on = on,
         .disabled = disabled,
     });
-}
-
-/// A tab's icon; none for no icon.
-fn tab_icon(icon: Icon, ink: ColorToken, size: ymui.command.IconSize) Element {
-    if (icon == .none) return .none;
-    return ymui.components.Icon.new(icon).icon_size(size).text_color(ink);
 }
 
 test "diff view: only the revealed file pulses until its deadline" {

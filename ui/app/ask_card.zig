@@ -1873,26 +1873,26 @@ fn open_scroll_clip(
     else
         outer_div.overflow_x_hidden());
     const clip_id = try ctx.make_id(@src(), .none);
-    var clip = ymui.element.box_declaration(ctx, .{
-        .width = .{ .fixed = width },
-        .height = height,
-        .clip_x = true,
-        .clip_y = clip_y,
-    });
-    clip.clip.child_offset = .{ .x = 0, .y = if (clip_y) -offset_y else 0 };
-    try ctx.open(clip_id, clip, .{});
+    var clip_tree = elements.open(ctx);
+    const clip_div = div().with_id(clip_id).w(.{ .fixed = width }).h(height)
+        .child_offset(0, if (clip_y) -offset_y else 0);
+    const clip = try clip_tree.begin_free(ctx, if (clip_y)
+        clip_div.overflow_hidden()
+    else
+        clip_div.overflow_x_hidden());
     var content_tree = elements.open(ctx);
     const content = try content_tree.begin_free(ctx, div().with_id(content_id).flex_col()
         .w(.{ .fixed = width }).h(.fit));
-    return .{ .outer = outer, .content = content };
+    return .{ .outer = outer, .clip = clip, .content = content };
 }
 
-/// The boxes that `open_scroll_clip` opens around the clip box with the scroll offset.
-const ScrollClip = struct { outer: elements.Tree, content: elements.Tree };
+/// The boxes that `open_scroll_clip` opens: the outer box, the clip box with the scroll
+/// offset and the content column.
+const ScrollClip = struct { outer: elements.Tree, clip: elements.Tree, content: elements.Tree };
 
 fn close_scroll_clip(ctx: *Context, scroll_clip: ScrollClip) void {
     scroll_clip.content.end(ctx);
-    ctx.close();
+    scroll_clip.clip.end(ctx);
     scroll_clip.outer.end(ctx);
 }
 

@@ -93,12 +93,20 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
   `overlay_border`, `popup_shadow`, `text_color`, `text_role`, `type_style`, `text_sm`,
   `font_bold`, `italic`, `underline`, `strike`, `opacity`, `whitespace_nowrap`, `wrap`,
   `hover(Refine)`, `active(Refine)`, `focus(Refine)`. Text color and role pass down to the
-  texts below. `.fill_override(rgba)` paints a mixed color in place of the fill token;
-  `.snap_fill_origin()` puts the fill on whole logical points.
+  texts below. `border_dash(.{ .on = a, .off = b })` dashes the border (lengths in layout
+  units); a dashed box has no fill (the queue bubble). `.fill_override(rgba)` paints a mixed color in place of the fill token;
+  `.snap_fill_origin()` puts the fill on whole logical points. `.paint_inset_y(v)` paints the fill
+  and the border `v` in from the top and the bottom, and keeps the layout and hit box (a chip
+  inside its line). `.fill_alpha_max(a)` caps the alpha of the painted fill (a faint code tint).
+  `.square_bottom()` squares the bottom corners under rounded top ones, and `.join(.curved)` or
+  `.join(.flush_left)` curves them into the card under the box (a tab on its strip).
 - Behavior: `tag`, `style(StyleId)`, `selected`, `disabled`, `focusable`, `tab_index`,
   `no_tab_stop`, `control(ControlSize)`, `size(ControlSize)`, `semantic`, `accessible_label`,
   `label`, `tooltip`, `tooltip_with`, `overflow_hidden`, `overflow_x_hidden`,
   `overflow_y_hidden`, `overflow_y_scroll`, `cached(key)`.
+- Caller scroll: `child_offset(x, y)` moves the children of a clip box by the offset that the
+  caller keeps (the queue list, the ask card body). The element keeps no scroll state; for a
+  box that owns its offset and takes the wheel, use `overflow_y_scroll`.
 - Floating (gpui's `anchored`): `anchored()` takes the box out of the parent's flow and places it
   in window coordinates; `left(x)` and `top(y)` give the offset, `layer(Layer)` the draw order
   (`ymui.layer.Layer`, its z), `pointer_passthrough()` lets the pointer reach the boxes under it.
