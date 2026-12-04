@@ -761,6 +761,52 @@ test "highlight: attach_diff_highlights colours git diff hunk lines and skips he
     }
 }
 
+test "highlight: a diff reads the old and new sides apart and each hunk apart" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+
+    const protocol = @import("../wire/protocol.zig");
+    // The removed line opens a block comment that only the old file has; the next hunk
+    // starts after a gap, so the comment its first hunk opens does not reach it either.
+    const diff_text =
+        "diff --git a/src/main.odin b/src/main.odin\n" ++
+        "--- a/src/main.odin\n" ++
+        "+++ b/src/main.odin\n" ++
+        "@@ -1,2 +1,2 @@\n" ++
+        "-/* old\n" ++
+        "+x := 1\n" ++
+        " y := 2\n" ++
+        " */\n" ++
+        "@@ -10,2 +10,2 @@\n" ++
+        " /* open\n" ++
+        "+a := 3\n" ++
+        "@@ -30,1 +30,1 @@\n" ++
+        " z := 4\n" ++
+        " */\n";
+    const parsed = [_]protocol.VcsDiffFile{.{ .path = "src/main.odin", .status = .modified }};
+    const enriched = try highlight.attach_diff_highlights(&highlighter, arena, diff_text, &parsed);
+    try testing.expectEqual(1, enriched.len);
+    const old_comment = std.mem.find(u8, diff_text, "/* old").?;
+    const y = std.mem.find(u8, diff_text, "y := 2").?;
+    const z = std.mem.find(u8, diff_text, "z := 4").?;
+    const comment = @backingInt(protocol.HighlightRole.comment);
+    var removed_comment = false;
+    var previous: u32 = 0;
+    for (enriched[0].spans) |span| {
+        try testing.expect(span[0] >= previous);
+        previous = span[0];
+        if (span[2] == comment and span[0] == old_comment) removed_comment = true;
+        // The context line continues the new file, where no comment is open.
+        if (span[0] <= y and y < span[0] + span[1]) try testing.expect(span[2] != comment);
+        // The third hunk is after a gap: the second hunk's comment does not reach it.
+        if (span[0] <= z and z < span[0] + span[1]) try testing.expect(span[2] != comment);
+    }
+    try testing.expect(removed_comment);
+}
+
 // no reference test: Zig server-side legacy snapshot highlight enrichment
 test "highlight: enrich_item_json adds x-ymir/highlight to stored edit items missing it" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
