@@ -11,13 +11,13 @@ const PNG_MAGIC = "\x89PNG\r\n\x1a\n";
 const JPEG_MAGIC = "\xff\xd8\xff";
 
 pub const Limits = struct {
-    width_max: u32 = 4096,
-    height_max: u32 = 4096,
+    width_max: u32 = 8192,
+    height_max: u32 = 8192,
     encoded_bytes_max: u32 = 8 * 1024 * 1024,
     registered_bytes_max: u32 = 64 * 1024 * 1024,
-    decoded_bytes_max: u32 = 32 * 1024 * 1024,
+    decoded_bytes_max: u32 = 96 * 1024 * 1024,
     work_bytes_max: u32 = 64 * 1024 * 1024,
-    texture_bytes_max: u32 = 32 * 1024 * 1024,
+    texture_bytes_max: u32 = 96 * 1024 * 1024,
 };
 
 pub const Dimensions = struct {
@@ -32,14 +32,7 @@ pub const Dimensions = struct {
     }
 };
 
-pub const Failure = enum {
-    format,
-    decode,
-    encoded_limit,
-    dimension_limit,
-    decoded_limit,
-    work_limit,
-};
+pub const Failure = ymui.images.Failure;
 pub const Info = union(enum) { ready: Dimensions, failed: Failure };
 pub const RegisterError = std.mem.Allocator.Error || error{ StoreFull, EncodedStorageFull };
 
