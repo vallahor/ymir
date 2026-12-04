@@ -11678,6 +11678,59 @@ test "query reference: session scope for main and worker" {
     try expect_query_reference(&fixture, &QUERY_REFERENCE_WORKER);
 }
 
+test "descendant conversation scope through transcript, db and messages" {
+    var fixture: QueryFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.worker();
+    const arena = fixture.memory.allocator();
+    const ids = [_][]const u8{ "yw_b", "yw_grandchild", "yw_sibling", "yw_x", "yw_wrong" };
+    const parents = [_][]const u8{ "yw_a", "yw_b", "sup:s_one", "sup:s_two", "yw_a" };
+    for (ids, parents, 0..) |id, parent_id, i| {
+        try db_module.run_put(fixture.runner.db, testing.allocator, &.{
+            .id = id,
+            .parent = parent_id,
+            .cwd = fixture.root,
+        }, if (i == 3) "s_two" else "s_one", null);
+        const path = try fixture.path(try arena.print(
+            "repo/.ymir/local/runs/{s}/session.db",
+            .{id},
+        ));
+        const Writer = @import("../session/session.zig").Writer;
+        const owner = if (i == 4) "yw_x" else id;
+        var writer = try Writer.open(testing.allocator, testing.io, path, owner, 1);
+        defer writer.close();
+        var refusal: store.Refusal = .{};
+        try store.ensure(writer.db, schema.in_place.agent_message, &refusal);
+        try writer.db.exec(try arena.printSentinel(
+            "INSERT INTO agent_message (at,data) VALUES " ++
+                "(1,'{{\"role\":\"user\",\"model\":\"{s}\",\"content\":\"{s}\"}}')",
+            .{ id, id },
+            0,
+        ));
+    }
+    var pass = true;
+    for (ids, 0..) |id, i| {
+        const cases = [_][]const u8{
+            "text(transcript{{id='{s}'}}.text)",
+            "text(db{{name='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
+            "text(query{{from='messages',of='{s}',select='model'}}.rows[1].model)",
+        };
+        inline for (cases) |source| {
+            const code = try arena.print(source, .{id});
+            const result = try fixture.run(code);
+            const allowed = i < 2;
+            const marker = if (allowed) id else "not of your session tree";
+            const matched = std.mem.find(u8, result.text, marker) != null;
+            if (result.failed != !allowed or !matched) {
+                std.debug.print("{s}: failed={}, {s}\n", .{ code, result.failed, result.text });
+                pass = false;
+            }
+        }
+    }
+    try testing.expect(pass);
+}
+
 // reference: src/agent_core/query_test.odin:351
 test "query reference: oracle tree includes its own session and its main" {
     var fixture: QueryFixture = undefined;
