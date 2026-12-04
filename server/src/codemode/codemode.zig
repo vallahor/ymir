@@ -76,6 +76,7 @@ pub const Tool = catalog_module.Tool;
 pub const Result = catalog_module.Result;
 const RetainedPatches = @import("RetainedPatches.zig");
 pub const Nested = catalog_module.Nested;
+const NestedOp = catalog_module.NestedOp;
 
 /// A script over this many bytes is refused before the parse.
 pub const SOURCE_MAX: usize = ast_module.SOURCE_MAX;
@@ -175,6 +176,7 @@ pub const Prefetched = struct {
     id: catalog_module.CallId,
     /// The run took the result; else the owner of the stream waits for it.
     used: bool = false,
+    started_ms: ?i64 = null,
 };
 
 /// The request whose first grep or scout gets the explore block (harness/explore.zig).
@@ -465,6 +467,10 @@ const Runner = struct {
     /// The bytes of the arguments and texts `nested` keeps (nested_record).
     nested_bytes: usize = 0,
     retained_patches: RetainedPatches = .empty,
+    ops: [NestedOp.COUNT_MAX]NestedOp = undefined,
+    ops_len: u32 = 0,
+    ops_dropped: u32 = 0,
+
     /// The calls the observer saw start.
     observed: u32 = 0,
     /// The gate refused the last call.
@@ -561,6 +567,24 @@ const Runner = struct {
     always_line: u32 = 0,
     /// The first cleanup error can also be the engine's final error; show it once.
     cleanup_error: []const u8 = "",
+
+    // Reserve in dispatch order. An interrupted gate or wait can leave the slot unfinished.
+    fn start_op(runner: *Runner, target: catalog_module.CallName, bytes_in: usize) ?u32 {
+        if (runner.ops_len == NestedOp.COUNT_MAX) {
+            runner.ops_dropped +|= 1;
+            return null;
+        }
+        const slot = runner.ops_len;
+        runner.ops_len += 1;
+        runner.ops[slot] = .{
+            .tool = .from_call(target),
+            .outcome = .interrupted,
+            .duration_ms = 0,
+            .bytes_in = bytes_in,
+            .bytes_out = 0,
+        };
+        return slot;
+    }
 };
 
 /// After a read fails, later reads can run without replacing the original failure.
@@ -2855,6 +2879,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
         try call_args(ev, &tool, fields, &form, dropped);
     const target: catalog_module.CallName = .decode(tool.name);
     if (tool.nested_refusal) |why| {
+        if (runner.start_op(target, args_json.len)) |i| runner.ops[i].outcome = .refused;
         if (why.len == 0) return eval.throw(ev, "[string \"ymir-prelude\"]:799: attempt to concatenate a nil value (field 'reason')");
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
@@ -3073,7 +3098,11 @@ fn explore_first(
 }
 
 const CatalogJob = union(enum) {
-    started: struct { id: catalog_module.CallId, external_effect: bool = false },
+    started: struct {
+        id: catalog_module.CallId,
+        external_effect: bool = false,
+        prefetched_ms: ?i64 = null,
+    },
     ready: Result,
 };
 
@@ -3098,6 +3127,8 @@ const NestedCall = struct {
     helper_query: bool,
     change: ?u32,
     untimed_from: i64,
+    op_slot: ?u32,
+    started_ms: i64,
     refused: bool,
     structured: bool,
     /// The tree's print before a bash call with the pass piece on (outcome_print); null: none.
@@ -3224,6 +3255,8 @@ fn begin_nested(
     );
     const print = try outcome_print(runner, target);
     // A write and an edit always make their details: the record keeps their patch.
+    const op_slot = runner.start_op(target, args_json.len);
+    const started_ms = runner.clock.mark();
     const job = switch (source) {
         .catalog => |wait_scope| try start_catalog(
             runner,
@@ -3248,7 +3281,12 @@ fn begin_nested(
         },
     };
     // A stop that ended the gate's approval wait: the call stays unfinished, the run stops.
-    if (runner.gate_refused and runner.options.stop.load(.acquire)) try eval.check_stop(ev, 0);
+    if (runner.gate_refused and runner.options.stop.load(.acquire)) {
+        if (op_slot) |i| {
+            runner.ops[i].duration_ms = @intCast(@max(0, runner.clock.since(started_ms)));
+        }
+        try eval.check_stop(ev, 0);
+    }
     runner.observed = number;
     return .{
         .job = job,
@@ -3268,6 +3306,11 @@ fn begin_nested(
             },
         .change = change,
         .untimed_from = untimed_from,
+        .op_slot = op_slot,
+        .started_ms = switch (job) {
+            .started => |j| j.prefetched_ms orelse started_ms,
+            .ready => started_ms,
+        },
         .refused = runner.gate_refused,
         .structured = structured,
         .print = print,
@@ -3371,6 +3414,14 @@ fn record_nested(
     call: NestedCall,
     original: Result,
 ) Allocator.Error!Result {
+    if (call.op_slot) |i| {
+        const op = &runner.ops[i];
+        op.duration_ms = @intCast(@max(0, runner.clock.since(call.started_ms)));
+        op.bytes_out = original.text.len + original.details_json.len;
+        op.outcome = if (call.refused or original.refused) .refused else if (!original.failed)
+            .ok
+        else if (runner.options.stop.load(.acquire)) .interrupted else .failed;
+    }
     runner.gate_refused = call.refused;
     var result = original;
     const target = call.target;
@@ -5500,7 +5551,7 @@ fn start_catalog(
             if (call.used or !std.mem.eql(u8, call.name, name)) continue;
             if (!try same_args(arena, call.args_json, args_json)) continue;
             call.used = true;
-            return .{ .started = .{ .id = call.id } };
+            return .{ .started = .{ .id = call.id, .prefetched_ms = call.started_ms } };
         }
     }
     if (runner.options.standalone_claims != null) {
@@ -6746,6 +6797,8 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         .details_json = details,
         .failed = end != .done,
         .nested = runner.nested.items,
+        .ops = try arena.dupe(NestedOp, runner.ops[0..runner.ops_len]),
+        .ops_dropped = runner.ops_dropped,
         .patch_coverage = try runner.retained_patches.finish(arena),
     };
 }

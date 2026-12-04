@@ -769,6 +769,8 @@ fn result_with_details(
         .refused = result.refused,
         .details = try result.patch_coverage.append_to(arena, id, text, details, result.failed),
         .nested = result.nested,
+        .ops = result.ops,
+        .ops_dropped = result.ops_dropped,
     };
 }
 

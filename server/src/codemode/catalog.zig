@@ -98,7 +98,12 @@ pub fn parse_lists(
     return std.json.parseFromValueLeaky(T, arena, input, options);
 }
 
+pub const NestedOp = @import("NestedOp.zig");
+
 pub const Result = struct {
+    ops: []const NestedOp = &.{},
+    ops_dropped: u32 = 0,
+
     text: []const u8,
     /// The structured fields as one JSON object ("": none).
     details_json: []const u8 = "",

@@ -32,7 +32,12 @@ pub const ToolCall = struct {
     args_note: []const u8 = "",
 };
 
+pub const NestedOp = @import("../codemode/NestedOp.zig");
+
 pub const ToolResult = struct {
+    ops: []const NestedOp = &.{},
+    ops_dropped: u32 = 0,
+
     call_id: []const u8,
     parts: []const ResultPart,
     is_error: bool = false,

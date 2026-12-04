@@ -78,6 +78,8 @@ pub const Result = struct {
     streamed: bool = false,
     /// A script's calls, in run order (in the same arena).
     nested: []const Nested = &.{},
+    ops: []const types.NestedOp = &.{},
+    ops_dropped: u32 = 0,
 };
 
 /// The result text of a call that the cancel stopped while it ran.

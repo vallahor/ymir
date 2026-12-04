@@ -1323,7 +1323,25 @@ test "codemode: the pre-run check refuses before any call; the gate refuses one 
     options.gate = .{ .context = &context, .check = gate_bash };
     try r.go("print(tools.bash{command='ls', expect='any'}) tools.read{path='a'}", options);
     try testing.expectEqualStrings("refused by rule \"deny exec *\"", r.result.text);
+    try testing.expectEqual(2, r.result.ops.len);
+    try testing.expectEqual(.refused, r.result.ops[0].outcome);
+    try testing.expectEqualStrings("bash", r.result.ops[0].tool.name());
+    try testing.expectEqual(.ok, r.result.ops[1].outcome);
+    try testing.expectEqualStrings("read", r.result.ops[1].tool.name());
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+test "nested dispatch result caps metrics without skipping calls" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.read({path='gone.txt'}, {expect='any'})\n" ++
+        "for i=1,65 do tools.read{path='a'} end", r.opts());
+    try testing.expectEqual(66, r.fake.calls.items.len);
+    try testing.expectEqual(64, r.result.ops.len);
+    try testing.expectEqual(2, r.result.ops_dropped);
+    try testing.expectEqual(.failed, r.result.ops[0].outcome);
+    try testing.expectEqual(.ok, r.result.ops[63].outcome);
+    try testing.expect(r.result.ops[0].bytes_out > 0);
 }
 
 fn refuse_tools(
@@ -3760,6 +3778,8 @@ test "codemode: a call that the cancel ends stays open and out of the guide's re
         result.text,
     );
     try testing.expectEqual(0, result.nested.len);
+    try testing.expectEqual(1, result.ops.len);
+    try testing.expectEqual(.interrupted, result.ops[0].outcome);
 }
 
 test "codemode notes: a script that rewrote 2 existing files whole gets no note" {
