@@ -50,7 +50,6 @@ const Builder = enum {
     themes_diff,
     themes_matrix,
     files_tree,
-    pull_requests,
     ymir_workers,
     worker_link,
     worker_states,
@@ -96,9 +95,9 @@ const USES = [_]Uses{
         "btw",              "btw_mode",              "oracle", "tabs_follow",
         "queue_images_btw", "queue_images_sessions",
     } },
-    .{ .builder = .view_keep, .scripts = &.{ "view_keep", "draft_image_deleted" } },
+    .{ .builder = .view_keep, .scripts = &.{"draft_image_deleted"} },
     .{ .builder = .memory_release, .scripts = &.{"memory_release"} },
-    .{ .builder = .panel_keep, .scripts = &.{ "panel_keep", "panel_keep_worker" } },
+    .{ .builder = .panel_keep, .scripts = &.{"panel_keep_worker"} },
     .{ .builder = .perf_resize, .scripts = &.{"perf_resize"} },
     .{ .builder = .rail_long, .scripts = &.{"rail_long"} },
     .{ .builder = .sidebar_fold_height, .scripts = &.{"sidebar_fold_height"} },
@@ -116,7 +115,6 @@ const USES = [_]Uses{
     .{ .builder = .files_tree, .scripts = &.{
         "files_chip", "files_inset", "files_tree", "files_view", "wave1_files_btns",
     } },
-    .{ .builder = .pull_requests, .scripts = &.{ "pr_list", "pr_list_keys" } },
     .{ .builder = .ymir_workers, .scripts = &.{"ymir_workers"} },
     .{ .builder = .worker_link, .scripts = &.{
         "worker_link", "automatic_notices", "worker_newer_schema",
@@ -1343,37 +1341,6 @@ const builders = struct {
         if (diff.len == 0) return fx.die("git diff main feat is empty", .{});
         try fx.write("changes.patch", diff);
         try themes_matrix(fx, script);
-    }
-
-    /// A clean repository with a remote name but no remote access.
-    fn pull_requests(fx: *Fixture, _: []const u8) Error!void {
-        const a = fx.arena;
-        try fx.repo_of("launch", &.{.{ .name = "a.txt", .text = "a\n" }});
-        _ = try fx.git("launch", &.{
-            "remote", "add", "origin", "https://github.com/acme/rocket.git",
-        });
-        var state: std.ArrayList(u8) = .empty;
-        try state.appendSlice(a, "{\"projects\":[");
-        try write_string(a, &state, try fx.join(&.{ fx.base, "launch" }));
-        try state.appendSlice(a, "],\"version\":1}\n");
-        try fx.write("state.json", state.items);
-        try fx.mkdir("github");
-        const source = try fx.join(&.{ fx.repo, "ui/gui/testdata/github" });
-        for ([_][]const u8{
-            "user.json",
-            "graphql_repo_acme_rocket_is_pr_is_open_sort_updated-desc.json",
-            "graphql_repo_acme_rocket_is_pr_is_open_author_me_sort_updated-desc.json",
-            "repos_acme_rocket_pulls_12.json",
-            "repos_acme_rocket_pulls_12_files.json",
-            "repos_acme_rocket_pulls_12_reviews.json",
-            "repos_acme_rocket_pulls_12_comments.json",
-            "repos_acme_rocket_issues_12_comments.json",
-            "repos_acme_rocket_commits_abc1234def5678_check-runs.json",
-            "repos_acme_rocket_commits_abc1234def5678_status.json",
-        }) |name| {
-            const data = try fx.read_full(try fx.join(&.{ source, name }));
-            try fx.write(try fx.join(&.{ "github", name }), data);
-        }
     }
 
     /// A clean repository with a nested file, a 60-line source file and two non-text files.
