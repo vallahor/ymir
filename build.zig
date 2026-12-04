@@ -875,6 +875,7 @@ fn add_ui(
         .app = app,
         .client_test = client_test,
         .app_test = app_test,
+        .state_db = state_db,
     };
     const state_store = settings_store(b, target, optimize, state_db, state_paths, ymui, app);
     // Print mode needs the wire client and its settings, but no terminal renderer.
@@ -1125,6 +1126,8 @@ const UiModules = struct {
     /// The client and the app with the server binary, for the real-host tests.
     client_test: *std.Build.Module,
     app_test: *std.Build.Module,
+    /// project.db for the real-host tests that write rows the host reads.
+    state_db: *std.Build.Module,
 };
 
 /// The GUI client (`ui/gui`, binary `ymir`) on SDL3, which its Zig package builds from source
@@ -1302,6 +1305,23 @@ fn add_gui(
         .filters = test_filters,
     });
     ui_test.dependOn(&b.addRunArtifact(connection_tests).step);
+    // The live worker list against a real host whose project.db the test fills.
+    const live_workers_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ui/gui/live_workers_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "ymui", .module = modules.ymui },
+                .{ .name = "ymir_app", .module = modules.app_test },
+                .{ .name = "ymir_client", .module = modules.client_test },
+                .{ .name = "state_db", .module = modules.state_db },
+            },
+        }),
+        .filters = test_filters,
+    });
+    ui_test.dependOn(&b.addRunArtifact(live_workers_tests).step);
     var skill_options = main_options;
     skill_options.root_source_file = b.path("ui/gui/skill_install.zig");
     const skill_tests = b.addTest(.{
