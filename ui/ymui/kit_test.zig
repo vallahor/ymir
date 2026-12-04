@@ -25,6 +25,7 @@ const Chevron = components.Chevron;
 const Rule = components.Rule;
 const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
+const ChoiceRow = components.ChoiceRow;
 const SideRow = components.SideRow;
 const TextLine = components.TextLine;
 const TabBody = components.TabBody;
@@ -490,6 +491,53 @@ const OptionScreen = struct {
         element.box_end(ctx);
     }
 };
+
+const ChoiceScreen = struct {
+    hot: bool = false,
+    keyed: bool = false,
+
+    pub fn run(screen: *ChoiceScreen, ctx: *Context) Error!void {
+        const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("choice_col").w(.{ .fixed = 200 }));
+        defer column.end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const look: ChoiceRow.Look = .{ .height = 24, .hot = screen.hot, .keyed = screen.keyed };
+        const note = elements.text("a long note that does not fit in the row").text_color(.muted);
+        try tree.lower(ctx, ChoiceRow.new(look).at(@src()).tag("choice")
+            .child(elements.text("Main")).child(note));
+    }
+};
+
+test "kit: ChoiceRow is a full-width row of its height, filled when hot or keyed" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: ChoiceScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    const row = try box_of(ctx, "choice");
+    try expect_equal(@as(f32, 200), row.width);
+    try expect_equal(@as(f32, 24), row.height);
+    try expect(!line_has(&t, "rectangle ", "tag=choice"));
+    const main = try text_box(&t, "\"Main\"");
+    try expect(main.x > row.x);
+    try expect(main.y > row.y);
+
+    screen.keyed = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "color=selection", "tag=choice"));
+    screen.hot = true;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "color=hover", "tag=choice"));
+    try expect(!line_has(&t, "color=selection", "tag=choice"));
+    screen.keyed = false;
+    ctx.refresh(@src());
+    _ = try t.settle(ctx, &screen);
+    try expect(line_has(&t, "color=hover", "tag=choice"));
+}
 
 // reference: src/gui/app_settings_nav.odin:490 (keycap: a key name in a small box)
 // no reference test: git -C odin/ymir grep -n 'keycap' a0301b53d -- 'src/gui/*test*' finds none;

@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
@@ -81,12 +83,9 @@ pub fn stepper(
     can_up: bool,
     options: StepperOptions,
 ) Error!i8 {
-    _ = try ymui.row_begin(ctx, src, .{
-        .key = options.key,
-        .gap = .sm,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    const row = try elements.open(ctx).begin_and_close(ctx, div()
+        .with_id(try ctx.make_id(src, options.key)).gap(.sm).items_center());
+    defer row.end(ctx);
     const less = try ymui.IconButton.button(ctx, @src(), .chevron_down, .{
         .size = .medium,
         .tag = options.less_tag,
@@ -94,14 +93,13 @@ pub fn stepper(
         .tooltip_text = options.less_label,
         .disabled = !can_down,
     });
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = px(ctx, 64, 6) },
-        .height = .{ .fixed = px(ctx, 28, 1) },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), value_text, .{ .wrap = .none });
-    ymui.box_end(ctx);
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().at(@src()).w(.{ .fixed = px(ctx, 64, 6) })
+            .h(.{ .fixed = px(ctx, 28, 1) }).justify_center().items_center()
+            .child(elements.text(value_text).whitespace_nowrap()));
+    }
     const more = try ymui.IconButton.button(ctx, @src(), .chevron_up, .{
         .size = .medium,
         .tag = options.more_tag,
@@ -134,30 +132,18 @@ pub fn text_button(
     assert(text.len > 0);
     const id = try ctx.make_id(src, options.key);
     const hit = try ymui.element.interact(ctx, src, id, .{ .disabled = options.disabled });
-    const states = hit.states(options.on, options.disabled);
-    const resolved = try ymui.element.resolve_hover(ctx, src, id, options.style, states);
     const pixel = ctx.metrics.unit == .pixel;
     const padding: ymui.metrics.Space = if (pixel) switch (options.kind) {
         .action => .lg,
         .profile => .row_gap,
     } else .xs;
-    try ymui.element.styled_open(ctx, id, resolved, .{
-        .tag = options.tag,
-        .semantic = .button,
-        .accessible_label = text,
-        .width = .fit,
-        .height = if (pixel) .{ .fixed = ctx.metrics.control_height(options.size) } else .fit,
-        .padding_x = padding,
-        .align_x = .center,
-        .align_y = .center,
-        .overlay_border = true,
-    });
-    defer ymui.box_end(ctx);
-    _ = try ymui.label(ctx, src, text, .{
-        .color = resolved.text(),
-        .mods = resolved.focus_mark(&ctx.metrics),
-        .wrap = .none,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().with_id(id).hit(hit).style(options.style).selected(options.on)
+        .disabled(options.disabled).tag(options.tag).semantic(.button).accessible_label(text)
+        .h(if (pixel) .{ .fixed = ctx.metrics.control_height(options.size) } else .fit)
+        .px(padding).justify_center().items_center().overlay_border()
+        .child(elements.text(text).whitespace_nowrap()));
     return hit.fired();
 }
 
@@ -481,24 +467,14 @@ fn list(
         if (ctx.take_focus(target)) ctx.focus = field;
     }
     if (show_filter) {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "settings_select_filter",
-            .width = .grow,
-            .height = .{ .fixed = px(ctx, 24, 1) },
-            .padding_x = .sm,
-            .align_y = .center,
-            .fill = .input,
-            .border = .thin,
-            .border_color = .border,
-            .radius = .inner,
-            .clip_x = true,
-        });
-        if (state.filter_len > 0) {
-            _ = try ymui.label(ctx, @src(), state.filter(), .{ .wrap = .none });
-        } else {
-            _ = try ymui.label(ctx, @src(), "Filter", .{ .color = .faint_text, .wrap = .none });
-        }
-        ymui.row_end(ctx);
+        const typed = state.filter_len > 0;
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().at(@src()).tag("settings_select_filter").w(.grow)
+            .h(.{ .fixed = px(ctx, 24, 1) }).px(.sm).items_center().bg(.input).border(.thin)
+            .border_color(.border).rounded(.inner).overflow_x_hidden()
+            .child(elements.text(if (typed) state.filter() else "Filter")
+            .text_color(if (typed) .text else .faint_text).whitespace_nowrap()));
     }
     if (count == 0) {
         _ = try ymui.label(ctx, @src(), "No matches", .{
@@ -516,6 +492,8 @@ fn list(
     });
     defer ymui.scroll.scroll_list_end(ctx);
     var picked: ?u32 = null;
+    var tree = elements.open(ctx);
+    defer tree.close();
     for (matched[window.first..window.end], window.first..) |orig_index, filtered_idx| {
         const item = items[orig_index];
         const at: u32 = @intCast(filtered_idx);
@@ -527,23 +505,13 @@ fn list(
             hovered = ctx.hovered(target);
         }
         const lit = state.cursor == at;
-        try ymui.element.box_open(ctx, id, .{
-            .tag = if (lit) "settings_select_lit" else "settings_select_item",
-            .semantic = .list_item,
-            .accessible_label = item,
-            .width = .grow,
-            .height = .{ .fixed = row_height },
-            .align_y = .center,
-            .padding_x = .sm,
-            .radius = .inner,
-            .clip_x = true,
-            .fill = if (lit) .selection else if (hovered) .hover else .none,
-        });
-        _ = try ymui.label(ctx, @src(), item, .{
-            .color = if (lit) .strong else .text,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        try tree.lower(ctx, div().with_id(id)
+            .tag(if (lit) "settings_select_lit" else "settings_select_item")
+            .semantic(.list_item).accessible_label(item).w(.grow).h(.{ .fixed = row_height })
+            .items_center().px(.sm).rounded(.inner).overflow_x_hidden()
+            .bg(if (lit) .selection else if (hovered) .hover else .none)
+            .child(elements.text(item).text_color(if (lit) .strong else .text)
+            .whitespace_nowrap()));
     }
     return picked;
 }
@@ -606,12 +574,9 @@ test "settings controls: select filters case-insensitively; Escape clears filter
         sel: Select = .{},
         picked: ?u32 = null,
         pub fn run(p: *@This(), c: *Context) Error!void {
-            _ = try ymui.column_begin(c, @src(), .{
-                .width = .grow,
-                .height = .grow,
-                .padding = .md,
-            });
-            defer ymui.column_end(c);
+            const column = try elements.open(c).begin_and_close(c, div().at(@src()).flex_col()
+                .w(.grow).h(.grow).p(.md));
+            defer column.end(c);
             const items = [_][]const u8{ "Alpha", "Beta", "Gamma" };
             if (try select(c, @src(), &p.sel, &items, 0, .{ .tag = "sel_test" })) |at| {
                 p.picked = at;
@@ -658,12 +623,9 @@ test "settings controls: clicking a dropdown item across separate press and rele
         sel: Select = .{},
         selected: u32 = 0,
         pub fn run(p: *@This(), c: *Context) Error!void {
-            _ = try ymui.column_begin(c, @src(), .{
-                .width = .grow,
-                .height = .grow,
-                .padding = .md,
-            });
-            defer ymui.column_end(c);
+            const column = try elements.open(c).begin_and_close(c, div().at(@src()).flex_col()
+                .w(.grow).h(.grow).p(.md));
+            defer column.end(c);
             const items = [_][]const u8{ "adaptive (default)", "off", "low", "medium", "high" };
             if (try select(c, @src(), &p.sel, &items, p.selected, .{ .tag = "thinking_sel" })) |at| {
                 p.selected = at;

@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
 const ymir_client = @import("ymir_client");
 const controls = @import("settings_controls.zig");
 const PageColumn = ymui.components.PageColumn;
@@ -351,7 +353,8 @@ pub fn draw(ctx: *ymui.Context, pool: *Pool) Error!void {
     else
         "Manage credential pool & failover";
 
-    _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    const toggle_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).gap(.sm)
+        .items_center());
     if (try ymui.Button.wide(ctx, @src(), toggle_label, .{
         .tag = "pool_toggle",
         .variant = .subtle,
@@ -362,7 +365,7 @@ pub fn draw(ctx: *ymui.Context, pool: *Pool) Error!void {
         }
         ctx.refresh(@src());
     }
-    ymui.row_end(ctx);
+    toggle_row.end(ctx);
 
     if (!pool.expanded) return;
 
@@ -539,7 +542,9 @@ fn draw_add_slot_form(ctx: *ymui.Context, pool: *Pool) Error!void {
         ctx.refresh(@src());
     }
 
-    _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).gap(.sm)
+        .items_center());
+    defer row.end(ctx);
     if (try ymui.Button.wide(ctx, @src(), "Add slot", .{
         .tag = "pool_add_slot",
         .variant = .secondary,
@@ -556,7 +561,6 @@ fn draw_add_slot_form(ctx: *ymui.Context, pool: *Pool) Error!void {
         pool.ask(.import_env);
         ctx.refresh(@src());
     }
-    ymui.row_end(ctx);
 }
 
 fn draw_slot_kind_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
@@ -695,7 +699,9 @@ fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
         "",
         false,
     );
-    _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).gap(.sm)
+        .items_center());
+    defer row.end(ctx);
     if (try ymui.Button.wide(ctx, @src(), "Add rule", .{
         .tag = "pool_add_rule",
         .variant = .subtle,
@@ -704,7 +710,6 @@ fn draw_failover_rules(ctx: *ymui.Context, pool: *Pool) Error!void {
         pool.submit_add_failover();
         ctx.refresh(@src());
     }
-    ymui.row_end(ctx);
 }
 
 fn draw_rule_scope_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
@@ -807,7 +812,9 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
         );
     }
 
-    _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).gap(.sm)
+        .items_center());
+    defer row.end(ctx);
     if (try ymui.Button.wide(ctx, @src(), "Save safety rails", .{
         .tag = "pool_save_cap",
         .variant = .secondary,
@@ -816,7 +823,6 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
         pool.ask(.set_safety_cap);
         ctx.refresh(@src());
     }
-    ymui.row_end(ctx);
 }
 
 fn pool_field(

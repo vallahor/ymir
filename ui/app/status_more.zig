@@ -5,6 +5,8 @@ const skills_menu = @import("skills_menu.zig");
 const Palette = @import("palette.zig").Palette;
 const native_subscription = @import("settings_providers.zig").native_subscription;
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 
@@ -177,12 +179,9 @@ pub fn draw_at(
     const center = leading + free + slot / 2;
     const tab = @abs(center - row_width / 2) < scale;
     const width = (if (tab) @as(f32, MORE_TAB_TOP) else PLAIN_WIDTH) * scale;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .{ .fixed = free + slot },
-        .height = .{ .fixed = ctx.metrics.line },
-        .align_x = .end,
-    });
-    defer ymui.row_end(ctx);
+    const bar = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .w(.{ .fixed = free + slot }).h(.{ .fixed = ctx.metrics.line }).justify_end());
+    defer bar.end(ctx);
     var held_fired = false;
     var left_free = free;
     if (placement.trust != null) {
@@ -193,14 +192,10 @@ pub fn draw_at(
         held_fired = try draw_held(ctx, held, left_free, scale);
     }
     const trusted = if (placement.trust) |root| try draw_trust(ctx, root, free, scale) else false;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "more_slot",
-        .width = .{ .fixed = slot },
-        .height = .{ .fixed = ctx.metrics.line },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    const more_slot = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .tag("more_slot").w(.{ .fixed = slot }).h(.{ .fixed = ctx.metrics.line })
+        .justify_center().items_center());
+    defer more_slot.end(ctx);
     const id = try ctx.make_id(@src(), .none);
     if (menu.opener != id) menu.* = .{ .opener = id, .requested = menu.requested };
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 1 });
@@ -211,17 +206,13 @@ pub fn draw_at(
     }
     const open = opening or menu.requested or menu.card != .none;
     const lit = open or hit.hovered or hit.ring;
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "status_more",
-        .semantic = .button,
-        .accessible_label = "More",
-        .states = hit.states(open, false),
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = ctx.metrics.line },
-        .align_x = .center,
-        .align_y = if (tab) .end else .center,
-    });
-    defer ymui.box_end(ctx);
+    const handle_tree = elements.open(ctx);
+    var handle = div().with_id(id).hit(hit).selected(open).tag("status_more").semantic(.button)
+        .accessible_label("More").w(.{ .fixed = width }).h(.{ .fixed = ctx.metrics.line })
+        .justify_center();
+    handle = if (tab) handle.items_end() else handle.items_center();
+    const handle_box = try handle_tree.begin_and_close(ctx, handle);
+    defer handle_box.end(ctx);
 
     // The plain hover square is taller than the hit row. The centered tab has no square.
     const half_line = ctx.metrics.line / 2;
@@ -238,18 +229,15 @@ pub fn draw_at(
             .color = hill_color(&ctx.options.theme, lit),
         } else null,
     });
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .height = .{ .fixed = if (tab) 2 * (half_line - MORE_DOTS_DROP * scale) else width },
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), "⋯", .{
-        .tag = "more_dots",
-        .color = if (lit) .text else .muted,
-        .icon = .more,
-        .icon_size = .medium,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().at(@src())
+            .h(.{ .fixed = if (tab) 2 * (half_line - MORE_DOTS_DROP * scale) else width })
+            .items_center().child(elements.text("⋯").tag("more_dots")
+            .text_color(if (lit) .text else .muted).icon(.more).icon_size(.medium)
+            .whitespace_nowrap()));
+    }
     ymui.box_end(ctx);
     if (trusted) return .trust;
     if (held_fired) return .held_continue;
@@ -290,34 +278,13 @@ fn draw_held(ctx: *Context, held: Held, free: f32, scale: f32) Error!bool {
     if (width > room) return false;
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{});
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "status_held_continue",
-        .semantic = .button,
-        .accessible_label = label,
-        .states = hit.states(false, false),
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = ctx.metrics.line },
-        .align_x = .center,
-        .align_y = .center,
-        .fill = if (hit.hovered) .hover else .input,
-        .border = .thin,
-        .border_color = if (hit.hovered) .border_focus else .border,
-        .overlay_border = true,
-        .radius = .inner,
-    });
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .small,
-        .color = if (hit.hovered) .strong else .text,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
+    try draw_status_button(ctx, id, hit, "status_held_continue", label, width);
     if (hit.hovered) {
         var tip_buf: [HELD_TIP_BYTES_MAX]u8 = undefined;
         const tip = std.mem.print(&tip_buf, HELD_TIP, .{held.items}) catch held.items;
         try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     }
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = gap } });
-    ymui.box_end(ctx);
+    try draw_gap(ctx, gap);
     return hit.fired();
 }
 
@@ -329,36 +296,40 @@ fn draw_trust(ctx: *Context, root: []const u8, free: f32, scale: f32) Error!bool
     if (width > free - 2 * gap) return false;
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{});
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "status_trust",
-        .semantic = .button,
-        .accessible_label = TRUST_LABEL,
-        .states = hit.states(false, false),
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = ctx.metrics.line },
-        .align_x = .center,
-        .align_y = .center,
-        .fill = if (hit.hovered) .hover else .input,
-        .border = .thin,
-        .border_color = if (hit.hovered) .border_focus else .border,
-        .overlay_border = true,
-        .radius = .inner,
-    });
-    _ = try ymui.label(ctx, @src(), TRUST_LABEL, .{
-        .role = .small,
-        .color = if (hit.hovered) .strong else .text,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
+    try draw_status_button(ctx, id, hit, "status_trust", TRUST_LABEL, width);
     if (hit.hovered) {
         var buffer: [TRUST_TIP_BYTES_MAX]u8 = undefined;
         const folder = if (root.len > 0) root else "The working tree";
         const tip = std.mem.print(&buffer, TRUST_TIP, .{folder}) catch folder;
         try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
     }
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = gap } });
-    ymui.box_end(ctx);
+    try draw_gap(ctx, gap);
     return hit.fired();
+}
+
+/// The bordered small button of the status row (Trust, Continue).
+fn draw_status_button(
+    ctx: *Context,
+    id: ymui.Id,
+    hit: ymui.element.Interaction,
+    tag: []const u8,
+    label: []const u8,
+    width: f32,
+) Error!void {
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button)
+        .accessible_label(label).w(.{ .fixed = width }).h(.{ .fixed = ctx.metrics.line })
+        .justify_center().items_center().bg(if (hit.hovered) .hover else .input).border(.thin)
+        .border_color(if (hit.hovered) .border_focus else .border).overlay_border()
+        .rounded(.inner).child(elements.text(label).text_role(.small)
+        .text_color(if (hit.hovered) .strong else .text).whitespace_nowrap()));
+}
+
+fn draw_gap(ctx: *Context, gap: f32) Error!void {
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).w(.{ .fixed = gap }));
 }
 
 const Tab = enum { skills, plugins, payload, profiler };
@@ -445,23 +416,14 @@ pub fn draw_bar(
             .payload, .profiler => false,
         };
         const hot = hit.hovered or hit.ring;
-        try ymui.element.box_open(ctx, id, .{
-            .tag = "status_more_" ++ @tagName(tab),
-            .semantic = .button,
-            .accessible_label = labels[i],
-            .states = hit.states(selected, !usable),
-            .width = .{ .fixed = widths[i] },
-            .height = .{ .fixed = 24 * scale },
-            .align_x = .center,
-            .align_y = .center,
-            .fill = if (selected) .selection else if (hot) .hover else .none,
-            .radius = .pill,
-        });
-        _ = try ymui.label(ctx, @src(), labels[i], .{
-            .role = .small,
-            .color = if (!usable) .faint else if (hot or selected) .strong else .muted,
-            .wrap = .none,
-        });
+        const chip_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
+            .selected(selected).disabled(!usable).tag("status_more_" ++ @tagName(tab))
+            .semantic(.button).accessible_label(labels[i]).w(.{ .fixed = widths[i] })
+            .h(.{ .fixed = 24 * scale }).justify_center().items_center()
+            .bg(if (selected) .selection else if (hot) .hover else .none).rounded(.pill)
+            .child(elements.text(labels[i]).text_role(.small)
+            .text_color(if (!usable) .faint else if (hot or selected) .strong else .muted)
+            .whitespace_nowrap()));
         if (!usable) try ymui.Tooltip.new(id)
             .text(switch (tab) {
                 .skills => if (availability == .loading)
@@ -486,7 +448,7 @@ pub fn draw_bar(
                 menu.skill_card = picker.detail_card;
             } else ctx.refresh(@src());
         }
-        ymui.box_end(ctx);
+        chip_box.end(ctx);
     }
     if (menu.plugins_open) {
         const bar_top = row.y - (BAR_HEIGHT + BAR_GAP) * scale;
@@ -528,20 +490,11 @@ fn draw_plugins(
     defer ymui.Overlay.end(ctx);
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{});
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "plugin_subscription",
-        .semantic = .button,
-        .accessible_label = name,
-        .states = hit.states(false, false),
-        .width = .grow,
-        .height = .{ .fixed = height },
-        .padding_x = .sm,
-        .align_y = .center,
-        .clip_x = true,
-        .fill = if (hit.hovered or hit.ring) .hover else .none,
-        .radius = .inner,
-    });
-    _ = try ymui.label(ctx, @src(), name, .{ .wrap = .none });
-    ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().with_id(id).hit(hit).tag("plugin_subscription").semantic(.button)
+        .accessible_label(name).w(.grow).h(.{ .fixed = height }).px(.sm).items_center()
+        .overflow_x_hidden().bg(if (hit.hovered or hit.ring) .hover else .none).rounded(.inner)
+        .child(elements.text(name).whitespace_nowrap()));
     return hit.fired();
 }

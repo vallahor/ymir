@@ -43,6 +43,7 @@ const Chevron = components.Chevron;
 const Rule = components.Rule;
 const KeyHint = components.KeyHint;
 const OptionRow = components.OptionRow;
+const ChoiceRow = components.ChoiceRow;
 const SideRow = components.SideRow;
 const TextLine = components.TextLine;
 const TabBody = components.TabBody;
@@ -222,6 +223,8 @@ fn section_kit(window: *Window) Element {
             .child(Label.small("Copy name").text_color(.muted)))))
         .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
         .child(OptionRow.new(.{ .hint = "2", .label = "Postgres", .keyed = true }))
+        .child(ChoiceRow.new(.{ .height = ctx.metrics.line + 4, .keyed = true })
+            .child(Label.new("Main")).child(Label.muted("idle")))
         .child(
         div().flex_row().gap(.sm).items_center()
             .child(Label.small("IconTile:").text_color(.muted))
