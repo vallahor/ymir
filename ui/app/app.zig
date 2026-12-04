@@ -5281,13 +5281,12 @@ pub const App = struct {
     /// The notice line above the status row: aligned with the row, its close at the right.
     fn draw_notice(app: *App, ctx: *Context, center: Center) Error!void {
         const width = app.status_width(ctx, center.width);
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "notice_row",
-            .width = .{ .fixed = width },
-        });
-        defer ymui.column_end(ctx);
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .justify_center());
+        defer row.end(ctx);
+        const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("notice_row").flex_col().w(.{ .fixed = width }));
+        defer column.end(ctx);
         const link = app.rebuild.log_link(&app.composer);
         if (try app.composer.draw_notice(ctx, width, link)) app.rebuild.open_log();
     }
