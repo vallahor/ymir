@@ -2024,7 +2024,7 @@ pub const App = struct {
 
     /// The keep of view `id`, made when it has none. The oldest goes at the limit. Null: the
     /// id does not fit, or no memory for a new keep (the view's choices are then not kept).
-    fn panel_keep_entry(app: *App, id: []const u8) ?*SessionPanelKeep {
+    pub fn panel_keep_entry(app: *App, id: []const u8) ?*SessionPanelKeep {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return null;
         if (app.find_session_panel_keep(id)) |idx| return &app.session_panel_keeps.items[idx];
         if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
@@ -2064,7 +2064,7 @@ pub const App = struct {
     }
 
     /// The view the diff panel belongs to: the active worker tab's, else the session's.
-    fn diff_view_id(app: *const App) ?session_views.Id {
+    pub fn diff_view_id(app: *const App) ?session_views.Id {
         if (app.active_worker_tab()) |tab| return .of(app.worker_tab_id(tab));
         const id = app.current() orelse return null;
         return .of(id);

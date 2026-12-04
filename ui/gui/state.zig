@@ -66,7 +66,38 @@ pub const Dock = struct {
         try app_state.write_docks(out, &self.docks);
     }
 };
+pub const ViewState = struct {
+    id: SessionId,
+    surface: @import("ymir_app").diff_view.Surface = .diff,
+    file: []const u8 = "",
+    file_shown: bool = false,
+    pick: @import("ymir_app").diff_view.Pick = .changes,
+    turn: u32 = 0,
+    first: u32 = 0,
+    picked: ?u32 = null,
+    open_files: []const bool = &.{},
+    top: u32 = 0,
+    away: bool = false,
+    rows_seen: u32 = 0,
+    query: []const u8 = "",
+    finding: bool = false,
+    folds: Folds = .{},
+};
+pub const Folds = struct {
+    open: []const u16 = &.{},
+    groups_open: []const u16 = &.{},
+    turn_folds_open: []const u16 = &.{},
+    calls_closed: []const u16 = &.{},
+    output_closed: []const u16 = &.{},
+    output_full: []const u16 = &.{},
+    output_wrap: []const u16 = &.{},
+    output_wrap_set: []const u16 = &.{},
+    input_executed: []const u16 = &.{},
+    diff_full: []const u16 = &.{},
+    notice_details_open: []const u16 = &.{},
+};
 pub const State = struct {
+    view_states: []const ViewState = &.{},
     version: u32 = 1,
     pinned_projects: []const ProjectId = &.{},
     pinned_sessions: []const SessionId = &.{},

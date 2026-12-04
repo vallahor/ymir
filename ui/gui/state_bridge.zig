@@ -24,6 +24,37 @@ pub fn restore_with_images(
     db: ?Db,
 ) Allocator.Error!void {
     std.debug.assert(app.current() == null and app.views.items.len == 0);
+    const entries = state.view_states;
+    for (entries[entries.len -| App.SESSION_PANEL_KEEPS_MAX..]) |entry| {
+        if (!valid_id(entry.id.bytes)) continue;
+        const keep = app.panel_keep_entry(entry.id.bytes) orelse return error.OutOfMemory;
+        keep.surface = entry.surface;
+        if (entry.file.len <= keep.file.bytes.len) {
+            @memcpy(keep.file.bytes[0..entry.file.len], entry.file);
+            keep.file.len = @intCast(entry.file.len);
+            keep.file.shown = entry.file_shown;
+        }
+        if (entry.open_files.len <= keep.diff.open_mask.len) {
+            keep.diff.seen = true;
+            keep.diff.pick = entry.pick;
+            keep.diff.turn = entry.turn;
+            keep.diff.first = entry.first;
+            keep.diff.picked_file = entry.picked;
+            keep.diff.open_count = @intCast(entry.open_files.len);
+            @memcpy(keep.diff.open_mask[0..entry.open_files.len], entry.open_files);
+        }
+        keep.choices.last_first = entry.top;
+        keep.choices.away = entry.away;
+        keep.choices.rows_seen = entry.rows_seen;
+        if (entry.query.len <= keep.choices.query.len) {
+            keep.choices.len = @intCast(entry.query.len);
+            keep.choices.shown = entry.finding;
+            @memcpy(keep.choices.query[0..entry.query.len], entry.query);
+        }
+        inline for (@typeInfo(saved.Folds).@"struct".field_names) |field| {
+            for (@field(entry.folds, field)) |index| @field(keep.choices, field).set(index);
+        }
+    }
     app.contrast = state.settings.contrast;
     app.shadows = state.settings.shadows;
     app.reduce_motion = state.settings.reduce_motion;
@@ -240,6 +271,7 @@ pub fn capture(
     now_ms: i64,
 ) Allocator.Error!void {
     var next = state.*;
+    next.view_states = try capture_views(arena, app);
     if (app.chat_rich_blocks_changed) next.settings.chat_rich_blocks = app.view.chat_rich_blocks;
     next.settings.shadows = app.shadows;
     next.settings.contrast = app.contrast;
@@ -453,6 +485,60 @@ pub fn capture(
     else
         null;
     state.* = next;
+}
+
+/// Store only user choices. The active tab has not gone through the leave callback yet.
+fn capture_views(arena: Allocator, app: *const App) Allocator.Error![]const saved.ViewState {
+    const active = app.diff_view_id();
+    const parked = app.session_panel_keeps.items;
+    const out = try arena.alloc(saved.ViewState, App.SESSION_PANEL_KEEPS_MAX);
+    var count: usize = 0;
+    for (0..parked.len + @intFromBool(active != null)) |i| {
+        const live = i == parked.len;
+        const id = if (live) active.?.text() else parked[i].session.text();
+        if (!live) {
+            if (active) |shown| if (std.mem.eql(u8, shown.text(), id)) continue;
+        }
+        if (count == out.len) {
+            @memmove(out[0 .. count - 1], out[1..count]);
+            count -= 1;
+        }
+        var diff: screens.diff_view.PanelKeep = .{};
+        if (live) {
+            if (app.diff_put) |pending| diff = pending.keep else app.diff.save_keep(&diff, 0, 0);
+        } else diff = parked[i].diff;
+        const path = if (live) app.files.open_path() orelse "" else parked[i].file.bytes[0..parked[i].file.len];
+        var entry: saved.ViewState = .{
+            .id = .{ .bytes = try arena.dupe(u8, id) },
+            .file = try arena.dupe(u8, path),
+            .file_shown = if (live) app.diff.file_shown else parked[i].file.shown,
+            .surface = if (live) app.diff.surface else parked[i].surface,
+            .pick = diff.pick,
+            .turn = diff.turn,
+            .first = diff.first,
+            .picked = diff.picked_file,
+            .open_files = try arena.dupe(bool, diff.open_mask[0..diff.open_count]),
+        };
+        const view = if (app.active_worker_tab() == null) &app.view else &app.worker_view;
+        entry.away = if (live) view.away else parked[i].choices.away;
+        entry.top = if (live) view.last_first else parked[i].choices.last_first;
+        entry.rows_seen = if (live) view.rows_seen else parked[i].choices.rows_seen;
+        entry.finding = if (live) view.find.shown else parked[i].choices.shown;
+        entry.query = try arena.dupe(u8, if (live)
+            view.find.query[0..view.find.len]
+        else
+            parked[i].choices.query[0..parked[i].choices.len]);
+        inline for (@typeInfo(saved.Folds).@"struct".field_names) |field| {
+            const bits = if (live) &@field(view, field) else &@field(parked[i].choices, field);
+            const rows = try arena.alloc(u16, bits.count());
+            var iter = bits.iterator(.{});
+            for (rows) |*row| row.* = @intCast(iter.next().?);
+            @field(entry.folds, field) = rows;
+        }
+        out[count] = entry;
+        count += 1;
+    }
+    return out[0..count];
 }
 
 fn capture_draft(
