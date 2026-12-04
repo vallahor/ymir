@@ -2043,9 +2043,13 @@ pub const App = struct {
         entry.choices.exchange(app.timeline_of(shown.text()));
         entry.surface = app.diff.surface;
         entry.terminal = app.terminals.selected;
-        app.diff.save_keep(&entry.diff, 0, 0);
+        app.keep_diff(&entry.diff);
         app.git.save_keep(&entry.git);
         app.save_file_keep(&entry.file);
+    }
+
+    fn keep_diff(app: *const App, keep: *diff_view.PanelKeep) void {
+        if (app.diff_put) |pending| keep.* = pending.keep else app.diff.save_keep(keep, 0, 0);
     }
 
     fn save_file_keep(app: *const App, keep: *FileKeep) void {
@@ -2083,7 +2087,7 @@ pub const App = struct {
                 entry.choices.exchange(app.timeline_of(old.text()));
                 entry.surface = app.diff.surface;
                 entry.terminal = app.terminals.selected;
-                app.diff.save_keep(&entry.diff, 0, 0);
+                app.keep_diff(&entry.diff);
                 app.save_file_keep(&entry.file);
             }
         }
@@ -2159,6 +2163,7 @@ pub const App = struct {
         if (app.find_session_panel_keep(id)) |idx| {
             const entry = &app.session_panel_keeps.items[idx];
             app.diff.load_keep(&entry.diff);
+            if (entry.diff.seen) app.diff_put = .{ .view = entry.session, .keep = entry.diff };
             app.git.load_keep(&entry.git);
             app.load_file_keep(&entry.file);
         } else {
