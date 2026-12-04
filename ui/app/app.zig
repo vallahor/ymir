@@ -2050,6 +2050,10 @@ pub const App = struct {
 
     fn keep_diff(app: *const App, keep: *diff_view.PanelKeep) void {
         if (app.diff_put) |pending| keep.* = pending.keep else app.diff.save_keep(keep, 0, 0);
+        const find = &app.diff.find;
+        keep.query_len = find.len;
+        keep.finding = find.shown;
+        @memcpy(keep.query[0..find.len], find.query[0..find.len]);
     }
 
     fn save_file_keep(app: *const App, keep: *FileKeep) void {
@@ -2148,10 +2152,14 @@ pub const App = struct {
 
     fn restore_surface(app: *App, id: []const u8) void {
         app.diff.surface = .diff;
+        app.diff.find = .{};
         app.terminals.selected = null;
         const i = app.find_session_panel_keep(id) orelse return;
         const keep = &app.session_panel_keeps.items[i];
         app.diff.surface = keep.surface;
+        app.diff.find.len = keep.diff.query_len;
+        app.diff.find.shown = keep.diff.finding;
+        @memcpy(app.diff.find.query[0..keep.diff.query_len], keep.diff.query[0..keep.diff.query_len]);
         const terminal = keep.terminal orelse return;
         for (app.terminals.slots) |slot| if (slot) |tab| {
             if (tab.id == terminal) app.terminals.selected = terminal;

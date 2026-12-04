@@ -81,6 +81,8 @@ pub const ViewState = struct {
     rows_seen: u32 = 0,
     query: []const u8 = "",
     finding: bool = false,
+    diff_query: []const u8 = "",
+    diff_finding: bool = false,
     folds: Folds = .{},
 };
 pub const Folds = struct {

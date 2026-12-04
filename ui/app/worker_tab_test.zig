@@ -241,6 +241,22 @@ test "view keep: worker find" {
     try T.expectEqualStrings("a", app.worker_view.find.query[0..app.worker_view.find.len]);
 }
 
+test "view keep: worker diff query" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.diff.find.query[0] = 'a';
+    app.diff.find.len = 1;
+    app.open_worker(1);
+    app.diff.find.query[0] = 'b';
+    app.diff.find.len = 1;
+    app.open_worker(0);
+    try T.expectEqualStrings("a", app.diff.find.query[0..app.diff.find.len]);
+}
+
 test "view keep: worker folds" {
     var app: App = .init(gpa);
     defer app.deinit();
