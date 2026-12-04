@@ -3905,3 +3905,120 @@ test "timeline view: nothing in a narrowed pane draws past its clip" {
         return error.TextPastClip;
     }
 }
+
+// no reference test: the table wrap is a user request (2026-12-04): cells wrap at word breaks
+// inside their columns, rows grow to the tallest cell, nothing scrolls sideways or clips.
+const TABLE_WORKERS = "| Worker | Estado | Progresso |\n" ++
+    "|---|---|---|\n" ++
+    "| HS1 | rodando | Leu `ui/app/timeline_view.zig` e mediu as colunas; " ++
+    "nada desde a última mensagem |\n" ++
+    "| HS2 | rodando | Adiciona `OverlayBar` ao kit para blocos de código e saída |\n" ++
+    "| W3 | parado | Esperando revisão do lote em `tools/worker_profiles.zig` |\n" ++
+    "| W4 | rodando | Ainda sem cor no tema Targino; falta medir o contraste |\n" ++
+    "| W5 | concluído | Testes verdes, `zig build check -Dgui` passou |\n" ++
+    "| W6 | rodando | Move `tools/gate.lua` para Zig, com os passos do gate |\n" ++
+    "| W7 | falhou | Erro de compilação em `ui/ymui/table.zig`, linha 207 |\n" ++
+    "\nafter";
+
+fn table_frame(width: f32) !MarkdownFrame {
+    var f = try MarkdownFrame.init(TABLE_WORKERS);
+    errdefer f.deinit();
+    f.renderer.frame_metrics.size.width = width;
+    f.renderer.frame_metrics.size.height = 1200;
+    f.lines = 60;
+    _ = try f.record();
+    return f;
+}
+
+test "markdown table: a table wider than the chat wraps each cell inside its column" {
+    var wide = try table_frame(1600);
+    defer wide.deinit();
+    const wide_box = try tag_box(&wide, "markdown_table");
+    var f = try table_frame(420);
+    defer f.deinit();
+    const result = try f.frame();
+    const box = try tag_box(&f, "markdown_table");
+    const list = try tag_box(&f, "timeline");
+    try testing.expect(box.x >= list.x and box.x + box.width <= list.x + list.width + 0.5);
+    // The rows grow to their tallest cell.
+    try testing.expect(box.height > wide_box.height + 1);
+    var rules: [8]f32 = undefined;
+    var rule_count: usize = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .rectangle or cmd.box.width > 2) continue;
+        if (@abs(cmd.box.height - box.height) > 1) continue;
+        if (cmd.box.x <= box.x or cmd.box.x >= box.x + box.width) continue;
+        if (rule_count == rules.len) return error.TooManyRules;
+        rules[rule_count] = cmd.box.x;
+        rule_count += 1;
+    }
+    try testing.expectEqual(2, rule_count);
+    var texts: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.y < box.y or cmd.box.y >= box.y + box.height) continue;
+        texts += 1;
+        const left = cmd.box.x;
+        const right = cmd.box.x + cmd.box.width;
+        if (left < box.x or right > box.x + box.width + 0.5) return error.TextPastTable;
+        for (rules[0..rule_count]) |x| {
+            if (right > x + 0.5 and left < x - 0.5) {
+                std.debug.print("ACROSS {s} {d}..{d} rule {d}\n", .{
+                    result.bytes(cmd.kind.text.text), left, right, x,
+                });
+                return error.TextAcrossColumn;
+            }
+        }
+    }
+    try testing.expect(texts > 24);
+}
+
+test "markdown table: a table that fits keeps one line per row" {
+    var f = try table_frame(1600);
+    defer f.deinit();
+    const result = try f.frame();
+    const box = try tag_box(&f, "markdown_table");
+    const list = try tag_box(&f, "timeline");
+    const pitch = f.view.pixel_chat.body_line + 12;
+    try testing.expectApproxEqAbs(8 * pitch, box.height, 0.01);
+    try testing.expect(box.width < list.width);
+    var texts: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.y < box.y or cmd.box.y >= box.y + box.height) continue;
+        texts += 1;
+        const top = @floor((cmd.box.y - box.y) / pitch);
+        const bottom = @floor((cmd.box.y + cmd.box.height - 0.01 - box.y) / pitch);
+        try testing.expectEqual(top, bottom);
+    }
+    try testing.expect(texts >= 24);
+}
+
+test "markdown table: hover shows Copy as CSV and Copy as Markdown, each copies its form" {
+    const source = "| a | b, c |\n|---|---|\n| say \"hi\" | `x.zig` |";
+    var f = try MarkdownFrame.init("Intro\n\n" ++ source ++ "\n\nafter");
+    defer f.deinit();
+    _ = try f.record();
+    try testing.expect(f.ctx.find_tag("copy_table_csv") == null);
+    try testing.expect(f.ctx.find_tag("copy_table_md") == null);
+    try f.renderer.move_to(f.ctx, "markdown_table");
+    _ = try f.record();
+    const table = try tag_box(&f, "markdown_table");
+    const csv = try tag_box(&f, "copy_table_csv");
+    const md = try tag_box(&f, "copy_table_md");
+    // At the top right of the header row, Markdown last.
+    const header = f.view.pixel_chat.body_line + 12;
+    try testing.expect(csv.x + csv.width <= md.x + 0.5);
+    try testing.expect(md.x + md.width <= table.x + table.width);
+    try testing.expect(md.y >= table.y and md.y + md.height <= table.y + header + 0.5);
+    try testing.expectEqualStrings("Copy as CSV", try tip_of(&f, "copy_table_csv"));
+    try testing.expectEqualStrings("Copy as Markdown", try tip_of(&f, "copy_table_md"));
+    try click(&f, try Testing.center_of(f.ctx, "copy_table_csv"));
+    try testing.expectEqualStrings(
+        "a,\"b, c\"\r\n\"say \"\"hi\"\"\",x.zig",
+        f.renderer.clipboard_text(),
+    );
+    try click(&f, try Testing.center_of(f.ctx, "copy_table_md"));
+    try testing.expectEqualStrings(source, f.renderer.clipboard_text());
+    try testing.expectEqual(null, f.view.cursor);
+}
