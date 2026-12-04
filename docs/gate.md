@@ -17,9 +17,19 @@ is `tools/gate/gate.zig`.
    the parity recipe.
 4. It runs the steps in this order, each with its log file: `fetch` (`zig build --fetch`), `fmt`
    (`zig fmt --check --exclude zig-pkg .`), `test` (`zig build test -Dgui --summary all`), `conformance`,
-   `doc_check`, `reference_tests` (with BASE), `parity` (`zig build codemode_parity`) and `headless`
-   (`zig build headless -Dgui`). Each build gets `-j2`. Parity runs only when both pins match.
-5. It removes the clone folder at the end.
+   `doc_check` and `headless` (`zig build headless -Dgui -Dheadless_jobs=N`). Each build gets `-j2`.
+   The port parity checks ended (user decision 2026-12-03,
+   `docs/lessons/decisions/port-parity-checks-end.md`): `reference_tests` (with BASE) and `parity`
+   (`zig build codemode_parity`) run only when `-Dgate_steps` names them. Parity runs only when both
+   pins match.
+5. The headless step runs N scripts at a time (`-Dgate_case_jobs`, default twice `-Dgate_jobs`). Each
+   script has its own root, home and fake provider; its lines wait in a buffer and print in script
+   order, so the log is the same as one script at a time. The scripts in `SERIAL`
+   (`tools/gate/headless_check.zig`, each with its reason) run alone.
+6. With `-Dgate_tag`, a gate where every default step ran and passed makes the local tag `green/SHA`
+   (the full SHA of REV) in the source repository. It does not push. A failed step, or a
+   `-Dgate_steps` list without a default step, gives no tag and prints why.
+7. It removes the clone folder at the end.
 
 The output folder `OUT/gate-SHA` (SHA: the first 8 hex digits of REV) holds:
 
@@ -34,12 +44,14 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 
 | Option | Effect |
 |---|---|
-| `-Dgate_steps=fmt,doc_check` | runs only these steps (names from the list above; default: all) |
+| `-Dgate_steps=fmt,doc_check` | runs only these steps (names from the list above; default: all but `reference_tests` and `parity`) |
 | `-Dgate_reference=BIN` | the reference `ymir-server`; `fake_provider` is beside it. Default: `.ymir/local/runs/yw_3d057929e447a8cb/ref-a0301b53d/ymir-server` in the main checkout. A relative path is under the main checkout: the parent of `git rev-parse --git-common-dir` for a lane worktree, or the checkout that `objects/info/alternates` names for a shared clone |
 | `-Dgate_fff=LIB` | the fff library. Default: `YMIR_FFF_LIB`, else `ymir-gate/current/libfff_c.*` in the user cache folder (the preview build below makes it) |
 | `-Dgate_out=DIR` | the folder of `gate-SHA` (default `.ymir/local/runs` in the checkout) |
 | `-Dgate_path=DIRS` | folders put first on `PATH`. Default on macOS: `/opt/homebrew/bin` when it exists, for `rg` |
 | `-Dgate_jobs=N` | `-jN` of each build (default 2) |
+| `-Dgate_case_jobs=N` | the headless scripts at a time (default: twice `-Dgate_jobs`) |
+| `-Dgate_tag` | tags REV `green/SHA` when every default step passes (local, no push) |
 | `-Dgate_keep` | keeps the clone folder and prints its path |
 
 ## The preview build

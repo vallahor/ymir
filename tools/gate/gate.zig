@@ -2,14 +2,16 @@
 //! (docs/gate.md).
 //!
 //!   gate --zig ZIG [--reference BIN] [--fff LIB] [--out DIR] [--path DIRS]
-//!        [--steps a,b] [--jobs N] [--keep] REV BASE
+//!        [--steps a,b] [--jobs N] [--case-jobs N] [--tag] [--keep] REV BASE
 //!
 //! Run it from a checkout. It makes a shared clone of the repository at REV in a new folder
 //! under the user cache folder (outside any git repository), with its own HOME and TMPDIR
 //! (USERPROFILE, TEMP and TMP on Windows). It checks the SHA-256 pins of the reference binaries,
 //! runs each step with ZIG in the clone and writes OUT/gate-SHA/: STEP.log per step, env.txt
 //! (zig, revision, folders and pins), root (the clone folder) and summary.txt with one line per
-//! step and DONE at the end. Parity runs only when the pins match. The clone folder is removed
+//! step and DONE at the end. The default steps leave out parity and reference_tests (the port
+//! is done); --steps names them. Parity runs only when the pins match. --tag makes the local
+//! tag green/SHA on REV when every default step ran and passed. The clone folder is removed
 //! at the end unless --keep.
 //! Exit 0 when every step exits 0, 1 when a step or the clone fails, 2 on a usage error.
 const std = @import("std");
@@ -19,7 +21,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const USAGE = "usage: gate --zig ZIG [--reference BIN] [--fff LIB] " ++
-    "[--out DIR] [--path DIRS] [--steps a,b] [--jobs N] [--keep] REV BASE\n";
+    "[--out DIR] [--path DIRS] [--steps a,b] [--jobs N] [--case-jobs N] [--tag] [--keep] " ++
+    "REV BASE\n";
 const GIT_SECONDS_MAX = 600;
 /// The largest reference binary that the pin check reads.
 const PIN_BYTES_MAX: u64 = 1 << 30;
@@ -51,9 +54,21 @@ pub const Step = enum {
 };
 pub const StepSet = std.enums.EnumSet(Step);
 
-/// The steps of a comma list; an empty list is every step.
+/// The steps of a gate with no --steps: the port parity checks ended (user decision
+/// 2026-12-03, docs/lessons/decisions/port-parity-checks-end.md), so parity and
+/// reference_tests run only when --steps names them.
+pub const DEFAULT_STEPS: StepSet = .initMany(&.{
+    .fetch,
+    .fmt,
+    .@"test",
+    .conformance,
+    .doc_check,
+    .headless,
+});
+
+/// The steps of a comma list; an empty list is the default steps.
 pub fn parse_steps(text: []const u8) error{UnknownStep}!StepSet {
-    if (text.len == 0) return .full;
+    if (text.len == 0) return DEFAULT_STEPS;
     var set: StepSet = .empty;
     var it = std.mem.splitScalar(u8, text, ',');
     while (it.next()) |name| {
@@ -185,8 +200,12 @@ const Options = struct {
     fff: []const u8 = "",
     out: []const u8 = "",
     path: []const u8 = "",
-    steps: StepSet = .full,
+    steps: StepSet = DEFAULT_STEPS,
     jobs: u16 = 2,
+    /// The headless scripts at a time; 0: twice `jobs`.
+    case_jobs: u16 = 0,
+    /// Tag REV green/SHA in the repository when every default step ran and passed.
+    tag: bool = false,
     keep: bool = false,
     rev: []const u8 = "",
     base: []const u8 = "",
@@ -206,6 +225,8 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
             @"--path",
             @"--steps",
             @"--jobs",
+            @"--case-jobs",
+            @"--tag",
             @"--keep",
         };
         const flag = std.meta.stringToEnum(Flag, arg) orelse {
@@ -221,6 +242,10 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
             o.keep = true;
             continue;
         }
+        if (flag == .@"--tag") {
+            o.tag = true;
+            continue;
+        }
         i += 1;
         if (i >= args.len) return error.Usage;
         const value = args[i];
@@ -232,7 +257,11 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
             .@"--path" => o.path = value,
             .@"--steps" => o.steps = parse_steps(value) catch return error.Usage,
             .@"--jobs" => o.jobs = std.fmt.parseInt(u16, value, 10) catch return error.Usage,
-            .@"--keep" => unreachable,
+            .@"--case-jobs" => {
+                o.case_jobs = std.fmt.parseInt(u16, value, 10) catch return error.Usage;
+                if (o.case_jobs == 0) return error.Usage;
+            },
+            .@"--keep", .@"--tag" => unreachable,
         }
     }
     if (o.zig.len == 0 or o.rev.len == 0 or o.base.len == 0) return error.Usage;
@@ -460,6 +489,10 @@ fn gate_in_root(
 
     var failed = false;
     const jobs = try arena.print("-j{d}", .{options.jobs});
+    const case_jobs: u32 = if (options.case_jobs > 0)
+        options.case_jobs
+    else
+        2 * @as(u32, options.jobs);
     for (std.enums.values(Step)) |step| {
         if (!options.steps.contains(step)) continue;
         if (step == .parity and parity_blocked != null) {
@@ -471,6 +504,7 @@ fn gate_in_root(
         const argv = try step_argv(arena, step, .{
             .zig = options.zig,
             .jobs = jobs,
+            .case_jobs = case_jobs,
             .base = options.base,
             .reference = reference,
         });
@@ -484,12 +518,52 @@ fn gate_in_root(
     try summary.writeAll("DONE\n");
     try summary.flush();
     try output.print("gate: {s}\n", .{summary_path});
+    if (options.tag) try tag_green(arena, io, output, places, .{
+        .failed = failed,
+        .default_steps = options.steps.supersetOf(DEFAULT_STEPS),
+    });
     return if (failed) 1 else 0;
+}
+
+/// The end of a gate run, for its green tag.
+pub const TagRun = struct { failed: bool, default_steps: bool };
+
+/// Why a gate gives no green tag; null when it does.
+pub fn tag_refusal(run: TagRun) ?[]const u8 {
+    if (run.failed) return "a step failed";
+    if (!run.default_steps) return "--steps left out a default step";
+    return null;
+}
+
+/// The local tag green/SHA on REV in the source repository after a gate where every default
+/// step ran and passed. No push.
+fn tag_green(
+    arena: Allocator,
+    io: Io,
+    output: common.Output,
+    places: Places,
+    run: TagRun,
+) GateError!void {
+    if (tag_refusal(run)) |why| {
+        try output.print("gate: no tag: {s}\n", .{why});
+        return;
+    }
+    const name = try arena.print("green/{s}", .{places.commit});
+    const r = try common.run(arena, io, &.{
+        "git", "-C", places.repo, "tag", name, places.commit,
+    }, .{ .timeout_seconds = GIT_SECONDS_MAX });
+    if (!r.ok()) {
+        const why = std.mem.trim(u8, r.stderr, " \t\r\n");
+        try output.print("gate: no tag {s}: {s}\n", .{ name, why });
+        return;
+    }
+    try output.print("gate: tagged {s}\n", .{name});
 }
 
 const StepInputs = struct {
     zig: []const u8,
     jobs: []const u8,
+    case_jobs: u32,
     base: []const u8,
     reference: []const u8,
 };
@@ -512,7 +586,14 @@ fn step_argv(arena: Allocator, step: Step, in: StepInputs) error{OutOfMemory}![]
             z,                                                          "build", "codemode_parity",
             try arena.print("-Dparity_reference={s}", .{in.reference}), j,
         }),
-        .headless => arena.dupe([]const u8, &.{ z, "build", "headless", "-Dgui", j }),
+        .headless => arena.dupe([]const u8, &.{
+            z,
+            "build",
+            "headless",
+            "-Dgui",
+            j,
+            try arena.print("-Dheadless_jobs={d}", .{in.case_jobs}),
+        }),
     };
 }
 
@@ -583,7 +664,12 @@ test "gate: the step list takes known names only" {
     try std.testing.expectEqual(2, some.count());
     try std.testing.expect(some.contains(.fmt));
     try std.testing.expect(some.contains(.doc_check));
-    try std.testing.expectEqual(std.enums.values(Step).len, (try parse_steps("")).count());
+    const default = try parse_steps("");
+    try std.testing.expectEqual(std.enums.values(Step).len - 2, default.count());
+    try std.testing.expect(!default.contains(.parity));
+    try std.testing.expect(!default.contains(.reference_tests));
+    try std.testing.expect(default.contains(.headless));
+    try std.testing.expect((try parse_steps("parity,reference_tests")).contains(.parity));
     try std.testing.expectError(error.UnknownStep, parse_steps("fmt,lint"));
 }
 
@@ -676,4 +762,46 @@ test "gate: the zig cache folder comes from the ZON of zig env" {
         ".{ .global_cache_dir = \"C:\\\\Users\\\\a\\\\zig\" }",
     )).?);
     try std.testing.expectEqual(null, try global_cache_dir(arena, ".{ .zig_exe = \"zig\" }"));
+}
+
+test "gate: the options take --case-jobs N and --tag; the default steps leave out parity" {
+    const plain = try parse_options(&.{ "gate", "--zig", "z", "R", "B" });
+    try std.testing.expectEqual(false, plain.tag);
+    try std.testing.expectEqual(0, plain.case_jobs);
+    try std.testing.expect(plain.steps.eql(DEFAULT_STEPS));
+    const set = try parse_options(&.{
+        "gate", "--zig", "z", "--case-jobs", "6", "--tag", "R", "B",
+    });
+    try std.testing.expectEqual(true, set.tag);
+    try std.testing.expectEqual(6, set.case_jobs);
+    try std.testing.expectEqualStrings("B", set.base);
+    const no_jobs = [_][]const u8{ "gate", "--zig", "z", "--case-jobs", "0", "R", "B" };
+    try std.testing.expectError(error.Usage, parse_options(&no_jobs));
+}
+
+test "gate: the green tag needs every default step run and passed" {
+    const ok: TagRun = .{ .failed = false, .default_steps = true };
+    try std.testing.expectEqual(null, tag_refusal(ok));
+    try std.testing.expectEqualStrings(
+        "a step failed",
+        tag_refusal(.{ .failed = true, .default_steps = true }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "--steps left out a default step",
+        tag_refusal(.{ .failed = false, .default_steps = false }).?,
+    );
+}
+
+test "gate: the headless step passes the case jobs" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const argv = try step_argv(arena_state.allocator(), .headless, .{
+        .zig = "zig",
+        .jobs = "-j2",
+        .case_jobs = 4,
+        .base = "main",
+        .reference = "ref",
+    });
+    try std.testing.expectEqual(6, argv.len);
+    try std.testing.expectEqualStrings("-Dheadless_jobs=4", argv[5]);
 }

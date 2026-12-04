@@ -449,6 +449,12 @@ pub fn build(b: *std.Build) void {
     }
     const gate_jobs = b.option(u16, "gate_jobs", "Gate: -jN of each build (default 2)") orelse 2;
     gate.addArgs(&.{ "--jobs", b.fmt("{d}", .{gate_jobs}) });
+    const gate_case_jobs = b.option(u16, "gate_case_jobs", "Gate: the headless scripts at a " ++
+        "time (default: 2 x gate_jobs)");
+    if (gate_case_jobs) |n| gate.addArgs(&.{ "--case-jobs", b.fmt("{d}", .{n}) });
+    const gate_tag = b.option(bool, "gate_tag", "Gate: tag REV green/SHA when every default " ++
+        "step passes (local, no push)") orelse false;
+    if (gate_tag) gate.addArg("--tag");
     const gate_keep = b.option(bool, "gate_keep", "Gate: keep the clone folder") orelse false;
     if (gate_keep) gate.addArg("--keep");
     gate.addPassthruArgs();
@@ -1374,6 +1380,9 @@ fn add_gui(
     headless.stdio = .inherit;
     headless.setCwd(b.path("."));
     headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
+    const headless_jobs = b.option(u32, "headless_jobs", "Headless: the scripts at a time " ++
+        "(default 4)");
+    if (headless_jobs) |n| headless.addArgs(&.{ "--jobs", b.fmt("{d}", .{n}) });
     headless.addPassthruArgs();
     headless.step.dependOn(b.getInstallStep());
     headless.step.dependOn(gui_step);
