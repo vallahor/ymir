@@ -13,7 +13,8 @@ agent {"type":"tool_execution_update","toolCallId":"lua1","toolName":"codemode",
 agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}]},"isError":false}
 call end_turn
 click "1 tool"
-click "local display_sample"
+# The preview extends past the pane. Click its visible start, not its unclipped center.
+click "local display_sample" x=400
 wait "=second"
 expect "=first"
 # Identifier highlighting can expose second before the formatting answer arrives.
