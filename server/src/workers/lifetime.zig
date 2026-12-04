@@ -179,9 +179,11 @@ const TOLD_LEGACY_SETTLED = "(json_extract(r.data, '$.told') IS NULL OR EXISTS (
 /// reached nobody yet, and it goes with the mail of its recipient.
 const NO_UNREAD_NOTICE = "NOT EXISTS (SELECT 1 FROM mail u WHERE u.recipient = r.id AND " ++
     "u.read = 0 AND (u.kind = 'child_end' OR (" ++ UNTYPED_NOTICE ++ ")))";
-/// Rule 3: its cleanup does not wait.
-const RESOLVED = "(coalesce(json_extract(r.data, '$.cleanup'), '') IN ('done', 'deleted') OR " ++
-    "(coalesce(json_extract(r.data, '$.cleanup'), '') = '' AND " ++
+/// Rule 3: its cleanup does not wait and none of its worktrees stays. `done` with a worktree
+/// path is a worktree that a person keeps (`cleanup_decide`, `keep`): the row stays for a
+/// resume and a later cleanup. A cleanup that removes the worktree clears the path.
+const RESOLVED = "(coalesce(json_extract(r.data, '$.cleanup'), '') = 'deleted' OR " ++
+    "(coalesce(json_extract(r.data, '$.cleanup'), '') IN ('', 'done') AND " ++
     "coalesce(json_extract(r.data, '$.wt_path'), '') = ''))";
 /// Rule 4: no run under it can still end and report to it.
 const NO_OPEN_CHILD = "NOT EXISTS (SELECT 1 FROM run c WHERE c.parent = r.id AND " ++
@@ -550,8 +552,9 @@ test "workers lifetime: an unmerged branch keeps the run until its cleanup ends"
     try testing.expectEqual(1, try rows_of(t.db, .run, "yw_b"));
     try testing.expectEqual(2, try rows_of(t.db, .mail, "yw_b"));
     try testing.expectEqual(1, try rows_of(t.db, .session, "yw_b"));
-    // The cleanup ends: the rest goes.
+    // The cleanup removes the worktree and ends: the rest goes.
     run.cleanup = .done;
+    run.wt_path = "";
     try put_run(t.db, run);
     const second = try live(t.db, arena_state.allocator(), &actor, false);
     try testing.expectEqual(1, second.whole);
