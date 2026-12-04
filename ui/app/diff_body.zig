@@ -10,6 +10,8 @@ const Marks = @import("diff_find.zig").Marks;
 const Error = ymui.context.Error;
 const Color = ymui.command.ColorToken;
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const VISIBLE_MAX = 256;
 const COMMENT_BYTES_MAX = 4096;
 const ADD_LABEL = "Add to prompt";
@@ -277,8 +279,9 @@ pub const Body = struct {
         defer ctx.close();
         // Add to prompt and Prompt open the comment box; the opener's button is its primary
         // (reference: src/gui/app_diff_sel.odin:216-218).
-        _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs });
-        defer ymui.row_end(ctx);
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .gap(.xs));
+        defer row.end(ctx);
         const add = try ymui.Button.wide(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" });
         const now = try ymui.Button.wide(ctx, @src(), NOW_LABEL, .{ .tag = "diff_selection_now" });
         if (add or now) {
