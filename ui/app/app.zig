@@ -694,7 +694,28 @@ pub const App = struct {
                 &app.worker_expanded,
             );
             app.worker_load = .{};
+            // The cache took the timeline: the view's lines name rows that are gone.
+            app.worker_view.reset();
         }
+    }
+
+    /// Puts the cached timeline of worker `index` back in `worker_timeline`, if the cache
+    /// keeps it. The view's lines name the rows and the revisions of the timeline it held
+    /// before: a revision of one timeline says nothing about the rows of another, so the
+    /// view lays out every row again.
+    fn restore_worker(app: *App, index: u32) void {
+        const id = app.workers.session_id(index);
+        const restored = app.worker_cache.take(
+            app.gpa,
+            app.workers.meta[index].kind,
+            id,
+            null,
+            &app.worker_timeline,
+            &app.worker_expanded,
+        );
+        if (restored == null) return;
+        app.worker_view.reset();
+        app.set_worker_load(id, .ready);
     }
 
     pub fn open_worker(app: *App, index: u32) void {
@@ -727,16 +748,7 @@ pub const App = struct {
         if (app.panel_keep.load(target_id)) |choice| {
             if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
         }
-        if (app.worker_cache.take(
-            app.gpa,
-            app.workers.meta[index].kind,
-            target_id,
-            null,
-            &app.worker_timeline,
-            &app.worker_expanded,
-        ) != null) {
-            app.set_worker_load(target_id, .ready);
-        }
+        app.restore_worker(index);
         app.intent = .worker_read;
     }
 
@@ -1064,16 +1076,7 @@ pub const App = struct {
             if (app.panel_keep.load(id)) |choice| {
                 if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
             }
-            if (app.worker_cache.take(
-                app.gpa,
-                app.workers.meta[widx].kind,
-                id,
-                null,
-                &app.worker_timeline,
-                &app.worker_expanded,
-            ) != null) {
-                app.set_worker_load(id, .ready);
-            }
+            app.restore_worker(widx);
         } else if (app.current()) |cur_id| {
             if (app.panel_keep.load(cur_id)) |choice| {
                 if (app.panels.shown(.right) != choice.right_open) app.panels.toggle(.right);
