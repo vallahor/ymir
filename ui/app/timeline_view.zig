@@ -4944,14 +4944,10 @@ fn draw_output_box(
         const prev = view.line_at(first - 1);
         break :blk prev.row != row.index or (prev.kind != .output and prev.kind != .no_output);
     };
-    const card = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = first },
-        .tag = "tool_output",
-        .fill = ctx.options.theme.title_fill,
-        .radius = .card,
-        .width = .{ .fixed = width },
-        .clip_x = true,
-    });
+    const card = try ctx.make_id(@src(), .{ .number = first });
+    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card)
+        .tag("tool_output").flex_col().bg(ctx.options.theme.title_fill).rounded(.card)
+        .w(.{ .fixed = width }).overflow_x_hidden());
     if (first_out) try vertical_gap(ctx, @src(), first, pad_y);
     const revision = timeline.row_revision(row.index);
     const card_target = ctx.target_of(card);
@@ -4986,22 +4982,15 @@ fn draw_output_box(
         const line = view.line_at(i);
         if (i != first and (line.row != row.index or
             (line.kind != .output and line.kind != .no_output))) break;
-        const lane = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = i },
-            .width = .grow,
-            .height = .{ .fixed = rich.MONO_PITCH * scale },
-            .gap = .none,
-            .align_y = .start,
-        });
+        const lane = try ctx.make_id(@src(), .{ .number = i });
+        const lane_open = elements.open(ctx);
+        const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = rich.MONO_PITCH * scale })
+            .child(kit.Gap.w(pad_x));
+        if (line.kind == .no_output) _ = lane_box.child(elements.text("(no output)")
+            .text_role(.mono).text_color(.faint_text).whitespace_nowrap());
+        const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
         register_line_selection(view, lane, line, row, revision);
-        try kit.Gap.put_w(ctx, @src(), pad_x);
-        if (line.kind == .no_output) {
-            _ = try ymui.label(ctx, @src(), "(no output)", .{
-                .role = .mono,
-                .color = .faint_text,
-                .wrap = .none,
-            });
-        } else {
+        if (line.kind != .no_output) {
             try draw_output_content(
                 view,
                 gpa,
@@ -5013,7 +5002,7 @@ fn draw_output_box(
                 inner_w,
             );
         }
-        ymui.row_end(ctx);
+        lane_tree.end(ctx);
     }
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_box) |box| {
@@ -5025,7 +5014,7 @@ fn draw_output_box(
             try draw_sideways_bar(ctx, bar_id, "output_hbar", target.box, shown, scroll.*);
         }
     }
-    ymui.column_end(ctx);
+    card_tree.end(ctx);
     return i - 1;
 }
 
