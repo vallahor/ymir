@@ -2326,7 +2326,7 @@ fn call_once(
             .ping
         else if (collect.lines != null) .answer else .fold;
         for (times.items[0..times.len]) |time| {
-            if (native.log.request_fn) |record| record(native.log.context, kind, time);
+            native.log.record_request(kind, time);
             collect.last_request = time;
         }
     }

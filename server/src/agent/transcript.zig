@@ -57,8 +57,8 @@ pub const Log = struct {
         data: []const u8,
         ctx_window: u64,
     ) ?i64 = null,
-    /// Records a wire attempt even when no assistant message follows it.
-    request_fn: ?*const fn (?*anyopaque, types.RequestKind, types.RequestTime) void = null,
+    /// Only the session store has a provider request journal. It owns `context`.
+    request_sink: enum { none, session } = .none,
     /// Gives the rows to `visit` from the newest back until it returns false. A missing table
     /// has no rows.
     newest_fn: ?*const fn (context: ?*anyopaque, visit: Visit) error{LogFailed}!void = null,
@@ -66,6 +66,17 @@ pub const Log = struct {
     skills_fn: ?*const fn (context: ?*anyopaque, visit: Visit) error{LogFailed}!void = null,
 
     pub const none: Log = .{};
+
+    pub fn record_request(log: Log, kind: types.RequestKind, time: types.RequestTime) void {
+        switch (log.request_sink) {
+            .none => {},
+            .session => {
+                const store: *@import("../runner/message_log.zig") =
+                    @ptrCast(@alignCast(log.context.?));
+                store.record_request(kind, time);
+            },
+        }
+    }
 };
 
 /// What a row records beyond the message.

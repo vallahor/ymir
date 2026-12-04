@@ -21,12 +21,16 @@ pub fn log(message_log: *MessageLog) transcript.Log {
         .append_fn = append,
         .newest_fn = newest,
         .skills_fn = skill_rows,
-        .request_fn = record_request,
+        .request_sink = .session,
     };
 }
 
-fn record_request(context: ?*anyopaque, kind: types.RequestKind, time: types.RequestTime) void {
-    from(context).insert_request(kind, time) catch |err| {
+pub fn record_request(
+    log_store: *MessageLog,
+    kind: types.RequestKind,
+    time: types.RequestTime,
+) void {
+    log_store.insert_request(kind, time) catch |err| {
         std.log.warn("message log: provider request was not stored: {t}", .{err});
     };
 }
