@@ -3811,7 +3811,17 @@ pub const App = struct {
             .gap(.sm).justify_center().items_center().child(kit.Label.new(title)));
         var act_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
         const snap = app.workers.snapshot(worker_idx);
-        const live_act = worker_activity.worker_footer_activity(snap, &act_buf);
+        const meta = &app.workers.meta[worker_idx];
+        var command_buf: [worker_tabs.TOOL_CALL_BYTES_MAX + 32]u8 = undefined;
+        const live_act = if (snap.state == .running and meta.tool_since_ms > 0 and
+            meta.tool_call.len > 0)
+        command: {
+            const elapsed: u64 = @intCast(@max(0, app.wall_ms -| meta.tool_since_ms));
+            ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
+            break :command std.mem.print(&command_buf, "{d}s · {s}", .{
+                elapsed / 1000, meta.tool_call.get(),
+            }) catch unreachable;
+        } else worker_activity.worker_footer_activity(snap, &act_buf);
         if (live_act.len > 0) {
             const act_width = ctx.text_size(.small, live_act).width;
             const slots = worker_activity.worker_footer_slots(

@@ -112,6 +112,8 @@ const AGENT_BYTES_MAX = 32;
 const MODEL_BYTES_MAX = 64;
 const THINKING_BYTES_MAX = 16;
 const RESULT_BYTES_MAX = 192;
+// The runner sends at most 120 bytes of a call (workers/wire.zig).
+pub const TOOL_CALL_BYTES_MAX = 120;
 const PLAN_SUMMARY_BYTES_MAX = 96;
 
 /// Inline bounded UTF-8 text slot.
@@ -164,6 +166,8 @@ pub const Meta = struct {
     of: InlineText(ID_MAX) = .{},
     parent_id: InlineText(ID_MAX) = .{},
     result: InlineText(RESULT_BYTES_MAX) = .{},
+    tool_call: InlineText(TOOL_CALL_BYTES_MAX) = .{},
+    tool_since_ms: i64 = 0,
     plan_summary: InlineText(PLAN_SUMMARY_BYTES_MAX) = .{},
     plan_done: u32 = 0,
     plan_total: u32 = 0,
@@ -189,6 +193,10 @@ pub const Meta = struct {
         if (std.mem.eql(u8, data.role, "reviewer") or std.mem.eql(u8, data.role, "review")) {
             meta.role = .worker;
             meta.specialty = .review;
+        }
+        if (data.running_tool) |tool| {
+            meta.tool_call.set(tool.call);
+            meta.tool_since_ms = tool.since_ms;
         }
         if (data.agent.len > 0) meta.agent.set(data.agent);
         if (data.model.len > 0) meta.model.set(data.model);
