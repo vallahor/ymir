@@ -137,6 +137,16 @@ test "gui image_store: JPEG decodes to opaque RGBA" {
     try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 255 }, view.texture.rgba);
 }
 
+test "gui image_store: Retina screenshot has drawable pixels" {
+    var store: ImageStore = .init(.{});
+    defer store.deinit(gpa);
+    const id = try store.register(gpa, @embedFile("testdata/retina.png"));
+    const view = store.resolve(gpa, id) orelse return error.ImageUnavailable;
+    try std.testing.expectEqual(5120, view.dimensions.width);
+    try std.testing.expectEqual(3200, view.dimensions.height);
+    try std.testing.expectEqual(5120 * 3200 * 4, view.texture.rgba.len);
+}
+
 const NativeProbe = struct {
     destroyed: bool = false,
 

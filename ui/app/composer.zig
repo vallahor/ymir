@@ -137,10 +137,15 @@ const Drop = struct {
     fn format(
         context: *anyopaque,
         source: ymui.event.Drop.Source,
-        data: []const u8,
+        payload: []const u8,
         text: []const u8,
         caret: u32,
     ) ?[]const u8 {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const data = if (source == .clipboard_file)
+            Images.clipboard_file_path(&path_buf, payload) orelse return null
+        else
+            payload;
         const drop: *Drop = @ptrCast(@alignCast(context));
         const composer = drop.composer;
         const room = TEXT_BYTES_MAX - text.len;
@@ -155,7 +160,7 @@ const Drop = struct {
                 .ctx = drop.ctx,
                 .width = drop.width,
             }),
-            .pointer, .file_picker => selected: {
+            .pointer, .file_picker, .clipboard_file => selected: {
                 if (!Images.path_is_image(data)) {
                     return composer.drop_mention(out, data, text, caret);
                 }

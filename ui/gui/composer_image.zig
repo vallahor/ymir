@@ -79,7 +79,7 @@ pub fn open(app: *App, renderer: *Renderer) bool {
                 app.images.complete_load(
                     app.gpa,
                     src,
-                    .{ .failed = .{ .retryable = false } },
+                    .{ .failed = .{ .reason = renderer.images.info(source).?.failed } },
                     renderer.now_ms(),
                 ) catch |err| std.log.warn("Image load state error: {t}", .{err});
             }

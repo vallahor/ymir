@@ -25,6 +25,7 @@ test {
     _ = font;
     _ = paint;
     _ = ImageStore;
+    _ = @import("paste_image.zig");
     _ = input;
     _ = png;
     _ = frame_diff;
