@@ -112,10 +112,16 @@ pub const Reason = enum(u8) {
     no_report,
     report_nudge,
     waiting_lock,
+    waiting_message,
+    waiting_reply,
+    waiting_worker,
+    waiting_children,
+    waiting_timer,
     retrying_provider,
     stalled,
     needs_answer,
     reported_blocked,
+    issues,
     provider,
     limit,
 
@@ -125,10 +131,16 @@ pub const Reason = enum(u8) {
             .{ "no_report", .no_report },
             .{ "report_nudge", .report_nudge },
             .{ "waiting_lock", .waiting_lock },
+            .{ "waiting_message", .waiting_message },
+            .{ "waiting_reply", .waiting_reply },
+            .{ "waiting_worker", .waiting_worker },
+            .{ "waiting_children", .waiting_children },
+            .{ "waiting_timer", .waiting_timer },
             .{ "retrying_provider", .retrying_provider },
             .{ "stalled", .stalled },
             .{ "needs_answer", .needs_answer },
             .{ "reported_blocked", .reported_blocked },
+            .{ "issues", .issues },
             .{ "provider", .provider },
             .{ "provider_failed", .provider },
             .{ "limit", .limit },
@@ -241,10 +253,16 @@ pub fn worker_reason_text(reason: Reason) []const u8 {
         .no_report => "No report",
         .report_nudge => "Asked to report",
         .waiting_lock => "Waiting for a lock",
+        .waiting_message => "Waiting on a message",
+        .waiting_reply => "Waiting on a reply",
+        .waiting_worker => "Waiting on a worker",
+        .waiting_children => "Waiting on children",
+        .waiting_timer => "Waiting on a timer",
         .retrying_provider => "Retrying",
         .stalled => "Stalled",
         .needs_answer => "Needs an answer",
         .reported_blocked => "Reported blocked",
+        .issues => "Issues",
         .provider => "Provider failed",
         .limit => "Limit reached",
     };
@@ -279,6 +297,10 @@ pub fn worker_status_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) []c
     const base = worker_state_text(snapshot, &base_buf);
     const note = worker_reason_text(snapshot.reason);
     if (note.len > 0 and !snapshot.cleanup_active() and !snapshot.cleanup_waiting()) {
+        if (snapshot.is_sleeping() and std.mem.startsWith(u8, note, "Waiting ")) {
+            @memcpy(buffer[0..note.len], note);
+            return buffer[0..note.len];
+        }
         return std.mem.print(buffer, "{s} · {s}", .{ base, note }) catch base;
     }
     @memcpy(buffer[0..base.len], base);
@@ -307,6 +329,105 @@ pub fn worker_activity_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) [
         .retry => "Retrying",
         .unknown => snapshot.state.caption(),
     };
+}
+
+/// The net that started a worker, as its row and its tab name it.
+pub const NetFacts = struct {
+    name: []const u8,
+    /// The transition whose worker operation started the run.
+    at: []const u8,
+    state: wire.NetRunState,
+    /// Why the net failed; "": no failure.
+    reason: []const u8 = "",
+};
+
+/// What a worker does now: the facts of its "now" line and its detail line.
+pub const NowFacts = struct {
+    snapshot: Snapshot,
+    /// The call of the running tool; "": none.
+    tool_call: []const u8 = "",
+    tool_elapsed_s: u64 = 0,
+    /// What holds a queued or waiting worker; "": nothing named.
+    held: []const u8 = "",
+    /// Why a worker reported blocked; "": none.
+    blocked_reason: []const u8 = "",
+    step: u32 = 0,
+    step_title: []const u8 = "",
+    net: ?NetFacts = null,
+};
+
+pub const NOW_BYTES_MAX = 320;
+
+/// The "now" line (activity or state, with what holds or blocks the worker) and the detail
+/// line (the plan step and the net).
+pub const Now = struct {
+    line: []const u8 = "",
+    detail: []const u8 = "",
+    /// The line names a running tool or what holds/blocks the worker, not only its state.
+    live: bool = false,
+    /// True when the worker's driving net is in `failed` state.
+    net_failed: bool = false,
+};
+
+pub const NowBuffers = struct {
+    line: [NOW_BYTES_MAX]u8 = undefined,
+    status: [STATUS_BYTES_MAX]u8 = undefined,
+    detail: [NOW_BYTES_MAX]u8 = undefined,
+};
+
+/// Say what a worker does now. A failure, a cleanup, a pause or a reason comes first; then the
+/// running tool with its seconds; then what holds a queued or waiting worker; then the activity.
+pub fn worker_now(facts: NowFacts, buffers: *NowBuffers) Now {
+    var now: Now = .{
+        .detail = now_detail(facts, &buffers.detail),
+        .net_failed = if (facts.net) |n| n.state == .failed else false,
+    };
+    const snapshot = facts.snapshot;
+    if (snapshot.needs_you or snapshot.is_cleaning() or snapshot.paused) {
+        now.line = worker_status_text(snapshot, &buffers.status);
+    } else if (snapshot.reason == .reported_blocked and facts.blocked_reason.len > 0) {
+        now.live = true;
+        now.line = std.mem.print(&buffers.line, "Blocked · {s}", .{
+            facts.blocked_reason,
+        }) catch "Reported blocked";
+    } else if (snapshot.reason != .none) {
+        now.line = worker_status_text(snapshot, &buffers.status);
+    } else if (facts.tool_call.len > 0) {
+        now.live = true;
+        now.line = std.mem.print(&buffers.line, "{d}s · {s}", .{
+            facts.tool_elapsed_s, facts.tool_call,
+        }) catch facts.tool_call;
+    } else if (facts.held.len > 0 and (snapshot.is_queued() or snapshot.is_sleeping())) {
+        const base = if (snapshot.is_queued()) "Queued" else "Waiting";
+        now.live = true;
+        now.line = std.mem.print(&buffers.line, "{s} · {s}", .{ base, facts.held }) catch base;
+    } else {
+        now.line = worker_activity_text(snapshot, &buffers.status);
+    }
+    return now;
+}
+
+fn now_detail(facts: NowFacts, buffer: *[NOW_BYTES_MAX]u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    if (facts.step > 0) {
+        w.print("Step {d}", .{facts.step}) catch return w.buffered();
+        if (facts.step_title.len > 0) {
+            w.print(": {s}", .{facts.step_title}) catch return w.buffered();
+        }
+    } else if (facts.step_title.len > 0) {
+        w.writeAll(facts.step_title) catch return w.buffered();
+    }
+    const net = facts.net orelse return w.buffered();
+    if (w.buffered().len > 0) w.writeAll(" · ") catch return w.buffered();
+    if (net.name.len > 0) {
+        w.print("Net {s}", .{net.name}) catch return w.buffered();
+    } else {
+        w.writeAll("Net") catch return w.buffered();
+    }
+    if (net.at.len > 0) w.print(" at {s}", .{net.at}) catch return w.buffered();
+    w.print(" · {t}", .{net.state}) catch return w.buffered();
+    if (net.reason.len > 0) w.print(": {s}", .{net.reason}) catch return w.buffered();
+    return w.buffered();
 }
 
 /// Show model work only for a running eligible Ymir worker. Terminal and unknown phases clear it.

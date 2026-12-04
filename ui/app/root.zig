@@ -20,7 +20,6 @@ pub const ImagePipeline = @import("ImagePipeline.zig");
 pub const ImagePreview = @import("ImagePreview.zig");
 pub const grammar_card = @import("grammar_card.zig");
 pub const diff_view = @import("diff_view.zig");
-pub const net_panel = @import("net_panel.zig");
 pub const github = @import("github.zig");
 pub const GitHubSource = @import("GitHubSource.zig");
 pub const toasts = @import("toasts.zig");
@@ -122,7 +121,6 @@ test {
     _ = @import("worker_tabs.zig");
     _ = @import("workers_test.zig");
     _ = @import("pull_requests_test.zig");
-    _ = @import("net_panel_test.zig");
     _ = @import("start_view_test.zig");
     _ = @import("plan_popup_test.zig");
     _ = @import("plan_view_test.zig");
