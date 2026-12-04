@@ -406,6 +406,8 @@ test "ymui frame: G1, a call in a loop needs a key" {
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(20, 5));
     defer t.deinit();
+    // This test reads the count, so the frame end lets the two duplicates through.
+    t.duplicate_ids_max = 2;
     _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = false });
     try std.testing.expectEqual(2, ctx.duplicate_ids);
     var snapshot = try @import("capture.zig").Capture.take(gpa, ctx);
@@ -413,6 +415,18 @@ test "ymui frame: G1, a call in a loop needs a key" {
     try std.testing.expect(std.mem.find(u8, snapshot.json, "\"duplicate_ids\":2") != null);
     _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = true });
     try std.testing.expectEqual(0, ctx.duplicate_ids);
+}
+
+test "ymui frame: the testing renderer fails a frame with two equal ids" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    try std.testing.expectError(
+        error.DuplicateId,
+        renderer.run_frame(ctx, &t, Loop{ .keyed = false }),
+    );
+    _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = true });
 }
 
 const Counter = struct {

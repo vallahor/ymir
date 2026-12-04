@@ -34,10 +34,15 @@ pub fn new(text: []const u8, tone: Tone) Element {
         .semantic(.status);
 }
 
-fn lower(ctx: *Context, window: *Window, _: Id, node: Element) Error!void {
+fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
     const tone: Tone = @fromBackingInt(@as(u8, @intCast(window.widget_of(node).data)));
-    try draw(ctx, @src(), meta.label, .{ .tag = meta.tag, .tone = tone, .disabled = meta.disabled });
+    try draw(ctx, @src(), meta.label, .{
+        .key = .{ .number = @backingInt(id) },
+        .tag = meta.tag,
+        .tone = tone,
+        .disabled = meta.disabled,
+    });
 }
 
 /// The badge in begin/end code.
