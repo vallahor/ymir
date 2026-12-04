@@ -115,7 +115,7 @@ const SCRIPTED_SETTINGS = settings: {
     entries[1] = .{ .key = "fallback", .type = .string, .scopes = &.{.session} };
     entries[2] = .{ .key = "context", .type = .object, .scopes = &.{.global} };
     entries[3] = .{ .key = "tools_mode_models", .type = .object, .scopes = &.{.global} };
-    const Key = enum { codemode_preferred, driver, search, tools_mode };
+    const Key = enum { codemode_preferred, search, tools_mode };
     for (settings, entries[4..]) |setting, *entry| {
         const key = std.meta.stringToEnum(Key, setting.key);
         entry.* = .{
@@ -125,13 +125,11 @@ const SCRIPTED_SETTINGS = settings: {
                 .boolean => .boolean,
             },
             .scopes = switch (key orelse .search) {
-                .driver => &.{.global},
                 .tools_mode => &.{ .global, .session },
                 else => &.{.session},
             },
             .default = if (key) |known| switch (known) {
                 .codemode_preferred => .{ .bool = true },
-                .driver => .{ .string = "ymir" },
                 .search => .{ .string = "fff" },
                 .tools_mode => .{ .string = "all" },
             } else .null,

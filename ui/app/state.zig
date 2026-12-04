@@ -69,7 +69,6 @@ pub const NotifyMode = enum(u8) { off, flash, system };
 pub const AskMode = enum(u8) { off, on, prefer };
 pub const QuitWorkers = enum(u8) { ask, stop, keep };
 pub const VcsMode = enum(u8) { auto, git, jj };
-pub const Driver = enum(u8) { ymir, claude };
 pub const SecurityMode = enum(u8) { read_only, ask, auto, full };
 
 /// Widths are logical pixels.
@@ -179,7 +178,6 @@ pub const Settings = struct {
     workers_cleanup_s: i32 = 10,
     vcs: VcsMode = .auto,
     side_active_only: bool = false,
-    driver: Driver = .ymir,
     stub_days: i32 = 30,
     prewalk: bool = false,
     last_model: []const u8 = "",
