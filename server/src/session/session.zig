@@ -685,7 +685,8 @@ fn snapshot(
 const WORKERS_TAIL_BYTES = ",\"history_cursor\":\"\"}".len + 20;
 
 /// Writes `,"workers":[...]` with the newest of `workers` (start order) whose member fits in
-/// `room` bytes; the oldest are cut, as `workers/list` cuts them. Nothing when none fits.
+/// `room` bytes; the oldest are cut, as `workers/list` cuts a list over the message limit.
+/// Nothing when none fits.
 /// False: a worker did not encode.
 fn write_workers(
     arena: std.mem.Allocator,

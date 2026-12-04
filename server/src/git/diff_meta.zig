@@ -101,7 +101,8 @@ pub fn parse_diff_files(
                     current.?.old_path = null;
                 }
             } else if (std.mem.startsWith(u8, line, "+++ ")) {
-                const dst = strip_prefix(line["+++ ".len..], "b/");
+                // Git ends a name that has a space with a tab.
+                const dst = strip_prefix(std.mem.trimEnd(u8, line["+++ ".len..], "\t"), "b/");
                 if (std.mem.eql(u8, dst, "/dev/null")) {
                     current.?.status = .deleted;
                 } else if (dst.len > 0) {
@@ -346,4 +347,20 @@ test "diff_meta: parse_diff_files extracts added, modified, deleted, renamed and
     try testing.expectEqualStrings("src/moved.zig", files[3].path);
     try testing.expectEqualStrings("src/old.zig", files[3].old_path.?);
     try testing.expectEqual(protocol.VcsFileStatus.renamed, files[3].status);
+}
+
+// no reference test: Git ends a `---` or `+++` name that has a space with a tab
+test "diff_meta: a path with a space has no tab from the +++ line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const diff = "diff --git a/my file.zig b/my file.zig\n" ++
+        "--- a/my file.zig\t\n+++ b/my file.zig\t\n@@ -1 +1 @@\n-a\n+b\n" ++
+        "diff --git a/big.txt b/moved big.txt\nsimilarity index 90%\n" ++
+        "rename from big.txt\nrename to moved big.txt\n" ++
+        "--- a/big.txt\n+++ b/moved big.txt\t\n@@ -1 +1,2 @@\n+zero\n one\n";
+    const files = try parse_diff_files(arena_state.allocator(), diff);
+    try testing.expectEqual(2, files.len);
+    try testing.expectEqualStrings("my file.zig", files[0].path);
+    try testing.expectEqualStrings("moved big.txt", files[1].path);
+    try testing.expectEqualStrings("big.txt", files[1].old_path.?);
 }

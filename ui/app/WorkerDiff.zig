@@ -1,9 +1,13 @@
-//! The live recorded-edit counts of the open session's workers, for the counts slot of their
-//! sidebar rows. A worker's own transcript gives them: the same rows as the "All recorded edits"
-//! source of its Diff tab. A transcript read is a wire call (a full snapshot), so the counts
-//! stay cached per worker, and a poll reads at most `READS_MAX` changed transcripts, the oldest
-//! read first (src/gui/app_worker_diff.odin:84-169 at a0301b53d). A changed worker behind
-//! that budget keeps its counts so far, marked pending: a transcript only grows.
+//! The git counts of the open session's workers, for the counts slot of their sidebar rows.
+//! A count is the worker's Diff view read (`vcs/diff` with the worker) summed with the Diff
+//! view's own rule (`count_result`), so a row and the view show the same numbers.
+//! The rules follow the old app's lesson docs/lessons/worker-view/sidebar-git-counts.md,
+//! whose sidebar lost and changed its counts:
+//! - A count stays published while the worker keeps its identity (its start). Age, a failed
+//!   read or a refresh that waits for its turn only mark it pending.
+//! - A poll reads at most `READS_MAX` workers: the most important due one first (running or
+//!   cleaning, then ended within `RECENT_MS`, then the rest), then the one that waited longest.
+//! - A gone worktree keeps its last count and is not read again.
 const WorkerDiff = @This();
 
 const std = @import("std");
@@ -14,131 +18,159 @@ const diff_view = @import("diff_view.zig");
 
 const assert = std.debug.assert;
 const RunId = worker_tabs.RunId;
-const Timeline = ymir_client.timeline.Timeline;
 const changes = ymir_client.diff;
+const wire = ymir_client.wire;
 
-/// The roster holds at most this many workers, so no entry is evicted for a listed worker
-/// (the reference keeps 128 paths for all sessions).
+/// The roster holds at most this many workers, so no entry is evicted for a listed worker.
 pub const ENTRIES_MAX = worker_tabs.WORKERS_MAX;
-/// Transcript reads per poll (WORKER_DIFF_READS, src/gui/app_worker_diff.odin:15).
+/// Git reads per poll.
 pub const READS_MAX = 2;
+/// Age after which the count of an active or recent worker is read again.
+pub const REFRESH_MS: i64 = 5_000;
+/// Age after which the count of an old worker is read again.
+pub const OLD_REFRESH_MS: i64 = 60_000;
+/// A worker that ended this recently is still recent (its tab may be open).
+pub const RECENT_MS: i64 = 10 * 60_000;
 
-/// What tells the client that a worker's transcript grew. The reference reads the newest
-/// transcript row; on the wire, each model call changes the run's usage and the host then
-/// sends `worker.updated` (server/src/workers/actor.zig `Shown`), and an end, a resume or a
-/// state change changes the rest. An unchanged key needs no read.
-pub const Key = struct {
-    state: worker_tabs.State,
-    started_ms: i64,
-    ended_ms: i64,
-    input: i64,
-    output: i64,
-    ctx_tokens: i64,
+/// How soon a worker's count matters. Reads go to the lowest class first, so a busy sidebar
+/// cannot starve a running worker.
+pub const Class = enum(u8) {
+    active,
+    recent,
+    old,
 
-    pub fn of(state: worker_tabs.State, meta: *const worker_tabs.Meta) Key {
-        return .{
-            .state = state,
-            .started_ms = meta.started_ms,
-            .ended_ms = meta.ended_ms,
-            .input = meta.input,
-            .output = meta.output,
-            .ctx_tokens = meta.ctx_tokens,
+    pub fn of(state: worker_tabs.State, meta: *const worker_tabs.Meta, now_ms: i64) Class {
+        if (state == .running or meta.cleanup != .none) return .active;
+        if (meta.ended_ms <= 0 or now_ms - meta.ended_ms <= RECENT_MS) return .recent;
+        return .old;
+    }
+
+    fn refresh_ms(class: Class) i64 {
+        return switch (class) {
+            .active, .recent => REFRESH_MS,
+            .old => OLD_REFRESH_MS,
         };
     }
 };
 
+/// The line counts of one Diff view read; the test files' share is kept apart, so the Diff
+/// view's hide-tests switch needs no new read.
 pub const Counts = struct {
     added: u32 = 0,
     deleted: u32 = 0,
+    test_added: u32 = 0,
+    test_deleted: u32 = 0,
+    /// The worker shares the main checkout: the counts are the shared tree's.
+    shared: bool = false,
 };
 
-/// One worker of a poll: its run id and its change key.
+/// One worker of a poll.
 pub const Candidate = struct {
     id: []const u8,
-    key: Key,
+    /// The worker's identity: a new start is another run of the worker.
+    started_ms: i64,
+    class: Class,
+
+    pub fn of(
+        id: []const u8,
+        state: worker_tabs.State,
+        meta: *const worker_tabs.Meta,
+        now_ms: i64,
+    ) Candidate {
+        return .{ .id = id, .started_ms = meta.started_ms, .class = .of(state, meta, now_ms) };
+    }
+};
+
+/// The outcome of one read.
+pub const Read = union(enum) {
+    counts: Counts,
+    /// The read failed: the last count stays, pending.
+    failed,
+    /// The worktree is gone: the last count stays, and it is not read again.
+    gone,
 };
 
 const Entry = struct {
     id: RunId,
-    key: Key,
-    /// The poll that last read the transcript.
-    read_at: u64,
+    started_ms: i64,
+    class: Class,
+    /// The wall time of the last read, failed or not.
+    read_at_ms: i64,
     counts: Counts,
-    /// The counts come from a transcript read; false: the transcript did not read.
+    /// A read gave the counts.
     ready: bool,
-    /// The key changed after the read and the poll had no read left for it.
-    pending: bool,
+    /// The last read failed.
+    failed: bool,
+    /// A refresh is due and this poll had no read left for it.
+    waiting: bool,
+    gone: bool,
 };
 
 entries: [ENTRIES_MAX]Entry = undefined,
 count: u32 = 0,
-poll: u64 = 0,
-/// Rotating tie priority: equal ages take turns (cursor, src/gui/app_worker_diff.odin:33).
-cursor: u32 = 0,
-/// A read or a pending mark changed the rows since `take_redraw`, or a changed worker waits
-/// for the next poll: the frame loop draws again.
+/// A read or a pending mark changed the rows since `take_redraw`: the frame loop draws again.
 redraw: bool = false,
 
-/// Starts a poll over `candidates`, the roster in its order: it forgets the workers that left,
-/// returns the indexes of at most `READS_MAX` candidates to read (never read first, then the
-/// oldest read), and marks each other changed worker pending.
+/// Starts a poll over `candidates`, the roster in its order: it forgets the workers that left
+/// and the counts of a worker that started again, returns the indexes of at most `READS_MAX`
+/// due candidates to read (lowest class first, then the longest waiting), and marks each other
+/// due worker pending.
 pub fn begin(
     cache: *WorkerDiff,
     candidates: []const Candidate,
+    now_ms: i64,
     picks: *[READS_MAX]u32,
 ) []const u32 {
     assert(candidates.len <= ENTRIES_MAX);
-    cache.poll += 1;
     var kept: u32 = 0;
     while (kept < cache.count) {
-        if (listed(candidates, cache.entries[kept].id.get())) {
+        const entry = &cache.entries[kept];
+        const same = if (listed(candidates, entry.id.get())) |candidate|
+            candidate.started_ms == entry.started_ms
+        else
+            false;
+        if (same) {
             kept += 1;
         } else {
             cache.count -= 1;
             cache.entries[kept] = cache.entries[cache.count];
+            cache.redraw = true;
         }
     }
-    const roster: u32 = @intCast(candidates.len);
+    for (candidates) |candidate| {
+        const index = cache.find(candidate.id) orelse continue;
+        cache.entries[index].class = candidate.class;
+    }
     var picked: u32 = 0;
     while (picked < READS_MAX) : (picked += 1) {
         var best: ?u32 = null;
-        var best_age: u64 = 0;
-        var best_priority: u32 = 0;
         for (candidates, 0..) |candidate, index| {
             const at: u32 = @intCast(index);
-            if (!cache.changed(candidate)) continue;
+            if (!cache.due(candidate, now_ms)) continue;
             if (std.mem.findScalar(u32, picks[0..picked], at) != null) continue;
-            const age = if (cache.find(candidate.id)) |entry|
-                cache.poll - cache.entries[entry].read_at
-            else
-                std.math.maxInt(u64);
-            const priority = (at + roster - cache.cursor % roster) % roster;
-            if (best == null or age > best_age or (age == best_age and priority < best_priority)) {
-                best = at;
-                best_age = age;
-                best_priority = priority;
+            if (best) |other| {
+                if (!cache.before(candidate, candidates[other])) continue;
             }
+            best = at;
         }
         picks[picked] = best orelse break;
     }
-    if (picked > 0) cache.cursor = (picks[picked - 1] + 1) % roster;
-    // A transcript only grows: the counts so far stay true, pending until the next read.
     for (candidates, 0..) |candidate, index| {
         const at: u32 = @intCast(index);
-        if (!cache.changed(candidate)) continue;
+        if (!cache.due(candidate, now_ms)) continue;
         if (std.mem.findScalar(u32, picks[0..picked], at) != null) continue;
-        cache.redraw = true;
         const entry = cache.find(candidate.id) orelse continue;
-        cache.entries[entry].pending = cache.entries[entry].ready;
+        if (!cache.entries[entry].waiting) cache.redraw = true;
+        cache.entries[entry].waiting = true;
     }
     return picks[0..picked];
 }
 
-fn listed(candidates: []const Candidate, id: []const u8) bool {
+fn listed(candidates: []const Candidate, id: []const u8) ?Candidate {
     for (candidates) |candidate| {
-        if (std.mem.eql(u8, candidate.id, id)) return true;
+        if (std.mem.eql(u8, candidate.id, id)) return candidate;
     }
-    return false;
+    return null;
 }
 
 fn find(cache: *const WorkerDiff, id: []const u8) ?u32 {
@@ -148,158 +180,209 @@ fn find(cache: *const WorkerDiff, id: []const u8) ?u32 {
     return null;
 }
 
-/// The worker was never read, or its transcript grew since the read.
-fn changed(cache: *const WorkerDiff, candidate: Candidate) bool {
-    const entry = cache.find(candidate.id) orelse return true;
-    return !std.meta.eql(cache.entries[entry].key, candidate.key);
+/// Never read, or its count is older than its class's refresh; a gone worktree is never due.
+fn due(cache: *const WorkerDiff, candidate: Candidate, now_ms: i64) bool {
+    const index = cache.find(candidate.id) orelse return true;
+    const entry = &cache.entries[index];
+    if (entry.gone) return false;
+    return now_ms - entry.read_at_ms >= candidate.class.refresh_ms();
 }
 
-/// The read of `candidate`: its counts, or null when the transcript did not read.
-pub fn finish(cache: *WorkerDiff, candidate: Candidate, counts: ?Counts) void {
+/// Whether `a` is read before `b`: the lower class, then the one never read or read longest ago.
+fn before(cache: *const WorkerDiff, a: Candidate, b: Candidate) bool {
+    if (a.class != b.class) return @backingInt(a.class) < @backingInt(b.class);
+    return cache.read_at(a.id) < cache.read_at(b.id);
+}
+
+/// The wall time of the last read of `id`; never read: the earliest.
+fn read_at(cache: *const WorkerDiff, id: []const u8) i64 {
+    const index = cache.find(id) orelse return std.math.minInt(i64);
+    return cache.entries[index].read_at_ms;
+}
+
+/// The read of `candidate` at `now_ms`. A failed read or a gone worktree keeps the last count.
+pub fn finish(cache: *WorkerDiff, candidate: Candidate, now_ms: i64, read: Read) void {
     const index = cache.find(candidate.id) orelse add: {
         assert(cache.count < ENTRIES_MAX);
+        cache.entries[cache.count] = .{
+            // The id comes from the roster, which checked its length.
+            .id = RunId.from(candidate.id) catch unreachable,
+            .started_ms = candidate.started_ms,
+            .class = candidate.class,
+            .read_at_ms = now_ms,
+            .counts = .{},
+            .ready = false,
+            .failed = false,
+            .waiting = false,
+            .gone = false,
+        };
         cache.count += 1;
         break :add cache.count - 1;
     };
-    cache.entries[index] = .{
-        // The id comes from the roster, which checked its length.
-        .id = RunId.from(candidate.id) catch unreachable,
-        .key = candidate.key,
-        .read_at = cache.poll,
-        .counts = counts orelse .{},
-        .ready = counts != null,
-        .pending = false,
-    };
+    const entry = &cache.entries[index];
+    assert(entry.started_ms == candidate.started_ms);
+    entry.read_at_ms = now_ms;
+    entry.waiting = false;
+    switch (read) {
+        .counts => |counts| {
+            entry.counts = counts;
+            entry.ready = true;
+            entry.failed = false;
+            entry.gone = false;
+        },
+        .failed => entry.failed = true,
+        .gone => {
+            entry.failed = false;
+            entry.gone = true;
+        },
+    }
     cache.redraw = true;
 }
 
-/// True once after a poll changed the rows or left a changed worker for the next poll.
+/// True once after a poll changed the rows.
 pub fn take_redraw(cache: *WorkerDiff) bool {
     const redraw = cache.redraw;
     cache.redraw = false;
     return redraw;
 }
 
-/// The counts of worker `id` for its sidebar row; null: no transcript read gave them.
-pub fn shown(cache: *const WorkerDiff, id: []const u8) ?sidebar_detail.DiffCounts {
+/// The counts of worker `id` for its sidebar row, without the test files when `hide_tests`
+/// (the Diff view's switch); null: no read gave them.
+pub fn shown(
+    cache: *const WorkerDiff,
+    id: []const u8,
+    hide_tests: bool,
+) ?sidebar_detail.DiffCounts {
     const index = cache.find(id) orelse return null;
     const entry = &cache.entries[index];
     if (!entry.ready) return null;
+    const counts = entry.counts;
     return .{
-        .added = entry.counts.added,
-        .deleted = entry.counts.deleted,
+        .added = if (hide_tests) counts.added - counts.test_added else counts.added,
+        .deleted = if (hide_tests) counts.deleted - counts.test_deleted else counts.deleted,
         .ready = true,
-        .pending = entry.pending,
+        .pending = entry.failed or entry.waiting,
+        .shared = counts.shared,
     };
 }
 
-/// The recorded-edit totals of `source`, the same files as the Diff tab's recorded source.
-pub fn recorded_counts(
-    arena: std.mem.Allocator,
-    source: *const Timeline,
-    root: []const u8,
-) changes.Error!Counts {
-    const files = try changes.recorded_files(arena, source, root, diff_view.FILES_MAX);
-    var counts: Counts = .{};
-    for (files) |file| {
+/// The counts of a `vcs/diff` reply by the Diff view's rule: the files it lists
+/// (`files_from_result`, as `install_diff`) and their sums (`DiffView.totals`).
+pub fn count_result(arena: std.mem.Allocator, result: wire.VcsDiffResult) changes.Error!Counts {
+    const files = try changes.files_from_result(arena, result, diff_view.FILES_MAX);
+    var counts: Counts = .{ .shared = result.shared };
+    for (files.files) |file| {
         counts.added +|= file.add;
         counts.deleted +|= file.del;
+        if (file.is_test) {
+            counts.test_added +|= file.add;
+            counts.test_deleted +|= file.del;
+        }
     }
     return counts;
 }
 
 const testing = std.testing;
 
-fn key_at(input: i64) Key {
-    return .{
-        .state = .running,
-        .started_ms = 1,
-        .ended_ms = 0,
-        .input = input,
-        .output = 0,
-        .ctx_tokens = 0,
-    };
+const NOW_MS: i64 = 1_800_000_000_000;
+
+fn worker(id: []const u8, class: Class) Candidate {
+    return .{ .id = id, .started_ms = 1, .class = class };
 }
 
-/// One poll: each picked candidate reads `counts`. The number of reads.
-fn poll_once(cache: *WorkerDiff, candidates: []const Candidate, counts: Counts) usize {
+const SOME: Counts = .{ .added = 4, .deleted = 2 };
+
+/// One poll at `now_ms`: each picked candidate reads `read`. The number of reads.
+fn poll_once(cache: *WorkerDiff, candidates: []const Candidate, now_ms: i64, read: Read) usize {
     var picks: [READS_MAX]u32 = undefined;
-    const picked = cache.begin(candidates, &picks);
-    for (picked) |index| cache.finish(candidates[index], counts);
+    const picked = cache.begin(candidates, now_ms, &picks);
+    for (picked) |index| cache.finish(candidates[index], now_ms, read);
     return picked.len;
 }
 
-// reference: src/gui/app_worker_diff_test.odin:718
-//   (test_worker_recorded_append_budget_preserves_counts)
-test "worker diff: a poll reads at most two transcripts; the other changed ones keep counts" {
+// no reference test: the old app's sidebar-git-counts lesson names the rule, its test is a
+//   git fixture (see link_test.zig and host_test.zig)
+test "worker diff: a running worker is read before recent and old ones; old ones wait longer" {
     var cache: WorkerDiff = .{};
-    const ids = [_][]const u8{ "append-0", "append-1", "append-2", "append-3", "append-4" };
-    var candidates: [ids.len]Candidate = undefined;
-    for (&candidates, ids) |*candidate, id| candidate.* = .{ .id = id, .key = key_at(1) };
-    const edits: Counts = .{ .added = 4, .deleted = 2 };
-    try testing.expectEqual(2, poll_once(&cache, &candidates, edits));
-    try testing.expectEqual(2, poll_once(&cache, &candidates, edits));
-    try testing.expectEqual(1, poll_once(&cache, &candidates, edits));
-    for (0..3) |_| {
-        // Every producer appends before the next poll. Only two reads fit; the others keep
-        // their counts, pending.
-        for (&candidates) |*candidate| candidate.key.input += 1;
-        try testing.expectEqual(2, poll_once(&cache, &candidates, edits));
-        var provisional: u32 = 0;
-        for (candidates) |candidate| {
-            const counts = cache.shown(candidate.id) orelse return error.TestExpectedCounts;
-            try testing.expect(counts.ready);
-            try testing.expectEqual(4, counts.added);
-            try testing.expectEqual(2, counts.deleted);
-            if (counts.pending) provisional += 1;
-        }
-        try testing.expectEqual(3, provisional);
-        for (0..3) |_| try testing.expect(poll_once(&cache, &candidates, edits) <= READS_MAX);
-        for (candidates) |candidate| {
-            const counts = cache.shown(candidate.id) orelse return error.TestExpectedCounts;
-            try testing.expect(counts.ready and !counts.pending);
-        }
-    }
-}
-
-// reference: src/gui/app_worker_diff_test.odin:605
-//   (test_worker_recorded_append_and_stable_ticks)
-test "worker diff: the counts stay cached while the transcript did not grow" {
-    var cache: WorkerDiff = .{};
-    var candidates = [_]Candidate{.{ .id = "recorded", .key = key_at(1) }};
-    try testing.expectEqual(1, poll_once(&cache, &candidates, .{ .added = 4, .deleted = 2 }));
-    // Stable poll ticks read nothing: the change key is unchanged.
-    var reads: usize = 0;
-    for (0..20) |_| reads += poll_once(&cache, &candidates, .{ .added = 9, .deleted = 9 });
-    try testing.expectEqual(0, reads);
-    const kept = cache.shown("recorded") orelse return error.TestExpectedCounts;
-    try testing.expectEqual(4, kept.added);
-    try testing.expectEqual(2, kept.deleted);
-    try testing.expect(kept.ready and !kept.pending);
-    // An appended edit reads again.
-    candidates[0].key.input += 1;
-    try testing.expectEqual(1, poll_once(&cache, &candidates, .{ .added = 5, .deleted = 2 }));
-    const grown = cache.shown("recorded") orelse return error.TestExpectedCounts;
-    try testing.expectEqual(5, grown.added);
-    try testing.expectEqual(2, grown.deleted);
-}
-
-// reference: src/gui/app_worker_diff_test.odin:271
-//   (test_worker_recorded_missing_then_readable_and_same_length)
-test "worker diff: a transcript that does not read gives no counts until it changes" {
-    var cache: WorkerDiff = .{};
-    var candidates = [_]Candidate{.{ .id = "recorded", .key = key_at(1) }};
+    var candidates = [_]Candidate{
+        worker("old", .old), worker("recent", .recent), worker("run", .active),
+    };
     var picks: [READS_MAX]u32 = undefined;
-    try testing.expectEqual(1, cache.begin(&candidates, &picks).len);
-    cache.finish(candidates[0], null);
-    // Missing is not a ready zero.
-    try testing.expectEqual(null, cache.shown("recorded"));
-    try testing.expectEqual(0, cache.begin(&candidates, &picks).len);
-    candidates[0].key.state = .done;
-    try testing.expectEqual(1, poll_once(&cache, &candidates, .{ .added = 4, .deleted = 2 }));
-    const read = cache.shown("recorded") orelse return error.TestExpectedCounts;
-    try testing.expectEqual(4, read.added);
+    const first = cache.begin(&candidates, NOW_MS, &picks);
+    try testing.expectEqualSlices(u32, &.{ 2, 1 }, first);
+    for (first) |index| cache.finish(candidates[index], NOW_MS, .{ .counts = SOME });
+    // The old worker waited one poll: it reads next.
+    try testing.expectEqualSlices(u32, &.{0}, cache.begin(&candidates, NOW_MS, &picks));
+    cache.finish(candidates[0], NOW_MS, .{ .counts = SOME });
+    // After REFRESH_MS the active and recent workers are due again; the old one is not.
+    const later = cache.begin(&candidates, NOW_MS + REFRESH_MS, &picks);
+    try testing.expectEqualSlices(u32, &.{ 2, 1 }, later);
+    for (later) |index| cache.finish(candidates[index], NOW_MS + REFRESH_MS, .{ .counts = SOME });
+    try testing.expectEqual(0, poll_once(&cache, &candidates, NOW_MS + REFRESH_MS, .failed));
+    const old = candidates[0..1];
+    try testing.expectEqual(1, poll_once(&cache, old, NOW_MS + OLD_REFRESH_MS, .failed));
+}
+
+test "worker diff: a count stays while the start stays; a late or failed read marks it pending" {
+    var cache: WorkerDiff = .{};
+    const ids = [_][]const u8{ "w0", "w1", "w2", "w3" };
+    var candidates: [ids.len]Candidate = undefined;
+    for (&candidates, ids) |*candidate, id| candidate.* = worker(id, .active);
+    var now = NOW_MS;
+    try testing.expectEqual(2, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
+    try testing.expectEqual(2, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
+    // All four are due; two reads fit and fail. Every count stays: the read ones failed, the
+    // others wait for their turn.
+    now += REFRESH_MS;
+    try testing.expectEqual(2, poll_once(&cache, &candidates, now, .failed));
+    for (ids) |id| {
+        const counts = cache.shown(id, false) orelse return error.TestExpectedCounts;
+        try testing.expectEqual(4, counts.added);
+        try testing.expectEqual(2, counts.deleted);
+        try testing.expect(counts.ready and counts.pending);
+    }
+    // The next good reads clear the mark.
+    try testing.expectEqual(2, poll_once(&cache, &candidates, now, .{ .counts = SOME }));
+    const next = now + REFRESH_MS;
+    try testing.expectEqual(2, poll_once(&cache, &candidates, next, .{ .counts = SOME }));
+    for (ids[0..2]) |id| {
+        const counts = cache.shown(id, false) orelse return error.TestExpectedCounts;
+        try testing.expect(!counts.pending);
+    }
+    // A new start is another run: its old count goes.
+    candidates[0].started_ms = 2;
+    var picks: [READS_MAX]u32 = undefined;
+    _ = cache.begin(&candidates, now + REFRESH_MS, &picks);
+    try testing.expectEqual(null, cache.shown("w0", false));
     // A worker that left the roster leaves the cache.
-    try testing.expectEqual(0, poll_once(&cache, &.{}, .{}));
-    try testing.expectEqual(null, cache.shown("recorded"));
+    _ = cache.begin(&.{}, now, &picks);
+    try testing.expectEqual(null, cache.shown("w1", false));
+}
+
+test "worker diff: a gone worktree keeps its last count and is not read again" {
+    var cache: WorkerDiff = .{};
+    const candidates = [_]Candidate{worker("w", .active)};
+    try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS, .{ .counts = SOME }));
+    try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS + REFRESH_MS, .gone));
+    const kept = cache.shown("w", false) orelse return error.CountDropped;
+    try testing.expectEqual(4, kept.added);
+    try testing.expect(!kept.pending);
+    try testing.expectEqual(0, poll_once(&cache, &candidates, NOW_MS + OLD_REFRESH_MS, .failed));
+    // A read that never gave counts shows none.
+    const fresh = [_]Candidate{worker("new", .active)};
+    try testing.expectEqual(1, poll_once(&cache, &fresh, NOW_MS, .failed));
+    try testing.expectEqual(null, cache.shown("new", false));
+}
+
+test "worker diff: hide-tests leaves the test files out of the shown count" {
+    var cache: WorkerDiff = .{};
+    const candidates = [_]Candidate{worker("w", .active)};
+    const counts: Counts = .{ .added = 949, .deleted = 33, .test_added = 9, .test_deleted = 3 };
+    try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS, .{ .counts = counts }));
+    const all = cache.shown("w", false) orelse return error.TestExpectedCounts;
+    try testing.expectEqual(949, all.added);
+    try testing.expectEqual(33, all.deleted);
+    const no_tests = cache.shown("w", true) orelse return error.TestExpectedCounts;
+    try testing.expectEqual(940, no_tests.added);
+    try testing.expectEqual(30, no_tests.deleted);
 }

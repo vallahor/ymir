@@ -142,6 +142,7 @@ const VTABLE: notes.Sources.VTable = .{
     .take_steers = take_steers,
     .take_mail = take_mail,
     .fold_anchor = fold_anchor,
+    .folded = folded,
     .sleep_wait = sleep_wait,
 };
 
@@ -364,6 +365,11 @@ fn after_head(text: []const u8) []const u8 {
 fn fold_anchor(context: *anyopaque) []const u8 {
     const focus = if (from(context).focus) |*focus| focus else return "";
     return focus.state.anchor;
+}
+
+fn folded(context: *anyopaque) void {
+    const focus = if (from(context).focus) |*focus| focus else return;
+    focus.state.folded();
 }
 
 fn focus_note(

@@ -449,6 +449,17 @@ const plugins = [_]Object{
     },
 };
 
+/// The live runs of project.db: queued, running or sleeping; failed with a resume due; or ended
+/// with a cleanup that waits for a person (the server's `CleanupWhy.NEEDS_YOU`). The index
+/// `in_place.run_live` and the query that lists a session's workers hold this same text:
+/// SQLite uses a partial index only when the query holds its condition.
+pub const RUN_LIVE_WHERE =
+    \\(state IN ('queued', 'running', 'sleeping')
+    \\ OR (state = 'failed' AND json_extract(data, '$.retry_at') > 0)
+    \\ OR (coalesce(json_extract(data, '$.cleanup'), '') NOT IN ('done', 'deleted')
+    \\ AND substr(json_extract(data, '$.cleanup_why'), 1, 11) = 'needs you: '))
+;
+
 /// Tables made on first use; the file's version stays. Pass them to `store.ensure`.
 pub const in_place = struct {
     /// session.db: the conversation the session's agent sends to the model.
@@ -522,6 +533,11 @@ pub const in_place = struct {
     };
     pub const backlog_project: Object = .{ .name = "backlog_project", .sql =
         \\CREATE INDEX backlog_project ON backlog (project, state, id)
+    };
+    /// project.db: the live runs of each session in creation order, for the worker list.
+    pub const run_live: Object = .{
+        .name = "run_live",
+        .sql = "CREATE INDEX run_live ON run (supervisor, created, id) WHERE " ++ RUN_LIVE_WHERE,
     };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =

@@ -463,6 +463,8 @@ const MarkdownFrame = struct {
     images_folded: bool = false,
     paths: ?*@import("PathCache.zig") = null,
     session: ?[]const u8 = null,
+    /// `DrawOptions.live`: the session runs though its timeline may name no running turn.
+    live: bool = false,
 
     fn init(body: []const u8) !MarkdownFrame {
         var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
@@ -533,6 +535,7 @@ const MarkdownFrame = struct {
             .images_folded = f.images_folded,
             .paths = f.paths,
             .session = f.session,
+            .live = f.live,
         });
     }
 
@@ -688,8 +691,9 @@ test "tool row: an edit shows its patch counts at the right" {
     try testing.expect(std.mem.find(u8, only_add, "\"-0\"") == null);
 }
 
-/// A closed turn `t1` (or a running one) that edits each of `paths` with `edits` lines.
-fn turn_frame(paths: []const []const u8, running: bool) !MarkdownFrame {
+/// Turn `t1` with status `turn` ("completed", "running"; null: the snapshot names no turn, as
+/// the read of a worker run's folder) that edits each of `paths`.
+fn turn_frame(paths: []const []const u8, turn: ?[]const u8) !MarkdownFrame {
     var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
     errdefer f.deinit();
     const arena = f.arena.allocator();
@@ -704,10 +708,14 @@ fn turn_frame(paths: []const []const u8, running: bool) !MarkdownFrame {
     }
     try items.appendSlice(arena, ",{\"id\":\"a\",\"kind\":\"agent_message\"," ++
         "\"status\":\"completed\",\"turn\":\"t1\",\"data\":{\"text\":\"Done.\"}}");
+    const turn_member = if (turn) |status|
+        try arena.print("\"turn\":{{\"id\":\"t1\",\"status\":\"{s}\"}},", .{status})
+    else
+        "";
     const json = try arena.print(
         "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
-            "\"turn\":{{\"id\":\"t1\",\"status\":\"{s}\"}},\"items\":[{s}]}}",
-        .{ if (running) "running" else "completed", items.items },
+            "{s}\"items\":[{s}]}}",
+        .{ turn_member, items.items },
     );
     try f.load(json);
     f.lines = 40;
@@ -717,7 +725,7 @@ fn turn_frame(paths: []const []const u8, running: bool) !MarkdownFrame {
 // reference: src/gui/app_turn_card.odin:90-97 (title, counts, Open diff) and 115-122 (rows);
 // src/diff/diff.odin:303-311 (folders first; a closed folder hides its children)
 test "turn card: a closed turn shows its changed files under one card" {
-    var f = try turn_frame(&.{ "src/a.zig", "src/b.zig" }, false);
+    var f = try turn_frame(&.{ "src/a.zig", "src/b.zig" }, "completed");
     defer f.deinit();
     const recorded = try f.record();
     try testing.expect(std.mem.find(u8, recorded, "\"2 changed files\"") != null);
@@ -750,7 +758,7 @@ test "turn card: a closed turn shows its changed files under one card" {
 // reference: src/gui/app_tools.odin:483-491 (the counts of an edit row and their tip) and
 // src/i18n/i18n.odin:1535 (tool_count_tip)
 test "turn card: the counts of an edit row have the tool count tip" {
-    var f = try turn_frame(&.{"a.zig"}, false);
+    var f = try turn_frame(&.{"a.zig"}, "completed");
     defer f.deinit();
     f.view.turn_folds_open.set(1);
     _ = try f.record();
@@ -768,7 +776,7 @@ test "turn card: the counts of an edit row have the tool count tip" {
 
 // reference: src/gui/app_turn_card.odin:90 (card_title_one) and src/i18n/i18n.odin:1668
 test "turn card: one file says 1 changed file" {
-    var f = try turn_frame(&.{"a.zig"}, false);
+    var f = try turn_frame(&.{"a.zig"}, "completed");
     defer f.deinit();
     f.view.turn_folds_open.set(1);
     const recorded = try f.record();
@@ -779,7 +787,7 @@ test "turn card: one file says 1 changed file" {
 
 // reference: src/gui/app_turn_card.odin:15 and 136 (more than CARD_OPEN_ROWS top rows: closed)
 test "turn card: more than six top rows start closed" {
-    var f = try turn_frame(&.{ "a", "b", "c", "d", "e", "f", "g" }, false);
+    var f = try turn_frame(&.{ "a", "b", "c", "d", "e", "f", "g" }, "completed");
     defer f.deinit();
     f.view.turn_folds_open.set(1);
     // A view tall enough for the seven patches and the card.
@@ -794,10 +802,47 @@ test "turn card: more than six top rows start closed" {
 
 // reference: src/gui/app_turn_card.odin:10 (the card comes at the end of a turn)
 test "turn card: a running turn shows no card" {
-    var f = try turn_frame(&.{"a.zig"}, true);
+    var f = try turn_frame(&.{"a.zig"}, "running");
     defer f.deinit();
     const recorded = try f.record();
     try testing.expect(std.mem.find(u8, recorded, "changed file") == null);
+}
+
+// no reference test: the user's capture of 2026-12-04 shows the card under a worker turn that
+// still runs. A worker run read from its run folder names no turn: the tab's `live` holds it.
+test "turn card: a running worker run that names no turn shows no card until it ends" {
+    var f = try turn_frame(&.{"a.zig"}, null);
+    defer f.deinit();
+    f.view.turn_folds_open.set(1);
+    f.live = true;
+    try testing.expect(std.mem.find(u8, try f.record(), "changed file") == null);
+    // The worker ended: its turn ended, the card shows.
+    f.live = false;
+    try testing.expect(std.mem.find(u8, try f.record(), "\"1 changed file\"") != null);
+}
+
+// no reference test: the user's capture of 2026-12-04 shows the card on Main under a turn that
+// still runs, above the row of a worker's result that names no turn.
+test "turn card: a row with no turn inside a running turn shows no card until the turn ends" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"running\"," ++
+        "\"last_seq\":1},\"turn\":{\"id\":\"t1\",\"status\":\"running\"},\"items\":[" ++
+        "{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\",\"turn\":\"t1\"," ++
+        "\"data\":{\"text\":\"fix\"}}," ++
+        "{\"id\":\"e\",\"kind\":\"tool_call\",\"status\":\"completed\",\"turn\":\"t1\"," ++
+        "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"a.zig\"}," ++
+        "\"result\":{\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\\n\"}}}," ++
+        "{\"id\":\"n\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Worker w finished.\",\"x-ymir/notice\":true}}]}");
+    f.lines = 40;
+    try testing.expect(std.mem.find(u8, try f.record(), "changed file") == null);
+    const arena = f.arena.allocator();
+    const ended = try std.json.parseFromSliceLeaky(wire.Event, arena,
+        \\{"session":"s","seq":2,"type":"turn.completed","data":{"status":"completed"}}
+    , .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(.applied, try f.timeline.apply(arena, ended));
+    try testing.expect(std.mem.find(u8, try f.record(), "\"1 changed file\"") != null);
 }
 
 // reference: src/gui/app_extra_rows.odin:58-100 (layout_extra), :46-56 (custom_head) and
@@ -3246,6 +3291,64 @@ test "message footer: keep order, gap and icon size at both densities" {
     }
 }
 
+// The app runs the selection input before the timeline draws. A press on the top of a footer
+// button is within the hit pad of the text line above it: the button must take the press, and
+// no selection may start.
+test "message footer: Copy and Copy turn as Markdown take a press near the text above" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var frame_state: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        defer frame_state.deinit();
+        frame_state.renderer.deinit();
+        const metrics = ymui.metrics.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
+        frame_state.renderer = .init(gpa, metrics.with_density(density));
+        frame_state.select = true;
+        frame_state.tz_offset_s = 0;
+        const arena = frame_state.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+            \\{"id":"u","kind":"user_message","status":"completed",
+            \\"at":"2025-10-29T14:03:22Z","data":{"text":"fix the build"}},
+            \\{"id":"a","kind":"agent_message","status":"completed",
+            \\"at":"2025-10-29T14:04:25Z","data":{"text":"Fixed the build."}}]}
+        , .{ .ignore_unknown_fields = true });
+        try frame_state.timeline.load(arena, snapshot);
+        const ctx = frame_state.ctx;
+        const layout = try ymui.renderer.run_frame(ctx, &frame_state.renderer, &frame_state);
+        const reply = try label_center(&layout, "Fixed the build.");
+        try frame_state.renderer.push(.{ .motion = .{ .position = reply } });
+        _ = try frame_state.record();
+
+        try press_top_of(&frame_state, "copy_turn_md");
+        try testing.expectEqual(null, frame_state.view.selection.anchor);
+        try testing.expectEqualStrings(
+            "## User\n\nfix the build\n\n## Assistant\n\nFixed the build.",
+            frame_state.renderer.clipboard_text(),
+        );
+        const turn_copied = try frame_state.record();
+        try testing.expect(std.mem.find(u8, turn_copied, "\"Copied\"") != null);
+
+        try press_top_of(&frame_state, "copy_message");
+        try testing.expectEqual(null, frame_state.view.selection.anchor);
+        try testing.expectEqualStrings("Fixed the build.", frame_state.renderer.clipboard_text());
+    }
+}
+
+/// A click one pixel below the top edge of the element with `tag`, press and release in one
+/// frame, as the app gets it.
+fn press_top_of(frame_state: *MarkdownFrame, tag: []const u8) !void {
+    const ctx = frame_state.ctx;
+    const id = ctx.find_tag(tag) orelse return error.MissingButton;
+    const box = ctx.box_of(id) orelse return error.MissingButtonBox;
+    const at: ymui.event.Point = .{ .x = box.center().x, .y = box.y + 1 };
+    try frame_state.renderer.push(.{ .motion = .{ .position = at } });
+    const press: ymui.event.Mouse = .{ .button = .left, .action = .press, .position = at };
+    var release = press;
+    release.action = .release;
+    try frame_state.renderer.push(.{ .mouse = press });
+    try frame_state.renderer.push(.{ .mouse = release });
+    _ = try frame_state.record();
+}
+
 // reference: src/gui/app_msg_actions.odin:89-91 (the time is local: local_offset_s, then
 // format_hm)
 test "message footer: the time is the local time of the message, not UTC" {
@@ -3460,6 +3563,112 @@ test "timeline view: unwrapped code block clips overflow until wrap toggle is cl
     try click(&f, try Testing.center_of(f.ctx, "wrap_fence"));
     const wrapped = try f.record();
     try testing.expect(std.mem.find(u8, wrapped, "LASTWORD") != null);
+}
+
+// no reference test: the reference clips a script line at the card's right edge; user
+// decision 2026-12-04 (this task): a script line wraps at the card with a hanging indent.
+test "script card: a long script line wraps inside the card under its indent" {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    try line.appendSlice(gpa, "    local value = w00");
+    for (1..40) |n| try line.print(gpa, " + w{d:0>2}", .{n});
+    try line.appendSlice(gpa, " + LASTWORD");
+    const fields = try std.mem.concat(gpa, u8, &.{
+        "\"args\":{\"code\":\"tools.edit{path=\\\"a.zig\\\", oldText=[=[\\n",
+        line.items,
+        "\\n]=]}\"},\"output\":\"done\"",
+    });
+    defer gpa.free(fields);
+    var f = try MarkdownFrame.init_tool("codemode", fields, "completed");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    const result = try f.frame();
+    const card = try tag_box(&f, "markdown_fence");
+    var first: ?ymui.metrics.Rect = null;
+    var first_len: usize = 0;
+    var last: ?ymui.metrics.Rect = null;
+    var rows: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        const text = result.bytes(cmd.kind.text.text);
+        if (std.mem.find(u8, text, " + w") == null and !std.mem.endsWith(u8, text, "LASTWORD")) {
+            continue;
+        }
+        rows += 1;
+        // No glyph of the line passes the card's right edge.
+        try testing.expect(cmd.box.x + cmd.box.width <= card.x + card.width);
+        try testing.expect(cmd.box.x >= card.x);
+        if (std.mem.startsWith(u8, text, "local value")) {
+            first = cmd.box;
+            first_len = text.len;
+        }
+        if (std.mem.endsWith(u8, text, "LASTWORD")) last = cmd.box;
+    }
+    try testing.expect(rows >= 2);
+    const head = first orelse return error.LabelNotShown;
+    const tail = last orelse return error.LabelNotShown;
+    try testing.expect(tail.y > head.y);
+    // A mono column: the advance of one letter of the first row's label.
+    const column = head.width / @as(f32, @floatFromInt(first_len));
+    // The first row starts after its 4-column indent; a continuation row 2 columns further.
+    try testing.expectApproxEqAbs(head.x + 2 * column, tail.x, 0.01);
+    // Copy keeps the script's bytes.
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
+    const code = try std.mem.concat(gpa, u8, &.{
+        "tools.edit{path=\"a.zig\", oldText=[=[\n", line.items, "\n]=]}",
+    });
+    defer gpa.free(code);
+    // The test renderer keeps the start of a copy.
+    const kept = @min(code.len, ymui.testing.clipboard_bytes_max);
+    try testing.expectEqualStrings(code[0..kept], f.renderer.clipboard_text());
+}
+
+// no reference test: user report 2026-12-04, a running script card lost the end of line 1
+// and all of line 2.
+test "script card: a running script shows every line of its script, wrapped" {
+    const script = "local r = tools.bash({command=\"zig build test -Dgui -j2 " ++
+        "-Dfilter='sideways bar' --summary all 2>&1 | grep -E 'run test|error' | head; " ++
+        "echo EXIT ${PIPESTATUS[0]}\", timeout=1800},{structured=true})\n" ++
+        "text(r.text or r.tail)";
+    // The script streams in: the card first draws its first 100 bytes, then all of it.
+    const partial = try gpa.print("\"args\":{{\"code\":{f}}}", .{
+        std.json.fmt(script[0..100], .{}),
+    });
+    defer gpa.free(partial);
+    var f = try MarkdownFrame.init_tool("codemode", partial, "running");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    const json = try f.arena.allocator().print(
+        "{{\"snapshot_seq\":2," ++
+            "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":2}}," ++
+            "\"items\":[{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"running\"," ++
+            "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":{f}}}}}}}]}}",
+        .{std.json.fmt(script, .{})},
+    );
+    try f.load(json);
+    _ = try f.record();
+    const result = try f.frame();
+    const card = try tag_box(&f, "markdown_fence");
+    var drawn: std.ArrayList(u8) = .empty;
+    defer drawn.deinit(gpa);
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
+        const text = result.bytes(cmd.kind.text.text);
+        if (std.mem.find(u8, script, text) == null) continue;
+        try testing.expect(cmd.box.x + cmd.box.width <= card.x + card.width);
+        for (text) |byte| if (byte != ' ') try drawn.append(gpa, byte);
+    }
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    for (script) |byte| if (byte != ' ' and byte != '\n') try want.append(gpa, byte);
+    try testing.expectEqualStrings(want.items, drawn.items);
 }
 
 /// A 1000 px wide frame of `turns` turns: a user message "Question <n>" and a reply

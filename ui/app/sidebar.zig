@@ -43,9 +43,10 @@ pub const PROJECTS_MAX: u32 = 32;
 /// A longer project name or branch shows its start.
 pub const NAME_BYTES_MAX: u32 = 64;
 /// The lines of the list: a row per session, a gap, a header and a "Show more" per project,
-/// Pinned header, No Project divider/header, and child worker / btw / oracle rows.
+/// Pinned header, No Project divider/header, child worker / btw / oracle rows, and the
+/// "+N more" and "N need you" rows of the open owner and each background owner.
 pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
-    4 + 3 * workers.WORKERS_MAX;
+    4 + 3 * workers.WORKERS_MAX + 2 * (workers.Background.OWNERS_MAX + 1);
 /// The bytes of a cut title.
 pub const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
@@ -217,19 +218,21 @@ pub const Project = struct {
     shown: u32 = 0,
 };
 
-/// A session's status as its row shows it: the pyramid's color
+/// A session's status as its row shows it: the color of its role icon
 /// (Row_Status, src/gui/app_sidebar.odin:127-190).
 pub const RowStatus = enum(u8) { idle, unread, running, waiting, failed };
 
 /// Icon and color token for a sidebar session row (status_icon, src/gui/app_sidebar.odin:136).
+/// A session's main agent supervises its workers: the row shows the supervisor's icon, and
+/// the status changes only its color (lesson 205).
 pub const StatusMark = struct {
-    icon: Icon = .pyramid,
+    icon: Icon = .workflow,
     color: ColorToken,
 };
 
 pub fn status_icon(status: RowStatus) StatusMark {
     return .{
-        .icon = .pyramid,
+        .icon = worker_activity.worker_role_icon(.supervisor, .unknown),
         .color = status_color(status),
     };
 }
@@ -294,6 +297,18 @@ pub const SideChild = struct {
     oracle: bool,
 };
 
+/// An owner's workers with no row each, as one count row below its worker rows.
+pub const WorkerRest = struct {
+    owner: u32,
+    kind: enum(u8) {
+        /// Live workers past the roster slots.
+        more,
+        /// Workers whose cleanup waits for a person.
+        need_you,
+    },
+    count: u32,
+};
+
 pub const Gap = enum(u8) { folder, folded };
 
 /// One line of the list.
@@ -304,6 +319,7 @@ pub const Line = union(enum) {
     session: SessionLine,
     child: Child,
     btw: SideChild,
+    rest: WorkerRest,
     more: More,
     gap: Gap,
     divider,
@@ -1502,6 +1518,19 @@ fn add_children(app: *App, owner: u32, card: bool) void {
             .card = card,
         });
     }
+    const counts = app.worker_counts(owner);
+    if (counts.more > 0) {
+        app.side.add(.{
+            .line = .{ .rest = .{ .owner = owner, .kind = .more, .count = counts.more } },
+            .card = card,
+        });
+    }
+    if (counts.need_you > 0) {
+        app.side.add(.{
+            .line = .{ .rest = .{ .owner = owner, .kind = .need_you, .count = counts.need_you } },
+            .card = card,
+        });
+    }
 }
 
 pub const Direction = enum(u8) { up, down };
@@ -1945,7 +1974,7 @@ fn line_height(sizes: Sizes, item: Item) f32 {
         .session => |s| sizes.row + (if (s.has_reason) sizes.reason else 0),
         .child => |c| sizes.worker + (if (c.has_detail) sizes.reason else 0),
         .btw => sizes.row,
-        .more => sizes.more,
+        .rest, .more => sizes.more,
         .divider => sizes.divider,
         .gap => |gap| switch (gap) {
             .folder => sizes.folder_gap,
@@ -2059,6 +2088,14 @@ fn draw_line(
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
         .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
+        .rest => |rest| {
+            var line: PlainLine = .{
+                .sizes = sizes,
+                .line = .{ .rest = .{ .rest = rest, .card = item.card } },
+                .at = at,
+            };
+            try elements.mount(ctx, PlainLine, &line, PlainLine.render);
+        },
         .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
         .gap => {
             var tree = elements.open(ctx);
@@ -2073,14 +2110,21 @@ fn draw_line(
     }
 }
 
-/// A line of the list with no state of its own: the Pinned header, a divider, or a project's
-/// Show more and Show less links. `at` is the line's index: it names the line's id.
+/// A line of the list with no state of its own: the Pinned header, a divider, an owner's
+/// worker count row, or a project's Show more and Show less links. `at` is the line's index:
+/// it names the line's id.
 const PlainLine = struct {
     sizes: Sizes,
-    line: union(enum) { pinned, divider, more: struct { more: More, card: bool, less: bool } },
+    line: union(enum) {
+        pinned,
+        divider,
+        rest: struct { rest: WorkerRest, card: bool },
+        more: struct { more: More, card: bool, less: bool },
+    },
     at: usize,
     picked: enum { none, more, less } = .none,
     name: [TAG_BYTES_MAX]u8 = undefined,
+    tag: [TAG_BYTES_MAX]u8 = undefined,
 
     const Cx = elements.Cx(PlainLine);
 
@@ -2096,6 +2140,21 @@ const PlainLine = struct {
                 .whitespace_nowrap()),
             .divider => return row.tag("side_divider").h(.{ .fixed = s.divider })
                 .child(div().w(.{ .percent = 1 }).h(.{ .fixed = 1 }).bg(.border)),
+            .rest => |line| {
+                const owner = line.rest.owner;
+                const count = line.rest.count;
+                const tag = switch (line.rest.kind) {
+                    .more => std.mem.print(&plain.tag, "worker_more_{d}", .{owner}),
+                    .need_you => std.mem.print(&plain.tag, "worker_need_you_{d}", .{owner}),
+                } catch unreachable;
+                const text = switch (line.rest.kind) {
+                    .more => elements.fmt_text("+{d} more", .{count}),
+                    .need_you => elements.fmt_text("{d} need you", .{count}),
+                };
+                return row.tag(tag).h(.{ .fixed = s.more })
+                    .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0))
+                    .child(text.text_role(.small).text_color(.muted).whitespace_nowrap());
+            },
             .more => |line| {
                 const more = cx.listener(pick_more);
                 var links = row.h(.{ .fixed = s.more }).gap(.xs)
@@ -2750,16 +2809,17 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     }
 }
 
-/// Worker nesting arrow (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
-/// The arrow's id: its caller places its ink on the title's capitals or on the row's middle.
-fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!ymui.Id {
+/// The leading icon of a nested row (worker_arrow_icon, src/gui/app_sidebar.odin:599-612): a
+/// worker row's role icon in its state color, or the `/btw` row's arrow in `.faint`.
+/// The icon's id: its caller places its ink on the title's capitals or on the row's middle.
+fn worker_arrow_icon(ctx: *Context, sizes: Sizes, icon: Icon, color: ColorToken) Error!ymui.Id {
     const side: ymui.element.Sizing = .{ .fixed = sizes.worker_arrow };
     const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(side).h(side)
         .justify_center().items_center());
-    const arrow = try ymui.label(ctx, @src(), Icon.corner_down_right.glyph(), .{
-        .icon = .corner_down_right,
+    const arrow = try ymui.label(ctx, @src(), icon.glyph(), .{
+        .icon = icon,
         .icon_size = .small,
-        .color = .faint,
+        .color = color,
         .wrap = .none,
     });
     box.end(ctx);
@@ -2829,19 +2889,21 @@ fn draw_child(
     try row.lower(ctx, kit.Gap.w(row_left));
     // User layout (issue #8979): the arrow takes the middle of the whole two-line row, and the
     // name, the time and the state line sit in a column right of it.
-    const arrow = try worker_arrow_icon(ctx, sizes);
+    // The role icon takes the arrow's place (lesson 205): its shape names the role, its color
+    // is the state.
+    const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
+    const specialty: worker_activity.WorkerSpecialty = if (current)
+        app.workers.meta[i].specialty
+    else
+        app.side.background.meta[i].specialty;
+    const role_icon = worker_activity.worker_role_icon(role, specialty);
+    const arrow = try worker_arrow_icon(ctx, sizes, role_icon, col);
     ctx.center_icon_ink(arrow, id);
     const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
         .w(.grow).overflow_x_hidden());
     var line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
         .w(.grow).items_center());
-    const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
-    // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
     var extra_indent: f32 = 0;
-    if (worker_activity.worker_role_icon(role)) |role_ic| {
-        try line.lower(ctx, kit.IconTile.new(role_ic, sizes.icon_tile).text_color(col));
-        extra_indent += sizes.icon_tile;
-    }
     if (needs_you) {
         try line.lower(ctx, kit.IconTile.new(.triangle_alert, sizes.icon_tile)
             .text_color(.warning));
@@ -2886,8 +2948,9 @@ fn draw_child(
         .needs_you = needs_you,
         .paused = app.side.background.meta[i].paused,
     };
-    // The worker's transcript counts win; without a read, the host's counts show.
-    const live = if (current) app.worker_diff.shown(run) else null;
+    // The worker's Diff view read wins (same files and hide-tests switch as the view); without
+    // a read, the host's counts show.
+    const live = if (current) app.worker_diff.shown(run, app.diff.hide_tests) else null;
     const counts: sidebar_detail.DiffCounts = if (live) |transcript| transcript else if (current) .{
         .added = app.workers.meta[i].diff_add,
         .deleted = app.workers.meta[i].diff_del,
@@ -2954,13 +3017,15 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
         .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button).overflow_x_hidden());
     if (!btw.oracle) {
         try line.lower(ctx, kit.Gap.w(indent));
-        const arrow = try worker_arrow_icon(ctx, sizes);
-        try line.lower(ctx, kit.IconTile.new(.diamond, sizes.icon_tile).text_color(color));
+        const arrow = try worker_arrow_icon(ctx, sizes, .corner_down_right, .faint);
+        // A side conversation, not a worker: the diamond names a worker (lesson 205).
+        try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
         ctx.align_icon_to_capital(arrow, try line.lower_id(ctx, kit.SideRow.meta("/btw", ink)));
     } else {
         try line.lower(ctx, kit.Gap.w(indent + sizes.worker_arrow));
-        try line.lower(ctx, kit.IconTile.new(.circle, sizes.worker_arrow).text_color(color));
+        const oracle_icon = worker_activity.worker_role_icon(.oracle, .unknown);
+        try line.lower(ctx, kit.IconTile.new(oracle_icon, sizes.worker_arrow).text_color(color));
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
         try line.lower(ctx, kit.SideRow.label("Oracle", .small, ink));
         const btn_hit = try side_target_button(ctx, hit.hovered, sizes.icon_tile + 2);
@@ -3270,6 +3335,22 @@ fn cleanup_waiting_in(
                     .needs_you = true,
                 };
             }
+            count += 1;
+        }
+        // The workers that take no row: the open owner's roster and the others' rosters keep
+        // them apart.
+        const need_you = if (current)
+            app.workers.need_you[0..app.workers.need_you_kept]
+        else
+            app.side.background.need_you_of(app.session_id(owner));
+        for (need_you) |*run| {
+            if (count == out.len) return out[0..count];
+            out[count] = .{
+                .id = run.id.get(),
+                .label = run.label(),
+                .result = run.result.get(),
+                .needs_you = true,
+            };
             count += 1;
         }
     }
