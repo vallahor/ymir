@@ -531,6 +531,51 @@ pub const Dismissals = struct {
 
 pub const Range = struct { start: u32 = 0, count: u32 = 0 };
 
+/// A listed worker whose cleanup waits for a person. It takes no roster slot: the sidebar
+/// counts these workers in one row, and the cleanup dialog lists the kept ones.
+pub const NeedYou = struct {
+    id: RunId,
+    name: InlineText(AGENT_BYTES_MAX) = .{},
+    result: InlineText(RESULT_BYTES_MAX) = .{},
+
+    fn from_wire(entry: wire.WorkerInfo) Error!NeedYou {
+        var need_you: NeedYou = .{ .id = try RunId.from(entry.session) };
+        need_you.name.set(entry.name);
+        need_you.result.set(entry.result);
+        return need_you;
+    }
+
+    /// Its name, else its run id.
+    pub fn label(need_you: *const NeedYou) []const u8 {
+        if (need_you.name.len > 0) return need_you.name.get();
+        return need_you.id.get();
+    }
+};
+
+/// The workers of an owner that have no row each: the live ones past the slots ("+N more")
+/// and the ones whose cleanup waits for a person ("N need you").
+pub const Counts = struct { more: u32 = 0, need_you: u32 = 0 };
+
+/// True when a listed worker goes to the need-you row, not to a slot: its cleanup waits for
+/// a person and it does not run.
+pub fn counts_as_need_you(entry: wire.WorkerInfo) bool {
+    if (!entry.needs_you) return false;
+    const state = std.meta.stringToEnum(State, entry.state) orelse return false;
+    return switch (state) {
+        .queued, .running, .sleeping => false,
+        .done, .failed, .cancelled, .died => true,
+    };
+}
+
+/// The live workers of `list` that find no slot when `free` slots are left.
+fn cut_of(list: []const wire.WorkerInfo, free: u32) u32 {
+    var live: u32 = 0;
+    for (list) |entry| {
+        if (!counts_as_need_you(entry)) live += 1;
+    }
+    return live -| free;
+}
+
 /// One page of sidebar rosters. Only the open owner has tabs and a live subscription.
 /// Resolve a background run again after opening the owner: a list index is not an identity.
 pub const Background = struct {
@@ -542,23 +587,61 @@ pub const Background = struct {
     states: [WORKERS_MAX]State = undefined,
     meta: [WORKERS_MAX]BackgroundMeta = undefined,
     count: u32 = 0,
+    need_you: [WORKERS_MAX]NeedYou = undefined,
+    need_you_kept: u32 = 0,
+    need_you_ranges: [OWNERS_MAX]Range = undefined,
+    counts: [OWNERS_MAX]Counts = undefined,
 
-    pub fn range(self: *const Background, owner: []const u8) Range {
-        for (self.owners[0..self.owner_count], self.ranges[0..self.owner_count]) |*id, rows| {
-            if (std.mem.eql(u8, owner, id.get())) return rows;
+    fn owner_index(self: *const Background, owner: []const u8) ?u32 {
+        for (self.owners[0..self.owner_count], 0..) |*id, index| {
+            if (std.mem.eql(u8, owner, id.get())) return @intCast(index);
         }
-        return .{};
+        return null;
     }
 
+    pub fn range(self: *const Background, owner: []const u8) Range {
+        const index = self.owner_index(owner) orelse return .{};
+        return self.ranges[index];
+    }
+
+    pub fn counts_of(self: *const Background, owner: []const u8) Counts {
+        const index = self.owner_index(owner) orelse return .{};
+        return self.counts[index];
+    }
+
+    pub fn need_you_of(self: *const Background, owner: []const u8) []const NeedYou {
+        const index = self.owner_index(owner) orelse return &.{};
+        const kept = self.need_you_ranges[index];
+        return self.need_you[kept.start..][0..kept.count];
+    }
+
+    /// The newest live workers take the slots left; the others count in `counts`.
     pub fn append(self: *Background, owner: []const u8, list: []const wire.WorkerInfo) Error!void {
         if (list.len == 0) return;
-        if (self.owner_count == OWNERS_MAX or list.len > WORKERS_MAX - self.count) {
-            return error.TooManyWorkers;
-        }
+        if (self.owner_count == OWNERS_MAX) return error.TooManyWorkers;
         const start = self.count;
+        const need_you_start = self.need_you_kept;
         const owner_id = try RunId.from(owner);
-        errdefer self.count = start;
+        errdefer {
+            self.count = start;
+            self.need_you_kept = need_you_start;
+        }
+        const cut = cut_of(list, WORKERS_MAX - self.count);
+        var skipped: u32 = 0;
+        var need_you_count: u32 = 0;
         for (list) |entry| {
+            if (counts_as_need_you(entry)) {
+                need_you_count += 1;
+                if (self.need_you_kept < WORKERS_MAX) {
+                    self.need_you[self.need_you_kept] = try .from_wire(entry);
+                    self.need_you_kept += 1;
+                }
+                continue;
+            }
+            if (skipped < cut) {
+                skipped += 1;
+                continue;
+            }
             const state = std.meta.stringToEnum(State, entry.state) orelse
                 return error.InvalidWorker;
             self.ids[self.count] = try RunId.from(entry.session);
@@ -583,6 +666,11 @@ pub const Background = struct {
         }
         self.owners[self.owner_count] = owner_id;
         self.ranges[self.owner_count] = .{ .start = start, .count = self.count - start };
+        self.need_you_ranges[self.owner_count] = .{
+            .start = need_you_start,
+            .count = self.need_you_kept - need_you_start,
+        };
+        self.counts[self.owner_count] = .{ .more = cut, .need_you = need_you_count };
         self.owner_count += 1;
     }
 };
@@ -617,6 +705,12 @@ pub const Tabs = struct {
     kinds: [WORKERS_MAX]Kind = undefined,
     open_count: u16 = 0,
     active: ?u32 = null,
+    /// The listed workers whose cleanup waits for a person, with no slot each: the first
+    /// `need_you_kept` of the last list.
+    need_you: [WORKERS_MAX]NeedYou = undefined,
+    need_you_kept: u16 = 0,
+    /// The rows of the last list with no slot each, also the need-you ones past `need_you`.
+    counts: Counts = .{},
 
     pub fn session_id(self: *const Tabs, index: u32) []const u8 {
         std.debug.assert(index < self.count);
@@ -795,10 +889,29 @@ pub const Tabs = struct {
         self.open_count = 0;
         self.active = null;
 
-        // workers/list is in start order. Keep the newest workers when history is long.
-        const start = list.len -| WORKERS_MAX;
-        var partial = start != 0;
-        for (list[start..]) |entry| {
+        // workers/list is in start order. The newest live workers take the slots; the others
+        // and the ones whose cleanup waits for a person count in `counts`.
+        const cut = cut_of(list, WORKERS_MAX);
+        self.counts = .{ .more = cut };
+        self.need_you_kept = 0;
+        var skipped: u32 = 0;
+        var partial = cut != 0;
+        for (list) |entry| {
+            if (counts_as_need_you(entry)) {
+                self.counts.need_you += 1;
+                if (self.need_you_kept < WORKERS_MAX) {
+                    self.need_you[self.need_you_kept] = NeedYou.from_wire(entry) catch {
+                        partial = true;
+                        continue;
+                    };
+                    self.need_you_kept += 1;
+                }
+                continue;
+            }
+            if (skipped < cut) {
+                skipped += 1;
+                continue;
+            }
             self.update(entry) catch {
                 partial = true;
                 continue;

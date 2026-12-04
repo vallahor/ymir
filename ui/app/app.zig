@@ -832,6 +832,12 @@ pub const App = struct {
         return app.side.background.range(app.session_id(owner));
     }
 
+    /// The workers of `owner` with no row each: past the slots, or waiting on a person.
+    pub fn worker_counts(app: *const App, owner: u32) worker_tabs.Counts {
+        if (app.is_current(owner)) return app.workers.counts;
+        return app.side.background.counts_of(app.session_id(owner));
+    }
+
     fn worker_id(app: *const App, current_owner: bool, index: u32) []const u8 {
         if (current_owner) return app.workers.session_id(index);
         return app.side.background.ids[index].get();

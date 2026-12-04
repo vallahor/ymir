@@ -32,21 +32,26 @@ test "live workers: 1000 ended runs and 3 live ones give 3 sidebar rows and 3 wo
     });
     defer client.deinit();
     try client.connect(fixture.host.?.socket_path());
-    _ = try client.handshake(arena);
-    const project: link.Project = .{ .root = fixture.project() };
-    const created = try client.call(arena, .@"session/create", .{ .root = fixture.project() });
-    const session = created.session.id;
-    try put_runs(fixture.project(), session);
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
 
     var app: App = .init(gpa);
     defer app.deinit();
     try link.load_sessions(&app, &client, arena, project);
-    try link.open(&app, &client, arena, session);
-    try testing.expectEqual(LIVE_RUNS, app.worker_count());
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
+    // `n` in the sidebar makes the session through the wire.
+    _ = try t.settle(ctx, &app);
+    try t.type_char('n');
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    const session = try arena.dupe(u8, app.current() orelse return error.SessionMissing);
+
+    try put_runs(fixture.project(), session);
+    try link.open(&app, &client, arena, session);
+    try testing.expectEqual(LIVE_RUNS, app.worker_count());
     _ = try t.settle(ctx, &app);
 
     // Sidebar: one worker row per live run, drawn.
@@ -105,7 +110,7 @@ fn put_runs(project: []const u8, session: []const u8) !void {
             &data_buffer,
             "{{\"id\":\"{s}\",\"parent\":\"{s}\",\"state\":\"{s}\",\"created_ms\":{d}," ++
                 "\"ended_ms\":{d},\"cleanup\":\"{s}\"}}",
-            .{ id, parent, state, created, ended, if (live) "none" else "done" },
+            .{ id, parent, state, created, ended, if (live) "" else "done" },
         );
         statement.reset();
         try statement.bind_text(1, id);
