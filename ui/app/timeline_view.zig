@@ -409,7 +409,10 @@ pub const Choices = struct {
     code_scrolls: std.AutoHashMapUnmanaged(BlockKey, markdown.CodeScroll) = .empty,
     pub fn exchange(choices: *Choices, view: *View) void {
         inline for (@typeInfo(Choices).@"struct".field_names) |name| {
-            const live = if (@hasField(View, name)) &@field(view, name) else &@field(view.find, name);
+            const live = if (@hasField(View, name))
+                &@field(view, name)
+            else
+                &@field(view.find, name);
             std.mem.swap(@FieldType(Choices, name), &@field(choices, name), live);
         }
     }

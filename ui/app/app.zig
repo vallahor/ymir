@@ -2176,7 +2176,8 @@ pub const App = struct {
         app.diff.surface = keep.surface;
         app.diff.find.len = keep.diff.query_len;
         app.diff.find.shown = keep.diff.finding;
-        @memcpy(app.diff.find.query[0..keep.diff.query_len], keep.diff.query[0..keep.diff.query_len]);
+        const query = keep.diff.query[0..keep.diff.query_len];
+        @memcpy(app.diff.find.query[0..query.len], query);
         const terminal = keep.terminal orelse return;
         for (app.terminals.slots) |slot| if (slot) |tab| {
             if (tab.id == terminal) app.terminals.selected = terminal;
