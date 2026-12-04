@@ -9,6 +9,7 @@ const gpa = T.allocator;
 const Testing = ymui.testing.Testing;
 const Icon = ymui.command.Icon;
 const worker_tabs = @import("worker_tabs.zig");
+const link = @import("link.zig");
 
 /// The icons drawn inside the box of `tag`, in draw order; at most `out.len`.
 fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
@@ -449,4 +450,190 @@ test "worker tab rules: the dock Worker panel with no open tab shows no worker" 
     app.dock_open(.worker, app.dock.find(.views).leaf);
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "No worker open") != null);
+}
+
+/// Reads a worker's transcript as `link.load_worker` does: its timeline loads, its view resets.
+fn load_transcript(app: *App, scratch: std.mem.Allocator, id: []const u8, items: []const u8) !void {
+    const json = try std.mem.concat(scratch, u8, &.{
+        "{\"snapshot_seq\":1,\"session\":{\"id\":\"",
+        id,
+        "\",\"status\":\"idle\",\"last_seq\":1},\"items\":[",
+        items,
+        "]}",
+    });
+    const snapshot = try std.json.parseFromSliceLeaky(client.wire.Snapshot, scratch, json, .{
+        .ignore_unknown_fields = true,
+    });
+    try app.worker_timeline.load(scratch, snapshot);
+    app.worker_view.reset();
+    app.set_worker_load(id, .ready);
+}
+
+/// Streams `count` lines into the output of tool row `item` of worker `id`, from `offset`.
+fn stream_output(
+    app: *App,
+    scratch: std.mem.Allocator,
+    id: []const u8,
+    seq: *i64,
+    offset: *usize,
+    prefix: []const u8,
+) !void {
+    for (0..3) |_| {
+        seq.* += 1;
+        const line = try std.fmt.allocPrint(scratch, "{s}-out-{d}\\n", .{ prefix, seq.* });
+        const json = try std.fmt.allocPrint(scratch, "{{\"session\":\"{s}\",\"seq\":{d}," ++
+            "\"type\":\"item.delta\",\"data\":{{\"item\":\"t1\",\"field\":\"output\"," ++
+            "\"offset\":{d},\"text\":\"{s}\"}}}}", .{ id, seq.*, offset.*, line });
+        const event = try std.json.parseFromSliceLeaky(client.wire.Event, scratch, json, .{
+            .ignore_unknown_fields = true,
+        });
+        try T.expectEqual(.applied, try link.apply(app, scratch, .{ .event = event }));
+        offset.* += line.len - 1;
+    }
+}
+
+/// The text runs drawn inside the timeline, in draw order.
+fn timeline_texts(ctx: *ymui.Context, out: [][]const u8, boxes: []ymui.metrics.Rect) !usize {
+    const id = ctx.find_tag("timeline") orelse return error.TagNotFound;
+    const list = ctx.box_of(id) orelse return error.TagNotFound;
+    var count: usize = 0;
+    for (ctx.commands.items) |c| {
+        const text = switch (c.kind) {
+            .text => |text| text,
+            else => continue,
+        };
+        if (c.data != .none and ctx.data.items[@backingInt(c.data)].icon != .none) continue;
+        if (!list.contains(c.box.center())) continue;
+        if (count == out.len) return error.TooManyTexts;
+        out[count] = ctx.event_text(text.text);
+        boxes[count] = c.box;
+        count += 1;
+    }
+    return count;
+}
+
+/// Each expected string is one drawn run, no run names the other worker, and no two runs
+/// overlap.
+fn expect_worker_frame(ctx: *ymui.Context, expected: []const []const u8, other: []const u8) !void {
+    var texts: [256][]const u8 = undefined;
+    var boxes: [256]ymui.metrics.Rect = undefined;
+    const count = try timeline_texts(ctx, &texts, &boxes);
+    for (expected) |want| {
+        for (texts[0..count]) |got| {
+            if (std.mem.eql(u8, want, got)) break;
+        } else {
+            std.debug.print("missing run \"{s}\"; drawn:\n", .{want});
+            for (texts[0..count], boxes[0..count]) |got, box| {
+                std.debug.print("  {d},{d} {d}x{d} \"{s}\"\n", .{
+                    box.x, box.y, box.width, box.height, got,
+                });
+            }
+            return error.MissingRun;
+        }
+    }
+    for (texts[0..count]) |got| try T.expect(std.mem.find(u8, got, other) == null);
+    for (boxes[0..count], 0..) |a, i| {
+        for (boxes[i + 1 .. count], texts[i + 1 .. count]) |b, text| {
+            const apart = a.x + a.width <= b.x + 0.5 or b.x + b.width <= a.x + 0.5 or
+                a.y + a.height <= b.y + 0.5 or b.y + b.height <= a.y + 0.5;
+            if (!apart) std.debug.print("\"{s}\" overlaps \"{s}\"\n", .{ texts[i], text });
+            try T.expect(apart);
+        }
+    }
+}
+
+/// Clicks the drawn run that starts with `label`.
+fn click_run(t: *Testing, ctx: *ymui.Context, label: []const u8) !void {
+    for (ctx.commands.items) |c| {
+        const text = switch (c.kind) {
+            .text => |text| text,
+            else => continue,
+        };
+        if (!std.mem.startsWith(u8, ctx.event_text(text.text), label)) continue;
+        return t.click(c.box.center());
+    }
+    return error.RunNotFound;
+}
+
+fn tab_of(app: *const App, id: []const u8) !u32 {
+    for (0..app.worker_tab_count()) |tab| {
+        if (std.mem.eql(u8, app.worker_tab_id(@intCast(tab)), id)) return @intCast(tab);
+    }
+    return error.TabNotFound;
+}
+
+// no reference test: the user's screenshot of 2026-12-04 (release-10e37820) shows the rows of
+// one worker drawn with the text of another after a tab switch.
+test "worker tab: switching tabs while output grows draws each worker's own rows" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    try app.set_current("root");
+    try T.expect(!app.load_workers(&.{
+        .{ .session = "w_a", .state = "running" },
+        .{ .session = "w_b", .state = "running" },
+    }));
+    const alpha = [_][]const u8{
+        "Alpha task: list every file of the project tree",
+        "Alpha answer: the files of the project tree are listed below.",
+    };
+    const beta = [_][]const u8{ "Beta ask", "Beta reply." };
+    const items_a =
+        \\{"id":"u1","kind":"user_message","status":"completed",
+        \\"data":{"text":"Alpha task: list every file of the project tree"}},
+        \\{"id":"t1","kind":"tool_call","status":"running",
+        \\"data":{"tool":"bash","args":{"command":"ls -R"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Alpha answer: the files of the project tree are listed below."}}
+    ;
+    const items_b =
+        \\{"id":"u1","kind":"user_message","status":"completed",
+        \\"data":{"text":"Beta ask"}},
+        \\{"id":"t1","kind":"tool_call","status":"running",
+        \\"data":{"tool":"bash","args":{"command":"ls"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Beta reply."}}
+    ;
+    var seq_a: i64 = 1;
+    var seq_b: i64 = 1;
+    var out_a: usize = 0;
+    var out_b: usize = 0;
+    app.open_worker(0);
+    app.toggle_worker_tab_pin(0);
+    try load_transcript(&app, scratch, "w_a", items_a);
+    _ = try t.settle(ctx, &app);
+    try stream_output(&app, scratch, "w_a", &seq_a, &out_a, "alpha");
+    _ = try t.settle(ctx, &app);
+    try expect_worker_frame(ctx, &alpha, "Beta");
+    try click_run(&t, ctx, "Show Work");
+    _ = try t.settle(ctx, &app);
+    try expect_worker_frame(ctx, &alpha, "Beta");
+    // The second worker: its tab opens, its own transcript loads and its output grows.
+    app.open_worker(1);
+    app.toggle_worker_tab_pin(try tab_of(&app, "w_b"));
+    try load_transcript(&app, scratch, "w_b", items_b);
+    _ = try t.settle(ctx, &app);
+    try stream_output(&app, scratch, "w_b", &seq_b, &out_b, "beta");
+    _ = try t.settle(ctx, &app);
+    try expect_worker_frame(ctx, &beta, "Alpha");
+    // Back to the first worker: its kept timeline returns and draws its own rows.
+    app.activate_worker_tab(try tab_of(&app, "w_a"));
+    try T.expect(app.worker_load.state == .ready);
+    _ = try t.settle(ctx, &app);
+    try expect_worker_frame(ctx, &alpha, "Beta");
+    try stream_output(&app, scratch, "w_a", &seq_a, &out_a, "alpha");
+    _ = try t.settle(ctx, &app);
+    try expect_worker_frame(ctx, &alpha, "Beta");
+    // Main, then the second worker again from its kept timeline.
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    app.activate_worker_tab(try tab_of(&app, "w_b"));
+    try T.expect(app.worker_load.state == .ready);
+    _ = try t.settle(ctx, &app);
+    try expect_worker_frame(ctx, &beta, "Alpha");
 }
