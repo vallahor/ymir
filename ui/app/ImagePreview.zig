@@ -4,6 +4,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const Images = @import("Images.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
+const diff_view = @import("diff_view.zig");
 const Allocator = std.mem.Allocator;
 const Error = ymui.context.Error;
 pub const DrawError = Error || Allocator.Error;
@@ -151,55 +152,24 @@ fn draw_tabs(
 ) DrawError!void {
     const body_width = @max(1, width);
     // Top tab strip (switch tab, close tab, close panel).
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "image_tabs",
-        .width = .grow,
-        .padding = .sm,
-        .gap = .xs,
-        .align_y = .center,
-        .clip_x = true,
-    });
+    try diff_view.strip_begin(ctx, .of(&ctx.metrics), "image_tabs");
     var switch_idx: ?usize = null;
     var close_idx: ?usize = null;
     for (pipeline.tabs.items, 0..) |tab, idx| {
-        const active = std.mem.eql(u8, tab.src, pipeline.panel);
         var label_buf: [256]u8 = undefined;
-        const label = pipeline.tab_name(&label_buf, tab.src);
-        const tab_id = try ctx.make_id(@src(), .{ .number = idx });
-        const hit = try ymui.element.interact(ctx, @src(), tab_id, .{ .tab = null });
-        if (hit.clicked) switch_idx = idx;
-        try ymui.element.box_open(ctx, tab_id, .{
-            .semantic = .button,
-            .padding_x = .sm,
-            .radius = .inner,
-            .fill = if (active) .raised else if (hit.hovered) .hover else .none,
-            .direction = .row,
-            .gap = .xs,
-            .align_y = .center,
+        const strip_tab = try ymui.components.Tab.begin(ctx, .{
+            .id = try ctx.make_id(@src(), .{ .number = idx }),
+            .tag = "image_tab",
+            .label = pipeline.tab_name(&label_buf, tab.src),
+            .active = std.mem.eql(u8, tab.src, pipeline.panel),
+            .close_tag = "image_tab_close",
+            .join = if (idx == 0) .flush_left else .curved,
         });
-        _ = try ymui.label(ctx, @src(), label, .{
-            .role = .small,
-            .color = if (active) .text else .muted,
-            .wrap = .none,
-        });
-        const close_id = try ctx.make_id(@src(), .{ .number = idx + 1024 });
-        const close_hit = try ymui.element.interact(ctx, @src(), close_id, .{ .tab = null });
-        if (close_hit.clicked) close_idx = idx;
-        try ymui.element.box_open(ctx, close_id, .{
-            .semantic = .button,
-            .accessible_label = "Close tab",
-            .padding_x = .xs,
-            .radius = .inner,
-            .fill = if (close_hit.hovered) .hover else .none,
-        });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.close.glyph(), .{
-            .icon = .close,
-            .icon_size = .small,
-            .color = if (close_hit.hovered) .text else .faint,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
-        ymui.box_end(ctx);
+        switch (strip_tab.end(ctx)) {
+            .none => {},
+            .select => switch_idx = idx,
+            .close => close_idx = idx,
+        }
     }
     try ymui.spacer(ctx, @src(), .none);
     if (try ymui.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
@@ -207,7 +177,7 @@ fn draw_tabs(
         pipeline.panel_on = false;
         ctx.refresh(@src());
     }
-    ymui.row_end(ctx);
+    diff_view.strip_end(ctx);
 
     if (close_idx) |idx| {
         const src = pipeline.tabs.items[idx].src;

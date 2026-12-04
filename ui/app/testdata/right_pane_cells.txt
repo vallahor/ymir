@@ -77,8 +77,8 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 105,1 45x15
 rectangle 105,1 45x15 color=surface radius=none tag=right_card
-rectangle 106,1 10x1 color=raised radius=round tag=panel_tab
-text 107,1 1x1 role=ui color=strong "±" icon=file_diff
+rectangle 106,1 9.5x1 color=surface radius=round tag=panel_tab
+text 107,1 1x1 role=ui color=text "±" icon=file_diff
 text 109,1 4x1 role=small color=text "Diff"
 text 114,1 1x1 role=ui color=muted "×" icon=close
 text 146,1 1x1 role=ui color=muted "+" icon=plus
