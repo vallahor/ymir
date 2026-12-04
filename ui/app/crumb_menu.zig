@@ -7,6 +7,7 @@ const Tabs = @import("worker_tabs.zig").Tabs;
 const Sizes = @import("frame_layout.zig").Sizes;
 const elements = ymui.elements;
 const div = elements.div;
+const ChoiceRow = ymui.components.ChoiceRow;
 const Context = ymui.Context;
 const Id = ymui.Id;
 const Error = ymui.context.Error;
@@ -287,7 +288,11 @@ pub const Menu = struct {
             {
                 var tree = elements.open(ctx);
                 defer tree.close();
-                var line = choice_row(id, tag, sizes, hit.hovered, row == menu.cursor);
+                var line = ChoiceRow.new(.{
+                    .height = sizes.chip,
+                    .hot = hit.hovered,
+                    .keyed = row == menu.cursor,
+                }).with_id(id).tag(tag);
                 if (row == active) line = line.child(check_icon());
                 line = line.child(elements.text(name).whitespace_nowrap());
                 if (main) line = line.child(elements.text(session).whitespace_nowrap());
@@ -312,7 +317,11 @@ pub const Menu = struct {
             {
                 var tree = elements.open(ctx);
                 defer tree.close();
-                try tree.lower(ctx, choice_row(pid, "crumb_parent", sizes, phit.hovered, p_row == menu.cursor).child(elements.text(label).text_color(.muted)
+                try tree.lower(ctx, ChoiceRow.new(.{
+                    .height = sizes.chip,
+                    .hot = phit.hovered,
+                    .keyed = p_row == menu.cursor,
+                }).with_id(pid).tag("crumb_parent").child(elements.text(label).text_color(.muted)
                     .whitespace_nowrap()));
             }
             if (phit.hovered) {
@@ -377,7 +386,11 @@ pub const Menu = struct {
                 "crumb_project_row";
             var tree = elements.open(ctx);
             defer tree.close();
-            var line = choice_row(id, tag, sizes, hit.hovered, row == menu.cursor);
+            var line = ChoiceRow.new(.{
+                .height = sizes.chip,
+                .hot = hit.hovered,
+                .keyed = row == menu.cursor,
+            }).with_id(id).tag(tag);
             if (entry.current) line = line.child(check_icon().text_color(.accent));
             const title = if (entry.title.len > 0) entry.title else "(empty)";
             line = line.child(elements.text(title)
@@ -397,7 +410,11 @@ pub const Menu = struct {
         const nhit = try ymui.element.interact(ctx, @src(), nid, .{ .tab = null });
         var tree = elements.open(ctx);
         defer tree.close();
-        try tree.lower(ctx, choice_row(nid, "crumb_project_new", sizes, nhit.hovered, new_row == menu.cursor)
+        try tree.lower(ctx, ChoiceRow.new(.{
+            .height = sizes.chip,
+            .hot = nhit.hovered,
+            .keyed = new_row == menu.cursor,
+        }).with_id(nid).tag("crumb_project_new")
             .child(elements.text("+").text_color(.muted).whitespace_nowrap())
             .child(elements.text("New session").whitespace_nowrap()));
         if (nhit.fired()) return menu.pick_project(ctx, new_row, entries);
@@ -411,13 +428,6 @@ fn draw_menu_head(ctx: *Context, sizes: Sizes, label: []const u8, tag: []const u
     try tree.lower(ctx, div().at(@src()).tag(tag).w(.grow).h(.{ .fixed = sizes.chip }).px(.sm)
         .items_center().child(elements.text(label).text_role(.small).text_color(.faint_text)
         .whitespace_nowrap()));
-}
-
-/// One menu choice: hover wins over the keyboard cursor.
-fn choice_row(id: Id, tag: []const u8, sizes: Sizes, hovered: bool, lit: bool) elements.Element {
-    return div().with_id(id).tag(tag).semantic(.list_item).w(.grow)
-        .h(.{ .fixed = sizes.chip }).items_center().gap(.sm).px(.sm).overflow_x_hidden()
-        .bg(if (hovered) .hover else if (lit) .selection else .none);
 }
 
 fn check_icon() elements.Element {
