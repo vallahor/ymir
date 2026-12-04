@@ -5,11 +5,12 @@ const io = testing.io;
 const INDEX_BYTES_MAX = 1 << 20;
 
 fn git(arena: std.mem.Allocator, root: []const u8, args: []const []const u8) !void {
-    const prefix: []const []const u8 = &.{
-        "git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t",
-        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
-    };
-    const cmd = try std.mem.concat(arena, []const u8, &.{ prefix, args });
+    const cmd = try std.mem.concat(arena, []const u8, &.{
+        &.{ "git", "-C", root },
+        &.{ "-c", "user.name=t", "-c", "user.email=t@t" },
+        &.{ "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null" },
+        args,
+    });
     const result = try std.process.run(arena, io, .{
         .argv = cmd,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
@@ -55,10 +56,16 @@ test "harness changed files: linked worktree stage, rename, index replacement an
     try paths(&changed, arena, linked, &.{ "renamed", "sub/deep/added" });
     try paths(&changed, arena, main, &.{});
     try testing.expectEqualSlices(u8, before, try tmp.dir.readFileAlloc(
-        io, index, arena, .limited(INDEX_BYTES_MAX),
+        io,
+        index,
+        arena,
+        .limited(INDEX_BYTES_MAX),
     ));
     try testing.expectEqualSlices(u8, settings, try tmp.dir.readFileAlloc(
-        io, config, arena, .limited(INDEX_BYTES_MAX),
+        io,
+        config,
+        arena,
+        .limited(INDEX_BYTES_MAX),
     ));
     // A reset replaces the linked index. The old name is now an unstaged deletion.
     try git(arena, linked, &.{ "reset", "-q", "HEAD" });
