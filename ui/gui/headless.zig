@@ -308,7 +308,6 @@ pub const IconId = enum(u8) {
     pyramid_live,
     pyramid_waiting,
     pyramid_failed,
-    workflow,
     glasses,
 
     /// `<Name>` with each word capitalized, as a script writes it: `<Oct_Gear>`.

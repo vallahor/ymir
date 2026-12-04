@@ -5,7 +5,7 @@
 //! The outlines come from the Lucide icon data (ISC licence, ui/gui/icons/LICENSE): each icon is
 //! drawn on a 24-unit grid with a round stroke 2 units wide. A font glyph is a filled outline, so
 //! this program turns each stroke into filled TrueType contours: a ring (an outer contour and a
-//! reversed inner one) for a circle or a rounded rectangle, and for a path a bar per segment and a
+//! reversed inner one) for a circle, and for a path a bar per segment and a
 //! disc per point. The pieces of one stroke overlap with the same winding, so the rasterizer fills
 //! their union. A codepoint the font already maps stays as it is, so a second run changes
 //! nothing. The new glyphs go after the last glyph; the other tables keep their glyph ids.
@@ -34,7 +34,6 @@ const Point = struct { x: f64, y: f64 };
 
 const Shape = union(enum) {
     circle: struct { center: Point, radius: f64 },
-    rounded_rect: struct { x: f64, y: f64, width: f64, height: f64, radius: f64 },
     /// The points of an open path; arcs and cubics come flattened.
     path: []const Point,
 };
@@ -48,11 +47,6 @@ const NewGlyph = struct {
 
 /// The glyphs to add, from the icon data of @lucide/svelte 1.47.0.
 fn new_glyphs(arena: std.mem.Allocator) error{OutOfMemory}![]const NewGlyph {
-    // workflow: rect 3,3 8x8 rx 2; path "M7 11v4a2 2 0 0 0 2 2h4"; rect 13,13 8x8 rx 2.
-    var workflow_path: std.ArrayList(Point) = .empty;
-    try workflow_path.append(arena, .{ .x = 7, .y = 11 });
-    try arc(arena, &workflow_path, .{ .x = 9, .y = 15 }, 2, std.math.pi, std.math.pi / 2.0);
-    try workflow_path.append(arena, .{ .x = 13, .y = 17 });
     // glasses: circles at 6,15 and 18,15 with radius 4; the bridge
     // "M14 15a2 2 0 0 0-2-2 2 2 0 0 0-2 2"; the arms "M2.5 13 5 7c.7-1.3 1.4-2 3-2" and
     // "M21.5 13 19 7c-.7-1.3-1.5-2-3-2".
@@ -69,11 +63,6 @@ fn new_glyphs(arena: std.mem.Allocator) error{OutOfMemory}![]const NewGlyph {
         .{ .x = 19, .y = 7 },   .{ .x = 18.3, .y = 5.7 },
         .{ .x = 17.5, .y = 5 }, .{ .x = 16, .y = 5 },
     });
-    const workflow = try arena.dupe(Shape, &.{
-        .{ .rounded_rect = .{ .x = 3, .y = 3, .width = 8, .height = 8, .radius = 2 } },
-        .{ .path = workflow_path.items },
-        .{ .rounded_rect = .{ .x = 13, .y = 13, .width = 8, .height = 8, .radius = 2 } },
-    });
     const glasses = try arena.dupe(Shape, &.{
         .{ .circle = .{ .center = .{ .x = 6, .y = 15 }, .radius = 4 } },
         .{ .circle = .{ .center = .{ .x = 18, .y = 15 }, .radius = 4 } },
@@ -82,7 +71,6 @@ fn new_glyphs(arena: std.mem.Allocator) error{OutOfMemory}![]const NewGlyph {
         .{ .path = right_arm.items },
     });
     return arena.dupe(NewGlyph, &.{
-        .{ .codepoint = 0xe900, .shapes = workflow },
         .{ .codepoint = 0xe901, .shapes = glasses },
     });
 }
@@ -165,48 +153,6 @@ fn circle_contour(
     return points;
 }
 
-/// A clockwise rounded rectangle from (x0, y0) to (x1, y1) in font units, y up; each corner is
-/// two quadratic segments.
-fn rounded_rect_contour(
-    arena: std.mem.Allocator,
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    radius: f64,
-) error{OutOfMemory}!std.ArrayList(FontPoint) {
-    assert(x1 - x0 >= 2 * radius and y1 - y0 >= 2 * radius);
-    var points: std.ArrayList(FontPoint) = .empty;
-    const half_pi = std.math.pi / 2.0;
-    // The corners clockwise from the top right, each from its start angle down by 90 degrees.
-    const corners = [_][3]f64{
-        .{ x1 - radius, y1 - radius, half_pi },
-        .{ x1 - radius, y0 + radius, 0 },
-        .{ x0 + radius, y0 + radius, -half_pi },
-        .{ x0 + radius, y1 - radius, std.math.pi },
-    };
-    const control = radius / @cos(std.math.pi / 8.0);
-    for (corners) |corner| {
-        const cx, const cy, const start = corner;
-        for (0..4) |k| {
-            const angle = start - std.math.pi / 8.0 * @as(f64, @floatFromInt(k));
-            const on = k % 2 == 0;
-            const r = if (on) radius else control;
-            try points.append(arena, .{
-                .x = cx + r * @cos(angle),
-                .y = cy + r * @sin(angle),
-                .on = on,
-            });
-        }
-        try points.append(arena, .{
-            .x = cx + radius * @cos(start - half_pi),
-            .y = cy + radius * @sin(start - half_pi),
-            .on = true,
-        });
-    }
-    return points;
-}
-
 /// Twice the signed area of a contour's on-curve polygon: negative when it runs clockwise (y up).
 fn signed_area(points: []const FontPoint) f64 {
     var sum: f64 = 0;
@@ -230,30 +176,6 @@ fn stroke(
             const r = c.radius * UNITS_PER_GRID;
             const outer = try circle_contour(arena, center[0], center[1], r + h, RING_SEGMENTS);
             const inner = try circle_contour(arena, center[0], center[1], r - h, RING_SEGMENTS);
-            std.mem.reverse(FontPoint, inner.items);
-            try contours.append(arena, outer.items);
-            try contours.append(arena, inner.items);
-        },
-        .rounded_rect => |rect| {
-            const low = to_font(.{ .x = rect.x, .y = rect.y + rect.height });
-            const high = to_font(.{ .x = rect.x + rect.width, .y = rect.y });
-            const r = rect.radius * UNITS_PER_GRID;
-            const outer = try rounded_rect_contour(
-                arena,
-                low[0] - h,
-                low[1] - h,
-                high[0] + h,
-                high[1] + h,
-                r + h,
-            );
-            const inner = try rounded_rect_contour(
-                arena,
-                low[0] + h,
-                low[1] + h,
-                high[0] - h,
-                high[1] - h,
-                r - h,
-            );
             std.mem.reverse(FontPoint, inner.items);
             try contours.append(arena, outer.items);
             try contours.append(arena, inner.items);

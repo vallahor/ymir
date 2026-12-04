@@ -308,6 +308,12 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |x| x.float.to = .root;
         return e;
     }
+    /// A box out of the parent's flow, placed from the parent's top left by `left` and `top`
+    /// and drawn in the order of its `layer`.
+    pub fn attached(e: Element) Element {
+        if (extra_of(e)) |x| x.float.to = .parent;
+        return e;
+    }
     /// The x offset of a floating box from its attach point.
     pub fn left(e: Element, value: f32) Element {
         if (extra_of(e)) |x| x.float.x = value;

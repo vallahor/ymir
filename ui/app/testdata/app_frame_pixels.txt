@@ -29,16 +29,16 @@ scissor_start 50,92 162x16
 text 50,92 32x16 role=bold color=strong "ymir"
 scissor_end 0,0 0x0
 text 223,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
-text 33,124 14x14 role=ui color=accent "⋔" icon=workflow
+text 33,124 14x14 role=ui color=accent "△" icon=pyramid
 scissor_start 58,123 146x16
 text 58,123 112x16 role=medium color=text "Fix the parser"
 scissor_end 0,0 0x0
 rectangle 14,146 232x30 color=selection radius=round tag=session_1
-text 33,154 14x14 role=ui color=focus "⋔" icon=workflow
+text 33,154 14x14 role=ui color=focus "△" icon=pyramid
 scissor_start 58,153 146x16
 text 58,153 88x16 role=medium color=strong "New session"
 scissor_end 0,0 0x0
-text 33,184 14x14 role=ui color=warning "⋔" icon=workflow
+text 33,184 14x14 role=ui color=warning "△" icon=pyramid
 scissor_start 58,183 146x16
 text 58,183 112x16 role=medium color=text "Write the docs"
 scissor_end 0,0 0x0

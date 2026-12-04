@@ -152,6 +152,16 @@ pub fn Driver(comptime Inner: type) type {
             return d.inner.measure_text(kind.role, text);
         }
 
+        /// The inner renderer's capital band, so a test frame lays out as the window does.
+        pub fn cap_ink(
+            d: *D,
+            role: metrics_file.TextRole,
+            slot: metrics_file.Rect,
+        ) ?context.InkBand {
+            if (@hasDecl(Inner, "cap_ink")) return d.inner.cap_ink(role, slot);
+            return null;
+        }
+
         pub fn measure_generation(d: *const D) u32 {
             if (@hasDecl(Inner, "measure_generation")) return d.inner.measure_generation();
             return 0;

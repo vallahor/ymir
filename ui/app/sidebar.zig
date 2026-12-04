@@ -64,6 +64,10 @@ pub const WORKER_INDENT: f32 = 14;
 /// The deepest indent: a worker below the fourth level keeps the fourth level's indent, so its
 /// label stays in the sidebar. The server starts no worker past the fourth level.
 pub const WORKER_INDENT_DEPTH_MAX: u32 = 3;
+comptime {
+    // TreeLines.rails holds one bit per ancestor level.
+    assert(WORKER_INDENT_DEPTH_MAX <= 4);
+}
 /// Maximum collapsed session IDs tracked across listing refreshes.
 const COLLAPSED_MAX: usize = 64;
 
@@ -101,6 +105,8 @@ const Sizes = struct {
     worker_arrow: f32,
     worker_title_left: f32,
     worker_indent: f32,
+    /// The width of a tree line; cells draw none.
+    tree_line: f32,
 
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
@@ -125,6 +131,7 @@ const Sizes = struct {
         .worker_arrow = 14,
         .worker_title_left = 6,
         .worker_indent = WORKER_INDENT,
+        .tree_line = 1,
     };
 
     /// In cells: one line per row, a line between two open projects.
@@ -150,6 +157,7 @@ const Sizes = struct {
         .worker_arrow = 1,
         .worker_title_left = 1,
         .worker_indent = 2,
+        .tree_line = 0,
     };
 
     fn of(frame_metrics: *const ymui.Metrics) Sizes {
@@ -223,16 +231,15 @@ pub const Project = struct {
 pub const RowStatus = enum(u8) { idle, unread, running, waiting, failed };
 
 /// Icon and color token for a sidebar session row (status_icon, src/gui/app_sidebar.odin:136).
-/// A session's main agent supervises its workers: the row shows the supervisor's icon, and
-/// the status changes only its color (lesson 205).
+/// The pyramid of every session row; the status changes only its color (lesson 205).
 pub const StatusMark = struct {
-    icon: Icon = .workflow,
+    icon: Icon = .pyramid,
     color: ColorToken,
 };
 
 pub fn status_icon(status: RowStatus) StatusMark {
     return .{
-        .icon = worker_activity.worker_role_icon(.supervisor, .unknown),
+        .icon = .pyramid,
         .color = status_color(status),
     };
 }
@@ -275,6 +282,8 @@ pub const SessionLine = struct {
     jump_n: u32 = 0,
     /// True when a waiting/failed reason second line is shown.
     has_reason: bool = false,
+    /// A tree row follows: a line leaves the pyramid's bottom (`link_tree`).
+    tree_children: bool = false,
 };
 
 pub const More = struct {
@@ -290,11 +299,27 @@ pub const Child = struct {
     index: u32,
     depth: u8 = 0,
     has_detail: bool = false,
+    tree: TreeLines = .{},
 };
 
 pub const SideChild = struct {
     owner: u32,
     oracle: bool,
+    /// The `/btw` row's lines; an Oracle row is no tree row and has none.
+    tree: TreeLines = .{},
+};
+
+/// The tree lines of a worker or `/btw` row under its session (user decision 2026-12-04,
+/// lesson 205): a line from the parent's icon down to each child, with an elbow into the
+/// child's icon. `link_tree` fills them from the rows below.
+pub const TreeLines = packed struct(u8) {
+    /// A later sibling follows: the parent's line goes on below this row's elbow.
+    more: bool = false,
+    /// A child row follows: a line leaves this row's icon at its bottom.
+    children: bool = false,
+    /// One bit per ancestor level: that level's line passes this row to a later sibling.
+    rails: u4 = 0,
+    _: u2 = 0,
 };
 
 /// An owner's workers with no row each, as one count row below its worker rows.
@@ -1280,6 +1305,46 @@ pub fn plan(app: *App) void {
     plan_inner(app) catch |err| {
         std.log.warn("sidebar plan failed: {t}", .{err});
     };
+    link_tree(app.side.items[0..app.side.item_count]);
+}
+
+/// The tree level of a line: a worker's clamped depth, 0 for a `/btw` row; null for a line
+/// that is no tree row (it ends the tree above it).
+fn tree_level(line: Line) ?u3 {
+    return switch (line) {
+        .child => |child| @intCast(@min(child.depth, WORKER_INDENT_DEPTH_MAX)),
+        .btw => |btw| if (btw.oracle) null else 0,
+        else => null,
+    };
+}
+
+/// Fills the tree lines of each session, worker and `/btw` row in one pass from the end.
+fn link_tree(items: []Item) void {
+    // Bit k: a later row at level k under the same parent follows the current row.
+    var below: u8 = 0;
+    var i = items.len;
+    while (i > 0) {
+        i -= 1;
+        const item = &items[i];
+        const level = tree_level(item.line) orelse {
+            if (item.line == .session) item.line.session.tree_children = below & 1 != 0;
+            below = 0;
+            continue;
+        };
+        const bit = @as(u8, 1) << level;
+        const lines: TreeLines = .{
+            .more = below & bit != 0,
+            .children = below & (bit << 1) != 0,
+            .rails = @intCast(below & (bit - 1)),
+        };
+        switch (item.line) {
+            .child => |*child| child.tree = lines,
+            .btw => |*btw| btw.tree = lines,
+            else => unreachable,
+        }
+        // The rows of this row's subtree end here.
+        below = (below & (bit - 1)) | bit;
+    }
 }
 
 fn plan_inner(app: *App) std.mem.Allocator.Error!void {
@@ -2439,6 +2504,17 @@ fn draw_session(
     defer tree.close();
     var row = try tree.begin(ctx, kit.SideRow.new(id, hit, look).tag(tag)
         .gap(if (ctx.metrics.unit == .pixel) .none else .md));
+    if (session.tree_children and sizes.tree_line > 0) {
+        // The tree's first line leaves the pyramid's bottom (lesson 205).
+        const pyramid = ink_half(.pyramid, ymui.command.IconSize.medium.pixels(.pyramid));
+        const bottom = look.height / 2 + pyramid.y;
+        try tree_segment(ctx, 0, .{
+            .x = tree_trunk_x(sizes, card) - sizes.tree_line / 2,
+            .y = bottom,
+            .width = sizes.tree_line,
+            .height = look.height - bottom,
+        });
+    }
     const left = sizes.row_left + if (card) sizes.card_indent else 0;
     try row.lower(ctx, kit.Gap.w(left));
     const status = row_status(app, index);
@@ -2809,9 +2885,115 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     }
 }
 
+/// The x of a session row's pyramid center: the tree's first line runs there.
+fn tree_trunk_x(sizes: Sizes, card: bool) f32 {
+    return sizes.row_left + (if (card) sizes.card_indent else 0) + sizes.icon_tile / 2;
+}
+
+/// The half width and half height of an icon's ink at `pixels`, so a tree line ends on the
+/// drawing (lesson 205: "devem ir ate o desenho do icon e sair dele tambem"). Lucide draws on
+/// a 24-unit grid with a stroke 2 units wide, and the painter centers the ink in the icon's
+/// box: the values are the outer stroke edges from the center, from the icon data.
+fn ink_half(icon: Icon, pixels: f32) ymui.metrics.Point {
+    const grid: ymui.metrics.Point = switch (icon) {
+        .square => .{ .x = 10, .y = 10 },
+        .pyramid => .{ .x = 10.8, .y = 11 },
+        .eye, .glasses => .{ .x = 11, .y = 8 },
+        .message_square => .{ .x = 11, .y = 10.4 },
+        else => .{ .x = 11, .y = 11 },
+    };
+    return .{ .x = grid.x * pixels / 24, .y = grid.y * pixels / 24 };
+}
+
+/// One tree line in the open row's coordinates, in `.faint` (the arrow it replaces had it).
+fn tree_segment(ctx: *Context, number: u32, rect: Rect) Error!void {
+    if (rect.width <= 0 or rect.height <= 0) return;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().key(number).attached().left(rect.x).top(rect.y)
+        .w(.{ .fixed = rect.width }).h(.{ .fixed = rect.height }).bg(.faint)
+        .pointer_passthrough());
+}
+
+/// A tree row's icon: its center in the row and the half size of its ink.
+const TreeIcon = struct { center: ymui.metrics.Point, half: ymui.metrics.Point };
+
+/// `icon` with its ink's top and bottom on the device rows where the painter puts them: it
+/// rounds the ink's offset from the capital's middle to a whole row (`icon_layer`), so each
+/// edge is the nearest row to its exact place. The row starts on a whole device pixel.
+fn snap_ink(icon: TreeIcon, density: f32) TreeIcon {
+    assert(density > 0);
+    const top = @round((icon.center.y - icon.half.y) * density) / density;
+    const bottom = @round((icon.center.y + icon.half.y) * density) / density;
+    return .{
+        .center = .{ .x = icon.center.x, .y = (top + bottom) / 2 },
+        .half = .{ .x = icon.half.x, .y = (bottom - top) / 2 },
+    };
+}
+
+/// The lines of a tree row at `level` (icon tree, user decision 2026-12-04, lesson 205): the
+/// parent's line from the row's top to the icon's middle and an elbow into the icon's left
+/// edge; the parent's line on to the row's bottom when a sibling follows; the lines of the
+/// ancestors that pass; a line from the icon's bottom when a child follows.
+fn draw_tree_lines(
+    ctx: *Context,
+    sizes: Sizes,
+    card: bool,
+    height: f32,
+    level: u3,
+    lines: TreeLines,
+    icon: TreeIcon,
+) Error!void {
+    if (sizes.tree_line <= 0) return;
+    const width = sizes.tree_line;
+    const half = width / 2;
+    const trunk = tree_trunk_x(sizes, card);
+    const parent = trunk + @as(f32, @floatFromInt(level)) * sizes.worker_indent;
+    const middle = icon.center.y;
+    // Each end stops on the outer edge of the icon's stroke.
+    const left_ink = icon.center.x - icon.half.x;
+    try tree_segment(ctx, 0, .{
+        .x = parent - half,
+        .y = 0,
+        .width = width,
+        .height = middle + half,
+    });
+    try tree_segment(ctx, 1, .{
+        .x = parent - half,
+        .y = middle - half,
+        .width = left_ink - (parent - half),
+        .height = width,
+    });
+    if (lines.more) try tree_segment(ctx, 2, .{
+        .x = parent - half,
+        .y = middle,
+        .width = width,
+        .height = height - middle,
+    });
+    for (0..level) |k| {
+        if (lines.rails & (@as(u4, 1) << @intCast(k)) == 0) continue;
+        const x = trunk + @as(f32, @floatFromInt(k)) * sizes.worker_indent;
+        try tree_segment(ctx, 3 + @as(u32, @intCast(k)), .{
+            .x = x - half,
+            .y = 0,
+            .width = width,
+            .height = height,
+        });
+    }
+    if (lines.children) {
+        const bottom = icon.center.y + icon.half.y;
+        try tree_segment(ctx, 8, .{
+            .x = icon.center.x - half,
+            .y = bottom,
+            .width = width,
+            .height = height - bottom,
+        });
+    }
+}
+
 /// The leading icon of a nested row (worker_arrow_icon, src/gui/app_sidebar.odin:599-612): a
 /// worker row's role icon in its state color, or the `/btw` row's arrow in `.faint`.
-/// The icon's id: its caller places its ink on the title's capitals or on the row's middle.
+/// The icon's id: its caller places its ink on the title's capitals or on its line's middle.
 fn worker_arrow_icon(ctx: *Context, sizes: Sizes, icon: Icon, color: ColorToken) Error!ymui.Id {
     const side: ymui.element.Sizing = .{ .fixed = sizes.worker_arrow };
     const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(side).h(side)
@@ -2883,26 +3065,52 @@ fn draw_child(
     var row = try tree.begin(ctx, kit.SideRow.new(id, hit, look).semantic(.button)
         .tag(std.mem.print(&tag, "child_{d}_{d}", .{ child.owner, i }) catch unreachable)
         .overflow_x_hidden());
-    const indent_depth = @min(child.depth, WORKER_INDENT_DEPTH_MAX);
-    const depth_indent = @as(f32, @floatFromInt(indent_depth)) * sizes.worker_indent;
-    const row_left = sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0;
+    const level = tree_level(.{ .child = child }).?;
+    const depth_indent = @as(f32, @floatFromInt(level)) * sizes.worker_indent;
+    // In pixels the icon's center is one indent right of its parent's line (lesson 205); in
+    // cells, which draw no lines, the icon starts at the row's room.
+    const row_left = if (sizes.tree_line > 0)
+        tree_trunk_x(sizes, card) + depth_indent + sizes.worker_indent - sizes.worker_arrow / 2
+    else
+        sizes.worker_left + depth_indent + if (card) sizes.card_indent else 0;
     try row.lower(ctx, kit.Gap.w(row_left));
-    // User layout (issue #8979): the arrow takes the middle of the whole two-line row, and the
-    // name, the time and the state line sit in a column right of it.
-    // The role icon takes the arrow's place (lesson 205): its shape names the role, its color
-    // is the state.
+    // The role icon sits on the name line, in the middle of the title (lesson 205); the state
+    // line goes under the title. The name line has a fixed place in the row, so the tree
+    // lines know the icon's middle: the two lines take the row's middle as one block.
+    const label_h = ctx.label_size(.{ .role = .small }, " ").height;
+    const name_h = @max(label_h, sizes.worker_arrow);
+    const detail_lines: f32 = if (child.has_detail) 2 else 1;
+    const name_top = @max(0, @floor((look.height - name_h -
+        detail_lines * ctx.text_size(.mono, "M").height) / 2));
+    // The icon's ink centers on the title's capitals (align_icon_to_capital): the lines take
+    // the same middle. The row starts on a whole pixel, so the band's snap is the same here.
+    const title_slot: Rect = .{
+        .x = 0,
+        .y = (name_h - label_h) / 2,
+        .width = 0,
+        .height = label_h,
+    };
+    const icon_middle = if (ctx.cap_ink(.small, title_slot)) |band|
+        title_slot.y + (band.top + band.bottom) / 2
+    else
+        name_h / 2;
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
     const specialty: worker_activity.WorkerSpecialty = if (current)
         app.workers.meta[i].specialty
     else
         app.side.background.meta[i].specialty;
     const role_icon = worker_activity.worker_role_icon(role, specialty);
-    const arrow = try worker_arrow_icon(ctx, sizes, role_icon, col);
-    ctx.center_icon_ink(arrow, id);
+    const density = if (ctx.metrics.density > 0) ctx.metrics.density else 1;
+    try draw_tree_lines(ctx, sizes, card, look.height, level, child.tree, snap_ink(.{
+        .center = .{ .x = row_left + sizes.worker_arrow / 2, .y = name_top + icon_middle },
+        .half = ink_half(role_icon, ymui.command.IconSize.small.pixels(role_icon)),
+    }, density));
     const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-        .w(.grow).overflow_x_hidden());
+        .w(.grow).h(.{ .fixed = look.height }).overflow_x_hidden());
+    try kit.Gap.put_h(ctx, @src(), name_top);
     var line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-        .w(.grow).items_center());
+        .w(.grow).h(.{ .fixed = name_h }).items_center());
+    const arrow = try worker_arrow_icon(ctx, sizes, role_icon, col);
     var extra_indent: f32 = 0;
     if (needs_you) {
         try line.lower(ctx, kit.IconTile.new(.triangle_alert, sizes.icon_tile)
@@ -2937,7 +3145,12 @@ fn draw_child(
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     const ink: ColorToken = if (selected or hit.hovered) .strong else .muted;
     try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
-    try line.lower(ctx, kit.SideRow.label(shown_title, .small, ink));
+    // SideRow.label's clip box, opened here so the title's own id takes the icon's ink.
+    var clip = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+        .overflow_x_hidden());
+    const title_id = try clip.lower_id(ctx, kit.SideRow.meta(shown_title, ink).text_role(.small));
+    clip.end(ctx);
+    ctx.align_icon_to_capital(arrow, title_id);
     if (took.len > 0) try line.lower(ctx, kit.SideRow.meta(took, .faint));
     line.end(ctx);
 
@@ -2968,7 +3181,7 @@ fn draw_child(
         worker_activity.worker_now(app.workers.meta[i].now_facts(snap, app.wall_ms), &now_buffers)
     else
         .{};
-    const col_width = @max(0, row_width - inset - row_left - sizes.worker_arrow - sizes.row_right);
+    const col_width = @max(0, row_width - inset - row_left - sizes.row_right);
     try sidebar_detail.draw(
         ctx,
         snap,
@@ -2976,7 +3189,7 @@ fn draw_child(
         progress_text,
         now,
         col,
-        extra_indent + sizes.worker_title_left,
+        sizes.worker_arrow + extra_indent + sizes.worker_title_left,
         app.spacing.pixels(&ctx.metrics, .run),
         col_width,
     );
@@ -3015,10 +3228,23 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
     const look: kit.SideRow.Look = .{ .height = sizes.row, .hot = hit.hovered };
     var line = try tree.begin(ctx, kit.SideRow.new(id, hit, look)
         .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button).overflow_x_hidden());
-    if (!btw.oracle) {
+    if (!btw.oracle and sizes.tree_line > 0) {
+        // A tree row at level 0: its line takes the arrow's place (lesson 205).
+        const center_x = tree_trunk_x(sizes, card) + sizes.worker_indent;
+        const icon_size = ymui.command.IconSize.medium.pixels(.message_square);
+        try draw_tree_lines(ctx, sizes, card, sizes.row, 0, btw.tree, .{
+            .center = .{ .x = center_x, .y = sizes.row / 2 },
+            .half = ink_half(.message_square, icon_size),
+        });
+        try line.lower(ctx, kit.Gap.w(center_x - sizes.icon_tile / 2));
+        // A side conversation, not a worker: the square names a worker (lesson 205).
+        try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
+        try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+        try line.lower(ctx, kit.SideRow.meta("/btw", ink));
+    } else if (!btw.oracle) {
         try line.lower(ctx, kit.Gap.w(indent));
         const arrow = try worker_arrow_icon(ctx, sizes, .corner_down_right, .faint);
-        // A side conversation, not a worker: the diamond names a worker (lesson 205).
+        // A side conversation, not a worker: the square names a worker (lesson 205).
         try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
         ctx.align_icon_to_capital(arrow, try line.lower_id(ctx, kit.SideRow.meta("/btw", ink)));
