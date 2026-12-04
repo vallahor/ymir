@@ -4036,9 +4036,14 @@ pub const App = struct {
                     depth += 3;
                     continue;
                 }
-                if (step.node != center) _ = try ymui.box_begin(ctx, @src(), nested);
+                var leaf_box: ?elements.Tree = null;
+                if (step.node != center) {
+                    leaf_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                        .key(number).flex_col().w(.{ .fixed = rect.width })
+                        .h(.{ .fixed = rect.height }));
+                }
                 try app.draw_dock_leaf(ctx, placed, step.node, args);
-                if (step.node != center) ymui.box_end(ctx);
+                if (leaf_box) |box| box.end(ctx);
             }
         }
         if (sides.right != .none and placed.shown[@backingInt(sides.right)]) {
