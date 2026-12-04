@@ -67,6 +67,12 @@ const TAB_DISABLED = [_]bool{ false, false, true, false };
 const TAB_CLOSABLE = [_]bool{ false, false, false, true };
 const PILL_LABELS = [_][]const u8{ "All", "Active", "Archived" };
 const SELECT_LABELS = [_][]const u8{ "Targino", "Light", "Dim" };
+const EDIT_ROWS = [_]components.EditMenu.Row{
+    .{ .label = "Cut", .tag = "comp_edit_cut", .enabled = false },
+    .{ .label = "Copy", .tag = "comp_edit_copy" },
+    .{ .label = "Paste", .tag = "comp_edit_paste" },
+    .{ .label = "Select All", .tag = "comp_edit_select_all" },
+};
 
 const VIRTUAL_ROWS = [_]list_file.Row{
     .{ .label = "ui/ymui/elements.zig", .tag = "comp_vr_0" },
@@ -91,6 +97,8 @@ last_menu_pick: ?u32 = null,
 tab_selected: u32 = 0,
 pill_selected: u32 = 0,
 kit_select: u32 = 0,
+edit_menu: components.EditMenu = .{},
+last_edit_pick: ?u32 = null,
 
 fn ensure_init(page: *Page) void {
     if (page.initialized) return;
@@ -106,6 +114,7 @@ fn ensure_init(page: *Page) void {
 pub fn draw(page: *Page, ctx: *Context) Error!void {
     page.ensure_init();
     try elements.mount(ctx, Page, page, Page.render);
+    try page.draw_edit_menu(ctx);
     const dialog = components.Dialog.new().title("Dialog").inset(.xxl);
     if ((try dialog.begin(ctx, @src(), &page.dialog_open)).card != null) dialog.end(ctx);
 }
@@ -335,8 +344,34 @@ fn section_kit_status(page: *Page) Element {
             )
             .child(Gap.w(16))
             .child(Label.small("OverlayBar:").text_color(.muted))
-            .child(elements.widget(.{ .lower = lower_overlay_bar, .data = 0 })),
+            .child(elements.widget(.{ .lower = lower_overlay_bar, .data = 0 }))
+            .child(Gap.w(16))
+            .child(
+            ListRow.new().tag("comp_kit_edit_menu").h(.{ .fixed = 24 }).px(.md).bg(.raised)
+                .child(Label.small("EditMenu: right-click")),
+        ),
     );
+}
+
+/// EditMenu: a right-click on its box opens the menu at the pointer.
+fn draw_edit_menu(page: *Page, ctx: *Context) Error!void {
+    if (page.edit_menu.open) {
+        _ = page.edit_menu.take_input(ctx);
+    } else if (ctx.find_tag("comp_kit_edit_menu")) |host| {
+        const box = ctx.box_of(host) orelse return;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .mouse) continue;
+            const mouse = event.data.mouse;
+            if (mouse.action != .press or mouse.button != .right) continue;
+            if (!box.contains(mouse.position)) continue;
+            page.edit_menu.open_at(mouse.position);
+            ctx.handle(event, @src());
+            ctx.refresh(@src());
+            break;
+        }
+    }
+    const picked = try page.edit_menu.draw(ctx, @src(), "comp_kit_edit_menu_card", &EDIT_ROWS);
+    if (picked) |index| page.last_edit_pick = index;
 }
 
 /// OverlayBar: the sideways thumb over the bottom of a code box three times as wide as its view.

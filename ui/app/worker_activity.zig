@@ -367,10 +367,13 @@ pub const Now = struct {
     live: bool = false,
     /// True when the worker's driving net is in `failed` state.
     net_failed: bool = false,
+    /// What the line says the worker does: the icon before the line.
+    kind: ActivityKind = .none,
 };
 
 pub const NowBuffers = struct {
     line: [NOW_BYTES_MAX]u8 = undefined,
+    call: [NOW_BYTES_MAX]u8 = undefined,
     status: [STATUS_BYTES_MAX]u8 = undefined,
     detail: [NOW_BYTES_MAX]u8 = undefined,
 };
@@ -393,18 +396,314 @@ pub fn worker_now(facts: NowFacts, buffers: *NowBuffers) Now {
     } else if (snapshot.reason != .none) {
         now.line = worker_status_text(snapshot, &buffers.status);
     } else if (facts.tool_call.len > 0) {
+        const call = call_text(facts.tool_call, &buffers.call);
         now.live = true;
+        now.kind = call_kind(facts.tool_call);
         now.line = std.mem.print(&buffers.line, "{d}s · {s}", .{
-            facts.tool_elapsed_s, facts.tool_call,
-        }) catch facts.tool_call;
+            facts.tool_elapsed_s, call,
+        }) catch call;
     } else if (facts.held.len > 0 and (snapshot.is_queued() or snapshot.is_sleeping())) {
         const base = if (snapshot.is_queued()) "Queued" else "Waiting";
         now.live = true;
+        now.kind = .waiting;
         now.line = std.mem.print(&buffers.line, "{s} · {s}", .{ base, facts.held }) catch base;
     } else {
+        now.kind = state_activity_kind(snapshot);
         now.line = worker_activity_text(snapshot, &buffers.status);
     }
     return now;
+}
+
+/// What a worker's live line says it does, for the icon before the line. One kind per icon
+/// that a reader tells apart at a glance; a command or a tool that fits no other kind is
+/// `shell` or `tool`.
+pub const ActivityKind = enum(u8) {
+    /// No icon: a state line (failed, done, paused, cleaning up, blocked).
+    none,
+    /// A build or a type check: `zig build`, `make`, `cargo build`, the `check` tool.
+    build,
+    /// A test run: `zig build test`, `cargo test`, `pytest`, the `tests` tool.
+    test_run,
+    /// A search or a read: `rg`, `grep`, `find`, `ls`, the `read` and `grep` tools.
+    search,
+    /// A file change: the `edit` and `write` tools.
+    edit,
+    /// Version control: `git`, `jj`, `gh`.
+    git,
+    /// The network or the web: `curl`, `wget`, the web tools.
+    web,
+    /// Another shell command.
+    shell,
+    /// Another tool.
+    tool,
+    /// Queued, sleeping, held, or waiting for an approval or a retry.
+    waiting,
+    /// Model work: requesting, thinking, writing.
+    thinking,
+
+    pub fn icon(kind: ActivityKind) Icon {
+        return switch (kind) {
+            .none => .none,
+            .build => .hammer,
+            .test_run => .flask_conical,
+            .search => .search,
+            .edit => .pencil,
+            .git => .git_branch,
+            .web => .globe,
+            .shell => .terminal,
+            .tool => .wrench,
+            .waiting => .clock,
+            .thinking => .brain,
+        };
+    }
+};
+
+/// The kind of a line with no running tool, from the worker's state and phase.
+pub fn state_activity_kind(snapshot: Snapshot) ActivityKind {
+    if (snapshot.needs_you or snapshot.is_failed() or snapshot.state == .cancelled) return .none;
+    if (snapshot.is_cleaning() or snapshot.paused) return .none;
+    if (snapshot.is_queued() or snapshot.is_sleeping()) return .waiting;
+    if (snapshot.state != .running) return .none;
+    return switch (snapshot.activity) {
+        .requesting, .thinking, .writing => .thinking,
+        .tool => .tool,
+        .waiting, .approval, .retry => .waiting,
+        .unknown => .none,
+    };
+}
+
+/// The tools whose kind their name gives, for a call that is only a tool's name.
+const TOOL_KINDS = std.StaticStringMap(ActivityKind).initComptime(.{
+    .{ "bash", .shell },
+    .{ "read", .search },
+    .{ "grep", .search },
+    .{ "find", .search },
+    .{ "ls", .search },
+    .{ "glob", .search },
+    .{ "scout", .search },
+    .{ "lsp", .search },
+    .{ "edit", .edit },
+    .{ "write", .edit },
+    .{ "apply_patch", .edit },
+    .{ "check", .build },
+    .{ "tests", .test_run },
+    .{ "gate", .test_run },
+    .{ "git", .git },
+    .{ "web_fetch", .web },
+    .{ "web_search", .web },
+    .{ "fetch", .web },
+    .{ "wait", .waiting },
+});
+
+/// The kind of a running call, as the host sends it: a tool's JSON arguments (often cut
+/// short), a command line, or a tool's name. JSON arguments name their kind by their keys: a
+/// command, an edit (`oldText`, `newText`, `content`), a url, a pattern or query, a path.
+pub fn call_kind(call: []const u8) ActivityKind {
+    const trimmed = std.mem.trim(u8, call, " \t");
+    if (trimmed.len > 0 and trimmed[0] == '{') {
+        var buffer: [NOW_BYTES_MAX]u8 = undefined;
+        if (json_string(trimmed, "command", &buffer)) |command| return command_kind(command);
+        if (json_string(trimmed, "cmd", &buffer)) |command| return command_kind(command);
+        if (json_string(trimmed, "oldText", &buffer) != null) return .edit;
+        if (json_string(trimmed, "newText", &buffer) != null) return .edit;
+        if (json_string(trimmed, "content", &buffer) != null) return .edit;
+        if (json_string(trimmed, "url", &buffer) != null) return .web;
+        if (json_string(trimmed, "pattern", &buffer) != null) return .search;
+        if (json_string(trimmed, "query", &buffer) != null) return .search;
+        if (json_string(trimmed, "path", &buffer) != null) return .search;
+        return .tool;
+    }
+    if (std.mem.findAny(u8, trimmed, " \t") == null) {
+        if (TOOL_KINDS.get(trimmed)) |kind| return kind;
+    }
+    return command_kind(trimmed);
+}
+
+/// The programs whose kind their name gives, with how their next word changes it.
+const Program = enum { builder, task_runner, package_runner, tester, searcher, vcs, fetcher };
+
+const PROGRAMS = std.StaticStringMap(Program).initComptime(.{
+    .{ "zig", .builder },
+    .{ "cargo", .builder },
+    .{ "go", .builder },
+    .{ "swift", .builder },
+    .{ "dotnet", .builder },
+    .{ "make", .task_runner },
+    .{ "ninja", .task_runner },
+    .{ "cmake", .task_runner },
+    .{ "bazel", .task_runner },
+    .{ "gradle", .task_runner },
+    .{ "mvn", .task_runner },
+    .{ "npm", .package_runner },
+    .{ "pnpm", .package_runner },
+    .{ "yarn", .package_runner },
+    .{ "bun", .package_runner },
+    .{ "pytest", .tester },
+    .{ "jest", .tester },
+    .{ "vitest", .tester },
+    .{ "rg", .searcher },
+    .{ "grep", .searcher },
+    .{ "find", .searcher },
+    .{ "fd", .searcher },
+    .{ "ls", .searcher },
+    .{ "cat", .searcher },
+    .{ "head", .searcher },
+    .{ "tail", .searcher },
+    .{ "wc", .searcher },
+    .{ "git", .vcs },
+    .{ "jj", .vcs },
+    .{ "gh", .vcs },
+    .{ "curl", .fetcher },
+    .{ "wget", .fetcher },
+});
+
+/// The words of a command line that `command_kind` reads.
+const COMMAND_WORDS_MAX = 16;
+
+/// The kind of a shell command line: its program (after `VAR=value` words, a leading
+/// `cd DIR &&` and a wrapper such as `env` or `time`) and, for a build tool, its subcommand.
+pub fn command_kind(command: []const u8) ActivityKind {
+    var words: [COMMAND_WORDS_MAX][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.tokenizeAny(u8, command, " \t");
+    while (it.next()) |word| {
+        if (count == words.len) break;
+        words[count] = word;
+        count += 1;
+    }
+    var first: usize = 0;
+    while (first < count) {
+        const word = words[first];
+        if (std.mem.eql(u8, word, "cd")) {
+            // Skip to the word after the next `&&` or `;`.
+            var next = first + 1;
+            while (next < count and !std.mem.eql(u8, words[next], "&&") and
+                !std.mem.eql(u8, words[next], ";")) next += 1;
+            first = next + 1;
+        } else if (std.mem.findScalar(u8, word, '=') != null or std.mem.eql(u8, word, "env") or
+            std.mem.eql(u8, word, "time") or std.mem.eql(u8, word, "sudo"))
+        {
+            first += 1;
+        } else break;
+    }
+    if (first >= count) return .shell;
+    const path = words[first];
+    const name = path[if (std.mem.findScalarLast(u8, path, '/')) |slash| slash + 1 else 0..];
+    const rest = words[first + 1 .. count];
+    const program = PROGRAMS.get(name) orelse return .shell;
+    return switch (program) {
+        .searcher => .search,
+        .vcs => .git,
+        .fetcher => .web,
+        .tester => .test_run,
+        .task_runner => if (has_word(rest, "test") or has_word(rest, "check"))
+            .test_run
+        else
+            .build,
+        .builder => builder_kind(rest),
+        .package_runner => if (has_word(rest, "test")) .test_run else if (has_word(rest, "build"))
+            .build
+        else
+            .shell,
+    };
+}
+
+/// `zig build test`, `cargo test` and `go test` run tests; `build`, `check` and `install`
+/// build; other subcommands (`zig fmt`, `cargo run`) are plain shell commands.
+fn builder_kind(rest: []const []const u8) ActivityKind {
+    if (rest.len == 0) return .shell;
+    if (std.mem.eql(u8, rest[0], "test")) return .test_run;
+    const builds = std.mem.eql(u8, rest[0], "build") or std.mem.eql(u8, rest[0], "check") or
+        std.mem.eql(u8, rest[0], "install");
+    if (!builds) return .shell;
+    return if (has_word(rest[1..], "test")) .test_run else .build;
+}
+
+fn has_word(words: []const []const u8, word: []const u8) bool {
+    for (words) |w| {
+        if (std.mem.eql(u8, w, word)) return true;
+    }
+    return false;
+}
+
+/// The argument keys whose text names a call, in the order a line prefers them.
+const CALL_KEYS = [_][]const u8{
+    "command", "cmd", "pattern", "query", "url", "path", "file_path", "code",
+};
+
+/// The text of a running call for its line. A call that is a tool's JSON arguments (often cut
+/// at its first 120 bytes) shows the first line of its command, pattern, query, url, path or
+/// code; with none of them, "Running tool" (the host sends the tool's name only for a tool
+/// with no arguments). Any other call (a command line, a tool's name) shows as it is.
+pub fn call_text(call: []const u8, buffer: *[NOW_BYTES_MAX]u8) []const u8 {
+    const trimmed = std.mem.trim(u8, call, " \t");
+    if (trimmed.len == 0 or trimmed[0] != '{') return trimmed;
+    for (CALL_KEYS) |key| {
+        const value = json_string(trimmed, key, buffer) orelse continue;
+        if (value.len > 0) return value;
+    }
+    return "Running tool";
+}
+
+/// The first line of the string value of `key` in the JSON object text `json`, decoded into
+/// `buffer`; null when the key has no string value. A value cut short (by the call's byte
+/// limit, by its first line end or by `buffer`) ends in "…".
+fn json_string(json: []const u8, key: []const u8, buffer: *[NOW_BYTES_MAX]u8) ?[]const u8 {
+    var from: usize = 0;
+    const start = while (std.mem.findPos(u8, json, from, key)) |at| {
+        from = at + 1;
+        // The key is a quoted name after `{` or `,`, followed by `:` and a string.
+        if (at == 0 or json[at - 1] != '"') continue;
+        const before = std.mem.trimEnd(u8, json[0 .. at - 1], " \t");
+        if (before.len == 0) continue;
+        const opener = before[before.len - 1];
+        if (opener != '{' and opener != ',') continue;
+        const close = at + key.len;
+        if (close >= json.len or json[close] != '"') continue;
+        const after = std.mem.trimStart(u8, json[close + 1 ..], " \t");
+        if (after.len == 0 or after[0] != ':') continue;
+        const value = std.mem.trimStart(u8, after[1..], " \t");
+        if (value.len == 0 or value[0] != '"') continue;
+        break json.len - value.len + 1;
+    } else return null;
+    const ELLIPSIS = "…";
+    const room = buffer.len - ELLIPSIS.len;
+    var len: usize = 0;
+    var i = start;
+    const whole = while (i < json.len) {
+        const byte = json[i];
+        if (byte == '"') break true;
+        if (len == room) break false;
+        if (byte != '\\') {
+            buffer[len] = byte;
+            len += 1;
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= json.len) break false;
+        const escaped = json[i + 1];
+        i += 2;
+        switch (escaped) {
+            'n', 'r' => break false,
+            't' => buffer[len] = ' ',
+            'u' => {
+                // A \u escape becomes "?": a line shows no control text, and a cut one stops.
+                if (i + 4 > json.len) break false;
+                i += 4;
+                buffer[len] = '?';
+            },
+            else => buffer[len] = escaped,
+        }
+        len += 1;
+    } else false;
+    // Keep whole characters: a cut can split a multibyte one.
+    while (len > 0 and buffer[len - 1] & 0xC0 == 0x80) len -= 1;
+    if (len > 0 and buffer[len - 1] & 0x80 != 0 and !whole) len -= 1;
+    const text = std.mem.trim(u8, buffer[0..len], " ");
+    if (whole) return text;
+    const end = @intFromPtr(text.ptr) - @intFromPtr(buffer) + text.len;
+    @memcpy(buffer[end..][0..ELLIPSIS.len], ELLIPSIS);
+    return buffer[@intFromPtr(text.ptr) - @intFromPtr(buffer) ..][0 .. text.len + ELLIPSIS.len];
 }
 
 fn now_detail(facts: NowFacts, buffer: *[NOW_BYTES_MAX]u8) []const u8 {
@@ -630,14 +929,14 @@ pub fn worker_center_label(
     }
 }
 
-/// Shape describes accepted role. Status remains the color/detail source.
-/// The icon before a worker's title in its row and tab; null: none. A plain worker shows
-/// no icon (user decision 2026-12-02); the reference draws a square (app_worker_metadata.odin:13).
-pub fn worker_role_icon(role: WorkerRole) ?Icon {
+/// The icon of a worker's role, in its sidebar row and its tab (user decision 2026-12-04,
+/// lesson 205): supervisor `workflow`, worker `diamond`, reviewer `eye`, oracle `glasses`.
+/// The shape names the role; the status changes only its color.
+pub fn worker_role_icon(role: WorkerRole, specialty: WorkerSpecialty) Icon {
     return switch (role) {
-        .supervisor => .diamond,
-        .worker, .unknown => null,
-        .oracle => .box,
+        .supervisor => .workflow,
+        .oracle => .glasses,
+        .worker, .unknown => if (specialty == .review) .eye else .diamond,
     };
 }
 
@@ -1023,6 +1322,98 @@ test "worker_activity_text: lifecycle overrides outrank observed activity phase"
         .reason = .provider,
         .activity = .tool,
     }, &buf));
+}
+
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
+test "worker role icon: each role has its own shape" {
+    try testing.expectEqual(Icon.workflow, worker_role_icon(.supervisor, .unknown));
+    try testing.expectEqual(Icon.diamond, worker_role_icon(.worker, .unknown));
+    try testing.expectEqual(Icon.diamond, worker_role_icon(.unknown, .unknown));
+    try testing.expectEqual(Icon.diamond, worker_role_icon(.worker, .scout));
+    try testing.expectEqual(Icon.eye, worker_role_icon(.worker, .review));
+    try testing.expectEqual(Icon.glasses, worker_role_icon(.oracle, .unknown));
+}
+
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
+test "worker activity kind: a running call names its kind and its icon" {
+    try testing.expectEqual(ActivityKind.build, call_kind("zig build"));
+    try testing.expectEqual(Icon.hammer, call_kind("zig build -Dgui").icon());
+    try testing.expectEqual(ActivityKind.build, call_kind("make -j4"));
+    try testing.expectEqual(ActivityKind.build, call_kind("cargo build --release"));
+    try testing.expectEqual(ActivityKind.test_run, call_kind("zig build test -Dfilter=sidebar:"));
+    try testing.expectEqual(ActivityKind.test_run, call_kind("cargo test"));
+    try testing.expectEqual(ActivityKind.search, call_kind("rg -n worker_now ui"));
+    try testing.expectEqual(ActivityKind.search, call_kind("grep -rn TODO ."));
+    try testing.expectEqual(ActivityKind.git, call_kind("git log --oneline -3"));
+    try testing.expectEqual(ActivityKind.web, call_kind("curl -s https://example.com"));
+    try testing.expectEqual(ActivityKind.build, call_kind("cd server && zig build check"));
+    try testing.expectEqual(ActivityKind.shell, call_kind("frobnicate --all"));
+    // A tool's name alone, and JSON arguments (cut at the host's byte limit).
+    try testing.expectEqual(ActivityKind.build, call_kind("check"));
+    try testing.expectEqual(ActivityKind.search, call_kind("read"));
+    try testing.expectEqual(ActivityKind.test_run, call_kind("{\"command\":\"zig build test -Dgu"));
+    try testing.expectEqual(ActivityKind.build, call_kind("{\"command\":\"zig build -Dgui -Dfil"));
+    try testing.expectEqual(ActivityKind.edit, call_kind("{\"path\":\"a.zig\",\"oldText\":\"x\""));
+    const search_call = "{\"pattern\":\"main\",\"path\":\"src\"}";
+    try testing.expectEqual(ActivityKind.search, call_kind(search_call));
+    try testing.expectEqual(ActivityKind.tool, call_kind("{\"ids\":[1,2]}"));
+    try testing.expectEqual(Icon.terminal, ActivityKind.shell.icon());
+    try testing.expectEqual(Icon.wrench, ActivityKind.tool.icon());
+}
+
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
+test "worker now: a tool's JSON arguments show as their command, never as JSON" {
+    var buffers: NowBuffers = .{};
+    const running: Snapshot = .{ .state = .running, .activity = .tool };
+    const bash = worker_now(.{
+        .snapshot = running,
+        .tool_call = "{\"command\":\"zig build test -Dfilter=sidebar: 2>&1\",\"timeout\":900}",
+        .tool_elapsed_s = 73,
+    }, &buffers);
+    try testing.expectEqualStrings("73s · zig build test -Dfilter=sidebar: 2>&1", bash.line);
+    try testing.expectEqual(ActivityKind.test_run, bash.kind);
+    // The host cuts the call at 120 bytes: a cut value ends in "…".
+    const cut = worker_now(.{
+        .snapshot = running,
+        .tool_call = "{\"command\":\"zig buil",
+        .tool_elapsed_s = 73,
+    }, &buffers);
+    try testing.expectEqualStrings("73s · zig buil…", cut.line);
+    // Escapes decode; a second line does not show.
+    const escaped = worker_now(.{
+        .snapshot = running,
+        .tool_call = "{\"command\":\"echo \\\"hi\\\"\\nls\"}",
+        .tool_elapsed_s = 1,
+    }, &buffers);
+    try testing.expectEqualStrings("1s · echo \"hi\"…", escaped.line);
+    const read = worker_now(.{
+        .snapshot = running,
+        .tool_call = "{\"path\":\"ui/app/sidebar.zig\",\"offset\":10}",
+        .tool_elapsed_s = 2,
+    }, &buffers);
+    try testing.expectEqualStrings("2s · ui/app/sidebar.zig", read.line);
+    // No known key: the tool's arguments do not show.
+    const unknown = worker_now(.{
+        .snapshot = running,
+        .tool_call = "{\"ids\":[1,2]}",
+        .tool_elapsed_s = 3,
+    }, &buffers);
+    try testing.expectEqualStrings("3s · Running tool", unknown.line);
+    // A plain command line and a tool's name show as they are.
+    const plain = worker_now(.{
+        .snapshot = running,
+        .tool_call = "zig build",
+        .tool_elapsed_s = 4,
+    }, &buffers);
+    try testing.expectEqualStrings("4s · zig build", plain.line);
+    try testing.expectEqual(ActivityKind.build, plain.kind);
+    // A line with no tool takes its kind from the phase.
+    const thinking = worker_now(.{
+        .snapshot = .{ .state = .running, .activity = .thinking },
+    }, &buffers);
+    try testing.expectEqual(ActivityKind.thinking, thinking.kind);
+    const waiting = worker_now(.{ .snapshot = .{ .state = .queued } }, &buffers);
+    try testing.expectEqual(ActivityKind.waiting, waiting.kind);
 }
 
 // reference: src/gui/app_worker_activity.odin:62

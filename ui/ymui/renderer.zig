@@ -11,6 +11,8 @@ const context = @import("context.zig");
 const command = @import("command.zig");
 const event = @import("event.zig");
 
+const log = std.log.scoped(.ymui);
+
 pub const required = [_][]const u8{
     "metrics",
     "measure_text",
@@ -118,8 +120,14 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
         const observed = @hasDecl(@TypeOf(renderer.*), "zone_start");
         const start = if (observed) renderer.zone_start() else {};
         build.run(ctx) catch |err| {
-            context.cancel(ctx);
-            return err;
+            const overflow = @as(anyerror, err) == error.ElementsFull;
+            if (!(overflow and ctx.options.draw_on_overflow)) {
+                context.cancel(ctx);
+                return err;
+            }
+            // A full element budget must not end the program: the frame draws what fits.
+            context.close_overflowed(ctx);
+            log_overflow(ctx);
         };
         if (observed) renderer.zone_end(.app, start);
         const frame = try context.end_observed(ctx, if (observed) renderer else {});
@@ -135,6 +143,17 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
         return frame;
     }
     unreachable;
+}
+
+fn log_overflow(ctx: *context.Context) void {
+    if (ctx.overflow_logged) return;
+    ctx.overflow_logged = true;
+    const elements_max = ctx.options.elements_max;
+    if (ctx.overflow_source) |src| {
+        log.warn("{s}:{d}:{d}: the frame is out of elements ({d}); it draws what fits", .{
+            src.file, src.line, src.column, elements_max,
+        });
+    } else log.warn("the frame is out of elements ({d}); it draws what fits", .{elements_max});
 }
 
 pub const ImageFallback = struct {

@@ -707,7 +707,9 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, name: []const u8, font: i32) Er
     defer column.end(ctx);
     const height = if (ctx.box_of(pane)) |box| box.height else ctx.metrics.size.height;
     const pitch = @import("diff_body.zig").Geometry.of(ctx, font).pitch;
-    const rows: u16 = @intFromFloat(@min(VISIBLE_ROWS_MAX, @max(1, @floor(height / pitch))));
+    // The rows end above the sideways bar's band: the bar never covers row text.
+    const rows_height = height - kit.OverlayBar.band_height(ctx);
+    const rows: u16 = @intFromFloat(@min(VISIBLE_ROWS_MAX, @max(1, @floor(rows_height / pitch))));
     const count: u32 = @intCast(files.lines.items.len - 1);
     const reveal = if (files.reveal_line) |line| if (count > 0)
         @min(line, count) - 1
