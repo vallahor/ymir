@@ -3065,6 +3065,7 @@ fn fold_run(
     native.tools.folded();
     if (native.watch_scout) |receiver| if (receiver.watches) |w| w.folded();
     native.rewind.folded();
+    sources.vtable.folded(sources.context);
     try native.save_fold(keep, cut.keep_row);
     native.folds += 1;
     native.run_stats.folds += 1;
