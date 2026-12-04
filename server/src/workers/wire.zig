@@ -64,6 +64,7 @@ pub const TOOL_SNAPSHOT_BYTES_MAX =
 /// `call`: the short form of the call; `bytes`: the output bytes of the call so far (0:
 /// unknown); `wait`: what the call says it waits for.
 pub const Tool = struct {
+    activity: run_module.Activity = .unknown,
     name: []const u8 = "",
     output: []const u8 = "",
     call: []const u8 = "",
@@ -80,6 +81,7 @@ pub fn write_tool(out: *std.Io.Writer, tool: Tool) std.Io.Writer.Error!void {
         try out.writeAll(",\"call\":");
         try codec.write_string(out, tool.call);
     }
+    if (tool.activity != .unknown) try out.print(",\"activity\":\"{t}\"", .{tool.activity});
     if (tool.bytes > 0) try out.print(",\"bytes\":{d}", .{tool.bytes});
     if (tool.wait != .none) try out.print(",\"wait\":\"{t}\"", .{tool.wait});
     try out.writeAll("}\n");

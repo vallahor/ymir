@@ -218,6 +218,7 @@ pub const Msg = union(enum) {
 };
 
 pub const Activity = struct {
+    activity: run_module.Activity = .unknown,
     run: u32,
     tool: bool,
     name: []const u8 = "",
@@ -317,6 +318,7 @@ pub const Entry = struct {
 
 /// The fields of a run that its update to clients (`worker.updated`) shows.
 pub const Shown = struct {
+    activity: run_module.Activity,
     state: State,
     plan: @FieldType(Run, "plan"),
     step: @FieldType(Run, "step"),
@@ -326,7 +328,13 @@ pub const Shown = struct {
         var usage = run.usage();
         // The update carries the tokens and the cost, not the call count.
         usage.calls = 0;
-        return .{ .state = run.state, .plan = run.plan, .step = run.step, .usage = usage };
+        return .{
+            .activity = run.activity,
+            .state = run.state,
+            .plan = run.plan,
+            .step = run.step,
+            .usage = usage,
+        };
     }
 };
 
@@ -642,6 +650,10 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             const entry = &actor.entries.items[a.run];
             if (entry.run.state == .running) {
                 entry.tool_running = a.tool;
+                if (entry.run.activity != a.activity) {
+                    entry.run.activity = a.activity;
+                    try out.add(.{ .persist = a.run });
+                }
                 try actor.tool_seen(a, now_ms, out);
             }
             try actor.heard(a.run, now_ms, out);
@@ -1454,6 +1466,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         run.held = .none;
         run.held_max = 0;
         run.state = .running;
+        run.activity = .requesting;
         // A new process: its focus counters start again.
         run.drift = .none;
         run.drift_level = 0;

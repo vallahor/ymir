@@ -1929,7 +1929,7 @@ const ToolSnapshot = struct {
         var command: [4 * worker_wire.TOOL_CALL_BYTES_MAX]u8 = undefined;
         // Codemode can run a shell before it publishes the nested tool item.
         const shell = if (runner.shells) |shells| shells.command_tail(&tail, &command) else null;
-        const tool: worker_wire.Tool = if (shell) |live| .{
+        var tool: worker_wire.Tool = if (shell) |live| .{
             .name = "bash",
             .output = live.output,
             .call = worker_wire.short_call(live.command),
@@ -1947,7 +1947,16 @@ const ToolSnapshot = struct {
             }
             break :find .{};
         };
-        if (snapshot.len == 0 and tool.name.len == 0) return;
+        tool.activity = if (tool.name.len > 0)
+            .tool
+        else if (runner.reasoning_id.items.len > 0)
+            .thinking
+        else if (runner.message_id.items.len > 0)
+            .writing
+        else
+            .requesting;
+        // The host sets requesting when it starts this process.
+        if (snapshot.len == 0 and tool.activity == .requesting) return;
         var bytes: [worker_wire.TOOL_SNAPSHOT_BYTES_MAX]u8 = undefined;
         var line: std.Io.Writer = .fixed(&bytes);
         try worker_wire.write_tool(&line, tool);
@@ -5600,7 +5609,7 @@ test "runner process: a worker turn writes one usage line per model call before 
     defer fake.deinit();
     fake.tool = .{ .id = "c1", .name = "ls", .args = "{}" };
     fake.call = .{ .input = 10, .output = 2, .cost = 0.5, .reported = 1 };
-    // A worker's session events go nowhere; its stdout has the usage lines and the end line.
+    // Session events go nowhere; stdout carries activity, usage and the end line.
     var discard_buffer: [256]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
     var runner = try Runner.open(std.testing.allocator, std.testing.io, &discard.writer, .{
@@ -5628,7 +5637,11 @@ test "runner process: a worker turn writes one usage line per model call before 
     const end = "{\"type\":\"end\",\"status\":\"completed\",\"text\":\"fake tool ran: " ++
         "ls\",\"usage\":" ++
         "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
-    try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
+    const idle_tool = "{\"type\":\"active_tool\",\"name\":\"\",\"output\":\"\",\"activity\":\"";
+    const writing = idle_tool ++ "writing\"}\n";
+    const requesting = idle_tool ++ "requesting\"}\n";
+    const expected = writing ++ usage ++ requesting ++ usage ++ end;
+    try std.testing.expectEqualStrings(expected, out.written());
 }
 
 test "runner process: a turn that the wait tool ended writes a wait end line" {
