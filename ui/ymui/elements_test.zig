@@ -1047,3 +1047,268 @@ test "elements: an anchored box with a layer and insets records as begin/end" {
         try std.testing.expectEqualStrings(old, new);
     }
 }
+
+/// One dashed, unfilled bubble in both APIs, as the queue draws it.
+const Dashed = struct {
+    new_api: bool,
+
+    pub fn run(dashed: *Dashed, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .width = .grow,
+            .height = .grow,
+        });
+        defer element.box_end(ctx);
+        if (dashed.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, div().tag("bubble").flex_col().h(.{ .fixed = 40 })
+                .border(.thin).border_color(.accent).border_dash(.{ .on = 4, .off = 4 })
+                .rounded(.card).px(.md).py(.sm).overflow_x_hidden().child(text("Row")));
+        }
+        const id = try ctx.make_id(@src(), .none);
+        try element.box_open(ctx, id, .{
+            .tag = "bubble",
+            .direction = .column,
+            .height = .{ .fixed = 40 },
+            .border = .thin,
+            .border_color = .accent,
+            .border_dash = .{ .on = 4, .off = 4 },
+            .radius = .card,
+            .padding_x = .md,
+            .padding_y = .sm,
+            .clip_x = true,
+        });
+        _ = try element.label(ctx, @src(), "Row", .{});
+        element.box_end(ctx);
+    }
+};
+
+fn dashed_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var dashed: Dashed = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &dashed);
+    _ = try renderer.run_frame(ctx, &t, &dashed);
+    return gpa.dupe(u8, t.recorded());
+}
+
+test "elements: a dashed border records as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{
+        .pixels(.{ .width = 240, .height = 120 }, 1),
+        .pixels(.{ .width = 240, .height = 120 }, 2),
+        .cells(30, 8),
+    }) |frame_metrics| {
+        const old = try dashed_record(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try dashed_record(frame_metrics, true);
+        defer gpa.free(new);
+        if (frame_metrics.unit == .pixel) try expect(std.mem.find(u8, new, " dash=") != null);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}
+
+/// One clip box that the caller scrolls, in both APIs, as the queue list draws it.
+const Scrolled = struct {
+    new_api: bool,
+
+    pub fn run(scrolled: *Scrolled, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .width = .grow,
+            .height = .grow,
+        });
+        defer element.box_end(ctx);
+        if (scrolled.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, div().w(.{ .fixed = 20 }).h(.{ .fixed = 2 }).overflow_hidden()
+                .child_offset(0, -1).child(div().flex_col().w(.grow).child(text("One"))
+                .child(text("Two")).child(text("Three"))));
+        }
+        var clip = element.box_declaration(ctx, .{
+            .width = .{ .fixed = 20 },
+            .height = .{ .fixed = 2 },
+            .clip_x = true,
+            .clip_y = true,
+        });
+        clip.clip.child_offset = .{ .x = 0, .y = -1 };
+        try ctx.open(try ctx.make_id(@src(), .none), clip, .{});
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .direction = .column,
+            .width = .grow,
+        });
+        _ = try element.label(ctx, @src(), "One", .{});
+        _ = try element.label(ctx, @src(), "Two", .{});
+        _ = try element.label(ctx, @src(), "Three", .{});
+        element.box_end(ctx);
+        ctx.close();
+    }
+};
+
+fn scrolled_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var scrolled: Scrolled = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &scrolled);
+    _ = try renderer.run_frame(ctx, &t, &scrolled);
+    return gpa.dupe(u8, t.recorded());
+}
+
+test "elements: a clip box with the caller's child offset records as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{
+        .pixels(.{ .width = 240, .height = 120 }, 1),
+        .pixels(.{ .width = 240, .height = 120 }, 2),
+        .cells(30, 8),
+    }) |frame_metrics| {
+        const old = try scrolled_record(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try scrolled_record(frame_metrics, true);
+        defer gpa.free(new);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}
+
+/// One code chip in both APIs, as the timeline draws an inline code span: the paint sits
+/// inside the line and the fill is a faint tint.
+const InsetChip = struct {
+    new_api: bool,
+
+    pub fn run(chip: *InsetChip, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .width = .grow,
+            .height = .grow,
+        });
+        defer element.box_end(ctx);
+        if (chip.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, div().bg(.text).rounded(.chip).border(.thin).items_center()
+                .h(.{ .fixed = 20 }).inset_x(0).inset_y(0).paint_inset_y(2).fill_alpha_max(40)
+                .child(text("code")));
+        }
+        const options: element.BoxOptions = .{
+            .fill = .text,
+            .radius = .chip,
+            .border = .thin,
+            .align_y = .center,
+            .height = .{ .fixed = 20 },
+        };
+        const id = try ctx.make_id(@src(), .none);
+        var declaration = element.box_declaration(ctx, options);
+        declaration.layout.padding = .{};
+        try ctx.open(id, declaration, .{
+            .color = options.fill,
+            .radius = options.radius,
+            .border = options.border,
+            .border_color = options.border_color,
+            .paint_inset_y = 2,
+            .fill_alpha_max = 40,
+        });
+        _ = try element.label(ctx, @src(), "code", .{});
+        ctx.close();
+    }
+};
+
+fn chip_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var chip: InsetChip = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &chip);
+    const frame = try renderer.run_frame(ctx, &t, &chip);
+    // The record gives the fill token, not its alpha: the painted fill gives it.
+    var alpha: ?u8 = null;
+    for (frame.commands) |cmd| {
+        if (cmd.kind == .rectangle) alpha = cmd.kind.rectangle.color.a;
+    }
+    return gpa.print("{s}alpha={any}", .{ t.recorded(), alpha });
+}
+
+test "elements: a chip with a paint inset and a fill alpha cap records as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{
+        .pixels(.{ .width = 240, .height = 120 }, 1),
+        .pixels(.{ .width = 240, .height = 120 }, 2),
+        .cells(30, 8),
+    }) |frame_metrics| {
+        const old = try chip_record(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try chip_record(frame_metrics, true);
+        defer gpa.free(new);
+        try expect(std.mem.find(u8, old, "alpha=40") != null);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}
+
+/// One active tab in both APIs, as the diff view draws it: square bottom corners and a join.
+const JoinedTab = struct {
+    new_api: bool,
+    join: @import("command.zig").BottomJoin,
+
+    pub fn run(tab: *JoinedTab, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .width = .grow,
+            .height = .grow,
+        });
+        defer element.box_end(ctx);
+        const id = try ctx.make_id(@src(), .none);
+        if (tab.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            _ = try tree.lower(ctx, div().with_id(id).bg(.raised).rounded(.round).square_bottom()
+                .join(tab.join).h(.{ .fixed = 20 }).items_center().child(text("Tab")));
+            return;
+        }
+        try element.box_open(ctx, id, .{
+            .fill = .raised,
+            .radius = .round,
+            .square_bottom = true,
+            .join = tab.join,
+            .height = .{ .fixed = 20 },
+            .align_y = .center,
+        });
+        _ = try element.label(ctx, @src(), "Tab", .{});
+        element.box_end(ctx);
+    }
+};
+
+fn joined_record(
+    frame_metrics: @import("metrics.zig").Metrics,
+    join: @import("command.zig").BottomJoin,
+    new_api: bool,
+) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var tab: JoinedTab = .{ .new_api = new_api, .join = join };
+    _ = try t.settle(ctx, &tab);
+    const frame = try renderer.run_frame(ctx, &t, &tab);
+    // The record gives the radius token, not the corner shape: the painted fill gives it.
+    var shape: [3]f32 = .{ -1, -1, -1 };
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .rectangle) continue;
+        const r = cmd.kind.rectangle;
+        shape = .{ if (r.square_bottom) 1 else 0, r.join_radius, r.flush_left };
+    }
+    return gpa.print("{s}shape={any}", .{ t.recorded(), shape });
+}
+
+test "elements: a tab with square bottom corners and a join records as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{
+        .pixels(.{ .width = 240, .height = 120 }, 1),
+        .pixels(.{ .width = 240, .height = 120 }, 2),
+        .cells(30, 8),
+    }) |frame_metrics| {
+        for ([_]@import("command.zig").BottomJoin{ .none, .curved, .flush_left }) |join| {
+            const old = try joined_record(frame_metrics, join, false);
+            defer gpa.free(old);
+            const new = try joined_record(frame_metrics, join, true);
+            defer gpa.free(new);
+            try std.testing.expectEqualStrings(old, new);
+        }
+    }
+}

@@ -42,7 +42,7 @@ scissor_end 0,0 0x0
 scissor_start 458,32 540x166
 rectangle 458,32 540x32 color=tab_bar radius=none tag=panel_tabs
 rectangle 458,34 83x30 color=tab_active radius=round tag=panel_tab
-text 468,42.5 12x12 role=ui color=strong "±" icon=file_diff
+text 468,42.5 12x12 role=ui color=text "±" icon=file_diff
 text 487,41.5 28x14 role=small color=text "Diff"
 text 523,42.5 12x12 role=ui color=muted "×" icon=close
 text 952,39 14x14 role=ui color=muted "+" icon=plus

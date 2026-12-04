@@ -364,7 +364,7 @@ test "file preview: a path click requests the file and draws its received text" 
     try testing.expectEqualSlices(u32, &.{ 0, 19, 39, 43 }, screen.app.files.lines.items);
     try testing.expect(screen.ctx.find_tag("file_source") != null);
     try testing.expect(screen.app.files.wanted_path() == null);
-    try screen.t.click_tag(screen.ctx, "files_back");
+    try screen.t.click_tag(screen.ctx, "panel_tab");
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("files_path") != null);
     try testing.expect(screen.ctx.find_tag("file_source") == null);
@@ -561,26 +561,7 @@ test "file preview: a chat chip opens the file in its own tab beside the Diff ta
     const ctx = screen.ctx;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const scratch = arena.allocator();
-    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
-        \\{"snapshot_seq":1,"session":{"id":"s_alpha","status":"idle","last_seq":1},
-        \\ "items":[{"id":"i_1","kind":"agent_message","status":"completed",
-        \\ "data":{"text":"See `src/example.txt:40` for it."}}]}
-    , .{ .ignore_unknown_fields = true });
-    try app.timeline.load(scratch, snapshot);
-    const patch = "@@ -1,3 +1,3 @@\n top\n-\told\n+\tnew\n end\n";
-    try app.diff.load(&.{.{ .path = "src/entry.zig", .patch = patch }}, "feat", "main");
-    try screen.settle();
-    try answer_file_exists(app, scratch, "src/example.txt");
-    try screen.settle();
-    try testing.expect(ctx.find_tag("diff_line_1") != null);
-    const chat = try ymui.renderer.run_frame(ctx, &screen.t, app);
-    const chip = try pane_text(&chat, "example.txt:40");
-    try screen.t.click(chip.center());
-    try screen.settle();
-    const source = "first row\nsecond row\n";
-    try app.files.receive_source(gpa, source, source.len, &.{});
-    try screen.settle();
+    try file_beside_diff(&screen, arena.allocator());
 
     // The file shows in its own tab; the Diff tab keeps its title.
     var buffer: [256]u8 = undefined;
@@ -595,7 +576,7 @@ test "file preview: a chat chip opens the file in its own tab beside the Diff ta
     try testing.expect(ctx.find_tag("diff_line_1") == null);
 
     // A click on Diff shows the diff again; the file tab stays.
-    try screen.t.click_tag(ctx, "files_back");
+    try screen.t.click_tag(ctx, "panel_tab");
     try screen.settle();
     try testing.expect(ctx.find_tag("diff_line_1") != null);
     try testing.expect(ctx.find_tag("file_source") == null);
@@ -617,6 +598,66 @@ test "file preview: a chat chip opens the file in its own tab beside the Diff ta
     frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
     const kept = try pane_box(ctx, "panel_tab");
     try testing.expectEqualStrings("Diff|", texts_in(&frame, kept, &buffer));
+}
+
+// User report 2026-12-03 (sup mail 9291): a panel tab is the center strip's tab. Its hover
+// fill is the tab's pill and holds the x; the next tab sits one strip gap after it.
+test "panel tabs: a hovered Diff tab fills its pill around its x, one strip gap from the file" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try file_beside_diff(&screen, arena.allocator());
+    try screen.t.move_to(ctx, "panel_tab");
+    try screen.settle();
+    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const tab = try pane_box(ctx, "panel_tab");
+    const close = try pane_box(ctx, "tab_close");
+    var fill: ?ymui.metrics.Rect = null;
+    for (frame.commands) |*command| {
+        if (command.kind != .rectangle) continue;
+        const data = frame.user_data(command) orelse continue;
+        if (data.color != .hover or !tab.contains(command.box.center())) continue;
+        try testing.expectEqual(ymui.metrics.Radius.inner, data.radius);
+        fill = command.box;
+    }
+    const pill = fill orelse return error.MissingHoverFill;
+    // The center strip's pill: 2 below the tab top, 25 high (diff_view Sizes.PIXELS).
+    try testing.expectEqual(tab.y + 2, pill.y);
+    try testing.expectEqual(25, pill.height);
+    try testing.expectEqual(tab.x, pill.x);
+    try testing.expectEqual(tab.x + tab.width, pill.x + pill.width);
+    try testing.expect(pill.x <= close.x);
+    try testing.expect(close.x + close.width <= pill.x + pill.width);
+    const file_tab = try pane_box(ctx, "open_file_tab");
+    const strip_gap: f32 = @floatFromInt(ctx.metrics.space(.tab_gap));
+    try testing.expectEqual(strip_gap, file_tab.x - (tab.x + tab.width));
+}
+
+fn file_beside_diff(screen: *Screen, scratch: std.mem.Allocator) !void {
+    const app = &screen.app;
+    const ctx = screen.ctx;
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":1,"session":{"id":"s_alpha","status":"idle","last_seq":1},
+        \\ "items":[{"id":"i_1","kind":"agent_message","status":"completed",
+        \\ "data":{"text":"See `src/example.txt:40` for it."}}]}
+    , .{ .ignore_unknown_fields = true });
+    try app.timeline.load(scratch, snapshot);
+    const patch = "@@ -1,3 +1,3 @@\n top\n-\told\n+\tnew\n end\n";
+    try app.diff.load(&.{.{ .path = "src/entry.zig", .patch = patch }}, "feat", "main");
+    try screen.settle();
+    try answer_file_exists(app, scratch, "src/example.txt");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("diff_line_1") != null);
+    const chat = try ymui.renderer.run_frame(ctx, &screen.t, app);
+    const chip = try pane_text(&chat, "example.txt:40");
+    try screen.t.click(chip.center());
+    try screen.settle();
+    const source = "first row\nsecond row\n";
+    try app.files.receive_source(gpa, source, source.len, &.{});
+    try screen.settle();
 }
 
 test "file preview: Add to prompt appends the exact path mention and keeps the draft" {
@@ -813,7 +854,7 @@ test "file tree receiver: shortcut, folders, filter, and project finder open rea
     try screen.t.press_key(.enter, .{});
     try screen.settle();
     try testing.expectEqualStrings("src/nested/deep.txt", app.files.wanted_path().?);
-    try screen.t.click_tag(screen.ctx, "files_back");
+    try screen.t.click_tag(screen.ctx, "panel_tab");
     try screen.settle();
     try expect_file_label(&screen, "deep.txt", true);
 

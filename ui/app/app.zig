@@ -4227,14 +4227,15 @@ pub const App = struct {
         assert(stack.len > 0);
         const share = width / @as(f32, @floatFromInt(stack.len));
         // A label keeps at least its "…".
-        const room = @max(ctx.text_size(.small, "…").width, share - diff_view.tab_chrome(sizes));
+        const chrome = ymui.components.Tab.chrome(.of(&ctx.metrics));
+        const room = @max(ctx.text_size(.small, "…").width, share - chrome);
         var picked: ?u8 = null;
         for (stack.slice(), 0..) |item, slot| {
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
             app.dock_handles.set(item, id);
             var label_buffer: [64]u8 = undefined;
             var title_buffer: [TERMINAL_TITLE_BYTES_MAX]u8 = undefined;
-            const action = try diff_view.center_tab(&app.diff, ctx, sizes, .{
+            const tab = try ymui.components.Tab.begin(ctx, .{
                 .id = id,
                 .tag = switch (item) {
                     inline else => |each| "dock_tab_" ++ @tagName(each),
@@ -4253,10 +4254,11 @@ pub const App = struct {
                     inline else => |each| "dock_close_" ++ @tagName(each),
                 },
                 .active = slot == stack.active,
-                .first = slot == 0,
+                .join = if (slot == 0) .flush_left else .curved,
+                .drag = .both,
             });
-            switch (action) {
-                .none, .pin => {},
+            switch (tab.end(ctx)) {
+                .none => {},
                 .select => {
                     // The strip's tab names the panel: the active Files tab leaves an open
                     // file for the tree, as a title button under the strip would.
