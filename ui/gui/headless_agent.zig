@@ -1323,7 +1323,8 @@ test "headless agent: a native run's executed structure reaches its tool item" {
     var list: EventList = .empty;
     defer list.deinit(gpa);
     _ = try decode_line(&list, gpa, "{\"type\":\"tool_execution_end\",\"toolCallId\":\"n1\"," ++
-        "\"toolName\":\"codemode\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]," ++
+        "\"toolName\":\"codemode\",\"result\":{" ++
+        "\"content\":[{\"type\":\"text\",\"text\":\"done\"}]," ++
         "\"details\":{\"engine\":\"native\",\"executed\":\"x = 1\\n\",\"calls\":1}}," ++
         "\"isError\":false}");
     var translator: Translator = .{};
@@ -1332,7 +1333,8 @@ test "headless agent: a native run's executed structure reaches its tool item" {
     defer out.deinit();
     try translator.translate(gpa, &list, 0, "s_1", &out.writer);
     const expected = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\"," ++
-        "\"type\":\"item.completed\",\"item\":\"c0\",\"data\":{\"id\":\"c0\",\"kind\":\"tool_call\"," ++
+        "\"type\":\"item.completed\",\"item\":\"c0\"," ++
+        "\"data\":{\"id\":\"c0\",\"kind\":\"tool_call\"," ++
         "\"status\":\"completed\",\"data\":{\"tool\":\"codemode\",\"x-ymir/call_id\":\"n1\"," ++
         "\"output\":\"done\",\"executed\":\"x = 1\\n\"}}}}\n";
     try std.testing.expectEqualStrings(expected, out.written());
