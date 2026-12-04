@@ -217,8 +217,9 @@ pub const Meta = struct {
             meta.output = u.output;
             meta.cost = u.cost;
             if (u.cost > 0) meta.cost_kind = .reported;
-            meta.ctx_tokens = u.input + u.cache_read;
         }
+        // The usage fields are sums over every call; the ring shows the last call's context.
+        meta.ctx_tokens = data.context_tokens;
         if (data.plan_summary) |ps| {
             meta.plan_done = @intCast(@max(ps.steps_done, 0));
             meta.plan_total = @intCast(@max(ps.steps_total, 0));
@@ -1373,4 +1374,17 @@ test "worker_tabs: a worker held by the user keeps its cleanup why as its result
         .held_reason = why,
     });
     try testing.expectEqualStrings("All tests pass", done.result.get());
+}
+
+test "worker_tabs: the context ring is the last model call, not the run's token sums" {
+    // 42 calls summed: 605k input and 6.6M cache reads; the last call held 62k.
+    const sums = Meta.from_wire(.{
+        .session = "yw_sum",
+        .state = "running",
+        .usage = .{ .input = 605_656, .output = 25_938, .cache_read = 6_602_240, .cache_write = 0, .cost = 0 },
+    });
+    try testing.expectEqual(@as(i64, 0), sums.ctx_tokens);
+    try testing.expectEqual(@as(i64, 605_656), sums.input);
+    const last = Meta.from_wire(.{ .session = "yw_last", .state = "running", .context_tokens = 63_144 });
+    try testing.expectEqual(@as(i64, 63_144), last.ctx_tokens);
 }
