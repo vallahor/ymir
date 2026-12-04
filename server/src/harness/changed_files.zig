@@ -188,6 +188,10 @@ fn git_status(arena: std.mem.Allocator, io: Io, root: []const u8) error{OutOfMem
     return if (result.term.success()) result.stdout else null;
 }
 
+test {
+    _ = @import("changed_files_profile_test.zig");
+}
+
 test "harness changed files: a command that only looks, and the repository root" {
     const testing = std.testing;
     try testing.expect(looks_only("ls -la"));
