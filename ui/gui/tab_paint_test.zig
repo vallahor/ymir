@@ -238,7 +238,7 @@ fn check_frame(driver: *Driver, ctx: *Context, app: *App, main: State, worker: S
     try expect(w.contains(close.center()) and label.x + label.width <= close.x);
     try expect_ink(image, label, worker_fill);
     try expect_ink(image, close, worker_fill);
-    // A plain worker shows its role icon, the square, before the caption (lesson 205, user
+    // A plain worker shows its role icon, the diamond, before the caption (lesson 205, user
     // decision 2026-12-04); a pinned tab also shows its pin there. Stay inside the straight
     // sides and middle height, so the tab edge or its foot cannot supply ink.
     const lead = w.x + 6;
@@ -516,10 +516,37 @@ test "palette paint: Skills action and submenu center their ink at both densitie
     }
 }
 
-// The user layout of issue #8979 wins over the reference, where the arrow sits on the first
-// line: the drawn arrow ink takes the middle of the whole two-line worker row.
-// reference: src/gui/app_sidebar.odin:868-878
-test "sidebar paint: the worker arrow ink centers on the whole row at both densities" {
+/// The device rows of `area` that hold any pixel other than `ground`.
+fn ink_rows(image: Image, area: gui.paint.PixelRect, ground: Color) ![2]i32 {
+    var first: i32 = area.y + area.height;
+    var last: i32 = area.y - 1;
+    var y = area.y;
+    while (y < area.y + area.height) : (y += 1) {
+        var x = area.x;
+        while (x < area.x + area.width) : (x += 1) {
+            if (std.mem.eql(u8, &pixel_at(image, x, y), &ground)) continue;
+            first = @min(first, y);
+            last = @max(last, y);
+        }
+    }
+    try expect(first <= last);
+    return .{ first, last };
+}
+
+/// The box of the first icon `icon` inside `row`.
+fn icon_in(ctx: *Context, row: Rect, icon: ymui.command.Icon) !Rect {
+    for (ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none) continue;
+        const data = ctx.data.items[@backingInt(c.data)];
+        if (data.icon == icon and row.contains(c.box.center())) return c.box;
+    }
+    return error.MissingIcon;
+}
+
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: the role
+// icon sits on the name line; its ink centers on the title's capitals (the reference's
+// worker arrow does so: src/gui/app_sidebar.odin:599-612), not on the two-line row.
+test "sidebar paint: the role icon ink centers on the title's capitals at both densities" {
     for ([_]u8{ 1, 2 }) |density| {
         const scale: f32 = @floatFromInt(density);
         var app: App = .init(gpa);
@@ -540,33 +567,124 @@ test "sidebar paint: the worker arrow ink centers on the whole row at both densi
         defer ctx.destroy(gpa);
         _ = try driver.settle(ctx, &app);
         const row = try box(ctx, "child_0_0");
-        var arrow: ?Rect = null;
-        for (ctx.commands.items) |c| {
-            if (c.kind != .text or c.data == .none) continue;
-            const data = ctx.data.items[@backingInt(c.data)];
-            if (data.icon == .square and row.contains(c.box.center())) arrow = c.box;
-        }
-        const tile = gui.paint.pixel_rect(arrow orelse return error.MissingArrow, scale);
-        const fill = gui.paint.pixel_rect(row, scale);
+        const tile = gui.paint.pixel_rect(try icon_in(ctx, row, .square), scale);
+        const title = gui.paint.pixel_rect(try caption(ctx, row, "Unnamed worker"), scale);
         var image = try driver.inner.capture(gpa);
         defer image.deinit(gpa);
-        const ground = pixel_at(image, tile.x - 2, fill.y + 1);
-        var first: i32 = fill.y + fill.height;
-        var last: i32 = fill.y - 1;
-        var y = fill.y;
-        while (y < fill.y + fill.height) : (y += 1) {
-            var x = tile.x;
-            while (x < tile.x + tile.width) : (x += 1) {
-                if (std.mem.eql(u8, &pixel_at(image, x, y), &ground)) continue;
-                first = @min(first, y);
-                last = @max(last, y);
-            }
-        }
-        try expect(first <= last);
-        const ink_middle = @as(f32, @floatFromInt(first + last + 1)) / 2;
+        const ground = pixel_at(image, tile.x - 2, gui.paint.pixel_rect(row, scale).y + 1);
+        const icon_rows = try ink_rows(image, tile, ground);
+        // The "U" of "Unnamed": a capital with no descender, the title's first 4 px.
+        const capital: gui.paint.PixelRect = .{
+            .x = title.x,
+            .y = title.y,
+            .width = @intFromFloat(4 * scale),
+            .height = title.height,
+        };
+        const cap_rows = try ink_rows(image, capital, ground);
+        const icon_middle = @as(f32, @floatFromInt(icon_rows[0] + icon_rows[1] + 1)) / 2;
+        const cap_middle = @as(f32, @floatFromInt(cap_rows[0] + cap_rows[1] + 1)) / 2;
+        // Icons snap to whole device pixels: the nearest realizable center.
+        try std.testing.expectApproxEqAbs(cap_middle, icon_middle, 0.5);
         const row_middle = (row.y + row.height / 2) * scale;
-        try std.testing.expectApproxEqAbs(row_middle, ink_middle, 0.5);
+        try expect(@abs(row_middle - icon_middle) > 4 * scale);
     }
+}
+
+/// From (x, y), steps by (dx, dy) over the pixels of `line`, then expects icon ink: a pixel
+/// that is neither the line nor the ground. The line touches the drawing with no gap.
+fn expect_line_meets_ink(
+    image: Image,
+    start_x: i32,
+    start_y: i32,
+    dx: i32,
+    dy: i32,
+    line: Color,
+    ground: Color,
+) !void {
+    var x = start_x;
+    var y = start_y;
+    try std.testing.expectEqual(line, pixel_at(image, x, y));
+    var steps: u32 = 0;
+    while (std.mem.eql(u8, &pixel_at(image, x, y), &line)) : (steps += 1) {
+        if (steps == 200) return error.LineWithoutEnd;
+        x += dx;
+        y += dy;
+    }
+    const end = pixel_at(image, x, y);
+    if (std.mem.eql(u8, &end, &ground)) {
+        std.debug.print("tree line ends at ({d}, {d}) on the ground\n", .{ x, y });
+        return error.LineGap;
+    }
+}
+
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: icon tree
+// lines go to the icon's drawing and leave from it ("devem ir ate o desenho do icon e sair
+// dele tambem"); the reference draws no lines.
+test "sidebar paint: tree lines touch the icon ink at both densities" {
+    for ([_]u8{ 1, 2 }) |density| {
+        const scale: f32 = @floatFromInt(density);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.workers_cleanup_s = -1;
+        try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+        try app.set_current("root");
+        try expect(!app.load_workers(&.{
+            .{ .session = "lead", .state = "running", .parent_id = "sup:root" },
+            .{ .session = "sub", .state = "failed", .parent_id = "lead", .depth = 1 },
+            .{ .session = "sub_two", .state = "done", .parent_id = "lead", .depth = 1 },
+        }));
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        var image = try driver.inner.capture(gpa);
+        defer image.deinit(gpa);
+        const line = rgba_color(ctx.options.theme.rgba(.faint));
+        const session = gui.paint.pixel_rect(try box(ctx, "session_0"), scale);
+        const lead_box = try box(ctx, "child_0_0");
+        const lead = gui.paint.pixel_rect(lead_box, scale);
+        const session_box = try box(ctx, "session_0");
+        const pyramid = gui.paint.pixel_rect(try icon_in(ctx, session_box, .pyramid), scale);
+        const square = gui.paint.pixel_rect(try icon_in(ctx, lead_box, .square), scale);
+        const ground = pixel_at(image, lead.x + 1, lead.y + 1);
+        // The pyramid's line, from the session row's bottom up into the pyramid.
+        const trunk = column_of(image, pyramid, session.y + session.height - 1, line) orelse
+            return error.MissingTrunk;
+        const session_ground = pixel_at(image, session.x + 1, session.y + session.height - 1);
+        const session_bottom = session.y + session.height - 1;
+        try expect_line_meets_ink(image, trunk, session_bottom, 0, -1, line, session_ground);
+        // The trunk goes on into the lead's row, then the elbow runs right into the square.
+        try std.testing.expectEqual(line, pixel_at(image, trunk, lead.y));
+        var elbow_rows: u32 = 0;
+        var y = lead.y;
+        while (y < lead.y + lead.height) : (y += 1) {
+            if (!std.mem.eql(u8, &pixel_at(image, square.x - 1, y), &line)) continue;
+            elbow_rows += 1;
+            try expect_line_meets_ink(image, square.x - 1, y, 1, 0, line, ground);
+        }
+        try std.testing.expectEqual(density, elbow_rows);
+        // The lead's line to its children leaves the square's bottom.
+        const down = column_of(image, square, lead.y + lead.height - 1, line) orelse
+            return error.MissingChildLine;
+        try expect_line_meets_ink(image, down, lead.y + lead.height - 1, 0, -1, line, ground);
+    }
+}
+
+/// The first device column of `area`'s width with the `line` color at row `y`.
+fn column_of(image: Image, area: gui.paint.PixelRect, y: i32, line: Color) ?i32 {
+    var x = area.x;
+    while (x < area.x + area.width) : (x += 1) {
+        if (std.mem.eql(u8, &pixel_at(image, x, y), &line)) return x;
+    }
+    return null;
 }
 
 fn pixel_at(image: Image, x: i32, y: i32) Color {
