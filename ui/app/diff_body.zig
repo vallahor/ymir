@@ -10,6 +10,8 @@ const Marks = @import("diff_find.zig").Marks;
 const Error = ymui.context.Error;
 const Color = ymui.command.ColorToken;
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const VISIBLE_MAX = 256;
 const COMMENT_BYTES_MAX = 4096;
 const ADD_LABEL = "Add to prompt";
@@ -277,8 +279,9 @@ pub const Body = struct {
         defer ctx.close();
         // Add to prompt and Prompt open the comment box; the opener's button is its primary
         // (reference: src/gui/app_diff_sel.odin:216-218).
-        _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs });
-        defer ymui.row_end(ctx);
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .gap(.xs));
+        defer row.end(ctx);
         const add = try ymui.Button.wide(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" });
         const now = try ymui.Button.wide(ctx, @src(), NOW_LABEL, .{ .tag = "diff_selection_now" });
         if (add or now) {
@@ -298,28 +301,15 @@ pub const Body = struct {
         if (row != @max(selection.anchor.row, selection.end.row)) return 0;
         const height = COMMENT_BOX_HEIGHT * ctx.metrics.line / 20;
         // The card: 8 px from the sides and 6 px from the top and the bottom, 8 px inside.
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_comment_box",
-            .width = .{ .percent = 1 },
-            .height = .{ .fixed = height },
-            .padding_x = .md,
-            .padding_y = .toolbar_pad,
-        });
-        defer ymui.column_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_comment_card",
-            .width = .grow,
-            .height = .grow,
-            .padding = .md,
-            .gap = .toolbar_pad,
-            .fill = .surface,
-            .border = .thin,
-            .border_color = .border_focus,
-            .overlay_border = true,
-            .radius = .card,
-            .popup_shadow = true,
-        });
-        defer ymui.column_end(ctx);
+        const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_comment_box").flex_col().w(.{ .percent = 1 }).h(.{ .fixed = height })
+            .px(.md).py(.toolbar_pad));
+        defer box.end(ctx);
+        const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_comment_card").flex_col().size_full().p(.md).gap(.toolbar_pad)
+            .bg(.surface).border_1().border_color(.border_focus).overlay_border()
+            .rounded(.card).popup_shadow());
+        defer card.end(ctx);
         try body.draw_comment(ctx);
         return height;
     }
@@ -342,24 +332,12 @@ pub const Body = struct {
             .show(ctx, @src());
         body.comment_focus = false;
         body.comment_len = buffer.len;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "diff_comment_foot",
-            .width = .grow,
-            .gap = .toolbar_pad,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .grow,
-            .clip_x = true,
-            .padding_left = .xs,
-        });
-        _ = try ymui.label(ctx, @src(), KEYS_HINT, .{
-            .role = .small,
-            .color = .faint_text,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        const foot = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_comment_foot").flex_row().w(.grow).gap(.toolbar_pad).items_center()
+            .child(div().w(.grow).overflow_x_hidden().pl(.xs)
+            .child(elements.text(KEYS_HINT).text_role(.small).text_color(.faint_text)
+            .whitespace_nowrap())));
+        defer foot.end(ctx);
         if (try ymui.Button.draw(ctx, @src(), CANCEL_LABEL, .{
             .tag = "diff_comment_cancel",
             .variant = .subtle,
@@ -533,13 +511,12 @@ pub const Body = struct {
         // clips only scrolled text (src/gui/app_diff.odin:1093).
         // The fill is a light tint and the bar the solid ink: the syntax colors stay readable
         // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
-        try tinted_box(ctx, @src(), row_tint, .{
-            .key = .{ .number = i },
-            .tag = tag,
-            .width = .{ .percent = 1 },
-            .height = height,
-            .fill = row_fill,
-        });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var line_box = div().key(i).tag(tag).flex_row().w(.{ .percent = 1 }).h(height)
+            .bg(row_fill);
+        if (row_tint) |tint| line_box = line_box.fill_override(tint);
+        var line_row = try tree.begin(ctx, line_box);
         const bar: Color = if (marked) .accent else switch (row.kind) {
             .added, .removed => ink,
             else => .none,
@@ -549,13 +526,10 @@ pub const Body = struct {
         const pixel_bar = @min(g.bar, 2 * ctx.metrics.line / 20);
         const solid = if (ctx.metrics.unit == .pixel) pixel_bar else g.bar;
         const theme_ink = if (marked) null else diff_ink(theme, row.kind);
-        try stripe(ctx, @src(), solid, g.pitch, bar, theme_ink);
-        try stripe(ctx, @src(), g.bar - solid, g.pitch, .none, null);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .{ .fixed = gutter - g.bar - g.number_pad },
-            .align_x = .end,
-            .height = height,
-        });
+        try line_row.lower(ctx, stripe(solid, g.pitch, bar, theme_ink));
+        try line_row.lower(ctx, stripe(g.bar - solid, g.pitch, .none, null));
+        const number = try line_row.begin(ctx, div().at(@src()).flex_row()
+            .w(.{ .fixed = gutter - g.bar - g.number_pad }).justify_end().h(height));
         if (row.number > 0) {
             var buf: [10]u8 = undefined;
             const n = std.mem.print(&buf, "{d}", .{row.number}) catch unreachable;
@@ -570,11 +544,11 @@ pub const Body = struct {
                 .wrap = .none,
             });
         }
-        ymui.row_end(ctx);
-        try stripe(ctx, @src(), g.number_pad, g.pitch, .none, null);
+        number.end(ctx);
+        try line_row.lower(ctx, stripe(g.number_pad, g.pitch, .none, null));
         // The border covers the row fill. Adjacent strips meet at the snapped row edge.
-        try stripe(ctx, @src(), g.separator, g.pitch, .border, null);
-        try stripe(ctx, @src(), g.text_pad, g.pitch, .none, null);
+        try line_row.lower(ctx, stripe(g.separator, g.pitch, .border, null));
+        try line_row.lower(ctx, stripe(g.text_pad, g.pitch, .none, null));
         const line = store.text(i);
         const spans = store.spans(i);
         if (selected) |range| {
@@ -589,7 +563,7 @@ pub const Body = struct {
                 unreachable;
             _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .faint });
         } else try marked_code(ctx, line, spans, marks);
-        ymui.row_end(ctx);
+        line_row.end(ctx);
         if (body.count < VISIBLE_MAX and row.kind != .gap and row.kind != .note) {
             body.hits[body.count] = .{
                 .row = i,
@@ -616,68 +590,31 @@ fn diff_ink(theme: *const ymui.command.Theme, kind: patch.RowKind) ?Rgba {
 fn draw_gap_count(ctx: *Context, g: Geometry, gutter: f32, index: u32, gap: u32) Error!void {
     var tag_buffer: [24]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "diff_line_{d}", .{index}) catch unreachable;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .tag = tag,
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = g.pitch },
-        .fill = .code,
-        .align_y = .center,
-    });
-    try stripe(ctx, @src(), gutter + g.separator + g.text_pad, g.pitch, .none, null);
     var buffer: [32]u8 = undefined;
     const label = std.mem.print(&buffer, "{d} unmodified lines", .{gap}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .small,
-        .color = .faint_text,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    const lead = gutter + g.separator + g.text_pad;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().key(index).tag(tag).flex_row().w(.{ .percent = 1 })
+        .h(.{ .fixed = g.pitch }).bg(.code).items_center()
+        .child(if (lead == 0) .none else div().w(.{ .fixed = lead }).h(.{ .fixed = g.pitch }))
+        .child(elements.text(label).text_role(.small).text_color(.faint_text)
+        .whitespace_nowrap()));
 }
 
 fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
     var tag_buffer: [24]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "diff_line_{d}", .{index}) catch unreachable;
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .tag = tag,
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = pitch },
-        .fill = .code,
-    });
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .grow,
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), "⋯", .{
-        .role = .small,
-        .color = .faint_text,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
-    try ymui.components.Rule.put_h(ctx, @src(), @floatFromInt(ctx.metrics.border(.thin)));
-    ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const dots = elements.text("⋯").text_role(.small).text_color(.faint_text).whitespace_nowrap();
+    try tree.lower(ctx, div().key(index).tag(tag).flex_col().w(.{ .percent = 1 })
+        .h(.{ .fixed = pitch }).bg(.code)
+        .child(div().flex_row().size_full().justify_center().items_center().child(dots))
+        .child(ymui.components.Rule.h(@floatFromInt(ctx.metrics.border(.thin)))));
 }
 
 const Rgba = ymui.command.Rgba;
-
-fn tinted_box(
-    ctx: *Context,
-    src: std.lang.SourceLocation,
-    tint: ?Rgba,
-    options: ymui.element.BoxOptions,
-) Error!void {
-    const id = try ctx.make_id(src, options.key);
-    try ymui.element.styled_open(ctx, id, .{
-        .states = .{},
-        .look = .{ .fill = options.fill },
-        .fill_override = tint,
-        .radius = .none,
-        .border = .none,
-    }, options);
-}
 
 fn code(
     ctx: *Context,
@@ -687,9 +624,9 @@ fn code(
     fill: Color,
 ) Error!void {
     if (bytes.len == 0) return;
-    _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .fill = fill });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().key(at).flex_row().bg(fill));
     try timeline_view.draw_code(.{}, ctx, bytes, 0, at, spans, .text);
-    ymui.row_end(ctx);
+    row.end(ctx);
 }
 
 /// The row's code with the find hits tinted; in pixel mode uses the find highlight hue with
@@ -721,24 +658,11 @@ fn marked_code(
                 .{ .r = base.r, .g = base.g, .b = base.b, .a = 220 }
             else
                 null;
-            const id = try ctx.make_id(@src(), .{ .number = start });
-            try ymui.element.styled_open(ctx, id, .{
-                .states = .{},
-                .look = .{ .fill = if (current) .text_selection else .selection },
-                .fill_override = fill,
-                .radius = .inner,
-                .border = if (current) .thin else .none,
-            }, .{
-                .key = .{ .number = start },
-                .direction = .row,
-                .fill = if (current) .text_selection else .selection,
-                .border = if (current) .thin else .none,
-                .border_color = .warning,
-                .border_override = border,
-                .radius = .inner,
-            });
+            const mark = try elements.open(ctx).begin_and_close(ctx, div().key(start).flex_row()
+                .bg(if (current) .text_selection else .selection).fill_override(fill)
+                .border(if (current) .thin else .none).border_rgba(border).rounded(.inner));
             try timeline_view.draw_code(.{}, ctx, line[start..end], 0, start, spans, .text);
-            ymui.row_end(ctx);
+            mark.end(ctx);
         } else {
             const tint: ymui.command.ColorToken = if (current) .text_selection else .selection;
             try code(ctx, line[start..end], start, spans, tint);
@@ -758,23 +682,12 @@ fn new_selection(file: u32, point: sel.Position, x: f32, clicks: u8) sel.Selecti
     };
 }
 
-fn stripe(
-    ctx: *Context,
-    src: std.lang.SourceLocation,
-    w: f32,
-    h: f32,
-    fill: Color,
-    tint: ?Rgba,
-) Error!void {
-    if (w == 0) return;
-    try tinted_box(ctx, src, tint, .{
-        .width = .{ .fixed = w },
-        .height = .{ .fixed = h },
-        .fill = fill,
-    });
-    ymui.box_end(ctx);
+/// A strip of the row `w` wide: a gutter part, the separator or a pad.
+fn stripe(w: f32, h: f32, fill: Color, tint: ?Rgba) elements.Element {
+    if (w == 0) return .none;
+    const strip = div().w(.{ .fixed = w }).h(.{ .fixed = h }).bg(fill);
+    return if (tint) |ink| strip.fill_override(ink) else strip;
 }
-
 // no reference test: user decision (lesson 164) docs/lessons/decisions/
 // targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:77)
 test "diff body: Targino selection uses Visual bg #2d1524; other themes keep theirs" {
