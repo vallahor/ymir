@@ -470,9 +470,10 @@ const ChoiceScreen = struct {
         defer column.end(ctx);
         var tree = elements.open(ctx);
         defer tree.close();
-        try tree.lower(ctx, ChoiceRow.new(.{ .height = 24, .hot = screen.hot, .keyed = screen.keyed })
-            .at(@src()).tag("choice").child(elements.text("Main"))
-            .child(elements.text("a long note that does not fit in the row").text_color(.muted)));
+        const look: ChoiceRow.Look = .{ .height = 24, .hot = screen.hot, .keyed = screen.keyed };
+        const note = elements.text("a long note that does not fit in the row").text_color(.muted);
+        try tree.lower(ctx, ChoiceRow.new(look).at(@src()).tag("choice")
+            .child(elements.text("Main")).child(note));
     }
 };
 
