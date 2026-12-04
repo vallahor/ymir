@@ -361,7 +361,11 @@ fn report(app: *App, client: *const Client, action: []const u8, err: Error) Link
 
 /// Subscribes to `id` with a full snapshot and shows it; the session open before is left.
 pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
-    return open_session(app, client, arena, id, .existing);
+    return open_session(app, client, arena, id, .existing, .connected);
+}
+
+pub fn open_sidebar(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+    return open_session(app, client, arena, id, .existing, .background);
 }
 
 fn open_session(
@@ -370,6 +374,7 @@ fn open_session(
     arena: Allocator,
     id: []const u8,
     kind: app_file.SessionKind,
+    details: enum { connected, background },
 ) Error!void {
     var before_bytes: [app_file.SESSION_ID_BYTES_MAX]u8 = undefined;
     var before_len: usize = 0;
@@ -396,17 +401,22 @@ fn open_session(
     app.status.usage.enabled = client.serves(ymir_client.provider_usage.METHOD);
     app.set_status(id, snapshot.session.status);
     try install_queue_snapshot(app, arena, snapshot);
-    if (client.serves(.@"queue/list")) {
+    app.open_details = null;
+    app.open_palette_due = false;
+    client.cancel_catalog();
+    if (details == .connected and client.serves(.@"queue/list")) {
         // The full snapshot already has a queue. A refusal must not interrupt session open.
         if (client.call(arena, .@"queue/list", .{ .session = id })) |list| {
             try app.pending.load(app.gpa, list.queue);
         } else |err| try report(app, client, "queue/list", err);
     }
     if (app.local_queue()) |q| q.due = !app.turn_running() and !app.command_running();
-    try read_session(app, client, arena, id);
-    _ = try load_model_catalog(app, client, arena, id);
-    app.diff_pending = true;
-    app.offer_grammars();
+    if (details == .connected) {
+        try read_session(app, client, arena, id);
+        _ = try load_model_catalog(app, client, arena, id);
+        app.diff_pending = true;
+        app.offer_grammars();
+    }
     const before = before_bytes[0..before_len];
     if (before.len > 0 and !std.mem.eql(u8, before, id)) {
         try keep_left(app, client, arena, before);
@@ -414,12 +424,16 @@ fn open_session(
     try leave_worker(app, client, arena, null);
     // The roster is optional. A refused list does not prevent the root session from opening.
     var workers = snapshot.workers;
-    if (workers.len == 0 and client.serves(.@"workers/list")) {
+    if (details == .connected and workers.len == 0 and client.serves(.@"workers/list")) {
         const list = client.call(arena, .@"workers/list", .{ .session = id }) catch |err|
             return report(app, client, "workers/list", err);
         workers = list.workers;
     }
     if (app.load_workers(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
+    if (details == .background) {
+        app.open_details = .of(id);
+        if (client.serves(.@"model/list")) try client.begin_catalog(id);
+    }
 }
 
 /// The left session goes on in the background (src/gui/app_sessions.odin:251 show_open): its
@@ -578,7 +592,7 @@ fn more_sessions(app: *App, client: *Client, arena: Allocator, project: Project)
 
 /// True when a view queued a host call outside `app.intent` that `perform` will satisfy.
 pub fn has_pending_work(app: *const App) bool {
-    return app.plan.read_pending or
+    return app.open_details != null or app.plan.read_pending or
         app.grammars.census_wanted or
         app.palette.providers.wanted != null or
         app.settings_window.plugins.wanted != null or
@@ -589,8 +603,51 @@ pub fn has_pending_work(app: *const App) bool {
 /// Does what the last frame asked. A failure is a notice; only a lost link is an error.
 pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) LinkError!void {
     const intent = app.take_intent();
+    if (app.open_details != null and intent != .open) {
+        if (finish_open(app, client, arena, intent)) |deferred| {
+            if (deferred) return;
+        } else |err| try report(app, client, "session details", err);
+    }
     perform_intent(app, client, arena, project, intent) catch |err|
         return report(app, client, @tagName(intent), err);
+}
+
+/// After a frame, finish the current open. Never install the catalog of a session we left.
+/// A palette load can arrive while the runner starts: remember it rather than waiting here.
+fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.Intent) Error!bool {
+    const owner = app.open_details.?;
+    const id = owner.text();
+    if (!std.mem.eql(u8, id, app.current() orelse "")) {
+        app.open_details = null;
+        client.cancel_catalog();
+        return false;
+    }
+    if (client.catalog_wait_ms()) |delay| {
+        if (delay != 0) {
+            if (intent == .palette_load) app.open_palette_due = true;
+            return intent == .palette_load or intent == .none;
+        }
+    }
+    app.open_details = null;
+    if (client.catalog_id != null) {
+        const models = client.take_catalog(arena) catch |err| switch (err) {
+            error.Remote => wire.ModelListResult{},
+            else => |other| return other,
+        };
+        app.status.set_model_catalog(models.models);
+        app.status.model_catalog_due = false;
+    }
+    try read_session(app, client, arena, id);
+    if (app.workers.count == 0 and client.serves(.@"workers/list")) {
+        const list = try client.call(arena, .@"workers/list", .{ .session = id });
+        if (app.load_workers(list.workers))
+            app.composer.set_notice(.info, "Worker list is partial", .{});
+    }
+    app.offer_grammars();
+    app.diff_pending = true;
+    if (app.open_palette_due and intent != .palette_load) try load_palette(app, client, arena);
+    app.open_palette_due = false;
+    return false;
 }
 
 fn perform_intent(
@@ -608,12 +665,17 @@ fn perform_intent(
             if (index >= app.session_count()) return;
             const id = try arena.dupe(u8, app.session_id(index));
             const group = app.sessions.items[index].project;
-            try open(app, client, arena, id);
+            if (pending == null) {
+                try open_sidebar(app, client, arena, id);
+            } else {
+                try open(app, client, arena, id);
+            }
             // A session of another group makes that group's folder the app's folder.
             try sidebar.use_project_folder(app, group);
             if (pending) |run| {
                 if (app.workers.find(run.get())) |worker| app.open_worker(@backingInt(worker));
             }
+            return; // Draw the snapshot before any auxiliary session RPC.
         },
         .worker_read => {
             const tab = app.active_worker_tab() orelse return;
@@ -1008,7 +1070,7 @@ fn create(
     const created = try client.call(arena, .@"session/create", params);
     try app.add_session(created.session.id);
     try load_sessions(app, client, arena, project);
-    try open_session(app, client, arena, created.session.id, .created);
+    try open_session(app, client, arena, created.session.id, .created, .connected);
 }
 
 /// Start chat on the start view (lesson 128): the session and its runner start here, with the
@@ -3009,6 +3071,8 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
             changed = true;
         }
         const message = polled orelse {
+            if (app.open_details != null)
+                return changed or client.catalog_id == null or client.catalog_wait_ms() == 0;
             if (!app.status.model_catalog_due or app.turn_running()) return changed;
             const id = try arena.dupe(u8, app.current() orelse return changed);
             app.status.model_catalog_due = false;
@@ -3092,6 +3156,8 @@ pub fn mark_disconnected(app: *App, client: *Client) void {
 
 /// Preserve the app projection while the transport is offline or stopping.
 pub fn freeze_deliveries(app: *App) void {
+    app.open_details = null;
+    app.open_palette_due = false;
     app.diff.request = null;
     app.status.usage.connected(false);
     app.card.answered = false;
