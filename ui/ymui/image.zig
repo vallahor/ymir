@@ -7,6 +7,25 @@ const metrics = @import("metrics.zig");
 const Key = @import("id.zig").Key;
 
 pub const ImageId = command.ImageId;
+pub const Failure = enum {
+    format,
+    decode,
+    encoded_limit,
+    dimension_limit,
+    decoded_limit,
+    work_limit,
+    pub fn label(failure: Failure) []const u8 {
+        return switch (failure) {
+            .format => "Unsupported image format",
+            .decode => "Invalid image data",
+            .encoded_limit => "Image file too large",
+            .dimension_limit => "Image dimensions too large",
+            .decoded_limit => "Too many image pixels",
+            .work_limit => "Image needs too much memory",
+        };
+    }
+};
+
 pub const Fit = enum { contain, cover, fill, none };
 
 pub const ImageOptions = struct {
