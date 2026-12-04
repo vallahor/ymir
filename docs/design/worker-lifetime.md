@@ -18,26 +18,39 @@ cleanup (`waiting`).
 
 ## When a run goes
 
-A run goes when all of these hold (`server/src/workers/lifetime.zig:ELIGIBLE`):
+A run goes when all of these hold (`server/src/workers/lifetime.zig`, `select_sql` and
+`held_by_none`):
 
 1. It ended (`done`, `failed`, `cancelled`, `died`) and waits for no automatic retry.
 2. Its end notice went out (`told`), and the notice reached the parent: the mail row is delivered (the
    parent took it into its transcript), or it went as read history (a consultant's or reviewer's
    answer), at least `GRACE_MS` ago. A notice that waits or failed keeps the run.
-3. Its cleanup does not wait: cleanup is `done` or `deleted`, or it is empty and the run has no worktree
-   path (`waiting`, `asked` and `approved` keep the run).
-4. No run under it is live, waits for a retry, or has an end notice not sent yet.
+3. Its cleanup does not wait and no worktree of it stays: cleanup is `deleted`, or it is `done` or empty
+   and the run has no worktree path. `waiting`, `asked` and `approved` keep the run. `done` with a
+   worktree path is a worktree that a person keeps (`keep`): the run stays, see "Unresolved work".
+4. No run has it as parent: no run row, and no run that the actor holds with no row yet. A child goes
+   only by these rules, so a tree goes from its leaves: one level for each purge, and a run that stays
+   never loses an ancestor. The rule needs no walk of the tree.
+5. No end notice of another run waits unread at it (a typed `child_end` notice, or a notice from the
+   host from before the typed mail).
+6. No open operation of a live net (`running`, `paused`, `failed`) names it: the run that a `worker`
+   operation starts, and each run id in the arguments of an open operation (a `wait` lists its runs
+   there). The purge reads them from the net log, at most `NET_OPS_MAX`; with more, no run goes.
 
-The host checks every `CHECK_MS`. The check finds the runs from the delivered notice rows (`mail.run`), so
-it reads the mail table once and not once per run.
+Not wired yet: nothing calls `purge` or `trim_folder`. The host check every `CHECK_MS`, the maintenance
+below and the setting `worker_run_folder` come with a later change. The check finds the runs from the
+delivered notice rows (`mail.run`), so it reads the mail table once and not once per run. One purge
+collects the runs that may go before its first delete: a real purge takes the runs that its dry run
+counted.
 
 What goes, in one transaction per batch (`?1`: the JSON array of the batch's run ids, `IDS` =
-`(SELECT value FROM json_each(?1))`):
+`(SELECT value FROM json_each(?1))`). `search_fts` goes first, while its `search_doc` rows still name its
+row ids, and only when the table exists; the run row goes last:
 
 ```sql
+DELETE FROM search_fts WHERE rowid IN (SELECT id FROM search_doc WHERE source = 3 AND unit IN IDS)
 DELETE FROM event WHERE run IN IDS
 DELETE FROM request WHERE sender IN IDS
-DELETE FROM search_fts WHERE rowid IN (SELECT id FROM search_doc WHERE source = 3 AND unit IN IDS)
 DELETE FROM search_doc WHERE source = 3 AND unit IN IDS
 DELETE FROM search_unit WHERE source = 3 AND unit IN IDS
 DELETE FROM mail WHERE recipient IN IDS OR (read = 1 AND (sender IN IDS OR run IN IDS))
@@ -49,32 +62,41 @@ DELETE FROM run WHERE id IN IDS
 ```
 
 Source 3 is the `reports` search source. Mail the run sent that is still unread stays for its
-recipient. A request that names the run but comes from another sender stays: the host answers it.
+recipient. The mail at the run goes with it: rule 5 holds the run while an end notice is unread there.
+A request that names the run but comes from another sender stays: the host answers it.
 After the commit the actor forgets its entry. Its run folder `.ymir/local/runs/<run>/` keeps only
-`report.md`: the end notice text, else the final answer. The setting `worker_run_folder` = `all` keeps
-the whole folder.
+`report.md`: the end notice text, else the final answer. `all` keeps the whole folder.
+
+`trim_folder` takes the project root and the run id, and it acts in `<root>/.ymir/local/runs/<run>`
+only. It refuses an id that is not a run id (`yw_` and letters, digits, `_`, `-`), a run folder that is
+a link, and a `report.md` that is not a plain file; a refusal comes before the first delete. A link
+among the other entries is removed and its target is not touched. The report goes into a new file.
 
 ## Unresolved work
 
 A run with an unmerged branch or a worktree with files keeps what the cleanup and a resume need: the run
 row, its mail and its run folder (`session.db`). Its events, requests and search unit go once its notice
-was delivered: the first five statements above. When the cleanup ends (`done`, `deleted`), rule 3 holds
-and the rest goes.
+was delivered: the statements above on `search_fts`, `event`, `request`, `search_doc` and
+`search_unit`. When the cleanup ends and the worktree is gone (`deleted`, or `done` with no worktree
+path), rule 3 holds and the rest goes. A worktree that a person keeps (`keep`: `done`, the path stays)
+keeps the run row until a later cleanup removes the worktree.
 
 ## A parent that ends first
 
-The end notice of a child goes to the nearest live ancestor (`Actor.report_to`): past a parent that
-ended in any state with no retry pending, else the session at the top. So no notice waits at an ended
-parent. Rule 4 keeps a parent while a child under it can still end and report.
+The end notice of a child goes to its nearest ancestor that did not fail or die (`Actor.report_to`),
+else to the session at the top. A parent that ended `done` or `cancelled` still gets the notice. Rule 4
+keeps a parent while a run under it stays, and rule 5 keeps it while such a notice is unread: the
+result in the notice is not deleted with the parent.
 
 ## Maintenance for old rows
 
-`x-ymir/workers/purge` (wire) and `worker{action="purge"}` (codemode, main session only) take
-`dry` (default true). A dry run counts the rows and bytes per table of the eligible runs and changes
-nothing. A real run deletes in batches of `BATCH_MAX` runs, one transaction per batch. The maintenance
-also takes old rows: a row written before the `told` mark existed counts as told, and a run whose
-notice mail has no `run` column counts as settled when no notice of it waits or failed and it ended
-`GRACE_MS` ago. The automatic check never takes these rows: they go only through the maintenance, after
-its dry run.
+Planned, not wired yet: `x-ymir/workers/purge` (wire) and `worker{action="purge"}` (codemode, main
+session only) take `dry` (default true). A dry run counts the rows and bytes per table of the eligible
+runs and changes nothing. A real run deletes in batches of `BATCH_MAX` runs, one transaction per batch.
+The maintenance (`Scope.legacy`) also takes old rows: a row written before the `told` mark existed
+counts as told, and it counts as settled when no notice of it waits or failed and it ended `GRACE_MS`
+ago. An unread notice from before the typed mail that names the run in its text keeps the run. A row
+with the `told` mark needs its delivered notice row, as in the automatic check. The automatic check
+never takes the old rows: they go only through the maintenance, after its dry run.
 
 Nets keep their own rules (`docs/nets.md`).
