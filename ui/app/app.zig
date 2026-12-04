@@ -3968,8 +3968,11 @@ pub const App = struct {
                 .width = rect.width,
                 .height = sizes.gap + @as(f32, @floatFromInt(space)),
             } }, .tab, .both);
-            _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.gap } });
-            ymui.box_end(ctx);
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, div().at(@src()).h(.{ .fixed = sizes.gap }));
+            }
             try frame_layout.sidebar_body_begin(ctx, @src());
         }
         try sidebar.draw(app, ctx, .{
