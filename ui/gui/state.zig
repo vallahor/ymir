@@ -86,6 +86,16 @@ pub const ViewState = struct {
     diff_query: []const u8 = "",
     diff_finding: bool = false,
     folds: Folds = .{},
+    cards: []const struct { key: i64, opened: bool } = &.{},
+    notices: []const struct { row: u32, parts: u32 } = &.{},
+    user_steps: []const struct { row: u32, steps: u8 } = &.{},
+    users_open: []const u32 = &.{},
+    blocks_wrap: []const struct { row: u32, start: u32, wrap: bool } = &.{},
+    blocks_x: []const struct { row: u32, start: u32, offset: f32 } = &.{},
+    outputs_back: []const struct { row: u32, back: u32 } = &.{},
+    cursor: ?u32 = null,
+    pointed: bool = false,
+    shift: u32 = 0,
 };
 pub const Folds = struct {
     open: []const u16 = &.{},
