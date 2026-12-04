@@ -275,6 +275,15 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the tests");
     // TV2 can pass this same binary to its shard driver without another test compile.
     b.addNamedLazyPath("server_tests", server_tests.getEmittedBin());
+    const shards = b.addRunArtifact(tool_exe(b, "test_shards"));
+    shards.setCwd(b.path("."));
+    shards.has_side_effects = true;
+    shards.addFileArg(b.named_lazy_paths.get("server_tests").?);
+    const count = b.option(u8, "shards", "Server test concurrency (1 or 2)") orelse 1;
+    shards.addArg(b.fmt("{d}", .{count}));
+    const seed = b.option(u32, "shard_seed", "Server test seed (default 0)") orelse 0;
+    shards.addArg(b.fmt("--seed=0x{x}", .{seed}));
+    b.step("test_shards", "Run one server binary in isolated shards").dependOn(&shards.step);
     test_step.dependOn(&b.addRunArtifact(server_tests).step);
     const safe_root_tests = b.addTest(.{ .root_module = safe_root, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(safe_root_tests).step);
@@ -1698,6 +1707,7 @@ fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
 const TOOL_ROOTS = [_][]const u8{
     "plugin_check",
     "test_times",
+    "test_shards",
     "test_impact",
     "gui_pacing_probe",
     "gui_scroll_probe",
@@ -1713,6 +1723,7 @@ const TOOL_ROOTS = [_][]const u8{
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
 const SAFE_ROOT_TOOLS = [_][]const u8{
+    "test_shards",
     "p0_driver",
     "gui_idle",
     "hostlink_probe",
