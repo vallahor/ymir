@@ -5,6 +5,10 @@
 //! an install with its steps, the `never` of the offer). A client's loop calls `perform` after
 //! each frame and `apply` for each message it reads.
 
+test {
+    _ = @import("diff_pending_test.zig");
+}
+
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
