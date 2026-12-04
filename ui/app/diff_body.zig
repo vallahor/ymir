@@ -529,11 +529,8 @@ pub const Body = struct {
         const theme_ink = if (marked) null else diff_ink(theme, row.kind);
         try stripe(ctx, @src(), solid, g.pitch, bar, theme_ink);
         try stripe(ctx, @src(), g.bar - solid, g.pitch, .none, null);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .{ .fixed = gutter - g.bar - g.number_pad },
-            .align_x = .end,
-            .height = height,
-        });
+        const number = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+            .w(.{ .fixed = gutter - g.bar - g.number_pad }).justify_end().h(height));
         if (row.number > 0) {
             var buf: [10]u8 = undefined;
             const n = std.mem.print(&buf, "{d}", .{row.number}) catch unreachable;
@@ -548,7 +545,7 @@ pub const Body = struct {
                 .wrap = .none,
             });
         }
-        ymui.row_end(ctx);
+        number.end(ctx);
         try stripe(ctx, @src(), g.number_pad, g.pitch, .none, null);
         // The border covers the row fill. Adjacent strips meet at the snapped row edge.
         try stripe(ctx, @src(), g.separator, g.pitch, .border, null);
