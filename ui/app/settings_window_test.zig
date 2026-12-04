@@ -76,7 +76,7 @@ const Screen = struct {
         var joined: std.ArrayList(u8) = .empty;
         defer joined.deinit(gpa);
         for (s.ctx.commands.items) |command| {
-            if (command.kind != .text) continue;
+            if (command.z != ymui.layer.Layer.modal.z() or command.kind != .text) continue;
             const span = command.kind.text.text;
             try joined.appendSlice(gpa, s.ctx.text.items[span.start..][0..span.len]);
             try joined.append(gpa, ' ');
@@ -97,6 +97,7 @@ const Screen = struct {
 
     fn text_rect(s: *const Screen, text: []const u8, bounds: ymui.metrics.Rect) !ymui.metrics.Rect {
         for (s.ctx.commands.items) |command| {
+            if (command.z != ymui.layer.Layer.modal.z()) continue;
             if (command.kind != .text or !bounds.contains(command.box.center())) continue;
             const span = command.kind.text.text;
             const bytes = s.ctx.text.items[span.start..][0..span.len];
@@ -455,7 +456,7 @@ test "settings window: About shows the build, the state folder and the licenses"
             var joined: std.ArrayList(u8) = .empty;
             defer joined.deinit(gpa);
             for (s.ctx.commands.items) |cmd| {
-                if (cmd.kind != .text) continue;
+                if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
                 const box = cmd.box;
                 if (box.width <= 0 or box.height <= 0) continue;
                 if (box.x < bounds.x or box.y < bounds.y) continue;
@@ -546,7 +547,7 @@ test "settings window: About lists the host's built-in grammars with their licen
         // The build, state and licence rows come before the grammars: more wheel steps.
         for (0..4 * NAV_WHEELS_MAX) |_| {
             for (s.ctx.commands.items) |cmd| {
-                if (cmd.kind != .text) continue;
+                if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
                 const span = cmd.kind.text.text;
                 const bytes = s.ctx.text.items[span.start..][0..span.len];
                 for (expected, &seen) |text, *visible| {
@@ -621,7 +622,7 @@ test "settings window: About shows installed grammars and query licences from th
     var seen: [expected.len]bool = @splat(false);
     for (0..4 * NAV_WHEELS_MAX) |_| {
         for (s.ctx.commands.items) |cmd| {
-            if (cmd.kind != .text) continue;
+            if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
             const span = cmd.kind.text.text;
             const bytes = s.ctx.text.items[span.start..][0..span.len];
             for (expected, &seen) |label, *found| {
@@ -665,7 +666,7 @@ test "settings about: the About page draws the build version under the ymir titl
         const row = try s.rect("about_version");
         var title: ?ymui.metrics.Rect = null;
         for (s.ctx.commands.items) |cmd| {
-            if (cmd.kind != .text) continue;
+            if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
             const span = cmd.kind.text.text;
             const bytes = s.ctx.text.items[span.start..][0..span.len];
             if (std.mem.eql(u8, bytes, "ymir")) title = cmd.box;
@@ -678,7 +679,7 @@ test "settings about: the About page draws the build version under the ymir titl
         var first: ?ymui.metrics.Rect = null;
         var last: ymui.metrics.Rect = undefined;
         for (s.ctx.commands.items) |cmd| {
-            if (cmd.kind != .text) continue;
+            if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
             const line = cmd.box;
             if (line.y < title_box.y + title_box.height) continue;
             if (line.y + line.height > row.y + row.height) continue;
@@ -1483,9 +1484,17 @@ test "settings fonts: the size rows explain what they change" {
     try s.settle();
     try testing.expect(try s.shows_wrapped("Text size in the sidebar, the chat and the menus, " ++
         "in points. Interface size scales everything at once"));
-    try testing.expect(try s.shows_wrapped(
-        "Text size of code blocks, diffs and file views, in points",
-    ));
+    const note = "Text size of code blocks, diffs and file views, in points";
+    const rows = try s.rect("settings_rows");
+    for (0..NAV_WHEELS_MAX) |_| {
+        if (try s.shows_wrapped(note)) break;
+        try s.renderer.push(.{ .wheel = .{
+            .position = rows.center(),
+            .delta = .{ .x = 0, .y = 1 },
+        } });
+        try s.settle();
+    }
+    try testing.expect(try s.shows_wrapped(note));
 }
 
 // reference: src/gui/app_statusrow.odin:527-556 (settings_status_row), :584 (sfmt_inherit);
