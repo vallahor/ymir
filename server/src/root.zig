@@ -195,6 +195,8 @@ test {
     _ = @import("zip_pack.zig");
     _ = @import("update_install.zig");
     _ = wire.scan;
+    _ = @import("platform/sleep_assertion.zig");
+    _ = @import("host/keep_awake.zig");
     _ = @import("host/host_test.zig");
     _ = host.host;
     _ = host.host.plugin_settings;

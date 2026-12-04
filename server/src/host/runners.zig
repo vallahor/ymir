@@ -73,6 +73,7 @@ pub const Runner = struct {
     indexed_seq: i64 = 0,
     /// A turn.started came and its turn.completed not yet: the listed status is `running`.
     turn_open: bool = false,
+    command_active: bool = false,
     started_ns: u64 = 0,
     /// The last request or answer sent to it.
     active_ns: u64 = 0,
@@ -643,6 +644,7 @@ const RunnerNote = enum {
     @"runner/trusted",
     @"runner/ready",
     @"runner/failed",
+    @"runner/commands",
     @"runner/oracle",
     event,
 };
@@ -705,6 +707,11 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
             if (!entry.ready) return;
             entry.workspace_trusted = true;
             keep_hosts(h, entry, host.object_members(list, "params", &params_buffer));
+        },
+        .@"runner/commands" => {
+            const params = host.object_members(list, "params", &params_buffer);
+            const bit = members_module.find(params, "active") orelse return;
+            entry.command_active = bit.kind == .true;
         },
         .@"runner/failed" => {
             if (entry.ready) return;

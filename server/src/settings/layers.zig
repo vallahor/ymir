@@ -1308,7 +1308,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .review_model,
         => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
-        .idle_alarm_min, .test_reuse, .prompt_variant => null,
+        .idle_alarm_min, .keep_awake, .test_reuse, .prompt_variant => null,
         .claude_attribution, .backends => null,
     };
 }

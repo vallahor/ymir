@@ -95,11 +95,13 @@ pub const DriveStats = struct {
     settled: u32 = 0,
     finished: u32 = 0,
     earliest_deadline_ms: ?i64 = null,
+    open_runs: u32 = 0,
 };
 
 const RunDriveResult = struct {
     settled: u32 = 0,
     finished: bool = false,
+    op_in_flight: bool = false,
     next_deadline_ms: ?i64 = null,
 };
 
@@ -182,6 +184,7 @@ pub const Driver = struct {
             if (self.stopped) break;
             const res = self.drive_run(db, project_index, run_id);
             stats.settled += res.settled;
+            if (res.op_in_flight) stats.open_runs += 1;
             if (res.finished) stats.finished += 1;
             if (res.next_deadline_ms) |deadline| {
                 if (stats.earliest_deadline_ms == null or deadline < stats.earliest_deadline_ms.?) {
@@ -200,6 +203,7 @@ pub const Driver = struct {
             if (self.stopped) break;
             const stats = self.drive_db(entry.db, entry.index);
             total.settled += stats.settled;
+            total.open_runs += stats.open_runs;
             total.finished += stats.finished;
             if (stats.earliest_deadline_ms) |deadline| {
                 if (total.earliest_deadline_ms == null or
@@ -407,6 +411,9 @@ pub const Driver = struct {
         return .{
             .settled = settled_total,
             .finished = finished,
+            .op_in_flight = !now_finished and for (run.ops.items) |op| {
+                if (op.res.len == 0) break true;
+            } else false,
             .next_deadline_ms = next_deadline_ms,
         };
     }
@@ -742,11 +749,11 @@ fn drive_host(h: *Host, from_timer: bool) void {
     if (h.stopping or driver.stopped) return;
     var projects_buf: [host.PROJECTS_MAX]ProjectDb = undefined;
     const projects = collect_open_projects(h, &projects_buf);
-    if (from_timer) {
-        _ = driver.on_timer_projects(projects);
-    } else {
-        _ = driver.drive_and_rearm(projects);
-    }
+    const stats = if (from_timer)
+        driver.on_timer_projects(projects)
+    else
+        driver.drive_and_rearm(projects);
+    h.open_net_runs = stats.open_runs;
 }
 
 fn collect_open_projects(h: *Host, out: *[host.PROJECTS_MAX]ProjectDb) []const ProjectDb {
