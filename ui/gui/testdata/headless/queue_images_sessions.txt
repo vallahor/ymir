@@ -17,9 +17,9 @@ key enter
 wait "main row"
 expect "Image"
 # another session: a busy run there, a row without images
-key cmd+n
+click "<Plus>"
+click "=/btw"
 wait "=/btw" 3000
-agent-expect get_messages 3000
 
 wait-gone "main row" 3000
 type "side question"

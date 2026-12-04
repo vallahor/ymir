@@ -18,7 +18,8 @@ agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"to
 agent {"type":"tool_execution_start","toolCallId":"w1","toolName":"acp_delegate_wait","args":{"runId":"del_vis_wait_0001","timeout":300000}}
 expect "2 tools"
 click "2 tools"
-wait "Run the full test suite"
+wait "=Delegated"
+expect "=Waiting for"
 expect-not "del_vis_wait_0001"
 shot build/headless-shots/vis_delegate_wait-vis_delegate_wait.png 260 60 600 300
 agent-exit

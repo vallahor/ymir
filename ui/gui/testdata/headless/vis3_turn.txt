@@ -56,7 +56,7 @@ expect "5 tools"
 click "5 tools"
 expect "main.go"
 expect "util.go"
-expect "+1"
+expect "=Edited"
 shot build/headless-shots/vis3_turn-vis3_turn.png 260 60 1000 300
 # narrow: the commands go first, then the files; the duration and failures stay
 size 1000 800
