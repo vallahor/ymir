@@ -8,6 +8,7 @@ const div = elements.div;
 const Gap = ymui.components.Gap;
 pub const Error = ymui.Canvas.Error;
 const CARD_LAYER = .menu;
+const CARD_FILL: ymui.command.ColorToken = .surface;
 const SMALL: ymui.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
 const FAINT: ymui.element.LabelOptions = .{ .role = .small, .color = .faint_text, .wrap = .none };
 const Row = @import("ymir_client").provider_usage.Row;
@@ -257,7 +258,7 @@ fn draw_usage_popup(
             .border_color = .border_focus,
             .overlay_border = true,
             .radius = .card,
-            .fill = .surface,
+            .fill = CARD_FILL,
         })
         .begin(ctx, @src());
     defer ymui.Overlay.end(ctx);
@@ -395,10 +396,90 @@ fn draw_timing(
         label.color = switch (pace) {
             .ahead => .warning,
             .on_pace => .faint_text,
-            .under => .diff_add,
+            .under => .success,
         };
+        // A semantic accent can be too close to the card, especially in light themes.
+        const theme = &ctx.options.theme;
+        const fill = theme.rgba(CARD_FILL);
+        if (contrast(theme.rgba(label.color), fill) < 4.5) {
+            label.color = .strong;
+            if (contrast(theme.rgba(.strong), fill) < 4.5) {
+                const black: Rgba = .{ .a = 255 };
+                const white: Rgba = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+                label.ink_override = if (contrast(black, fill) >= 4.5) black else white;
+            }
+        }
         _ = try ymui.label(ctx, @src(), ProviderUsage.pace_text(pace), label);
     }
     try line.lower(ctx, div().w(.grow).h(.grow));
     if (usage.reset(row, &buffer)) |text| _ = try ymui.label(ctx, @src(), text, FAINT);
+}
+
+const Rgba = ymui.command.Rgba;
+
+// WCAG 2 relative luminance. Convert sRGB channels to linear light before weighting.
+fn linear(channel: u8) f64 {
+    const v = @as(f64, @floatFromInt(channel)) / 255;
+    return if (v <= 0.04045) v / 12.92 else std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
+}
+
+fn luminance(c: Rgba) f64 {
+    return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+}
+
+fn contrast(a: Rgba, b: Rgba) f64 {
+    const x = luminance(a);
+    const y = luminance(b);
+    return (@max(x, y) + 0.05) / (@min(x, y) + 0.05);
+}
+
+test "usage pace: drawn text contrasts with its card in every window theme" {
+    const Scene = struct {
+        usage: ProviderUsage = .{ .now_ms = 500, .snapshot = .{ .state = .fresh, .count = 1 } },
+
+        pub fn run(scene: *@This(), ctx: *Context) Error!void {
+            _ = try draw_usage_popup(&scene.usage, ctx, .{ .y = 400 }, .{ .width = 640 });
+        }
+    };
+    var scene: Scene = .{};
+    const snapshot = &scene.usage.snapshot.?;
+    snapshot.storage[0] = .{ .label = .{}, .name = .wk, .data = .{
+        .quota = .{ .fraction = 0, .reset = 1000, .period = 1000 },
+    } };
+    const gpa = std.testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var driver: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    defer driver.deinit();
+    for (std.enums.values(ymui.themes.ThemeId)) |id| {
+        if (!ymui.themes.listed(id, .window)) continue;
+        ctx.options.theme = ymui.themes.theme(id);
+        for ([_]@TypeOf(snapshot.state){ .fresh, .stale }) |state| {
+            snapshot.state = state;
+            const labels = [_][]const u8{ "Under pace", "On pace", "Ahead of pace" };
+            for (labels, [_]f64{ 0.1, 0.5, 0.9 }) |label, fraction| {
+                snapshot.storage[0].data.quota.fraction = fraction;
+                const frame = try ymui.renderer.run_frame(ctx, &driver, &scene);
+                for (frame.commands, 0..) |cmd, i| {
+                    if (cmd.kind != .text) continue;
+                    if (!std.mem.eql(u8, frame.bytes(cmd.kind.text.text), label)) continue;
+                    // The last rectangle painted under the text is the composited fill
+                    // when opaque. Reject transparency rather than silently ignoring it.
+                    var fill: ?Rgba = null;
+                    for (frame.commands[0..i]) |prior| {
+                        if (prior.kind == .rectangle and prior.box.contains(cmd.box.center()))
+                            fill = prior.kind.rectangle.color;
+                    }
+                    const bg = fill orelse return error.MissingCardFill;
+                    const ink = cmd.kind.text.color;
+                    try std.testing.expectEqual(255, bg.a);
+                    try std.testing.expectEqual(255, ink.a);
+                    const ratio = contrast(ink, bg);
+                    if (ratio < 4.5) std.debug.print("{t} {s}: {d:.2}:1\n", .{ id, label, ratio });
+                    try std.testing.expect(ratio >= 4.5);
+                    break;
+                } else return error.MissingPaceText;
+            }
+        }
+    }
 }
