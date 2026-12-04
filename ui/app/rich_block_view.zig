@@ -8,6 +8,8 @@ const plot = ymui.plot;
 const chart = ymui.chart;
 const Table = ymui.table;
 const Color = ymui.command.ColorToken;
+const elements = ymui.elements;
+const div = elements.div;
 
 pub const CACHE_ENTRIES_MAX = 64;
 pub const BLOCKS_PER_ROW_MAX = 8;
@@ -154,16 +156,13 @@ pub fn draw(
     parsed: *const rich_block.Result,
     options: Options,
 ) ymui.context.Error!?WheelTarget {
-    const card = try ymui.column_begin(ctx, src, .{
-        .key = options.key,
-        .tag = "rich_block",
-        .width = .{ .fixed = options.width },
-        .height = .{ .fixed = options.height },
-        .clip_x = true,
-        .clip_y = true,
-        .fill = .raised,
-    });
-    defer ymui.column_end(ctx);
+    const card = try ctx.make_id(src, options.key);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const column = try tree.begin(ctx, div().with_id(card).flex_col().tag("rich_block")
+        .w(.{ .fixed = options.width }).h(.{ .fixed = options.height }).overflow_hidden()
+        .bg(.raised));
+    defer column.end(ctx);
     const toolbar_height = if (options.show_toolbar) ctx.metrics.control_height(.compact) else 0;
     if (options.show_toolbar) {
         if (try toolbar(ctx, card, options, toolbar_height)) {
@@ -218,12 +217,12 @@ fn toolbar(
 ) ymui.context.Error!bool {
     const tab = try ctx.tab_stop(card, .stop, 0);
     const hovered = if (ctx.target_of(card)) |target| ctx.hovered(target) else false;
-    const row = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .{ .fixed = extent },
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    const row = try ctx.make_id(@src(), .none);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var open_row = try tree.begin(ctx, div().with_id(row).w(.grow).h(.{ .fixed = extent })
+        .items_center());
+    defer open_row.end(ctx);
     const copy_src = @src();
     const copy_id = ymui.id.make(row, copy_src, .none);
     const export_src = @src();
@@ -231,7 +230,7 @@ fn toolbar(
     const active = ctx.capture == copy_id or ctx.focus == copy_id or
         ctx.capture == export_id or ctx.focus == export_id;
     if (!hovered and !tab.focused and !options.focus and !active) return false;
-    try ymui.spacer(ctx, @src(), .none);
+    try open_row.lower(ctx, div().w(.grow).h(.grow));
     const clicked = try ymui.Button.wide(ctx, copy_src, "Copy", .{
         .tag = "copy_rich_block",
         .size = .compact,
@@ -813,8 +812,9 @@ fn cell_text(ctx: *Context, text: []const u8, color: Color) ymui.context.Error!v
 }
 
 fn draw_cell_chart(ctx: *Context, spec: rich_block.ChartSpec, width: f32) ymui.context.Error!void {
-    _ = try ymui.column_begin(ctx, @src(), .{ .tag = "rich_chart", .width = .grow });
-    defer ymui.column_end(ctx);
+    const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+        .tag("rich_chart").w(.grow));
+    defer column.end(ctx);
     const columns: u16 = @intFromFloat(@min(width, CELL_COLUMNS_MAX));
     if (spec.title.len > 0) try cell_text(ctx, spec.title, .strong);
     std.debug.assert(spec.series.len <= rich_block.SERIES_MAX);
