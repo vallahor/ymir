@@ -1461,7 +1461,8 @@ const Runner = struct {
         var candidates: [WorkerDiff.ENTRIES_MAX]WorkerDiff.Candidate = undefined;
         for (candidates[0..roster], 0..) |*candidate, index| {
             const i: u32 = @intCast(index);
-            candidate.* = .of(app.workers.session_id(i), app.workers.states[i], &app.workers.meta[i], wall_ms);
+            const id = app.workers.session_id(i);
+            candidate.* = .of(id, app.workers.states[i], &app.workers.meta[i], wall_ms);
         }
         var picks: [WorkerDiff.READS_MAX]u32 = undefined;
         for (app.worker_diff.begin(candidates[0..roster], wall_ms, &picks)) |index| {
