@@ -10,7 +10,8 @@ wait "=hello world" 10000
 dclick "=hello world" x=880
 key cmd+c
 expect-clip "=hello"
-drag "=hello world" x=870 "=hello world" x=940
+# The highlight splits the drawn row at the end of the selected word.
+drag "=hello" x=870 "=hello" x=940
 key cmd+c
 expect-clip "hello wo"
 type "seq 1 200"

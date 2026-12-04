@@ -93,7 +93,7 @@ tabs_follow: center tabs: the reference runner's tabs-native command (line 9)
 tabs_order: workers fixture runs; fails at line 9: item 2 is not right of the one before (54 <= 54)
 tabs_scroll: a worker tab opens on a click and can be pinned, but the tab strip does not scroll with the wheel and a new tab past the right edge stays out of view; the script waits for tabs that opened on their own: does not draw "Task number 7 for the strip" #2 (line 10)
 tabs_scroll_reverse: workers fixture runs; fails at line 8: not drawn: "Reverse tab scrolling" #1
-terminal_select: a double click on a word in the terminal copies nothing: the clipboard is "" after dclick "=hello world" (line 12)
+terminal_select: word and drag copy pass; wheel scrollback leaves "=200" visible (line 21)
 themes_targino_source: the headless runner has no expect-fill command (line 15)
 themes_workers: the Interface theme control reads "Server theme", the reference "Classic (default)" (line 11); open user question
 tool_output: drawn 1 times, want none (line 16)
