@@ -4,7 +4,6 @@
 //! box down to the strip bottom, its bottom corners square and joined to the pane below. Every
 //! tab strip of the app draws its tabs here: the center strip, the dock strips, the panel strip,
 //! the terminal tabs and the image tabs.
-//! reference: src/gui/app_tabs.odin:262-330 (tab_strip_tab): pad, icon, label, ×, half a pad.
 
 const Tab = @This();
 
