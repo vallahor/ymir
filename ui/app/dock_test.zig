@@ -412,7 +412,7 @@ test "dock layouts: an unknown version or a broken tree loads no tree and keeps 
 // no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
 test "dock panels: every tab kind opens, moves, splits, floats, closes, reopens and persists" {
-    const kinds = [_]dock.Item{ .files, .file, .terminal, .plan, .worker, .settings };
+    const kinds = [_]dock.Item{ .files, .file, .plan, .worker, .settings };
     for (kinds) |kind| {
         var tree: Tree = .default;
         try testing.expect(!tree.contains(kind));
@@ -452,8 +452,8 @@ test "dock layouts: custom named layouts save, load and preserve their names" {
     var state = state_file.defaults(.{});
     defer state.deinit(gpa);
     var coding: dock.Tree = .default;
-    try coding.open(.terminal, coding.find(.views).leaf);
-    try coding.split(.terminal, coding.find(.chat).leaf, .bottom);
+    try coding.open(.files, coding.find(.views).leaf);
+    try coding.split(.files, coding.find(.chat).leaf, .bottom);
     state.docks.saved[0] = coding;
     state.docks.names[0] = .from("Coding");
     const json = try state_file.marshal(gpa, &state);
