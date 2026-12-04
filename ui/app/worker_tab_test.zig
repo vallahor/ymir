@@ -257,6 +257,22 @@ test "view keep: worker diff query" {
     try T.expectEqualStrings("a", app.diff.find.query[0..app.diff.find.len]);
 }
 
+test "view keep: restore the right dock stack by panel identity" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    const right = app.dock.find(.views).leaf;
+    app.open_worker(0);
+    app.dock_open(.files, right);
+    app.open_worker(1);
+    app.dock_open(.plan, right);
+    app.open_worker(0);
+    const leaf = app.dock.leaf(right) orelse return error.NoRightLeaf;
+    try T.expectEqual(.files, leaf.shown());
+}
+
 test "view keep: worker folds" {
     var app: App = .init(gpa);
     defer app.deinit();
