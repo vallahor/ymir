@@ -279,6 +279,24 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |x| x.border_override = rgba;
         return e;
     }
+    /// Dashes the border: `on` and `off` lengths in layout units. A dashed border has no fill
+    /// under it, as the fill would show in its gaps.
+    pub fn border_dash(e: Element, dash: command.Dash) Element {
+        assert(dash.on > 0);
+        assert(dash.off > 0);
+        if (extra_of(e)) |x| x.border_dash = dash;
+        return e;
+    }
+    /// Square bottom corners under the rounded top ones (a tab that meets its card).
+    pub fn square_bottom(e: Element) Element {
+        if (node_of(e)) |n| n.flags.square_bottom = true;
+        return e;
+    }
+    /// The curve that joins a tab's bottom corners to the card under it.
+    pub fn join(e: Element, value: command.BottomJoin) Element {
+        if (extra_of(e)) |x| x.join = value;
+        return e;
+    }
     /// A pixel border drawn over the content: the padding takes no room for it.
     pub fn overlay_border(e: Element) Element {
         if (node_of(e)) |n| n.flags.overlay_border = true;
@@ -321,6 +339,26 @@ pub const Element = enum(u32) {
     pub fn inset_y(e: Element, value: f32) Element {
         assert(value >= 0);
         if (extra_of(e)) |x| x.inset_y = value;
+        return e;
+    }
+    /// Moves the children by (`x`, `y`) inside a clip box (`overflow_hidden`): the scroll
+    /// offset that the caller keeps; the element keeps no scroll state.
+    pub fn child_offset(e: Element, x: f32, y: f32) Element {
+        assert(std.math.isFinite(x));
+        assert(std.math.isFinite(y));
+        if (extra_of(e)) |extra| extra.child_offset = .{ .x = x, .y = y };
+        return e;
+    }
+    /// Paints the fill and the border `value` in from the top and the bottom; the layout box
+    /// and the hit box keep their size (a chip inside its line).
+    pub fn paint_inset_y(e: Element, value: f32) Element {
+        assert(value >= 0);
+        if (extra_of(e)) |x| x.paint_inset_y = value;
+        return e;
+    }
+    /// The largest alpha of the painted fill (a fill token drawn as a faint tint).
+    pub fn fill_alpha_max(e: Element, alpha: u8) Element {
+        if (extra_of(e)) |x| x.fill_alpha_max = alpha;
         return e;
     }
     /// A popup shadow under the element's own box.
@@ -830,7 +868,8 @@ const Flags = packed struct(u32) {
     advance_width: bool = false,
     pre_hit: bool = false,
     snap_fill_origin: bool = false,
-    _pad: u9 = 0,
+    square_bottom: bool = false,
+    _pad: u8 = 0,
 };
 
 const Kind = enum(u8) { div, text, widget, view };
@@ -868,6 +907,8 @@ const Extra = struct {
     icon_size: ?command.IconSize = null,
     rotation: f32 = 0,
     border_override: ?command.Rgba = null,
+    /// The dashes from `border_dash`; null: a solid border.
+    border_dash: ?command.Dash = null,
     tooltip_text: []const u8 = "",
     tooltip_options: tooltip_file.Options = .{},
     tab_index: u16 = 0,
@@ -892,6 +933,14 @@ const Extra = struct {
     /// The insets from `inset_x` and `inset_y`; null: the token padding.
     inset_x: ?f32 = null,
     inset_y: ?f32 = null,
+    /// The caller's scroll offset of the children (`child_offset`).
+    child_offset: clay.Vector2 = .{},
+    /// The bottom join from `join`.
+    join: command.BottomJoin = .none,
+    /// The paint inset from `paint_inset_y`.
+    paint_inset_y: f32 = 0,
+    /// The fill alpha cap from `fill_alpha_max`.
+    fill_alpha_max: u8 = 255,
 };
 
 /// Where a floating box attaches (`anchored`), its offset and its layer.
@@ -1258,6 +1307,8 @@ pub const Window = struct {
         var options = box_options(window.context(), window, node, x, .row);
         options.fill_override = x.fill_override;
         options.snap_fill_origin = node.flags.snap_fill_origin;
+        options.square_bottom = node.flags.square_bottom;
+        options.join = x.join;
         return options;
     }
 
@@ -1968,8 +2019,12 @@ fn open_div(
         .fill_override = look.fill_override,
         .border_color = look.border_color,
         .border_override = x.border_override,
+        .border_dash = x.border_dash,
         .border = look.border,
         .radius = look.radius,
+        .join = x.join,
+        .paint_inset_y = x.paint_inset_y,
+        .fill_alpha_max = x.fill_alpha_max,
         .popup_shadow = node.flags.popup_shadow,
         .snap_fill_origin = node.flags.snap_fill_origin,
         .tag = tag,
@@ -2077,8 +2132,8 @@ fn div_declaration(
         .corner_radius = .{
             .top_left = radius,
             .top_right = radius,
-            .bottom_left = radius,
-            .bottom_right = radius,
+            .bottom_left = if (node.flags.square_bottom) 0 else radius,
+            .bottom_right = if (node.flags.square_bottom) 0 else radius,
         },
         .floating = if (float.to == .none) .{} else .{
             .attach_to = float.to,
@@ -2086,7 +2141,11 @@ fn div_declaration(
             .z_index = float.layer.z(),
             .pointer_capture_mode = if (float.passthrough) .passthrough else .capture,
         },
-        .clip = .{ .horizontal = node.flags.clip_x, .vertical = node.flags.clip_y },
+        .clip = .{
+            .horizontal = node.flags.clip_x,
+            .vertical = node.flags.clip_y,
+            .child_offset = extra.child_offset,
+        },
         .border = .{
             .color = if (look.border == .none) .{} else ctx.rgba_of(look.border_color),
             .width = .{

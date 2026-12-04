@@ -3854,19 +3854,19 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const drawn = if (snap) @round(view_top * density) / density else view_top;
     ctx.scroll_viewport = .{ .id = window.id, .offset_y = drawn };
     view.drawn_origin = measured - drawn;
-    const shifted_rows = snap or pin != 0;
-    if (shifted_rows) {
+    var shifted_rows: ?elements.Tree = null;
+    if (snap or pin != 0) {
         // Recycling already moved the rows by `measured`. Apply only the residual to
         // their layout, not to the list's hit box, viewport clip or sticky button.
         // Allow a device pixel of overdraw below the outer clip for fractional origins.
-        var content = ymui.element.box_declaration(ctx, .{
-            .direction = .column,
-            .width = .{ .percent = 1 },
-            .height = if (view.drawn_origin == 0) .fit else .{ .fixed = height + 1 / density },
-            .clip_y = view.drawn_origin != 0,
-        });
-        content.clip.child_offset.y = view.drawn_origin;
-        try ctx.open(try ctx.make_id(@src(), .none), content, .{});
+        var content_tree = elements.open(ctx);
+        const content = div().at(@src()).flex_col().w(.{ .percent = 1 })
+            .h(if (view.drawn_origin == 0) .fit else .{ .fixed = height + 1 / density })
+            .child_offset(0, view.drawn_origin);
+        shifted_rows = try content_tree.begin_free(ctx, if (view.drawn_origin != 0)
+            content.overflow_y_hidden()
+        else
+            content);
     }
     view.follow_requested = false;
     var below: f32 = 0;
@@ -4217,7 +4217,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
     }
-    if (shifted_rows) ctx.close();
+    if (shifted_rows) |content| content.end(ctx);
     if (window.end < count) {
         if (try scroll_to_end(ctx, options.queued)) {
             view.cursor = null;
@@ -7642,29 +7642,24 @@ const TOOL_COUNT_TIP = "This tool’s recorded patch only. Repeated edits count 
     "transcript totals. Git worktree totals are net changes.";
 
 /// The fill and outline share a box. Neither changes the line's advance or the icon inset.
-fn chip_begin(ctx: *Context, count: u32, file: bool) Error!ymui.Id {
+fn chip_begin(ctx: *Context, count: u32, file: bool) Error!Chip {
     const pixels = ctx.metrics.unit == .pixel;
-    const options: ymui.element.BoxOptions = .{
-        .key = .{ .number = count },
-        .fill = if (pixels and !file) .text else .raised,
-        .radius = if (pixels) .chip else .round,
-        .border = if (pixels and file) .thin else .none,
-        .align_y = .center,
-        .height = .{ .fixed = if (pixels) ctx.metrics.chat.body_line else ctx.metrics.line },
-    };
-    const id = try ctx.make_id(@src(), options.key);
-    var decl = ymui.element.box_declaration(ctx, options);
-    decl.layout.padding = .{};
-    try ctx.open(id, decl, .{
-        .color = options.fill,
-        .radius = options.radius,
-        .border = options.border,
-        .border_color = options.border_color,
-        .paint_inset_y = if (pixels) rich.CHIP_INSET_Y * rich_scale(ctx) else 0,
-        .fill_alpha_max = if (pixels and !file) rich.CODE_FILL_ALPHA else 255,
-    });
-    return id;
+    const id = try ctx.make_id(@src(), .{ .number = count });
+    var tree = elements.open(ctx);
+    const box = try tree.begin_free(ctx, div().with_id(id)
+        .bg(if (pixels and !file) .text else .raised)
+        .rounded(if (pixels) .chip else .round)
+        .border(if (pixels and file) .thin else .none)
+        .items_center()
+        .h(.{ .fixed = if (pixels) ctx.metrics.chat.body_line else ctx.metrics.line })
+        .inset_x(0).inset_y(0)
+        .paint_inset_y(if (pixels) rich.CHIP_INSET_Y * rich_scale(ctx) else 0)
+        .fill_alpha_max(if (pixels and !file) rich.CODE_FILL_ALPHA else 255));
+    return .{ .id = id, .box = box };
 }
+
+/// The chip box that `chip_begin` opens, and its id for the chip's click.
+const Chip = struct { id: ymui.Id, box: elements.Tree };
 
 /// The path cache of one draw call: a path span is a file chip only when its file exists.
 const PathCheck = struct {
@@ -7809,7 +7804,7 @@ fn draw_inline_color(
                         defer tree.close();
                         try tree.lower(ctx, div().w(.{ .fixed = slot }).child(file_icon_of(shown)));
                     }
-                    try file_chip_action(site.view, ctx, diff, chip, shown);
+                    try file_chip_action(site.view, ctx, diff, chip.id, shown);
                 } else if (file) try put_file_icon(ctx, shown);
                 options.role = if (file) .ui else .mono;
                 try marks.label(
@@ -7819,7 +7814,7 @@ fn draw_inline_color(
                     options,
                 );
                 if (pixels) try kit.Gap.put_w(ctx, @src(), pad * rich_scale(ctx));
-                ymui.row_end(ctx);
+                chip.box.end(ctx);
                 continue;
             },
             .italic => options.mods.italic = true,
