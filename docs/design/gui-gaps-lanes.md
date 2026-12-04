@@ -42,6 +42,12 @@ size and an unknown count. No code reads a context window from the stats answer 
 as is. Only the timeline renders context chips (`ui/app/timeline_view.zig:3052-3060` `context_advance`,
 `mention_file.TOK_PAD`/`TOK_END`).
 
+**G24 `worker_stats`: the status row draws "{model}" as raw text; the worker hover card has no ctx.** Bug, S-M.
+`ui/app/status_format_setting.zig:47` offers `{model}` ("current model") as a field, but the parser's
+`Kind` enum (`ui/app/status_format.zig:7`) has no model field, so `{model}` stays literal text (its own test
+says so: `status_format.zig:208-219`, "unsupported fields"). The hover card line ("…· 12k in / 1.1k out", no
+ctx) is built in `ui/app/sidebar_card.zig:111-196` `worker_view`; the ctx part is not traced further.
+
 ### Timeline rows
 
 **G4 `bash_progress`: the running bash row draws no `status_text` line.** Bug, M.
@@ -71,20 +77,24 @@ Not a GUI formatter gap: the server formats.
 
 ### /btw, queue and Files
 
-**G10 `btw`: Cmd+N opens no /btw; after a prompt in the /btw tab the tab is gone.** Not confirmed (cause), M.
-The key exists: `app.zig:6579-6585` (Cmd+N → `app.ask(.{ .btw = .side })`, only when `app.current() != null`),
-`6587-6599` (Cmd+Shift+T → `.reopen`), `ui/app/link.zig:1261-1280` `btw_open` (`session/fork` with
-`side = "btw"`). The source does not show why the script sees no tab; first check `app.current()` in the
-scripted host and the tab state after `open`.
+**G10 `btw`: Cmd+N opens no /btw; after a prompt in the /btw tab the tab is gone.** Harness, M.
+The GUI path exists: `app.zig:6579-6585` (Cmd+N → `app.ask(.{ .btw = .side })`), `6587-6599` (Cmd+Shift+T →
+`.reopen`), `ui/app/link.zig:1261-1280` `btw_open` (`session/fork` with `side = "btw"`). In the headless run
+the runner is the app's link (`ui/gui/headless_run.zig:6-10`), and its `perform` drops the ask:
+`headless_run.zig:2212-2213` `.btw => {}`. No fork happens, so no tab opens. The lost tab after a prompt is not
+traced; it follows from the same missing fork (the launcher's tab has no forked session behind it).
 
-**G11 `btw_mode`: the fixture session is in Full access, the mode chip draws "Auto · sandbox ▾".** Not confirmed
-(cause), S-M. `ui/app/prompt_footer.zig:117` reads the chip from `status.current`. The mode of the forked
-session is not set from its parent; where the mode should come from is not located. The "· sandbox" part is by
-decision (`prompt-bar-no-balanced-chip-...`).
+**G11 `btw_mode`: the fixture session is in Full access, the mode chip draws "Auto · sandbox ▾".** Harness, S.
+The chip already fails at line 6, before any /btw: the scripted link sets every opened session to Auto
+(`headless_run.zig:826` `take_setting(.{ .key = "mode", .value = "auto" })`), and the fixture has no mode
+(`btw_mode` uses the `btw` builder, `tools/gate/headless_fixture.zig:95` and `1090-1095`). The chip reads
+`status.current` (`ui/app/prompt_footer.zig:117`). The /btw part of the script then needs G10. The
+"· sandbox" part is by decision (`prompt-bar-no-balanced-chip-...`).
 
 **G12 `queue_images_sessions`: in the /btw tab, Main's queued row stays drawn.** Not confirmed (cause), S-M.
-`app.zig:5386-5388` `local_queue` keys the queue by `app.current()`; the stale row means the draw or
-`app.current()` still points at Main after the tab switch.
+The queue draw (`app.zig:4883` in `draw_center`) takes `local_queue` (`app.zig:5386-5388`), keyed by
+`app.current()`. Main's row stays, so `app.current()` is still Main in the launcher's /btw tab. With G10 (no fork
+in the scripted link) the tab may have no session of its own; confirm after G10.
 
 **G13 `surfaces`: Cmd+Shift+E and the launcher's Files do not open Files.** Bug, M.
 `app.zig:6517-6527` (Cmd+Shift+E) calls `show_files` (`app.zig:6357-6361`), which switches `diff.surface`
@@ -93,23 +103,27 @@ docks `.files` but the panel still draws "Views" and "Terminal". The two routes 
 
 ### Settings and session commands
 
-**G14 `providers`: Settings → Providers stays at "Loading…".** Bug or harness (not proven which), S-M.
-`ui/app/settings_providers.zig:750-780` draws "Loading…" until its poll is answered; `link.zig:724`
-`take_wanted()` → `provider_call`. First check whether the scripted host answers the provider call
-(`ui/gui/headless_run.zig` `Runner.step` 1661-1792).
+G14 to G16 have one cause: in the headless run the runner replaces `link.zig`
+(`ui/gui/headless_run.zig:6-10`), and the scripted link has no provider, plugin or worktree call. In
+`headless_run.zig` there is no `take_wanted`, no `plugin` and no worktree listing; `Runner.step` handles only the
+Storage drop and show (`headless_run.zig:1744-1755`). The GUI side waits for an answer that never comes.
 
-**G15 `settings_plugins`: Settings → Plugins lists no installed plugin.** Bug or harness (not proven which), S.
-`ui/app/settings_plugins.zig`; `link.zig:2502-2545` `plugin_call`.
+**G14 `providers`: Settings → Providers stays at "Loading…".** Harness, S-M.
+`ui/app/settings_providers.zig:750-780` draws "Loading…" until its poll is answered; in the GUI `link.zig:724`
+`take_wanted()` → `provider_call` asks. The scripted link does not.
 
-**G16 `storage_worktrees`: Settings → Storage stays at "Looking for worktrees…".** Bug, S-M.
-`ui/app/StoragePage.zig:149` (idle → requested), `189-195` `draw_worktrees` (the string at 195);
-`link.zig:723` → `sync_storage_worktrees` (`link.zig:1019-1149`) sets requested at 1041 and 1050. The answer
-never moves the page out of requested.
+**G15 `settings_plugins`: Settings → Plugins lists no installed plugin.** Harness, S.
+`ui/app/settings_plugins.zig`; in the GUI `link.zig:2502-2545` `plugin_call` asks. The scripted link does not.
+
+**G16 `storage_worktrees`: Settings → Storage stays at "Looking for worktrees…".** Harness, S-M.
+`ui/app/StoragePage.zig:149` (idle → requested), `189-195` `draw_worktrees` (the string at 195); in the GUI
+`link.zig:723` → `sync_storage_worktrees` (`link.zig:1019-1149`) asks. The scripted link does not.
 
 **G17 `sandbox_switch`: "/ymir-sandbox off" goes to the agent as a plain prompt; no status.** Bug, S.
-`ui/app/security_flow.zig:327` `silent_response` maps `ymir:sandbox:*` answers to "OS sandbox off for this
-session" (`security_flow.zig:55`), but it has no caller outside its test (`security_flow.zig:440-474`). The
-slash command is not intercepted before the prompt is sent.
+The script wants the prompt to go to the agent (line 9) with the `ymir:sandbox:off` id, and the answer to show
+the status (line 10). `ui/app/security_flow.zig:327` `silent_response` maps a `ymir:sandbox:*` answer to "OS
+sandbox off for this session" (`security_flow.zig:55`), but it has no caller outside its test
+(`security_flow.zig:440-474`): the prompt is sent with no such id, and no answer is mapped.
 
 ### Worker cards, references and tabs
 
@@ -144,11 +158,10 @@ Missing, M. `plan_popup.zig:66` `plan_history` is read at 236, 295, 302, but app
 
 | Script | SKIP reason | Why not confirmed |
 |---|---|---|
-| `worker_assigned_plan` | a hover on a plan step in the planner card shows no step card | The step-card code was not located. |
-| `worker_stats` | the status row draws "{model}" as raw text; no ctx in the hover card | The format site was not located. |
+| `worker_assigned_plan` | a hover on a plan step in the planner card shows no step card | The step card exists: `ui/app/plan_popup.zig:322` `step_tip` → row `meta` (498) → `Tooltip` (963). Why the brief text "Preserve existing entries" is absent is not traced; the plan scripts with "HF WIP a51e341f, dropped" in SKIP say the step brief is not on the wire. |
 | `worker_plan_button` | with the Plan view open, a click on the worker row opens the hover card, not a tab | Not traced; may touch the tab-on-click decision. |
 
-Also not confirmed: the cause of G10, G11, G12, and whether G14 and G15 are GUI or harness. The other SKIP lines
+Also not confirmed: the cause of G12, and the lost /btw tab after a prompt in G10. The other SKIP lines
 ("workers fixture runs; fails at …", "needs host state", "HF WIP a51e341f, dropped") are older reference-script
 gaps without a rewrite reason; they are not ranked here.
 
@@ -159,30 +172,31 @@ lane, or runs after it. Known handoffs are listed. Ranked by user value: what th
 
 | Rank | Lane | Gaps | Scripts (proof) | Owned files | Size |
 |---|---|---|---|---|---|
-| 1 | **Status bar context meter** | G1, G2, G8, G9 | `context_meter_unknown`, `ctx_compress`, `lua_display`, `native_executed` | `ui/app/status.zig`, `ui/gui/headless_agent.zig`, `ui/gui/headless_run.zig`, `tools/gate/headless_fixture.zig` | 35-45 turns |
+| 1 | **Status bar: context meter and format** | G1, G2, G24 (`{model}`), G8, G9 | `context_meter_unknown`, `ctx_compress`, `lua_display`, `native_executed`; `worker_stats` with lane 5 | `ui/app/status.zig`, `ui/app/status_format.zig`, `ui/gui/headless_agent.zig` | 40-55 turns |
 | 2 | **Timeline rows: status, selection, links** | G4, G5, G6, G7 | `bash_progress`, `select_units`, `wrap_lines`, `microui_planner` | `ui/client/timeline.zig`, `ui/client/wire.zig`, `ui/app/timeline_view.zig`, `ui/app/timeline_selection.zig`, `ui/app/markdown.zig` | 40-55 turns |
-| 3 | **/btw, queue and Files surface** | G10, G11, G12, G13, G3 (window title only) | `btw`, `btw_mode`, `queue_images_sessions`, `surfaces` | `ui/app/app.zig`, `ui/app/dock.zig`, `ui/app/prompt_footer.zig`, the queue file (`queue_file` in app.zig) | 45-60 turns |
-| 4 | **Settings pages and session commands** | G14, G15, G16, G17 | `providers`, `settings_plugins`, `storage_worktrees`, `sandbox_switch` | `ui/app/link.zig`, `ui/app/settings_providers.zig`, `ui/app/settings_plugins.zig`, `ui/app/StoragePage.zig`, `ui/app/security_flow.zig` | 30-45 turns |
-| 5 | **Worker references and cards** | G18, G19, G20, G3 (sidebar row) | `complete_reference_chip`, `worker_detail`, `worker_truthful_progress`, `ymir_worker_model`, `context_tokens` | `ui/app/sidebar_actions.zig`, `ui/app/sidebar_card.zig`, `ui/app/sidebar.zig`, `ui/app/ctx_menu.zig`, the model menu file, `ui/app/mention_file.zig` | 45-60 turns |
-| 6 | **Worker tab strip and plan popup** | G21, G22, G23 | `tabs_scroll` (after the click fix in the script), `worker_plan_popup_close`, `worker_plan_history` | `ui/app/diff_view.zig`, `ui/app/tabs.zig`, `ui/app/worker_tabs.zig`, `ui/app/plan_popup.zig`, `ui/app/plan_view.zig`, `ui/gui/testdata/headless/tabs_scroll.txt` | 35-50 turns |
+| 3 | **Files surface, queue and window title** | G13, G12, G3 (window title only) | `surfaces`, `queue_images_sessions` (after lane 6's G10) | `ui/app/app.zig`, `ui/app/dock.zig`, `ui/app/prompt_footer.zig` | 25-40 turns |
+| 4 | **Worker references and cards** | G18, G19, G20, G24 (hover card ctx), G3 (sidebar row) | `complete_reference_chip`, `worker_detail`, `worker_truthful_progress`, `ymir_worker_model`, `context_tokens`; `worker_stats` with lane 1 | `ui/app/sidebar_actions.zig`, `ui/app/sidebar_card.zig`, `ui/app/sidebar.zig`, `ui/app/ctx_menu.zig`, the model menu file, `ui/app/mention_file.zig`, `composer*.zig` | 45-60 turns |
+| 5 | **Worker tab strip and plan popup** | G21, G22, G23 | `tabs_scroll` (after the click fix in the script), `worker_plan_popup_close`, `worker_plan_history` | `ui/app/diff_view.zig`, `ui/app/tabs.zig`, `ui/app/worker_tabs.zig`, `ui/app/plan_popup.zig`, `ui/app/plan_view.zig`, `ui/gui/testdata/headless/tabs_scroll.txt` | 35-50 turns |
+| 6 | **Sandbox command and the scripted link** | G17, G10, G11, G14, G15, G16 | `sandbox_switch`, `btw`, `btw_mode`, `providers`, `settings_plugins`, `storage_worktrees` | `ui/app/link.zig`, `ui/app/security_flow.zig`, `ui/gui/headless_run.zig`, `tools/gate/headless_fixture.zig` | 45-60 turns |
 
 Rank reasons:
 
-1. The context meter and the Compress button are in the status bar of every session.
+1. The context meter, the Compress button and the status format are in the status bar of every session.
 2. Every turn draws tool rows, selections and links.
-3. Cmd+N, Cmd+Shift+E and the queue are daily keys; Files does not open at all.
-4. Providers is the first-run path; the sandbox command is a safety status the user does not see now.
-5. Worker references and cards matter in worker sessions only.
-6. The tab strip and the plan popup matter with many workers or plans.
+3. Cmd+Shift+E and the launcher's Files do not open Files at all; the queue and the title show every day.
+4. Worker references and cards matter in worker sessions only.
+5. The tab strip and the plan popup matter with many workers or plans.
+6. Most of this lane is harness: the GUI path exists and works through the real link, and the scripted link
+   does not serve it (G10, G11, G14 to G16). Its one user-visible fault is G17, a safety status that the user does
+   not see now; it is small, so a lane may take it first.
 
 Handoffs between lanes:
 
-- Lane 3 → lane 4: `btw_open` (`link.zig:1261-1280`) and any `link.zig` change for G10 to G12. Lane 3 runs
-  after lane 4 for `link.zig`, or sends the change to lane 4.
-- Lane 5 → lane 3: `window_title` (`app.zig:1283-1293`) should call the chip-label function that lane 5 adds
-  for `sidebar.zig` `row_title`. One call; lane 3 makes it after lane 5 merges.
-- Lane 6 → lane 3: `active_worker_facts` (`app.zig:2494-2517`) needs one `.plan_history =` field from a
-  `plan_view.zig` function that lane 6 adds. Lane 3 makes it after lane 6 merges.
-- Lane 1: if G1 needs a status setter in `link.zig`, send it to lane 4.
-- Lane 5: if G18 needs composer files (`composer*.zig`), those go to lane 5 alone; no other lane owns them.
+- Lane 4 → lane 3: `window_title` (`app.zig:1283-1293`) should call the chip-label function that lane 4 adds
+  for `sidebar.zig` `row_title`. One call; lane 3 makes it after lane 4 merges.
+- Lane 5 → lane 3: `active_worker_facts` (`app.zig:2494-2517`) needs one `.plan_history =` field from a
+  `plan_view.zig` function that lane 5 adds. Lane 3 makes it after lane 5 merges.
+- Lane 3 needs lane 6's G10 before it can confirm G12; G13 does not wait.
+- Lane 1: if G1 needs a status setter in `link.zig`, send it to lane 6.
+- `worker_stats` passes when both lane 1 (`{model}`) and lane 4 (hover card ctx) are merged.
 - All lanes: `ui/gui/testdata/headless/SKIP` is the integrator's file.
