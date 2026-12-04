@@ -138,8 +138,7 @@ const Screen = struct {
     }
 };
 
-// reference: src/gui/app_layout.odin:176 (settings_open: settings_layout replaces center_layout)
-test "settings window: gear replaces the center column and keeps each region inside the window" {
+test "settings window: the modal has equal insets and keeps the workspace behind it" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -147,14 +146,16 @@ test "settings window: gear replaces the center column and keeps each region ins
         s.renderer.frame_metrics = metrics;
         try s.settle();
         const root = try s.rect("settings_window");
-        try testing.expectEqual(metrics.size.width, root.x + root.width);
-        try testing.expectEqual(metrics.size.height, root.height);
+        try testing.expect(root.y > 0);
+        try testing.expectEqual(root.y, root.x);
+        try testing.expectEqual(root.y, metrics.size.width - root.x - root.width);
+        try testing.expectEqual(root.y, metrics.size.height - root.y - root.height);
         for ([_][]const u8{
             "settings_header",  "settings_close", "settings_search", "settings_nav",
             "settings_content", "settings_page",  "settings_rows",
         }) |tag| try s.on_screen(tag);
-        try testing.expect(!s.has("composer") and !s.has("palette_body"));
-        // The sidebar stays at its left, as in the reference.
+        try testing.expect(s.has("composer") and !s.has("palette_body"));
+        // The sidebar stays in the workspace behind the scrim.
         if (metrics.size.width == WIDE.size.width) try s.on_screen("sidebar");
         if (s.has("sidebar")) try testing.expect(root.x > 0);
         // The card rows are taller than the narrow window: the Thinking row is below the fold.
@@ -186,7 +187,8 @@ test "settings window: the gear returns to the last page without losing the draf
     defer s.deinit();
     try s.click("appearance");
     try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
-    try s.click("side_settings");
+    try s.renderer.click(.{ .x = 2, .y = 2 });
+    try s.settle();
     try testing.expect(!s.has("settings_window"));
     try testing.expect(s.has("composer"));
     try testing.expect(s.shows("Keep my draft"));
@@ -765,10 +767,12 @@ test "settings window: slash focuses navigation search and does not edit the pro
     try testing.expectEqualStrings("Keep my draft", s.app.composer.text());
 }
 
-test "settings window: Tab visits search then the first page and Shift Tab returns to the field" {
+test "settings window: Tab visits Close, search and the first page; Shift Tab returns to search" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
+    try s.press(.tab);
+    try testing.expectEqual(s.ctx.find_tag("settings_close").?, s.ctx.focus);
     try s.press(.tab);
     try testing.expectEqual(s.ctx.find_tag("settings_search_input").?, s.ctx.focus);
     try s.press(.tab);
@@ -897,7 +901,7 @@ test "settings window: Escape clears the query then releases focus before closin
     try testing.expect(!s.has("settings_hits"));
     try testing.expectEqual(s.ctx.find_tag("settings_search_input").?, s.ctx.focus);
     try s.press(.escape);
-    try testing.expectEqual(.none, s.ctx.focus);
+    try testing.expectEqual(s.ctx.find_tag("settings_window"), s.ctx.focus);
     try testing.expect(s.has("settings_window"));
     try s.press(.escape);
     try testing.expect(!s.has("settings_window") and s.has("side_settings"));
@@ -1086,6 +1090,15 @@ test "settings window: Restore defaults asks first and lists the changed setting
     try screen.settle();
     try screen.click("reduce_motion");
     try testing.expect(screen.ctx.reduce_motion);
+    const viewport = try screen.rect("settings_rows");
+    for (0..NAV_WHEELS_MAX) |_| {
+        if (viewport.contains((try screen.rect("spacing_more")).center())) break;
+        try screen.renderer.push(.{ .wheel = .{
+            .position = viewport.center(),
+            .delta = .{ .x = 0, .y = 1 },
+        } });
+        try screen.settle();
+    }
     try screen.click("spacing_more");
     try screen.click("settings_restore");
     try testing.expect(screen.ctx.reduce_motion);
