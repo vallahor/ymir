@@ -11,6 +11,8 @@ const status_file = @import("status.zig");
 const mention_file = @import("mention.zig");
 const state = @import("state.zig");
 
+const elements = ymui.elements;
+const div = elements.div;
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 const Palette = palette_file.Palette;
@@ -277,10 +279,8 @@ pub const SlashMenu = struct {
         const gap: ymui.metrics.Space = if (pixel) .row_gap else .sm;
         const role: ymui.metrics.TextRole = if (pixel) .ui else .mono;
         var choice: ?Choice = null;
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "menu_body",
-            .width = .{ .fixed = width },
-        });
+        const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("menu_body").w(.{ .fixed = width }));
         for (listed, 0..) |row, index| {
             const selected = index == menu.cursor;
             const id = try ctx.make_id(@src(), .{ .number = index });
@@ -289,18 +289,10 @@ pub const SlashMenu = struct {
             if (target) |hit| {
                 if (ymui.element.clicked(ctx, @src(), hit)) choice = .{ .row = row.action };
             }
-            try ymui.element.box_open(ctx, id, .{
-                .tag = if (selected) "menu_selected" else "",
-                .direction = .row,
-                .width = .grow,
-                .height = .{ .fixed = pitch },
-                .align_y = .center,
-                .gap = gap,
-                .clip_x = true,
-                .padding_x = if (pixel) .md else .none,
-                .radius = .round,
-                .fill = if (selected) .selection else if (hover) .hover else .none,
-            });
+            const line = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
+                .tag(if (selected) "menu_selected" else "").w(.grow).h(.{ .fixed = pitch })
+                .items_center().gap(gap).overflow_x_hidden().px(if (pixel) .md else .none)
+                .rounded(.round).bg(if (selected) .selection else if (hover) .hover else .none));
             const inner = @max(0, width - 2 * pad);
             var name_buffer: [4 + palette_file.TEXT_BYTES_MAX]u8 = undefined;
             const name = std.mem.print(&name_buffer, "{u}{s}", .{ menu.symbol, row.label }) catch
@@ -309,25 +301,23 @@ pub const SlashMenu = struct {
                 (if (pixel) ctx.metrics.pixel_padding(2) else 0);
             const cap = if (row.detail.len > 0) inner * 0.6 else inner;
             const name_width = @min(label_width, cap);
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .{ .fixed = name_width },
-                .clip_x = true,
-            });
+            const name_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .w(.{ .fixed = name_width }).overflow_x_hidden());
             try palette_file.draw_matched(ctx, name, menu.word(), .text, role);
-            ymui.row_end(ctx);
+            name_box.end(ctx);
             var detail_buffer: [DETAIL_BYTES_MAX]u8 = undefined;
             const gap_width: f32 = @floatFromInt(ctx.metrics.space(gap));
             const room = @max(0, inner - name_width - gap_width);
             const detail = fit_text(ctx, first_line(row.detail), room, &detail_buffer);
-            _ = try ymui.label(ctx, @src(), detail, .{
-                .tag = "menu_detail",
-                .role = .small,
-                .color = .faint,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, elements.text(detail).tag("menu_detail").text_role(.small)
+                    .text_color(.faint).whitespace_nowrap());
+            }
+            line.end(ctx);
         }
-        ymui.column_end(ctx);
+        body.end(ctx);
         return choice;
     }
 };
