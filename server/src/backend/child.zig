@@ -2171,7 +2171,14 @@ test "backend_child: model_proxy profile hides the project and ymir state, opens
         return error.TestUnexpectedResult;
     // A later seatbelt rule wins: the session folder opens again after the hides.
     try std.testing.expect(reveal_at > deny_at);
-    try std.testing.expect(std.mem.find(u8, text, "deny network-outbound") == null);
+    // The network stays open: no IP deny; only the ssh agent socket is denied.
+    try std.testing.expect(std.mem.find(u8, text, "(remote ip") == null);
+    const agent_rule = try std.fmt.allocPrint(
+        arena,
+        "(deny network-outbound (literal \"{s}\"))\n",
+        .{agent},
+    );
+    try std.testing.expect(std.mem.find(u8, text, agent_rule) != null);
 }
 
 // no reference test: the model proxy profile is new (antigravity-permissions-review.md)

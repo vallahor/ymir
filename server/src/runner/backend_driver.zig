@@ -2020,6 +2020,10 @@ const ChildThreadState = struct {
             },
         };
 
+        const ymir_home = if (self.driver.config.ymir_home.len > 0)
+            self.driver.config.ymir_home
+        else
+            "/tmp/ymir-backends";
         const session_dir = session_folder(arena, desc, &self.driver.config) catch return;
 
         const mcp_sock = if (self.driver.mcp) |*srv| srv.socket_path() else "";
