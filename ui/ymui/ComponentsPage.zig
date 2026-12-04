@@ -110,11 +110,11 @@ pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
         .child(section_buttons(page, cx))
         .child(section_labels_icons())
         .child(section_icon_buttons(page, cx))
-        .child(section_kit(window))
-        .child(section_kit_status(page))
+        .child(section_overlays_tabs(page, cx))
         .child(section_inputs(page, cx))
         .child(section_lists(page, cx))
-        .child(section_overlays_tabs(page, cx));
+        .child(section_kit(window))
+        .child(section_kit_status(page));
 }
 
 fn section_buttons(page: *Page, cx: *Cx) Element {
