@@ -9202,6 +9202,11 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
     const wt_file = try std.fs.path.join(arena, &.{ wt_dir, "src", "app.zig" });
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = wt_file, .data = "pub const x = 99;\n" });
 
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/local/worktrees/yw_diff1/src/old.zig",
+        .data = "caf\xe9\n",
+    });
+
     // Edit main checkout: modify src/app.zig, delete src/old.zig, add staged src/app_test.zig.
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/app.zig", .data = "pub const x = 2;\n" });
     try fixture.tmp.dir.deleteFile(testing.io, "src/old.zig");
@@ -9292,6 +9297,12 @@ test "runner: vcs/diff includes file status, is_test and optional worker worktre
     try testing.expect(!w_res.removed);
     try testing.expectEqualStrings(wt_dir, w_res.worktree.?);
     try testing.expect(std.mem.find(u8, w_res.diff, "pub const x = 99;") != null);
+
+    try testing.expect(std.mem.find(u8, w_res.diff, "Binary files differ") != null);
+    try testing.expectEqual(2, w_res.files.len);
+    try testing.expectEqualStrings("src/old.zig", w_res.files[1].path);
+    try testing.expectEqual(1, w_res.files[1].added);
+    try testing.expectEqual(1, w_res.files[1].deleted);
 
     // Worker without worktree reports shared=true.
     const s_raw = try send(

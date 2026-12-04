@@ -880,7 +880,25 @@ pub fn poll_worker_diffs(app: *App, client: *Client, arena: Allocator) LinkError
             error.Closed, error.NotConnected => |lost| return lost,
             // The worker on screen reads its own timeline: the next poll counts it.
             error.Loading => continue,
-            else => null,
+            else => fallback: {
+                if (app.workers.meta[index].diff_ready) break :fallback null;
+                const session = app.current() orelse break :fallback null;
+                const result = client.call(arena, .@"vcs/diff", .{
+                    .session = session,
+                    .worker = candidate.id,
+                }) catch |failure| switch (failure) {
+                    error.Closed, error.NotConnected => |lost| return lost,
+                    else => break :fallback null,
+                };
+                if (result.shared or result.removed or result.truncated or result.worktree == null)
+                    break :fallback null;
+                var counts: WorkerDiff.Counts = .{};
+                for (result.files) |file| {
+                    counts.added +|= std.math.lossyCast(u32, file.added);
+                    counts.deleted +|= std.math.lossyCast(u32, file.deleted);
+                }
+                break :fallback counts;
+            },
         };
         app.worker_diff.finish(candidate, counts);
     }
