@@ -239,13 +239,13 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "cites_line}}." },
     .{ "net", "net{check=TEXT} -> {ok, text, canonical, digest, refusals, receipt}, receipt; " ++
         "net{start=TEXT, tokens?={PLACE={TOKEN, ...}}} -> " ++
-        "{run, name, digest, state, places, open, text}; " ++
-        "net{status=RUN} -> {run, state, digest, places, open, error?, text}; " ++
+        "{run, name, digest, state, places, tokens, open, text}; " ++
+        "net{status=RUN} -> {run, state, digest, places, tokens, open, error?, text}; " ++
         "net{edit=RUN, text=TEXT, base=DIGEST} -> " ++
         "{ok, run, digest, state, error?, refusals, text}; " ++
-        "net{pause|resume|stop=RUN} -> {run, state, digest, places, open, text}; " ++
-        "net{step=RUN} -> {run, state, progress, places, open, text}; " ++
-        "net{drive=RUN} -> {run, state, settled, progress, places, open, text}; " ++
+        "net{pause|resume|stop=RUN} -> {run, state, digest, places, tokens, open, text}; " ++
+        "net{step=RUN} -> {run, state, progress, places, tokens, open, text}; " ++
+        "net{drive=RUN} -> {run, state, settled, progress, places, tokens, open, text}; " ++
         "net{list=true} -> {runs, count, text}." },
     .{ "lesson", "lesson{topic:string, title?:string, symptom:string (problem=), cause:string, " ++
         "fix:string|string[] (rule=), cites?:string[] (\"path\" or \"path:Name\"; files=, " ++

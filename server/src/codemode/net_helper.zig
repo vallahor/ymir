@@ -1226,16 +1226,42 @@ fn run_status_table(
     if (progress) |p| try put_str(ev, out, "progress", @tagName(p));
     if (settled) |s| try put_int(ev, out, "settled", s);
 
+    var receipt: Writer.Allocating = .init(ev.arena);
+    const w = &receipt.writer;
+    try format_run_receipt(w, run, progress, settled);
+    var remaining = run.limit(.token_bytes);
+    const tokens_tbl = try new_table(ev);
     const places_tbl = try new_table(ev);
     for (run.net.places, 0..) |place, idx| {
         const place_idx: markdown.PlaceIndex = @fromBackingInt(@intCast(idx));
-        var count: i64 = 0;
+        const terminal = terminal: for (run.net.transitions) |transition| {
+            for (transition.input) |arc| if (arc.place == place_idx) break :terminal false;
+        } else true;
+        const list = if (terminal) try new_table(ev) else null;
+        var count: u32 = 0;
+        var shown: u32 = 0;
         for (run.tokens.items) |tok| {
-            if (tok.place == place_idx) count += 1;
+            if (tok.place != place_idx) continue;
+            count += 1;
+            const items = list orelse continue;
+            // Show a FIFO prefix, never a partial literal (including on recovery after an edit).
+            if (count != shown + 1 or tok.text.len > remaining) continue;
+            remaining -= @intCast(tok.text.len);
+            shown += 1;
+            const literal = try value.str_copy(&ev.o, ev.arena, tok.text);
+            try value.raw_set(&ev.o, ev.arena, items, value.int_value(shown), literal);
+            w.print("\n  {s}[{d}] = {s}", .{ place.name, shown, tok.text }) catch
+                return error.OutOfMemory;
+        }
+        if (list) |items| {
+            try put_table(ev, tokens_tbl, place.name, items);
+            if (shown < count) w.print("\n  {s}: {d} omitted", .{ place.name, count - shown }) catch
+                return error.OutOfMemory;
         }
         try put_int(ev, places_tbl, place.name, count);
     }
     try put_table(ev, out, "places", places_tbl);
+    try put_table(ev, out, "tokens", tokens_tbl);
 
     const open_tbl = try new_table(ev);
     for (run.ops.items, 1..) |op, one_based| {
@@ -1261,19 +1287,16 @@ fn run_status_table(
         try put_str(ev, out, "error", run.failure);
     }
 
-    const receipt = try format_run_receipt(ev.arena, run, progress, settled);
-    try put_str(ev, out, "text", receipt);
+    try put_str(ev, out, "text", receipt.written());
     return out;
 }
 
 fn format_run_receipt(
-    arena: Allocator,
+    w: *Writer,
     run: *const engine.Run,
     progress: ?engine.Progress,
     settled: ?u32,
-) Allocator.Error![]const u8 {
-    var out: Writer.Allocating = .init(arena);
-    const w = &out.writer;
+) Allocator.Error!void {
     w.print("net {s} ({s}) state={t} digest={s}", .{
         run.id,
         run.net.name,
@@ -1305,7 +1328,6 @@ fn format_run_receipt(
             transition.handler,
         }) catch return error.OutOfMemory;
     }
-    return out.written();
 }
 
 fn refusals_table(ev: *Eval, refusals: []const markdown.Refusal) LuaFailure!TableId {

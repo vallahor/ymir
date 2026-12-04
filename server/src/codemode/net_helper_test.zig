@@ -617,15 +617,24 @@ test "net helper: start runs pure Lua firings, status reads marking, and list su
         \\assert(st.run == s.run and st.state == "ended" and st.digest == s.digest)
         \\assert(st.places.a == 0 and st.places.b == 2)
         \\assert(st.error == nil, "expected no error")
+        \\assert(st.tokens and st.tokens.a == nil and #st.tokens.b == 2, st.text)
+        \\assert(st.tokens.b[1] == "11" and st.tokens.b[2] == "21")
+        \\assert(st.text:find("\n  b[1] = 11\n  b[2] = 21", 1, true), st.text)
         \\
         \\local ls = net{{list = true}}
         \\assert(ls.count == 1, "expected 1 listed run")
         \\local r1 = ls.runs[1]
         \\assert(r1.run == s.run and r1.name == "pure-add" and r1.state == "ended")
         \\assert(ls.text:find(s.run, 1) and ls.text:find("pure%-add", 1), ls.text)
+        \\local source = [===[{s}]===]
+        \\local limits = "## Limits\n\n| limit | value |\n|---|---|\n| token_bytes | 2 |\n\n"
+        \\local md = source:gsub("## Places", limits .. "## Places")
+        \\local b = net{{start=md, tokens={{b={{11,21}}}}}}
+        \\assert(b.places.b == 2 and #b.tokens.b == 1 and b.tokens.b[1] == "11")
+        \\assert(b.text:find("\n  b[1] = 11\n  b: 1 omitted", 1, true), b.text)
         \\return s.state .. ":" .. tostring(ls.count)
     ,
-        .{NET_PURE_CANONICAL},
+        .{ NET_PURE_CANONICAL, NET_PURE_CANONICAL },
     );
 
     const res = try run_script(arena, &fake, .{
@@ -813,6 +822,7 @@ test "net helper: refuses unknown, missing, and conflicting action arguments" {
         \\local e6 = err_of({list = true})
         \\assert(e6:find("project database is not available", 1), e6)
         \\assert(signature("net"):find("net{check=TEXT}", 1, true), signature("net"))
+        \\assert(signature("net"):find("places, tokens, open", 1, true), signature("net"))
         \\return "all_refused"
     ;
     const runtime_res = try run_script(arena, &fake, .{}, runtime_script);

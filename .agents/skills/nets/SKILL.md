@@ -28,15 +28,19 @@ Choose exactly one action field per call (unknown or conflicting fields are refu
 | Call | Purpose | Key fields returned |
 |---|---|---|
 | `net{check = TEXT}` | Validate Markdown, print canonical text, compute sha256 digest (nothing runs) | `{ok, text, canonical, digest, refusals, receipt}, receipt` |
-| `net{start = TEXT, tokens? = {PLACE = {TOKEN, ...}}}` | Start durable run in `project.db` and advance immediate pure-Lua firings | `{run, name, digest, state, seq, firings, places, open, error?, text}` |
-| `net{status = RUN}` | Recover/read durable state, place counts, open ops, and last error | `{run, name, purpose, state, digest, seq, firings, places, open, error?, text}` |
+| `net{start = TEXT, tokens? = {PLACE = {TOKEN, ...}}}` | Start durable run in `project.db` and advance immediate pure-Lua firings | `{run, name, digest, state, seq, firings, places, tokens, open, error?, text}` |
+| `net{status = RUN}` | Recover/read durable state, place counts, terminal tokens, open ops, and last error | `{run, name, purpose, state, digest, seq, firings, places, tokens, open, error?, text}` |
 | `net{edit = RUN, text = TEXT, base = DIGEST}` | Edit a live run (`running`/`paused`/`failed`) fenced by current digest | `{ok, run, digest, state, error?, refusals, text}` |
-| `net{pause = RUN}` | Pause a `running` run (open ops keep settling; no new firings) | `{run, name, state, digest, places, open, error?, text}` |
-| `net{resume = RUN}` | Resume a `paused` or `failed` run (re-settles failed `T.done` on same `res`) | `{run, name, state, digest, places, open, error?, text}` |
-| `net{stop = RUN}` | Stop a live run | `{run, name, state, digest, places, open, error?, text}` |
-| `net{step = RUN}` | Run one round (`engine.round`) on a `running` or `paused` run | `{run, name, state, digest, progress, places, open, error?, text}` |
-| `net{drive = RUN}` | Tick due timers and drive open live handlers (`bash`, `check`, `worker`) | `{run, name, state, digest, settled, progress, places, open, error?, text}` |
+| `net{pause = RUN}` | Pause a `running` run (open ops keep settling; no new firings) | `{run, name, state, digest, places, tokens, open, error?, text}` |
+| `net{resume = RUN}` | Resume a `paused` or `failed` run (re-settles failed `T.done` on same `res`) | `{run, name, state, digest, places, tokens, open, error?, text}` |
+| `net{stop = RUN}` | Stop a live run | `{run, name, state, digest, places, tokens, open, error?, text}` |
+| `net{step = RUN}` | Run one round (`engine.round`) on a `running` or `paused` run | `{run, name, state, digest, progress, places, tokens, open, error?, text}` |
+| `net{drive = RUN}` | Tick due timers and drive open live handlers (`bash`, `check`, `worker`) | `{run, name, state, digest, settled, progress, places, tokens, open, error?, text}` |
 | `net{list = true}` | List durable net runs in `project.db` | `{runs={{run, name, owner, state, started, updated}}, count, text}` |
+
+`tokens[PLACE]` contains a FIFO list of canonical Lua literal strings for each terminal place
+(no transition consumes it). The receipt prints the same literals. Their total byte budget is
+`token_bytes`; `places[PLACE] - #tokens[PLACE]` counts omitted tokens on that place.
 
 ## Fixed Markdown grammar
 

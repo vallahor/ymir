@@ -625,8 +625,10 @@ The model, the user and a plugin can edit the same run. A digest fences each edi
 3. **Start.** `net{start = TEXT or NAME, tokens = {PLACE = {TOKEN, ...}}}` validates the net, folds
    `init`, adds the start tokens and returns the run id and the digest.
 4. **Watch.** `net{status = RUN}` returns the state, the token count of each place, the open
-   operations and the last error. The viewer shows the same, live, with the history. The end notice
-   comes without a poll.
+   operations and the last error. `tokens[PLACE]` lists canonical Lua literals (strings), oldest
+   first, for places with no outgoing arc to a transition. Status text shows the same literals.
+   The preview spends at most `token_bytes` bytes of literals across all places in table order;
+   it omits whole tokens and leaves the counts unchanged. The end notice comes without a poll.
 5. **Edit.** `net{edit = RUN, text = TEXT, base = DIGEST}` changes a run that is `running`,
    `paused` or `failed`.
 6. **Pause, step, resume.** `pause` stops new firings. `step` fires one firing of the first enabled
