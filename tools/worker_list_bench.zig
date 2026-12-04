@@ -93,7 +93,13 @@ fn ms(time_ns: u64) f64 {
 
 /// Writes `runs` rows of session SESSION in one transaction: the first `live` run, the rest
 /// ended. A task of about 1 KiB keeps each row near the size of a real one.
-fn fill(db: store.Db, gpa: std.mem.Allocator, arena: std.mem.Allocator, runs: u32, live: u32) !void {
+fn fill(
+    db: store.Db,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    runs: u32,
+    live: u32,
+) !void {
     const phrase = "Fix the parser so the list reads the live runs only. ";
     const task = try arena.alloc(u8, 20 * phrase.len);
     for (0..20) |index| @memcpy(task[index * phrase.len ..][0..phrase.len], phrase);
@@ -114,7 +120,7 @@ fn fill(db: store.Db, gpa: std.mem.Allocator, arena: std.mem.Allocator, runs: u3
             .started_ms = created,
             .ended_ms = if (is_live) 0 else created + 500,
             .cleanup = if (is_live) .none else if (waiting) .waiting else .done,
-            .cleanup_why = if (waiting) "physical cleanup pending; source acceptance is separate" else "",
+            .cleanup_why = if (waiting) workers.run.CleanupWhy.PHYSICAL else "",
         };
         try workers.db.run_put(db, gpa, &run, SESSION, if (is_live) null else "done");
     }
