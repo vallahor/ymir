@@ -84,7 +84,9 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
     const detail = status.detail[0..status.detail_len];
     const slot = div().at(@src()).flex_col().w(.grow).overflow_x_hidden().pl(.sm)
         .child(elements.text(heading).whitespace_nowrap());
-    if (detail.len > 0) _ = slot.child(elements.text(detail).whitespace_nowrap().text_color(.muted));
+    if (detail.len > 0) {
+        _ = slot.child(elements.text(detail).whitespace_nowrap().text_color(.muted));
+    }
     const text_slot = try row.lower_id(ctx, slot);
     try ymui.Tooltip.new(text_slot)
         .text(if (detail.len > 0) detail else heading)
