@@ -28,6 +28,7 @@ pub fn restore_with_images(
     for (entries[entries.len -| App.SESSION_PANEL_KEEPS_MAX..]) |entry| {
         if (!valid_id(entry.id.bytes)) continue;
         const keep = app.panel_keep_entry(entry.id.bytes) orelse return error.OutOfMemory;
+        if (entry.terminal) |id| keep.terminal = app.terminals.restore_tab(id);
         keep.right_item = entry.right_item;
         keep.surface = entry.surface;
         if (entry.file.len <= keep.file.bytes.len) {
@@ -531,6 +532,12 @@ fn capture_views(arena: Allocator, app: *const App) Allocator.Error![]const save
             .picked = diff.picked_file,
             .open_files = try arena.dupe(bool, diff.open_mask[0..diff.open_count]),
         };
+        const terminal = if (live) app.terminals.selected else parked[i].terminal;
+        if (terminal) |selected| {
+            for (app.terminals.slots) |slot| if (slot) |tab| {
+                if (tab.id == selected) entry.terminal = @backingInt(selected);
+            };
+        }
         const view = if (app.active_worker_tab() == null) &app.view else &app.worker_view;
         entry.away = if (live) view.away else parked[i].choices.away;
         entry.top = if (live) view.last_first else parked[i].choices.last_first;

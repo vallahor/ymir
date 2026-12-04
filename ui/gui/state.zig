@@ -72,6 +72,7 @@ pub const ViewState = struct {
     surface: @import("ymir_app").diff_view.Surface = .diff,
     file: []const u8 = "",
     file_shown: bool = false,
+    terminal: ?u32 = null,
     pick: @import("ymir_app").diff_view.Pick = .changes,
     turn: u32 = 0,
     first: u32 = 0,

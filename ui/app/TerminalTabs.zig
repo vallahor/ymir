@@ -13,6 +13,7 @@ pub const Grid = struct { columns: u16, rows: u16 };
 pub const Cursor = struct { column: u16, row: u16 };
 pub const State = union(enum) {
     opening,
+    restored,
     running,
     exited: u8,
     signaled: u8,
@@ -54,6 +55,22 @@ pub fn open(tabs: *TerminalTabs) error{TerminalLimit}!void {
         return;
     }
     return error.TerminalLimit;
+}
+
+/// A saved terminal tab names a closed shell, never a process to start or reconnect to.
+pub fn restore_tab(tabs: *TerminalTabs, number: u32) ?Id {
+    if (number == 0 or number == std.math.maxInt(u32)) return null;
+    const id: Id = @fromBackingInt(number);
+    for (tabs.slots) |slot| if (slot) |tab| {
+        if (tab.id == id) return id;
+    };
+    for (&tabs.slots) |*slot| {
+        if (slot.* != null) continue;
+        slot.* = .{ .id = id, .state = .restored };
+        tabs.sequence = @max(tabs.sequence, number);
+        return id;
+    }
+    return null;
 }
 
 pub fn latest(tabs: *const TerminalTabs) ?Id {
@@ -195,6 +212,7 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, focused: bool) ymui.context
     var status: [48]u8 = undefined;
     const message = switch (tab.state) {
         .opening => "Starting shell…",
+        .restored => "Shell closed when the app exited",
         .running => if (tab.input_lost) "Some terminal input was not sent" else return,
         .failed => "Cannot start shell",
         .exited => |code| std.mem.print(&status, "[process exited {d}]", .{code}) catch unreachable,
