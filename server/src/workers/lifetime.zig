@@ -647,3 +647,209 @@ test "workers lifetime: a trimmed run folder keeps only its report" {
     _ = try tmp.dir.statFile(io, "yw_k/session.db", .{});
     try trim_folder(io, arena, try std.fs.path.join(arena, &.{ root, "yw_none" }), "r", .report);
 }
+fn int_of(db: Db, sql: [:0]const u8) !i64 {
+    var statement = try db.prepare(sql);
+    defer statement.finalize();
+    if (!try statement.step()) return error.BadRow;
+    return statement.column_int(0);
+}
+
+fn legacy(db: Db, arena: Allocator, actor: *Actor) !Outcome {
+    return purge(db, arena, actor, .{ .scope = .legacy, .dry = false, .now_ms = NOW });
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a run stays while an end notice waits unread at it" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    // A done parent still hears its child (`Actor.report_to`): the notice waits at it.
+    try put_run(t.db, ended_run("yw_p"));
+    try put_notice(t.db, "yw_p", "sup:s1", ENDED_AT + 1);
+    var child = ended_run("yw_c");
+    child.parent = "yw_p";
+    try put_run(t.db, child);
+    try put_notice(t.db, "yw_c", "yw_p", 0);
+    // The notice of a run whose own parent row is gone waits at yw_q.
+    try put_run(t.db, ended_run("yw_q"));
+    try put_notice(t.db, "yw_q", "sup:s1", ENDED_AT + 1);
+    var far = ended_run("yw_d");
+    far.parent = "yw_gone";
+    try put_run(t.db, far);
+    try put_notice(t.db, "yw_d", "yw_q", 0);
+    // A told run with no notice row: nothing shows that its notice reached a reader.
+    try put_run(t.db, ended_run("yw_t"));
+    const unread = "SELECT count(*) FROM mail WHERE kind = 'child_end' AND read = 0";
+    const first = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, first.whole);
+    try testing.expectEqual(2, try int_of(t.db, unread));
+    const second = try legacy(t.db, arena_state.allocator(), &actor);
+    try testing.expectEqual(0, second.whole);
+    try testing.expectEqual(2, try int_of(t.db, unread));
+    inline for (.{ "yw_p", "yw_c", "yw_q", "yw_d", "yw_t" }) |id| {
+        try testing.expectEqual(1, try rows_of(t.db, .run, id));
+    }
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: the maintenance keeps an old run whose untyped notice is unread" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    try t.db.exec("INSERT INTO run (id, parent, state, created, ended, data, answer) VALUES " ++
+        "('yw_old', 'sup:s1', 'done', 1, 2, '{\"id\":\"yw_old\"}', 'the answer')");
+    try t.db.exec("INSERT INTO mail (at, sender, recipient, text) VALUES (2, 'ymir', " ++
+        "'sup:s1', '[ymir_worker completed] **worker** (runId `yw_old`, exit 0)')");
+    const first = try legacy(t.db, arena_state.allocator(), &actor);
+    try testing.expectEqual(0, first.whole);
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_old"));
+    // Its reader took the notice: the run goes.
+    try t.db.exec("UPDATE mail SET read = 1");
+    const second = try legacy(t.db, arena_state.allocator(), &actor);
+    try testing.expectEqual(1, second.whole);
+    try testing.expectEqual(0, try rows_of(t.db, .run, "yw_old"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a worktree that a person keeps holds its run row" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    // `keep` sets the cleanup to done and leaves the worktree and its path (actor.zig).
+    var run = ended_run("yw_k");
+    run.wt_path = "/w/yw_k";
+    run.cleanup = .done;
+    try put_run(t.db, run);
+    try put_rows(t.db, "yw_k");
+    try put_notice(t.db, "yw_k", "sup:s1", ENDED_AT + 1);
+    const first = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, first.whole);
+    try testing.expectEqual(1, first.partial);
+    try testing.expectEqual(0, first.gone.len);
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_k"));
+    try testing.expectEqual(1, try rows_of(t.db, .session, "yw_k"));
+    try testing.expectEqual(2, try rows_of(t.db, .mail, "yw_k"));
+    // A later cleanup removes the worktree and clears the path (cleanup.zig): the run goes.
+    run.wt_path = "";
+    try put_run(t.db, run);
+    const second = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(1, second.whole);
+    try testing.expectEqual(0, try rows_of(t.db, .run, "yw_k"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a parent stays while a run under it stays" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    const parent = ended_run("yw_p");
+    try put_run(t.db, parent);
+    try put_notice(t.db, "yw_p", "sup:s1", ENDED_AT + 1);
+    // Its child ended and waits for its cleanup; a run under the child still runs.
+    var child = ended_run("yw_c");
+    child.parent = "yw_p";
+    child.wt_path = "/w/yw_c";
+    child.cleanup = .waiting;
+    try put_run(t.db, child);
+    try put_notice(t.db, "yw_c", "yw_p", ENDED_AT + 1);
+    const grand: Run = .{ .id = "yw_g", .parent = "yw_c", .state = .running };
+    try put_run(t.db, grand);
+    for ([_]Run{ parent, child, grand }) |run| {
+        try actor.entries.append(testing.allocator, .{ .run = try run.clone(testing.allocator) });
+    }
+    // The actor holds a run under yw_h that has no row yet.
+    try put_run(t.db, ended_run("yw_h"));
+    try put_notice(t.db, "yw_h", "sup:s1", ENDED_AT + 1);
+    const unsaved: Run = .{ .id = "yw_n", .parent = "yw_h", .state = .queued };
+    try actor.entries.append(testing.allocator, .{ .run = try unsaved.clone(testing.allocator) });
+    const outcome = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, outcome.whole);
+    inline for (.{ "yw_p", "yw_c", "yw_g", "yw_h" }) |id| {
+        try testing.expectEqual(1, try rows_of(t.db, .run, id));
+    }
+    try testing.expectEqualStrings("s1", actor.session_of(actor.find("yw_g").?));
+    try testing.expectEqualStrings("s1", actor.session_of(actor.find("yw_c").?));
+    try testing.expectEqualStrings("s1", actor.session_of(actor.find("yw_n").?));
+    try testing.expect(actor.find(actor.report_to(actor.find("yw_c").?)) != null);
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a purge takes the runs its dry run counted; a parent follows later" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    // The child and 63 other runs fill the first batch; the parent sorts into the second.
+    var child = ended_run("yw_a00");
+    child.parent = "yw_z";
+    try put_run(t.db, child);
+    try put_notice(t.db, "yw_a00", "yw_z", ENDED_AT + 1);
+    var buffer: [8]u8 = undefined;
+    for (0..BATCH_MAX) |n| {
+        const id = try std.mem.print(&buffer, "yw_b{d:0>2}", .{n});
+        try put_run(t.db, ended_run(id));
+        try put_notice(t.db, id, "sup:s1", ENDED_AT + 1);
+    }
+    try put_run(t.db, ended_run("yw_z"));
+    try put_notice(t.db, "yw_z", "sup:s1", ENDED_AT + 1);
+    const dry = try live(t.db, arena_state.allocator(), &actor, true);
+    try testing.expectEqual(BATCH_MAX + 1, dry.whole);
+    const first = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(dry.whole, first.whole);
+    try testing.expectEqual(dry.counts.get(.mail).rows, first.counts.get(.mail).rows);
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_z"));
+    try testing.expectEqual(0, try rows_of(t.db, .run, "yw_a00"));
+    const second = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(1, second.whole);
+    try testing.expectEqualStrings("yw_z", second.gone[0].id);
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a trim refuses a run folder that is a link" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    try tmp.dir.createDirPath(io, "victim");
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "user data" });
+    try tmp.dir.createDirPath(io, "runs");
+    try tmp.dir.symLink(io, "../victim", "runs/yw_s", .{ .is_directory = true });
+    const folder = try std.fs.path.join(arena, &.{ root, "runs", "yw_s" });
+    trim_folder(io, arena, folder, "", .report) catch {};
+    _ = try tmp.dir.statFile(io, "victim/keep.txt", .{});
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a trim never writes through a report that is a link" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "outside" });
+    try tmp.dir.createDirPath(io, "runs/yw_r");
+    try tmp.dir.symLink(io, "../../outside.txt", "runs/yw_r/" ++ REPORT_FILE, .{});
+    const folder = try std.fs.path.join(arena, &.{ root, "runs", "yw_r" });
+    trim_folder(io, arena, folder, "the report", .report) catch {};
+    const text = try tmp.dir.readFileAlloc(io, "outside.txt", arena, .limited(64));
+    try testing.expectEqualStrings("outside", text);
+}
