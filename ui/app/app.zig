@@ -2076,6 +2076,11 @@ pub const App = struct {
                 app.save_file_keep(&entry.file);
             }
         }
+        // Never show the previous worker while the new request is pending or fails.
+        app.diff.worker.clear();
+        app.take_diff(&.{});
+        app.diff.truncated = false;
+        app.diff.stale = false;
         const no_file: FileKeep = .{};
         app.load_file_keep(if (app.find_session_panel_keep(shown.text())) |i|
             &app.session_panel_keeps.items[i].file
