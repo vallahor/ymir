@@ -100,6 +100,9 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
   `no_tab_stop`, `control(ControlSize)`, `size(ControlSize)`, `semantic`, `accessible_label`,
   `label`, `tooltip`, `tooltip_with`, `overflow_hidden`, `overflow_x_hidden`,
   `overflow_y_hidden`, `overflow_y_scroll`, `cached(key)`.
+- Caller scroll: `child_offset(x, y)` moves the children of a clip box by the offset that the
+  caller keeps (the queue list, the ask card body). The element keeps no scroll state; for a
+  box that owns its offset and takes the wheel, use `overflow_y_scroll`.
 - Floating (gpui's `anchored`): `anchored()` takes the box out of the parent's flow and places it
   in window coordinates; `left(x)` and `top(y)` give the offset, `layer(Layer)` the draw order
   (`ymui.layer.Layer`, its z), `pointer_passthrough()` lets the pointer reach the boxes under it.
