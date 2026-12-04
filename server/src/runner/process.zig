@@ -8114,6 +8114,34 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
         "",
     ));
     const receiver: start_scout.Context = .{ .scout = &session_catalog.scout, .gate = .none };
+    {
+        const named_task = "Inspect b.txt:10-30 and alpha_two.";
+        var lines: std.Io.Writer.Allocating = .init(arena);
+        for (1..32) |n| try lines.writer.print("line {d}\n", .{n});
+        try tmp.dir.writeFile(io, .{ .sub_path = "root/b.txt", .data = lines.written() });
+        const commands: []const []const []const u8 = &.{
+            &.{ "init", "-q", "-b", "main" },
+            &.{ "add", "a.zig", "b.txt" },
+            &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture" },
+        };
+        for (commands) |command| {
+            const argv = try std.mem.concat(arena, []const u8, &.{ &.{ "git", "-C", root }, command });
+            const result = try std.process.run(arena, io, .{ .argv = argv });
+            try testing.expect(result.term.success());
+        }
+        const sha = try std.process.run(arena, io, .{ .argv = &.{ "git", "-C", root, "rev-parse", "HEAD" } });
+        try testing.expect(sha.term.success());
+        const named = try worker_start_notice(arena, named_task, .{
+            .id = "yw_named", .task = named_task,
+        }, &session_catalog.codemode, receiver, "");
+        const expected = try arena.print("Base {s}\nb.txt:10-30\n{s}a.zig:1-1\n{s}", .{
+            std.mem.trimEnd(u8, sha.stdout, "\n"), lines.written()[63 .. lines.written().len - 8],
+            "fn alpha_two() void {}\n",
+        });
+        errdefer std.debug.print("named first notice: {d} bytes\n{s}\n", .{ named.len, named });
+        try testing.expect(std.mem.find(u8, named, expected) != null);
+        try tmp.dir.writeFile(io, .{ .sub_path = "root/b.txt", .data = "source_fact_430af\n" });
+    }
     const recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\[{"path":"b.txt","queries":[{"id":"fact","op":"occurrences","pattern":"source_fact"}]}]
     , .{});
