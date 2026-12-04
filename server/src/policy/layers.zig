@@ -367,20 +367,32 @@ pub const Policy = struct {
         };
     }
 
+    fn descendant(path: []const u8, root: []const u8) bool {
+        return root.len > 0 and path.len > root.len and std.mem.startsWith(u8, path, root) and
+            (std.fs.path.isSep(root[root.len - 1]) or std.fs.path.isSep(path[root.len]));
+    }
+
+    fn worker_writable(policy: *const Policy, path: []const u8) bool {
+        const scratch = policy.roots.scratch;
+        if (descendant(path, scratch)) return true;
+        const workspace = policy.roots.workspace;
+        const paths = @import("../platform/paths.zig");
+        if (workspace.len == 0) return false;
+        if (std.fs.path.dirname(scratch)) |parent| {
+            // In a shared checkout the workspace includes the scratch of every run.
+            if (paths.is_inside(.native, parent, workspace) and
+                paths.is_inside(.native, path, parent)) return false;
+        }
+        return rules.glob_match(policy.workspace_glob, path);
+    }
+
     fn role_verdict(policy: *const Policy, subject: Action) Verdict {
         const allow: Verdict = .{ .decision = .allow, .layer = .role };
         switch (policy.role) {
             .main => return allow,
             .worker => {
                 if (subject.kind == .file_write) {
-                    const inside_workspace = policy.workspace_glob.len > 0 and
-                        rules.glob_match(policy.workspace_glob, subject.target);
-                    // A directory name is literal, even if the project path contains `*`.
-                    const scratch = policy.roots.scratch;
-                    const inside_tmp = scratch.len > 0 and subject.target.len > scratch.len and
-                        std.mem.startsWith(u8, subject.target, scratch) and
-                        std.fs.path.isSep(subject.target[scratch.len]);
-                    if (!inside_workspace and !inside_tmp) return .{
+                    if (!policy.worker_writable(subject.target)) return .{
                         .decision = .deny,
                         .layer = .role,
                         .rule = "role worker",

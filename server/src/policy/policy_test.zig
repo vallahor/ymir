@@ -469,6 +469,20 @@ test "roles: a worker writes in its worktree and asks before a push" {
     );
 }
 
+test "worker confinement: shared workspace reserves the scratch parent" {
+    const parent = "/project/.ymir/local/tmp";
+    var policy = try Policy.load(testing.allocator, &.{}, .{
+        .workspace = "/project",
+        .project = "/project",
+        .scratch = parent ++ "/own",
+    });
+    defer policy.deinit();
+    policy.role = .worker;
+    try testing.expectEqual(.deny, decide(&policy, .file_write, parent ++ "/other/file").decision);
+    try testing.expectEqual(.allow, decide(&policy, .file_write, parent ++ "/own/file").decision);
+    try testing.expectEqual(.allow, decide(&policy, .file_write, "/project/file").decision);
+}
+
 test "deny paths and floor paths" {
     var policy = try load(&.{ null, null, "{\"rules\":[{\"deny\":\"file.write docs/**\"}]}" });
     defer policy.deinit();
