@@ -2964,6 +2964,24 @@ const Runner = struct {
         }
     }
 
+    /// Sample the captured RGBA surface, in the same logical coordinates as `shot`.
+    fn expect_fill(runner: *Runner, at: headless.Point, want: headless.Rgb) !void {
+        if (at.x < 0 or at.y < 0 or at.x >= runner.width or at.y >= runner.height)
+            return runner.fail("expect-fill: point outside the frame");
+        var image = try runner.screen.inner.capture(runner.gpa);
+        defer image.deinit(runner.gpa);
+        const x: u32 = @intFromFloat(@floor(at.x * runner.density));
+        const y: u32 = @intFromFloat(@floor(at.y * runner.density));
+        if (x >= image.width or y >= image.height)
+            return runner.fail("expect-fill: point outside the captured image");
+        const rgb = image.pixel(x, y);
+        if (rgb[0] != want.r or rgb[1] != want.g or rgb[2] != want.b)
+            return runner.fail(try runner.scratch().print(
+                "pixel ({d},{d}) #{x:0>2}{x:0>2}{x:0>2}, want #{x:0>2}{x:0>2}{x:0>2}",
+                .{ x, y, rgb[0], rgb[1], rgb[2], want.r, want.g, want.b },
+            ));
+    }
+
     fn shot(runner: *Runner, path: []const u8, area: ?headless.Rect, scale: f32) !void {
         var image = try runner.screen.inner.capture(runner.gpa);
         defer image.deinit(runner.gpa);
@@ -3141,6 +3159,7 @@ const Runner = struct {
                     return runner.fail("the clipboard has it");
                 }
             },
+            .expect_fill => |item| try runner.expect_fill(item.at, item.color),
             .expect_color => |item| {
                 const index = runner.find(item.target, item.nth) orelse {
                     _ = try runner.box_of(item.target, item.nth);

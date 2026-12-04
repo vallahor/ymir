@@ -369,7 +369,6 @@ pub const Unsupported = enum(u8) {
     @"tabs-native",
     @"host-wire",
     @"oracle-ready",
-    @"expect-fill",
 };
 
 /// The command words, as a script writes them.
@@ -391,6 +390,7 @@ pub const CommandKind = enum(u8) {
     @"expect-clip",
     @"expect-not-clip",
     @"expect-color",
+    @"expect-fill",
     shot,
     dump,
     @"dump-color",
@@ -444,7 +444,6 @@ pub const CommandKind = enum(u8) {
     @"tabs-native",
     @"host-wire",
     @"oracle-ready",
-    @"expect-fill",
 };
 
 /// Two drawn texts and the occurrence of each (`expect-x`, `expect-y`, `expect-indent`,
@@ -489,6 +488,7 @@ pub const Command = union(enum) {
     expect_gap: Pair,
     expect_clip: Target,
     expect_not_clip: Span,
+    expect_fill: struct { at: Point, color: Rgb },
     expect_color: struct { target: Target, color: Rgb, nth: u16 },
     shot: struct { path: Span, area: ?Rect, scale: f32 },
     dump: struct { filter: Span, colors: bool },
@@ -1101,6 +1101,16 @@ fn decode(
             break :clip .{ .expect_clip = .{ .text = try script.add_text(gpa, wanted) } };
         },
         .@"expect-not-clip" => .{ .expect_not_clip = try script.add_text(gpa, argument(args, 0)) },
+        .@"expect-fill" => fill: {
+            if (args.len != 3) return error.BadArgument;
+            const x = try number_of(f32, args[0].text);
+            const y = try number_of(f32, args[1].text);
+            if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.BadArgument;
+            break :fill .{ .expect_fill = .{
+                .at = .{ .x = x, .y = y },
+                .color = try rgb_of(args[2].text),
+            } };
+        },
         .@"expect-color" => .{ .expect_color = .{
             .target = try target_of(parser, argument(args, 0)),
             .color = try rgb_of(argument(args, 1)),
@@ -1303,9 +1313,22 @@ fn decode(
         .@"tabs-native",
         .@"host-wire",
         .@"oracle-ready",
-        .@"expect-fill",
         => |tag| .{ .unsupported = @field(Unsupported, @tagName(tag)) },
     };
+}
+
+test "headless: expect-fill rejects extra arguments and non-finite coordinates" {
+    const gpa = std.testing.allocator;
+    var diagnostics: Diagnostics = .{};
+    for ([_][]const u8{ "1 2 #abcdef extra", "nan 2 #abcdef", "1 inf #abcdef" }) |args| {
+        const source = try gpa.print("expect-fill {s}", .{args});
+        defer gpa.free(source);
+        if (parse(gpa, std.testing.io, source, "", &diagnostics)) |value| {
+            var script = value;
+            script.deinit(gpa);
+            return error.ExpectedBadArgument;
+        } else |err| try std.testing.expectEqual(error.BadArgument, err);
+    }
 }
 
 test "headless: a key word is its key and its modifiers" {
