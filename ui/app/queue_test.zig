@@ -415,6 +415,20 @@ test "queue controls: a queued image draws its thumbnail under the bubble" {
         try t.expectEqual(30 * density, thumb.height);
         try t.expectEqual(thumb.y, image.y);
         try t.expectEqual(thumb.height, image.height);
+        // The outline is on all four sides at the image's drawn edge, drawn over the image.
+        const outline = try recorded_box(&s, "border ", "tag=img_thumb_box") orelse
+            return error.NoThumbBorder;
+        var sides: [32]u8 = undefined;
+        const widths = try std.mem.print(&sides, "width={d},{d},{d},{d}", .{
+            density, density, density, density,
+        });
+        try t.expect(std.mem.find(u8, outline.line, widths) != null);
+        try t.expectEqual(image.x, outline.box.x);
+        try t.expectEqual(image.y, outline.box.y);
+        try t.expectEqual(image.width, outline.box.width);
+        try t.expectEqual(image.height, outline.box.height);
+        const drawn = (try recorded_box(&s, "image ", "") orelse return error.NoImage).line;
+        try t.expect(@intFromPtr(outline.line.ptr) > @intFromPtr(drawn.ptr));
         const send = try bubble_box(&s, "queue_send");
         try t.expect(thumb.y + thumb.height <= send.y);
     }
