@@ -1,8 +1,8 @@
 # Parent assignment discovered after launch, without a synthetic child plan.
 size 1400 900
 wait "Supervise the stats" 5000
-wait "=worker: Count" #2 5000
-click "=worker: Count" #2
+wait "=worker: Count" 5000
+click "=worker: Count"
 wait "Counting now" 8000
 wait "planner"
 click "planner"
