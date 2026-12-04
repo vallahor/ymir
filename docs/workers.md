@@ -1,9 +1,93 @@
-# Nets
+# Workers and nets
 
-Status: this page is the contract of durable nets. The engine, the `net{}` helper, the wire methods
-and the viewer are not built yet. Each later lane builds one part on this page: a Lua prototype, the
-native engine, the codemode helper and the viewer. The user approved the feature on 2026-11-30
-(lesson 137, "durable nets").
+This page is the contract of the work that runs apart from the model's turn: workers and durable
+nets. Both are actors under the session or worker that started them, and one API commands both:
+`start`, `worker`, `msg`, `wait` and `plan` (lesson 176, "Actors and nets share one API"). The
+host side of workers (the scheduler, slots, worktrees, cleanup, the oracle) is in
+[how-ymir-works.md](how-ymir-works.md#7-workers-and-the-planner).
+
+## Actors
+
+An actor is a unit of work with an address, a parent and an end.
+
+- A **worker** is a run of the agent that another agent started. Its address is its run id
+  (`yw_...`). Its parent is the session (`sup:<session>`) or the worker that started it.
+- A **net run** is one start of a durable net. Its address is `net_<run>` (the run id is
+  `nr_<16 hex>`). Its owner is the session or worker that started it.
+- An actor ends once. Its parent gets one end notice as mail and does not poll for it.
+
+Workers think: each step that needs judgment is a model turn. Nets are the deterministic glue
+between them: a net waits, retries, joins and routes typed results without a model turn between
+firings. A net gives each step that needs judgment to a worker.
+
+## Start, msg, wait and plan
+
+| Call | A worker | A net run |
+|---|---|---|
+| start | `start{task, name?, model?, ...}` | `start{net = TEXT, tokens? = {PLACE = {TOKEN, ...}}}` |
+| status | `worker{id = "yw_..."}` | `worker{id = "net_<run>"}` |
+| stop | `worker{id, cancel = true}` | `worker{id = "net_<run>", cancel = true}` |
+| message | `msg{to = ID, text}` | `msg{to = "net_<run>", place = INBOX, text}` (see "The inbox table") |
+| wait for the end | `wait{ids = {ID}}` | `wait{mail = true}`: the end notice is mail |
+| plan step | `plan{}` starts a step's worker | not yet: a net is not a plan step owner |
+
+- `start{net}` takes only the fields `net` and `tokens`. Other fields refuse:
+  `start: unknown field task; fields: net, tokens`. A consultant, a reviewer and an oracle start no
+  net run.
+- `start{net}` validates the net, starts the run with the caller as its owner, and returns
+  `Started net_<run>; its end comes as mail. worker{id="net_<run>"}: status; cancel=true: stop.`
+  and the run receipt. A net that does not validate refuses with its md lines.
+- `worker{id = "net_<run>"}` shows the state, the token count of each place, the open operations
+  and the last error.
+- `worker{id = "net_<run>", cancel = true}` checks that the caller owns the run, ends the run's
+  open worker operations and stops the run. A run that already ended has nothing to cancel.
+- `wait{ids = {"net_<run>"}}` is not built: it refuses with
+  `wait: net_<run> is a net run; its end comes as mail: wait{mail=true}`.
+- The end notice of a net run is one mail row from `ymir` to the owner:
+  `net NAME (RUN) STATE`, with `: FAILURE` when the run failed. It wakes a sleeping worker like the
+  end notice of a worker.
+
+### Which net controls go behind `worker{}`
+
+| Control | Where |
+|---|---|
+| status | `worker{id}` |
+| stop | `worker{id, cancel = true}` |
+| check (validate, no run) | internal: `start{net}` validates first; the GUI editor validates each change |
+| edit | internal: the GUI and plugins, through `x-ymir/net/*`; a later `worker{id, edit, base}` option |
+| pause, resume | internal: the GUI and plugins; a later `worker{id, pause = true}` option |
+| step, drive | internal: the host's net driver and the engine tests |
+
+The `net{}` codemode helper still implements every control (see "The whole process"). It stays
+while tests and the built-in nets depend on it; the workers API is the route for the model.
+
+## Strategies
+
+A strategy is a named net that a start can use instead of a net text. The resolution is not built
+yet. This is its design:
+
+- `strategy` already names the supervision strategy of a worker start (`one_for_all`,
+  `rest_for_one`). A net strategy gets its own field, `start{net_strategy = NAME, tokens?}`, so
+  the two never clash.
+- A name resolves in this order, the first hit wins: the session, the project (a saved net file or
+  a project.db row), a plugin, then the strategies baked into the binary. A name that the model or
+  the user made overrides a baked one with the same name.
+- An unknown name refuses and lists the known names.
+- A later lookup can map a task kind to a default strategy (session, then project, then baked), or
+  point to a strategies skill. It runs before the baked names, so the order above stays valid.
+- Nothing is baked yet. The first baked strategies are the built-in nets
+  [lane](nets/lane.md) and [integrate](nets/integrate.md) (decision
+  `default-net-strategies-ship-native-in-the-binary-lua-or-nati.md`).
+
+## Recovery and policy of workers
+
+- A worker survives a host restart: a running run is queued again (`host_restart`), and a sleeping
+  run stays asleep without a process. A net run is recovered by its engine (see "Durability and
+  recovery").
+- A worker meets the policy of its worker chain: a child is never wider than its parent. A net's
+  effects meet the policy of the session that owns the run (see "Policy").
+
+## Nets
 
 A net is a small program that runs without the model. It is a Petri net: places hold tokens, and
 transitions move tokens from place to place. A transition can run one effect: a command, a check, a
@@ -622,9 +706,10 @@ The model, the user and a plugin can edit the same run. A digest fences each edi
 1. **Write.** Copy the nearest example and change it. Write the Markdown text, or the Lua table.
 2. **Validate.** `net{check = TEXT}` returns the canonical text and its digest, or the refusals with
    their md lines. Nothing runs.
-3. **Start.** `net{start = TEXT or NAME, tokens = {PLACE = {TOKEN, ...}}}` validates the net, folds
-   `init`, adds the start tokens and returns the run id and the digest.
-4. **Watch.** `net{status = RUN}` returns the state, the token count of each place, the open
+3. **Start.** `start{net = TEXT, tokens = {PLACE = {TOKEN, ...}}}` (or
+   `net{start = TEXT or NAME, tokens = ...}`) validates the net, folds `init`, adds the start
+   tokens and returns the address `net_<run>` and the digest.
+4. **Watch.** `worker{id = "net_<run>"}` (or `net{status = RUN}`) returns the state, the token count of each place, the open
    operations and the last error. `tokens[PLACE]` lists canonical Lua literals (strings), oldest
    first, for places with no outgoing arc to a transition. Status text shows the same literals.
    The preview spends at most `token_bytes` bytes of literals across all places in table order;
@@ -633,7 +718,7 @@ The model, the user and a plugin can edit the same run. A digest fences each edi
    `paused` or `failed`.
 6. **Pause, step, resume.** `pause` stops new firings. `step` fires one firing of the first enabled
    transition of a paused run. `resume` goes on, and settles a failed `T.done` again.
-7. **Stop.** `stop` ends the run: it cancels the open operations (it ends a worker run, kills a
+7. **Stop.** `worker{id = "net_<run>", cancel = true}` (or `stop`) ends the run: it cancels the open operations (it ends a worker run, kills a
    command, withdraws a question) and settles each with `outcome = "interrupted"`.
 8. **Recover.** The engine recovers each run when the host starts. Nobody calls it.
 

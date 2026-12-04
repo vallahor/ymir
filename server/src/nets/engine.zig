@@ -1,4 +1,4 @@
-//! The engine of a net run (docs/nets.md, "Semantics", "Durability and recovery"). A run is a
+//! The engine of a net run (docs/workers.md, "Semantics", "Durability and recovery"). A run is a
 //! fold of its log: each change is one event, committed to project.db before the run shows
 //! it, and recovery applies the same events with the same function. The public functions here
 //! own the loops and the state of a run; the block runner (blocks.zig), the store (store.zig)
@@ -61,7 +61,7 @@ pub const Op = struct {
     res: []const u8 = "",
 };
 
-/// What recovery does with an open operation (docs/nets.md, "Recovery").
+/// What recovery does with an open operation (docs/workers.md, "Recovery").
 pub const Recovery = enum {
     /// The deadline is stored: `tick` settles it.
     wait_deadline,
@@ -567,7 +567,7 @@ const Failure = struct {
     located: bool = false,
 };
 
-/// The failure text: `NAME.md:LINE: T.KIND: MESSAGE` (docs/nets.md, "Guards and blocks").
+/// The failure text: `NAME.md:LINE: T.KIND: MESSAGE` (docs/workers.md, "Guards and blocks").
 fn failure_text(
     scratch: Allocator,
     net: *const markdown.Net,
@@ -840,7 +840,7 @@ pub fn round(
     return .ended;
 }
 
-/// Fires at most one firing of the first enabled transition of a paused run (docs/nets.md,
+/// Fires at most one firing of the first enabled transition of a paused run (docs/workers.md,
 /// "The whole process"). The run stays paused unless it fails or ends.
 pub fn step(
     run: *Run,
@@ -1315,7 +1315,7 @@ pub fn settle(
     return .settled;
 }
 
-/// Settles each open operation as interrupted before a stop (docs/nets.md, "The whole process").
+/// Settles each open operation as interrupted before a stop (docs/workers.md, "The whole process").
 /// A worker's status is `cancelled`. An operation whose `T.done` failed keeps its result.
 fn interrupt_open(run: *Run, gpa: Allocator, scratch: Allocator, db: Db, now_ms: i64) Error!void {
     var numbers: std.ArrayList(u32) = .empty;
@@ -1478,7 +1478,7 @@ pub const Put = union(enum) {
     refused: []const u8,
 };
 
-/// Puts one token on an inbox place: a message to the run (docs/nets.md, "Inbox"). A paused
+/// Puts one token on an inbox place: a message to the run (docs/workers.md, "Inbox"). A paused
 /// or failed run keeps the token until it runs again.
 pub fn put_message(
     run: *Run,
@@ -1603,7 +1603,7 @@ fn same_inputs(
 
 // ---- Results.
 
-/// The `res` literal of any effect handler result, with sorted keys (docs/nets.md, "Handlers").
+/// The `res` literal of any effect handler result, with sorted keys (docs/workers.md, "Handlers").
 pub fn res_of(arena: Allocator, result: handlers.Result) Allocator.Error![]const u8 {
     return switch (result) {
         .record => |record| res_of_record(arena, record),

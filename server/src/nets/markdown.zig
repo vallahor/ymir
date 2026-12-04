@@ -1,4 +1,4 @@
-//! The Markdown form of a net (docs/nets.md, "The Markdown format"): the parser turns the text
+//! The Markdown form of a net (docs/workers.md, "The Markdown format"): the parser turns the text
 //! into a `Net` or into its refusals with their md lines, and the printer writes the one
 //! canonical text of a `Net`. The parser is one loop over the lines with a part state; it does
 //! not recurse. Names stay text (an open set); handlers and limits are enums.
@@ -115,7 +115,7 @@ pub const Net = struct {
     notes: []const u8 = "",
 };
 
-/// The kinds of refusal, in the order of the refusals table of docs/nets.md.
+/// The kinds of refusal, in the order of the refusals table of docs/workers.md.
 pub const RefusalKind = enum {
     title,
     net_name,
@@ -526,7 +526,7 @@ const Parser = struct {
         try parser.place_lines.append(parser.arena, number);
     }
 
-    /// A row of `## Inbox`: the place takes messages (docs/nets.md, "The Markdown format").
+    /// A row of `## Inbox`: the place takes messages (docs/workers.md, "The Markdown format").
     fn inbox_row(parser: *Parser, number: u32, cells: []const []const u8) Error!void {
         const name = cells[0];
         const found = parser.place_of(name) orelse {
@@ -913,7 +913,7 @@ fn split_lines(arena: Allocator, text: []const u8) Error![]const []const u8 {
     return lines.items;
 }
 
-/// Writes the canonical text of `net` (docs/nets.md, "The canonical form").
+/// Writes the canonical text of `net` (docs/workers.md, "The canonical form").
 pub fn print(net: *const Net, writer: *Writer) Writer.Error!void {
     try writer.print("# net {s}\n\n## Purpose\n\n{s}\n", .{ net.name, net.purpose });
     var limits_open = false;

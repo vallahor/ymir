@@ -125,7 +125,7 @@ pub const NetOp = struct {
 };
 
 /// The newest fired operations of the project's nets, from the net log in project.db
-/// (docs/nets.md, "The net log"). A net starts a worker with the operation id `RUN.N` as its
+/// (docs/workers.md, "The net log"). A net starts a worker with the operation id `RUN.N` as its
 /// request id, so the worker's run id is `request_run_id(owner, "RUN.N")`. A project.db with no
 /// net log gives none.
 pub fn load_net_ops(arena: std.mem.Allocator, db: store.Db) ReadError![]const NetOp {

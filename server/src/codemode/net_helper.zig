@@ -1,4 +1,4 @@
-//! The `net{}` codemode helper (docs/nets.md): validate, start, inspect, edit, control, step,
+//! The `net{}` codemode helper (docs/workers.md): validate, start, inspect, edit, control, step,
 //! drive and list durable nets in `project.db`. Each operation returns structured fields plus a
 //! compact receipt string so scripts can branch on fields and emit concise evidence.
 const std = @import("std");

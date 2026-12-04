@@ -815,9 +815,9 @@ const MsgArgs = struct {
     urgent: bool = false,
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
-    /// A repeat with the same request id sends nothing (docs/nets.md, decision 11).
+    /// A repeat with the same request id sends nothing (docs/workers.md, decision 11).
     request_id: []const u8 = "",
-    /// The inbox place of a net run; `to` is "net_<run>" (docs/nets.md, "Inbox").
+    /// The inbox place of a net run; `to` is "net_<run>" (docs/workers.md, "Inbox").
     place: []const u8 = "",
 };
 
@@ -4508,7 +4508,7 @@ fn ask_user(
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
     const caller = coordination.coordinator.caller;
-    // A repeat of a request id asks nothing: it returns the first answer (docs/nets.md,
+    // A repeat of a request id asks nothing: it returns the first answer (docs/workers.md,
     // decision 11). The card reads only `questions`.
     const Keyed = struct { request_id: []const u8 = "" };
     const keyed = std.json.parseFromSliceLeaky(Keyed, arena, args_json, .{

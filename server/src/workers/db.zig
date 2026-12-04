@@ -1215,7 +1215,7 @@ fn kv_get(db: Db, buffer: []u8, key: []const u8) Error!?[]const u8 {
 
 // ---- request ids ----------------------------------------------------------------------
 
-/// The longest request id. A request id names one effect of one caller (docs/nets.md,
+/// The longest request id. A request id names one effect of one caller (docs/workers.md,
 /// decision 11): a repeat with the same id finds the first effect and adds nothing.
 pub const REQUEST_ID_BYTES_MAX: u32 = 128;
 /// The longest first result that a request id keeps.

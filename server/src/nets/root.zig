@@ -1,4 +1,4 @@
-//! Durable nets: the handlers of a transition and their typed result records (docs/nets.md).
+//! Durable nets: the handlers of a transition and their typed result records (docs/workers.md).
 
 pub const blocks = @import("blocks.zig");
 pub const engine = @import("engine.zig");

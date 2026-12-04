@@ -1195,7 +1195,7 @@ pub const WorkerStartOptions = struct {
     restart: run_module.Restart = .transient,
     priority: i32 = 0,
     /// A repeat of a start with the same request id starts nothing and returns the first
-    /// result (docs/nets.md, decision 11); "": none.
+    /// result (docs/workers.md, decision 11); "": none.
     request_id: []const u8 = "",
 };
 
@@ -2245,7 +2245,7 @@ pub const MsgArgs = struct {
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
     /// A send or call: a repeat with the same request id sends nothing and returns the
-    /// mail of the first (docs/nets.md, decision 11); "": none.
+    /// mail of the first (docs/workers.md, decision 11); "": none.
     request_id: []const u8 = "",
     /// The place of a net run that takes the text as a token; `to` is "net_<run>". "": none.
     place: []const u8 = "",
@@ -2721,7 +2721,7 @@ pub const NET_PREFIX = "net_";
 const NET_RUN_PREFIX = NET_PREFIX ++ "nr_";
 
 /// msg{to="net_<run>", place, text}: the text, as a Lua string, becomes a token on an inbox
-/// place of the run (docs/nets.md, "Inbox"). The host's driver sees it on the next poke.
+/// place of the run (docs/workers.md, "Inbox"). The host's driver sees it on the next poke.
 fn msg_net(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
     if (!std.mem.startsWith(u8, args.to, NET_PREFIX)) return coordinator.refuse(
         arena,

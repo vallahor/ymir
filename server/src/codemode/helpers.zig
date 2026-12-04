@@ -146,7 +146,7 @@ pub const Spec = struct {
     usage: []const u8,
     returns: []const u8,
     /// Named fields the helper also takes that its usage, its refusals and its contract do
-    /// not name: those texts keep the reference bytes (msg's `place`, docs/nets.md "Inbox").
+    /// not name: those texts keep the reference bytes (msg's `place`, docs/workers.md "Inbox").
     hidden: []const []const u8 = &.{},
 };
 
@@ -7559,7 +7559,7 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
 }
 
 /// net{check|start|status|edit|pause|resume|stop|step|drive|list, ...}: validates, runs and
-/// controls durable Petri nets in project.db (docs/nets.md).
+/// controls durable Petri nets in project.db (docs/workers.md).
 fn lua_net(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try check_named(ev, .net, lib.arg(args, 0), c.from_lua);
