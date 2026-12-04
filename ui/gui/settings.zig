@@ -25,6 +25,8 @@ pub const Display = struct {
         var options: ymui.context.Options = .{
             .reduce_motion = display.reduce_motion,
             .log_drag = display.log_drag,
+            // The window never ends on a full element budget: it draws what fits.
+            .draw_on_overflow = true,
         };
         for (&options.theme.styles.values) |*style| style.hover_fade = display.hover_fades;
         return options;

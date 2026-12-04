@@ -123,6 +123,21 @@ pub const Store = struct {
         store.active_depth = 0;
         store.closing_depth = 0;
     }
+    /// A build that stopped early: the rows that built in this frame record nothing, as their
+    /// children can be cut. A replayed row keeps its marker and draws its record.
+    pub fn abandon(store: *Store) void {
+        for (store.rows) |*row| {
+            switch (row.mode) {
+                .build, .compare => {
+                    row.mode = .absent;
+                    row.valid = false;
+                },
+                .absent, .replay, .retained => {},
+            }
+        }
+        store.active_depth = 0;
+        store.closing_depth = 0;
+    }
 };
 
 /// Call immediately after opening the root. Build its children only on true, then call end.
@@ -253,7 +268,11 @@ fn replay_declarations(ctx: *Context, row: *const Row, slot: Slot) context.Error
     const s = &row.snapshot;
     if (row.first.data + s.count.data > ctx.options.elements_max or
         ctx.ids.count() + s.count.data > ctx.options.elements_max or
-        row.first.stops + s.count.stops > ctx.tabs.stops.capacity) return error.ElementsFull;
+        row.first.stops + s.count.stops > ctx.tabs.stops.capacity)
+    {
+        ctx.note_overflow(row.source);
+        return error.ElementsFull;
+    }
     _ = try ctx.add_text(s.text[0..s.count.text]);
     for (s.data[0..s.count.data], s.declarations[0..s.count.data]) |local, decl| {
         const data = shift_data(local, 0, row.first.text);
