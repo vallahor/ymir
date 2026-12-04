@@ -176,6 +176,17 @@ limit hold. The refusals:
 | `msg to a net needs place=: msg{to="net_RUN", place="P", text="..."}` | no `place` |
 | `msg: place= needs a net address: to="net_<run>"` | a `place` with another address |
 
+For example, suppose run `nr_2` declares `job` in its inbox and has room for one token:
+
+```lua
+return msg{to="net_nr_2", place="job", text="by script"}.text
+```
+
+The reply is `Put a token on place "job" of net run nr_2.` The token on `job` is the string
+`"by script"`. If you omit `place`, the receiver refuses the send:
+`msg to a net needs place=: msg{to="net_nr_2", place="P", text="..."}`.
+The [script test](../server/src/workers/tools_test.zig#L523) checks both the reply and the token.
+
 ### The transitions table
 
 The header is `| transition | in | out | handler | note |`, then `|---|---|---|---|---|`,
@@ -673,6 +684,7 @@ Each example is a complete net in the canonical form. Copy the nearest one.
 
 - [pr-until-green](nets/examples/pr-until-green.md): watch the PR checks; a worker fixes each
   failure, at most 3 times.
+- [inbox-lane](nets/examples/inbox-lane.md): check this inbox example at a worker’s clean commit.
 - [lane-gate-merge](nets/examples/lane-gate-merge.md): a worker lane, a gate on its commit, and a
   merge of that commit only.
 - [bench-chain](nets/examples/bench-chain.md): one build, then N bench rounds, then one report.
