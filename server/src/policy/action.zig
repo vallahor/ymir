@@ -161,6 +161,8 @@ pub const Roots = struct {
     project: []const u8 = "",
     workspace: []const u8 = "",
     tmp: []const u8 = "",
+    /// The per-run folder exported as YMIR_SCRATCH, not the system @tmp root.
+    scratch: []const u8 = "",
 };
 
 test "kind words parse back" {

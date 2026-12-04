@@ -427,7 +427,12 @@ test "roles: a worker writes in its worktree and asks before a push" {
     var policy = try Policy.load(
         testing.allocator,
         &.{},
-        .{ .home = "/h", .project = "/p", .workspace = "/p/.ymir/local/worktrees/w", .tmp = "/t" },
+        .{
+            .home = "/h",
+            .project = "/p",
+            .workspace = "/p/.ymir/local/worktrees/w",
+            .scratch = "/t",
+        },
     );
     defer policy.deinit();
     policy.role = .worker;
