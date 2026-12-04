@@ -11,5 +11,12 @@ case "$*" in
 {"window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}
 JSON
 ;;
+  models) echo 'Fetching available models...' >&2; printf '%s\t%s\n' \
+    gemini-4-neon-high 'Gemini 4 Neon (High)' \
+    gemini-4-neon-low 'Gemini 4 Neon (Low)' \
+    gemini-4-carbon-medium 'Gemini 4 Carbon (Medium)' \
+    gemini-pro-orchestrator 'Orchestrator (Carbon)' \
+    claude-opus-5-5-low 'Claude Opus 5.5 (Low)' \
+    claude-opus-5-5-high 'Claude Opus 5.5 (High)';;
   *) exit 2;;
 esac

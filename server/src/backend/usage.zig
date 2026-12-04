@@ -43,25 +43,9 @@ pub fn limits(
     const path = read_path_override(arena, io, env) catch return error.Unavailable;
     const exe = (descriptor.find_executable(arena, io, &products.ANTIGRAVITY, env, path) catch
         return error.Unavailable) orelse return error.Unavailable;
-    var child_env: std.process.Environ.Map = .init(arena);
-    const names = [_][]const u8{
-        "HOME", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-    };
-    for (names) |name| {
-        if (env.get(name)) |value| child_env.put(name, value) catch return error.Unavailable;
-    }
-    const timeout: std.Io.Timeout = .{
-        .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake },
-    };
-    const result = std.process.run(arena, io, .{
-        .argv = &.{ exe, "usage", "--output-format", "json" },
-        .environ_map = &child_env,
-        .stdout_limit = .limited(OUTPUT_BYTES_MAX),
-        .stderr_limit = .limited(OUTPUT_BYTES_MAX),
-        .timeout = timeout.toDeadline(io),
-    }) catch return error.Unavailable;
-    if (!result.term.success()) return error.Unavailable;
-    const response = std.json.parseFromSliceLeaky(Envelope, arena, result.stdout, .{
+    const args = [_][]const u8{ "usage", "--output-format", "json" };
+    const stdout = try run_cli(arena, io, exe, env, &args, timeout_ms);
+    const response = std.json.parseFromSliceLeaky(Envelope, arena, stdout, .{
         .ignore_unknown_fields = true,
     }) catch return error.Unavailable;
     var quota: Limits = undefined;
@@ -89,6 +73,51 @@ pub fn limits(
         }
     }
     return quota;
+}
+
+/// `agy models`: one `<id>\t<name>` line per model and effort (agy 1.5.24); the caller parses.
+pub fn list_models(
+    arena: Allocator,
+    io: std.Io,
+    exe: []const u8,
+    env: *const std.process.Environ.Map,
+    timeout_ms: u32,
+) error{Unavailable}![]const u8 {
+    return run_cli(arena, io, exe, env, &.{"models"}, timeout_ms);
+}
+
+/// Runs one read-only `agy` subcommand with a bounded time and output, and only the variables
+/// that locate the user's own agy install and sign-in.
+fn run_cli(
+    arena: Allocator,
+    io: std.Io,
+    exe: []const u8,
+    env: *const std.process.Environ.Map,
+    args: []const []const u8,
+    timeout_ms: u32,
+) error{Unavailable}![]const u8 {
+    var child_env: std.process.Environ.Map = .init(arena);
+    const names = [_][]const u8{
+        "HOME", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    };
+    for (names) |name| {
+        if (env.get(name)) |value| child_env.put(name, value) catch return error.Unavailable;
+    }
+    const argv = arena.alloc([]const u8, args.len + 1) catch return error.Unavailable;
+    argv[0] = exe;
+    @memcpy(argv[1..], args);
+    const timeout: std.Io.Timeout = .{
+        .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake },
+    };
+    const result = std.process.run(arena, io, .{
+        .argv = argv,
+        .environ_map = &child_env,
+        .stdout_limit = .limited(OUTPUT_BYTES_MAX),
+        .stderr_limit = .limited(OUTPUT_BYTES_MAX),
+        .timeout = timeout.toDeadline(io),
+    }) catch return error.Unavailable;
+    if (!result.term.success()) return error.Unavailable;
+    return result.stdout;
 }
 
 /// Reads an optional `backends.antigravity.path` override from the user's global settings file.

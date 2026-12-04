@@ -63,57 +63,86 @@ const HANDOFF_TURNS_MAX: usize = 64;
 const HANDOFF_HEADER =
     "Earlier conversation turns in this session (continued on this model):\n\n";
 
-/// Published Antigravity model rows (`antigravity/<id>`), offered only when L0 discovery succeeds.
+/// Antigravity model rows (`antigravity/<id>`) when `agy models` gives none; the list of
+/// agy 1.5.24. Offered only when L0 discovery succeeds.
 pub const ANTIGRAVITY_MODELS = [_]agent_module.Model{
-    .{
-        .provider = ANTIGRAVITY_PROVIDER,
-        .id = "gemini-4-neon",
-        .name = "Gemini 4 Neon (Antigravity)",
-        .context_window = ANTIGRAVITY_WINDOW,
-    },
-    .{
-        .provider = ANTIGRAVITY_PROVIDER,
-        .id = "gemini-4-carbon",
-        .name = "Gemini 4 Carbon (Antigravity)",
-        .context_window = ANTIGRAVITY_WINDOW,
-    },
-    .{
-        .provider = ANTIGRAVITY_PROVIDER,
-        .id = "gemini-4-argon",
-        .name = "Gemini 4 Argon (Antigravity)",
-        .context_window = ANTIGRAVITY_WINDOW,
-    },
-    .{
-        .provider = ANTIGRAVITY_PROVIDER,
-        .id = "gemini-4-hydrogen",
-        .name = "Gemini 4 Hydrogen (Antigravity)",
-        .context_window = ANTIGRAVITY_WINDOW,
-    },
-    .{
-        .provider = ANTIGRAVITY_PROVIDER,
-        .id = "gemini-3.8-flash",
-        .name = "Gemini 3.8 Flash (Antigravity)",
-        .context_window = ANTIGRAVITY_WINDOW,
-    },
-    .{
-        .provider = ANTIGRAVITY_PROVIDER,
-        .id = "claude-opus-5-5",
-        .name = "Claude Opus 5.5 (Antigravity)",
-        .context_window = ANTIGRAVITY_WINDOW,
-    },
-    .{
-        .provider = ANTIGRAVITY_PROVIDER,
-        .id = "claude-sonnet-5-5",
-        .name = "Claude Sonnet 5.5 (Antigravity)",
-        .context_window = ANTIGRAVITY_WINDOW,
-    },
-    .{
-        .provider = ANTIGRAVITY_PROVIDER,
-        .id = "gpt-oss-120b-medium",
-        .name = "GPT-OSS 120B Medium (Antigravity)",
-        .context_window = ANTIGRAVITY_WINDOW,
-    },
+    antigravity_row("gemini-4-neon", "Gemini 4 Neon (Antigravity)"),
+    antigravity_row("gemini-4-carbon", "Gemini 4 Carbon (Antigravity)"),
+    antigravity_row("gemini-4-hydrogen", "Gemini 4 Hydrogen (Antigravity)"),
+    antigravity_row("gemini-pro-orchestrator-neon", "Orchestrator (Neon) (Antigravity)"),
+    antigravity_row("gemini-pro-orchestrator", "Orchestrator (Carbon) (Antigravity)"),
+    antigravity_row("gemini-pro-orchestrator-argon", "Orchestrator (Argon) (Antigravity)"),
+    antigravity_row("claude-opus-5-5", "Claude Opus 5.5 (Antigravity)"),
+    antigravity_row("claude-sonnet-5-5", "Claude Sonnet 5.5 (Antigravity)"),
 };
+
+fn antigravity_row(id: []const u8, name: []const u8) agent_module.Model {
+    return .{
+        .provider = ANTIGRAVITY_PROVIDER,
+        .id = id,
+        .name = name,
+        .context_window = ANTIGRAVITY_WINDOW,
+    };
+}
+
+/// The effort suffixes of `agy models` ids. ACP takes the effort as the `thought_level`
+/// option, so a listed `<model>-<effort>` is one `<model>` row for the effort selector.
+const AntigravityEffort = enum { low, medium, high, xhigh };
+const ANTIGRAVITY_MODELS_MAX = 64;
+const ANTIGRAVITY_MODELS_TIMEOUT_MS = 15_000;
+
+/// The `agy models` rows, read once per cache; the fixed table when the read gives no row.
+fn antigravity_models(
+    arena: Allocator,
+    io: std.Io,
+    cache: *descriptor.DiscoveryCache,
+    exe: []const u8,
+    environ: *const std.process.Environ.Map,
+) Allocator.Error![]const agent_module.Model {
+    if (cache.antigravity_models == null) {
+        var memory: std.heap.ArenaAllocator = .init(cache.gpa);
+        defer memory.deinit();
+        const text = backend.usage.list_models(
+            memory.allocator(),
+            io,
+            exe,
+            environ,
+            ANTIGRAVITY_MODELS_TIMEOUT_MS,
+        ) catch "";
+        cache.antigravity_models = try cache.gpa.dupe(u8, text);
+    }
+    const rows = try antigravity_rows(arena, cache.antigravity_models.?);
+    if (rows.len == 0) return &ANTIGRAVITY_MODELS;
+    return rows;
+}
+
+/// Parses `<id>\t<name>` lines: the effort suffix leaves the id and the name, and one row
+/// stays per model, in the listed order.
+fn antigravity_rows(arena: Allocator, text: []const u8) Allocator.Error![]agent_module.Model {
+    var list: std.ArrayList(agent_module.Model) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        if (list.items.len >= ANTIGRAVITY_MODELS_MAX) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        var id, var name = std.mem.cutScalar(u8, line, '\t') orelse continue;
+        if (std.mem.findLast(u8, id, "-")) |dash| {
+            if (std.meta.stringToEnum(AntigravityEffort, id[dash + 1 ..]) != null) {
+                id = id[0..dash];
+                if (std.mem.findLast(u8, name, " (")) |paren| name = name[0..paren];
+            }
+        }
+        if (id.len == 0 or name.len == 0) continue;
+        for (list.items) |prior| {
+            if (std.mem.eql(u8, prior.id, id)) break;
+        } else try list.append(arena, .{
+            .provider = ANTIGRAVITY_PROVIDER,
+            .id = try arena.dupe(u8, id),
+            .name = try arena.print("{s} (Antigravity)", .{name}),
+            .context_window = ANTIGRAVITY_WINDOW,
+        });
+    }
+    return list.items;
+}
 
 /// Closed routing decision for a `provider/model` identifier.
 pub const RouteDecision = union(enum) {
@@ -199,8 +228,15 @@ pub fn discovered_models(
         const desc = products.descriptor_for(id);
         const cfg = overrides.for_id(id);
         const found = try cache.discover(io, clock, &probe_guard, .full, desc, environ, cfg.path);
-        if (found.is_offered()) {
-            try list.appendSlice(arena, models_for(id));
+        switch (found) {
+            .ready => |ready| switch (id) {
+                .@"claude-code" => try list.appendSlice(arena, models_for(id)),
+                .antigravity => try list.appendSlice(
+                    arena,
+                    try antigravity_models(arena, io, cache, ready.exe_path, environ),
+                ),
+            },
+            .not_found, .too_old, .probe_failed => {},
         }
     }
     return list.items;
