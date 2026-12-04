@@ -74,6 +74,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `ListRow` | kit/list_row.zig | ComponentsPage.zig:286 | 1 |
 | `Picker` | kit/picker.zig | ComponentsPage.zig:283 | 2 |
 | `ToastCard` | kit/toast_card.zig | none | 5 |
+| `DialogHeader` | kit/dialog_header.zig | ComponentsPage.zig section_kit | 6 |
 
 `SettingsPage` and `ToastCard` have no gallery entry yet.
 
@@ -521,6 +522,25 @@ the notice size and a popup shadow.
 const box = ToastCard.new(ctx, border).key(card.at);
 } else _ = box.child(ToastCard.message(toast.text()));
 _ = box.child(ToastCard.action(ctx, "toast_button", label).on_click(listener));
+```
+
+### DialogHeader
+
+The title row of a modal card: the bold title at the left, clipped to the space it has, and the
+close button (Close (Esc)) at the right, md apart. `DialogHeader.body(width)` is the column under
+it: its parts sm apart, toolbar_pad below the title. The save layout, End session and worker
+cleanup dialogs use them.
+
+- Chain: `DialogHeader.new(title, look)` (`Look`: `width`, `title_tag`), then
+  `.child(DialogHeader.close(name))`.
+- Begin/end: `DialogHeader.show(ctx, @src(), title, look)` returns true when the close button
+  fired (`look.close_tag` tags it); `DialogHeader.body(width)` with `Tree.begin_and_close`.
+
+```zig
+// ui/ymui/ComponentsPage.zig section_kit
+.child(DialogHeader.new("DialogHeader", .{
+// ui/app/EndSession.zig
+if (try DialogHeader.show(ctx, @src(), title, .{
 ```
 
 ## Settings
