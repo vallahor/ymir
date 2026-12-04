@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const db_module = @import("db.zig");
 const Actor = @import("actor.zig");
+const paths = @import("../platform/paths.zig");
 const search = @import("../search/search.zig");
 
 const Db = db_module.Db;
@@ -400,24 +401,43 @@ fn delete_one(db: Db, sql: [:0]const u8, json: []const u8) Error!void {
     _ = try statement.step();
 }
 
-/// Deletes every entry of run folder `folder` except `REPORT_FILE`, then writes `report` there
-/// (empty: none). `all` keeps the whole folder; a missing folder is no error.
+/// Deletes every entry of the run folder of `id` under project `root`
+/// (`<root>/.ymir/local/runs/<id>`) except `REPORT_FILE`, then writes `report` there (empty:
+/// none). `all` keeps the whole folder; a missing folder is no error.
+///
+/// It acts in that one folder only. An `id` that is not a run id is `error.BadName`. A run
+/// folder that is a link, or a `REPORT_FILE` that is not a plain file, is `error.NotPlain`, and
+/// nothing changes. A link among the other entries is removed; its target is not touched.
 pub fn trim_folder(
     io: Io,
     arena: Allocator,
-    folder: []const u8,
+    root: []const u8,
+    id: []const u8,
     report: []const u8,
     keep: RunFolder,
 ) TrimError!void {
+    if (!run_id_valid(id)) return error.BadName;
+    const folder = try paths.run_file(arena, .native, root, .run, id);
     switch (keep) {
         .all => return,
         .report => {},
     }
-    var dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch |err| switch (err) {
+    // No follow: the open of a link fails (`SymLinkLoop`, or `NotDir` on some systems).
+    const options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+    var dir = Io.Dir.cwd().openDir(io, folder, options) catch |err| switch (err) {
         error.FileNotFound => return,
+        error.SymLinkLoop, error.NotDir => return error.NotPlain,
         else => |rest| return rest,
     };
     defer dir.close(io);
+    // Before the first delete: a refusal changes nothing.
+    const no_follow: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
+    if (dir.statFile(io, REPORT_FILE, no_follow)) |stat| {
+        if (stat.kind != .file) return error.NotPlain;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |rest| return rest,
+    }
     // Names first: a delete while the iterator reads the folder can skip entries.
     var names: std.ArrayList([]const u8) = .empty;
     var iterator = dir.iterate();
@@ -426,12 +446,36 @@ pub fn trim_folder(
         if (std.mem.eql(u8, entry.name, REPORT_FILE)) continue;
         try names.append(arena, try arena.dupe(u8, entry.name));
     }
+    // `deleteTree` removes a link itself and opens no folder through a link.
     for (names.items) |name| try dir.deleteTree(io, name);
-    if (report.len > 0) try dir.writeFile(io, .{ .sub_path = REPORT_FILE, .data = report });
+    if (report.len == 0) return;
+    // A new file, never an open of the old name: a link put there after the check gets no text.
+    dir.deleteFile(io, REPORT_FILE) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => |rest| return rest,
+    };
+    try dir.writeFile(io, .{
+        .sub_path = REPORT_FILE,
+        .data = report,
+        .flags = .{ .exclusive = true },
+    });
 }
 
-pub const TrimError = error{TooManyEntries} || Allocator.Error || Io.Dir.OpenError ||
-    Io.Dir.Iterator.Error || Io.Dir.DeleteTreeError || Io.Dir.WriteFileError;
+/// A worker run id: `yw_` and letters, digits, `_` or `-`. No separator and no `..` can pass.
+fn run_id_valid(id: []const u8) bool {
+    if (id.len <= "yw_".len or id.len > RUN_ID_BYTES_MAX) return false;
+    if (!std.mem.startsWith(u8, id, "yw_")) return false;
+    for (id) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return false;
+    }
+    return true;
+}
+
+const RUN_ID_BYTES_MAX = 128;
+
+pub const TrimError = error{ TooManyEntries, NotPlain } || paths.Error || Io.Dir.OpenError ||
+    Io.Dir.StatFileError || Io.Dir.Iterator.Error || Io.Dir.DeleteTreeError ||
+    Io.Dir.DeleteFileError || Io.Dir.WriteFileError;
 
 // ---- tests -----------------------------------------------------------------------------
 
@@ -674,15 +718,20 @@ test "workers lifetime: a trimmed run folder keeps only its report" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try tmp.dir.createDirPath(io, "yw_a/sub");
-    try tmp.dir.writeFile(io, .{ .sub_path = "yw_a/session.db", .data = "db" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "yw_a/sub/log", .data = "log" });
-    try tmp.dir.createDirPath(io, "yw_k");
-    try tmp.dir.writeFile(io, .{ .sub_path = "yw_k/session.db", .data = "db" });
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_a/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/session.db", .data = "db" });
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/sub/log", .data = "log" });
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/" ++ REPORT_FILE, .data = "old" });
+    // A link among the entries goes; the folder it names stays whole.
+    try tmp.dir.createDirPath(io, "victim");
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "user data" });
+    try tmp.dir.symLink(io, "../../../../victim", RUNS ++ "yw_a/link", .{ .is_directory = true });
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_k");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_k/session.db", .data = "db" });
     const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    const folder = try std.fs.path.join(arena, &.{ root, "yw_a" });
-    try trim_folder(io, arena, folder, "the report", .report);
-    var dir = try tmp.dir.openDir(io, "yw_a", .{ .iterate = true });
+    try trim_folder(io, arena, root, "yw_a", "the report", .report);
+    _ = try tmp.dir.statFile(io, "victim/keep.txt", .{});
+    var dir = try tmp.dir.openDir(io, RUNS ++ "yw_a", .{ .iterate = true });
     defer dir.close(io);
     var names: u32 = 0;
     var iterator = dir.iterate();
@@ -691,13 +740,40 @@ test "workers lifetime: a trimmed run folder keeps only its report" {
         names += 1;
     }
     try testing.expectEqual(1, names);
-    const kept = try tmp.dir.readFileAlloc(io, "yw_a/" ++ REPORT_FILE, arena, .limited(64));
+    const report_path = RUNS ++ "yw_a/" ++ REPORT_FILE;
+    const kept = try tmp.dir.readFileAlloc(io, report_path, arena, .limited(64));
     try testing.expectEqualStrings("the report", kept);
     // `all` keeps the folder; a missing folder is no error.
-    try trim_folder(io, arena, try std.fs.path.join(arena, &.{ root, "yw_k" }), "r", .all);
-    _ = try tmp.dir.statFile(io, "yw_k/session.db", .{});
-    try trim_folder(io, arena, try std.fs.path.join(arena, &.{ root, "yw_none" }), "r", .report);
+    try trim_folder(io, arena, root, "yw_k", "r", .all);
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_k/session.db", .{});
+    try trim_folder(io, arena, root, "yw_none", "r", .report);
 }
+
+/// The run folders under a test project root.
+const RUNS = ".ymir/local/runs/";
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a trim acts only on the folder of a run id" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_k");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_k/session.db", .data = "db" });
+    try tmp.dir.createDirPath(io, ".ymir/local/sessions/s_1");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/sessions/s_1/session.db", .data = "db" });
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const bad = [_][]const u8{ "", ".", "..", "yw_", "yw_k/../yw_k", "../sessions/s_1", "s_1" };
+    for (bad) |id| {
+        try testing.expectError(error.BadName, trim_folder(io, arena, root, id, "r", .report));
+        try testing.expectError(error.BadName, trim_folder(io, arena, root, id, "r", .all));
+    }
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_k/session.db", .{});
+    _ = try tmp.dir.statFile(io, ".ymir/local/sessions/s_1/session.db", .{});
+}
+
 fn int_of(db: Db, sql: [:0]const u8) !i64 {
     var statement = try db.prepare(sql);
     defer statement.finalize();
@@ -883,11 +959,17 @@ test "workers lifetime: a trim refuses a run folder that is a link" {
     const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
     try tmp.dir.createDirPath(io, "victim");
     try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "user data" });
-    try tmp.dir.createDirPath(io, "runs");
-    try tmp.dir.symLink(io, "../victim", "runs/yw_s", .{ .is_directory = true });
-    const folder = try std.fs.path.join(arena, &.{ root, "runs", "yw_s" });
-    trim_folder(io, arena, folder, "", .report) catch {};
+    try tmp.dir.createDirPath(io, RUNS);
+    try tmp.dir.symLink(io, "../../../victim", RUNS ++ "yw_s", .{ .is_directory = true });
+    // The link works: the file shows through it.
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_s/keep.txt", .{});
+    try testing.expectError(error.NotPlain, trim_folder(io, arena, root, "yw_s", "", .report));
+    try testing.expectError(error.NotPlain, trim_folder(io, arena, root, "yw_s", "r", .report));
     _ = try tmp.dir.statFile(io, "victim/keep.txt", .{});
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "victim/" ++ REPORT_FILE, .{}),
+    );
 }
 
 // no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
@@ -900,10 +982,18 @@ test "workers lifetime: a trim never writes through a report that is a link" {
     const arena = arena_state.allocator();
     const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
     try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "outside" });
-    try tmp.dir.createDirPath(io, "runs/yw_r");
-    try tmp.dir.symLink(io, "../../outside.txt", "runs/yw_r/" ++ REPORT_FILE, .{});
-    const folder = try std.fs.path.join(arena, &.{ root, "runs", "yw_r" });
-    trim_folder(io, arena, folder, "the report", .report) catch {};
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_r");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_r/session.db", .data = "db" });
+    const link = RUNS ++ "yw_r/" ++ REPORT_FILE;
+    try tmp.dir.symLink(io, "../../../../outside.txt", link, .{});
+    const shown = try tmp.dir.readFileAlloc(io, link, arena, .limited(64));
+    try testing.expectEqualStrings("outside", shown);
+    const trimmed = trim_folder(io, arena, root, "yw_r", "the report", .report);
+    try testing.expectError(error.NotPlain, trimmed);
     const text = try tmp.dir.readFileAlloc(io, "outside.txt", arena, .limited(64));
     try testing.expectEqualStrings("outside", text);
+    // The refusal came before the first delete.
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_r/session.db", .{});
+    const still = try tmp.dir.statFile(io, link, .{ .follow_symlinks = false });
+    try testing.expectEqual(.sym_link, still.kind);
 }
