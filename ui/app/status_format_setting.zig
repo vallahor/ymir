@@ -1,6 +1,8 @@
 //! The GUI's default status format and its one-line editor.
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
 const format = @import("status_format.zig");
 const state = @import("state.zig");
 const controls = @import("settings_controls.zig");
@@ -70,32 +72,18 @@ pub fn draw(setting: *Setting, ctx: *ymui.Context) ymui.context.Error!void {
     );
     try setting.draw_field(ctx);
     try controls.note(ctx, @src(), "Fields", .{ .color = .text, .gap_bottom = 2 });
-    for (0..FIELDS.len / 2) |pair| {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = pair },
-            .width = .grow,
-            .gap = .md,
-        });
-        defer ymui.row_end(ctx);
-        for (FIELDS[pair * 2 ..][0..2], 0..) |field, side| {
-            const index = pair * 2 + side;
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = index },
-                .width = .grow,
-                .gap = .sm,
-            });
-            defer ymui.row_end(ctx);
-            _ = try ymui.label(ctx, @src(), field[0], .{
-                .key = .{ .number = index },
-                .role = .small,
-                .wrap = .none,
-            });
-            _ = try ymui.label(ctx, @src(), field[1], .{
-                .key = .{ .number = index },
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        for (0..FIELDS.len / 2) |pair| {
+            var row = div().key(pair).w(.grow).gap(.md);
+            for (FIELDS[pair * 2 ..][0..2], 0..) |field, side| {
+                row = row.child(div().key(pair * 2 + side).w(.grow).gap(.sm)
+                    .child(elements.text(field[0]).text_role(.small).whitespace_nowrap())
+                    .child(elements.text(field[1]).text_role(.small).text_color(.muted)
+                    .whitespace_nowrap()));
+            }
+            try tree.lower(ctx, row);
         }
     }
     try controls.note(
@@ -107,13 +95,9 @@ pub fn draw(setting: *Setting, ctx: *ymui.Context) ymui.context.Error!void {
 }
 
 fn draw_field(setting: *Setting, ctx: *ymui.Context) ymui.context.Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .md,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
-    _ = try ymui.label(ctx, @src(), "Default", .{ .wrap = .none });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).gap(.md)
+        .items_center().child(elements.text("Default").whitespace_nowrap()));
+    defer row.end(ctx);
     var next = setting.bytes;
     var buffer: ymui.text_input.TextBuffer = .{ .bytes = &next, .len = setting.len };
     const edited = try ymui.Input.new(.none).value(&buffer)

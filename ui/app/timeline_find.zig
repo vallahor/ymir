@@ -8,6 +8,8 @@ test {
     _ = @import("timeline_find_test.zig");
 }
 const View = @import("timeline_view.zig").View;
+const elements = ymui.elements;
+const div = elements.div;
 const Context = ymui.Context;
 const Bookmark = ymui.scroll.ScrollBookmark;
 const Error = ymui.context.Error;
@@ -102,8 +104,9 @@ pub const Marks = struct {
             _ = try ymui.label(ctx, src, bytes, options);
             return;
         }
-        _ = try ymui.row_begin(ctx, src, .{ .key = options.key });
-        defer ymui.row_end(ctx);
+        const row = try elements.open(ctx).begin_and_close(ctx, div()
+            .with_id(try ctx.make_id(src, options.key)));
+        defer row.end(ctx);
         var at: usize = 0;
         for (hits[first..], first..) |hit, i| {
             if (hit.start >= base + bytes.len) break;
@@ -113,13 +116,11 @@ pub const Marks = struct {
             style.key = .{ .number = i };
             if (at < lo) try selected_label(ctx, bytes, at, lo, select_lo, select_hi, style);
             const active = if (current) |cur| cur == i else false;
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = i },
-                .tag = if (marks.hits.len == 0 and marks.pulse != null) "ask_pulse" else "",
-                .fill = if (active) .text_selection else .selection,
-            });
+            const mark = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(i)
+                .tag(if (marks.hits.len == 0 and marks.pulse != null) "ask_pulse" else "")
+                .bg(if (active) .text_selection else .selection));
             _ = try ymui.label(ctx, @src(), bytes[lo..hi], style);
-            ymui.row_end(ctx);
+            mark.end(ctx);
             at = hi;
         }
         if (at < bytes.len) {
@@ -147,11 +148,9 @@ pub const Marks = struct {
             _ = try ymui.label(ctx, @src(), bytes[from..cut_lo], style);
         }
         if (cut_lo < cut_hi) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = cut_lo },
-                .fill = .text_selection,
-            });
-            defer ymui.row_end(ctx);
+            const run = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).key(cut_lo)
+                .bg(.text_selection));
+            defer run.end(ctx);
             style.key = .{ .number = cut_lo };
             _ = try ymui.label(ctx, @src(), bytes[cut_lo..cut_hi], style);
         }
@@ -257,16 +256,11 @@ pub const Find = struct {
 
     pub fn bar(view: *View, model: *const timeline.Timeline, ctx: *Context) Error!void {
         const find = &view.find;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "timeline_find",
-            .width = .grow,
-            .height = .{ .fixed = ctx.metrics.line },
-            .align_y = .center,
-            .gap = .sm,
-            .fill = .raised,
-        });
-        defer ymui.row_end(ctx);
-        _ = try ymui.label(ctx, @src(), "Find", .{ .color = .muted, .wrap = .none });
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("timeline_find").w(.grow).h(.{ .fixed = ctx.metrics.line }).items_center()
+            .gap(.sm).bg(.raised)
+            .child(elements.text("Find").text_color(.muted).whitespace_nowrap()));
+        defer row.end(ctx);
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &find.query, .len = find.len };
         const edited = try ymui.Input.new(.none).value(&buffer)
             .tag("find_query")
@@ -301,7 +295,12 @@ pub const Find = struct {
             if (find.index.capped) "+" else "",
         }) catch unreachable;
         const label = if (find.len == 0) "" else if (empty) "No results" else count;
-        _ = try ymui.label(ctx, @src(), label, .{ .tag = "find_count", .wrap = .none });
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, elements.text(label).at(@src()).tag("find_count")
+                .whitespace_nowrap());
+        }
         if (try ymui.Button.wide(ctx, @src(), "×", .{ .tag = "find_close" })) find.closing = true;
     }
 

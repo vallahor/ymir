@@ -26,6 +26,8 @@ const slash_menu_file = @import("slash_menu.zig");
 const state = @import("state.zig");
 const wire = @import("ymir_client").wire;
 
+const elements = ymui.elements;
+const div = elements.div;
 const Context = ymui.Context;
 const Allocator = std.mem.Allocator;
 const Error = ymui.context.Error || Allocator.Error;
@@ -1067,19 +1069,15 @@ pub const Menu = struct {
         const line = ctx.metrics.line;
         const width = slash_menu_file.menu_width(ctx);
         const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "mention_body",
-            .width = .{ .fixed = width },
-        });
+        const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("mention_body").w(.{ .fixed = width }));
+        defer body.end(ctx);
         if (menu.status(listed.len)) |status_text| {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = line } });
-            _ = try ymui.label(ctx, @src(), status_text, .{
-                .tag = "mention_status",
-                .role = .small,
-                .color = .faint,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().at(@src()).w(.grow).h(.{ .fixed = line })
+                .child(elements.text(status_text).tag("mention_status").text_role(.small)
+                .text_color(.faint).whitespace_nowrap()));
         }
         const filter = if (menu.kind_selector()) kind_filter(menu.query()) else menu.query();
         const shown_filter = if (filter.len <= palette_file.FILTER_BYTES_MAX) filter else "";
@@ -1091,15 +1089,11 @@ pub const Menu = struct {
         for (listed[first..end], first..) |row, index| {
             const selected = index == menu.cursor;
             const color: ymui.command.ColorToken = if (selected) .strong else .text;
-            const id = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = @intCast(index) },
-                .tag = if (selected) "mention_selected" else "",
-                .width = .grow,
-                .height = .{ .fixed = line },
-                .gap = .sm,
-                .clip_x = true,
-                .fill = if (selected) .selection else .none,
-            });
+            const id = try ctx.make_id(@src(), .{ .number = @intCast(index) });
+            const line_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
+                .tag(if (selected) "mention_selected" else "").w(.grow).h(.{ .fixed = line })
+                .gap(.sm).overflow_x_hidden().bg(if (selected) .selection else .none));
+            defer line_box.end(ctx);
             if (row.kind == .file) {
                 menu.file_ids[menu.file_count] = id;
                 menu.file_count += 1;
@@ -1127,16 +1121,12 @@ pub const Menu = struct {
                 var detail_buffer: [slash_menu_file.DETAIL_BYTES_MAX]u8 = undefined;
                 const room = @max(0, width - name_width - gap);
                 const fitted = slash_menu_file.fit_text(ctx, detail, room, &detail_buffer);
-                _ = try ymui.label(ctx, @src(), fitted, .{
-                    .tag = "mention_detail",
-                    .role = .small,
-                    .color = .faint,
-                    .wrap = .none,
-                });
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, elements.text(fitted).key(index).tag("mention_detail")
+                    .text_role(.small).text_color(.faint).whitespace_nowrap());
             }
-            ymui.row_end(ctx);
         }
-        ymui.column_end(ctx);
     }
 };
 

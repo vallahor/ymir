@@ -5,6 +5,9 @@ const ymui = @import("ymui");
 const wire = @import("ymir_client").wire;
 const Tabs = @import("worker_tabs.zig").Tabs;
 const Sizes = @import("frame_layout.zig").Sizes;
+const elements = ymui.elements;
+const div = elements.div;
+const ChoiceRow = ymui.components.ChoiceRow;
 const Context = ymui.Context;
 const Id = ymui.Id;
 const Error = ymui.context.Error;
@@ -281,26 +284,21 @@ pub const Menu = struct {
                 WORKER_TAG_PREFIX ++ "{s}",
                 .{name},
             ) catch unreachable; // Sized for the prefix and the longest accepted id.
-            try ymui.element.box_open(ctx, id, .{
-                .tag = tag,
-                .semantic = .list_item,
-                .width = .grow,
-                .height = .{ .fixed = sizes.chip },
-                .align_y = .center,
-                .gap = .sm,
-                .padding_x = .sm,
-                .clip_x = true,
-                .fill = if (hit.hovered) .hover else if (row == menu.cursor) .selection else .none,
-            });
-            if (row == active) {
-                const icon: ymui.command.Icon = .check;
-                _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon });
-            }
-            _ = try ymui.label(ctx, @src(), name, .{ .wrap = .none });
-            if (main) _ = try ymui.label(ctx, @src(), session, .{ .wrap = .none });
             const note = if (main) main_note else @tagName(workers.states[row - 1]);
-            _ = try ymui.label(ctx, @src(), note, .{ .color = .muted, .wrap = .none });
-            ymui.box_end(ctx);
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                var line = ChoiceRow.new(.{
+                    .height = sizes.chip,
+                    .hot = hit.hovered,
+                    .keyed = row == menu.cursor,
+                }).with_id(id).tag(tag);
+                if (row == active) line = line.child(check_icon());
+                line = line.child(elements.text(name).whitespace_nowrap());
+                if (main) line = line.child(elements.text(session).whitespace_nowrap());
+                try tree.lower(ctx, line.child(elements.text(note).text_color(.muted)
+                    .whitespace_nowrap()));
+            }
             if (hit.fired()) return menu.pick_worker(ctx, row, workers.count, parent);
         }
         if (workers.count == 0) {
@@ -314,24 +312,18 @@ pub const Menu = struct {
             const p_row = count;
             const pid = try ctx.make_id(@src(), .none);
             const phit = try ymui.element.interact(ctx, @src(), pid, .{ .tab = null });
-            try ymui.element.box_open(ctx, pid, .{
-                .tag = "crumb_parent",
-                .semantic = .list_item,
-                .width = .grow,
-                .height = .{ .fixed = sizes.chip },
-                .align_y = .center,
-                .gap = .sm,
-                .padding_x = .sm,
-                .clip_x = true,
-                .fill = if (phit.hovered) .hover else if (p_row == menu.cursor)
-                    .selection
-                else
-                    .none,
-            });
             var fbuf: [160]u8 = undefined;
             const label = std.mem.print(&fbuf, "forked from {s}", .{p.title}) catch "forked from";
-            _ = try ymui.label(ctx, @src(), label, .{ .color = .muted, .wrap = .none });
-            ymui.box_end(ctx);
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, ChoiceRow.new(.{
+                    .height = sizes.chip,
+                    .hot = phit.hovered,
+                    .keyed = p_row == menu.cursor,
+                }).with_id(pid).tag("crumb_parent").child(elements.text(label).text_color(.muted)
+                    .whitespace_nowrap()));
+            }
             if (phit.hovered) {
                 try ymui.Tooltip.new(pid)
                     .text("Open the session this one was forked from")
@@ -392,35 +384,23 @@ pub const Menu = struct {
             var tag_buf: [32]u8 = undefined;
             const tag = std.mem.print(&tag_buf, "crumb_project_row_{d}", .{i}) catch
                 "crumb_project_row";
-            try ymui.element.box_open(ctx, id, .{
-                .tag = tag,
-                .semantic = .list_item,
-                .width = .grow,
-                .height = .{ .fixed = sizes.chip },
-                .align_y = .center,
-                .gap = .sm,
-                .padding_x = .sm,
-                .clip_x = true,
-                .fill = if (hit.hovered) .hover else if (row == menu.cursor) .selection else .none,
-            });
-            if (entry.current) {
-                const icon: ymui.command.Icon = .check;
-                _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .accent });
-            }
+            var tree = elements.open(ctx);
+            defer tree.close();
+            var line = ChoiceRow.new(.{
+                .height = sizes.chip,
+                .hot = hit.hovered,
+                .keyed = row == menu.cursor,
+            }).with_id(id).tag(tag);
+            if (entry.current) line = line.child(check_icon().text_color(.accent));
             const title = if (entry.title.len > 0) entry.title else "(empty)";
-            _ = try ymui.label(ctx, @src(), title, .{
-                .color = if (entry.current) .strong else .text,
-                .wrap = .none,
-            });
-            try ymui.spacer(ctx, @src(), .none);
+            line = line.child(elements.text(title)
+                .text_color(if (entry.current) .strong else .text).whitespace_nowrap())
+                .child(div().w(.grow).h(.grow));
             if (entry.note.len > 0) {
-                _ = try ymui.label(ctx, @src(), entry.note, .{
-                    .role = .small,
-                    .color = .faint_text,
-                    .wrap = .none,
-                });
+                line = line.child(elements.text(entry.note).text_role(.small)
+                    .text_color(.faint_text).whitespace_nowrap());
             }
-            ymui.box_end(ctx);
+            try tree.lower(ctx, line);
             if (hit.fired()) return menu.pick_project(ctx, row, entries);
         }
 
@@ -428,39 +408,31 @@ pub const Menu = struct {
         const new_row: u32 = @intCast(entries.len);
         const nid = try ctx.make_id(@src(), .none);
         const nhit = try ymui.element.interact(ctx, @src(), nid, .{ .tab = null });
-        try ymui.element.box_open(ctx, nid, .{
-            .tag = "crumb_project_new",
-            .semantic = .list_item,
-            .width = .grow,
-            .height = .{ .fixed = sizes.chip },
-            .align_y = .center,
-            .gap = .sm,
-            .padding_x = .sm,
-            .clip_x = true,
-            .fill = if (nhit.hovered) .hover else if (new_row == menu.cursor) .selection else .none,
-        });
-        _ = try ymui.label(ctx, @src(), "+", .{ .color = .muted, .wrap = .none });
-        _ = try ymui.label(ctx, @src(), "New session", .{ .wrap = .none });
-        ymui.box_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, ChoiceRow.new(.{
+            .height = sizes.chip,
+            .hot = nhit.hovered,
+            .keyed = new_row == menu.cursor,
+        }).with_id(nid).tag("crumb_project_new")
+            .child(elements.text("+").text_color(.muted).whitespace_nowrap())
+            .child(elements.text("New session").whitespace_nowrap()));
         if (nhit.fired()) return menu.pick_project(ctx, new_row, entries);
         return null;
     }
 };
 
 fn draw_menu_head(ctx: *Context, sizes: Sizes, label: []const u8, tag: []const u8) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = tag,
-        .width = .grow,
-        .height = .{ .fixed = sizes.chip },
-        .padding_x = .sm,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .small,
-        .color = .faint_text,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).tag(tag).w(.grow).h(.{ .fixed = sizes.chip }).px(.sm)
+        .items_center().child(elements.text(label).text_role(.small).text_color(.faint_text)
+        .whitespace_nowrap()));
+}
+
+fn check_icon() elements.Element {
+    const icon: ymui.command.Icon = .check;
+    return elements.text(icon.glyph()).icon(icon);
 }
 
 fn inside(ctx: *Context, id: Id, point: ymui.metrics.Point) bool {

@@ -48,6 +48,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `Clipboard` | kit/clipboard.zig | ComponentsPage.zig:274 | 0 |
 | `KeyHint` | kit/key_hint.zig | ComponentsPage.zig:227 | 1 |
 | `OptionRow` | kit/option_row.zig | ComponentsPage.zig:205 | 1 |
+| `ChoiceRow` | kit/choice_row.zig | ComponentsPage.zig section_kit | 4 |
 | `SideRow` | kit/side_row.zig | ComponentsPage.zig:236, 241, 247 | 21 |
 | `TextLine` | kit/text_line.zig | ComponentsPage.zig:252 | 5 |
 | `ShimmerLabel` | kit/shimmer_label.zig | ComponentsPage.zig:254 | 3 |
@@ -408,6 +409,23 @@ keyed row fills in `.selection`, a row under the pointer in `.hover`. The row is
 .child(OptionRow.new(.{ .hint = "1", .label = "SQLite", .description = "a file" }))
 // ui/app/ask_card.zig:1598
 var row = try tree.begin(ctx, ymui.components.OptionRow.new(.{
+```
+
+### ChoiceRow
+
+One choice of an anchored menu: a full-width row of a fixed height, its content centered on one
+line and clipped at the right. The row under the pointer fills in `.hover`, the keyboard's row
+in `.selection`; the pointer wins. The crumb menus use it for workers, projects and New session.
+
+- Chain: `ChoiceRow.new(ChoiceRow.Look)`, then `.with_id`, `.tag` and the children.
+
+```zig
+// ui/app/crumb_menu.zig draw_project
+var line = ChoiceRow.new(.{
+    .height = sizes.chip,
+    .hot = hit.hovered,
+    .keyed = row == menu.cursor,
+}).with_id(id).tag(tag);
 ```
 
 ### TabBody
