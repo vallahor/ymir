@@ -1066,7 +1066,7 @@ pub fn main_strip(
             .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
             .label = worker_tab_caption(app.worker_tab_label(worker), &label_buf),
             .active = active == worker,
-            .role_icon = app.workers.role_icon(worker) orelse .none,
+            .role_icon = app.workers.role_icon(worker),
             .role_color = app.workers.icon_color(worker),
             .pinned = pinned,
             .close_tag = "worker_close",

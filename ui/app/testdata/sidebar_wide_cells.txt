@@ -22,7 +22,7 @@ scissor_start 2,2 23x1
 text 2,2 8x1 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 26,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
-text 2,3 1x1 role=ui color=accent "△" icon=pyramid
+text 2,3 1x1 role=ui color=accent "⧉" icon=workflow
 scissor_start 4,3 15x1
 text 4,3 14x1 role=medium color=text "Fix the parser"
 scissor_end 0,0 0x0
@@ -33,7 +33,7 @@ scissor_start 4,4 18x1
 text 4,4 11x1 role=medium color=strong "New session"
 scissor_end 0,0 0x0
 text 23,4 4x1 role=small color=faint "idle"
-text 2,5 1x1 role=ui color=warning "△" icon=pyramid
+text 2,5 1x1 role=ui color=warning "⧉" icon=workflow
 scissor_start 4,5 11x1
 text 4,5 11x1 role=medium color=text "Write the …"
 scissor_end 0,0 0x0

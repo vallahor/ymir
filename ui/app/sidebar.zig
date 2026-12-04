@@ -218,19 +218,21 @@ pub const Project = struct {
     shown: u32 = 0,
 };
 
-/// A session's status as its row shows it: the pyramid's color
+/// A session's status as its row shows it: the color of its role icon
 /// (Row_Status, src/gui/app_sidebar.odin:127-190).
 pub const RowStatus = enum(u8) { idle, unread, running, waiting, failed };
 
 /// Icon and color token for a sidebar session row (status_icon, src/gui/app_sidebar.odin:136).
+/// A session's main agent supervises its workers: the row shows the supervisor's icon, and
+/// the status changes only its color (lesson 205).
 pub const StatusMark = struct {
-    icon: Icon = .pyramid,
+    icon: Icon = .workflow,
     color: ColorToken,
 };
 
 pub fn status_icon(status: RowStatus) StatusMark {
     return .{
-        .icon = .pyramid,
+        .icon = worker_activity.worker_role_icon(.supervisor, .unknown),
         .color = status_color(status),
     };
 }
@@ -2807,16 +2809,17 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     }
 }
 
-/// Worker nesting arrow (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
-/// The arrow's id: its caller places its ink on the title's capitals or on the row's middle.
-fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!ymui.Id {
+/// The leading icon of a nested row (worker_arrow_icon, src/gui/app_sidebar.odin:599-612): a
+/// worker row's role icon in its state color, or the `/btw` row's arrow in `.faint`.
+/// The icon's id: its caller places its ink on the title's capitals or on the row's middle.
+fn worker_arrow_icon(ctx: *Context, sizes: Sizes, icon: Icon, color: ColorToken) Error!ymui.Id {
     const side: ymui.element.Sizing = .{ .fixed = sizes.worker_arrow };
     const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(side).h(side)
         .justify_center().items_center());
-    const arrow = try ymui.label(ctx, @src(), Icon.corner_down_right.glyph(), .{
-        .icon = .corner_down_right,
+    const arrow = try ymui.label(ctx, @src(), icon.glyph(), .{
+        .icon = icon,
         .icon_size = .small,
-        .color = .faint,
+        .color = color,
         .wrap = .none,
     });
     box.end(ctx);
@@ -2886,19 +2889,21 @@ fn draw_child(
     try row.lower(ctx, kit.Gap.w(row_left));
     // User layout (issue #8979): the arrow takes the middle of the whole two-line row, and the
     // name, the time and the state line sit in a column right of it.
-    const arrow = try worker_arrow_icon(ctx, sizes);
+    // The role icon takes the arrow's place (lesson 205): its shape names the role, its color
+    // is the state.
+    const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
+    const specialty: worker_activity.WorkerSpecialty = if (current)
+        app.workers.meta[i].specialty
+    else
+        app.side.background.meta[i].specialty;
+    const role_icon = worker_activity.worker_role_icon(role, specialty);
+    const arrow = try worker_arrow_icon(ctx, sizes, role_icon, col);
     ctx.center_icon_ink(arrow, id);
     const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
         .w(.grow).overflow_x_hidden());
     var line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
         .w(.grow).items_center());
-    const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
-    // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
     var extra_indent: f32 = 0;
-    if (worker_activity.worker_role_icon(role)) |role_ic| {
-        try line.lower(ctx, kit.IconTile.new(role_ic, sizes.icon_tile).text_color(col));
-        extra_indent += sizes.icon_tile;
-    }
     if (needs_you) {
         try line.lower(ctx, kit.IconTile.new(.triangle_alert, sizes.icon_tile)
             .text_color(.warning));
@@ -3012,13 +3017,15 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
         .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button).overflow_x_hidden());
     if (!btw.oracle) {
         try line.lower(ctx, kit.Gap.w(indent));
-        const arrow = try worker_arrow_icon(ctx, sizes);
-        try line.lower(ctx, kit.IconTile.new(.diamond, sizes.icon_tile).text_color(color));
+        const arrow = try worker_arrow_icon(ctx, sizes, .corner_down_right, .faint);
+        // A side conversation, not a worker: the diamond names a worker (lesson 205).
+        try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
         ctx.align_icon_to_capital(arrow, try line.lower_id(ctx, kit.SideRow.meta("/btw", ink)));
     } else {
         try line.lower(ctx, kit.Gap.w(indent + sizes.worker_arrow));
-        try line.lower(ctx, kit.IconTile.new(.circle, sizes.worker_arrow).text_color(color));
+        const oracle_icon = worker_activity.worker_role_icon(.oracle, .unknown);
+        try line.lower(ctx, kit.IconTile.new(oracle_icon, sizes.worker_arrow).text_color(color));
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
         try line.lower(ctx, kit.SideRow.label("Oracle", .small, ink));
         const btn_hit = try side_target_button(ctx, hit.hovered, sizes.icon_tile + 2);
