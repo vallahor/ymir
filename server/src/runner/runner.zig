@@ -6421,13 +6421,9 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         &text,
         512 * 1024,
     );
-    const diff_text = text.items;
-    if (!std.unicode.utf8ValidateSlice(diff_text)) return runner.reply_unsupported(
-        message.id,
-        message.method,
-        "diff is not UTF-8",
-    );
-    const parsed_files = try diff_meta.parse_diff_files(arena, diff_text);
+    const diff_text = try display_patch(arena, text.items);
+    // Count the original hunks, even for files whose content cannot go on the wire.
+    const parsed_files = try diff_meta.parse_diff_files(arena, text.items);
     const diff_files = if (runner.highlighter) |highlighter|
         try highlight.attach_diff_highlights(highlighter, arena, diff_text, parsed_files)
     else
@@ -6446,6 +6442,44 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         .elapsed_ns = runner.clock.monotonic_ns() - start,
         .id = trace.request,
     });
+}
+
+/// Keep valid sections byte-for-byte. For an unreadable section send its headers and
+/// a binary marker. Metadata still borrows the paths from the original (bounded) patch.
+fn display_patch(arena: std.mem.Allocator, patch: []u8) std.mem.Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(patch)) return patch;
+    var display: std.ArrayList(u8) = .empty;
+    var offset: usize = 0;
+    while (offset < patch.len) {
+        const end = if (std.mem.findPos(u8, patch, offset, "\ndiff --git ")) |next|
+            next + 1
+        else
+            patch.len;
+        const section = patch[offset..end];
+        offset = end;
+        if (std.unicode.utf8ValidateSlice(section)) {
+            try display.appendSlice(arena, section);
+            continue;
+        }
+        const headers = if (std.mem.find(u8, section, "\n@@ ")) |hunk|
+            section[0 .. hunk + 1]
+        else
+            section;
+        // Paths too must be valid JSON strings. Preserve valid non-ASCII paths.
+        if (!std.unicode.utf8ValidateSlice(headers)) {
+            var lines = std.mem.splitScalar(u8, headers, '\n');
+            while (lines.next()) |line| {
+                if (!std.unicode.utf8ValidateSlice(line)) {
+                    for (@constCast(line)) |*byte| {
+                        if (byte.* >= 0x80) byte.* = '?';
+                    }
+                }
+            }
+        }
+        try display.appendSlice(arena, headers);
+        try display.appendSlice(arena, "Binary files differ\n");
+    }
+    return display.items;
 }
 
 fn run_diff_git(
