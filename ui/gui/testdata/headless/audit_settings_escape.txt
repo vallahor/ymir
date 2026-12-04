@@ -6,7 +6,7 @@ click "<Panel_Left>"
 key cmd+,
 wait "Search settings"
 click "=Providers"
-expect "=Providers" #2
+wait "=Providers" #2
 shot build/headless-shots/audit_settings-s1.png
 density 2
 shot build/headless-shots/audit_settings-s2.png

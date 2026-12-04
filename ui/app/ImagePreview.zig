@@ -249,7 +249,7 @@ fn draw_tabs(
         } else null,
         .placement = placement,
         .loading = loading,
-        .alt = "Can't open this image",
+        .alt = if (entry.source == null) entry.failure_label() else "Image preview unavailable",
     });
     viewport.end(ctx);
 

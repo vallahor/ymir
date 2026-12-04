@@ -1,13 +1,13 @@
 //! A controlled modal: the caller owns its open flag and builds its contents between begin/end.
 
 const std = @import("std");
-const Button = @import("kit/button.zig");
-const command = @import("command.zig");
-const context = @import("context.zig");
-const element = @import("element.zig");
-const id_file = @import("id.zig");
-const layer = @import("layer.zig");
-const metrics = @import("metrics.zig");
+const Button = @import("button.zig");
+const command = @import("../command.zig");
+const context = @import("../context.zig");
+const element = @import("../element.zig");
+const id_file = @import("../id.zig");
+const layer = @import("../layer.zig");
+const metrics = @import("../metrics.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -87,6 +87,20 @@ pub const Dialog = struct {
     pub fn width(dialog: Dialog, value: ?f32) Dialog {
         var next = dialog;
         next.options.width = value;
+        return next;
+    }
+
+    /// Fill the viewport except for an equal margin at each edge.
+    pub fn inset_size(m: *const metrics.Metrics, token: metrics.Space) metrics.Size {
+        const frame = m.size;
+        const margin: f32 = @floatFromInt(m.space(token));
+        const gap = @min(margin, @floor(@min(frame.width, frame.height) / 4));
+        return .{ .width = frame.width - 2 * gap, .height = frame.height - 2 * gap };
+    }
+
+    pub fn inset(dialog: Dialog, value: metrics.Space) Dialog {
+        var next = dialog;
+        next.options.inset = value;
         return next;
     }
 
@@ -221,6 +235,7 @@ const Options = struct {
     close_on_outside_press: bool = true,
     /// Null: 360 pixels at scale 1, or 36 cells. The width is capped to the frame.
     width: ?f32 = null,
+    inset: ?metrics.Space = null,
     padding: metrics.Space = .md,
     /// Null saves the element that has focus when the dialog opens.
     opener: ?Id = null,
@@ -234,6 +249,7 @@ pub const SheetSize = union(enum) { percent: f32, fixed: f32 };
 const ModalState = struct {
     opener: Id = .none,
     card: Id = .none,
+    scrim_pressed: bool = false,
     was_open: bool = false,
     priority: layer.Layer = .modal,
 };
@@ -345,6 +361,15 @@ fn modal_begin(
         .clip_x = true,
         .clip_y = true,
     };
+    if (options.inset) |token| {
+        const size = Dialog.inset_size(&ctx.metrics, token);
+        card_options.width = .{ .fixed = size.width };
+        card_options.height = .{ .fixed = size.height };
+        card_options.clip_x = false;
+        card_options.clip_y = false;
+        card_options.fill = .background;
+        card_options.gap = .none;
+    }
     const outer = try layer.Overlay.new()
         .layer(priority)
         .placement(.center)
@@ -411,7 +436,7 @@ fn restore(ctx: *Context, state: *ModalState, src: SourceLocation) void {
 fn dismiss(
     ctx: *Context,
     src: SourceLocation,
-    state: *const ModalState,
+    state: *ModalState,
     options: Options,
 ) ?CloseCause {
     const box = ctx.box_of(state.card);
@@ -423,11 +448,23 @@ fn dismiss(
             .key => |key| {
                 if (key.code != .escape or !key.mods.is_none()) continue;
                 if (above_modal(ctx, state.priority, null)) continue;
+                if (options.inset != null and !options.close_on_escape) continue;
                 ctx.handle(event, src);
                 if (options.close_on_escape) return .escape;
             },
             .mouse => |mouse| {
-                if (mouse.action != .press) continue;
+                if (options.inset != null and mouse.button == .left) {
+                    const bounds = box orelse continue;
+                    const outside = !bounds.contains(mouse.position) and
+                        !above_modal(ctx, state.priority, mouse.position);
+                    const armed = state.scrim_pressed;
+                    state.scrim_pressed = mouse.action == .press and outside;
+                    if (outside) ctx.handle(event, src);
+                    if (armed and outside and mouse.action == .release and
+                        options.close_on_outside_press) return .outside_press;
+                    continue;
+                }
+                if (options.inset != null or mouse.action != .press) continue;
                 if (above_modal(ctx, state.priority, mouse.position)) continue;
                 if (box) |bounds| {
                     if (bounds.contains(mouse.position)) continue;

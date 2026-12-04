@@ -23,8 +23,9 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 1. Clone everything the reference GUI has, except the git and jj part: no Git panel, no git
    tabs, no commits view, no pull requests, no jj views, no stage, no git status cards, no branch
    switch. Clone only the diff view: the diff, the diff selection and the diff highlight.
-2. Settings take the whole window: a full-window settings screen over the app, not the center
-   pane only.
+2. Settings opens as a centered modal over the dimmed app (superseded 2026-12-04,
+   `settings-is-a-modal`). Use the same inset on every side. Cmd+, toggles it; Close, Esc
+   or a click on the scrim dismisses it.
 3. Tabs:
    - The only permanent tab is Main (the session's main agent).
    - A `+` button comes right after the Main tab. It opens a menu of what a new tab can show:
@@ -205,11 +206,11 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 | F98 | Toasts | `gui/app_toasts:167` [250] | A stack bottom right; errors with Copy and ✕; undo for a reversible action; Recent errors. | none | present: `ui/app/toasts.zig` push, push_error, push_undo, draw, draw_recent_errors | S |
 | F99 | Disk toast | `gui/app_disk` [200], `gui/app_scratch` [77] | "Only 19.5 GB left on the disk · See what takes it ×". | G18 | present: `ui/app/toasts.zig` observe_disk | S |
 
-### Settings (user decision 2: the whole window)
+### Settings (user decision 2, revised: modal)
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F100 | Settings screen | `gui/app_settings` [720], `gui/app_settings_nav` [535] | User decision: the whole window. Gear bottom left or ⌘,; Close or Esc goes back. Nav at the left with "Search settings /"; rows: title, description, control, ↺ when not the default. | `settings/schema` ✓, `settings/read` ✓ (layers), `settings/write` ✓ | present: `ui/app/settings_window.zig` (nav, search, rows with ↺, Restore defaults confirm) | L |
+| F100 | Settings screen | `gui/app_settings` [720], `gui/app_settings_nav` [535] | Centered modal over a dimmed workspace. Gear or ⌘, opens; ⌘,, Esc, Close or a scrim click dismisses. Nav at the left with "Search settings /"; rows: title, description, control, ↺ when not the default. | `settings/schema` ✓, `settings/read` ✓ (layers), `settings/write` ✓ | present: `ui/app/settings_window.zig` (nav, search, rows with ↺, Restore defaults confirm) | L |
 | F101 | General | `gui/app_settings`, `gui/app_search` [153] | Agent (ymir or Claude Code), start folder, prefer codemode, streamed codemode, search tool. | settings ✓ | present: `ui/app/settings_index.zig`, `ui/app/SettingsPages.zig` `draw_general` (reference notes, e94e5e11); the "fff library" row is in `ui/app/settings_fff.zig` | S |
 | F102 | Appearance | `gui/app_themes` [166], `gui/app_fonts` [151], `gui/app_spacing` | Theme, fonts and sizes, spacing, reduce motion, sync to display. | none (client) | partial: `ui/ymui/themes.zig`, `ui/gui/font.zig`, `ui/gui/settings.zig` | M |
 | F103 | Chat, Status bar, Keyboard | `gui/app_settings`, `gui/app_state` | Chat options; the status row format; the list of keys. | none (client) | partial: Chat in `SettingsPages.zig` `draw_chat`; Keyboard in `settings_keyboard.zig`; Status bar in `status_format_setting.zig` (note, default field, fields list, inherit note: 185dc2ae; no preview, no click to insert a field, no project or model override fields) | S |
@@ -334,7 +335,7 @@ with tokens up and down and cost, a quota, a diff file list and a toast.
 | 2 | Footer menus: model (providers, thinking band), access (mode and sandbox; no profile menu: user decision 4); breadcrumb menus | F49 F50 F04, `16` `18` | `ui/app/composer.zig`, `ui/app/palette.zig` (lists) | none | test "footer menus write the setting" | M |
 | 3 | Trigger popups above the caret: `/` commands, `$` skills, `@` files with the same look; `@` chips | F58 F60 F61, part of F59, `06` | `ui/app/palette.zig`, `ui/app/mention.zig` | none | test "trigger popups: slash, dollar, at" | M |
 | 4 | ⌘K palette: sessions by title or project, then the actions with their keys | F62, `07` | `ui/app/palette.zig` | none | test "command palette: sessions and actions" | M |
-| 5a | Full-window settings screen (user decision): nav with search, row kinds (switch, choice, number, text, ↺), Close, Esc, ⌘, | F100, `08` | new ui/app/settings_view.zig, `ui/app/schema.zig` | none | test "settings: full window, nav and rows"; golden beside `08` | M |
+| 5a | Settings modal (revised user decision): nav with search, row kinds (switch, choice, number, text, ↺), Close, Esc, ⌘, | F100, `08` | new ui/app/settings_view.zig, `ui/app/schema.zig` | none | test modal insets, nav and rows; golden beside `08` | M |
 | 5b | Settings pages from the schema: General, Context, Security, Models, Chat, Status bar, Keyboard | F101 F103 F104 F105 F107 | ui/app/settings_view.zig | G24 for prices (late) | test "settings pages list their keys" | M |
 | 5c | Appearance: theme picker with preview, font sizes, spacing, reduce motion | F102 F120 | `ui/ymui/themes.zig`, `ui/gui/settings.zig` | none | test "appearance writes the display settings" | M |
 | 6a | Typing: per-session drafts, history, field menu, big paste token, IME, undo | F47 F52 F53 (paste) | `ui/app/composer.zig`, `ui/ymui/text_input.zig` | none | test "composer: drafts, field menu, paste token" | M |

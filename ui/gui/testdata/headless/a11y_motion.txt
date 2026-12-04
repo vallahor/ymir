@@ -11,7 +11,7 @@ expect "No shimmer on running work"
 click "=Reduce motion" x=813
 wait 200
 shot build/headless-shots/a11y_motion-a11y_motion_settings.png 280 560 560 140
-click "=Close"
+click "=Close (Esc)"
 wait "Send a prompt to start"
 # Settings does not restore composer focus. Click its text body at this fixed size.
 click 550 820

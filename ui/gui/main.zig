@@ -1156,6 +1156,9 @@ fn app_loop(
         if (HostConnection.online(app)) if (connection.client.diff_wait_ms()) |delay| {
             timeout_ms = @min(timeout_ms orelse delay, delay);
         };
+        if (HostConnection.online(app)) if (connection.client.catalog_wait_ms()) |delay| {
+            timeout_ms = @min(timeout_ms orelse delay, delay);
+        };
         if (connection.wait_ms(app, renderer.now_ms())) |delay| {
             timeout_ms = @min(timeout_ms orelse delay, delay);
         }

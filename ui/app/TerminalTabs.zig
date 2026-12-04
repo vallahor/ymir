@@ -2,6 +2,8 @@
 const TerminalTabs = @This();
 const std = @import("std");
 const ymui = @import("ymui");
+const ctx_menu = @import("ctx_menu.zig");
+const Error = ymui.context.Error || Allocator.Error;
 const Allocator = std.mem.Allocator;
 
 pub const TABS_MAX = 3;
@@ -26,6 +28,26 @@ pub const Tab = struct {
     cursor: ?Cursor = null,
     input: std.ArrayList(u8) = .empty,
     input_lost: bool = false,
+    view: ymui.Id = .none,
+    anchor: u32 = 0,
+    caret: u32 = 0,
+    menu: ctx_menu.CtxMenu = .{},
+
+    pub fn clear_selection(tab: *Tab) void {
+        tab.anchor = 0;
+        tab.caret = 0;
+        tab.menu.close();
+    }
+
+    fn copy(tab: *const Tab, ctx: *ymui.Context, act: ctx_menu.Action) Error!void {
+        const screen = tab.screen orelse return;
+        const bytes = screen[@min(tab.anchor, tab.caret)..@max(tab.anchor, tab.caret)];
+        // Terminal text has no hidden Markdown marks. Both actions preserve the selected bytes.
+        switch (act) {
+            .copy_selection, .copy_selection_markdown => if (bytes.len > 0) try ctx.copy(bytes),
+            else => {},
+        }
+    }
 
     fn deinit(tab: *Tab, gpa: Allocator) void {
         if (tab.screen) |screen| gpa.free(screen);
@@ -84,10 +106,61 @@ pub fn close(tabs: *TerminalTabs, gpa: Allocator, id: Id) void {
     }
 }
 
-pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Allocator.Error!void {
+pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void {
     const tab = tabs.active() orelse return;
+    const target = ctx.target_of(tab.view) orelse return;
+    if (tab.menu.open) {
+        var items: [ctx_menu.ROWS_MAX]ctx_menu.MenuItem = undefined;
+        if (tab.menu.take_input(ctx, tab.menu.selection_rows(.{}, &items), false)) |act|
+            try tab.copy(ctx, act);
+        return;
+    }
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
+        switch (event.data) {
+            .mouse => |mouse| {
+                if (mouse.action == .press) {
+                    if (ctx.match_point(mouse.position, target) != .yes) continue;
+                } else if (ctx.capture != tab.view or mouse.button != .left) continue;
+                const hit = hit_at(ctx, tab, target.box, mouse.position) orelse continue;
+                if (mouse.button == .right and mouse.action == .press) {
+                    if (tab.anchor == tab.caret or hit.byte < @min(tab.anchor, tab.caret) or
+                        hit.byte > @max(tab.anchor, tab.caret)) continue;
+                    tab.menu.open_selection(false, mouse.position);
+                } else if (mouse.button == .left) {
+                    if (mouse.action == .press) {
+                        tab.anchor = hit.byte;
+                        tab.caret = hit.byte;
+                        if (mouse.clicks >= 2 and hit.line.len != 0) {
+                            const end = ymui.text_edit.word_right(hit.line, hit.byte - hit.start);
+                            tab.anchor = hit.start + ymui.text_edit.word_left(hit.line, end);
+                            tab.caret = hit.start + end;
+                        } else ctx.capture_set(tab.view);
+                    } else {
+                        tab.caret = hit.byte;
+                        ctx.capture_release(tab.view);
+                    }
+                } else continue;
+                ctx.handle(event, @src());
+                ctx.refresh(@src());
+                continue;
+            },
+            .motion => |motion| {
+                if (ctx.capture != tab.view) continue;
+                const hit = hit_at(ctx, tab, target.box, motion.position) orelse continue;
+                tab.caret = hit.byte;
+                ctx.handle(event, @src());
+                ctx.refresh(@src());
+                continue;
+            },
+            .focus_lost => ctx.capture_release(tab.view),
+            .key => |key| if (key.mods.super and key.code == .codepoint and key.codepoint == 'c') {
+                try tab.copy(ctx, .copy_selection);
+                ctx.handle(event, @src());
+                continue;
+            },
+            else => {},
+        }
         var control: [1]u8 = undefined;
         const bytes = switch (event.data) {
             .key => |key| key_bytes(ctx, key, &control) orelse continue,
@@ -159,7 +232,29 @@ fn key_bytes(ctx: *ymui.Context, key: ymui.event.Key, control: *[1]u8) ?[]const 
     };
 }
 
-pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, focused: bool) ymui.context.Error!void {
+const Hit = struct { line: []const u8, start: u32, byte: u32 };
+
+fn hit_at(ctx: *ymui.Context, tab: *Tab, box: ymui.metrics.Rect, point: ymui.metrics.Point) ?Hit {
+    const screen = tab.screen orelse return null;
+    const grid = tab.grid orelse return null;
+    const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
+    const pitch = @max(1, ctx.text_size(.mono, "M").height);
+    const row = grid_count(point.y - box.y - inset, pitch, 0, grid.rows - 1);
+    var lines = std.mem.splitScalar(u8, screen, '\n');
+    var start: u32 = 0;
+    for (0..row + 1) |i| {
+        const line = lines.next() orelse break;
+        if (i == row or lines.index == null) {
+            const x = point.x - box.x - inset;
+            const col = ymui.text_wrap.nearest_edge(ctx.measure.?, .mono, line, x);
+            return .{ .line = line, .start = start, .byte = start + col };
+        }
+        start += @as(u32, @intCast(line.len)) + 1;
+    }
+    return null;
+}
+
+pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, focused: bool) Error!void {
     const tab = tabs.active() orelse return;
     const view = try ymui.column_begin(ctx, @src(), .{
         .tag = "terminal_output",
@@ -170,6 +265,7 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, focused: bool) ymui.context
         .clip_y = true,
     });
     defer ymui.column_end(ctx);
+    tab.view = view;
     const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
     const cell = ctx.text_size(.mono, "M");
     const pitch = @max(1, cell.height);
@@ -192,6 +288,11 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, focused: bool) ymui.context
         });
     }
     try draw_rows(ctx, tab, pitch);
+    if (tab.menu.open) {
+        var items: [ctx_menu.ROWS_MAX]ctx_menu.MenuItem = undefined;
+        if (try tab.menu.draw(ctx, tab.menu.selection_rows(.{}, &items))) |act|
+            try tab.copy(ctx, act);
+    }
     var status: [48]u8 = undefined;
     const message = switch (tab.state) {
         .opening => "Starting shell…",
@@ -207,6 +308,10 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, focused: bool) ymui.context
 fn draw_rows(ctx: *ymui.Context, tab: *const Tab, pitch: f32) ymui.context.Error!void {
     var lines = std.mem.splitScalar(u8, tab.screen orelse return, '\n');
     const count = if (tab.grid) |grid| grid.rows else ROWS_MAX;
+    const marks: @import("timeline_find.zig").Marks = .{
+        .body = tab.screen.?,
+        .selected = .{ .start = @min(tab.anchor, tab.caret), .end = @max(tab.anchor, tab.caret) },
+    };
     for (0..count) |row| {
         const line = lines.next() orelse break;
         _ = try ymui.row_begin(ctx, @src(), .{
@@ -214,10 +319,7 @@ fn draw_rows(ctx: *ymui.Context, tab: *const Tab, pitch: f32) ymui.context.Error
             .height = .{ .fixed = pitch },
         });
         defer ymui.row_end(ctx);
-        if (line.len != 0) _ = try ymui.label(ctx, @src(), line, .{
-            .role = .mono,
-            .wrap = .none,
-        });
+        if (line.len != 0) try marks.label(ctx, @src(), line, .{ .role = .mono, .wrap = .none });
     }
 }
 

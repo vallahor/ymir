@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const Button = @import("kit/button.zig");
-const dialog = @import("dialog.zig");
+const dialog = @import("kit/dialog.zig");
 const element = @import("element.zig");
 const context = @import("context.zig");
 const metrics = @import("metrics.zig");
@@ -125,6 +125,20 @@ test "ymui dialog: modal geometry in cells" {
 
 test "ymui dialog: modal geometry in pixels" {
     try geometry(pixels, 360, "0,0 500x240 z=20 color=scrim");
+}
+
+test "ymui dialog: inset panel leaves an equal scrim on each edge" {
+    var probe: Probe = try .init(pixels);
+    defer probe.deinit();
+    probe.model.options = probe.model.options.inset(.xxxl);
+    probe.model.open = true;
+    try probe.settle();
+    const card = probe.ctx.find_tag("dialog") orelse return error.TagNotFound;
+    const box = probe.ctx.box_of(card) orelse return error.BoxNotFound;
+    try equal(32, box.x);
+    try equal(box.x, box.y);
+    try equal(box.x, pixels.size.width - box.x - box.width);
+    try equal(box.x, pixels.size.height - box.y - box.height);
 }
 
 test "ymui dialog: Tab and Shift+Tab wrap and Escape returns focus to the opener" {
