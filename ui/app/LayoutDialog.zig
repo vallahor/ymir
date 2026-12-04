@@ -9,6 +9,8 @@ const dock = @import("dock.zig");
 const state = @import("state.zig");
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 
 const DIALOG_W: f32 = 400;
 
@@ -86,19 +88,13 @@ pub fn draw(
     defer modal.end(ctx);
 
     {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = inner,
-            .align_y = .center,
-            .gap = .md,
-        });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        _ = try ymui.label(ctx, @src(), "Save layout", .{
-            .role = .bold,
-            .color = .strong,
-            .tag = "layout_save_title",
-        });
-        ymui.column_end(ctx);
+        var tree = elements.open(ctx);
+        const title = elements.text("Save layout").text_role(.bold).text_color(.strong)
+            .tag("layout_save_title");
+        const row = try tree.begin_and_close(ctx, div().at(@src()).w(inner)
+            .items_center().gap(.md)
+            .child(div().at(@src()).flex_col().w(.grow).overflow_x_hidden().child(title)));
+        defer row.end(ctx);
         if (try ymui.IconButton.button(ctx, @src(), .close, .{
             .size = .medium,
             .tag = "layout_save_close",
@@ -114,12 +110,9 @@ pub fn draw(
     };
     var submitted = false;
     {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = inner,
-            .gap = .sm,
-            .padding_top = .toolbar_pad,
-        });
-        defer ymui.column_end(ctx);
+        const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .w(inner).gap(.sm).pt(.toolbar_pad));
+        defer column.end(ctx);
         const input = try ymui.Input.new(.none).value(&text_buffer)
             .tag("layout_name_input")
             .label("Layout name")
@@ -142,13 +135,9 @@ pub fn draw(
     }
 
     {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = inner,
-            .align_y = .center,
-            .gap = .sm,
-            .padding_top = .md,
-        });
-        defer ymui.row_end(ctx);
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(inner)
+            .items_center().gap(.sm).pt(.md));
+        defer row.end(ctx);
         try ymui.spacer(ctx, @src(), .none);
         if (try ymui.Button.wide(ctx, @src(), "Cancel", .{
             .tag = "layout_save_cancel",
