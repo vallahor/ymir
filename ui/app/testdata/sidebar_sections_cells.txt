@@ -19,7 +19,7 @@ text 26,1 1x1 role=ui color=muted "✎" icon=square_pen
 scissor_start 0,2 27x21
 text 0,2 1x1 role=ui color=faint "⌖" icon=oct_pin
 text 2,2 6x1 role=small color=muted "Pinned"
-text 0,3 1x1 role=ui color=faint "⧉" icon=workflow
+text 0,3 1x1 role=ui color=faint "⋔" icon=workflow
 scissor_start 2,3 16x1
 text 2,3 16x1 role=medium color=text "Release checkli…"
 scissor_end 0,0 0x0
@@ -33,27 +33,27 @@ text 7,5 4x1 role=small color=faint "main"
 scissor_end 0,0 0x0
 text 26,5 1x1 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 0,6 27x1 color=selection radius=round tag=session_1
-text 2,6 1x1 role=ui color=focus "⧉" icon=workflow
+text 2,6 1x1 role=ui color=focus "⋔" icon=workflow
 scissor_start 4,6 19x1
 text 4,6 19x1 role=medium color=strong "Add a frame captur…"
 scissor_end 0,0 0x0
 text 25,6 2x1 role=small color=faint "3m"
-text 2,7 1x1 role=ui color=success "⧉" icon=workflow
+text 2,7 1x1 role=ui color=success "⋔" icon=workflow
 scissor_start 4,7 19x1
 text 4,7 19x1 role=medium color=strong "Fix the parser tes…"
 scissor_end 0,0 0x0
 text 24,7 3x1 role=small color=faint "20m"
-text 2,8 1x1 role=ui color=warning "⧉" icon=workflow
+text 2,8 1x1 role=ui color=warning "⋔" icon=workflow
 scissor_start 4,8 19x1
 text 4,8 19x1 role=medium color=text "Review the release…"
 scissor_end 0,0 0x0
 text 25,8 2x1 role=small color=faint "3h"
-text 2,9 1x1 role=ui color=faint "⧉" icon=workflow
+text 2,9 1x1 role=ui color=faint "⋔" icon=workflow
 scissor_start 4,9 19x1
 text 4,9 14x1 role=medium color=text "Write the docs"
 scissor_end 0,0 0x0
 text 25,9 2x1 role=small color=faint "1d"
-text 2,10 1x1 role=ui color=faint "⧉" icon=workflow
+text 2,10 1x1 role=ui color=faint "⋔" icon=workflow
 scissor_start 4,10 19x1
 text 4,10 16x1 role=medium color=text "Bench the parser"
 scissor_end 0,0 0x0
@@ -66,7 +66,7 @@ text 2,13 4x1 role=bold color=strong "draw"
 text 7,13 3x1 role=small color=faint "dev"
 scissor_end 0,0 0x0
 text 26,13 1x1 role=ui color=faint "▾" icon=oct_chevron_down
-text 2,14 1x1 role=ui color=success "⧉" icon=workflow
+text 2,14 1x1 role=ui color=success "⋔" icon=workflow
 scissor_start 4,14 19x1
 text 4,14 17x1 role=medium color=strong "Draw the renderer"
 scissor_end 0,0 0x0
