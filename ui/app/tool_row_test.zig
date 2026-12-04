@@ -236,7 +236,7 @@ test "tool row: parse_ansi_plain, ToolOuts cache, and LuaDisplayCache" {
     var outs: tool_row.ToolOuts = .{};
     defer outs.deinit(gpa);
     try std.testing.expect(outs.find(0) == null);
-    const o1 = try outs.get_or_prepare(gpa, 0, "bash", "\x1b[32mok\x1b[0m\n", true);
+    const o1 = try outs.get_or_prepare(gpa, 0, "bash", "\x1b[32mok\x1b[0m\n", true, null);
     try expectEqualStrings("ok", o1.output.plain);
     try std.testing.expect(outs.find(0) != null);
 
