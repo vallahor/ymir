@@ -2220,8 +2220,7 @@ test "link: end_session trash calls x-ymir/session/trash and undo calls untrash"
     try testing.expect(std.mem.find(u8, r5, "\"method\":\"project/sessions\"") != null);
 }
 
-// no reference test: Zig GUI link session/create sends backend for claude-code / antigravity
-test "link: session/create sends backend for antigravity driver" {
+test "link: session/create never sends backend for antigravity model or driver" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2253,6 +2252,7 @@ test "link: session/create sends backend for antigravity driver" {
     var app: App = .init(gpa);
     defer app.deinit();
     app.status.set_setting(.{ .key = "driver", .value = .{ .string = "antigravity" } });
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "antigravity/default" } });
     app.intent = .create;
 
     try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
@@ -2261,7 +2261,7 @@ test "link: session/create sends backend for antigravity driver" {
     var reader = peer.reader(testing.io, &rbuf);
     const r1 = try reader.interface.takeDelimiterExclusive('\n');
     try testing.expect(std.mem.find(u8, r1, "\"method\":\"session/create\"") != null);
-    try testing.expect(std.mem.find(u8, r1, "\"backend\":\"antigravity\"") != null);
+    try testing.expect(std.mem.find(u8, r1, "\"backend\"") == null);
 }
 
 // no reference test: git grep -n -i retry a0301b53d -- src/gui (no failed-turn retry; user 12-02)

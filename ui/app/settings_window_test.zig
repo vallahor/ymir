@@ -1323,18 +1323,12 @@ test "settings security: reference titles, notes and labels; sandbox off hides n
 // reference: src/gui/app_settings.odin:400-418 (page_general: Agent, Start at, Prefer codemode,
 // Streamed codemode) and src/gui/app_search.odin:129 (Search with); texts:
 // src/i18n/i18n.odin:1961-1962 (set_driver) and :2036-2037 (srch_tool)
-test "settings general: reference titles and notes of the agent, codemode and search rows" {
+test "settings general: no Agent row; codemode and search rows stay" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
     try s.app.palette.fill(gpa, .{}, .{}, &.{
-        .{
-            .key = "driver",
-            .type = .string,
-            .scopes = &.{.global},
-            .default = .{ .string = "ymir" },
-        },
         .{
             .key = "codemode_preferred",
             .type = .boolean,
@@ -1355,19 +1349,21 @@ test "settings general: reference titles and notes of the agent, codemode and se
         },
     });
     try s.settle();
+    try testing.expect(!s.has("driver"));
+    const rows_box = try s.rect("settings_rows");
+    for (s.ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
+        if (!rows_box.contains(cmd.box.center())) continue;
+        const span = cmd.kind.text.text;
+        const bytes = s.ctx.text.items[span.start..][0..span.len];
+        try testing.expect(!std.mem.eql(u8, bytes, "Agent"));
+    }
     for ([_][]const u8{
-        "\"Agent\"",
         "\"Start at\"",
         "\"Prefer codemode\"",
         "\"Streamed codemode\"",
         "\"Search with\"",
     }) |text| try testing.expect(s.shows(text));
-    try testing.expect(try s.shows_wrapped("ymir: ymir's own agent with the keys of " ++
-        "Settings → Providers. Claude Code: claude -p with your own Claude login " ++
-        "(a subscription stays " ++
-        "inside Claude Code); its tool asks come to ymir's approval card. Claude Code sessions " ++
-        "run on the session host and are listed and reopened as other sessions; ymir's " ++
-        "workers, context folds and skills do not apply to them. New sessions only"));
     try testing.expect(try s.shows_wrapped("The working folder of a session opened on a " ++
         "folder: the launch folder (or the DIR given), or its git root. The project root " ++
         "(.ymir, AGENTS.md, settings) is the git root either way. Applies the next time ymir " ++

@@ -724,7 +724,7 @@ fn perform_intent(
             };
         },
         .more_sessions => try more_sessions(app, client, arena, project),
-        .create => try create(app, client, arena, project, draft_backend(&app.status)),
+        .create => try create(app, client, arena, project),
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
@@ -996,7 +996,6 @@ const DraftSettings = struct {
     thinking: []const u8 = "",
     thinking_read_only: bool = false,
     mode: ?[]const u8 = null,
-    backend: ?[]const u8 = null,
 
     fn model(self: *const DraftSettings) []const u8 {
         return self.model_bytes[0..self.model_len];
@@ -1006,13 +1005,6 @@ const DraftSettings = struct {
         return self.model_len != 0 or self.mode != null;
     }
 };
-
-fn draft_backend(status: *const status_file.Status) ?[]const u8 {
-    if (status.driver().backend_name()) |explicit| return explicit;
-    if (status.is_antigravity()) return @import("security_flow.zig").ANTIGRAVITY_BACKEND;
-    if (status.is_claude_code()) return @import("security_flow.zig").CLAUDE_BACKEND;
-    return null;
-}
 
 fn mode_setting_name(mode: status_file.Mode) []const u8 {
     return status_file.SETTINGS[status_file.MODE_SETTING].values[@backingInt(mode)];
@@ -1024,7 +1016,6 @@ fn capture_draft(app: *const App) DraftSettings {
         .thinking = @tagName(status.thinking_level()),
         .thinking_read_only = status.thinking_read_only(),
         .mode = if (app.draft_mode) |m| mode_setting_name(m) else null,
-        .backend = draft_backend(status),
     };
     const m = status.model();
     const n = @min(m.len, out.model_bytes.len);
@@ -1038,11 +1029,10 @@ fn create(
     client: *Client,
     arena: Allocator,
     project: Project,
-    backend: ?[]const u8,
 ) Error!void {
     const params: wire.SessionCreateParams = switch (project) {
-        .id => |id| .{ .project = id, .backend = backend },
-        .root => |root| .{ .root = root, .backend = backend },
+        .id => |id| .{ .project = id },
+        .root => |root| .{ .root = root },
     };
     const created = try client.call(arena, .@"session/create", params);
     try app.add_session(created.session.id);
@@ -1055,7 +1045,7 @@ fn create(
 fn start_chat(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     if (app.current() != null) return;
     const draft = capture_draft(app);
-    try create(app, client, arena, project, draft.backend);
+    try create(app, client, arena, project);
     if (draft.has_any()) try pin_draft_settings(app, client, arena, draft);
 }
 
@@ -1097,7 +1087,7 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
     app.start_worktree.close();
     const wt_project: Project = .{ .root = created.path };
     const draft = capture_draft(app);
-    try create(app, client, arena, wt_project, draft.backend);
+    try create(app, client, arena, wt_project);
     if (draft.has_any()) try pin_draft_settings(app, client, arena, draft);
 }
 
@@ -1304,7 +1294,7 @@ fn submit(
     var draft: ?DraftSettings = null;
     if (app.current() == null) {
         const captured = capture_draft(app);
-        try create(app, client, arena, project, captured.backend);
+        try create(app, client, arena, project);
         if (captured.has_any()) {
             draft = captured;
             app.pin_draft_settings = true;
@@ -1965,7 +1955,7 @@ fn write_context(
 fn remember_model(app: *App, key: []const u8, value: wire.Value) Allocator.Error!void {
     if (std.meta.stringToEnum(enum { model }, key) == null) return;
     if (value != .string or value.string.len == 0) return;
-    if (draft_backend(&app.status) != null) return;
+    if (app.status.is_child_backend()) return;
     try state_file.set_font_name(app.gpa, &app.ui_state.settings.last_model, value.string);
 }
 

@@ -169,7 +169,6 @@ pub const Field = enum {
     sandbox_net,
     sandbox_bash,
     tools_mode,
-    driver,
     codemode_preferred,
     codemode_stream,
     search,
@@ -192,7 +191,7 @@ pub const Field = enum {
             .session_start => .defaults,
             .roots_file => .libraries,
             .tools_mode => .model_tools,
-            .driver, .codemode_preferred, .codemode_stream => .invocation,
+            .codemode_preferred, .codemode_stream => .invocation,
             .search => .files,
             .auto_download, .grammar_offer => .grammars,
             .review_risky, .review_model, .review_timeout => .reviews,
@@ -213,7 +212,6 @@ pub const Field = enum {
             .sandbox_net => "Sandbox network",
             .sandbox_bash => "Bash without asking in the sandbox",
             .tools_mode => "Tools",
-            .driver => "Agent",
             .codemode_preferred => "Prefer codemode",
             .codemode_stream => "Streamed codemode", // src/gui/app_settings.odin:415
             .search => "Search with",
@@ -260,12 +258,6 @@ pub const Field = enum {
             .tools_mode => "What the model gets: every tool and codemode, or codemode alone " ++
                 "(every tool stays callable in its scripts). A change applies from the next " ++
                 "request; the model's prompt cache is written again once",
-            // src/i18n/i18n.odin:1962 (set_driver_note)
-            .driver => "ymir: ymir's own agent with the keys of Settings → Providers. Claude " ++
-                "Code: claude -p with your own Claude login (a subscription stays inside " ++
-                "Claude Code); its tool asks come to ymir's approval card. Claude Code sessions " ++
-                "run on the session host and are listed and reopened as other sessions; ymir's " ++
-                "workers, context folds and skills do not apply to them. New sessions only",
             // src/gui/app_settings.odin:409 and :413
             .codemode_preferred => "Prefer safe multi-step tool flows in codemode. Direct " ++
                 "tools remain available. Custom workflow and safety controls take precedence.",
@@ -450,7 +442,6 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
     .{ .page = .storage, .title = "Storage", .key = "" },
     .{ .page = .advanced, .title = "Advanced", .key = "" },
     .{ .page = null, .title = "About", .key = "" },
-    .{ .page = .general, .title = "Agent", .key = "row:Agent" },
     .{ .page = .general, .title = "Start at", .key = "row:Start at" },
     .{ .page = .general, .title = "Prefer codemode", .key = "row:Prefer codemode" },
     .{ .page = .general, .title = "Search with", .key = "row:Search with" },

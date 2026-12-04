@@ -25,27 +25,6 @@ pub const ANTIGRAVITY_NO_HOST =
     "Antigravity sessions run on the session host, which this OS does not have yet";
 pub const YMIR_NO_HOST = "Sessions run on the session host, which this OS does not have yet";
 
-pub const BackendDriver = enum(u8) {
-    ymir,
-    claude,
-    antigravity,
-
-    pub fn backend_name(driver: BackendDriver) []const u8 {
-        return switch (driver) {
-            .ymir => "",
-            .claude => CLAUDE_BACKEND,
-            .antigravity => ANTIGRAVITY_BACKEND,
-        };
-    }
-
-    pub fn from_state_driver(driver: state_file.Driver) BackendDriver {
-        return switch (driver) {
-            .ymir => .ymir,
-            .claude => .claude,
-        };
-    }
-};
-
 pub fn is_external_backend(backend: []const u8) bool {
     const Known = enum { @"claude-code", antigravity };
     return std.meta.stringToEnum(Known, backend) != null;
@@ -105,41 +84,13 @@ pub const StartParams = struct {
     fork_seed: []const u8 = "",
 };
 
-pub const StartError = error{ NoHost, ClaudeNoHost, AntigravityNoHost, NotADir, StartFailed };
+pub const StartError = error{ NoHost, NotADir, StartFailed };
 
 /// Assembles the host launch parameters for `agent_start` / `link_start`.
 /// reference: src/gui/app_security.odin:40 (agent_start), :264 (link_start)
 pub fn build_start_params(
     s: *const state_file.State,
     cwd: []const u8,
-    driver: state_file.Driver,
-    want: []const u8,
-    fork: []const u8,
-    session: []const u8,
-    side: SideStart,
-    is_btw: bool,
-    btw_mode: SecurityMode,
-    host_available: bool,
-) StartError!StartParams {
-    return build_start_params_for(
-        s,
-        cwd,
-        .from_state_driver(driver),
-        want,
-        fork,
-        session,
-        side,
-        is_btw,
-        btw_mode,
-        host_available,
-    );
-}
-
-/// Assembles launch parameters for any backend driver, including Antigravity and Claude Code.
-pub fn build_start_params_for(
-    s: *const state_file.State,
-    cwd: []const u8,
-    driver: BackendDriver,
     want: []const u8,
     fork: []const u8,
     session: []const u8,
@@ -149,22 +100,6 @@ pub fn build_start_params_for(
     host_available: bool,
 ) StartError!StartParams {
     const mode = if (is_btw) btw_mode else state_file.project_mode(s, cwd) orelse .auto;
-    if (driver != .ymir and fork.len == 0) {
-        if (!host_available) {
-            return switch (driver) {
-                .claude => error.ClaudeNoHost,
-                .antigravity => error.AntigravityNoHost,
-                .ymir => unreachable,
-            };
-        }
-        return .{
-            .cwd = cwd,
-            .session = session,
-            .model = want,
-            .backend = driver.backend_name(),
-            .mode = mode,
-        };
-    }
     if (!host_available) return error.NoHost;
     const project_model = s.project_models.get(cwd) orelse "";
     const chosen = start_model(.{
@@ -494,8 +429,7 @@ test "security flow: link_sync_start deduplicates and link_workers tracks unique
     try testing.expectEqualStrings("/p/.ymir/workers", dirs.at(0));
 }
 
-// no reference test: Zig GUI security_flow Antigravity backend start params
-test "security flow: antigravity backend start params and external backend check" {
+test "security flow: start params always launch ymir and external backend check works" {
     const gpa = testing.allocator;
     var st: state_file.State = .{};
     defer st.deinit(gpa);
@@ -503,10 +437,9 @@ test "security flow: antigravity backend start params and external backend check
     try testing.expect(is_external_backend(ANTIGRAVITY_BACKEND));
     try testing.expect(!is_external_backend("ymir"));
 
-    const params = try build_start_params_for(
+    const params = try build_start_params(
         &st,
         "/repo",
-        .antigravity,
         "antigravity/default",
         "",
         "",
@@ -515,12 +448,11 @@ test "security flow: antigravity backend start params and external backend check
         .ask,
         true,
     );
-    try testing.expectEqualStrings(ANTIGRAVITY_BACKEND, params.backend);
+    try testing.expectEqualStrings("", params.backend);
     try testing.expectEqualStrings("antigravity/default", params.model);
-    try testing.expectError(error.AntigravityNoHost, build_start_params_for(
+    try testing.expectError(error.NoHost, build_start_params(
         &st,
         "/repo",
-        .antigravity,
         "",
         "",
         "",

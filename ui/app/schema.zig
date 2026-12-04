@@ -279,10 +279,6 @@ comptime {
 
 const testing = std.testing;
 
-test "schema: driver writes globally before the host sends the schema" {
-    try testing.expectEqual(.global, KNOWN.scope_of("driver"));
-}
-
 test "schema: each type gets its edit and the narrowest scope; arrays, objects and long keys stay out" {
     var schema: Schema = KNOWN;
     schema.take("search", .{ .string = "rg" });
