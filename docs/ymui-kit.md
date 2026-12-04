@@ -496,8 +496,8 @@ records.
 - Chain: `RaisedCard.new()`, then `.child(...)`.
 
 ```zig
-// ui/app/net_panel.zig:907
-const column = try elements.open(ctx).begin_and_close(ctx, kit.RaisedCard.new()
+// ui/ymui/ComponentsPage.zig:205
+const card = RaisedCard.new().tag("comp_kit_card").child(CenterRow.new()
 ```
 
 ### Card
