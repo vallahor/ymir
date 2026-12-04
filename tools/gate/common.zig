@@ -1,6 +1,7 @@
 //! Shared parts of the gate programs in tools/gate (conformance, doc_check, smoke, gate) and
-//! the tool programs in tools/: a child run with a timeout, a file read with a message, a sorted folder list, a new private folder and line output that keeps stdout and
-//! stderr in order.
+//! the tool programs in tools/: a child run with a timeout, a file read with a message, a
+//! sorted folder list, a new private folder and line output that keeps stdout and stderr in
+//! order.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
