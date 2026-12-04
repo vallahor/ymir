@@ -801,6 +801,9 @@ pub const Run = struct {
     cost: f64 = 0,
     /// Model calls of all its attempts.
     calls: u32 = 0,
+    /// The tokens of its last single model call (input, cache read and write, output): the
+    /// size of its context. The fields above are sums over every call, not a context.
+    context_tokens: i64 = 0,
     attempts: u32 = 0,
     restarts: u32 = 0,
     turns: u32 = 0,

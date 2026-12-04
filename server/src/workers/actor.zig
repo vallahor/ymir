@@ -884,6 +884,10 @@ fn add_call(actor: *Actor, index: u32, call: run_module.Usage, out: *Effects) Er
     entry.run.add_usage(call);
     // A turn is one assistant message: one model call, as the reference's usage_count.
     entry.run.turns += call.calls;
+    // A sum of several calls is no context size: the last single call stays.
+    if (call.calls == 1) {
+        entry.run.context_tokens = call.input + call.cache_read + call.cache_write + call.output;
+    }
     entry.last_call = call;
     try out.add(.{ .persist = index });
     try out.add(.{ .usage = .{ .run = index, .point = .call } });
@@ -2041,6 +2045,26 @@ test "workers actor: a resume with no text runs a failed run on; a done run stay
     try f.send(.{ .@"resume" = .{ .run = d, .text = "" } });
     try testing.expect(!f.has(.{ .spawn = d }));
     try testing.expectEqual(State.done, f.state(d));
+}
+
+test "workers actor: the context of a run is its last single model call, not the sum" {
+    var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
+    defer f.deinit();
+    const w = try f.admit("yw_w", "sup:s1", .{});
+    try f.send(.{ .usage = .{
+        .run = w,
+        .call = .{ .input = 100, .cache_read = 50_000, .output = 900, .calls = 1 },
+    } });
+    try f.send(.{ .usage = .{
+        .run = w,
+        .call = .{ .input = 200, .cache_read = 60_000, .cache_write = 300, .output = 700, .calls = 1 },
+    } });
+    try testing.expectEqual(@as(i64, 61_200), f.actor.get(w).context_tokens);
+    try testing.expectEqual(@as(i64, 110_000), f.actor.get(w).cache_read);
+    // A sum of two calls adds to the totals and keeps the last single call's context.
+    try f.send(.{ .usage = .{ .run = w, .call = .{ .input = 500_000, .calls = 2 } } });
+    try testing.expectEqual(@as(i64, 61_200), f.actor.get(w).context_tokens);
+    try testing.expectEqual(@as(i64, 500_300), f.actor.get(w).input);
 }
 
 test "workers actor: usage adds to the run and its tree; a limit stops or holds a run" {

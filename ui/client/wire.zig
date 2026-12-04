@@ -1760,6 +1760,8 @@ pub const WorkerInfo = struct {
     @"error": []const u8 = "",
     plan_summary: ?WorkerPlanSummary = null,
     running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
+    /// The tokens of its last single model call: its context size. `usage` holds sums.
+    context_tokens: i64 = 0,
 };
 
 /// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.

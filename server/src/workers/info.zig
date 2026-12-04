@@ -105,6 +105,7 @@ pub fn from_run(
         .result = run.result,
         .@"error" = run.@"error",
         .plan_summary = plan_summary,
+        .context_tokens = run.context_tokens,
         .running_tool = if (run.state == .running and run.tool_since_ms > 0) .{
             .call = if (run.tool_call.len > 0) run.tool_call else run.tool_name,
             .since_ms = run.tool_since_ms,
@@ -257,6 +258,7 @@ test "workers info: from_run maps role, phase, reason, needs_you, paused, held, 
         .step = 2,
         .input = 100,
         .output = 50,
+        .context_tokens = 61_200,
         .report_git = "{\"head\":\"abc\",\"branch\":\"ymir/yw_child\",\"base\":\"main\",\"diff_add\":12,\"diff_del\":4,\"diff_files\":3}",
     };
     const runs = [_]Run{ parent_run, child_run };
@@ -292,4 +294,6 @@ test "workers info: from_run maps role, phase, reason, needs_you, paused, held, 
     try testing.expectEqual(@as(i64, 1000), info.started_ms);
     try testing.expectEqual(@as(i64, 2500), info.ended_ms);
     try testing.expectEqualStrings("S8", info.plan_summary.?.title);
+    try testing.expectEqual(@as(i64, 61_200), info.context_tokens);
+    try testing.expectEqual(@as(i64, 100), info.usage.?.input);
 }
