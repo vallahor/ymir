@@ -4741,7 +4741,10 @@ fn draw_fence(
         scroll = gop.value_ptr.*;
     }
     const feedback = view.copied_fence;
-    const copied = if (feedback) |f| std.meta.eql(f.key, key) and ctx.now_ms < f.until_ms else false;
+    const copied = if (feedback) |f|
+        std.meta.eql(f.key, key) and ctx.now_ms < f.until_ms
+    else
+        false;
     const copy_src = @src();
     const wrap_src = @src();
     const run_src = @src();
@@ -4756,7 +4759,11 @@ fn draw_fence(
         const lane_open = elements.open(ctx);
         const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = height })
             .child(kit.Gap.w(pad_x));
-        var btns: markdown.CodeButtons = .{ .show_wrap = false, .show_run = false, .show_copy = false };
+        var btns: markdown.CodeButtons = .{
+            .show_wrap = false,
+            .show_run = false,
+            .show_copy = false,
+        };
         if (header) {
             _ = lane_box.items_center();
             if (line.fence_icon != .default) {
@@ -4814,7 +4821,8 @@ fn draw_fence(
                 if (copied) {
                     var tree = elements.open(ctx);
                     defer tree.close();
-                    try tree.lower(ctx, elements.text("Copied").text_role(.small).whitespace_nowrap());
+                    try tree.lower(ctx, elements.text("Copied").text_role(.small)
+                        .whitespace_nowrap());
                     ctx.wake_at(feedback.?.until_ms, @src());
                 }
                 if (btns.show_copy) {
@@ -6154,7 +6162,8 @@ fn draw_ref_card(ctx: *Context, at: ymui.metrics.Rect, ref: context_block.DiffRe
             .whitespace_nowrap()));
     }
     if (more) {
-        _ = card.child(elements.text("…").text_role(.mono).text_color(.faint).whitespace_nowrap());
+        _ = card.child(elements.text("…").text_role(.mono).text_color(.faint)
+            .whitespace_nowrap());
     }
     try tree.lower(ctx, card);
 }
@@ -7565,7 +7574,8 @@ fn draw_card(
                 .child(div().with_id(fold_id).hit(fold).tag("turn_card_fold").semantic(.button)
                 .w(.grow).h(.grow).items_center()
                 .child(kit.Gap.w(pad))
-                .child(elements.text(if (open) "▾" else "▸").text_color(.muted).whitespace_nowrap())
+                .child(elements.text(if (open) "▾" else "▸").text_color(.muted)
+                    .whitespace_nowrap())
                 .child(kit.Gap.w(if (pixels) 2 * scale else 1))
                 .child(elements.text(title).text_color(.strong).whitespace_nowrap())
                 .child(kit.Gap.w(if (pixels) 8 * scale else 1))
@@ -7596,8 +7606,11 @@ fn draw_card(
         {
             var tree = elements.open(ctx);
             defer tree.close();
-            const mark = if (node.is_dir) elements.text(if (folder_open) "▾" else "▸")
-                .text_role(.small).text_color(.muted).whitespace_nowrap() else file_icon_of(node.name);
+            const mark = if (node.is_dir)
+                elements.text(if (folder_open) "▾" else "▸").text_role(.small)
+                    .text_color(.muted).whitespace_nowrap()
+            else
+                file_icon_of(node.name);
             try tree.lower(ctx, div().with_id(node_id).hit(hit).tag("turn_card_row")
                 .semantic(.button).w(.grow).h(.{ .fixed = height }).items_center()
                 .bg(if (hit.hovered) .hover else .none).rounded(.inner)
