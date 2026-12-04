@@ -1709,12 +1709,9 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     const pad: f32 = @floatFromInt(ctx.metrics.space(padding));
     // A side card in cells has its line at its right.
     const border: f32 = if (cells) @floatFromInt(ctx.metrics.border(.thin)) else 0;
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "sidebar",
-        .width = if (cells) .grow else .{ .fixed = frame.width },
-        .height = .grow,
-        .padding_x = padding,
-    });
+    const width: ymui.element.Sizing = if (cells) .grow else .{ .fixed = frame.width };
+    const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("sidebar")
+        .flex_col().w(width).h(.grow).px(padding));
     // The search row starts as far below the card's top as the list's rows are from its sides.
     const top: f32 = if (cells) 0 else pad + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
     try kit.Gap.put_h(ctx, @src(), top);
@@ -1731,7 +1728,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     }
     try ymui.spacer(ctx, @src(), .none);
     try draw_foot(app, ctx, sizes);
-    ymui.column_end(ctx);
+    column.end(ctx);
 }
 
 /// Draw the deferred hovered Worker or Oracle card above all columns
@@ -1836,14 +1833,11 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     // keep their targets even when the surrounding card clips the end of the toolbar.
     const field_min = field_left + sizes.icon_tile + 2 * field_pad;
     const row_min = 2 * inset + field_min + button_count * (sizes.search + row_gap);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "side_search_row",
-        .width = if (pixels) .{ .fixed = @max(width, row_min) } else .grow,
-        .height = .{ .fixed = sizes.search },
-        .padding_x = if (pixels) .sm else .none,
-        .gap = .xs,
-        .align_y = .center,
-    });
+    const row_width: ymui.element.Sizing =
+        if (pixels) .{ .fixed = @max(width, row_min) } else .grow;
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .tag("side_search_row").flex_row().w(row_width).h(.{ .fixed = sizes.search })
+        .px(if (pixels) .sm else .none).gap(.xs).items_center());
     const key = view_key.hash(.{ .search = .{
         .width = width,
         .active_only = app.side.active_only,
@@ -1852,7 +1846,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
         defer ymui.view.end(ctx);
         try search_build(app, ctx, sizes, width, row_min, pixels);
     }
-    ymui.row_end(ctx);
+    row.end(ctx);
 }
 
 /// Build the sidebar header controls (search_build, src/gui/app_sidebar.odin:1083-1111).
@@ -1866,28 +1860,25 @@ fn search_build(
 ) Error!void {
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "side_search",
-        .semantic = .button,
-        .insets = if (pixels) .{ .left = .row_gap, .right = .md } else .{},
-        .width = .grow,
-        .height = .{ .fixed = sizes.search },
-        .gap = .md,
-        .fill = if (hit.hovered) .hover else if (pixels) ctx.options.theme.title_fill else .none,
-        .radius = .round,
-        .align_y = .center,
-    });
+    const fill: ColorToken = if (hit.hovered)
+        .hover
+    else if (pixels) ctx.options.theme.title_fill else .none;
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    try kit.IconTile.put(ctx, @src(), .oct_search, sizes.icon_tile, color, null);
     var buffer: [TEXT_BYTES_MAX]u8 = undefined;
     const caption = if (pixels)
         fit_text(ctx, .ui, "Search", @max(0, width - row_min), &buffer)
     else
         "Search";
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var field = div().with_id(id).tag("side_search").semantic(.button).flex_row().w(.grow)
+        .h(.{ .fixed = sizes.search }).gap(.md).bg(fill).rounded(.round).items_center()
+        .child(kit.IconTile.new(.oct_search, sizes.icon_tile).text_color(color));
+    if (pixels) field = field.pl(.row_gap).pr(.md);
     if (caption.len > 0) {
-        _ = try ymui.label(ctx, @src(), caption, .{ .color = color, .wrap = .none });
+        field = field.child(elements.text(caption).text_color(color).whitespace_nowrap());
     }
-    ymui.box_end(ctx);
+    try tree.lower(ctx, field);
     const eye: Icon = if (app.side.active_only) .eye_off else .eye;
     const eye_tip = if (app.side.active_only) "Show all sessions" else "Show active sessions only";
     const eye_look: kit.IconButton.Options = .{
@@ -1924,12 +1915,8 @@ fn search_build(
 
 /// The settings gear at the bottom left: it shows or hides Settings.
 fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "side_foot",
-        .width = .grow,
-        .height = .{ .fixed = sizes.foot },
-        .align_y = .center,
-    });
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("side_foot")
+        .flex_row().w(.grow).h(.{ .fixed = sizes.foot }).items_center());
     const button = @min(sizes.foot, sizes.search);
     const look: kit.IconButton.Options = .{
         .shape = .action,
@@ -1940,7 +1927,7 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     if (try kit.IconButton.button(ctx, @src(), .oct_gear, look)) {
         app.toggle_settings_window(ctx);
     }
-    ymui.row_end(ctx);
+    row.end(ctx);
 }
 
 /// The height of a line of the list.
@@ -2018,41 +2005,31 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
     const id = try ctx.make_id(@src(), .none);
     const first: u32 = @intCast(scroll_first(app, ctx, sizes, id, frame.height));
     app.side.first = first;
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "sessions",
-        .direction = .column,
-        .width = .grow,
-        .height = .{ .fixed = frame.height },
-        .clip_x = true,
-        .clip_y = true,
-    });
+    const list = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).tag("sessions")
+        .flex_col().w(.grow).h(.{ .fixed = frame.height }).overflow_hidden());
+    const pixels = ctx.metrics.unit == .pixel;
     var y: f32 = 0;
-    var in_card = false;
+    var card: ?elements.Tree = null;
     const items = app.side.lines();
     for (items[first..], first..) |item, at| {
         if (y >= frame.height) break;
         y += line_height(sizes, item);
-        if (item.card and !in_card) {
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .key = .{ .number = @intCast(at) },
-                .width = .{ .percent = 1 },
-                .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
-                .fill = side_card_color(ctx),
-                .radius = if (ctx.metrics.unit == .pixel) .card else .round,
-            });
-            in_card = true;
+        if (item.card and card == null) {
+            card = try elements.open(ctx).begin_and_close(ctx, div().key(at).flex_col()
+                .w(.{ .percent = 1 }).px(if (pixels) .sm else .none).bg(side_card_color(ctx))
+                .rounded(if (pixels) .card else .round));
         }
         try draw_line(app, ctx, sizes, item, frame, at);
-        if (in_card and item.card_last) {
+        if (card != null and item.card_last) {
             if (item.line != .project and item.line != .loose) {
                 try kit.Gap.put_h(ctx, @src(), sizes.card_pad);
             }
-            ymui.column_end(ctx);
-            in_card = false;
+            card.?.end(ctx);
+            card = null;
         }
     }
-    if (in_card) ymui.column_end(ctx);
-    ymui.element.box_end(ctx);
+    if (card) |open_card| open_card.end(ctx);
+    list.end(ctx);
 }
 
 /// Dispatch each sidebar line to its renderer (side_item, src/gui/app_sidebar.odin:1220).
@@ -2142,42 +2119,32 @@ fn side_name(
     branch: []const u8,
     name_color: ColorToken,
 ) Error!void {
-    const row_id = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .gap = .label_gap,
-        .align_y = .center,
-        .clip_x = true,
-    });
+    const row_id = try ctx.make_id(@src(), .none);
     const shown_name = if (name.len > 0) name else "Sessions";
-    _ = try ymui.label(ctx, @src(), shown_name, .{
-        .role = .bold,
-        .color = name_color,
-        .wrap = .none,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = div().with_id(row_id).flex_row().w(.grow).gap(.label_gap).items_center()
+        .overflow_x_hidden()
+        .child(elements.text(shown_name).text_role(.bold).text_color(name_color)
+        .whitespace_nowrap());
+    var place_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     if (place.len > 0) {
         // The row's width of the frame before; the first frame shows the whole place.
         const row_width = if (ctx.box_of(row_id)) |box| box.width else 0;
         const room = row_width - ctx.text_size(.bold, shown_name).width -
             ctx.metrics.gap(.label_gap);
-        var place_buffer: [TEXT_BYTES_MAX]u8 = undefined;
         const shown_place = if (row_width > 0)
             fit_text(ctx, .small, place, @max(0, room), &place_buffer)
         else
             place;
-        _ = try ymui.label(ctx, @src(), shown_place, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
+        row = row.child(elements.text(shown_place).text_role(.small).text_color(.muted)
+            .whitespace_nowrap());
     }
     if (branch.len > 0) {
-        _ = try ymui.label(ctx, @src(), branch, .{
-            .role = .small,
-            .color = .faint,
-            .wrap = .none,
-        });
+        row = row.child(elements.text(branch).text_role(.small).text_color(.faint)
+            .whitespace_nowrap());
     }
-    ymui.row_end(ctx);
+    try tree.lower(ctx, row);
     if (ctx.box_of(row_id)) |box| {
         const needed = ctx.text_size(.bold, shown_name).width +
             (if (branch.len > 0) ctx.text_size(.small, branch).width + 8 else 0);
@@ -2334,23 +2301,13 @@ fn side_rename_field(app: *App, ctx: *Context, session_id: []const u8) Error!voi
             },
         }
     }
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "side_rename_field",
-        .width = .grow,
-        .padding_x = .xs,
-        .fill = .surface,
-        .border = .thin,
-        .border_color = .border_focus,
-        .radius = .round,
-        .align_y = .center,
-        .clip_x = true,
-    });
-    _ = try ymui.label(ctx, @src(), rename.text(), .{
-        .role = .medium,
-        .color = .strong,
-        .wrap = .none,
-    });
-    ymui.element.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().with_id(id).tag("side_rename_field").flex_row().w(.grow).px(.xs)
+        .bg(.surface).border_1().border_color(.border_focus).rounded(.round).items_center()
+        .overflow_x_hidden()
+        .child(elements.text(rename.text()).text_role(.medium).text_color(.strong)
+        .whitespace_nowrap()));
 }
 
 /// A session row: its status icon, its title cut with "…", optional waiting/failed reason line,
@@ -2417,12 +2374,8 @@ fn draw_session(
     const reason = row_reason(app, index, status, &reason_buf);
     // The icon, the title over its reason, and the rest share the row's vertical center
     // (src/gui/app_sidebar.odin:740-765).
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .fit,
-        .gap = .row_gap,
-        .align_y = .center,
-    });
+    var inner = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+        .w(.grow).h(.fit).gap(.row_gap).items_center());
     const mark = status_icon(status);
     var icon_color = mark.color;
     if (status == .idle and hit.hovered) icon_color = .muted;
@@ -2478,56 +2431,36 @@ fn draw_session(
 
     if (renaming) {
         try side_rename_field(app, ctx, session_id);
-    } else if (reason.len > 0) {
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        const strong = cursor or selected or status == .unread or hit.hovered;
-        _ = try ymui.label(ctx, @src(), shown, .{
-            .role = .medium,
-            .color = if (strong) .strong else .text,
-            .wrap = .none,
-        });
-        var reason_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
-        const first_nl = std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len;
-        const shown_reason = fit_text(ctx, .small, reason[0..first_nl], room, &reason_fit_buf);
-        _ = try ymui.label(ctx, @src(), shown_reason, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-        ymui.column_end(ctx);
     } else {
-        _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         const strong = cursor or selected or status == .unread or hit.hovered;
-        _ = try ymui.label(ctx, @src(), shown, .{
-            .role = .medium,
-            .color = if (strong) .strong else .text,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        const title = elements.text(shown).text_role(.medium)
+            .text_color(if (strong) .strong else .text).whitespace_nowrap();
+        var reason_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
+        if (reason.len > 0) {
+            const first_nl = std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len;
+            const shown_reason = fit_text(ctx, .small, reason[0..first_nl], room, &reason_fit_buf);
+            try inner.lower(ctx, div().flex_col().w(.grow).overflow_x_hidden().child(title)
+                .child(elements.text(shown_reason).text_role(.small).text_color(.muted)
+                .whitespace_nowrap()));
+        } else {
+            try inner.lower(ctx, div().w(.grow).overflow_x_hidden().child(title));
+        }
     }
     if (count > 0) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
-        try ymui.element.box_open(ctx, fold_id, .{
-            .tag = std.mem.print(&fold_tag, "worker_fold_{d}", .{index}) catch unreachable,
-            .semantic = .button,
-            .height = .grow,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), fold_text, .{ .role = .small, .color = .muted });
-        ymui.box_end(ctx);
+        const fold_name = std.mem.print(&fold_tag, "worker_fold_{d}", .{index}) catch unreachable;
+        try inner.lower(ctx, div().with_id(fold_id).tag(fold_name).semantic(.button).h(.grow)
+            .items_center().child(elements.text(fold_text).text_role(.small).text_color(.muted)));
     }
-    if (project_text.len > 0) try row.lower(ctx, kit.SideRow.meta(project_text, .faint));
+    if (project_text.len > 0) try inner.lower(ctx, kit.SideRow.meta(project_text, .faint));
     if (show_detail) {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .{ .fixed = detail_width },
-            .align_x = .end,
-            .align_y = .center,
-        });
+        var detail = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .w(.{ .fixed = detail_width }).justify_end().items_center());
         const active_s = app.sessions.items[index].active_s;
         if (cmd_jump) {
             var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
             const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
-            try row.lower(ctx, kit.SideRow.meta(cmd_text, .faint));
+            try detail.lower(ctx, kit.SideRow.meta(cmd_text, .faint));
         } else if (hit.hovered and ctx.metrics.unit == .pixel and !ungrouped) {
             const pinned = session_pinned(app, index);
             const pin_tip = if (pinned) "Unpin session" else "Pin session";
@@ -2539,15 +2472,15 @@ fn draw_session(
                 .interaction = pin_hit,
             });
         } else if (ungrouped) {
-            try row.lower(ctx, kit.SideRow.meta(status_text, status_color(status)));
+            try detail.lower(ctx, kit.SideRow.meta(status_text, status_color(status)));
         } else if (app.side.now_s > 0 and active_s > 0) {
             var age_buffer: [TAG_BYTES_MAX]u8 = undefined;
             const age = age_short(app.side.now_s - active_s, &age_buffer);
-            try row.lower(ctx, kit.SideRow.meta(age, .faint));
+            try detail.lower(ctx, kit.SideRow.meta(age, .faint));
         }
-        ymui.box_end(ctx);
+        detail.end(ctx);
     }
-    ymui.row_end(ctx);
+    inner.end(ctx);
     try row.lower(ctx, kit.Gap.w(sizes.row_right));
     if (hit.hovered and !renaming) {
         const cut = !std.mem.eql(u8, shown, title_or_id);
@@ -2577,23 +2510,12 @@ fn draw_session(
 fn side_target_button(ctx: *Context, show: bool, size: f32) Error!ymui.element.Interaction {
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "target_actions",
-        .semantic = .button,
-        .width = .{ .fixed = size },
-        .height = .{ .fixed = size },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    if (show) {
-        _ = try ymui.label(ctx, @src(), Icon.more.glyph(), .{
-            .icon = .more,
-            .icon_size = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-    }
-    ymui.element.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const more = ymui.components.Icon.new(.more).icon_size(.small).text_color(.muted);
+    try tree.lower(ctx, div().with_id(id).tag("target_actions").semantic(.button)
+        .w(.{ .fixed = size }).h(.{ .fixed = size }).justify_center().items_center()
+        .child(if (show) more else .none));
     if (hit.hovered) try ymui.Tooltip.new(id).text("Actions").side(.above).show(ctx);
     return hit;
 }
@@ -2817,19 +2739,16 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
 /// Worker nesting arrow (worker_arrow_icon, src/gui/app_sidebar.odin:599-612).
 /// The arrow's id: its caller places its ink on the title's capitals or on the row's middle.
 fn worker_arrow_icon(ctx: *Context, sizes: Sizes) Error!ymui.Id {
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = sizes.worker_arrow },
-        .height = .{ .fixed = sizes.worker_arrow },
-        .align_x = .center,
-        .align_y = .center,
-    });
+    const side: ymui.element.Sizing = .{ .fixed = sizes.worker_arrow };
+    const box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(side).h(side)
+        .justify_center().items_center());
     const arrow = try ymui.label(ctx, @src(), Icon.corner_down_right.glyph(), .{
         .icon = .corner_down_right,
         .icon_size = .small,
         .color = .faint,
         .wrap = .none,
     });
-    ymui.box_end(ctx);
+    box.end(ctx);
     return arrow;
 }
 
@@ -2898,17 +2817,20 @@ fn draw_child(
     // name, the time and the state line sit in a column right of it.
     const arrow = try worker_arrow_icon(ctx, sizes);
     ctx.center_icon_ink(arrow, id);
-    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
+    const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+        .w(.grow).overflow_x_hidden());
+    var line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+        .w(.grow).items_center());
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
     // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
     var extra_indent: f32 = 0;
     if (worker_activity.worker_role_icon(role)) |role_ic| {
-        try kit.IconTile.put(ctx, @src(), role_ic, sizes.icon_tile, col, null);
+        try line.lower(ctx, kit.IconTile.new(role_ic, sizes.icon_tile).text_color(col));
         extra_indent += sizes.icon_tile;
     }
     if (needs_you) {
-        try kit.IconTile.put(ctx, @src(), .triangle_alert, sizes.icon_tile, .warning, null);
+        try line.lower(ctx, kit.IconTile.new(.triangle_alert, sizes.icon_tile)
+            .text_color(.warning));
         extra_indent += sizes.icon_tile;
     }
     var time_buf: [TAG_BYTES_MAX]u8 = undefined;
@@ -2938,10 +2860,10 @@ fn draw_child(
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     const ink: ColorToken = if (selected or hit.hovered) .strong else .muted;
-    try row.lower(ctx, kit.Gap.w(sizes.worker_title_left));
-    try row.lower(ctx, kit.SideRow.label(shown_title, .small, ink));
-    if (took.len > 0) try row.lower(ctx, kit.SideRow.meta(took, .faint));
-    ymui.row_end(ctx);
+    try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+    try line.lower(ctx, kit.SideRow.label(shown_title, .small, ink));
+    if (took.len > 0) try line.lower(ctx, kit.SideRow.meta(took, .faint));
+    line.end(ctx);
 
     // Second line: status, plan progress hover, and verified diff counts via sidebar_detail.
     const snap = if (current) app.workers.snapshot(i) else worker_activity.Snapshot{
@@ -2975,7 +2897,7 @@ fn draw_child(
         app.spacing.pixels(&ctx.metrics, .run),
         col_width,
     );
-    ymui.column_end(ctx);
+    column.end(ctx);
     try row.lower(ctx, kit.Gap.w(sizes.row_right));
     row.end(ctx);
 
