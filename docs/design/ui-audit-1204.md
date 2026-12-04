@@ -1,6 +1,6 @@
 # UI/UX and QA audit of the Zig GUI (2026-12-04)
 
-Base: main `816a248f`. Standard: UI interaction guidelines, the `ymir-ui` skill and the ui-ux-guide skills
+Original audit base: `816a248f`. Continued on `272666f3` with draft `702568c2` merged. Standard: UI interaction guidelines, the `ymir-ui` skill and the ui-ux-guide skills
 (action-legibility, contrast). Scope: the five user findings (F1 to F5), then the flows that the
 headless runner reaches. App code is not changed here; each finding has a fix lane below.
 
@@ -8,41 +8,31 @@ Behavior that a decision in `docs/lessons/decisions/` records is not a finding; 
 named. Gaps already filed in `docs/design/gui-gaps-lanes.md` (G1 to G24) and the ymui phase 2 lanes
 (`docs/design/ymui-phase2.md` Q8, L1 to L15) are referenced, not repeated.
 
+## Reference standard
+
+Interaction criteria below serve as UI standards. Use these as interaction standards, not a new ymir theme or a replacement for a decision.
+
+| Interaction | Reference and acceptance rule |
+|---|---|
+| Settings | `routes/_chat.settings.tsx:120–135` uses a named modal with a visible Close. `components/AppRouteModal.tsx:18–38,42–60` focuses the surface; Esc or Close leaves. A press **and release** in the backdrop closes; dragging a selection out or clicking a nested popup is not backdrop dismissal. Keep edits when focus changes. |
+| Density and spacing | `components/ui/menu.tsx:69,132`: 4 px around the list, rounded highlighted row, `gap-2`, `px-2`, `py-1` inside it. Do not confuse label padding with space outside the hover fill. `components/ui/popover.tsx:27–28,109–116` gives content popovers a larger default inset and a compact variant. |
+| Focus, hover, contrast | `components/ui/menu.tsx:84,132` uses focus-within and a highlighted background separate from foreground. Test keyboard selection as well as pointer hover. For text use 4.5:1 against the actual fill (3:1 for large glyphs), not the fact that a token name sounds semantic. |
+| Feedback and absence | `components/DiffPanel.tsx:945–947,1313–1332` distinguishes fetching from no commits, no net changes, and no patch. Do not show a made-up zero when a limit is absent. |
+
 ## Findings, ranked
 
 Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
 
 ### Blocker
 
-**F4. A click that loads a diff freezes the window (about 2 s).**
+**F4. Waiting for a Git diff stops input and drawing in the window.**
 
-- User sees: a click on the Changes source, a file row, the right panel toggle or a session
-  switch stops all drawing until the diff arrives. During a run, each edit event can stall again.
-- Repro: not testable headless (the scripted host answers `vcs/diff` at once,
-  `ui/gui/headless_run.zig:2214`; `diff_files`, `diff_copy`, `diff_select` are already in SKIP:
-  "does not draw a.txt"). Live repro: open a session in a repo with about 30 changed files, open
-  the right panel, switch Changes / Uncommitted; the frame stops for the reply time.
-- Cause:
-  - `ui/app/link.zig:764`: `load_diff` calls `client.call(arena, .@"vcs/diff", ...)`, a blocking
-    request.
-  - `ui/gui/main.zig:898` and `:1098`: `connection.perform(app, arena, ...)` runs after each frame
-    on the UI thread, so no frame draws while the call waits.
-  - `server/src/runner/runner.zig:6346`: `git diff-index --patch -M` (timeout 2000 ms, `:6343`),
-    then `ls-files --others` (`:6379`) and a read of each untracked file (`:6389`), then
-    tree-sitter spans for every file of the diff (`:6404`, `highlight.zig:1042`
-    `attach_diff_highlights`) before the reply. Nothing is cached between requests.
-  - Triggers: `ui/app/app.zig:2103` (view switch), `:2799` (panel shown), `:3871` (worker tab
-    change), `:6338` (open source); `ui/app/link.zig:405` (open session), `:2800` (each live
-    event with a patch while the recorded source is shown).
-- Standard: loads diffs with a query in the background and keeps the panel interactive with a
-  loading state (react-query in `apps/web`); ui-ux-guide: no input stalls over 100 ms.
-- Fix: (1) client: make `vcs/diff` a pending request whose reply the link applies on a later
-  frame, with the existing Refresh spinner (`screens_test.zig:2340` already tests the spinner
-  state); drop a stale reply by request id. (2) server: answer the patch first and send the
-  highlight spans in a second message, or highlight only the files on screen; coalesce reloads
-  from `link.zig:2800` to one per 250 ms. Measure the click-to-frame time before and after
-  (ReleaseFast).
-- Size: L (client) + M (server). Lanes U5, U6.
+- User impact: a click that needs a new Changes result can appear lost. The reported pause is about 2 s. Repro: open a session in a changed repo, show the right pane, choose Changes → Uncommitted, then try to type or scroll before the patch appears. This is not a claim about every file-row click: folding an already loaded hunk does not require this RPC.
+- Why: showing the pane or refreshing sets `diff_pending` (`ui/app/app.zig:2799,2815,3909`); `take_intent` clears it and emits `.load_diff` (`:2406–2408`). After drawing, **on the frame thread**, `ui/gui/main.zig:1095–1100` performs the intent. `ui/app/link.zig:756–768` takes a synchronous `vcs/diff` path for Git sources; `ui/client/client.zig:398–416` sends, then loops in `read_line(deadline)` until the matching reply. Notifications wait in a queue; there is no opportunity for another frame. Parsing and installing the files also precede the next frame (`link.zig:780–800`). All recorded edits / Last run are different: they derive patches locally (`:758,805–829`).
+- Measured part: private repo on macOS, empty HEAD, 30 untracked one-line `.zig` files, fake backend, resident release runner `release-6c1bf670`. After `session/read` warmed the runner, timed from writing a `vcs/diff` line (`against: HEAD`) to reading its complete success reply (6,910 bytes): **67.6, 48.0, 39.4 ms**. This measures runner service plus local pipe/read overhead, not SDL events, host transit or total click latency. It identifies time spent *waiting* even on a small patch; it does not reproduce two seconds or prove which stage caused that user's long tail.
+- Work before reply: `server/src/runner/runner.zig:6288–6317,6342–6351` runs `diff-index --patch -M` for this request. The 2,000 ms is a **timeout per subprocess**, not a measured delay. Then `:6376–6396` lists and reads untracked files; `:6403–6414` parses metadata and optionally attaches syntax spans before reply. Do not optimize the highlighter on the basis of this trace alone.
+- Standard: `DiffPanel.tsx:468,611,1313–1332` separates pending, refreshing, empty and ready. Feedback must precede a slow operation. `audit_changes_menu` walks the picker; the scripted link calls `load_scripted_diff` (`ui/gui/headless_run.zig:1226,2214`), **not** the production socket. A timeout on `wait` in a script is not a frame measurement.
+- Fix: send an identified request and return to drawing. Keep prior content visible with a loading label; accept only the current session/source/generation's reply. Coalesce refreshes. U5 must test a deliberately slow reply plus an unrelated input during that wait. U6 profiles Git, untracked reads, parse, spans and serialization separately on a large repo before changing server work. Size L + M.
 
 ### Major
 
@@ -50,15 +40,9 @@ Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
 
 - User sees: in the Changes source menu (and every `ymui.menu`), the hovered row's fill runs to
   the rounded card edge; the menu looks cramped next to the target spacing.
-- Repro: `audit_menu_inset` (passes: coverage that the session context menu opens and its rows
-  hover; the pixel inset needs `expect-fill`, which the runner does not serve, see U8). Live: open
-  the diff panel, click "Changes".
-- Cause: `ui/ymui/menu.zig:512` `.padding = .xs` and `:253`
-  `box_padding(&ctx.metrics, .xs, .thin)`: `.xs` is 2 px (`ui/ymui/metrics.zig:269`, base table
-  index 1). Rows are `.width = .grow` (`menu.zig:637`) with `.radius = .round` 6 px
-  (`ui/ymui/style.zig:326`) inside a `.card` 8 px radius (`menu.zig:515`). `ui/ymui/kit/select.zig:902`
-  uses the same row look. Callers: `ui/app/diff_view.zig:2823` (source menu), `:2834`
-  (`base_menu`), the sidebar and context menus.
+- Repro: `audit_changes_menu` opens the actual picker, hovers Changes, captures `build/headless-shots/audit_changes-s{1,2}.png`, switches to All recorded edits and dismisses. `audit_menu_inset` exercises a **different implementation**, the session context menu. Neither test asserts a fill boundary.
+- Cause: `ui/app/diff_view.zig:2823,2869` delegates source/base to `ymui.menu`; `ui/ymui/menu.zig:253,512,637` measures and draws `.xs` padding around grow-width rows. `.xs` is 2 logical px, not zero (`metrics.zig:269`); the user describes the *appearance* of no margin. The kit select also uses `.xs` on the list (`kit/select.zig:708`), not just on its text.
+
 - Standard: `apps/web/src/components/ui/menu.tsx:69` `p-1` (4 px popup inset) and `:63`
   `min-w-[min(10rem,...)]`; ymir-ui skill section 2: "one token for equal side insets".
 - Fix: menu card padding `.sm` (4 px) in `menu.zig:253` and `:512`, the same in the select popup;
@@ -69,13 +53,10 @@ Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
 
 **F2. The Settings title sits under the traffic lights.**
 
-- User sees: on macOS, "Settings > PAGE" starts at 8 px, under the red/yellow/green buttons.
-- Repro: not testable headless: the headless renderer has no `title_inset`
-  (`ui/ymui/renderer.zig:113` reads it only when the renderer declares it; `ui/gui/window.zig:323`
-  is the native one). Live: open Settings (`cmd+,`) on macOS.
-- Cause: `ui/app/settings_window.zig:78-79`: the header row uses `.px(.md)` and ignores
-  `ctx.title_inset`. The main strip does it right: `ui/app/title_strip.zig:96`
-  `@max(sizes.title_pad_left, ctx.title_inset)`.
+- User sees: with the sidebar hidden on macOS in a unified, non-fullscreen window, the Settings breadcrumb occupies the same top-left region as the traffic lights. With the sidebar shown it has a different origin; do not add a second lights-width inset in that case.
+- Repro: `audit_settings_escape` hides the sidebar, opens Providers, captures `audit_settings-s{1,2}.png`, then leaves with Esc. Native lights themselves are not drawn headless. Repeat in a normal macOS window, then fullscreen as the negative control.
+- Cause: `ui/app/settings_window.zig:77–84` only uses `.px(.md)` within its own header. The normal title strip reserves `max(title_pad_left, ctx.title_inset)` (`ui/app/title_strip.zig:91–96`); `ui/gui/window.zig:323–327` derives it from the actual right edge of the lights, or zero in fullscreen.
+
 - Standard: `_chat.settings.tsx` (settings in `AppRouteModal`, never under the window
   controls); macOS HIG: content clears the window controls.
 - Fix: a leading spacer of `@max(md, ctx.title_inset)` in the header row, as `title_strip.zig:96`.
@@ -83,10 +64,9 @@ Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
 
 **F2b. Settings is hard to leave: the user asks for a modal that closes on an outside click.**
 
-- User sees: Settings fills the window; the only visible way out is the Close button at the right
-  end of the header.
-- Repro: `audit_settings_escape` (passes: Escape already leaves Settings). The outside click has
-  no target, because there is no outside.
+- User sees: Settings replaces the work area, not an overlay. There is no backdrop to click. Esc, Close and a click on a visible sidebar session already exit; the keyboard exit is not advertised by the Close label.
+- Repro and cause: `audit_settings_escape`, `settings_leave`; `ui/app/app.zig:2957–2992` renders the sidebar and Settings instead of the normal center, and `settings_window.zig:94–96` labels the action only “Close”.
+
 - Conflict: decision `zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t.md` records
   full-window Settings. The modal is the modal form (`AppRouteModal.tsx:11`: Esc, Close or a backdrop
   press leaves; `dialog.tsx` backdrop).
@@ -94,9 +74,9 @@ Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
   Now: fix F2 (title inset), show "Esc" as a key hint beside Close, and make Close the first item
   of the header's tab order. Ask the user one question with two captures: (a) full window as now,
   (b) a centered modal (standard modal size, backdrop dims the app, outside click and Esc close). If the user
-  picks (b), record a new decision that supersedes the old one, then lane U2b builds it on Q8 L8
+  picks (b), record a new decision that supersedes the old one, then U2 builds it on Q8 L8
   `kit/Dialog.zig`.
-- Size: S now; M for the modal. Lane U2 (Astra high for the modal ruling).
+- Size: S now; M for the modal. Lane U2 (Astra high for modal design; the user rules).
 
 **F3a. "Under pace" in the usage popover is near invisible.**
 
@@ -105,13 +85,9 @@ Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
   `audit: F3a`).
 - Cause: `ui/app/usage_view.zig:397` `.under => .diff_add`. `diff_add` is a diff line
   background token (`ui/ymui/themes.zig:571` `#14221d` in Targino), not a text color. Measured ink
-  `#14221d` (`dump-color`) on a dark raised fill: close to 1:1 (the fill hex was not measured;
-  the runner has no `expect-fill`, M2).
-- Standard: ymir-ui skill section 2: text at least 4.5:1 against the composited fill; usage
-  text uses foreground tokens only.
-- Fix: `.under => .success` (`.on_pace` stays `.faint_text`, `.ahead` stays `.warning`); the script
-  then passes with the theme's success ink (update its expected hex to the Targino token if it
-  differs from `#82af5f`). Add the same check for `.ahead` with a data file over pace.
+  `#14221d` (`dump-color`); the card uses `.surface` (`usage_view.zig:260`), `#121112` (`themes.zig:553`). WCAG sRGB relative luminance gives **1.15:1** for these tokens, not 4.5:1. This is not a measurement of antialiased glyph edges.
+- Standard and fix: use a text role with at least 4.5:1 on the card; `.under => .success` (`themes.zig:566`, `#82af5f`). Keep “Under pace”: color must not carry the meaning alone. Test ahead/on-pace/stale and light themes too.
+
 - Size: S. Lane U3.
 
 **F3b. A weekly-only plan (Ultra) shows a "5-hour limit" row.**
@@ -123,11 +99,9 @@ Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
   `server/src/providers/public_usage.zig:192-195` (the `five_hour` block) and `:163-170` (a
   `limits[]` entry of kind `session`). The GUI draws every row it gets
   (`ui/app/usage_view.zig:302-307`).
-- needs-validation: the raw `/api/oauth/usage` body of an Ultra account. Probe: save the body from
-  a weekly-only account; expect `five_hour` to be `{"utilization":0,"resets_at":null}` or absent.
-- Fix: skip a session window that has 0 % and no reset (an idle window that never started); keep
-  it when it has a reset time. Server test in `public_usage.zig` with both bodies; the headless
-  script then passes.
+- Boundary: `public_usage.zig:193–195,386` already omits absent/null `five_hour`. The GUI iterates `snapshot.rows()` (`usage_view.zig:227`), it does not invent a quota. The fixture injects a **post-normalization** row. It proves the display symptom for this input, not that an Ultra account sends it. An idle but entitled account can also have 0% and no reset.
+- Standard and fix: absence is not 0%. Obtain a **redacted** weekly-only response and its normalized snapshot; compare with an entitled idle plan. Normalize by the provider's actual entitlement/window semantics, never by plan name or zero alone. Add paired provider fixtures and drive the GUI with their normalized outputs. A server-only fix cannot make a test that injects the old wire row turn green; replace that input with the verified producer output when the contract is settled.
+
 - Size: S. Lane U4.
 
 **F5. Tool Output highlighting is inconsistent.**
@@ -135,110 +109,78 @@ Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
 - User sees: the same source file is colored in a `read` row, plain in a `grep`, `bash cat` or
   codemode output row, and ANSI-colored when the command printed escapes. A large read
   turns plain without a note.
-- Repro: `tool_output` (in SKIP already, line 16) shows ANSI output; no script for the read vs
-  grep difference (the scripted host sends no highlight spans; see U8).
+- Repro: in a session with a grammar for Zig, read a short `.zig` file, then print the same bytes with `bash cat` and no SGR escapes. Expand both Output bodies. Repeat with a failed tool and with an unknown extension. `tool_output` exercises ANSI but is skipped at line 16; it is not a reproducer for server-generated spans. Not checked live in this run.
+
 - Cause: `server/src/syntax/highlight.zig:861` `HighlightTool = enum { codemode, read, write, edit }`:
   only these get spans (`:888-914`: codemode `args.code`, read `output`, write/edit
   `result.patch`). Other tools fall to the client's ANSI parser
   (`ui/app/tool_row.zig:870` `parse_ansi_plain_opts`): colors only when the program sent SGR codes.
-  The per-item budget (`highlight.zig:885`, `SOURCE_BYTES_MAX = 256 << 10` at `:187`) drops spans
+  The per-item budget (`highlight.zig:885`, `INPUT_BYTES_MAX` and span cap at `:25–48`) drops spans
   on large output with no notice.
 - By decision: a language with no grammar is plain
   (`highlight-is-always-tree-sitter-no-grammar-means-no-colour.md`); a failed tool's body is
   danger text (`a-failed-tool-s-output-body-is-danger-text-not-danger.md`). Those parts are not
   findings.
-- Standard: renders tool output as one monospace block with one rule per kind (code blocks are
-  highlighted by language, command output is plain terminal text); action-legibility: the same
-  content looks the same.
-- Fix: one written rule per output kind, applied in one place: source content (read, write, edit,
-  codemode code) gets tree-sitter; command output (bash, codemode output, grep) gets ANSI only, with
-  the same palette map for SGR colors as the theme's terminal colors; a budget cut shows a faint
-  "no highlight: over 256 KB" line. Write the rule in `docs/` and test each kind.
+- Standard: action-legibility — users should not need to know the tool protocol to distinguish Code, Patch and terminal Output. Uniformity does **not** mean coloring arbitrary logs as Zig.
+- Fix: derive a display kind from the structured field. Render declared source with the same path/grammar/spans as a read; render typed patches as patches; use SGR/plain for opaque stdout without guessing a language. Label code vs command output, and distinguish unsupported grammar from budget exhaustion (not a blanket “over 256 KB” for any missing spans). Keep failure emphasis. Test identical source in two typed rows and raw stdout with and without SGR.
+
 - Size: M. Lane U7 (Astra high: a rule across server and client).
 
-### Minor
+### Minor: test coverage that can conceal a regression
 
-**M1. `sidebar_menus` and `wave2_menus` are skipped for "does not draw Rename" but the menu draws.**
-`audit_menu_inset` opens the same session context menu (`rclick "alpha two"`, `wait "=Rename"`) and
-passes. The SKIP lines are stale or the scripts miss a `wait` after `rclick`
-(`sidebar_menus.txt:6-7` uses `expect`). Fix: add the wait, rerun, drop the SKIP lines. Size S.
-Lane U8.
+| ID | Repro and impact | Cause, standard, next check | Size / owner |
+|---|---|---|---|
+| M1 | `sidebar_menus` and `wave2_menus` SKIP reasons point to missing menu rows. Both now reach later actions. | Named rerun: `sidebar_menus.txt:39` received no `set_session_name`; `wave2_menus.txt:34` could not find End session. Do **not** remove skips or add sleeps. Update the first-failure reasons, isolate scripted session naming and replace the coordinate locator with the intended open row. Reliability: a quarantine must describe today's failure. | S / U8 |
+| M2 | No fill assertion in `audit_changes_menu`; `themes_targino_source.txt:15` cannot check a pixel. | `ui/gui/headless.zig:363–374` marks `expect-fill` unsupported. Text bounds and `expect-color` do not test the card-to-fill gap. Use a painted pixel assertion at both densities. | M / U8 |
+| M3 | `audit_settings_escape` cannot catch a native traffic-light overlap. | Native inset comes from `window.zig:323`; without an inset the header cannot fail the same way. Add a nonzero-inset rendered frame test, retaining the zero-inset and sidebar-shown controls. | S / U2 |
+| M4 | `diff_files`, `diff_select` and `diff_copy` fail before selecting a patch. | `ui/gui/headless_run.zig:1226–1268`: the main project needs a patch; worker snapshots and recorded patches have other paths. Supply the matching project fixture, not a fake paint. `worker_diff_source`, `worker_diff_header` and `diff_fold` already test working diff paths. | M / existing gui-gaps lane 6 |
 
-**M2. The headless runner cannot measure insets or fills.** `expect-fill` is listed under "the
-reference runner's commands that this GUI does not serve" (`ui/gui/headless.zig:438-448`);
-`themes_targino_source` is skipped for it. F1 and other inset findings have no automatic check.
-Fix: serve `expect-fill X Y #hex` from the last frame's draw list. Size M. Lane U8.
+### Menu and popover inset sweep (source, not a visual pass)
 
-**M3. Headless has no window-control inset.** F2 cannot be scripted because the headless renderer
-has no `title_inset`. Fix: a `title-inset N` script command that sets it. Size S. Lane U8.
-
-**M4. Diff file rows are not drawn by the scripted host** (`diff_files`, `diff_copy`,
-`diff_select`, `panel_keep_worker` in SKIP: "does not draw a.txt / a01.txt"). The whole diff panel
-has no headless coverage, so F4 and F1 in the diff panel cannot be scripted. Owner: gui-gaps lane 6
-(owns `headless_run.zig` and `tools/gate/headless_fixture.zig`).
+| Family | Outer inset and disposition (paths in `ui/app/` unless stated) |
+|---|---|
+| Shared menus / submenus | Changes/base, image actions and footer: `diff_view.zig:2823,2869`, `ImagePreview.zig:58`, `prompt_footer.zig:159`. Same `.xs` root; fix the primitive once. |
+| Separate small-inset lists | Session/project/selection/file/tab context actions `ctx_menu.zig:628`; font/profile selectors `FontSettings.zig:329`, `WorkerProfiles.zig:894`; settings select `settings_controls.zig:454`; kit select `ui/ymui/kit/select.zig:708`. Include these implementations in U1. |
+| Lists already spaced | Breadcrumbs `crumb_menu.zig:255,366`, edit field `field_menu.zig:111`, skills `skills_menu.zig:441,881`, worker menu / view launcher `diff_view.zig:1150,1491`, file context `files_view.zig:606`, sidebar target/session `sidebar.zig:2666,3273`, access `palette.zig:1514`: `.sm`. No evidence to increase them again. |
+| Content and compound popovers | File finder / plan / usage `.md` (`files_view.zig:491`, `plan_popup.zig:842`, `usage_view.zig:253`); model `.toolbar_pad`, command palette outer `.none` (`palette.zig:1457,1815`); context `.row_gap` / More and plugins `.tab_gap` (`status.zig:1104`, `status_more.zig:383,483`). Do not apply list padding to search headers, scroll containers, inline find, tooltips, or content cards without checking their inner row. Slash/mention/grammar and rail/worker cards not measured separately. |
 
 ## Features checked
 
-From the headless runs on this base (passing scripts and SKIP reasons) and source reading.
-"works" means a passing script covers it; "broken" means a script fails for a product fault.
+“Works” is limited to the named interaction, not the whole feature. A SKIP is neither a pass nor proof of a production bug. Fixture baseline: `yw_bec052e82f0ba1bf/headless.log` in the run folder. See validation below for the continued checkout.
 
-| Feature | State | Evidence |
+| Feature | State | Evidence and boundary |
 |---|---|---|
-| Start screen, empty session | works (partial) | many scripts wait "Send a prompt to start"; `first_run` broken: no provider notice (SKIP) |
-| Sidebar sessions, rename, unread | works | `audit_menu_inset` opens the menu; `sidebar_menus` SKIP stale (M1) |
-| Chat timeline, tool rows | works (partial) | `tool_output`, `code_blocks`, `wrap_lines` broken (SKIP); gui-gaps G4 to G7 |
-| Tool output highlight | broken | F5 |
-| Diff panel, source menu | not testable headless | M4; F1 and F4 by source |
-| Files view | broken (partial) | `files_view`: no line pick (SKIP); gui-gaps G13 |
-| Terminal | broken (partial) | `terminal_select`: double click copies nothing (SKIP) |
-| Workers sidebar and tabs | works (partial) | many worker scripts in SKIP; gui-gaps G18 to G23 |
-| Planner / plan popup | broken (partial) | `plan_running`, `plan_tab`, `worker_plan_*` (SKIP); gui-gaps G21 to G23 |
-| Settings open and leave | works | `audit_settings_escape`, `settings_leave`, `settings_quota` |
-| Settings title position | broken | F2 (not testable headless, M3) |
-| Settings pages (Workers, Plugins, Providers) | works (partial) | `settings_plugins`, `providers` in SKIP: gui-gaps G14 to G16 |
-| Command palette | broken (partial) | `palette_actions`: no Actions section (SKIP) |
-| Menus and popovers | works, inset wrong | F1 |
-| Usage meter and popover | works, two faults | `usage` passes; F3a, F3b |
-| /btw | broken | `btw`, `btw_mode`, `btw_tabs` (SKIP); gui-gaps G10, G11 |
-| Prompt queue | not testable headless | `queue_keep`: needs host state (SKIP) |
-| Images | not testable headless | `images`: no fixture builder (SKIP) |
-| Mic | not testable headless | `mic*` (SKIP) |
-| Native window controls, real latency | not testable headless | F2, F4 |
+| Start / sessions | Works: empty prompt and session switching. First-ever no-provider setup not testable with the ordinary scripted session. | `fixture_sessions`, `reopen_sessions`, `first_run` SKIP (missing setup CTA). No live first-install check. |
+| Session actions | Works: open, context menu, Rename. Open-session naming not testable by this script. | `audit_menu_inset`, `sidebar_menus` reaches line 39; M1. |
+| Chat / tools / timeline | Works: compose, turn, search, inline diff fold. Broken: progress update and selection/edge scroll (G4–G6); tool readability F5. | `gui_compose`, `gui_turn`, `timeline_find`, `diff_fold`; `bash_progress`, `select_units`, `wrap_lines`. Existing gui-gaps lane 2. |
+| Diff | Works: source switching, worker worktree, recorded edits. Broken: live UI waits for Git reply. | `audit_changes_menu`, `worker_diff_source`, `worker_diff_header`; F1/F4, M4. |
+| Files / terminal | Works: file tree, terminal echo/close. Broken or incomplete: Files launcher (G13); terminal double-click clipboard empty in script. | `files_tree`, `surfaces`, `terminal_echo`, `terminal_close`, `terminal_select:12`. Native clipboard not checked. |
+| Workers / planner | Works: worker state, cleanup, plan empty state. Broken: tab overflow and popup dismiss/history (G21–G23). Plan summary/detail with real sessions not testable in planner fixture. | `worker_states`, `workers_cleanup_modal`, `plan_none`; `tabs_scroll`, `worker_plan_popup_close`, `plan_running`. Click-to-open tabs are by decision. |
+| Settings navigation | Works: `audit_settings_routes` selects **General, Appearance, Chat, Keyboard, Providers, Models, Security, Workers, Code checks, Skills, Plugins, Voice, Context, Projects, Status bar, GitHub, Storage, Advanced, About** and Close. | The duplicate label is the active title + rail label (`settings_window.zig:77–83`); route smoke, not an edit/save/auth test for every control. `audit_settings_escape` also checks Esc. F2 native chrome not testable headless. |
+| Settings values | Works: budget, quota, thinking, key bindings, model selection/search. Providers, installed plugins and worktree discovery not testable in the scripted link. | `settings_budget`, `settings_quota`, `settings_thinking`, `settings_keys`, `settings_models`, `search_settings`; G14–G16 are harness gaps, not proof of stuck production loading. |
+| Palette / menus | Works: palette search for a Settings action, footer/menu interactions. Broken coverage: unfiltered Actions / context menus. | `settings_pages`, `field_menu`, `palette_actions` SKIP; F1, M1. Skills stays its own popup by decision. |
+| Usage | Works: show meter / open details. Broken: under-pace ink, unwanted synthetic window; actual Ultra response not testable offline. | `usage`, `usage_429`, `audit_usage_pace`, `audit_usage_weekly_only`; F3a/b. |
+| /btw / queue | Works: queue scroll/edit; live fork and persisted queue not testable by scripted link. | `queue_scroll`, `queue_edit_esc`, `queue_keep`; `btw`, `btw_mode` G10/G11, verify queue isolation G12 **after** fixture fork. |
+| Images | Works: composer panel/token; persisted image session not testable without fixture. | `image_panel_composer`, `image_token`, `images` SKIP. Native picker/pasteboard not checked. |
+| Keyboard / accessibility | Works: Esc and keyboard palette; `tab_stops`, `a11y_motion`. Native screen-reader announcements, native controls and voice input not tested. | No WCAG conformance claim. F3a is a specific text contrast failure. |
 
 ## Fix lanes
 
-One owner per file. Ranked by user value. Lanes marked **Astra high** need
-`openai-chatgpt/gpt-6.2-astra` at high effort for design and review.
+One owner per file **within this queue**. “High” means `openai-chatgpt/gpt-6.2-astra` at high effort. Listed paths are proposed ownership, not edits in the audit.
 
-| Rank | Lane | Findings | Owned files | Proof | Size |
-|---|---|---|---|---|---|
-| 1 | U5 Async diff load (**Astra high**: latency) | F4 client | `ui/app/link.zig` (load_diff and its intent), `ui/gui/main.zig` (perform), `ui/client/` diff request state | click-to-frame under 50 ms with a 2 s scripted reply; stale reply dropped test; ReleaseFast measurement | L |
-| 2 | U6 Diff server cost (**Astra high**: latency) | F4 server | `server/src/runner/runner.zig` (`vcs_diff`), `server/src/syntax/highlight.zig` (`attach_diff_highlights` only) | reply time on a 30-file repo before and after; patch arrives before spans | M |
-| 3 | U3 Usage pace color | F3a | `ui/app/usage_view.zig` | `audit_usage_pace` red then green; SKIP line removed | S |
-| 4 | U4 Weekly-only plans | F3b | `server/src/providers/public_usage.zig` | server test with an idle 5h body; `audit_usage_weekly_only` green | S |
-| 5 | U1 Menu inset | F1 | `ui/ymui/menu.zig`, `ui/ymui/menu_test.zig`, `ui/ymui/kit/select.zig` | frame test: row 4 px inside the card at s1 and s2, seen red first; capture pair at s1/s2 | S |
-| 6 | U2 Settings header and leave (**Astra high**: settings modal, layout rule) | F2, F2b | `ui/app/settings_window.zig` | native capture: title clears the lights; user ruling on modal vs full window recorded as a decision | S (+M for a modal) |
-| 7 | U7 Output highlight rule (**Astra high**: rule across server and client) | F5 | `server/src/syntax/highlight.zig` (except `attach_diff_highlights`), `ui/app/tool_row.zig`, a rule doc | a test per output kind; budget-cut notice test | M |
-| 8 | U8 Headless measurement | M1, M2, M3 | `ui/gui/headless.zig`, `ui/gui/testdata/headless/sidebar_menus.txt`, `wave2_menus.txt`, `SKIP` (via the integrator) | `expect-fill` and `title-inset` commands with tests; `sidebar_menus` green | M |
+| Rank | Lane / findings | Owned files | Exit check | Size |
+|---|---|---|---|---|
+| 1 | U5 Decouple diff reply from frame, **High** (latency) / F4 | `ui/app/link.zig`, `ui/client/client.zig`, new diff-pending state and tests, `ui/gui/main.zig` | With 2 s delayed reply, input receives a frame within 50 ms; switch session/source while pending, ignore old reply. | L |
+| 2 | U6 Profile runner diff, **High** (latency) / F4 | `server/src/runner/runner.zig`, `server/src/runner/untracked.zig` if indicated | Compare cold/warm Git, read, span, encode times; optimize only a measured stage; retain patch and span correctness. U6 may change when the runner requests spans, **not** the shared highlighter. | M |
+| 3 | U3 Restore usage contrast / F3a | `ui/app/usage_view.zig`, `audit_usage_pace.txt` | Current red assertion turns green, ≥4.5:1 on actual fills across themes. | S |
+| 4 | U4 Honor window entitlement / F3b | `server/src/providers/public_usage.zig`, weekly-only fixture and `audit_usage_weekly_only.txt` | Weekly-only absent; idle entitled window preserved. Confirm producer (including subscription plugin if applicable) before assigning a parser fix. | S after payload |
+| 5 | U2 Settings safe area and exit / F2, F2b, M3, **High** (modal design) | `ui/app/settings_window.zig`, `settings_window_test.zig`, settings route scripts | Nonzero inset with sidebar closed, no double inset when open, Esc/Close. User rules on backdrop before modal work; if approved, use Q8 L8 Dialog and test dirty fields, focus, Escape and genuine outside click. | S now / M conditional |
+| 6 | U1 List inset / F1, **High** (shared layout rule) | `ui/ymui/menu.zig`, `menu_test.zig`, `kit/select.zig`; `ui/app/{ctx_menu,FontSettings,WorkerProfiles,settings_controls}.zig`, `audit_changes_menu.txt` | Render and hit-test first/last/nested rows at s1/s2. Compare edge-to-fill to agreed token. Do not change already padded popovers. Carry acceptance into Q8 L7. | M |
+| 7 | U7 Explicit output presentation / F5, **High** (field contract) | `server/src/syntax/highlight.zig`, `ui/app/tool_row.zig`, new presentation tests/doc | Paired known-language read/source, patch, stdout ± ANSI, failed output, unknown grammar and budget-cut tests. | M |
+| 8 | U8 Trustworthy headless evidence / M1, M2 | `ui/gui/headless.zig`, `ui/gui/headless_run.zig`, `sidebar_menus.txt`, `wave2_menus.txt` | Pixel assertion on painted fill; naming and End-session scripts reach final assertions. | M |
 
-Order and handoffs:
+Integrator alone updates `SKIP` when a named red test is genuinely fixed. Sequence U5 and U8 with gui-gaps lane 6 (scripted link and fixtures); M4 remains there. Sequence U1 with gui-gaps lane 4 (`ctx_menu.zig`) and Q8 L7. Do not assign a second owner to `highlight.zig`. No modal implementation until the user supersedes the full-window decision.
 
-- U5 owns `ui/app/link.zig`; gui-gaps lane 6 also owns it. Run U5 after lane 6 merges, or move the
-  `load_diff` part to lane 6.
-- U6 and U7 share `highlight.zig`: U6 owns only `attach_diff_highlights` and `diff_file_spans`;
-  U7 owns the rest. Run them one after the other if both edit near `:1042`.
-- U1 runs before ymphase Q8 L7 (Menu move); L7 keeps the 4 px inset in its acceptance.
-- U2b (a modal) waits for the user ruling and for Q8 L8 `kit/Dialog.zig`.
-- M4 stays with gui-gaps lane 6.
+## Validation
 
-## Scripts added
-
-| Script | State | SKIP |
-|---|---|---|
-| `audit_menu_inset` | passes (coverage: the session context menu opens and hovers) | none |
-| `audit_settings_escape` | passes (coverage: Escape leaves Settings) | none |
-| `audit_usage_pace` | fails: `color #14221d, want #82af5f` | `audit: F3a` |
-| `audit_usage_weekly_only` | fails: `"5-hour limit" drawn 1 times, want none` | `audit: F3b` |
-
-`audit_menu_inset` runs on the `sidebar_menus` fixture (one line in
-`tools/gate/headless_fixture.zig` USES).
+The named form is `zig build headless -j2 -Dgui -- audit_changes_menu` (SKIP does not apply to an explicit name). `audit_settings_escape`, `audit_settings_routes`, `audit_menu_inset`, `audit_changes_menu` are positive coverage. `audit_usage_pace` and `audit_usage_weekly_only` are quarantined at their specific assertions (`audit: F3a`, `audit: F3b`). The latter reproduces an unconfirmed wire shape, not a production entitlement test. The menu fixture adds only a script name to `tools/gate/headless_fixture.zig`; no product behavior changed.
