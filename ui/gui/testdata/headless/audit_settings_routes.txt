@@ -1,0 +1,47 @@
+# Open every navigation destination. The active title is a second copy, not just a rail label.
+size 1400 1400
+density 1
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+click "=Appearance"
+wait "=Appearance" #2
+click "=Chat"
+wait "=Chat" #2
+click "=Keyboard"
+wait "=Keyboard" #2
+click "=Providers"
+wait "=Providers" #2
+click "=Models"
+wait "=Models" #2
+click "=Security"
+wait "=Security" #2
+click "=Workers"
+wait "=Workers" #2
+click "=Code checks"
+wait "=Code checks" #2
+click "=Skills"
+wait "=Skills" #2
+click "=Plugins"
+wait "=Plugins" #2
+click "=Voice"
+wait "=Voice" #2
+click "=Context"
+wait "=Context" #2
+click "=Projects"
+wait "=Projects" #2
+click "=Status bar"
+wait "=Status bar" #2
+click "=GitHub"
+wait "=GitHub" #2
+click "=Storage"
+wait "=Storage" #2
+click "=Advanced"
+wait "=Advanced" #2
+click "=About"
+wait "=About" #2
+click "=General"
+wait "=General" #2
+click "=Close"
+wait-gone "Search settings"
+quit
