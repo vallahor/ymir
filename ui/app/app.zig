@@ -3221,7 +3221,7 @@ pub const App = struct {
         else if (app.skills_shown() and
             app.status.more.card == .none and !app.status.more.requested)
             .skills
-        else if (app.composer.field_menu.open)
+        else if (app.composer.field_menu.edit.open)
             .none
         else if (app.menu_shown())
             .menu
