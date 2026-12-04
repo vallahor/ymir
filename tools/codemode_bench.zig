@@ -30,7 +30,7 @@ const CHUNKS_TEXT = @embedFile("codemode_bench_chunks.lua");
 const Chunk = struct { name: []const u8, code: []const u8 };
 
 /// The entries `{ name = "NAME", code = [[CODE]] }` of the chunk file, with one newline after
-/// `[[` dropped, as tools/gate/codemode_parity.zig reads them.
+/// `[[` dropped.
 fn parse_chunks(arena: std.mem.Allocator, text: []const u8) error{
     OutOfMemory,
     TooManyChunks,
@@ -235,7 +235,7 @@ pub fn main(init: std.process.Init) !u8 {
     return if (failures == 0) 0 else 1;
 }
 
-test "codemode bench reads the chunk file as codemode_parity does" {
+test "codemode bench reads the chunk file" {
     // no reference test: build tool moved from tools/codemode_bench.lua; the Lua tool had no
     // test. proof: codemode_bench-lua.txt vs codemode_bench-zig.txt
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);

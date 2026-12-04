@@ -8,8 +8,7 @@ ymir-server script server/tests/script/spawn.lua zig-out/bin/ymir-server
 
 The same file runs on macOS, Linux and Windows. No shell is needed. This page describes the `script` entry, the
 library a script gets, the exit codes and the scripts of the repository. The project checks (conformance, the doc
-check, the reference test gate, the parity ledger, the state check and the smoke run) are Zig programs in
-`tools/gate/` that `zig build` builds and runs.
+check, the gate and the smoke run) are Zig programs in `tools/gate/` that `zig build` builds and runs.
 
 ## The script entry
 
@@ -239,10 +238,8 @@ shell either.
 | `tools/gate/doc_check.zig` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema; it builds the C plugin example of docs/plugins.md and runs the plugin check on it | `zig build doc_check` |
 | `tools/gate/smoke.zig` | checks the one-shot, TUI and GUI clients with a local fake provider in a private Git project and a private non-Git project. From a non-checkout export, supply a new empty directory made with `/usr/bin/mktemp -d /tmp/yh.XXXXXXXX` as `YMIR_SMOKE_ROOT`. The program removes only its own child. | `YMIR_SMOKE_ROOT=$(/usr/bin/mktemp -d /tmp/yh.XXXXXXXX) zig build smoke` |
 | `tools/release/main.zig` | makes the release archives of ymir for macOS, Linux and Windows on aarch64 and x86_64, each with and without the fff library, and one `SHA256SUMS` (docs/release.md) | `zig build release`, `zig build release_dry`, `zig build release_all` |
-| `tools/gate/gate.zig` | runs the gate of a revision in a shared clone with its own home and temporary folder, checks the pins of the reference binaries, and writes one log per step and a summary (docs/gate.md) | `zig build gate -- REV BASE` |
+| `tools/gate/gate.zig` | runs the gate of a revision in a shared clone with its own home and temporary folder, and writes one log per step and a summary (docs/gate.md) | `zig build gate -- REV` |
 | `tools/gate/preview.zig` | builds HEAD with ReleaseFast and the GUI into DIR/release-SHA, with the fff library beside the binaries, and points DIR/current at it (docs/gate.md) | `zig build preview -Dpreview_out=DIR` |
-| `tools/gate/reference_tests.zig` | checks that each test changed since BASE names its reference line, or says why it has none, and prints the ledger counts | `zig build reference_tests -- BASE` |
-| `tools/gate/parity_ledger.zig` | checks the parity ledgers of `docs/parity` and prints the counts of each area; `--scope AREA,...` and `--test-log FILE` check the selected rows against a test run | `zig build parity_ledger` |
 | `tools/plugin_check.zig` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md); the doc check runs it on the C example | `zig build plugin_check -- DIR` |
 | `tools/gui_pacing_probe.zig` | runs the native frame pacing probe in a private root under `YMIR_SCRATCH` and prints its receipt (docs/metrics/gui-window) | `zig build gui_pacing_probe -Dgui` |
 | `tools/gui_scroll_probe.zig` | runs the native window scroll probe in a private root under `YMIR_SCRATCH`, captures its window before and after a wheel scroll and counts the changed timeline pixels (macOS; docs/metrics/gui-window) | `zig build gui_scroll_probe -Dgui` |
@@ -251,16 +248,10 @@ shell either.
 | `tools/bench_arm.zig` | makes the Zig server arm dir of the bench runner: a shared clone of the app checkout, its build and this server built ReleaseFast with the app's build id; `--clean DIR` removes such a dir | `zig build bench_arm -- APP_TREE DIR` |
 | `tools/net_measure.zig` | reads the agent_message table of stored session dbs read-only and counts the assistant turns that only wait, read a status, reread a log, merge after a green result or repeat an earlier statement: what a durable net could run without the model | `zig build net_measure -- SESSION_DB [MORE_DB...]` |
 | `tools/codemode_bench.zig` | runs the chunks of `tools/codemode_bench_chunks.lua` on this build's server (`script`) and on BASE_BIN (`lua`), paired and timed per process, and prints the medians, the speedup and the 95 % bootstrap upper limit of the slowdown; above 5 % is a regression | `zig build codemode_bench -Doptimize=ReleaseFast -- BASE_BIN [REPS]` |
-| `tools/gate/state_conformance.zig` | checks state conformance between a writer binary and a reader binary in a checked private root | `zig build state_conformance -- --writer BIN --reader BIN` |
 | `tools/gate/headless_check.zig` | runs the GUI headless fixture scripts in a checked private root | `zig build headless_check -Dgui` |
-| `tools/gate/codemode_cases.zig` | writes the registry cases of `codemode_parity` from a checkout and revision | `zig build codemode_cases -- REPO REV [OUT]` |
-| `tools/gate/codemode_parity.zig` | compares codemode tool result text between a reference binary and this build across the golden, VM, bench (`tools/codemode_bench_chunks.lua`), case and registry sets | `zig build codemode_parity -Dparity_reference=BIN [-- FILTER...]` |
 | `tools/hostlink_probe.zig` | drives a binary's session host through real turns with a fake provider in a private root | `zig build hostlink_probe -- BIN [CASE...]` |
 | `tools/net_ab_bench.zig` | runs the same tasks with and without the net helper on a binary and reports token, turn and guard deltas | `zig build net_ab_bench -- BIN FAKE_PROVIDER OUT_DIR [SCENARIO...]` |
-| `tools/bench.zig` | runs the paired speed bench of two servers and writes one JSON record per run (macOS) | `zig build bench -- BIN_A BIN_B FAKE FIXTURE_GEN [pairs [UI...]]` |
 | `tools/backend_conformance.zig` | opt-in live probe of the installed Claude Code and agy backends | `zig build backend_conformance -- [--claude-only\|--agy-only] [--keep-tmp]` |
-| `tools/payload_parity.zig` | compares provider request bytes of two servers across the cases in `tools/payload_cases` | `zig build payload_parity -- REF_BIN ZIG_BIN FAKE_PROVIDER [OUT [CASE...]]` |
-| `tools/replay_trace.zig` | replays a recorded session on two servers through `tools/payload_anthropic_fake.zig` and compares each call | `zig build replay_trace -- REF_BIN ZIG_BIN FAKE_PROVIDER MESSAGES_JSONL BASE_REPO OUT` |
 
 `zig build conformance -- NAME` runs only the corpus files whose name contains NAME.
 
@@ -268,25 +259,25 @@ shell either.
 
 Every old Lua tool in `tools/` has moved to a Zig program that `zig build` builds and runs, or has been deleted.
 No Lua tool remains in `tools/` or in any `build.zig` step; only `tools/codemode_bench_chunks.lua` stays in
-`tools/`, as bench and parity data. "Runs it" names what called the script; "last change" is
+`tools/`, as bench data. "Runs it" names what called the script; "last change" is
 `git log -1 --format=%cs`.
 
 | Tool | Runs it | Last change | Verdict |
 |---|---|---|---|
 | backend_conformance | nothing; an opt-in live probe of the Claude Code and agy backends, run by hand | 2026-12-01 | moved: `tools/backend_conformance.zig` (`zig build backend_conformance`) |
-| bench | the bench decision (docs/lessons/decisions); by hand, with the reference binaries | 2026-11-23 | moved: `tools/bench.zig` (`zig build bench`) |
+| bench | the bench decision (docs/lessons/decisions); by hand, with the reference binaries | 2026-11-23 | moved to Zig, then deleted: the port parity checks ended (2026-12-03) |
 | bench_arm | nothing in this repository; the external bench runner, by hand | 2026-11-23 | moved: `tools/bench_arm.zig` |
 | capture_slash_menu | nothing; a checkpoint capture of one fixture, which `ymir --fixture --capture` makes directly | 2026-11-23 | deleted as dead |
-| codemode_bench | by hand; `tools/gate/codemode_parity.zig` reads its chunks as data | 2026-11-21 | moved: `tools/codemode_bench.zig`; the chunks stay as data in `tools/codemode_bench_chunks.lua` |
+| codemode_bench | by hand | 2026-11-21 | moved: `tools/codemode_bench.zig`; the chunks stay as data in `tools/codemode_bench_chunks.lua` |
 | gui_idle | docs/metrics/gui-window/README.md | 2026-11-23 | moved: `tools/gui_idle.zig` |
 | gui_pacing_probe | docs/metrics/gui-window/README.md; ui/gui/window_pacing_probe.zig | 2026-11-22 | moved: `tools/gui_pacing_probe.zig` |
 | gui_scroll_probe | docs/metrics/gui-window (README.md, fixture-gates.md); ui/gui/window_scroll_probe.zig | 2026-11-22 | moved: `tools/gui_scroll_probe.zig` |
-| hostlink_probe | docs/metrics/p9.md; docs/parity/ledger_harness.tsv | 2026-11-28 | moved: `tools/hostlink_probe.zig`, with `tools/host_link.zig` |
+| hostlink_probe | docs/metrics/p9.md | 2026-11-28 | moved: `tools/hostlink_probe.zig`, with `tools/host_link.zig` |
 | net_ab_bench, net_ab_bench_test | by hand | 2026-12-01 | moved: `tools/net_ab_bench.zig` (`zig build net_ab_bench`); the test rows are Zig tests in it |
 | net_measure, net_measure_test | by hand; net_ab_bench reads its rules | 2026-11-30 | moved: `tools/net_measure.zig`, with a Zig test |
 | p0_driver | docs/metrics/p0.md | 2026-11-23 | moved: `tools/p0_driver.zig` |
 | p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | deleted as dead |
-| payload_anthropic_fake | payload_parity and replay_trace start it | 2026-11-27 | moved: `tools/payload_anthropic_fake.zig`, run as `payload_parity --anthropic-fake` or `replay_trace --anthropic-fake` |
-| payload_parity | by hand (parity work) | 2026-11-30 | moved: `tools/payload_parity.zig` (`zig build payload_parity`); the self-test rows are Zig tests in it |
+| payload_anthropic_fake | payload_parity and replay_trace start it | 2026-11-27 | moved to Zig, then deleted: the port parity checks ended (2026-12-03) |
+| payload_parity | by hand (parity work) | 2026-11-30 | moved to Zig, then deleted: the port parity checks ended (2026-12-03) |
 | plugin_check | docs/plugins.md; the doc check (tools/gate/doc_check.zig) runs it on the C example | 2026-11-21 | moved: `tools/plugin_check.zig` |
-| replay_trace | by hand (parity work) | 2026-11-30 | moved: `tools/replay_trace.zig` (`zig build replay_trace`) |
+| replay_trace | by hand (parity work) | 2026-11-30 | moved to Zig, then deleted: the port parity checks ended (2026-12-03) |

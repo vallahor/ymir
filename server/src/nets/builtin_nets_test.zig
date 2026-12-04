@@ -213,7 +213,6 @@ const LaneTransition = enum {
     run_check,
     run_test,
     run_fmt,
-    run_ref_tests,
     report_pass,
     report_blocked,
 };
@@ -223,7 +222,6 @@ const IntegrateTransition = enum {
     merge_commit,
     check_disk,
     run_gate,
-    run_ref_tests,
     publish_ready,
     escalate_user,
 };
@@ -372,7 +370,6 @@ const LaneMock = struct {
     tip: []const u8 = "1111aaaa",
     worktree: []const u8 = "wt/lane1",
     dirty_on_pass: bool = false,
-    fail_ref_tests: bool = false,
     issues_before_pass: u32 = 0,
     quota_before_pass: u32 = 0,
     stall_once: bool = false,
@@ -424,17 +421,13 @@ const LaneMock = struct {
             .escalate_stall => arena.print("{{answer = \"{s}\"}}", .{m.stall_answer}),
             .run_check, .run_fmt => ok_bash(arena, m.branch, m.tip),
             .run_test => ok_tests(arena, m.branch, m.tip, 18),
-            .run_ref_tests => if (m.fail_ref_tests)
-                fail_bash(arena, m.branch, m.tip, "1 unmarked test")
-            else
-                ok_bash(arena, m.branch, m.tip),
             .report_pass, .report_blocked => "{id = \"m1\", state = \"delivered\"}",
         };
     }
 };
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
-test "nets builtin lane.md: happy pass runs worker, all four checks and reports pass" {
+test "nets builtin lane.md: happy pass runs worker, all three checks and reports pass" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -458,7 +451,6 @@ test "nets builtin lane.md: happy pass runs worker, all four checks and reports 
     try testing.expectEqual(1, stats.count("run_check"));
     try testing.expectEqual(1, stats.count("run_test"));
     try testing.expectEqual(1, stats.count("run_fmt"));
-    try testing.expectEqual(1, stats.count("run_ref_tests"));
     try testing.expectEqual(1, stats.count("report_pass"));
     try testing.expectEqual(0, stats.count("report_blocked"));
     const passed = try tokens_on(arena, &run, "passed");
@@ -607,7 +599,7 @@ test "nets builtin lane.md: stall inspects wait.log and slot pids before ask_use
 }
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
-test "nets builtin lane.md: dirty tree, main branch and reference_tests failure block" {
+test "nets builtin lane.md: dirty tree and main branch block" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -647,23 +639,6 @@ test "nets builtin lane.md: dirty tree, main branch and reference_tests failure 
         const blocked = try tokens_on(arena, &run, "blocked");
         try testing.expectEqual(1, blocked.len);
         try expect_reason(blocked[0], "invalid_branch");
-    }
-
-    // reference_tests exits 1: blocked at stage reference_tests.
-    {
-        var run = try start_run(arena, t.db, "L5C", source, &tokens);
-        defer run.deinit(gpa);
-        var driver: MockDriver = .{ .lane = .{ .fail_ref_tests = true } };
-        var stats: DriveStats = .{};
-        defer stats.deinit(gpa);
-        var clock = START_MS;
-        try drive_net(gpa, arena, t.db, &run, &clock, &driver, &stats, null);
-        try testing.expectEqual(.ended, run.state);
-        try testing.expectEqual(1, stats.count("run_ref_tests"));
-        try testing.expectEqual(0, stats.count("report_pass"));
-        const blocked = try tokens_on(arena, &run, "blocked");
-        try testing.expectEqual(1, blocked.len);
-        try expect_reason(blocked[0], "reference_tests_failed");
     }
 }
 
@@ -725,7 +700,6 @@ const IntegrateMock = struct {
     disk_low: bool = false,
     fail_test_once: bool = false,
     conformance_fails: u32 = 0,
-    fail_ref_tests: bool = false,
     conformance_calls: u32 = 0,
 
     fn reply(m: *IntegrateMock, arena: Allocator, call: OpCall) ![]const u8 {
@@ -766,10 +740,6 @@ const IntegrateMock = struct {
                 }
                 break :blk ok_bash(arena, m.branch, "3333cccc");
             },
-            .run_ref_tests => if (m.fail_ref_tests)
-                fail_bash(arena, m.branch, "3333cccc", "unmarked reference test")
-            else
-                ok_bash(arena, m.branch, "3333cccc"),
             .publish_ready => "{id = \"m2\", state = \"delivered\"}",
             .escalate_user => "{answer = \"abort\"}",
         };
@@ -800,7 +770,6 @@ test "nets builtin integrate.md: happy merge and green gate publishes ready" {
     try testing.expectEqual(2, stats.count("merge_commit"));
     try testing.expectEqual(1, stats.count("check_disk"));
     try testing.expectEqual(4, stats.count("run_gate"));
-    try testing.expectEqual(1, stats.count("run_ref_tests"));
     try testing.expectEqual(1, stats.count("publish_ready"));
     try testing.expectEqual(0, stats.count("escalate_user"));
     const ready = try tokens_on(arena, &run, "ready");
@@ -879,7 +848,6 @@ test "nets builtin integrate.md: blocks gate when disk is below 14 GiB" {
     try testing.expectEqual(.ended, run.state);
     try testing.expectEqual(1, stats.count("check_disk"));
     try testing.expectEqual(0, stats.count("run_gate"));
-    try testing.expectEqual(0, stats.count("run_ref_tests"));
     try testing.expectEqual(1, stats.count("escalate_user"));
     const blocked = try tokens_on(arena, &run, "blocked");
     try testing.expectEqual(1, blocked.len);
@@ -914,7 +882,7 @@ test "nets builtin integrate.md: retries named known flake within cap and passes
 }
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
-test "nets builtin integrate.md: escalates unknown failure, retry cap or ref fail" {
+test "nets builtin integrate.md: escalates unknown failure or retry cap" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -957,24 +925,6 @@ test "nets builtin integrate.md: escalates unknown failure, retry cap or ref fai
         const blocked = try tokens_on(arena, &run, "blocked");
         try testing.expectEqual(1, blocked.len);
         try expect_reason(blocked[0], "flake_retries_exhausted");
-    }
-
-    // reference_tests fails: never retried, escalates via ask_user.
-    {
-        var run = try start_run(arena, t.db, "I5C", source, &tokens);
-        defer run.deinit(gpa);
-        var driver: MockDriver = .{ .integrate = .{ .fail_ref_tests = true } };
-        var stats: DriveStats = .{};
-        defer stats.deinit(gpa);
-        var clock = START_MS;
-        try drive_net(gpa, arena, t.db, &run, &clock, &driver, &stats, null);
-        try testing.expectEqual(.ended, run.state);
-        try testing.expectEqual(0, stats.timers_settled);
-        try testing.expectEqual(0, stats.count("publish_ready"));
-        try testing.expectEqual(1, stats.count("escalate_user"));
-        const blocked = try tokens_on(arena, &run, "blocked");
-        try testing.expectEqual(1, blocked.len);
-        try expect_reason(blocked[0], "reference_tests_failed");
     }
 }
 

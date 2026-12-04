@@ -124,28 +124,232 @@ test "policy portability: retain parser decisions" {
     try std.testing.expectEqual(0, failures);
 }
 
-// TSV quotes backslashes, newlines and tabs; shell quotes are literal bytes.
-fn input_bytes(arena: std.mem.Allocator, cell: []const u8) ![]const u8 {
-    var bytes: std.ArrayList(u8) = try .initCapacity(arena, cell.len);
-    var i: usize = 0;
-    while (i < cell.len) : (i += 1) {
-        var c = cell[i];
-        if (c == '\\') {
-            i += 1;
-            if (i == cell.len) return error.BadLedgerEscape;
-            c = switch (cell[i]) {
-                'n' => '\n',
-                't' => '\t',
-                '\\' => '\\',
-                else => return error.BadLedgerEscape,
-            };
-        }
-        bytes.appendAssumeCapacity(c);
-    }
-    return bytes.items;
-}
+const Suite = enum { scripts, heredoc_script, python, walk, project_language };
+const Verdict = enum { refused, allowed, scope_limit };
+/// A named decision: the suite, its label, the verdict and the command. A project_language
+/// command ends with " (cwd FOLDER)", a folder of the test fixture.
+const Decision = struct { Suite, []const u8, Verdict, []const u8 };
 
-test "policy portability: named ledger decisions" {
+const decisions = [_]Decision{
+    .{ .scripts, "1.1", .refused, "ruby -e 'puts 1'" },
+    .{ .scripts, "1.2", .refused, "ruby -rjson -e x" },
+    .{ .scripts, "1.3", .refused, "ruby -r json -e x" },
+    .{ .scripts, "1.4", .refused, "ruby3.3 -ne x f" },
+    .{ .scripts, "1.5", .refused, "ruby" },
+    .{ .scripts, "1.6", .refused, "ruby -" },
+    .{ .scripts, "1.7", .refused, "cat f | ruby" },
+    .{ .scripts, "1.8", .refused, "ruby -v -e x" },
+    .{ .scripts, "1.9", .refused, "ruby <<'RB'\nputs 1\nRB" },
+    .{ .scripts, "1.10", .refused, "bash -lc 'ruby -e x'" },
+    .{ .scripts, "1.11", .refused, "echo \"$(ruby -e x)\"" },
+    .{ .scripts, "1.12", .refused, "perl -e x" },
+    .{ .scripts, "1.13", .refused, "perl -lne x f" },
+    .{ .scripts, "1.14", .refused, "perl -E x" },
+    .{ .scripts, "1.15", .refused, "perl -pi -e x f" },
+    .{ .scripts, "1.16", .refused, "perl -I lib -e x" },
+    .{ .scripts, "1.17", .refused, "perl5.36 -ane x" },
+    .{ .scripts, "1.18", .refused, "perl < x.pl" },
+    .{ .scripts, "1.19", .refused, "node -e x" },
+    .{ .scripts, "1.20", .refused, "node -p x" },
+    .{ .scripts, "1.21", .refused, "node --eval=x" },
+    .{ .scripts, "1.22", .refused, "node --print x" },
+    .{ .scripts, "1.23", .refused, "nodejs -r m -e x" },
+    .{ .scripts, "1.24", .refused, "node" },
+    .{ .scripts, "1.25", .refused, "node -" },
+    .{ .scripts, "1.26", .refused, "env -i node -e x" },
+    .{ .scripts, "2.1", .allowed, "ruby tools/x.rb -e y" },
+    .{ .scripts, "2.2", .allowed, "ruby -v" },
+    .{ .scripts, "2.3", .allowed, "ruby --version" },
+    .{ .scripts, "2.4", .allowed, "ruby -c tools/x.rb" },
+    .{ .scripts, "2.5", .allowed, "perl -v" },
+    .{ .scripts, "2.6", .allowed, "perl -pie f" },
+    .{ .scripts, "2.7", .allowed, "perl tools/x.pl -e y" },
+    .{ .scripts, "2.8", .allowed, "node tools/x.mjs -e y" },
+    .{ .scripts, "2.9", .allowed, "node -v" },
+    .{ .scripts, "2.10", .allowed, "node --check x.js" },
+    .{ .scripts, "2.11", .allowed, "node -- x.js" },
+    .{ .scripts, "2.12", .allowed, "rubocop -e" },
+    .{ .scripts, "2.13", .allowed, "nodemon -e js" },
+    .{ .scripts, "2.14", .allowed, "grep -e ruby f" },
+    .{ .scripts, "2.15", .allowed, "echo node -e x" },
+    .{
+        .heredoc_script,
+        "1.1",
+        .refused,
+        "cat > \"$D/ren.pl\" <<'EOF'\nprint 1;\nEOF\nfor f in a b; do perl \"$D/ren.pl\" " ++
+            "\"$f\" > \"$D/t\"; done",
+    },
+    .{
+        .heredoc_script,
+        "1.2",
+        .refused,
+        "cat <<'EOF' > /tmp/x.py\nprint(1)\nEOF\npython3 /tmp/x.py",
+    },
+    .{
+        .heredoc_script,
+        "1.3",
+        .refused,
+        "mkdir -p d && cat >d/x.rb <<EOF\nputs 1\nEOF\nruby -w d/x.rb",
+    },
+    .{
+        .heredoc_script,
+        "2.1",
+        .allowed,
+        "cat > in.txt <<'EOF'\ndata\nEOF\npython3 tools/x.py in.txt",
+    },
+    .{ .heredoc_script, "2.2", .allowed, "cat > x.pl <<'EOF'\nprint 1;\nEOF" },
+    .{ .heredoc_script, "2.3", .allowed, "echo 1 > x.pl\nperl x.pl" },
+    .{ .heredoc_script, "2.4", .allowed, "perl tools/ren.pl f" },
+    .{ .python, "1.1", .refused, "python -c 'print(1)'" },
+    .{ .python, "1.2", .refused, "python3 -cprint(1)" },
+    .{ .python, "1.3", .refused, "python3.12 -Ic 'print(1)'" },
+    .{ .python, "1.4", .refused, "'/usr/bin/python3' -uc 'print(1)'" },
+    .{ .python, "1.5", .refused, "python -" },
+    .{ .python, "1.6", .refused, "python -- -" },
+    .{ .python, "1.7", .refused, "python" },
+    .{ .python, "1.8", .refused, "python3 -I" },
+    .{ .python, "1.9", .refused, "python3 <<'EOF'\nprint(1)\nEOF" },
+    .{ .python, "1.10", .refused, "python3 - <<-EOF\n\tprint(1)\n\tEOF" },
+    .{ .python, "1.11", .refused, "printf 'print(1)' | python3" },
+    .{ .python, "1.12", .refused, "python3 /dev/stdin" },
+    .{ .python, "1.13", .refused, "python3 /dev/fd/0" },
+    .{ .python, "1.14", .refused, "python3 /proc/self/fd/0" },
+    .{ .python, "1.15", .refused, "X=1 /usr/bin/env -i --unset NAME python3 -c x" },
+    .{ .python, "1.16", .refused, "env -u NAME python3 -c x" },
+    .{ .python, "1.17", .refused, "env --unset=NAME -- python3 -c x" },
+    .{ .python, "1.18", .refused, "env -S 'python3 -c x'" },
+    .{ .python, "1.19", .refused, "env --split-string 'python3 -c x'" },
+    .{ .python, "1.20", .refused, "command -- python3 -c x" },
+    .{ .python, "1.21", .refused, "exec python3 -c x" },
+    .{ .python, "1.22", .refused, "nohup python3 -c x" },
+    .{ .python, "1.23", .refused, "echo ok && python3 -c x" },
+    .{ .python, "1.24", .refused, "(python3 -c x)" },
+    .{ .python, "1.25", .refused, "echo ok\npython3 -c x" },
+    .{ .python, "1.26", .refused, "echo ok; python3 -c x" },
+    .{ .python, "1.27", .refused, "bash -lc 'python3 -c x'" },
+    .{ .python, "1.28", .refused, "eval 'python3 -c x'" },
+    .{ .python, "1.29", .refused, "echo \"$(python3 -c x)\"" },
+    .{ .python, "1.30", .refused, "echo `python3 -c x`" },
+    .{ .python, "1.31", .refused, "python3 -W ignore -X dev -c x" },
+    .{ .python, "1.32", .refused, "python3 -Wignore -Xdev -c x" },
+    .{ .python, "1.33", .refused, "echo ok > \"$(python3 -c x)\"" },
+    .{ .python, "1.34", .refused, "python3 --unknown script.py" },
+    .{ .python, "1.35", .refused, "python3 \"$SCRIPT\"" },
+    .{ .python, "1.36", .refused, "printf '%s\\n' '<<EOF'\npython3 -c x\nEOF" },
+    .{ .python, "2.1", .allowed, "python3 tools/project.py -c x" },
+    .{ .python, "2.2", .allowed, "python3 'tools/project utility.py'" },
+    .{ .python, "2.3", .allowed, "python3 -I -W ignore -X dev tools/x.py" },
+    .{ .python, "2.4", .allowed, "python3 \"2\">out" },
+    .{ .python, "2.5", .allowed, "python3 \\2>out" },
+    .{ .python, "2.6", .allowed, "echo ok &> python3" },
+    .{ .python, "2.7", .allowed, "echo ok &>> python3" },
+    .{ .python, "2.8", .allowed, "python3 -- -c" },
+    .{ .python, "2.9", .allowed, "python3 -m pytest -c config" },
+    .{ .python, "2.10", .allowed, "python3 -Im build" },
+    .{ .python, "2.11", .allowed, "pytest -c config" },
+    .{ .python, "2.12", .allowed, "python3 -h -c x" },
+    .{ .python, "2.13", .allowed, "python3 --version -c x" },
+    .{ .python, "2.14", .allowed, "python3 -V" },
+    .{ .python, "2.15", .allowed, "python3 --check-hash-based-pycs always tools/x.py" },
+    .{ .python, "2.16", .allowed, "printf '%s' 'python3 -c x'" },
+    .{ .python, "2.17", .allowed, "grep python3 notes.txt" },
+    .{ .python, "2.18", .allowed, "echo python3" },
+    .{ .python, "2.19", .allowed, "echo ok # $(python3 -c x)" },
+    .{ .python, "2.20", .allowed, "echo \"\\$(python3 -c x)\"" },
+    .{ .python, "2.21", .allowed, "echo '$(python3 -c x)'" },
+    .{ .python, "2.22", .allowed, "sh script.sh -c 'python3 -c x'" },
+    .{ .python, "2.23", .allowed, "cat <<$(python3 -c x)\nliteral body\n$(python3 -c x)" },
+    .{ .python, "2.24", .allowed, "cat <<'EOF'\npython3 -c x\nEOF" },
+    .{ .python, "2.25", .allowed, "printf '%s' bash <<'EOF'\npython3 -c x\nEOF" },
+    .{ .python, "2.26", .allowed, "env -u NAME python3 script.py -c x" },
+    .{ .python, "2.27", .allowed, "command python3 -m pytest" },
+    .{ .python, "2.28", .allowed, "git status --short" },
+    .{ .python, "2.29", .allowed, "odin check src" },
+    .{ .python, "3.1", .scope_limit, "$PYTHON -c x" },
+    .{ .python, "3.2", .scope_limit, "wrapper python3 -c x" },
+    .{ .project_language, "1", .allowed, "python3 -c 'import django; print(1)' (cwd repo)" },
+    .{
+        .project_language,
+        "2",
+        .allowed,
+        "cd tests && python runtests.py x; python -c \"import django\" (cwd repo/tests)",
+    },
+    .{ .project_language, "3", .refused, "perl -pi -e 's/a/b/' f (cwd repo)" },
+    .{ .project_language, "4", .refused, "node -e x (cwd repo)" },
+    .{ .project_language, "5", .allowed, "node -e x (cwd outer)" },
+    .{ .project_language, "6", .refused, "node -e x (cwd outer/inner)" },
+    .{ .project_language, "7", .refused, "lua -e x (cwd repo)" },
+    .{ .walk, "1.1", .refused, "py\"thon\"3 -c x" },
+    .{ .walk, "1.2", .refused, "pyth\\on3 -c x" },
+    .{ .walk, "1.3", .refused, "'perl' -e x" },
+    .{ .walk, "1.4", .refused, "pyth\\\non3 -c x" },
+    .{ .walk, "1.5", .refused, "\"no\"de -e x" },
+    .{ .walk, "1.6", .refused, "eval \"py\"\"thon3 -c x\"" },
+    .{ .walk, "1.7", .refused, "bash <<EOF\npython3 -c x\nEOF" },
+    .{ .walk, "1.8", .refused, "bash -s <<'EOF'\nruby -e x\nEOF" },
+    .{ .walk, "1.9", .refused, "cat <<EOF\n$(python3 -c x)\nEOF" },
+    .{ .walk, "1.10", .refused, "timeout 5 python3 -c x" },
+    .{ .walk, "1.11", .refused, "if python3 -c x; then :; fi" },
+    .{ .walk, "1.12", .refused, "{ node -e x; }" },
+    .{ .walk, "1.13", .refused, "xargs -I{} python3 -c x" },
+    .{ .walk, "1.14", .refused, "time perl -e x" },
+    .{ .walk, "1.15", .refused, "bash -o pipefail -c 'python3 -c x'" },
+    .{ .walk, "1.16", .refused, "env --split-string='python3 -c x'" },
+    .{ .walk, "1.17", .refused, "env -Spython3 -c x" },
+    .{ .walk, "1.18", .refused, "env -S 'python3' -c x" },
+    .{ .walk, "1.19", .refused, "/opt/x/env FOO=1 python3 -c x" },
+    .{ .walk, "1.20", .refused, "php -r 'echo 1;'" },
+    .{ .walk, "1.21", .refused, "php -r'echo 1;'" },
+    .{ .walk, "1.22", .refused, "php -B x -R y" },
+    .{ .walk, "1.23", .refused, "php" },
+    .{ .walk, "1.24", .refused, "echo x | php" },
+    .{ .walk, "1.25", .refused, "php -- -" },
+    .{ .walk, "1.26", .refused, "lua -e 'print(1)'" },
+    .{ .walk, "1.27", .refused, "lua5.4 -eprint(1)" },
+    .{ .walk, "1.28", .refused, "lua -" },
+    .{ .walk, "1.29", .refused, "lua" },
+    .{ .walk, "1.30", .refused, "lua -v -e x" },
+    .{ .walk, "1.31", .refused, "lua -l m -e x" },
+    .{ .walk, "1.32", .refused, "deno eval 'console.log(1)'" },
+    .{ .walk, "1.33", .refused, "bun -e x" },
+    .{ .walk, "1.34", .refused, "bun --eval=x" },
+    .{ .walk, "1.35", .refused, "bun -p x" },
+    .{ .walk, "1.36", .refused, "bun eval x" },
+    .{ .walk, "1.37", .refused, "Rscript -e 1" },
+    .{ .walk, "1.38", .refused, "Rscript --vanilla -e 1" },
+    .{ .walk, "1.39", .refused, "Rscript -" },
+    .{ .walk, "2.1", .allowed, "php tools/x.php -r y" },
+    .{ .walk, "2.2", .allowed, "php --version" },
+    .{ .walk, "2.3", .allowed, "php -v" },
+    .{ .walk, "2.4", .allowed, "php -l x.php" },
+    .{ .walk, "2.5", .allowed, "php -S localhost:8000" },
+    .{ .walk, "2.6", .allowed, "php -d memory_limit=1G vendor/bin/phpunit" },
+    .{ .walk, "2.7", .allowed, "php artisan migrate" },
+    .{ .walk, "2.8", .allowed, "lua tools/x.lua -e y" },
+    .{ .walk, "2.9", .allowed, "lua -v" },
+    .{ .walk, "2.10", .allowed, "luacheck src" },
+    .{ .walk, "2.11", .allowed, "deno run x.ts" },
+    .{ .walk, "2.12", .allowed, "deno --version" },
+    .{ .walk, "2.13", .allowed, "deno" },
+    .{ .walk, "2.14", .allowed, "bun run build" },
+    .{ .walk, "2.15", .allowed, "bun x.ts" },
+    .{ .walk, "2.16", .allowed, "bun --version" },
+    .{ .walk, "2.17", .allowed, "bun" },
+    .{ .walk, "2.18", .allowed, "Rscript x.R -e y" },
+    .{ .walk, "2.19", .allowed, "Rscript --version" },
+    .{ .walk, "2.20", .allowed, "Rscript" },
+    .{ .walk, "2.21", .allowed, "osascript -e 'display notification \"x\"'" },
+    .{ .walk, "2.22", .allowed, "command -v python3" },
+    .{ .walk, "2.23", .allowed, "command -V node" },
+    .{ .walk, "2.24", .allowed, "cat <<'EOF'\n$(python3 -c x)\nEOF" },
+    .{ .walk, "2.25", .allowed, "echo ok # `python3 -c x`" },
+    .{ .walk, "2.26", .allowed, "sh -- script.sh -c 'python3 -c x'" },
+    .{ .walk, "2.27", .allowed, "env -S 'echo' python3 -c x" },
+    .{ .walk, "2.28", .allowed, "ls src | grep lua" },
+    .{ .walk, "2.29", .allowed, "git log --grep=python" },
+};
+
+test "policy portability: named decisions" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var fixture = std.testing.tmpDir(.{});
@@ -154,43 +358,28 @@ test "policy portability: named ledger decisions" {
         try fixture.dir.createDirPath(io, dir);
     try fixture.dir.writeFile(io, .{ .sub_path = "repo/setup.py", .data = "" });
     try fixture.dir.writeFile(io, .{ .sub_path = "outer/package.json", .data = "{}" });
-    const file = "docs/parity/ledger_policy.tsv";
-    const ledger = try std.Io.Dir.cwd().readFileAlloc(io, file, gpa, .limited(1 << 20));
-    defer gpa.free(ledger);
-    var lines = std.mem.tokenizeAny(u8, ledger, "\r\n");
     var counts: [5]usize = @splat(0);
-    while (lines.next()) |line| {
-        var fields = std.mem.splitScalar(u8, line, '\t');
-        _ = fields.next(); // area
-        const id = fields.next() orelse return error.BadLedgerRow;
-        const prefix = "agent_core/test_inline_code_";
-        if (!std.mem.startsWith(u8, id, prefix)) continue;
-        const suite, _ = std.mem.cutScalar(u8, id[prefix.len..], '/') orelse continue;
-        const Suite = enum { scripts, heredoc_script, python, walk, project_language };
-        const kind = std.meta.stringToEnum(Suite, suite) orelse continue;
+    for (decisions) |decision| {
+        const kind, const label, const verdict, var input = decision;
         const index: usize = @backingInt(kind);
         counts[index] += 1;
         var storage: std.heap.ArenaAllocator = .init(gpa);
         defer storage.deinit();
         const arena = storage.allocator();
-        var input = try input_bytes(arena, fields.next() orelse return error.BadLedgerRow);
-        const assertion = fields.next() orelse return error.BadLedgerRow;
         var cwd: []const u8 = ".";
         if (kind == .project_language) {
             const command, const folder = std.mem.cut(u8, input, " (cwd ") orelse
-                return error.BadLedgerRow;
-            if (folder.len == 0 or folder[folder.len - 1] != ')') return error.BadLedgerRow;
+                return error.BadDecision;
+            if (folder.len == 0 or folder[folder.len - 1] != ')') return error.BadDecision;
             cwd = try fixture.dir.realPathFileAlloc(io, folder[0 .. folder.len - 1], arena);
             input = command;
         }
-        const refused = std.mem.startsWith(u8, assertion, "refused");
-        if (!refused and !std.mem.startsWith(u8, assertion, "allowed") and
-            !std.mem.startsWith(u8, assertion, "scope limit:")) return error.UnknownLedgerAssertion;
+        const refused = verdict == .refused;
         const previous = try baseline.refusal(arena, cwd, input);
         const current = try candidate.refusal(arena, cwd, input);
         const previous_lock = try baseline.lock(arena, input);
         const current_lock = try candidate.lock(arena, input);
-        const exception = std.mem.eql(u8, id, "agent_core/test_inline_code_python/2.25");
+        const exception = kind == .python and std.mem.eql(u8, label, "2.25");
         const policy_prefix = "Blocked by the agent productivity policy: ";
         const text_ok = if (current) |reason| std.mem.startsWith(u8, reason, policy_prefix) and
             (kind != .heredoc_script or std.mem.find(u8, reason, "edit_files{glob=") != null) and
@@ -198,13 +387,14 @@ test "policy portability: named ledger decisions" {
         const ok = (previous != null) == refused and (current != null) == refused and text_ok and
             std.mem.eql(u8, previous orelse "", current orelse "") and
             (previous_lock == .none or current_lock != .none or exception);
-        if (!ok) std.debug.print("ledger mismatch: {s}; refused {} -> {}, lock {t} -> {t}\n", .{
-            id, previous != null, current != null, previous_lock, current_lock,
-        });
+        if (!ok) std.debug.print(
+            "decision mismatch: {t}/{s}; refused {} -> {}, lock {t} -> {t}\n",
+            .{ kind, label, previous != null, current != null, previous_lock, current_lock },
+        );
         try std.testing.expect(ok);
     }
     try std.testing.expectEqualSlices(usize, &.{ 41, 7, 67, 68, 7 }, &counts);
-    std.debug.print("ledger: scripts {d}, here-doc {d}, Python {d}, walk {d}, project {d}\n", .{
+    std.debug.print("decisions: scripts {d}, here-doc {d}, Python {d}, walk {d}, project {d}\n", .{
         counts[0], counts[1], counts[2], counts[3], counts[4],
     });
 }

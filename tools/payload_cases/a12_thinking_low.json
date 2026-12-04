@@ -1,1 +1,0 @@
-{"about":"Anthropic wire: thinking low: the thinking and output_config fields of one text turn","answer":"TURN-DONE","name":"a12-low","settings":{"thinking":"low"},"steps":[{"turn":"S12 say hello"}],"tools":"codemode","wire":"anthropic"}

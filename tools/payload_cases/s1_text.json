@@ -1,8 +1,0 @@
-{
-  "name": "s1",
-  "about": "one user turn, no tool call; the whole HTTP request (request line, headers, body) through a one-shot listener",
-  "tools": "codemode",
-  "capture": "head",
-  "answer": "TURN-DONE",
-  "steps": [{"turn": "S1 say hello"}]
-}
