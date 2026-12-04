@@ -1124,6 +1124,40 @@ pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
     return statement.step();
 }
 
+/// Project rows have a common supervisor. A worker's conversation grant follows parent
+/// links instead: sharing the supervisor does not make two workers parent and child.
+pub fn conversation_id(place: Place, id: []const u8) sqlite.Error!bool {
+    if (!worker_caller(place.caller)) return tree_id(place, id);
+    if (std.mem.eql(u8, id, place.caller.id) or std.mem.eql(u8, id, place.caller.session)) {
+        return true;
+    }
+    var row = try place.project.prepare(
+        \\WITH RECURSIVE chain(parent,depth) AS (
+        \\ SELECT parent,1 FROM main.run WHERE id=?1
+        \\ UNION ALL SELECT r.parent,c.depth+1 FROM main.run r JOIN chain c ON r.id=c.parent
+        \\ WHERE c.depth<?3
+        \\) SELECT 1 FROM chain WHERE parent=?2 LIMIT 1
+    );
+    defer row.finalize();
+    try row.bind_text(1, id);
+    try row.bind_text(2, place.caller.id);
+    try row.bind_int(3, @import("actor.zig").DEPTH_MAX);
+    return row.step();
+}
+
+/// A runner file has the owner's meta row. Older worker files have no meta table.
+pub fn session_owner(db: sqlite.Db, comptime schema: []const u8, id: []const u8) sqlite.Error!bool {
+    var meta = try db.prepare("SELECT type FROM pragma_table_list " ++
+        "WHERE schema='" ++ schema ++ "' AND name='meta' COLLATE NOCASE");
+    defer meta.finalize();
+    if (!try meta.step()) return std.mem.startsWith(u8, id, "yw_");
+    if (!std.mem.eql(u8, meta.column_text(0), "table")) return false;
+    var owner = try db.prepare("SELECT 1 FROM " ++ schema ++ ".meta WHERE k=0 AND id=?1");
+    defer owner.finalize();
+    try owner.bind_text(1, id);
+    return owner.step();
+}
+
 pub fn valid_id(id: []const u8) bool {
     if (id.len < 3 or id.len > 128) return false;
     for (id) |byte| {
@@ -1151,6 +1185,10 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
         const session = try session_path(place, arena, id);
         if (session.len == 0) return .{ .failed = true, .text = NO_SESSION };
         try attach(db, "ATTACH DATABASE ? AS conversation", session);
+        if (builder.from == .messages and std.mem.startsWith(u8, id, "yw_")) {
+            try db.exec("BEGIN");
+            if (!try session_owner(db, "conversation", id)) return conversation_refusal(arena, id);
+        }
     }
     var statement = db.prepare(sql) catch |err| {
         if (builder.from == .messages and err == error.Sqlite and
@@ -1219,6 +1257,13 @@ fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadE
 pub const NO_SESSION = "db: this agent keeps no session.db (a jsonl session); " ++
     "give a session or run id, or a path";
 
+fn conversation_refusal(arena: Allocator, id: []const u8) Allocator.Error!Result {
+    return .{ .failed = true, .text = try arena.print(
+        "query: of={s} is not of your session tree (your session and its runs)",
+        .{id},
+    ) };
+}
+
 pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
     const names = comptime blk: {
         var list: []const u8 = "";
@@ -1256,11 +1301,12 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
             .failed = true,
             .text = "query: of is a session or run id (s_... or yw_...)",
         };
-        const allowed = tree_id(place, value.string) catch |err| return read_failure(arena, err);
-        if (!allowed) return .{ .failed = true, .text = try arena.print(
-            "query: of={s} is not of your session tree (your session and its runs)",
-            .{value.string},
-        ) };
+        const admission = if (from == .messages)
+            conversation_id(place, value.string)
+        else
+            tree_id(place, value.string);
+        const allowed = admission catch |err| return read_failure(arena, err);
+        if (!allowed) return conversation_refusal(arena, value.string);
         builder.scope_text = try arena.print("session {s} (of your tree)", .{value.string});
     } else if (entities.get(from).database == .session) builder.scope_text = "your session";
     caller_step(place, &builder) catch |err| return read_failure(arena, err);

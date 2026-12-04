@@ -201,7 +201,7 @@ fn session_path(place: Query.Place, arena: Allocator, id: []const u8) Error![]co
         return if (place.session.len != 0) place.session else error.NoConversation;
     }
     if (!Query.valid_id(id)) return error.OutsideTree;
-    if (!try Query.tree_id(place, id)) return error.OutsideTree;
+    if (!try Query.conversation_id(place, id)) return error.OutsideTree;
     const path = try Query.session_path(place, arena, id);
     return if (path.len != 0) path else error.NoConversation;
 }
@@ -610,19 +610,8 @@ fn authorize(
 }
 
 fn verify_session(connection: sqlite.Db, id: []const u8) Error!void {
-    // The runner supplies its already-authorized path for the default. For named sessions,
-    // also verify the on-disk owner. Named worker files have no meta table by design.
     if (id.len == 0 or std.mem.eql(u8, id, "session")) return;
-    const has_meta = try ordinary_table(connection, "main", "meta");
-    if (std.mem.startsWith(u8, id, "yw_")) {
-        if (has_meta) return error.OutsideTree;
-        return;
-    }
-    if (!has_meta) return error.OutsideTree;
-    var owner = try connection.prepare("SELECT 1 FROM main.meta WHERE k=0 AND id=?1");
-    defer owner.finalize();
-    try owner.bind_text(1, id);
-    if (!try owner.step()) return error.OutsideTree;
+    if (!try Query.session_owner(connection, "main", id)) return error.OutsideTree;
 }
 
 fn verify_external(connection: sqlite.Db) Error!void {
@@ -715,7 +704,7 @@ fn tree_session_file(place: Query.Place, connection: sqlite.Db, path: []const u8
     const category = relative_child(local, collection) orelse return false;
     if (!listed(category, &.{ "sessions", "runs" })) return false;
     const id = std.fs.path.basename(parent);
-    if (!Query.valid_id(id) or !try Query.tree_id(place, id)) return false;
+    if (!Query.valid_id(id) or !try Query.conversation_id(place, id)) return false;
     verify_session(connection, id) catch |err| switch (err) {
         error.OutsideTree => return false,
         else => |other| return other,
@@ -923,7 +912,7 @@ fn name_refusal(place: Query.Place, io: std.Io, arena: Allocator, name: []const 
             "session, planner, an id, or a .db path)", .{ try quoted(arena, name), local });
         return .{ .text = text, .failed = true };
     }
-    if (Query.valid_id(name) and try Query.tree_id(place, name)) return null;
+    if (Query.valid_id(name) and try Query.conversation_id(place, name)) return null;
     return .{ .text = try arena.print("db: {s} is not of your session tree (your session and " ++
         "its runs); its conversation is not readable here", .{name}), .failed = true };
 }
