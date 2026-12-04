@@ -3748,12 +3748,12 @@ pub const App = struct {
     }
 
     fn draw_worker_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
-        const bar_id = try ymui.column_begin(ctx, @src(), .{
-            .tag = "worker_bar",
-            .width = .grow,
-            .padding = .toolbar_pad,
-        });
-        defer ymui.column_end(ctx);
+        const bar_id = try ctx.make_id(@src(), .none);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var column = try tree.begin(ctx, div().with_id(bar_id).tag("worker_bar").flex_col()
+            .w(.grow).p(.toolbar_pad));
+        defer column.end(ctx);
         // The timeline above or below takes the bar's height of the last layout.
         if (ctx.box_of(bar_id)) |bar| {
             if (@abs(bar.height - app.worker_bar_height) > 0.01) {
@@ -3761,14 +3761,9 @@ pub const App = struct {
                 ctx.redo_frame(@src());
             }
         }
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .align_y = .center,
-            .fill = .raised,
-            .padding = .sm,
-            .radius = .card,
-        });
-        defer ymui.row_end(ctx);
+        var bar = try column.begin(ctx, div().at(@src()).w(.grow).items_center().bg(.raised)
+            .p(.sm).rounded(.card));
+        defer bar.end(ctx);
 
         const worker_idx = app.workers.index_at(tab);
         const back = "Back to main";
@@ -3790,12 +3785,9 @@ pub const App = struct {
         );
         const reserve = @max(planner_w, back_w + ans_w);
         {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .{ .fixed = reserve },
-                .align_x = .start,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const planner_row = try bar.begin(ctx, div().at(@src()).w(.{ .fixed = reserve })
+                .justify_start().items_center());
+            defer planner_row.end(ctx);
             const has_plan = app.workers.plan_lengths[worker_idx] > 0;
             const planner_tip: []const u8 = if (has_plan) "planner" else "No current own plan";
             if (try ymui.Button.wide(ctx, @src(), planner_label, .{
@@ -3814,15 +3806,9 @@ pub const App = struct {
                 try ymui.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
             }
         }
-        const owner = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = app.workers.view_keys[worker_idx] },
-            .tag = "worker_bar_title",
-            .width = .grow,
-            .gap = .sm,
-            .align_x = .center,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), title, .{});
+        const owner = try ctx.make_id(@src(), .{ .number = app.workers.view_keys[worker_idx] });
+        const title_row = try bar.begin(ctx, div().with_id(owner).tag("worker_bar_title").w(.grow)
+            .gap(.sm).justify_center().items_center().child(kit.Label.new(title)));
         var act_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
         const snap = app.workers.snapshot(worker_idx);
         const live_act = worker_activity.worker_footer_activity(snap, &act_buf);
@@ -3835,7 +3821,7 @@ pub const App = struct {
             );
             try worker_activity.worker_center_label(ctx, slots.activity, live_act, .small, .muted);
         }
-        ymui.row_end(ctx);
+        title_row.end(ctx);
         var status_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
         const status_str = worker_activity.worker_status_text(snap, &status_buf);
         const tip_cap = TITLE_BYTES_MAX + worker_activity.STATUS_BYTES_MAX + 32;
@@ -3845,12 +3831,9 @@ pub const App = struct {
         }) catch unreachable;
         try ymui.Tooltip.new(owner).text(tip).side(.above).show(ctx);
 
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .{ .fixed = reserve },
-            .align_x = .end,
-            .gap = .sm,
-        });
-        defer ymui.row_end(ctx);
+        var actions = try bar.begin(ctx, div().at(@src()).w(.{ .fixed = reserve }).justify_end()
+            .gap(.sm));
+        defer actions.end(ctx);
         if (has_dialog) {
             if (try ymui.Button.draw(ctx, @src(), answer_label, .{
                 .tag = "wbar_answer",
