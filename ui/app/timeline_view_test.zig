@@ -2165,7 +2165,9 @@ fn expect_tool_selection(
     try testing.expect(selected);
 }
 
-test "lua display: an open script shows and copies the server's display" {
+// reference: src/gui/app_lua_display_test.odin:37 (the open input shows the display; the Copy
+// button copies the original script, `c.text`, never `c.shown`)
+test "lua display: an open script shows the server's display and Copy keeps the script" {
     const display = "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"x=1\"," ++
         "\"text\":\"x = 1\",\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}";
     var f = try MarkdownFrame.init_tool(
@@ -2183,7 +2185,7 @@ test "lua display: an open script shows and copies the server's display" {
     try f.renderer.move_to(f.ctx, "markdown_fence");
     _ = try f.record();
     try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
-    try testing.expectEqualStrings("x = 1", f.renderer.clipboard_text());
+    try testing.expectEqualStrings("x=1", f.renderer.clipboard_text());
     // A display of another script is refused: the script shows as it is.
     const stale = try std.mem.replaceOwned(
         u8,
@@ -2202,6 +2204,49 @@ test "lua display: an open script shows and copies the server's display" {
     const raw = try g.record();
     try testing.expectEqual(2, std.mem.count(u8, raw, "\"x=1\""));
     try testing.expectEqual(0, std.mem.count(u8, raw, "\"x = 1\""));
+}
+
+// no reference test: user report 2026-12-04, a two-line bash script card lost its second
+// line and its closing brace.
+test "lua display: a two-line bash script card shows both lines and the closing brace" {
+    // The server's display of `tools.bash{command=[=[a\nb]=]}` (lua_display_wire.encode).
+    const display = "\"x-ymir/lua_display\":{\"version\":1," ++
+        "\"source\":\"tools.bash{command=[=[a\\nb]=]}\"," ++
+        "\"text\":\"tools.bash {\\n  command = [=[a\\nb]=]\\n}\"," ++
+        "\"map\":[[11,0,1],[2,10,1],[3,11,0],[7,12,1],[2,18,1],[10,19,1],[2,28,1]]," ++
+        "\"colors\":[]}";
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"tools.bash{command=[=[a\\nb]=]}\"}," ++ display ++
+            ",\"output\":\"done\"",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    const result = try f.frame();
+    const card = try tag_box(&f, "markdown_fence");
+    var shown: std.ArrayList(u8) = .empty;
+    defer shown.deinit(gpa);
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
+        try shown.appendSlice(gpa, result.bytes(cmd.kind.text.text));
+        try shown.append(gpa, '|');
+    }
+    try testing.expect(std.mem.find(u8, shown.items, "tools.bash {|") != null);
+    try testing.expect(std.mem.find(u8, shown.items, "command = [=[a|") != null);
+    try testing.expect(std.mem.find(u8, shown.items, "|b]=]|") != null);
+    try testing.expect(std.mem.find(u8, shown.items, "|}|") != null);
+    // Copy keeps the script's bytes.
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
+    try testing.expectEqualStrings(
+        "tools.bash{command=[=[a\nb]=]}",
+        f.renderer.clipboard_text(),
+    );
 }
 
 /// A codemode row with a script of two lines, an output, and one nested edit whose patch has
