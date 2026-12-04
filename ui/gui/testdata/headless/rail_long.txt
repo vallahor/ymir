@@ -7,10 +7,10 @@ size 1800 1300
 wait "AN299A"
 expect "Main"
 shot build/headless-shots/rail_long-ymir_rail_long.png 260 130 40 970 scale 1
-# the middle of the box (strips at 144 + j·4.99): strip 94 holds only PQ150Q, though PQ149Q's own place is nearer
+# the middle of the box: the strip under y 615 holds PQ149Q; the click scrolls the timeline to it
 move 280 615
 wait 300
-expect "PQ150Q run the checks"
+expect "PQ149Q run the checks"
 click 280 615
 wait 700
 expect "AN150A"

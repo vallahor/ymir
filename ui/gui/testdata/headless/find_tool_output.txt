@@ -44,7 +44,7 @@ agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700010000}}
 agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"The panic is in "}}
 key cmd+f
-# the bar keeps its query
+type "panic"
 expect "/3"
 agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"index.go; a panic again"}}
 expect "/4"

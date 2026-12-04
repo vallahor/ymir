@@ -7,7 +7,7 @@ wait "Send a prompt to start"
 agent {"type":"response","command":"get_available_models","success":true,"data":{"models":[{"provider":"openai","id":"gpt-5","name":"OpenAI GPT","contextWindow":272000},{"provider":"anthropic","id":"claude-sonnet-5-5","name":"Sonnet 5.5","contextWindow":1000000},{"provider":"zai-api","id":"glm-5.3","name":"GLM 5.3","contextWindow":1000000}]}}
 agent {"type":"response","command":"get_state","success":true,"data":{"sessionFile":"by-hand","sessionId":"by-hand"}}
 wait "Tune the model" 8000
-rclick "Tune the model" #2
+rclick "Tune the model"
 wait "Change model…"
 click "Change model…"
 wait "Filter models"

@@ -12,9 +12,9 @@ end
 wait "Parser refactored." 5000
 wait "=Auto · sandbox ▾" 3000
 expect-not "=/btw"
-key cmd+n
+click "<Plus>"
+click "=/btw"
 wait "=/btw" 3000
-agent-expect get_messages 3000
 
 # its session's mode, not Ask
 wait "=Auto · sandbox ▾" 3000

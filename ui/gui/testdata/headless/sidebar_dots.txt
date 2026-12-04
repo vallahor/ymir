@@ -1,6 +1,6 @@
-# Folded folders' status dots (sidebar_dots.sh makes the projects): projA's sessions wait for an answer (alpha one) and
-# are unread (alpha three) → the Waiting dot; projB's failed → red; No Project's runs → blue. A folded project still
-# lists the session on screen. Dot colours: look at a `shot` of 0 0 300 340.
+# Sidebar statuses (the fixture makes the sessions; the sidebar is one flat Sessions list):
+# alpha one waits for an answer, beta one failed, scratch one runs. A folded list still shows
+# the open session. Dot colours: look at a `shot` of 0 0 300 340.
 wait "Send a prompt to start"
 click "alpha one"
 wait 300
@@ -14,20 +14,20 @@ agent {"type":"message_end","message":{"role":"assistant","content":[],"stopReas
 agent {"type":"agent_end"}
 agent {"type":"agent_settled"}
 wait 300
-wait "No Project"
-click "No Project"
 wait "scratch one"
 click "scratch one"
 wait 300
 agent {"type":"agent_start"}
 click "alpha two"
 wait 300
-# fold them (projA: #2, the header bar names the project first; No Project was unfolded by the click above)
-click "projA" #2
-click "projB"
-wait "No Project"
-click "No Project"
 move 700 600
+expect "Awaiting: Pick a lock"
+expect "Failed: boom"
+expect "running"
+# fold the list: it keeps the open session on screen
+click "Sessions"
+move 700 600
+wait 300
 expect "alpha two"
 expect-not "alpha one"
 expect-not "alpha three"

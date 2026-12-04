@@ -6,8 +6,8 @@ dump "Running"
 expect "Running"
 expect-not "Assigned step 2: active"
 # Running occupies the full-row center, not the title's left edge.
-# Both labels repeat in tabs/header. Select the sidebar occurrences for the same gap guard.
-expect-gap "worker: Count" "Running" 16 2 2
+# Select the sidebar occurrences (no worker tab is open) for the same gap guard.
+expect-gap "worker: Count" "Running" 16 1 1
 # Widen the sidebar so the status and counts fit; repository counts are polled off-thread.
 # The unrelated private shell Git delta is +232/-17, not this worker repository's +4/-2.
 drag 500 300 560 300

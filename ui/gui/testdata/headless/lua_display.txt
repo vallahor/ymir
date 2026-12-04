@@ -9,7 +9,7 @@ agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"to
 agent {"type":"tool_execution_start","toolCallId":"lua1","toolName":"codemode","args":{"code":"local display_sample={first=1,second=2};if display_sample.first then text(display_sample.first);text(display_sample.second) else text('not ready') end;for i=1,2 do text(i) end;local pattern=\"close\\(&.*db\";text(pattern)"}}
 agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}]},"isError":false}
 call end_turn
-click "1 tools"
+click "1 tool"
 click "local display_sample"
 wait "=second"
 expect "=first"
