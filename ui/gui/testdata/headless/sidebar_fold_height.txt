@@ -1,9 +1,9 @@
-# A project's header is as tall open (a card) as folded: what is under it does not move when it is clicked.
+# The Sessions header is as tall open as folded: what is under it does not move when it is clicked.
 size 1400 900
 wait "Send a prompt to start"
-wait "No Project"
-# Open: the card adds no room around its lone header.
-expect-gap "Search" "No Project" 66
-click 70 88 # the launch project's header (the first "launch" is its tab): folded now
-wait 300
-expect-gap "Search" "No Project" 66
+wait "loose one"
+# Open: the header sits right under the search row.
+expect-gap "Search" "Sessions" 17
+click "Sessions"
+wait-gone "loose one"
+expect-gap "Search" "Sessions" 17
