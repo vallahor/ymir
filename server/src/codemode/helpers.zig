@@ -421,7 +421,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &(@import("start_fields.zig").FIELDS ++ [_][]const u8{"policy"}),
         .usage = "start" ++
             "{task, step?, of?, scout or scout_skip, name (required without step), model?, " ++
-            "effort?, worktree?, policy?, lessons?}",
+            "effort?, worktree?, policy?, lessons?} or start{net, tokens?} (a net run)",
         .returns = "{run, text}",
     },
     .plan = .{
@@ -1051,6 +1051,15 @@ pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailu
 const NamedFields = struct { table: TableId, note: []const u8 = "" };
 
 fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!NamedFields {
+    // start{net=<markdown>, tokens?} starts a net run: it has its own fields.
+    if (helper == .start and is_table(ev, t) and get(ev, t.u.t, "net").kind != .nil) {
+        return check_named_form(ev, helper, t, from_lua, .{
+            .fields = &.{ "net", "tokens" },
+            .field_text = "net, tokens",
+            .required = &.{.{ .field = "net" }},
+            .custom_fields = true,
+        });
+    }
     return check_named_form(ev, helper, t, from_lua, .{
         .fields = ACCEPTED.get(helper),
         .field_text = FIELD_TEXT.get(helper),

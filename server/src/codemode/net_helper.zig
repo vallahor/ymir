@@ -1291,7 +1291,7 @@ fn run_status_table(
     return out;
 }
 
-fn format_run_receipt(
+pub fn format_run_receipt(
     w: *Writer,
     run: *const engine.Run,
     progress: ?engine.Progress,
@@ -1343,7 +1343,7 @@ fn refusals_table(ev: *Eval, refusals: []const markdown.Refusal) LuaFailure!Tabl
     return list;
 }
 
-fn format_refusals(
+pub fn format_refusals(
     arena: Allocator,
     source: []const u8,
     refusals: []const markdown.Refusal,
