@@ -99,5 +99,8 @@ pub fn codepoint(icon: Icon) u21 {
         .image => 0xe0f6,
         // reference: src/ui/icons.odin:215 (brain)
         .brain => 0xe3c6,
+        // Not in the Lucide font: tools/lucide_glyphs.zig adds them at these private codepoints.
+        .workflow => 0xe900,
+        .glasses => 0xe901,
     };
 }
