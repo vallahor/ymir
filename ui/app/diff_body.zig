@@ -607,10 +607,10 @@ fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
     const tag = std.mem.print(&tag_buffer, "diff_line_{d}", .{index}) catch unreachable;
     var tree = elements.open(ctx);
     defer tree.close();
+    const dots = elements.text("⋯").text_role(.small).text_color(.faint_text).whitespace_nowrap();
     try tree.lower(ctx, div().key(index).tag(tag).flex_col().w(.{ .percent = 1 })
         .h(.{ .fixed = pitch }).bg(.code)
-        .child(div().flex_row().size_full().justify_center().items_center()
-        .child(elements.text("⋯").text_role(.small).text_color(.faint_text).whitespace_nowrap()))
+        .child(div().flex_row().size_full().justify_center().items_center().child(dots))
         .child(ymui.components.Rule.h(@floatFromInt(ctx.metrics.border(.thin)))));
 }
 
@@ -658,24 +658,11 @@ fn marked_code(
                 .{ .r = base.r, .g = base.g, .b = base.b, .a = 220 }
             else
                 null;
-            const id = try ctx.make_id(@src(), .{ .number = start });
-            try ymui.element.styled_open(ctx, id, .{
-                .states = .{},
-                .look = .{ .fill = if (current) .text_selection else .selection },
-                .fill_override = fill,
-                .radius = .inner,
-                .border = if (current) .thin else .none,
-            }, .{
-                .key = .{ .number = start },
-                .direction = .row,
-                .fill = if (current) .text_selection else .selection,
-                .border = if (current) .thin else .none,
-                .border_color = .warning,
-                .border_override = border,
-                .radius = .inner,
-            });
+            const mark = try elements.open(ctx).begin_and_close(ctx, div().key(start).flex_row()
+                .bg(if (current) .text_selection else .selection).fill_override(fill)
+                .border(if (current) .thin else .none).border_rgba(border).rounded(.inner));
             try timeline_view.draw_code(.{}, ctx, line[start..end], 0, start, spans, .text);
-            ymui.row_end(ctx);
+            mark.end(ctx);
         } else {
             const tint: ymui.command.ColorToken = if (current) .text_selection else .selection;
             try code(ctx, line[start..end], start, spans, tint);
