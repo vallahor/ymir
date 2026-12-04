@@ -1738,13 +1738,24 @@ pub fn run(
 
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var ended = false;
+    var command_active = false;
     // Runs until the host closes stdin; each pass waits on the loop or moves the turn one step.
     while (!ended) {
         var timeout: ?u64 = if (runner.wants_step())
             0
         else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
+        // Background bash (including gate{}) can outlive the current model call.
+        const shells = session_tools.harness.shells();
+        const commands = runner.command_runs() or runner.net_drive_runs() or
+            (if (shells) |pool| pool.jobs_running() else false);
+        if (commands != command_active) {
+            try out.print("{{\"jsonrpc\":\"2.0\",\"method\":\"runner/commands\"," ++
+                "\"params\":{{\"active\":{}}}}}\n", .{commands});
+            try out.flush();
+            command_active = commands;
+        }
         // A user's shell line or background net drive job runs: poll it.
-        if (runner.command_runs() or runner.net_drive_runs())
+        if (commands)
             timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         if (waits) |service| if (service.has_saved_wait()) {
             timeout = @min(timeout orelse AGENT_POLL_NS, AGENT_POLL_NS);

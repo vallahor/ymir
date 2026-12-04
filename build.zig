@@ -114,6 +114,10 @@ pub fn build(b: *std.Build) void {
     });
     const modules = [_]*std.Build.Module{ server, server_test, conformance_server };
     for (modules) |module| {
+        if (target.result.os.tag == .macos) {
+            module.linkFramework("IOKit", .{});
+            module.linkFramework("CoreFoundation", .{});
+        }
         module.addImport("native_subscription", native_subscription);
         module.addOptions("build_options", options);
         // The settings doc test compares docs/configuration.md with the settings table.

@@ -52,6 +52,7 @@ pub const pool_settings = @import("pool_settings.zig");
 pub const plugin_settings = @import("plugin_settings.zig");
 pub const gui_ops = @import("gui_ops.zig");
 pub const net_driver = @import("net_driver.zig");
+const keep_awake = @import("keep_awake.zig");
 const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
 
@@ -357,6 +358,7 @@ pub const Host = struct {
     bell: ?Bell = null,
     bell_watch: Bell.Watch = .{},
     net_driver: ?net_driver.Driver = null,
+    open_net_runs: u32 = 0,
     live_bytes: u32 = 0,
     live_lines: u32 = 0,
     /// Builds one outgoing line; reused.
@@ -543,10 +545,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     if (config.ready) |ready| ready(config.ready_context, address);
     runners.arm_idle_check(&h);
 
+    const setting = keep_awake.setting_at_start(gpa, io, config.settings_file);
+    var power: keep_awake.Controller = .{};
+    defer power.release();
     var events: [EVENTS_PER_WAIT]Event = undefined;
     // The stop is consumed when the loop ends: a later run in the same process starts again.
     defer stop_requested.store(false, .release);
     while (!h.failed and !stop_requested.load(.acquire)) {
+        if (setting == .when_working) power.update(setting, active_runs(&h), loop.now_ns());
         const ready_events = loop.wait(&events, null) catch {
             h.failed = true;
             break;
@@ -605,6 +611,21 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     };
     clean_stop = !h.failed;
     return if (h.failed) 1 else 0;
+}
+
+/// Only running work counts, not idle session processes, UI reads or sleeping workers.
+fn active_runs(h: *const Host) u32 {
+    var count = h.open_net_runs;
+    for (h.workers) |*project_slot| {
+        if (!project_slot.open) continue;
+        for (project_slot.scheduler.actor.entries.items) |entry| {
+            if (entry.run.state == .queued or entry.run.state == .running) count += 1;
+        }
+    }
+    for (h.runners) |entry| {
+        if (entry.state == .live and (entry.turn_open or entry.command_active)) count += 1;
+    }
+    return count;
 }
 
 /// The bytes of a socket path message: the path, its length and the limit.

@@ -240,6 +240,7 @@ pub const Key = enum(u8) {
     review_model,
     review_timeout,
     idle_alarm_min,
+    keep_awake,
     languages,
     test_parsers,
     test_reuse,
@@ -251,6 +252,8 @@ pub const Key = enum(u8) {
     claude_attribution,
     backends,
 };
+
+pub const KeepAwake = enum { when_working, never };
 
 pub const IDLE_ALARM_DEFAULT_MIN: u32 = 20;
 
@@ -461,6 +464,13 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .default = "15",
             .layers = ALL,
             .effect = "Minutes before a review counts as failed.",
+        },
+        .keep_awake = .{
+            .kind = .choice,
+            .choices = std.meta.fieldNames(KeepAwake),
+            .default = "\"when_working\"",
+            .layers = .initOne(.global),
+            .effect = "Prevent system sleep during work.",
         },
         .idle_alarm_min = .{
             .kind = .unsigned_integer,

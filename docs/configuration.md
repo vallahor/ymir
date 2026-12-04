@@ -83,6 +83,12 @@ table.
 
 ## Settings
 
+At startup the server host reads `keep_awake` from the global settings file. With
+`"when_working"` (the default), the host prevents system sleep during work, even with the GUI
+closed. It releases the assertion after about a minute without work. On a Mac connected to AC
+power this also prevents clamshell sleep. The screen can still sleep, and lock settings do not
+change. Set `"keep_awake": "never"` and restart the host to leave system sleep to the OS.
+
 `prompt_variant` is read at startup, before a new session pins its prompt and tools.
 Use a fresh session for each experiment. A settings reload does not change this choice.
 
@@ -121,6 +127,7 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `review_model` | a string "provider/id" | none | global, project shared, project local, session | The model of that review; unset: the next model of the worker's provider after its own in the agent's model list, else the worker's own model (the notice says so). |
 | `review_timeout` | an integer of 1 or more | `15` | global, project shared, project local, session | Minutes before a review counts as failed. |
 | `idle_alarm_min` | an integer from 0 to 4294967295 | `20` | global, project local | Minutes before a worker sends its parent an idle notice; 0 turns it off. |
+| `keep_awake` | one of "when_working", "never" | `"when_working"` | global | Prevent system sleep during work. |
 | `languages` | an array of language entries, each an object with a non-empty "id" | none | global, project shared, project local, session | What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, "remove": true removes the id, a new id goes first. |
 | `test_parsers` | an object of format name to Lua source, a .lua file or null | none | global, project shared, project local, session | Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file. |
 | `test_reuse` | one of "on", "off" | `"on"` | global, project shared, project local, session | Reuse passing test results when no project file changed; off always runs. |
