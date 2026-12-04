@@ -3805,7 +3805,8 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         params,
         "cancelled",
     )));
-    _ = try list_until(&client, &buffer, &id, "cancelled");
+    // An ended worker leaves the list: the list shows live workers only.
+    try list_until_gone(&client, &buffer, &id, run_id);
     // An ended worker keeps a new model for its next resume.
     // reference: src/worker_host/set_model_test.odin:110 (test_set_model_ended_resumes)
     const ended_pick = try std.mem.print(
@@ -3817,8 +3818,6 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         "{}",
         try result_of(try send_request(&client, &buffer, 115, "workers/set_model", ended_pick)),
     );
-    const after = try send_request(&client, &buffer, 116, "workers/list", "{\"session\":\"s_1\"}");
-    try testing.expect(std.mem.find(u8, after, "\"model\":\"fake/after\"") != null);
     // A person resumes an ended worker: it runs again. A cancel ends it again; a second cancel
     // changes nothing; an unknown one is not found.
     // reference: src/worker_host/scheduler.odin:488 (a user resume needs no command right),
@@ -3832,7 +3831,8 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         params,
         "running",
     )));
-    _ = try list_until(&client, &buffer, &id, "running");
+    const resumed = try list_until(&client, &buffer, &id, "running");
+    try testing.expect(std.mem.find(u8, resumed, "\"model\":\"fake/after\"") != null);
     try testing.expectEqualStrings("{}", try result_of(try request_and_update(
         &client,
         &buffer,
@@ -3842,7 +3842,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         params,
         "cancelled",
     )));
-    _ = try list_until(&client, &buffer, &id, "cancelled");
+    try list_until_gone(&client, &buffer, &id, run_id);
     try testing.expectEqualStrings(
         "{}",
         try result_of(try send_request(&client, &buffer, 104, "workers/cancel", params)),
@@ -3944,6 +3944,26 @@ fn list_until_run(
             "{\"session\":\"s_1\"}",
         );
         if (std.mem.find(u8, reply, needle) != null) return;
+        sleep_ms(10);
+    }
+    return error.NotFound;
+}
+
+/// Asks workers/list until run `run` is not in it: an ended run leaves the list.
+fn list_until_gone(client: *LineIn, buffer: []u8, id: *u32, run: []const u8) !void {
+    var needle_buffer: [64]u8 = undefined;
+    const needle = try std.mem.print(&needle_buffer, "\"session\":\"{s}\"", .{run});
+    for (0..500) |_| {
+        id.* += 1;
+        const reply = try send_request(
+            client,
+            buffer,
+            id.*,
+            "workers/list",
+            "{\"session\":\"s_1\"}",
+        );
+        if (std.mem.find(u8, reply, "\"result\":{") == null) return error.NoList;
+        if (std.mem.find(u8, reply, needle) == null) return;
         sleep_ms(10);
     }
     return error.NotFound;
@@ -4149,7 +4169,8 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     );
     try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
     try testing.expect(std.mem.find(u8, refused, "the run does not wait for its cleanup") != null);
-    try list_until_run(&client, &buffer, &id, "yw_kept", "cancelled");
+    // It ran before the discard: it leaves the list of live workers when the cancel ends it.
+    try list_until_gone(&client, &buffer, &id, "yw_kept");
     _ = try std.Io.Dir.cwd().statFile(io, kept_tree, .{});
     try testing.expect(try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", Prep.BRANCH_PREFIX ++
         "yw_kept" }));
@@ -5980,12 +6001,15 @@ test "host workers: a list over the message limit keeps the link and answers wit
         var refusal: store.Refusal = undefined;
         var db = try store.open(.project, db_path_z, .read_write, &refusal);
         defer db.close();
-        // 1024 ended runs of session s_1 with a task of 5000 bytes each: about 5 MB of rows.
+        // 1024 ended runs of session s_1 whose cleanup needs a person, so the list shows them,
+        // with a task of 5000 bytes each: about 5 MB of rows.
         try db.exec(
             \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1024)
             \\INSERT INTO run(id, parent, name, state, created, data, session, supervisor)
             \\ SELECT 'yw_' || i, 'sup:s_1', 'w' || i, 'done', i,
-            \\ '{"id":"yw_' || i || '","parent":"sup:s_1","task":"' || printf('%.5000c', 'x') ||
+            \\ '{"id":"yw_' || i || '","parent":"sup:s_1","cleanup":"waiting",' ||
+            \\ '"cleanup_why":"needs you: the worktree holds files",' ||
+            \\ '"task":"' || printf('%.5000c', 'x') ||
             \\ '"}', 's_1', 's_1' FROM n
         );
     }

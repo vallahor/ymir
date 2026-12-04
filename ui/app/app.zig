@@ -832,6 +832,12 @@ pub const App = struct {
         return app.side.background.range(app.session_id(owner));
     }
 
+    /// The workers of `owner` with no row each: past the slots, or waiting on a person.
+    pub fn worker_counts(app: *const App, owner: u32) worker_tabs.Counts {
+        if (app.is_current(owner)) return app.workers.counts;
+        return app.side.background.counts_of(app.session_id(owner));
+    }
+
     fn worker_id(app: *const App, current_owner: bool, index: u32) []const u8 {
         if (current_owner) return app.workers.session_id(index);
         return app.side.background.ids[index].get();
@@ -902,7 +908,8 @@ pub const App = struct {
     pub fn update_worker(app: *App, row: wire.WorkerUpdatedData) worker_tabs.Error!void {
         try app.workers.update(row);
         app.side.forest_cache.invalidate();
-        const worker = app.workers.find(row.session).?;
+        // A worker past the slots only changes the counts.
+        const worker = app.workers.find(row.session) orelse return;
         const dismissed = &app.views.items[0].dismissed;
         dismissed.update(&app.workers, worker);
     }

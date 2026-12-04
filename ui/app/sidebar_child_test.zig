@@ -867,6 +867,91 @@ test "project menu: the cleanup row opens the modal for the project's waiting wo
     try T.expectEqualStrings("w_wait", s.app.cleanup.items()[0].id());
 }
 
+// no reference test: the reference roster had no need-you group (user decision 2026-12-04).
+test "sidebar: workers whose cleanup needs you take no slot and show as one count row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_workers(&.{
+        .{ .session = "w_wait_1", .state = "done", .needs_you = true },
+        .{ .session = "w_run_1", .state = "running" },
+        .{ .session = "w_wait_2", .state = "failed", .needs_you = true },
+        .{ .session = "w_run_2", .state = "queued" },
+        .{ .session = "w_run_3", .state = "sleeping" },
+    });
+    try T.expectEqual(3, s.app.worker_count());
+    try T.expect(s.shown("child_0_2"));
+    try T.expect(!s.shown("child_0_3"));
+    try T.expect(s.shown("worker_need_you_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "2 need you") != null);
+    try T.expect(!s.shown("worker_more_0"));
+    // The project menu's cleanup still lists both.
+    try s.open_menu("project_0");
+    try s.click("project_worker_cleanup");
+    try T.expectEqual(2, s.app.cleanup.run_count);
+}
+
+// no reference test: the reference cut the roster at its slots with no row (user decision
+// 2026-12-04: a visible "+N more" row).
+test "sidebar: live workers past the slots show as a +N more row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    const slots = @import("worker_tabs.zig").WORKERS_MAX;
+    var rows: [slots + 3]client.wire.WorkerInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        row.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "running" };
+    }
+    try T.expect(s.app.load_workers(&rows));
+    try T.expectEqual(slots, s.app.worker_count());
+    try s.frame();
+    // The list's end comes into view: the row is the last line.
+    s.app.side.wheeled = true;
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(s.shown("worker_more_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+3 more") != null);
+    try T.expect(!s.shown("worker_need_you_0"));
+}
+
+// no reference test: the reference cut the roster at its slots with no row (user decision
+// 2026-12-04: a visible "+N more" row).
+test "sidebar: a live worker event with every slot taken counts in the +N more row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    const slots = @import("worker_tabs.zig").WORKERS_MAX;
+    var rows: [slots]client.wire.WorkerInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        row.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "running" };
+    }
+    try s.load_workers(&rows);
+    try T.expectEqual(0, s.app.worker_counts(0).more);
+    // A new live worker finds no slot: it counts once, also when its events repeat.
+    try s.app.update_worker(.{ .session = "w_new", .state = "running" });
+    try s.app.update_worker(.{ .session = "w_new", .state = "running" });
+    try T.expectEqual(slots, s.app.worker_count());
+    try T.expectEqual(1, s.app.worker_counts(0).more);
+    try s.frame();
+    s.app.side.wheeled = true;
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+1 more") != null);
+    // Its end takes it out of the count; a need-you end moves it to the need-you row.
+    try s.app.update_worker(.{ .session = "w_new", .state = "done", .needs_you = true });
+    try T.expectEqual(0, s.app.worker_counts(0).more);
+    try T.expectEqual(1, s.app.worker_counts(0).need_you);
+    try s.app.update_worker(.{ .session = "w_gone", .state = "running" });
+    try s.app.update_worker(.{ .session = "w_gone", .state = "cancelled" });
+    try T.expectEqual(0, s.app.worker_counts(0).more);
+    try T.expectEqual(1, s.app.worker_counts(0).need_you);
+}
+
 // reference: src/gui/app_sidebar.odin:579, src/gui/app_tabs.odin:401-405,
 // src/gui/app_header.odin:673
 test "ellipsis: long worker row, worker tab, and session crumb truncate with ellipsis" {
