@@ -1835,12 +1835,12 @@ test "agent core: a worker's wait ends the turn after its batch; a user message 
         steer: bool,
         steered: bool = false,
         settled: ?bool = null,
-        fn ending(context: *anyopaque) bool {
+        fn ending(context: *anyopaque, _: bool) Native.TurnWait.End {
             const hook: *@This() = @ptrCast(@alignCast(context));
             if (hook.steer and !hook.steered) {
                 hook.steered = hook.native.agent().steer(.{ .text = "a user message" }) catch false;
             }
-            return hook.settled == null;
+            return if (hook.settled == null) .wait else .none;
         }
         fn settle(context: *anyopaque, sleeps: bool) void {
             const hook: *@This() = @ptrCast(@alignCast(context));

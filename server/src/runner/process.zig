@@ -1885,13 +1885,19 @@ fn worker_turn_with_control(
         coordination.turn_wait() orelse coordination.saved_worker_wait()
     else
         null;
+    var report_memory: std.heap.ArenaAllocator = .init(gpa);
+    defer report_memory.deinit();
+    const handoff = if (runner.last_status == .completed and turn_wait == null and waits != null)
+        try waits.?.handoff(report_memory.allocator())
+    else
+        null;
     const end: worker_wire.End = switch (runner.last_status) {
         // A wait tool ended the turn: the run sleeps until what it waits for comes.
         .completed => if (turn_wait) |wait| .{
             .status = .wait,
             .text = runner.last_text.items,
             .wait = wait,
-        } else .{ .status = .completed, .text = runner.last_text.items },
+        } else .{ .status = .completed, .text = handoff orelse runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
         .failed => .{
             .status = .failed,

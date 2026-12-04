@@ -197,7 +197,7 @@ pub fn green(record: Record, test_name: Named) bool {
     return record.ok and covered(record, test_name);
 }
 
-pub const History = union(enum) { verified: []const u8, missing: []const u8 };
+pub const History = union(enum) { verified: []const u8, stale: []const u8, missing: []const u8 };
 
 pub fn history(
     arena: Allocator,
@@ -220,10 +220,14 @@ pub fn history(
     }
     if (pair) |found| {
         const after = records[found.green].state;
-        return .{ .verified = try arena.print("red at {s}, green at {s}{s}", .{
-            try state_short(arena, records[found.red].state),                    try state_short(arena, after),
-            if (std.mem.eql(u8, after, now)) "" else "; the code changed since",
-        }) };
+        const detail = try arena.print("red at {s}, green at {s}", .{
+            try state_short(arena, records[found.red].state), try state_short(arena, after),
+        });
+        if (now.len == 0 or after.len == 0) return .{
+            .stale = try arena.print("{s}; no matching checkout recorded", .{detail}),
+        };
+        if (std.mem.eql(u8, after, now)) return .{ .verified = detail };
+        return .{ .stale = try arena.print("{s}; the code changed since", .{detail}) };
     }
     return .{ .missing = if (last_red == null) "no red run recorded" else "a red run recorded, no green run after an edit" };
 }
