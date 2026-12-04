@@ -26,7 +26,8 @@ options: Options,
 const Options = struct {
     key: Key = .none,
     tag: []const u8 = "",
-    max_width: f32 = SettingsRow.PAGE_WIDTH_MAX,
+    content_tag: []const u8 = "",
+    max_width: ?f32 = SettingsRow.PAGE_WIDTH_MAX,
     reveal: ?Id = null,
     scrolls: bool = true,
 };
@@ -52,9 +53,15 @@ pub fn tag(column: PageColumn, value: []const u8) PageColumn {
     return next;
 }
 
-/// The widest column in logical pixels, margins included.
-pub fn max_width(column: PageColumn, value: f32) PageColumn {
-    assert(value > 0);
+pub fn content_tag(column: PageColumn, value: []const u8) PageColumn {
+    var next = column;
+    next.options.content_tag = value;
+    return next;
+}
+
+/// The widest column in logical pixels, margins included; null fills the available width.
+pub fn max_width(column: PageColumn, value: ?f32) PageColumn {
+    if (value) |limit| assert(limit > 0);
     var next = column;
     next.options.max_width = value;
     return next;
@@ -125,11 +132,15 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
     // Clay sizes the column in this frame: a width from the last layout would lag a resize.
     const made = try ctx.make_id(content_src(), .none);
     assert(made == content);
-    const widest = m.px(options.max_width, options.max_width);
+    const width_max: f32 = if (options.max_width) |limit|
+        @max(0, m.px(limit, limit) - 2 * @as(f32, @floatFromInt(margin)))
+    else
+        0;
     try element.box_open_exact(ctx, made, .{
+        .tag = options.content_tag,
         .direction = .column,
         .width = .grow,
-        .width_max = @max(0, widest - 2 * @as(f32, @floatFromInt(margin))),
+        .width_max = width_max,
     }, .{
         .top = m.px_u16(20, 0),
         .bottom = m.px_u16(32, 1),
