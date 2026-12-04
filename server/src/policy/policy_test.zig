@@ -469,6 +469,14 @@ test "roles: a worker writes in its worktree and asks before a push" {
     );
 }
 
+test "worker confinement: the workspace name is literal" {
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/w*" });
+    defer policy.deinit();
+    policy.role = .worker;
+    try testing.expectEqual(.deny, decide(&policy, .file_write, "/work/file").decision);
+    try testing.expectEqual(.allow, decide(&policy, .file_write, "/w*/file").decision);
+}
+
 test "worker confinement: shared workspace reserves the scratch parent" {
     const parent = "/project/.ymir/local/tmp";
     var policy = try Policy.load(testing.allocator, &.{}, .{

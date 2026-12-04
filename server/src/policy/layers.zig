@@ -383,7 +383,7 @@ pub const Policy = struct {
             if (paths.is_inside(.native, parent, workspace) and
                 paths.is_inside(.native, path, parent)) return false;
         }
-        return rules.glob_match(policy.workspace_glob, path);
+        return descendant(path, workspace);
     }
 
     fn role_verdict(policy: *const Policy, subject: Action) Verdict {
