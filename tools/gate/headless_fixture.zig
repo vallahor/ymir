@@ -88,8 +88,9 @@ const USES = [_]Uses{
         "menu_covers", "dismiss_workers", "sidebar_reason_arrow",
     } },
     .{ .builder = .sidebar_menus, .scripts = &.{
-        "sidebar_menus", "a11y_keys_tips",      "a11y_keys_palette", "sidebar_hide",
-        "wave2_menus",   "wave3_end_shortcuts", "tooltip",           "a11y_keys_menus",
+        "sidebar_menus",    "a11y_keys_tips",      "a11y_keys_palette", "sidebar_hide",
+        "wave2_menus",      "wave3_end_shortcuts", "tooltip",           "a11y_keys_menus",
+        "audit_menu_inset",
     } },
     .{ .builder = .btw, .scripts = &.{
         "btw",              "btw_mode",              "oracle", "tabs_follow",
