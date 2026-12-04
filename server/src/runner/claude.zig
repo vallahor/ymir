@@ -33,6 +33,7 @@ const secret_mask = @import("../agent/secret_mask.zig");
 const claude_settings = @import("claude_settings.zig");
 const products = @import("../backend/products.zig");
 const notes = @import("../agent/notes.zig");
+const claude_catalog = @import("claude_catalog.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
@@ -68,8 +69,8 @@ pub const PROVIDER = "claude-code";
 /// The context window that the backend reports for each of Claude's models (the app's
 /// CLAUDE_WINDOW).
 pub const WINDOW: i64 = 200_000;
-/// The models that Claude Code runs (`claude-code/<id>`): the aliases of its `--model`, and
-/// the full ids of models that have no alias.
+/// The seed of Claude Code's model list (`claude-code/<id>`): shown only while the route has no
+/// cache file (`claude_catalog`). It never gates use: any valid id is sent.
 pub const MODELS = [_]agent_module.Model{
     .{
         .provider = PROVIDER,
@@ -430,6 +431,23 @@ pub const BackendAgent = struct {
         }
     }
 
+    fn has_provider(rows: []const agent_module.Model, provider: []const u8) bool {
+        for (rows) |row| {
+            if (std.mem.eql(u8, row.provider, provider)) return true;
+        }
+        return false;
+    }
+
+    fn drop_provider(out: *std.ArrayList(agent_module.Model), provider: []const u8) void {
+        var kept: usize = 0;
+        for (out.items) |row| {
+            if (std.mem.eql(u8, row.provider, provider)) continue;
+            out.items[kept] = row;
+            kept += 1;
+        }
+        out.shrinkRetainingCapacity(kept);
+    }
+
     /// Unified model catalog across backends when drivers are attached; preserves the legacy
     /// child-only catalog when running with `ClaudeAgent` alone.
     fn forward_models(
@@ -456,14 +474,20 @@ pub const BackendAgent = struct {
         } else {
             // Native already includes discovered external backends; ensure the active external
             // backend's catalog stays visible even if started explicitly before discovery.
+            // Native lists Claude Code's seed when discovery found claude: the driver's list
+            // takes its place (the driver shows the seed while the route has no list).
+            if (backend_agent.claude_driver) |drv| {
+                const offered = has_provider(out.items, PROVIDER);
+                if (offered or backend_agent.backend == .@"claude-code") {
+                    drop_provider(&out, PROVIDER);
+                    try append_unique_models(arena, &out, try drv.models(arena));
+                }
+            }
             switch (backend_agent.backend) {
                 .antigravity => if (backend_agent.antigravity_driver) |drv| {
                     try append_unique_models(arena, &out, try drv.models(arena));
                 },
-                .@"claude-code" => if (backend_agent.claude_driver) |drv| {
-                    try append_unique_models(arena, &out, try drv.models(arena));
-                },
-                .ymir, .fake => {},
+                .@"claude-code", .ymir, .fake => {},
             }
         }
         return out.items;
@@ -478,7 +502,7 @@ pub const BackendAgent = struct {
         if (!backend_agent.has_drivers()) {
             return switch (backend_agent.backend) {
                 .ymir, .fake => backend_agent.native.usable(arena, model),
-                .@"claude-code" => agent_module.listed(&MODELS, model),
+                .@"claude-code" => claude_catalog.usable(model),
                 .antigravity => backend_agent.native.usable(arena, model),
             };
         }
@@ -491,7 +515,7 @@ pub const BackendAgent = struct {
                 .@"claude-code" => if (backend_agent.claude_driver) |drv|
                     drv.usable(arena, model)
                 else
-                    agent_module.listed(&MODELS, model),
+                    claude_catalog.usable(model),
                 .ymir, .fake => backend_agent.native.usable(arena, model),
             };
         }

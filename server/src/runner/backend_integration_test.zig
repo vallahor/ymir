@@ -340,6 +340,268 @@ test "backend_integration: antigravity model rows come from agy models, read onc
     try testing.expectEqualStrings("claude-opus-5-5", again[3].id);
 }
 
+const model_catalog = @import("../catalog/model_catalog.zig");
+
+/// The `initialize` reply of the fake claude: two rows and the account object that the cache
+/// must never hold.
+const FAKE_CLAUDE_REPLY = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\"," ++
+    "\"request_id\":\"ymir_models\",\"response\":{\"claude_code_version\":\"2.1.336\"," ++
+    "\"account\":{\"email\":\"alice@example.com\",\"organization\":\"Acme\"}," ++
+    "\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-opus-5-5\"," ++
+    "\"displayName\":\"Default (recommended)\",\"supportsEffort\":true," ++
+    "\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}," ++
+    "{\"value\":\"fable\",\"resolvedModel\":\"claude-fable-5-2\",\"displayName\":\"Fable 5.2\"," ++
+    "\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"high\"]}]}}}";
+
+/// A fake `claude` in a temp folder: `--version` prints a version; any other start appends
+/// "run" and its stdin line to `runs.log`, then answers `initialize`.
+const FakeClaude = struct {
+    tmp: testing.TmpDir,
+    root: []const u8,
+    exe: []const u8,
+    catalogs: []const u8,
+    runs: []const u8,
+
+    fn init(arena: Allocator) !FakeClaude {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+        const runs = try std.fs.path.join(arena, &.{ root, "runs.log" });
+        const script = try arena.print(
+            "#!/bin/sh\n" ++
+                "if [ \"$1\" = \"--version\" ]; then echo '2.1.336 (Claude Code)'; exit 0; fi\n" ++
+                "echo run >> '{s}'\n" ++
+                "read line\n" ++
+                "echo \"$line\" >> '{s}'\n" ++
+                "echo '{{\"type\":\"system\",\"subtype\":\"init\"}}'\n" ++
+                "echo '{s}'\n",
+            .{ runs, runs, FAKE_CLAUDE_REPLY },
+        );
+        var file = try tmp.dir.createFile(testing.io, "claude", .{
+            .permissions = .fromMode(0o755),
+        });
+        defer file.close(testing.io);
+        try file.writeStreamingAll(testing.io, script);
+        return .{
+            .tmp = tmp,
+            .root = root,
+            .exe = try std.fs.path.join(arena, &.{ root, "claude" }),
+            .catalogs = try std.fs.path.join(arena, &.{ root, "catalogs" }),
+            .runs = runs,
+        };
+    }
+
+    fn deinit(fake: *FakeClaude) void {
+        fake.tmp.cleanup();
+    }
+
+    /// The number of `initialize` children that ran.
+    fn run_count(fake: *const FakeClaude, arena: Allocator) !usize {
+        const limit: std.Io.Limit = .limited(64 * 1024);
+        const log = std.Io.Dir.cwd().readFileAlloc(testing.io, fake.runs, arena, limit) catch |err|
+            switch (err) {
+                error.FileNotFound => return 0,
+                else => |other| return other,
+            };
+        return std.mem.count(u8, log, "run\n");
+    }
+
+    /// Writes a cache file with one row, fetched at `fetched_ms` by claude 2.1.336.
+    fn seed_file(
+        fake: *const FakeClaude,
+        arena: Allocator,
+        id: []const u8,
+        fetched_ms: i64,
+    ) !void {
+        const entries = [_]model_catalog.Entry{.{ .id = id, .name = id }};
+        const list: model_catalog.List = .{
+            .route = "claude-code",
+            .source = .claude_initialize,
+            .origin = .live,
+            .fetched_ms = fetched_ms,
+            .version = "2.1.336",
+            .key_tag = model_catalog.key_tag_of(""),
+            .entries = &entries,
+        };
+        try model_catalog.write(testing.io, arena, fake.catalogs, &list);
+    }
+
+    fn driver(
+        fake: *const FakeClaude,
+        clock: @import("../clock.zig").Clock,
+        child: ?Session.ChildOps,
+    ) BackendDriver {
+        return BackendDriver.init(testing.allocator, testing.io, clock, .{
+            .product = .@"claude-code",
+            .cwd = fake.root,
+            .session_id = "s_catalog",
+            .path_override = fake.exe,
+            .catalogs_dir = fake.catalogs,
+            .test_child_ops = child,
+        });
+    }
+};
+
+fn has_model(rows: []const agent_module.Model, id: []const u8) bool {
+    for (rows) |row| {
+        if (std.mem.eql(u8, row.id, id)) return true;
+    }
+    return false;
+}
+
+// no reference test: the Claude Code catalog source is new (dynamic-model-catalogs.md 1.1)
+test "claude catalog: model/list shows claude-code/fable from the CLI" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake = try FakeClaude.init(arena);
+    defer fake.deinit();
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    var driver = fake.driver(fake_clock.clock(), null);
+    defer driver.deinit();
+
+    // No file yet: the seed shows, and the refresh starts in the background.
+    const seed = try driver.agent().models(arena);
+    try testing.expect(!has_model(seed, "fable"));
+    driver.close();
+    try testing.expectEqual(1, try fake.run_count(arena));
+
+    const rows = try driver.agent().models(arena);
+    try testing.expectEqual(2, rows.len);
+    try testing.expectEqualStrings("default", rows[0].id);
+    try testing.expectEqualStrings("Default (recommended)", rows[0].name);
+    try testing.expectEqual(1_000_000, rows[0].context_window);
+    try testing.expect(rows[0].efforts.contains(.max));
+    try testing.expect(!rows[0].efforts.contains(.ultra));
+    try testing.expectEqualStrings("fable", rows[1].id);
+    try testing.expectEqual(2, rows[1].efforts.count());
+    try testing.expect(agent_module.listed(rows, "claude-code/fable"));
+
+    // The account object of the reply never reaches the cache file.
+    const path = try std.fs.path.join(arena, &.{ fake.catalogs, "claude-code.json" });
+    const limit: std.Io.Limit = .limited(model_catalog.BODY_BYTES_MAX);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, arena, limit);
+    try testing.expect(std.mem.find(u8, bytes, "alice@example.com") == null);
+    try testing.expect(std.mem.find(u8, bytes, "account") == null);
+    try testing.expect(std.mem.find(u8, bytes, "Acme") == null);
+}
+
+// no reference test: the catalog cache is new (dynamic-model-catalogs.md 3.3)
+test "claude catalog: the cache serves model/list without a child" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake = try FakeClaude.init(arena);
+    defer fake.deinit();
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    try fake.seed_file(arena, "fable", fake_clock.wall);
+    var driver = fake.driver(fake_clock.clock(), null);
+    defer driver.deinit();
+
+    const rows = try driver.agent().models(arena);
+    try testing.expectEqual(1, rows.len);
+    try testing.expectEqualStrings("fable", rows[0].id);
+    driver.close();
+    // The background check found the list fresh for this CLI version: no initialize child.
+    try testing.expectEqual(0, try fake.run_count(arena));
+    const again = try driver.agent().models(arena);
+    try testing.expectEqualStrings("fable", again[0].id);
+    try testing.expectEqual(0, try fake.run_count(arena));
+}
+
+// no reference test: the catalog refresh is new (dynamic-model-catalogs.md 3.5)
+test "claude catalog: a stale cache refreshes in the background" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake = try FakeClaude.init(arena);
+    defer fake.deinit();
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const stale_ms = fake_clock.wall - model_catalog.REFRESH_INTERVAL_MS - 1;
+    try fake.seed_file(arena, "claude-old-1", stale_ms);
+    var driver = fake.driver(fake_clock.clock(), null);
+    defer driver.deinit();
+
+    // model/list answers from the old file at once; it does not wait for the child.
+    const old = try driver.agent().models(arena);
+    try testing.expectEqual(1, old.len);
+    try testing.expectEqualStrings("claude-old-1", old[0].id);
+    driver.close();
+    try testing.expectEqual(1, try fake.run_count(arena));
+    const rows = try driver.agent().models(arena);
+    try testing.expect(has_model(rows, "fable"));
+    try testing.expect(!has_model(rows, "claude-old-1"));
+}
+
+// no reference test: the unlisted-id policy is new (dynamic-model-catalogs.md 5)
+test "claude catalog: an id not in the list is usable with a warning" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake = try FakeClaude.init(arena);
+    defer fake.deinit();
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    try fake.seed_file(arena, "fable", fake_clock.wall - 3 * std.time.ms_per_hour);
+    var child: StartCapture = .{};
+    var driver = fake.driver(fake_clock.clock(), child.ops());
+    defer driver.deinit();
+
+    try testing.expect(try driver.agent().usable(arena, "claude-code/nova"));
+    try testing.expect(!try driver.agent().usable(arena, "claude-code/a b"));
+    try driver.agent().select_model("claude-code/nova");
+    try driver.agent().select_model("claude-code/fable");
+    try driver.agent().select_model("claude-code/nova");
+    var warnings: std.ArrayList([]const u8) = .empty;
+    for (driver.outputs.items) |item| switch (item.output) {
+        .warning => |text| try warnings.append(arena, text),
+        else => {},
+    };
+    try testing.expectEqual(1, warnings.items.len);
+    try testing.expectEqualStrings(
+        "nova is not in claude-code's model list (3 h old); claude-code decides",
+        warnings.items[0],
+    );
+    // The unlisted id is the one the child gets.
+    try testing.expectEqualStrings("nova", driver.session.model);
+}
+
+// no reference test: the catalog replaces the discovered seed rows (dynamic-model-catalogs.md 3.4)
+test "claude catalog: the runner's model list shows the cache, not the seed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake = try FakeClaude.init(arena);
+    defer fake.deinit();
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    try fake.seed_file(arena, "fable", fake_clock.wall);
+    var driver = fake.driver(fake_clock.clock(), null);
+    defer driver.deinit();
+    // The native agent lists the seed rows that discovery adds when claude is found.
+    var seed_driver = BackendDriver.init(testing.allocator, testing.io, fake_clock.clock(), .{
+        .product = .@"claude-code",
+        .cwd = fake.root,
+    });
+    defer seed_driver.deinit();
+    const clock = fake_clock.clock();
+    var legacy: claude_module.ClaudeAgent = .init(testing.allocator, testing.io, clock, .{
+        .cwd = fake.root,
+        .env = &.{},
+        .path_env = "",
+    });
+    defer legacy.deinit();
+    var backend_agent: claude_module.BackendAgent = .{
+        .native = seed_driver.agent(),
+        .claude = &legacy,
+        .claude_driver = driver.agent(),
+        .discovered_in_native = true,
+    };
+    const rows = try backend_agent.agent().models(arena);
+    try testing.expect(agent_module.listed(rows, "claude-code/fable"));
+    try testing.expect(!agent_module.listed(rows, "claude-code/sonnet"));
+    try testing.expectEqual(1, rows.len);
+}
+
 // no reference test: grep for "backends" settings in a0301b53d found no override setting tests
 test "backend_integration: settings backends path and max_children overrides" {
     const gpa = testing.allocator;
