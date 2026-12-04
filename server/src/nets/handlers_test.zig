@@ -576,6 +576,78 @@ test "nets handlers: a denied bash gives the refusal record of the same codemode
     try testing.expectError(error.FileNotFound, tree.access(testing.io, "marker", .{}));
 }
 
+test "inbox lane handoff checks the send and link at the returned clean tip" {
+    const engine = @import("engine.zig");
+    const store = @import("../store/store.zig");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const limit = std.Io.Limit.limited(@import("markdown.zig").FILE_BYTES_MAX);
+    const path = "docs/nets/examples/inbox-lane.md";
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit);
+    const note = try std.Io.Dir.cwd().readFileAlloc(io, "docs/nets.md", arena, limit);
+    try fixture.tmp.dir.createDirPath(io, "repo/wt/docs");
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/docs/nets.md", .data = note });
+    const setup = try fixture.bash(.none, null, .{ .cmd = "git add . && " ++
+        "git -c user.name=t -c user.email=t@t commit -qm note" });
+    try testing.expectEqual(0, setup.exit_code);
+    const worker = try handlers.worker_end(arena, io, .{
+        .id = "yw_docs",
+        .state = .done,
+        .report = .pass,
+        .result = "Every literal passed.", // The same claim on the negative control.
+        .worktree = true,
+        .wt_path = fixture.tree,
+    });
+    try testing.expect(!worker.dirty);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    inline for (.{ "523", "999999" }, .{ "verified", "blocked" }, .{ 0, 1 }) |line, place, exit| {
+        const token = try arena.print("{{task = 'inspect', line = '{s}'}}", .{line});
+        const started = try engine.start(testing.allocator, arena, db, place, source, &.{.{
+            .place = "brief",
+            .token = token,
+        }}, "owner", 0);
+        try testing.expect(started == .run);
+        var run = started.run;
+        defer run.deinit(testing.allocator);
+        var began: std.ArrayList(u32) = .empty;
+        defer began.deinit(gpa);
+        var proof: []const u8 = "";
+        for ([_]handlers.Handler{ .worker, .bash }) |handler| {
+            try testing.expectEqual(.fired, try engine.round(&run, gpa, db, 0, &began));
+            try testing.expectEqual(1, run.ops.items.len);
+            const op = run.ops.items[0];
+            try testing.expectEqual(handler, run.handler_of(op));
+            var record = worker;
+            if (handler == .bash) {
+                const parsed = try eval_args(arena, handler, op.args);
+                try testing.expect(parsed == .args);
+                const args = parsed.args.bash;
+                try testing.expectEqual(3, std.mem.count(u8, args.cmd, worker.tip));
+                record = try fixture.bash(.none, null, args);
+                try testing.expectEqual(@as(i64, exit), record.exit_code);
+                const cmd = try std.json.Stringify.valueAlloc(arena, args.cmd, .{});
+                proof = try arena.print("{{cmd = {s}, exit = {d}, n = 1, " ++
+                    "run = \"yw_docs\", tip = \"{s}\"}}", .{ cmd, exit, worker.tip });
+            }
+            const res = try engine.res_of_record(arena, record);
+            const result = try engine.settle(&run, gpa, db, op.number, res, 0);
+            try testing.expectEqual(.settled, result);
+        }
+        try testing.expectEqual(.ended, try engine.round(&run, gpa, db, 0, &began));
+        const marking = run.tokens.items;
+        try testing.expectEqual(1, marking.len);
+        try testing.expectEqualStrings(place, run.net.places[@backingInt(marking[0].place)].name);
+        try testing.expectEqualStrings(proof, marking[0].text);
+    }
+}
+
 fn eval_args(
     arena: std.mem.Allocator,
     handler: handlers.Handler,
