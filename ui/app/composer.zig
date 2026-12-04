@@ -1374,6 +1374,7 @@ pub const Composer = struct {
             input.focused and composer.history_cursor != null and !input.changed,
             if (composer.image_io != null) &composer.attach_open else null,
             options.stopping,
+            if (ctx.metrics.unit == .pixel) composer.voice else .off,
         );
         card.end(ctx);
         composer.typed_prefix = buffer.typed_prefix;
