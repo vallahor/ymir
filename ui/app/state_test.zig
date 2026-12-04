@@ -967,7 +967,8 @@ test "state: a project's auto skills replace the global ones" {
 
 test "state: retired setting keys are ignored" {
     var s = try parse_text(
-        \\{"version":1,"settings":{"driver":"claude","retired_text":"x","retired_profile":"none","ui_scale":120}}
+        "{\"version\":1,\"settings\":{\"driver\":\"claude\"," ++
+            "\"retired_text\":\"x\",\"retired_profile\":\"none\",\"ui_scale\":120}}",
     );
     defer s.deinit(gpa);
     try testing.expectEqual(120, s.settings.ui_scale);

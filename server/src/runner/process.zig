@@ -203,10 +203,13 @@ fn parse_args(args: []const []const u8) ?Args {
             .@"--model" => parsed.model = value,
             .@"--root" => parsed.root = value,
             .@"--session" => parsed.session = value,
-            .@"--backend" => parsed.backend = if (claude_module.backend_of(value)) |backend| switch (backend) {
-                .ymir, .fake => .{ .selected = backend },
-                .@"claude-code", .antigravity => .invalid,
-            } else |_| .invalid,
+            .@"--backend" => parsed.backend = if (claude_module.backend_of(value)) |backend|
+                switch (backend) {
+                    .ymir, .fake => .{ .selected = backend },
+                    .@"claude-code", .antigravity => .invalid,
+                }
+            else |_|
+                .invalid,
             .@"--cwd" => parsed.cwd = value,
             .@"--state" => parsed.state = value,
         }

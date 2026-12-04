@@ -5230,7 +5230,10 @@ test "host: session/create always starts on ymir and ignores driver and backend"
         .log_dir = "",
     };
     const starter_iface = process_starter.starter();
-    std.Io.Dir.cwd().deleteFile(io, argv_file) catch {};
+    std.Io.Dir.cwd().deleteFile(io, argv_file) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
     const started = starter_iface.vtable.start(starter_iface.context, .{
         .gpa = gpa,
         .root = root,
