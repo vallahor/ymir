@@ -559,7 +559,7 @@ pub const Options = struct {
     connect_timeout_ms: u32 = CONNECT_TIMEOUT_MS,
     /// The first-byte, idle and total limits of each attempt.
     timeouts: Timeouts = .{},
-    /// The clocks of the retry series and of a usage limit's reset; null: the system's.
+    /// The clock for request history, retries and usage limit resets; null: the system clock.
     clock: ?Clock = null,
     /// Null: a timed wait that a cancel ends.
     wait: ?Wait = null,
@@ -688,19 +688,38 @@ pub fn call(
     );
 }
 
+/// History uses monotonic offsets from one wall timestamp, independent of HTTP profiling.
+const HistoryTimer = struct {
+    clock: Clock,
+    wall: i64,
+    start_ns: u64,
+    first_ns: ?u64 = null,
+
+    fn start(clock: Clock) HistoryTimer {
+        return .{ .clock = clock, .wall = clock.wall_ms(), .start_ns = clock.monotonic_ns() };
+    }
+
+    fn offset_ns(timer: HistoryTimer) u64 {
+        return timer.clock.monotonic_ns() - timer.start_ns;
+    }
+};
+
 /// At most one entry per logical attempt. A stale pooled connection is not a second call.
 pub const RequestTimes = struct {
     items: [ATTEMPTS_MAX]types.RequestTime = undefined,
     len: u32 = 0,
 
-    fn add(times: *RequestTimes, wall: i64, duration_ns: u64, first_ns: u64) void {
+    fn add(times: *RequestTimes, timer: HistoryTimer) void {
         assert(times.len < ATTEMPTS_MAX);
-        assert(first_ns <= duration_ns);
-        const token_offset: i64 = @intCast(first_ns / std.time.ns_per_ms);
+        const duration_ns = timer.offset_ns();
+        if (timer.first_ns) |ns| assert(ns <= duration_ns);
         times.items[times.len] = .{
-            .request_start_ms = wall,
-            .request_end_ms = wall +| @as(i64, @intCast(duration_ns / std.time.ns_per_ms)),
-            .first_token_ms = if (first_ns == 0) null else wall +| token_offset,
+            .request_start_ms = timer.wall,
+            .request_end_ms = timer.wall +| @as(i64, @intCast(duration_ns / std.time.ns_per_ms)),
+            .first_token_ms = if (timer.first_ns) |ns|
+                timer.wall +| @as(i64, @intCast(ns / std.time.ns_per_ms))
+            else
+                null,
         };
         times.len += 1;
     }
@@ -785,7 +804,9 @@ pub fn call_measured(
     // most one per attempt: the resend connects anew); the series ends before ATTEMPTS_MAX.
     // The spans of the outcome are the attempt's own, from its send.
     var attempt_start = start;
-    var attempt_wall = wall_ms(io, options);
+    var system_clock = @import("../clock.zig").SystemClock.init(io);
+    const clock = options.clock orelse system_clock.clock();
+    var history_timer = HistoryTimer.start(clock);
     var reuse: Reuse = .pooled;
     while (outcome.attempts < ATTEMPTS_MAX) {
         if (abort.is_set()) {
@@ -797,7 +818,7 @@ pub fn call_measured(
         outcome.attempts += 1;
         if (outcome.attempts > 1 and pass_reuse == .pooled) {
             attempt_start = std.Io.Timestamp.now(io, .awake);
-            attempt_wall = wall_ms(io, options);
+            history_timer = .start(clock);
             if (sink.attempt_again) |again| again(sink.context);
         }
         outcome.status = 0;
@@ -827,13 +848,14 @@ pub fn call_measured(
             abort,
             sink,
             attempt_start,
+            if (times != null) &history_timer else null,
             wall_ms(io, options),
             &outcome,
         );
         // End the clock before backoff, feature recovery or a tool settled after the stream.
         if (times) |log| {
             const stale = if (pending) |result| result == .stale else |_| false;
-            if (!stale) log.add(attempt_wall, elapsed(io, attempt_start), outcome.first_data_ns);
+            if (!stale) log.add(history_timer);
         }
         const result = try pending;
         lookups.mark_used(io);
@@ -1151,6 +1173,7 @@ fn attempt(
     abort: *Abort,
     sink: Sink,
     start: std.Io.Timestamp,
+    history_timer: ?*HistoryTimer,
     now_ms: i64,
     outcome: *Outcome,
 ) Error!Attempt {
@@ -1359,8 +1382,10 @@ fn attempt(
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
                 if (event.is_content() and outcome.first_delta_ns == 0)
                     outcome.first_delta_ns = elapsed(io, start);
-                if (is_delta(event) and outcome.first_data_ns == 0)
-                    outcome.first_data_ns = elapsed(io, start);
+                if (is_delta(event) and outcome.first_data_ns == 0) {
+                    outcome.first_data_ns = @max(1, elapsed(io, start));
+                    if (history_timer) |timer| timer.first_ns = timer.offset_ns();
+                }
                 if (event == .@"error") outcome.failed = true;
                 sink.send(named(event, request, descriptor));
             }
