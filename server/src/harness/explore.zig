@@ -630,8 +630,18 @@ pub fn handoff_block(
     brief: []const u8,
     stop: Stop,
 ) Allocator.Error![]const u8 {
+    return handoff_targets(arena, context, brief, stop, null);
+}
+
+pub fn handoff_targets(
+    arena: Allocator,
+    context: *const files.Context,
+    brief: []const u8,
+    stop: Stop,
+    targets: ?*[]const Found,
+) Allocator.Error![]const u8 {
     var buffer: [NAMES_MAX][]const u8 = undefined;
-    return block(
+    return block_targets(
         arena,
         context,
         ".",
@@ -639,6 +649,7 @@ pub fn handoff_block(
         try folders(arena, context, brief),
         stop,
         .handoff,
+        targets,
     );
 }
 
@@ -667,6 +678,19 @@ pub fn block(
     stop: Stop,
     intro: Intro,
 ) Allocator.Error![]const u8 {
+    return block_targets(arena, context, dir, wanted, request_folders, stop, intro, null);
+}
+
+fn block_targets(
+    arena: Allocator,
+    context: *const files.Context,
+    dir: []const u8,
+    wanted: []const []const u8,
+    request_folders: []const []const u8,
+    stop: Stop,
+    intro: Intro,
+    targets: ?*[]const Found,
+) Allocator.Error![]const u8 {
     if (wanted.len == 0) return "";
     var gap: []const u8 = "";
     const found = try lookup(arena, context, dir, wanted, request_folders, stop, &gap);
@@ -693,6 +717,7 @@ pub fn block(
     for (found) |x| {
         if (x.total == 1) try resolved.append(arena, x);
     }
+    if (targets) |out| out.* = resolved.items;
     if (resolved.items.len == 0) {
         if (gap.len == 0) return "";
         return arena.print("Files with these names were not parsed: {s}\n", .{gap});
