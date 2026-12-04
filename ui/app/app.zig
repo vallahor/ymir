@@ -548,6 +548,9 @@ pub const App = struct {
     /// The panel choices of a session's own view, or of a worker view by its id.
     const SessionPanelKeep = struct {
         session: session_views.Id,
+        right_item: ?dock_file.Item = null,
+        choices: timeline_view.Choices = .{},
+        terminal: ?@import("TerminalTabs.zig").Id = null,
         surface: diff_view.Surface = .diff,
         diff: diff_view.PanelKeep = .{},
         git: git_panel.Keep = .{},
@@ -581,6 +584,7 @@ pub const App = struct {
     pub fn deinit(app: *App) void {
         for (app.views.items) |*view| view.deinit(app.gpa);
         app.views.deinit(app.gpa);
+        for (app.session_panel_keeps.items) |*entry| entry.choices.deinit(app.gpa);
         app.session_panel_keeps.deinit(app.gpa);
         app.gpa.free(app.new_draft_key);
         app.diff.clear();
@@ -1972,13 +1976,13 @@ pub const App = struct {
             if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
                 try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
             }
-            if (app.current()) |old| {
+            if (app.current() != null) {
                 if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
                 app.views.items[0].panel_seen = true;
                 app.views.items[0].panel_hidden = app.panels.hidden.get(.right);
                 app.views.items[0].viewed_ms = app.next_view_ms(app.toasts.live_ms orelse 0);
                 app.views.items[0].mode_highlight = app.status.mode_highlight_state;
-                app.save_session_panel_keep(old);
+                app.save_session_panel_keep();
             } else if (app.new_draft_key.len != 0 and kind == .existing) {
                 try app.composer.leave(app.gpa, app.new_draft_key);
             }
@@ -2008,6 +2012,7 @@ pub const App = struct {
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
         app.reset_panels();
+        if (!same) app.restore_choices(id);
         if (app.views.items.len > 0) {
             app.status.mode_highlight_state = app.views.items[0].mode_highlight;
         }
@@ -2022,24 +2027,37 @@ pub const App = struct {
 
     /// The keep of view `id`, made when it has none. The oldest goes at the limit. Null: the
     /// id does not fit, or no memory for a new keep (the view's choices are then not kept).
-    fn panel_keep_entry(app: *App, id: []const u8) ?*SessionPanelKeep {
+    pub fn panel_keep_entry(app: *App, id: []const u8) ?*SessionPanelKeep {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return null;
         if (app.find_session_panel_keep(id)) |idx| return &app.session_panel_keeps.items[idx];
         if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
             app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1) catch return null;
         } else {
-            _ = app.session_panel_keeps.orderedRemove(0);
+            var oldest = app.session_panel_keeps.orderedRemove(0);
+            oldest.choices.deinit(app.gpa);
         }
         app.session_panel_keeps.appendAssumeCapacity(.{ .session = .of(id) });
         return &app.session_panel_keeps.items[app.session_panel_keeps.items.len - 1];
     }
 
-    fn save_session_panel_keep(app: *App, id: []const u8) void {
-        const entry = app.panel_keep_entry(id) orelse return;
+    fn save_session_panel_keep(app: *App) void {
+        const shown = app.diff_view_id() orelse return;
+        const entry = app.panel_keep_entry(shown.text()) orelse return;
+        entry.right_item = app.right_item();
+        entry.choices.exchange(app.timeline_of(shown.text()));
         entry.surface = app.diff.surface;
-        app.diff.save_keep(&entry.diff, 0, 0);
+        entry.terminal = app.terminals.selected;
+        app.keep_diff(&entry.diff);
         app.git.save_keep(&entry.git);
         app.save_file_keep(&entry.file);
+    }
+
+    fn keep_diff(app: *const App, keep: *diff_view.PanelKeep) void {
+        if (app.diff_put) |pending| keep.* = pending.keep else app.diff.save_keep(keep, 0, 0);
+        const find = &app.diff.find;
+        keep.query_len = find.len;
+        keep.finding = find.shown;
+        @memcpy(keep.query[0..find.len], find.query[0..find.len]);
     }
 
     fn save_file_keep(app: *const App, keep: *FileKeep) void {
@@ -2058,7 +2076,7 @@ pub const App = struct {
     }
 
     /// The view the diff panel belongs to: the active worker tab's, else the session's.
-    fn diff_view_id(app: *const App) ?session_views.Id {
+    pub fn diff_view_id(app: *const App) ?session_views.Id {
         if (app.active_worker_tab()) |tab| return .of(app.worker_tab_id(tab));
         const id = app.current() orelse return null;
         return .of(id);
@@ -2074,7 +2092,11 @@ pub const App = struct {
         if (left) |old| {
             if (std.mem.eql(u8, old.text(), shown.text())) return;
             if (app.panel_keep_entry(old.text())) |entry| {
-                app.diff.save_keep(&entry.diff, 0, 0);
+                entry.right_item = app.right_item();
+                entry.choices.exchange(app.timeline_of(old.text()));
+                entry.surface = app.diff.surface;
+                entry.terminal = app.terminals.selected;
+                app.keep_diff(&entry.diff);
                 app.save_file_keep(&entry.file);
             }
         }
@@ -2083,6 +2105,8 @@ pub const App = struct {
         app.take_diff(&.{});
         app.diff.truncated = false;
         app.diff.stale = false;
+        app.restore_choices(shown.text());
+        app.restore_surface(shown.text());
         const no_file: FileKeep = .{};
         app.load_file_keep(if (app.find_session_panel_keep(shown.text())) |i|
             &app.session_panel_keeps.items[i].file
@@ -2122,11 +2146,57 @@ pub const App = struct {
         app.diff_put = null;
     }
 
+    fn timeline_of(app: *App, id: []const u8) *timeline_view.View {
+        if (app.current()) |root| if (std.mem.eql(u8, root, id)) return &app.view;
+        return &app.worker_view;
+    }
+
+    fn restore_choices(app: *App, id: []const u8) void {
+        const view = app.timeline_of(id);
+        view.reset();
+        if (app.find_session_panel_keep(id)) |i| {
+            app.session_panel_keeps.items[i].choices.exchange(view);
+        }
+        view.restore_top = view.away;
+    }
+
+    pub fn right_item(app: *const App) ?dock_file.Item {
+        const right = app.dock.sides().right;
+        if (right == .none) return null;
+        return app.dock.nodes[@backingInt(right)].leaf.shown();
+    }
+
+    fn restore_surface(app: *App, id: []const u8) void {
+        app.diff.surface = .diff;
+        app.diff.find = .{};
+        app.terminals.selected = null;
+        const i = app.find_session_panel_keep(id) orelse return;
+        const keep = &app.session_panel_keeps.items[i];
+        if (keep.right_item) |item| {
+            const right = app.dock.sides().right;
+            if (right != .none) {
+                if (app.dock.find_opt(item)) |place| {
+                    if (place.leaf == right) app.dock.show(item);
+                } else if (item.optional()) app.dock_open(item, right);
+            }
+        }
+        app.diff.surface = keep.surface;
+        app.diff.find.len = keep.diff.query_len;
+        app.diff.find.shown = keep.diff.finding;
+        const query = keep.diff.query[0..keep.diff.query_len];
+        @memcpy(app.diff.find.query[0..query.len], query);
+        const terminal = keep.terminal orelse return;
+        for (app.terminals.slots) |slot| if (slot) |tab| {
+            if (tab.id == terminal) app.terminals.selected = terminal;
+        };
+    }
+
     fn load_session_panel_keep(app: *App, id: []const u8) void {
+        app.restore_surface(id);
         if (app.find_session_panel_keep(id)) |idx| {
             const entry = &app.session_panel_keeps.items[idx];
-            app.diff.surface = entry.surface;
             app.diff.load_keep(&entry.diff);
+            if (entry.diff.seen) app.diff_put = .{ .view = entry.session, .keep = entry.diff };
             app.git.load_keep(&entry.git);
             app.load_file_keep(&entry.file);
         } else {
@@ -2140,7 +2210,8 @@ pub const App = struct {
 
     fn remove_session_panel_keep(app: *App, id: []const u8) void {
         if (app.find_session_panel_keep(id)) |idx| {
-            _ = app.session_panel_keeps.orderedRemove(idx);
+            var removed = app.session_panel_keeps.orderedRemove(idx);
+            removed.choices.deinit(app.gpa);
         }
     }
 
@@ -2155,14 +2226,14 @@ pub const App = struct {
     /// its draft, its queue and its worker order as a switch keeps them, and goes on at the
     /// host. No session is open after it.
     pub fn leave_session(app: *App) queue_file.Error!void {
-        const old = app.current() orelse return;
+        if (app.current() == null) return;
         try app.put_away();
         if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
         if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
             try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
         }
         errdefer comptime unreachable;
-        app.save_session_panel_keep(old);
+        app.save_session_panel_keep();
         app.order_pending = false;
         app.shell_item_len = 0;
         app.current_len = 0;
@@ -2221,7 +2292,7 @@ pub const App = struct {
     /// The panels of a session start again at every session change.
     fn reset_panels(app: *App) void {
         if (app.view.find.shown) app.focus = app.view.find.saved_pane;
-        app.view.reset();
+        app.view.reset_content();
         app.status.usage.select(.quota);
         app.status.clear();
         app.settings_window.reset();
