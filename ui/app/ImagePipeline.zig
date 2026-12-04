@@ -13,6 +13,8 @@ const Allocator = std.mem.Allocator;
 const Timeline = ymir_client.timeline.Timeline;
 const RowView = ymir_client.timeline.RowView;
 const assert = std.debug.assert;
+const elements = ymui.elements;
+const div = elements.div;
 
 /// Textures kept in cache before unused entries are evicted at the next frame start.
 pub const CACHE_MAX: u32 = 24;
@@ -954,14 +956,9 @@ pub fn draw_row(
             if (j > i and row_w + w > max_w) break;
             row_w += w;
         }
-        if (emit) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = @intCast(i) },
-                .width = .{ .fixed = text_width },
-                .align_x = .end,
-                .gap = .sm,
-            });
-        }
+        var row: ?elements.Tree = null;
+        if (emit) row = try elements.open(ctx).begin_and_close(ctx, div().key(i)
+            .w(.{ .fixed = text_width }).justify_end().gap(.sm));
         var row_h: f32 = 0;
         for (i..j) |k| {
             const h = try pipeline.draw_thumb(
@@ -976,7 +973,7 @@ pub fn draw_row(
             );
             row_h = @max(row_h, h);
         }
-        if (emit) ymui.row_end(ctx);
+        if (row) |open| open.end(ctx);
         total_h += row_h - gap;
         i = j;
     }
@@ -1008,27 +1005,16 @@ pub fn draw_thumb(
 
     const entry = try pipeline.get(gpa, src, ctx.now_ms);
     const key_hash = std.hash.Wyhash.hash(scope, src);
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = key_hash },
-        .tag = "img_thumb",
-        .width = .{ .fixed = @max(sz.width, 220 * scale) },
-        .align_x = if (right_aligned) .end else .start,
-        .padding_y = .xs,
-    });
-    defer ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const column_look = div().key(key_hash).flex_col().tag("img_thumb")
+        .w(.{ .fixed = @max(sz.width, 220 * scale) }).py(.xs);
+    var column = try tree.begin(ctx, if (right_aligned) column_look.items_end() else column_look);
+    defer column.end(ctx);
 
-    const frame_id = try ymui.box_begin(ctx, @src(), .{
-        .key = .{ .number = key_hash ^ 1 },
-        .tag = "img_thumb_box",
-        .width = .{ .fixed = sz.width },
-        .height = .{ .fixed = sz.height },
-        .fill = .code,
-        .radius = .card,
-        .border = .thin,
-        .border_color = .border,
-        .align_x = .center,
-        .align_y = .center,
-    });
+    const frame = try column.begin(ctx, div().key(key_hash ^ 1).tag("img_thumb_box")
+        .w(.{ .fixed = sz.width }).h(.{ .fixed = sz.height }).bg(.code).rounded(.card).border_1()
+        .border_color(.border).justify_center().items_center());
     if (entry.loading or !sz.known) {
         _ = try ymui.label(ctx, @src(), "Loading image", .{
             .role = .small,
@@ -1054,33 +1040,22 @@ pub fn draw_thumb(
             .wrap = .none,
         });
     }
-    ymui.box_end(ctx);
+    frame.end(ctx);
 
     if (!entry.loading and sz.known) {
         const hide_id = try ctx.make_id(@src(), .{ .number = key_hash ^ 2 });
         const hit = try ymui.element.interact(ctx, @src(), hide_id, .{ .tab = null });
-        try ymui.element.box_open(ctx, hide_id, .{
-            .tag = "img_hide",
-            .semantic = .button,
-            .accessible_label = "Hide from chat",
-            .radius = .inner,
-            .fill = if (hit.hovered) .hover else .none,
-        });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.close.glyph(), .{
-            .icon = .close,
-            .icon_size = .small,
-            .color = if (hit.hovered) .strong else .muted,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        try column.lower(ctx, div().with_id(hide_id).tag("img_hide").semantic(.button)
+            .accessible_label("Hide from chat").rounded(.inner)
+            .bg(if (hit.hovered) .hover else .none)
+            .child(elements.text(ymui.command.Icon.close.glyph()).icon(.close).icon_size(.small)
+            .text_color(if (hit.hovered) .strong else .muted).whitespace_nowrap()));
         try ymui.Tooltip.new(hide_id).text("Hide from chat").side(.above).show(ctx);
         if (hit.fired()) {
             _ = try pipeline.toggle(gpa, false, scope, src);
             ctx.refresh(@src());
         }
     }
-    _ = frame_id;
-
     try pipeline.draw_caption(
         ctx,
         src,
@@ -1109,18 +1084,13 @@ pub fn draw_caption(
         .tab = null,
         .disabled = !elsewhere,
     });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "img_caption",
-        .semantic = if (elsewhere) .button else .none,
-        .width = .{ .fixed = width },
-        .align_x = if (right_aligned) .end else .start,
-    });
-    _ = try ymui.label(ctx, @src(), named.name, .{
-        .role = .small,
-        .color = if (elsewhere and hit.hovered) .text else .faint_text,
-        .wrap = .none,
-    });
-    ymui.box_end(ctx);
+    const look = div().with_id(id).tag("img_caption").semantic(if (elsewhere) .button else .none)
+        .w(.{ .fixed = width })
+        .child(elements.text(named.name).text_role(.small)
+        .text_color(if (elsewhere and hit.hovered) .text else .faint_text).whitespace_nowrap());
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, if (right_aligned) look.justify_end() else look);
     const tip = if (elsewhere)
         "Go to the message where it first appears"
     else
