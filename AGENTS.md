@@ -50,7 +50,9 @@
 - A lane delivers one topic in 25 to 60 turns, from the merged main. Before `done{}`: `zig build check`, the
   `-Dfilter` tests of the areas it touched, `zig fmt` on its changed files, and the "Before handoff" list of
   the `zig-lang` skill on `git diff <base>...HEAD`. Report each item of the list. A lane does not run the whole
-  suite or other gate steps: the integrator runs the gate once per batch, before the merge into main.
+  suite or other gate steps. The integrator merges a lane into main after the fast checks in the warm
+  integration clone (`zig build check -Dgui`, `zig fmt --check`, the `-Dfilter` tests of the merged areas);
+  the gate does not hold the merge (user decision 2026-12-03, `main-merges-on-fast-checks-gate-runs-after.md`).
 - Model-visible text: take each refusal text and the order of the argument checks from the reference lines. Compare
   the refusal and error paths with both binaries, not only the normal case.
 - Tests of ported behavior: write the reference test itself as a Zig test, with the same fixture and the same expected
@@ -86,7 +88,10 @@
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. A speed claim needs a ReleaseFast measurement.
 - `zig build gate -- REV BASE` runs the gate steps below in a clone and writes `.ymir/local/runs/gate-SHA/`;
   `zig build preview` makes a ReleaseFast GUI build of HEAD ([docs/gate.md](docs/gate.md)).
-- Gate once before merging into main: `zig fmt --check --exclude zig-pkg .` (third-party packages).
+- The gate runs after the merge, on the main tip, in the background. A tip that passes gets the tag
+  `green/<sha>`; preview builds and restarts use the last green tip only. A gate failure gets a fix lane at
+  once, and the other lanes go on.
+- Gate step: `zig fmt --check --exclude zig-pkg .` (third-party packages).
 - Gate tests: `zig build test -Dgui --summary all`; check GUI test counts and zero leaks.
 - Also run `zig build conformance`, `zig build doc_check`, and the parity step below.
 - Hash both `a0301b53d` binaries; match the [pins](.ymir/local/runs/parity-run-recipe.md).
