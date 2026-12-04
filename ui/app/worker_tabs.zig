@@ -576,7 +576,8 @@ pub const Background = struct {
                 .ended_ms = entry.ended_ms,
                 .depth = @intCast(@min(@max(entry.depth, 0), 255)),
             };
-            if (std.mem.eql(u8, entry.role, "reviewer") or std.mem.eql(u8, entry.role, "review")) {
+            // A host that names the role "reviewer" sends a worker with the review specialty.
+            if (worker_activity.WorkerSpecialty.parse(entry.role) == .review) {
                 bg_meta.role = .worker;
                 bg_meta.specialty = .review;
             }
