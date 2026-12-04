@@ -2115,6 +2115,131 @@ test "script card: the wheel over a tall output scrolls its lines and not the ti
     try testing.expectEqual(box, try tag_box(&f, "tool_output"));
 }
 
+test "script card: wheel over tall output with nested calls scrolls to top and back" {
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(gpa);
+    for (1..23) |n| try lines.print(gpa, "{s}line {d}", .{ if (n == 1) "" else "\n", n });
+    var f = try script_card_frame(2, lines.items);
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const initial = try f.record();
+    _ = try text_at(initial, "\"line 7\"");
+    _ = try text_at(initial, "\"line 22\"");
+    try testing.expect(std.mem.find(u8, initial, "\"line 6\"") == null);
+    try testing.expect(std.mem.find(u8, initial, "\"line 1\"") == null);
+    const box = try tag_box(&f, "tool_output");
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.record();
+    const bottom_y = (try tag_box(&f, "output_vbar")).y;
+    try f.renderer.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = -6 } } });
+    const immediate = try f.record();
+    const top_y = (try tag_box(&f, "output_vbar")).y;
+    try testing.expect(top_y < bottom_y);
+    _ = try text_at(immediate, "\"line 1\"");
+    _ = try text_at(immediate, "\"line 16\"");
+    try testing.expect(std.mem.find(u8, immediate, "\"line 17\"") == null);
+    try testing.expect(std.mem.find(u8, immediate, "\"line 22\"") == null);
+    try f.renderer.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 6 } } });
+    const down = try f.record();
+    try testing.expectEqual(bottom_y, (try tag_box(&f, "output_vbar")).y);
+    _ = try text_at(down, "\"line 7\"");
+    _ = try text_at(down, "\"line 22\"");
+    try testing.expect(std.mem.find(u8, down, "\"line 6\"") == null);
+    try testing.expect(std.mem.find(u8, down, "\"line 1\"") == null);
+}
+
+test "script card: dragging the vertical bar thumb moves a tall output with nested calls" {
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(gpa);
+    for (1..23) |n| try lines.print(gpa, "{s}line {d}", .{ if (n == 1) "" else "\n", n });
+    var f = try script_card_frame(2, lines.items);
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.record();
+    const box = try tag_box(&f, "tool_output");
+    const thumb = (try tag_box(&f, "output_vbar")).center();
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = thumb } });
+    _ = try f.record();
+    try testing.expect(f.ctx.capture != .none);
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = thumb.x, .y = box.y },
+        .button = .left,
+    } });
+    const up = try f.record();
+    _ = try text_at(up, "\"line 1\"");
+    _ = try text_at(up, "\"line 16\"");
+    try testing.expect(std.mem.find(u8, up, "\"line 17\"") == null);
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = thumb.x, .y = box.y },
+    } });
+    _ = try f.record();
+    try testing.expect(f.ctx.capture == .none);
+    const top_thumb = (try tag_box(&f, "output_vbar")).center();
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = top_thumb,
+    } });
+    _ = try f.record();
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = top_thumb.x, .y = box.y + box.height },
+        .button = .left,
+    } });
+    const down = try f.record();
+    _ = try text_at(down, "\"line 7\"");
+    _ = try text_at(down, "\"line 22\"");
+    try testing.expect(std.mem.find(u8, down, "\"line 6\"") == null);
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = top_thumb.x, .y = box.y + box.height },
+    } });
+    _ = try f.record();
+    try testing.expect(f.ctx.capture == .none);
+}
+
+test "script card: vertical bar hides at 16 lines with trailing newline and after unwrapping" {
+    var sixteen: std.ArrayList(u8) = .empty;
+    defer sixteen.deinit(gpa);
+    for (1..17) |n| try sixteen.print(gpa, "line {d}\n", .{n});
+    var exact = try script_card_frame(1, sixteen.items);
+    defer exact.deinit();
+    try open_group(&exact);
+    exact.view.set_open(0, true);
+    _ = try exact.record();
+    try exact.renderer.move_to(exact.ctx, "tool_output");
+    _ = try exact.record();
+    try testing.expect(exact.ctx.find_tag("output_vbar") == null);
+
+    var wrapped: std.ArrayList(u8) = .empty;
+    defer wrapped.deinit(gpa);
+    const pad: [120]u8 = @splat('x');
+    for (1..13) |n| {
+        try wrapped.print(gpa, "{s}line {d} {s}", .{ if (n == 1) "" else "\n", n, pad });
+    }
+    var f = try script_card_frame(1, wrapped.items);
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    try click(&f, try label_center(&try f.frame(), "Wrap"));
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.record();
+    try testing.expect(f.ctx.find_tag("output_vbar") != null);
+    try click(&f, try label_center(&try f.frame(), "Wrap"));
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "tool_output");
+    _ = try f.record();
+    try testing.expect(f.ctx.find_tag("output_vbar") == null);
+}
+
 fn tag_box(f: *MarkdownFrame, tag: []const u8) !ymui.metrics.Rect {
     const id = f.ctx.find_tag(tag) orelse return error.TagNotFound;
     return f.ctx.box_of(id) orelse error.TagNotFound;
