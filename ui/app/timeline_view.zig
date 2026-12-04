@@ -4110,13 +4110,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 const target = ctx.target_of(row_id) orelse break :hot false;
                 break :hot ctx.hovered(target);
             } else false;
-            if (!cells) register_line_selection(
-                view,
-                row_id,
-                line,
-                row,
-                timeline.row_revision(line.row),
-            );
             try draw_line(
                 view,
                 gpa,
@@ -4125,6 +4118,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 row,
                 options,
                 row_hot,
+                row_id,
                 if (view.shifted(line)) shift_width else 0,
                 thought_time(timeline, line.row),
             );
@@ -4295,72 +4289,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             },
             else => {},
         };
-    }
-}
-
-fn register_line_selection(
-    view: *View,
-    box: ymui.Id,
-    line: Line,
-    row: RowView,
-    revision: u32,
-) void {
-    switch (line.kind) {
-        .text, .quote, .output => {
-            const start = line.start + line.piece_start;
-            const end = line.start + (if (line.piece_end > 0) line.piece_end else line.len);
-            if (end <= row.body.len and start < end) {
-                view.selection.add_run(.{
-                    .box = box,
-                    .start = .{ .row = .of(row.index), .revision = revision, .byte = start },
-                    .end = end,
-                    .role = if (line.kind == .output) .mono else .ui,
-                });
-            }
-        },
-        .heading => {
-            const part = view_part_of(view, line, row);
-            if (markdown.heading_of(part)) |h| {
-                if (h.content.len == 0) return;
-                const offset: u32 = @intCast(h.content.ptr - part.ptr);
-                const start = line.start + offset + line.piece_start;
-                const piece_len: u32 = if (line.piece_end > 0)
-                    line.piece_end
-                else
-                    @intCast(h.content.len);
-                const end = line.start + offset + piece_len;
-                if (end <= row.body.len and start < end) {
-                    view.selection.add_run(.{
-                        .box = box,
-                        .start = .{ .row = .of(row.index), .revision = revision, .byte = start },
-                        .end = end,
-                        .role = heading_role(h.level),
-                    });
-                }
-            }
-        },
-        .list => {
-            const part = view_part_of(view, line, row);
-            if (markdown.list_item_of(part)) |item| {
-                if (item.content.len == 0) return;
-                const offset: u32 = @intCast(item.content.ptr - part.ptr);
-                const start = line.start + offset + line.piece_start;
-                const piece_len: u32 = if (line.piece_end > 0)
-                    line.piece_end
-                else
-                    @intCast(item.content.len);
-                const end = line.start + offset + piece_len;
-                if (end <= row.body.len and start < end) {
-                    view.selection.add_run(.{
-                        .box = box,
-                        .start = .{ .row = .of(row.index), .revision = revision, .byte = start },
-                        .end = end,
-                        .role = .ui,
-                    });
-                }
-            }
-        },
-        else => {},
     }
 }
 
@@ -4987,7 +4915,16 @@ fn draw_output_box(
         if (line.kind == .no_output) _ = lane_box.child(elements.text("(no output)")
             .text_role(.mono).text_color(.faint_text).whitespace_nowrap());
         const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
-        register_line_selection(view, lane, line, row, revision);
+        if (line.kind == .output) {
+            const start = line.start + line.piece_start;
+            const stop = line.start + (if (line.piece_end > 0) line.piece_end else line.len);
+            if (stop <= row.body.len and start < stop) view.selection.add_run(.{
+                .box = lane,
+                .start = .{ .row = .of(row.index), .revision = revision, .byte = start },
+                .end = stop,
+                .role = .mono,
+            });
+        }
         if (line.kind != .no_output) {
             try draw_output_content(
                 view,
@@ -6326,6 +6263,7 @@ fn draw_line(
     row: RowView,
     draw_options: DrawOptions,
     row_hot: bool,
+    row_id: ymui.Id,
     offset: f32,
     /// A reasoning row: live, or how long it took.
     thought: ThoughtTime,
@@ -6341,6 +6279,10 @@ fn draw_line(
         .view = view,
         .row = &row,
         .paths = PathCheck.of(gpa, draw_options),
+        .selection_line = if (ctx.metrics.unit == .pixel and !line.input and !line.patch)
+            row_id
+        else
+            .none,
     };
     // reference: src/gui/app_thinking.odin:47-50 (an open thought: text and strong in the dim
     // colour, at the tools' text indent)
@@ -6470,7 +6412,7 @@ fn draw_line(
                 .color = if (thought_body) .muted else .strong,
                 .wrap = .none,
             };
-            try marks.label(ctx, @src(), piece_of(heading.content, line), options);
+            try site.label(marks, ctx, @src(), piece_of(heading.content, line), options);
         },
         .list => {
             const item = markdown.list_item_of(part).?;
@@ -7683,6 +7625,41 @@ const LinkSite = struct {
     column: ymui.Id = .none,
     /// Null: every path span is a file chip.
     paths: ?PathCheck = null,
+    selection_line: ymui.Id = .none,
+
+    /// Keep the box that was drawn; the slice already excludes marks and wrap omissions.
+    fn select_run(
+        site: LinkSite,
+        id: ymui.Id,
+        shown: []const u8,
+        role: ymui.metrics.TextRole,
+    ) void {
+        if (site.selection_line == .none or shown.len == 0) return;
+        const start: u32 = @intCast(shown.ptr - site.row.body.ptr);
+        const index = site.row.index;
+        site.view.selection.add_run(.{
+            .box = id,
+            .line_box = site.selection_line,
+            .start = .{
+                .row = .of(index),
+                .revision = site.view.rows.items[index].revision,
+                .byte = start,
+            },
+            .end = start + @as(u32, @intCast(shown.len)),
+            .role = role,
+        });
+    }
+
+    fn label(
+        site: LinkSite,
+        marks: Marks,
+        ctx: *Context,
+        src: std.lang.SourceLocation,
+        shown: []const u8,
+        options: ymui.element.LabelOptions,
+    ) Error!void {
+        site.select_run(try marks.label_id(ctx, src, shown, options), shown, options.role);
+    }
 
     /// True when `text`, a path span, names a file that exists; an unknown path is asked
     /// for the next frame. reference: src/gui/app_markdown.odin:809 (md_exists)
@@ -7706,6 +7683,7 @@ const LinkSite = struct {
         var tree = elements.open(ctx);
         defer tree.close();
         const id = try tree.lower_id(ctx, div().key(key).child(elements.label(shown, options)));
+        site.select_run(id, shown, options.role);
         var target = ctx.target_of(id) orelse return;
         target.clip = ctx.box_of(site.view.last_list) orelse return;
         if (site.column != .none) {
@@ -7780,7 +7758,7 @@ fn draw_inline_color(
         }
         const shown = bytes[shown_start..shown_end];
         if (last) {
-            try marks.label(ctx, @src(), shown, options);
+            try site.label(marks, ctx, @src(), shown, options);
             return;
         }
         switch (span.kind) {
@@ -7788,8 +7766,9 @@ fn draw_inline_color(
                 // A label of only spaces has no height: the spaces are a blank box.
                 var tree = elements.open(ctx);
                 defer tree.close();
-                try tree.lower(ctx, div().key(count).w(.{ .fixed = ctx.text_advance(.ui, shown) })
-                    .h(.{ .fixed = ctx.metrics.line }));
+                const blank = div().key(count).w(.{ .fixed = ctx.text_advance(.ui, shown) })
+                    .h(.{ .fixed = ctx.metrics.line });
+                site.select_run(try tree.lower_id(ctx, blank), shown, .ui);
                 continue;
             },
             .code, .path => {
@@ -7809,7 +7788,8 @@ fn draw_inline_color(
                     try file_chip_action(site.view, ctx, diff, chip.id, shown);
                 } else if (file) try put_file_icon(ctx, shown);
                 options.role = if (file) .ui else .mono;
-                try marks.label(
+                try site.label(
+                    marks,
                     ctx,
                     @src(),
                     if (file) std.fs.path.basenamePosix(shown) else shown,
@@ -7842,12 +7822,13 @@ fn draw_inline_color(
             std.mem.trimEnd(u8, shown, " ")
         else
             shown;
-        try marks.label(ctx, @src(), body, options);
+        try site.label(marks, ctx, @src(), body, options);
         if (body.len < shown.len) {
             var tree = elements.open(ctx);
             defer tree.close();
             const rest = ctx.text_advance(.ui, shown[body.len..]);
-            try tree.lower(ctx, div().key(count).w(.{ .fixed = rest }));
+            const id = try tree.lower_id(ctx, div().key(count).w(.{ .fixed = rest }));
+            site.select_run(id, shown[body.len..], .ui);
         }
     }
 }

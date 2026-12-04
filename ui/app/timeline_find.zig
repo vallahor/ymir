@@ -69,6 +69,17 @@ pub const Marks = struct {
         bytes: []const u8,
         options: ymui.element.LabelOptions,
     ) Error!void {
+        _ = try marks.label_id(ctx, src, bytes, options);
+    }
+
+    /// The label's box, or the enclosing row when marks divide it into pieces.
+    pub fn label_id(
+        marks: Marks,
+        ctx: *Context,
+        src: std.lang.SourceLocation,
+        bytes: []const u8,
+        options: ymui.element.LabelOptions,
+    ) Error!ymui.Id {
         var pulse_buf: [1]search.Hit = undefined;
         var hits = marks.hits;
         var current = marks.current;
@@ -85,8 +96,7 @@ pub const Marks = struct {
             @intFromPtr(bytes.ptr) >= body_start and
             @intFromPtr(bytes.ptr) + bytes.len <= body_start + marks.body.len;
         if (!inside or (hits.len == 0 and marks.selected == null)) {
-            _ = try ymui.label(ctx, src, bytes, options);
-            return;
+            return ymui.label(ctx, src, bytes, options);
         }
         const base = bytes.ptr - marks.body.ptr;
         // The selected bytes of this run, local to `bytes` (empty when none).
@@ -101,11 +111,10 @@ pub const Marks = struct {
         const first = std.sort.partitionPoint(search.Hit, hits, base, before_text);
         const hit_here = first < hits.len and hits[first].start < base + bytes.len;
         if (!hit_here and select_lo >= select_hi) {
-            _ = try ymui.label(ctx, src, bytes, options);
-            return;
+            return ymui.label(ctx, src, bytes, options);
         }
-        const row = try elements.open(ctx).begin_and_close(ctx, div()
-            .with_id(try ctx.make_id(src, options.key)));
+        const id = try ctx.make_id(src, options.key);
+        const row = try elements.open(ctx).begin_and_close(ctx, div().with_id(id));
         defer row.end(ctx);
         var at: usize = 0;
         for (hits[first..], first..) |hit, i| {
@@ -126,6 +135,7 @@ pub const Marks = struct {
         if (at < bytes.len) {
             try selected_label(ctx, bytes, at, bytes.len, select_lo, select_hi, options);
         }
+        return id;
     }
 
     /// Draws `bytes[from..to]` as at most three runs: before, inside and after the selection
