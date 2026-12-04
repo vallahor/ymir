@@ -156,7 +156,6 @@ fn notice_indent(pixel_scale: f32) f32 {
 }
 /// Logical px of the sideways bar's track and of its thumb (src/gui/app_hscroll.odin:9-10).
 const HBAR_H: f32 = 12;
-const HBAR_THUMB: f32 = 6;
 /// Logical px that one notch of the sideways wheel moves a block (src/gui/app_input.odin:10).
 const WHEEL_PX: f32 = 40;
 
@@ -4868,7 +4867,8 @@ fn draw_fence(
     }
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_target) |target| {
-        if (!wrapped) try draw_sideways_bar(ctx, bar_id, "code_hbar", target.box, hovered, scroll);
+        if (!wrapped) try kit.OverlayBar.draw(ctx, bar_id, "code_hbar",
+                target.box, hovered, overlay(scroll));
     }
     card_tree.end(ctx);
     return i - 1;
@@ -4996,7 +4996,8 @@ fn draw_output_box(
         }
         if (sideways_scroll) |scroll| {
             const shown = card_box != null;
-            try draw_sideways_bar(ctx, bar_id, "output_hbar", target.box, shown, scroll.*);
+            try kit.OverlayBar.draw(ctx, bar_id, "output_hbar",
+                target.box, shown, overlay(scroll.*));
         }
     }
     card_tree.end(ctx);
@@ -5057,113 +5058,17 @@ fn output_vertical_bar(
     }, .focus);
 }
 
-/// The track and the thumb of the sideways bar at the bottom of a block `box`, in the box.
-/// reference: src/gui/app_hscroll.odin:20-24
-const SidewaysTrack = struct {
-    x: f32,
-    width: f32,
-    thumb: f32,
-
-    fn of(ctx: *const Context, box: ymui.metrics.Rect, scroll: markdown.CodeScroll) SidewaysTrack {
-        const scale = rich_scale(ctx);
-        const width = box.width - 16 * scale;
-        return .{
-            .x = 4 * scale,
-            .width = width,
-            .thumb = @max(width * scroll.view_width / scroll.content_width, 32 * scale),
-        };
-    }
-
-    /// The x of the thumb's left edge for `scroll`'s offset.
-    fn thumb_x(track: SidewaysTrack, scroll: markdown.CodeScroll) f32 {
-        const ratio = std.math.clamp(scroll.offset / scroll.max_offset(), 0, 1);
-        return track.x + (track.width - track.thumb) * ratio;
-    }
-};
-
-/// A press on the thumb `id` of a block's sideways bar takes it; a drag then moves `scroll`
-/// in 0 ..= its room until the release. `box`: the block's card in the last layout.
-/// reference: src/gui/app_hscroll.odin:25-37 (`hscroll_bar`)
-fn drag_sideways_bar(
-    view: *View,
-    ctx: *Context,
-    id: ymui.Id,
-    box: ymui.metrics.Rect,
-    scroll: *markdown.CodeScroll,
-) void {
-    // A press on the bar starts no selection.
-    view.selection.add_skip(id);
-    if (!scroll.needs_scrollbar()) return;
-    const target = ctx.target_of(id) orelse return;
-    const track = SidewaysTrack.of(ctx, box, scroll.*);
-    const events = ctx.frame_events();
-    assert(events.len <= ctx.options.events_max);
-    for (events) |*event| {
-        if (ctx.match(event, target, @src()) != .yes) continue;
-        const x = switch (event.data) {
-            .mouse => |mouse| mouse: {
-                if (mouse.button != .left) continue;
-                switch (mouse.action) {
-                    .press => {
-                        ctx.capture_set(id);
-                        view.hbar_grab = mouse.position.x - target.box.x;
-                    },
-                    .release => {
-                        if (ctx.capture != id) continue;
-                        ctx.capture_release(id);
-                    },
-                }
-                break :mouse mouse.position.x;
-            },
-            .motion => |motion| if (ctx.capture == id) motion.position.x else continue,
-            else => continue,
-        };
-        ctx.handle(event, @src());
-        const thumb_x = x - view.hbar_grab - box.x;
-        const travel = @max(track.width - track.thumb, 1);
-        scroll.clamp_offset((thumb_x - track.x) / travel * scroll.max_offset());
-        ctx.refresh(@src());
-    }
+fn overlay(scroll: markdown.CodeScroll) kit.OverlayBar {
+    return .{ .offset = scroll.offset, .view_width = scroll.view_width,
+        .content_width = scroll.content_width };
 }
 
-/// The sideways bar of a block `box` wider than its view, shown while the block is hovered
-/// (`shown`) or its thumb held: the thumb `id` takes the presses on the bar's height, and
-/// is lit while held or hovered.
-/// reference: src/gui/app_hscroll.odin:16-43 (`hscroll_bar`), app_markdown.odin:1048-1054,
-/// app_tools.odin:824-828
-fn draw_sideways_bar(
-    ctx: *Context,
-    id: ymui.Id,
-    tag: []const u8,
-    box: ymui.metrics.Rect,
-    shown: bool,
-    scroll: markdown.CodeScroll,
-) Error!void {
-    if (!scroll.needs_scrollbar()) return;
-    const held = ctx.capture == id;
-    if (!held and !shown) return;
-    const scale = rich_scale(ctx);
-    const track = SidewaysTrack.of(ctx, box, scroll);
-    const x = track.thumb_x(scroll);
-    const lit = held or if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
-    var grab = ymui.element.box_declaration(ctx, .{
-        .width = .{ .fixed = track.thumb },
-        .height = .{ .fixed = HBAR_H * scale },
-    });
-    grab.floating = .{
-        .attach_to = .parent,
-        .clip_to = .attached_parent,
-        .offset = .{ .x = x, .y = box.height - HBAR_H * scale },
-    };
-    try ctx.open(id, grab, .{ .tag = try ctx.add_tag(id, tag) });
-    ctx.close();
-    const thumb_id = try ctx.make_id(@src(), .none);
-    try output_bar_thumb(ctx, thumb_id, "hbar_thumb", .{
-        .x = x,
-        .y = box.height - HBAR_H * scale + (HBAR_H - HBAR_THUMB) / 2 * scale,
-        .width = track.thumb,
-        .height = HBAR_THUMB * scale,
-    }, if (lit) .text else .focus);
+fn drag_sideways_bar(view: *View, ctx: *Context, id: ymui.Id, box: ymui.metrics.Rect,
+    scroll: *markdown.CodeScroll) void {
+    view.selection.add_skip(id);
+    var bar = overlay(scroll.*);
+    kit.OverlayBar.drag(&view.hbar_grab, ctx, id, box, &bar);
+    scroll.offset = bar.offset;
 }
 
 /// A thumb in `color` at `place` inside the output box, over its lines.
