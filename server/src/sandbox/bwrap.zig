@@ -89,6 +89,9 @@ pub fn wrap(
         }
     }
     for (profile.hide) |item| try hide(arena, &out, probe, item.path);
+    // After the hides: a bind inside a hidden folder's tmpfs shows the path again.
+    for (profile.reveal) |item|
+        try bind(arena, &out, probe, if (item.write) "--bind" else "--ro-bind", item.path);
     for (profile.sockets_deny) |socket| {
         try out.appendSlice(arena, &.{ "--unsetenv", "SSH_AUTH_SOCK" });
         if (probe.kind(socket) != .missing)

@@ -56,6 +56,13 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
             try write_filter(w, if (hide.tree) "subpath" else "literal", hide.path);
         try w.writeAll(")\n");
     }
+    // After the hides: a later rule wins, so a revealed path inside a hidden tree opens again.
+    for (profile.reveal) |item| {
+        try w.print("(allow {s}", .{if (item.write) "file-read* file-write*" else "file-read*"});
+        try write_filter(w, "subpath", item.path);
+        try w.writeAll(")\n");
+        try write_ancestors(w, item.path);
+    }
     if (profile.guarded.len > 0) {
         // `file-write-unlink` covers a rename and an rmdir of the folder itself, in any spelling.
         try w.writeAll("(deny file-write-unlink");
@@ -117,6 +124,24 @@ fn write_siblings(w: *Writer, path: []const u8) Writer.Error!void {
         try w.writeByte(c);
     }
     try w.writeAll("\\.[^/]*$\")");
+}
+
+/// The most folders above a revealed path that get their metadata back.
+const ANCESTORS_MAX = 64;
+
+/// The metadata of each folder above `path`: a path lookup or `realpath` stats each one, and
+/// a hidden tree takes that away. The names and contents of the folders stay hidden.
+fn write_ancestors(w: *Writer, path: []const u8) Writer.Error!void {
+    var current = path;
+    var count: u32 = 0;
+    try w.writeAll("(allow file-read-metadata");
+    while (std.fs.path.dirname(current)) |parent| {
+        if (count == ANCESTORS_MAX) break;
+        try write_filter(w, "literal", parent);
+        current = parent;
+        count += 1;
+    }
+    try w.writeAll(")\n");
 }
 
 /// The argv that runs `argv` under the profile. `ps_dir` (empty: none) goes first on PATH.

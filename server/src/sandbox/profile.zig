@@ -28,6 +28,9 @@ deny: []const Deny = &.{},
 own: []const []const u8 = &.{},
 /// Accepted input spellings for selection when a hidden target becomes verifiable.
 own_names: []const []const u8 = &.{},
+/// Paths inside the hidden trees that the process may use again, written after the hides: a
+/// model proxy's own session folder inside ymir's state, the bridge binary it starts.
+reveal: []const Reveal = &.{},
 /// Unix sockets no process may connect to (the ssh agent signs as the user).
 sockets_deny: []const []const u8 = &.{},
 /// Keep the names as well as the targets: a link can move before the next launch.
@@ -137,6 +140,12 @@ pub const Hide = struct {
     tree: bool,
 };
 
+/// A path that a later rule opens again after the hides: readable, and writable when `write`.
+pub const Reveal = struct {
+    path: []const u8,
+    write: bool,
+};
+
 pub const Net = struct {
     mode: NetMode = .allowlist,
     /// The proxy's ports on 127.0.0.1; 0 when the proxy did not start.
@@ -172,6 +181,11 @@ pub fn key(profile: *const Profile) u64 {
     for (profile.deny) |deny| {
         hash_text(&hasher, deny.path);
         hasher.update(&.{@intFromBool(deny.read)});
+    }
+    hasher.update("|");
+    for (profile.reveal) |item| {
+        hash_text(&hasher, item.path);
+        hasher.update(&.{@intFromBool(item.write)});
     }
     hasher.update("|");
     hash_list(&hasher, profile.own);
@@ -633,7 +647,7 @@ fn make_hooks(arena: std.mem.Allocator, io: std.Io, git: []const u8) error{OutOf
     return true;
 }
 
-const GitTop = struct {
+pub const GitTop = struct {
     /// The git top of the folder, else the folder itself.
     root: []const u8,
     /// Git's common dir; empty: none.
@@ -642,7 +656,7 @@ const GitTop = struct {
 
 /// The first folder at or above `cwd` with a `.git` folder or a `.git` file
 /// (`gitdir: <common>/worktrees/<name>` for a linked worktree).
-fn git_top(arena: std.mem.Allocator, io: std.Io, cwd: []const u8) error{OutOfMemory}!GitTop {
+pub fn git_top(arena: std.mem.Allocator, io: std.Io, cwd: []const u8) error{OutOfMemory}!GitTop {
     var folder = cwd;
     for (0..DEPTH_MAX) |_| {
         const git = try std.fs.path.join(arena, &.{ folder, ".git" });
