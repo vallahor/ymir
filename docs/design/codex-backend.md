@@ -35,3 +35,44 @@ A fake CLI can check ymir's reply but cannot prove when the real CLI asks for pe
 Test streaming, the exact MCP catalog, dispatch, refusal, usage, and resume through the runner.
 Probe the real CLI with a harmless command in an empty folder: a completed command without a
 prior approval request fails the release condition even if a more dangerous command is denied.
+
+## Live admission results (0.174.0, ChatGPT login)
+
+**Do not register this product yet.** These probes used the installed CLI and its generated
+schemas. The local source directory supplied for reference contains provider plugins, not the CLI.
+
+| Probe | Observation |
+| --- | --- |
+| Read-only, `on-request`, noninteractive `exec` rejecting approvals | Native `pwd` exited 0. |
+| `approval_policy="untrusted"` | CLI refused startup: this policy is no longer supported. |
+| `environments: []` on both `thread/start` and `turn/start` | Native `pwd` and `cat` failed. |
+| Native patch with no environment | No output file appeared. |
+| Native `view_image` with no environment | The model did not retrieve the test image. |
+| Stdio MCP with no environment | A probe `ymir/codemode` call returned the marker file text. |
+| JS wrapper | `node:fs` import failed; `process` and `fetch` were undefined. |
+| Native `collaboration.list_agents` with no environment | Returned live agent state without MCP. |
+
+The raw tool results for both native shell attempts said `No usable execution environment is
+available.` No command execution item appeared. The successful marker read used a fixture MCP
+server, not the real Lua evaluator. It does not prove the ymir denial path.
+
+The bundled `gpt-6.2-sol` catalog uses `tool_mode: code_mode_only`. With the stock model, the
+model discovers the MCP description inside `functions.exec`. The observed suffix starts with
+`\n\nexec tool declaration:` followed by a TypeScript declaration. Disabling `code_mode_host`
+disables invocation, not just the wrapper. Setting a custom model catalog without `tool_mode`
+changed the outer catalog, but did not remove the native collaboration namespace.
+
+**Remaining policy gap:** collaboration is a separate top-level tool namespace, not a JS global
+or an MCP tool. The app-server advertised `spawn_agent`, `send_message`, and `interrupt_agent`
+even with `multi_agent`, `multi_agent_v2`, and `runtime_agent_instances` disabled and
+`agents.max_depth=0`, `agents.max_threads=1`. In an ephemeral thread, the harmless native
+`list_agents` probe produced this raw function-call result without a ymir policy check:
+
+```json
+{"agents":[{"agent_name":"/root","agent_status":"running"}]}
+```
+
+No worker was spawned. Whether each mutating method succeeds is unverified; the read succeeded.
+To unblock, identify a restriction that removes or denies native collaboration *before* dispatch,
+then repeat the negative probes and the positive and denied reads with the real ymir relay.
+Neither ignoring notifications after a call nor hiding a tool name from the UI is that restriction.
