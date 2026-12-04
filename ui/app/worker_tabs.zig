@@ -711,6 +711,10 @@ pub const Tabs = struct {
     need_you_kept: u16 = 0,
     /// The rows of the last list with no slot each, also the need-you ones past `need_you`.
     counts: Counts = .{},
+    /// The live workers counted in `counts.more`, the first `past_kept` of them: a repeated
+    /// event counts once, and an end takes its worker out of the count.
+    past_ids: [WORKERS_MAX]RunId = undefined,
+    past_kept: u16 = 0,
 
     pub fn session_id(self: *const Tabs, index: u32) []const u8 {
         std.debug.assert(index < self.count);
@@ -800,11 +804,42 @@ pub const Tabs = struct {
         self.cleanup_plan[index] = from_plan;
     }
 
+    /// A worker with every slot taken: a live one counts once in `counts.more`, and its end
+    /// takes it out of that count (into `counts.need_you` when its cleanup waits for a person).
+    fn count_past_slots(self: *Tabs, data: wire.WorkerInfo, state: State) Error!void {
+        const kept = self.past_ids[0..self.past_kept];
+        const found: ?usize = for (kept, 0..) |*past, index| {
+            if (std.mem.eql(u8, past.get(), data.session)) break index;
+        } else null;
+        switch (state) {
+            .queued, .running, .sleeping => {
+                if (found != null) return;
+                if (self.past_kept == WORKERS_MAX) return error.TooManyWorkers;
+                self.past_ids[self.past_kept] = try RunId.from(data.session);
+                self.past_kept += 1;
+                self.counts.more += 1;
+            },
+            .done, .failed, .cancelled, .died => {
+                // An ended worker that was never counted is not listed.
+                const index = found orelse return;
+                self.past_kept -= 1;
+                self.past_ids[index] = self.past_ids[self.past_kept];
+                self.counts.more -|= 1;
+                if (!counts_as_need_you(data)) return;
+                self.counts.need_you += 1;
+                if (self.need_you_kept < WORKERS_MAX) {
+                    self.need_you[self.need_you_kept] = try .from_wire(data);
+                    self.need_you_kept += 1;
+                }
+            },
+        }
+    }
+
     pub fn update(self: *Tabs, data: wire.WorkerInfo) Error!void {
         const next = std.meta.stringToEnum(State, data.state) orelse return error.InvalidWorker;
         if (data.session.len == 0 or data.session.len > ID_MAX) return error.InvalidWorker;
         const worker = self.find(data.session) orelse add: {
-            if (self.count == WORKERS_MAX) return error.TooManyWorkers;
+            if (self.count == WORKERS_MAX) return self.count_past_slots(data, next);
             const i = self.count;
             @memcpy(self.ids[i][0..data.session.len], data.session);
             self.lengths[i] = @intCast(data.session.len);
@@ -894,6 +929,7 @@ pub const Tabs = struct {
         const cut = cut_of(list, WORKERS_MAX);
         self.counts = .{ .more = cut };
         self.need_you_kept = 0;
+        self.past_kept = 0;
         var skipped: u32 = 0;
         var partial = cut != 0;
         for (list) |entry| {
@@ -910,6 +946,12 @@ pub const Tabs = struct {
             }
             if (skipped < cut) {
                 skipped += 1;
+                if (self.past_kept < WORKERS_MAX) {
+                    if (RunId.from(entry.session)) |id| {
+                        self.past_ids[self.past_kept] = id;
+                        self.past_kept += 1;
+                    } else |_| {}
+                }
                 continue;
             }
             self.update(entry) catch {
