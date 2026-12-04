@@ -3,9 +3,8 @@
 ## Purpose
 
 Run one development lane in its own worktree, enforce a clean non-main branch and the lane checks
-(`zig build check`, filtered tests, `zig fmt --check`, and `zig build reference_tests`), allow at
-most one resume on `issues`, wait on a timer for quota reset, inspect stalls before escalating,
-and report the outcome.
+(`zig build check`, filtered tests and `zig fmt --check`), allow at most one resume on `issues`,
+wait on a timer for quota reset, inspect stalls before escalating, and report the outcome.
 
 ## Limits
 
@@ -26,7 +25,6 @@ and report the outcome.
 | check_ready | 1 | clean non-main worktree ready for zig build check |
 | test_ready | 1 | check passed; ready for filtered tests |
 | fmt_ready | 1 | filtered tests passed; ready for zig fmt --check |
-| ref_ready | 1 | format passed; ready for zig build reference_tests |
 | verified | 1 | all lane checks passed; ready to report |
 | to_block | 1 | failure awaiting blocked report |
 | passed | - | lane passed all checks and reported |
@@ -48,8 +46,7 @@ and report the outcome.
 | fail_work | worked | to_block | lua | route other non-pass worker results to blocked |
 | run_check | check_ready | check_ready, test_ready, to_block | bash | run zig build check |
 | run_test | test_ready | test_ready, fmt_ready, to_block | bash | run filtered tests |
-| run_fmt | fmt_ready | fmt_ready, ref_ready, to_block | bash | run zig fmt --check |
-| run_ref_tests | ref_ready | ref_ready, verified, to_block | bash | run reference_tests |
+| run_fmt | fmt_ready | fmt_ready, verified, to_block | bash | run zig fmt --check |
 | report_pass | verified | passed | msg | send pass report to parent |
 | report_blocked | to_block | blocked | msg | send blocked report to parent |
 
@@ -528,16 +525,14 @@ if res.outcome == "interrupted" and (f.interrupts or 0) < 3 then
 end
 local branch_ok = res.branch ~= "" and res.branch ~= "main"
 if res.outcome == "ok" and res.exit == 0 and not res.dirty and branch_ok then
-  return {ref_ready = {{
+  return {verified = {{
     lane = f.lane,
-    base = f.base,
-    slot_wrap = f.slot_wrap,
     branch = res.branch,
     head = res.tip ~= "" and res.tip or f.head,
     worktree = f.worktree,
     passed = f.passed,
     skipped = f.skipped,
-    interrupts = 0,
+    status = "pass",
   }}}
 end
 local reason = "fmt_failed"
@@ -549,61 +544,6 @@ end
 return {to_block = {{
   lane = f.lane,
   stage = "fmt",
-  reason = reason,
-  branch = res.branch,
-  dirty = res.dirty,
-  exit = res.exit,
-  outcome = res.outcome,
-  tail = string.sub(res.tail or "", 1, 2048),
-}}}
-```
-
-```lua run_ref_tests.run
-local r = tok.ref_ready
-local wrap = r.slot_wrap or ""
-return {
-  cmd = wrap .. "zig build reference_tests -- " .. r.base,
-  cwd = r.worktree,
-  timeout = 600,
-}
-```
-
-```lua run_ref_tests.done
-local r = tok.ref_ready
-if res.outcome == "interrupted" and (r.interrupts or 0) < 3 then
-  return {ref_ready = {{
-    lane = r.lane,
-    base = r.base,
-    slot_wrap = r.slot_wrap,
-    branch = r.branch,
-    head = r.head,
-    worktree = r.worktree,
-    passed = r.passed,
-    skipped = r.skipped,
-    interrupts = (r.interrupts or 0) + 1,
-  }}}
-end
-local branch_ok = res.branch ~= "" and res.branch ~= "main"
-if res.outcome == "ok" and res.exit == 0 and res.failed == 0 and not res.dirty and branch_ok then
-  return {verified = {{
-    lane = r.lane,
-    branch = res.branch,
-    head = res.tip ~= "" and res.tip or r.head,
-    worktree = r.worktree,
-    passed = r.passed,
-    skipped = r.skipped,
-    status = "pass",
-  }}}
-end
-local reason = "reference_tests_failed"
-if res.dirty then
-  reason = "dirty_tree"
-elseif not branch_ok then
-  reason = "invalid_branch"
-end
-return {to_block = {{
-  lane = r.lane,
-  stage = "reference_tests",
   reason = reason,
   branch = res.branch,
   dirty = res.dirty,

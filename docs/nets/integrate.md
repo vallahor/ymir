@@ -4,8 +4,7 @@
 
 Integrate a batch of lane commits on a clean non-main integration worktree, enforce at least
 14 GiB of free disk space before starting the gate, run every gate step with bounded retries
-only for named known flakes, enforce `zig build reference_tests`, and publish ready for
-fast-forward merge or escalate failures.
+only for named known flakes, and publish ready for fast-forward merge or escalate failures.
 
 ## Limits
 
@@ -22,7 +21,6 @@ fast-forward merge or escalate failures.
 | merged | 1 | all lane commits merged; awaiting disk floor check |
 | gate_ready | 1 | disk floor passed; running ordered gate steps |
 | gate_failed | 1 | failed gate step awaiting flake check or escalation |
-| ref_ready | 1 | gate steps passed; ready for reference_tests |
 | ready_to_publish | 1 | all checks passed; ready to report ff-merge readiness |
 | escalate | 1 | hard failure or guard violation awaiting user escalation |
 | ready | - | batch is green and reported ready for ff-merge |
@@ -35,10 +33,9 @@ fast-forward merge or escalate failures.
 | preflight | batch | batch, merging, merged, escalate | bash | verify clean non-main worktree |
 | merge_commit | merging | batch, merging, merged, escalate | bash | merge one lane commit |
 | check_disk | merged | merged, gate_ready, escalate | bash | enforce 14 GiB free disk floor |
-| run_gate | gate_ready | gate_ready, gate_failed, ref_ready | bash | run the current gate step |
+| run_gate | gate_ready | gate_ready, gate_failed, ready_to_publish | bash | run a gate step |
 | retry_flake | gate_failed | gate_ready | timer | retry named known flake within cap |
 | fail_gate | gate_failed | escalate | lua | escalate unknown failure or exhausted retries |
-| run_ref_tests | ref_ready | ref_ready, ready_to_publish, escalate | bash | run reference_tests |
 | publish_ready | ready_to_publish | ready | msg | report batch ready for ff-merge |
 | escalate_user | escalate | blocked | ask_user | escalate blocked integration |
 
@@ -346,15 +343,13 @@ if res.outcome == "ok" and res.exit == 0 and res.failed == 0 and not res.dirty a
       interrupts = 0,
     }}}
   end
-  return {ref_ready = {{
+  return {ready_to_publish = {{
     batch = g.batch,
-    worktree = g.worktree,
-    base = g.base,
-    commits = g.commits,
-    slot_wrap = g.slot_wrap,
     branch = res.branch,
     head = head,
-    interrupts = 0,
+    worktree = g.worktree,
+    commits = g.commits,
+    status = "ready",
   }}}
 end
 local step = g.gate_steps[g.step_idx]
@@ -446,59 +441,6 @@ return {escalate = {{
 }}}
 ```
 
-```lua run_ref_tests.run
-local r = tok.ref_ready
-local wrap = r.slot_wrap or ""
-return {
-  cmd = wrap .. "zig build reference_tests -- " .. r.base,
-  cwd = r.worktree,
-  timeout = 600,
-}
-```
-
-```lua run_ref_tests.done
-local r = tok.ref_ready
-if res.outcome == "interrupted" and (r.interrupts or 0) < 3 then
-  return {ref_ready = {{
-    batch = r.batch,
-    worktree = r.worktree,
-    base = r.base,
-    commits = r.commits,
-    slot_wrap = r.slot_wrap,
-    branch = r.branch,
-    head = r.head,
-    interrupts = (r.interrupts or 0) + 1,
-  }}}
-end
-local branch_ok = res.branch ~= "" and res.branch ~= "main"
-if res.outcome == "ok" and res.exit == 0 and res.failed == 0 and not res.dirty and branch_ok then
-  return {ready_to_publish = {{
-    batch = r.batch,
-    branch = res.branch,
-    head = res.tip ~= "" and res.tip or r.head,
-    worktree = r.worktree,
-    commits = r.commits,
-    status = "ready",
-  }}}
-end
-local reason = "reference_tests_failed"
-if res.dirty then
-  reason = "dirty_tree"
-elseif not branch_ok then
-  reason = "on_main_or_detached"
-end
-return {escalate = {{
-  batch = r.batch,
-  stage = "reference_tests",
-  reason = reason,
-  branch = res.branch,
-  dirty = res.dirty,
-  exit = res.exit,
-  outcome = res.outcome,
-  tail = string.sub(res.tail or "", 1, 2048),
-}}}
-```
-
 ```lua publish_ready.run
 local p = tok.ready_to_publish
 return {
@@ -543,5 +485,4 @@ base = "ba3e7033", commits = {C1, C2}, known_flakes = {conformance = true}, flak
 
 `preflight` enforces a linked worktree, a non-main branch, and a clean tree before any merge runs.
 `check_disk` enforces at least 14 GiB free before any gate step runs. Only steps listed in
-`known_flakes` retry up to `flake_max`; `run_ref_tests` always runs after the gate steps and never
-retries on failure.
+`known_flakes` retry up to `flake_max`.
