@@ -40,6 +40,12 @@ pub fn wheel(bar: *OverlayBar, ctx: *Context, target: Target) void {
     }
 }
 
+/// The height of the band at the bottom of the box where the bar draws. A list ends its
+/// rows above the band, so the bar never covers the text of its last row.
+pub fn band_height(ctx: *const Context) f32 {
+    return HBAR_H * ctx.metrics.line / 20;
+}
+
 pub fn clamp_offset(bar: *OverlayBar, next: f32) void {
     bar.offset = std.math.clamp(next, 0, bar.max_offset());
 }
@@ -119,8 +125,10 @@ pub fn draw(
 ) Error!void {
     if (!scroll.needs_scrollbar()) return;
     const held = ctx.capture == id;
+    // The bar's own hover counts: a caller's area test can leave the bar out of its area.
+    const over = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
     const fade = try ctx.state(Fade, id, 0, .{});
-    const active = held or shown;
+    const active = held or shown or over;
     if (active or fade.active or scroll.offset != fade.offset) fade.until = ctx.now_ms + FADE_MS;
     fade.active = active;
     fade.offset = scroll.offset;
@@ -131,7 +139,7 @@ pub fn draw(
     const scale = ctx.metrics.line / 20;
     const track = SidewaysTrack.of(ctx, box, scroll);
     const x = track.thumb_x(scroll);
-    const lit = held or if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
+    const lit = held or over;
     var grab = element.box_declaration(ctx, .{
         .width = .{ .fixed = track.thumb },
         .height = .{ .fixed = HBAR_H * scale },
@@ -186,6 +194,9 @@ fn thumb(
 const TestHost = struct {
     bar: OverlayBar = .{ .view_width = 200, .content_width = 600 },
     with_bar: bool = true,
+    /// What the caller's own area test answers; the bar adds its own hover and drag.
+    shown: bool = true,
+    grab: f32 = 0,
 
     pub fn run(host: *TestHost, ctx: *Context) Error!void {
         const id = try ctx.make_id(@src(), .none);
@@ -196,7 +207,8 @@ const TestHost = struct {
         defer tree.end(ctx);
         const target = ctx.target_of(id) orelse return;
         host.bar.wheel(ctx, target);
-        if (host.with_bar) try draw(ctx, bar_id, "bar", target.box, true, host.bar);
+        drag(&host.grab, ctx, bar_id, target.box, &host.bar);
+        if (host.with_bar) try draw(ctx, bar_id, "bar", target.box, host.shown, host.bar);
     }
 };
 
@@ -238,4 +250,50 @@ test "kit overlay_bar: the bar takes no layout space and a sideways wheel moves 
     host.bar = .{ .view_width = 200, .content_width = 150 };
     _ = try t.settle(ctx, &host);
     try std.testing.expect(ctx.find_tag("bar") == null);
+}
+
+fn thumb_drawn(t: *@import("../testing.zig").Testing) bool {
+    return std.mem.find(u8, t.recorded(), " tag=hbar_thumb\n") != null;
+}
+
+// no reference test: user report 2026-12-04 (the bar hid while the pointer was over it)
+test "kit overlay_bar: the sideways bar stays drawn while hovered or dragged, then fades" {
+    const gpa = std.testing.allocator;
+    const Testing = @import("../testing.zig").Testing;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 400, .height = 200 }, 1));
+    defer t.deinit();
+    var host: TestHost = .{};
+    // The first frame has no layout for the host; the second draws the bar.
+    _ = try t.settle(ctx, &host);
+    _ = try t.settle(ctx, &host);
+    // The caller's area is hovered: the bar is drawn.
+    try std.testing.expect(thumb_drawn(&t));
+    // The pointer is over the bar, and the caller's area test leaves the bar out.
+    const over_bar = try Testing.center_of(ctx, "bar");
+    try t.push(.{ .motion = .{ .position = over_bar } });
+    host.shown = false;
+    _ = try t.settle(ctx, &host);
+    try std.testing.expect(thumb_drawn(&t));
+    // The pointer leaves: the bar fades out and is not drawn.
+    try t.push(.{ .motion = .{ .position = .{ .x = 390, .y = 190 } } });
+    _ = try t.settle(ctx, &host);
+    try std.testing.expect(!thumb_drawn(&t));
+    // A drag keeps it drawn while the pointer is away.
+    host.shown = true;
+    try t.push(.{ .motion = .{ .position = over_bar } });
+    _ = try t.settle(ctx, &host);
+    host.shown = false;
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = over_bar } });
+    try t.push(.{ .motion = .{ .position = .{ .x = 390, .y = 190 } } });
+    _ = try t.settle(ctx, &host);
+    try std.testing.expect(thumb_drawn(&t));
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = 390, .y = 190 },
+    } });
+    _ = try t.settle(ctx, &host);
+    try std.testing.expect(!thumb_drawn(&t));
 }
