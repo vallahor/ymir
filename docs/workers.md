@@ -709,8 +709,8 @@ The model, the user and a plugin can edit the same run. A digest fences each edi
 3. **Start.** `start{net = TEXT, tokens = {PLACE = {TOKEN, ...}}}` (or
    `net{start = TEXT or NAME, tokens = ...}`) validates the net, folds `init`, adds the start
    tokens and returns the address `net_<run>` and the digest.
-4. **Watch.** `worker{id = "net_<run>"}` (or `net{status = RUN}`) returns the state, the token count of each place, the open
-   operations and the last error. `tokens[PLACE]` lists canonical Lua literals (strings), oldest
+4. **Watch.** `worker{id = "net_<run>"}` (or `net{status = RUN}`) returns the state, the token
+   count of each place, the open operations and the last error. `tokens[PLACE]` lists canonical Lua literals (strings), oldest
    first, for places with no outgoing arc to a transition. Status text shows the same literals.
    The preview spends at most `token_bytes` bytes of literals across all places in table order;
    it omits whole tokens and leaves the counts unchanged. The end notice comes without a poll.
@@ -718,8 +718,9 @@ The model, the user and a plugin can edit the same run. A digest fences each edi
    `paused` or `failed`.
 6. **Pause, step, resume.** `pause` stops new firings. `step` fires one firing of the first enabled
    transition of a paused run. `resume` goes on, and settles a failed `T.done` again.
-7. **Stop.** `worker{id = "net_<run>", cancel = true}` (or `stop`) ends the run: it cancels the open operations (it ends a worker run, kills a
-   command, withdraws a question) and settles each with `outcome = "interrupted"`.
+7. **Stop.** `worker{id = "net_<run>", cancel = true}` (or `stop`) ends the run: it cancels the
+   open operations (it ends a worker run, kills a command, withdraws a question) and settles each
+   with `outcome = "interrupted"`.
 8. **Recover.** The engine recovers each run when the host starts. Nobody calls it.
 
 The `net{}` helper (`server/src/codemode/net_helper.zig`) implements `check`, `start`, `status`,
