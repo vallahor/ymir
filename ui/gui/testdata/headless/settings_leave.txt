@@ -1,15 +1,18 @@
-# A click on a session row while Settings is open leaves Settings for that session: another one, and the one on
-# screen too (it used to do nothing: the session was already current).
+# Settings owns input: the scrim closes it without changing the selected session.
 size 1400 900
 wait "Send a prompt to start"
 click "alpha one"
 wait 300
 key cmd+,
 wait "Search settings"
-click 90 157 # its row (the breadcrumb says "alpha one" too)
+click 8 157
 wait-gone "Search settings"
 key cmd+,
 wait "Search settings"
-click "alpha two"
+key cmd+,
+wait-gone "Search settings"
+key cmd+,
+wait "Search settings"
+click "Close (Esc)"
 wait-gone "Search settings"
 quit

@@ -2954,111 +2954,38 @@ pub const App = struct {
         const github_settings = app.settings_window.shown and
             app.settings_window.schema_page == .github;
         if (!github_settings) app.pulls.draft.clear();
-        if (app.settings_window.shown) {
-            if (!github_settings and (card_row != null or worker_view)) {
-                app.settings_window.reset();
-                app.palette.close();
-                ctx.focus = .none;
-            } else {
-                for (ctx.frame_events()) |*event| {
-                    if (event.handled or event.data != .key) continue;
-                    const key = event.data.key;
-                    if (key.action == .press and key.code == .codepoint and
-                        key.codepoint == 'w' and key.mods.is_command())
-                    {
-                        ctx.handle(event, @src());
-                        _ = app.close_key(ctx);
-                        return;
-                    }
-                }
-                app.show_theme(ctx);
-                // In the window Settings replaces the center column: the sidebar stays, and a
-                // click on a session row leaves Settings for that session.
-                const side = if (frame_metrics.unit == .pixel)
-                    frame_layout.widths(sizes, &app.panels, frame_metrics.size.width).sidebar
-                else
-                    0;
-                var side_row: ?elements.Tree = null;
-                if (side > 0) {
-                    side_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-                        .w(.grow).h(.grow));
-                    try sidebar.draw(app, ctx, .{
-                        .width = side,
-                        .height = frame_metrics.size.height,
-                        .focused = false,
-                    });
-                }
-                defer if (side_row) |row| row.end(ctx);
-                if (!app.settings_window.shown) return;
-                const rich_before = app.view.chat_rich_blocks;
-                var motion: settings_file.Motion = .{
-                    .enabled = ctx.reduce_motion,
-                    .system_default = app.system_reduce_motion orelse false,
-                };
-                var worker_opts: @import("WorkerProfiles.zig").PageOptions = .{
-                    .workers_max = app.workers_max,
-                    .workers_max_session = app.workers_max_session,
-                    .workers_extra = app.workers_extra,
-                    .worker_quota_confirm = app.worker_quota_confirm,
-                    .workers_cleanup_s = app.workers_cleanup_s,
-                    .quit_workers = app.quit_workers,
-                    .prewalk = app.prewalk,
-                    .project_root = app.project_root(),
-                    .session_id = app.current() orelse "",
-                };
-                app.client_settings.worker_bar_bottom = app.worker_bar_bottom;
-                const action = try app.settings_window.draw(
-                    app.gpa,
-                    ctx,
-                    &app.palette,
-                    &app.status,
-                    &app.view.chat_rich_blocks,
-                    &app.shadows,
-                    &motion,
-                    &app.status_format,
-                    &app.spacing,
-                    &app.fonts,
-                    &app.ui_font,
-                    &app.code_font,
-                    &app.window_themes,
-                    &app.worker_profiles,
-                    &worker_opts,
-                    &app.sandbox_view,
-                    &app.code_checks,
-                    &app.storage_page,
-                    &app.install_skills,
-                    &app.pulls,
-                    &app.client_settings,
-                    &app.contrast,
-                    &app.hidden_projects,
-                    &app.hidden_status,
-                    &app.auto_skills,
-                    &app.auto_skills_project,
-                    &app.toasts,
-                    app.current() != null and !worker_view,
-                );
-                app.worker_bar_bottom = app.client_settings.worker_bar_bottom;
-                app.workers_max = worker_opts.workers_max;
-                app.workers_max_session = worker_opts.workers_max_session;
-                app.workers_extra = worker_opts.workers_extra;
-                app.worker_quota_confirm = worker_opts.worker_quota_confirm;
-                app.workers_cleanup_s = worker_opts.workers_cleanup_s;
-                app.quit_workers = worker_opts.quit_workers;
-                app.prewalk = worker_opts.prewalk;
-                if (motion.enabled != ctx.reduce_motion) {
-                    app.reduce_motion = motion.enabled;
-                    app.reduce_motion_changed = true;
-                    ctx.refresh(@src());
-                }
-                if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
-                if (action) |chosen| try app.palette_action(ctx, chosen);
-                if (app.intent == .open) {
-                    app.settings_window.reset();
-                    app.palette.close();
-                }
-                return;
-            }
+        if (app.settings_window.shown and !github_settings and (card_row != null or worker_view)) {
+            app.settings_window.reset();
+            app.palette.close();
+            ctx.focus = .none;
         }
+        const margin = settings_file.modal_inset(frame_metrics);
+        const settings_modal = ymui.components.Dialog.new().inset(margin).padding(.none)
+            .tag("settings_window").close_on_escape(false);
+        const settings = try settings_modal.begin(ctx, @src(), &app.settings_window.shown);
+        if (settings.card != null) {
+            defer settings_modal.end(ctx);
+            for (ctx.frame_events()) |*event| {
+                if (event.handled or event.data != .key) continue;
+                const key = event.data.key;
+                if (key.action == .press and key.code == .codepoint and
+                    key.codepoint == 'w' and key.mods.is_command())
+                {
+                    ctx.handle(event, @src());
+                    _ = app.close_key(ctx);
+                    return;
+                }
+            }
+            app.show_theme(ctx);
+            try app.draw_settings(ctx, worker_view);
+        } else if (settings.closed == .outside_press) {
+            app.palette.close();
+            app.settings_window.select = .{};
+        }
+        // The workspace still draws. Only the modal and end-of-frame focus/scroll see input.
+        const events = ctx.events.items;
+        if (settings.card != null) ctx.events.items.len = 0;
+        defer ctx.events.items = events;
         // The grammar card waits while a request's card shows. Its notice takes no key: the
         // prompt keeps them.
         const grammars_shown = card_row == null and app.grammars.visible() and
@@ -3135,7 +3062,7 @@ pub const App = struct {
         }
         const blocking_modal = app.quit_dialog.open or app.cleanup.open or
             app.end_session.open or app.layout_dialog.open;
-        if (blocking_modal) {
+        if (blocking_modal or settings.card != null) {
             // Modal dialogs own keyboard and paste events when open.
         } else if (worker_view) {
             try app.take_keys(ctx);
@@ -3207,7 +3134,7 @@ pub const App = struct {
         app.show_theme(ctx);
         // A key of this frame may have changed the card's mode.
         const notice = app.grammars.notice();
-        const popup: Popup = if (worker_view)
+        const popup: Popup = if (worker_view or settings.card != null)
             .none
         else if (card_row != null)
             .card
@@ -5807,6 +5734,75 @@ pub const App = struct {
         const previous = app.settings_window.schema_page;
         app.open_settings_window(ctx);
         if (app.settings_window.shown) app.settings_window.schema_page = previous;
+    }
+
+    fn draw_settings(app: *App, ctx: *Context, worker_view: bool) Error!void {
+        const rich_before = app.view.chat_rich_blocks;
+        var motion: settings_file.Motion = .{
+            .enabled = ctx.reduce_motion,
+            .system_default = app.system_reduce_motion orelse false,
+        };
+        var worker_opts: @import("WorkerProfiles.zig").PageOptions = .{
+            .workers_max = app.workers_max,
+            .workers_max_session = app.workers_max_session,
+            .workers_extra = app.workers_extra,
+            .worker_quota_confirm = app.worker_quota_confirm,
+            .workers_cleanup_s = app.workers_cleanup_s,
+            .quit_workers = app.quit_workers,
+            .prewalk = app.prewalk,
+            .project_root = app.project_root(),
+            .session_id = app.current() orelse "",
+        };
+        app.client_settings.worker_bar_bottom = app.worker_bar_bottom;
+        const action = try app.settings_window.draw(
+            app.gpa,
+            ctx,
+            &app.palette,
+            &app.status,
+            &app.view.chat_rich_blocks,
+            &app.shadows,
+            &motion,
+            &app.status_format,
+            &app.spacing,
+            &app.fonts,
+            &app.ui_font,
+            &app.code_font,
+            &app.window_themes,
+            &app.worker_profiles,
+            &worker_opts,
+            &app.sandbox_view,
+            &app.code_checks,
+            &app.storage_page,
+            &app.install_skills,
+            &app.pulls,
+            &app.client_settings,
+            &app.contrast,
+            &app.hidden_projects,
+            &app.hidden_status,
+            &app.auto_skills,
+            &app.auto_skills_project,
+            &app.toasts,
+            app.current() != null and !worker_view,
+        );
+        app.worker_bar_bottom = app.client_settings.worker_bar_bottom;
+        app.workers_max = worker_opts.workers_max;
+        app.workers_max_session = worker_opts.workers_max_session;
+        app.workers_extra = worker_opts.workers_extra;
+        app.worker_quota_confirm = worker_opts.worker_quota_confirm;
+        app.workers_cleanup_s = worker_opts.workers_cleanup_s;
+        app.quit_workers = worker_opts.quit_workers;
+        app.prewalk = worker_opts.prewalk;
+        if (motion.enabled != ctx.reduce_motion) {
+            app.reduce_motion = motion.enabled;
+            app.reduce_motion_changed = true;
+            ctx.refresh(@src());
+        }
+        if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
+        if (action) |chosen| try app.palette_action(ctx, chosen);
+        if (app.intent == .open) {
+            app.settings_window.reset();
+            app.palette.close();
+        }
     }
 
     fn show_settings_window(

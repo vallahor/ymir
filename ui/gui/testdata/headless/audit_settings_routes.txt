@@ -42,6 +42,6 @@ click "=About"
 wait "=About" #2
 click "=General"
 wait "=General" #2
-click "=Close"
+click "=Close (Esc)"
 wait-gone "Search settings"
 quit
