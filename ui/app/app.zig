@@ -5262,6 +5262,7 @@ pub const App = struct {
                     ctx.refresh(@src());
                 }
             },
+            .mic => app.composer.mic_clicked = true,
             .pick_files => if (!app.attach_blocked()) {
                 app.composer.pick_files = true;
             },

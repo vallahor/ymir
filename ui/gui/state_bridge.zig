@@ -27,6 +27,16 @@ pub fn restore_with_images(
     app.contrast = state.settings.contrast;
     app.shadows = state.settings.shadows;
     app.reduce_motion = state.settings.reduce_motion;
+    app.client_settings.mic_model = std.meta.stringToEnum(
+        screens.SettingsPages.Model,
+        state.settings.mic_model.bytes,
+    ) orelse .@"parakeet-v3";
+    app.client_settings.mic_language = std.meta.stringToEnum(
+        screens.SettingsPages.Language,
+        state.settings.mic_language.bytes,
+    ) orelse .auto;
+    app.client_settings.mic_enabled = state.settings.mic_enabled;
+    app.client_settings.mic_device = @fromBackingInt(state.settings.mic_device);
     app.client_settings.notify = switch (state.settings.notify) {
         .off => .off,
         .flash => .flash,
@@ -234,6 +244,13 @@ pub fn capture(
     next.settings.shadows = app.shadows;
     next.settings.contrast = app.contrast;
     if (app.reduce_motion_changed) next.settings.reduce_motion = app.reduce_motion;
+    next.settings.mic_model.bytes = @tagName(app.client_settings.mic_model);
+    next.settings.mic_language.bytes = switch (app.client_settings.mic_language) {
+        .auto => "",
+        else => |language| @tagName(language),
+    };
+    next.settings.mic_device = @backingInt(app.client_settings.mic_device);
+    next.settings.mic_enabled = app.client_settings.mic_enabled;
     next.settings.notify = switch (app.client_settings.notify) {
         .off => .off,
         .flash => .flash,
@@ -744,6 +761,10 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
         app.client_settings.vsync_off = true;
         app.client_settings.update_check = true;
         app.client_settings.reopen_default = true;
+        app.client_settings.mic_device = @fromBackingInt(12345);
+        app.client_settings.mic_model = .@"whisper-turbo";
+        app.client_settings.mic_language = .pt;
+        app.client_settings.mic_enabled = false;
         app.client_settings.set_update_url("https://example.com/releases.json");
         try screens.state.set_font_name(gpa, &app.ui_state.settings.last_model, "fake/picked");
         try screens.state.add_pin(gpa, &app.hidden_projects, "/tmp/old");
@@ -792,6 +813,10 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
     try std.testing.expect(app.client_settings.update_check);
     try std.testing.expect(app.client_settings.reopen_default);
     try std.testing.expectEqualStrings("fake/picked", app.ui_state.settings.last_model);
+    try std.testing.expectEqual(12345, @backingInt(app.client_settings.mic_device));
+    try std.testing.expectEqual(.@"whisper-turbo", app.client_settings.mic_model);
+    try std.testing.expectEqual(.pt, app.client_settings.mic_language);
+    try std.testing.expect(!app.client_settings.mic_enabled);
     try std.testing.expectEqualStrings("https://example.com/releases.json", app.client_settings.update_url());
     try std.testing.expectEqual(@as(usize, 1), app.hidden_projects.items.len);
     try std.testing.expectEqualStrings("/tmp/old", app.hidden_projects.items[0]);

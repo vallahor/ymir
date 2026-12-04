@@ -40,7 +40,23 @@ pub const HARD_LOCKS = [_][]const u8{
 /// Client-side settings edited directly in Settings pages and persisted via state_bridge.zig.
 pub const StartAt = enum(u8) { cwd, git_root, home };
 
+pub const Model = enum(u8) { @"parakeet-v3", @"whisper-turbo" };
+pub const Language = enum(u8) { auto, en, pt, de, es, fr, it, ja, zh };
+pub const Device = enum(u32) { default = 0, _ };
+pub const Devices = struct {
+    pub const MAX = 32;
+    pub const NAME_MAX = 192;
+    ids: [MAX]Device = undefined,
+    names: [MAX][NAME_MAX]u8 = undefined,
+    lengths: [MAX]u8 = undefined,
+    count: u8 = 0,
+};
 pub const ClientSettings = struct {
+    mic_enabled: bool = true,
+    mic_model: Model = .@"parakeet-v3",
+    mic_language: Language = .auto,
+    mic_device: Device = .default,
+    inputs: Devices = .{},
     start_at: StartAt = .cwd,
     notify: state.NotifyMode = .flash,
     notify_env: bool = false,
@@ -128,6 +144,59 @@ pub fn set_trigger_symbol(table: *state.TriggerTable, index: usize, symbol: u21)
     }
     table[index].symbol = symbol;
     return true;
+}
+
+/// Local dictation needs no host session or provider credential.
+pub fn draw_voice(ctx: *Context, cs: *ClientSettings) Error!void {
+    const Select = ymui.components.Select;
+    try SectionHeader.new("Microphone").show(ctx, @src());
+    _ = try SettingsRow.new("Voice input")
+        .description("Record into the composer. Audio stays on this device.").begin(ctx, @src());
+    if (try ymui.Toggle.draw(ctx, @src(), "", &cs.mic_enabled, .{ .tag = "mic_enabled" }))
+        ctx.refresh(@src());
+    SettingsRow.end(ctx);
+
+    _ = try SettingsRow.new("Transcription model")
+        .description("Uses the local sherpa-onnx engine and models in ~/.ymir.").begin(ctx, @src());
+    var model: u32 = @backingInt(cs.mic_model);
+    const models = [_][]const u8{ "Parakeet TDT v3", "Whisper Turbo" };
+    if ((try Select.new(&model, &models).tag("mic_model").show(ctx, @src())).changed) {
+        cs.mic_model = @fromBackingInt(@as(u8, @intCast(model)));
+        ctx.refresh(@src());
+    }
+    SettingsRow.end(ctx);
+
+    const inputs = &cs.inputs;
+    var labels: [Devices.MAX + 1][]const u8 = undefined;
+    labels[0] = "System default";
+    var selected: u32 = if (cs.mic_device == .default) 0 else std.math.maxInt(u32);
+    for (0..inputs.count) |i| {
+        labels[i + 1] = inputs.names[i][0..inputs.lengths[i]];
+        if (cs.mic_device == inputs.ids[i]) selected = @intCast(i + 1);
+    }
+    _ = try SettingsRow.new("Input device").begin(ctx, @src());
+    const device_select = Select.new(&selected, labels[0 .. 1 + inputs.count]).tag("mic_device")
+        .placeholder("Device unavailable");
+    if ((try device_select.show(ctx, @src())).changed) {
+        cs.mic_device = if (selected == 0) .default else inputs.ids[selected - 1];
+        ctx.refresh(@src());
+    }
+    SettingsRow.end(ctx);
+
+    const languages = [_][]const u8{
+        "Automatic", "English", "Portuguese", "German",  "Spanish",
+        "French",    "Italian", "Japanese",   "Chinese",
+    };
+    const whisper = cs.mic_model == .@"whisper-turbo";
+    _ = try SettingsRow.new("Language").description("Parakeet detects the language automatically.")
+        .begin(ctx, @src());
+    var language: u32 = if (whisper) @backingInt(cs.mic_language) else 0;
+    const lang_select = Select.new(&language, &languages).tag("mic_language").disabled(!whisper);
+    if ((try lang_select.show(ctx, @src())).changed) {
+        cs.mic_language = @fromBackingInt(@as(u8, @intCast(language)));
+        ctx.refresh(@src());
+    }
+    SettingsRow.end(ctx);
 }
 
 /// General page client rows: Notifications and Questions

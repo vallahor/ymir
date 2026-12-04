@@ -1,0 +1,22 @@
+# The fixture supplies the transcript. Drive the actual microphone button.
+size 1280 800
+density 1
+mic "Fixture dictation"
+click "<Mic>"
+wait "Recording…"
+shot build/headless-shots/voice-recording-s1.png
+density 2
+wait "Recording…"
+shot build/headless-shots/voice-recording-s2.png
+click "<Mic>"
+wait "Fixture dictation"
+click "<Oct_Gear>"
+click "=Voice"
+wait "Transcription model"
+expect "System default"
+expect "Automatic"
+shot build/headless-shots/voice-settings-s2.png
+density 1
+wait "Transcription model"
+shot build/headless-shots/voice-settings-s1.png
+quit

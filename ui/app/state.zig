@@ -149,6 +149,8 @@ pub const Settings = struct {
     font_code: []const u8 = "",
     status_seeded: bool = false,
     status_format: []const u8 = "",
+    mic_enabled: bool = true,
+    mic_device: u32 = 0,
     mic_model: []const u8 = "",
     mic_language: []const u8 = "",
     projects_last: bool = false,
@@ -1056,6 +1058,9 @@ fn read_settings(gpa: Allocator, object: ObjectMap, settings: *Settings) Allocat
         switch (F) {
             bool => if (value == .bool) {
                 field.* = value.bool;
+            },
+            u32 => if (whole(value)) |number| {
+                field.* = std.math.cast(u32, number) orelse 0;
             },
             i32 => if (whole(value)) |number| {
                 field.* = clamp_i32(number);
