@@ -241,7 +241,9 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
 }
 
 fn table_exists(db: Db, name: []const u8) Error!bool {
-    var statement = try db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1");
+    var statement = try db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+    );
     defer statement.finalize();
     try statement.bind_text(1, name);
     return try statement.step();
