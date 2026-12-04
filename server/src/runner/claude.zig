@@ -431,6 +431,23 @@ pub const BackendAgent = struct {
         }
     }
 
+    fn has_provider(rows: []const agent_module.Model, provider: []const u8) bool {
+        for (rows) |row| {
+            if (std.mem.eql(u8, row.provider, provider)) return true;
+        }
+        return false;
+    }
+
+    fn drop_provider(out: *std.ArrayList(agent_module.Model), provider: []const u8) void {
+        var kept: usize = 0;
+        for (out.items) |row| {
+            if (std.mem.eql(u8, row.provider, provider)) continue;
+            out.items[kept] = row;
+            kept += 1;
+        }
+        out.shrinkRetainingCapacity(kept);
+    }
+
     /// Unified model catalog across backends when drivers are attached; preserves the legacy
     /// child-only catalog when running with `ClaudeAgent` alone.
     fn forward_models(
@@ -457,14 +474,20 @@ pub const BackendAgent = struct {
         } else {
             // Native already includes discovered external backends; ensure the active external
             // backend's catalog stays visible even if started explicitly before discovery.
+            // Native lists Claude Code's seed when discovery found claude: the driver's list
+            // takes its place (the driver shows the seed while the route has no list).
+            if (backend_agent.claude_driver) |drv| {
+                const offered = has_provider(out.items, PROVIDER);
+                if (offered or backend_agent.backend == .@"claude-code") {
+                    drop_provider(&out, PROVIDER);
+                    try append_unique_models(arena, &out, try drv.models(arena));
+                }
+            }
             switch (backend_agent.backend) {
                 .antigravity => if (backend_agent.antigravity_driver) |drv| {
                     try append_unique_models(arena, &out, try drv.models(arena));
                 },
-                .@"claude-code" => if (backend_agent.claude_driver) |drv| {
-                    try append_unique_models(arena, &out, try drv.models(arena));
-                },
-                .ymir, .fake => {},
+                .@"claude-code", .ymir, .fake => {},
             }
         }
         return out.items;

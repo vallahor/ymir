@@ -522,6 +522,41 @@ test "claude catalog: an id not in the list is usable with a warning" {
     try testing.expectEqualStrings("nova", driver.session.model);
 }
 
+// no reference test: the catalog replaces the discovered seed rows (dynamic-model-catalogs.md 3.4)
+test "claude catalog: the runner's model list shows the cache, not the seed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake = try FakeClaude.init(arena);
+    defer fake.deinit();
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    try fake.seed_file(arena, "fable", fake_clock.wall);
+    var driver = fake.driver(fake_clock.clock(), null);
+    defer driver.deinit();
+    // The native agent lists the seed rows that discovery adds when claude is found.
+    var seed_driver = BackendDriver.init(testing.allocator, testing.io, fake_clock.clock(), .{
+        .product = .@"claude-code",
+        .cwd = fake.root,
+    });
+    defer seed_driver.deinit();
+    var legacy: claude_module.ClaudeAgent = .init(testing.allocator, testing.io, fake_clock.clock(), .{
+        .cwd = fake.root,
+        .env = &.{},
+        .path_env = "",
+    });
+    defer legacy.deinit();
+    var backend_agent: claude_module.BackendAgent = .{
+        .native = seed_driver.agent(),
+        .claude = &legacy,
+        .claude_driver = driver.agent(),
+        .discovered_in_native = true,
+    };
+    const rows = try backend_agent.agent().models(arena);
+    try testing.expect(agent_module.listed(rows, "claude-code/fable"));
+    try testing.expect(!agent_module.listed(rows, "claude-code/sonnet"));
+    try testing.expectEqual(1, rows.len);
+}
+
 // no reference test: grep for "backends" settings in a0301b53d found no override setting tests
 test "backend_integration: settings backends path and max_children overrides" {
     const gpa = testing.allocator;
