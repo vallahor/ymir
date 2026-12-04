@@ -1,19 +1,19 @@
-# SGR colours (16, 256, truecolor), bold, inverse; the title from OSC 2; a second terminal is a second tab.
+# SGR colours (16, 256, truecolor), bold, inverse; a second terminal takes the unpinned tab of the first (decision
+# zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t). This GUI does not show the OSC 2 title.
 size 1400 900
-wait "Main"
+wait "Send a prompt to start"
 key ctrl+`
 wait "ymir$" 10000
 type "printf '\\033[31mred\\033[0m \\033[1;38;5;208mbold\\033[0m \\033[48;2;0;90;200mblue\\033[0m \\033[7minv\\033[0m\\n'"
 key enter
-wait "=red" 10000
-expect "=bold"
-expect "blue"
+# the coloured runs are one text row; the colours are in the shot
+wait "=red bold blue inv" 10000
 shot build/headless-shots/terminal_colors-ymir_terminal_colors.png 860 60 540 120 scale 1
 type "printf '\\033]2;my title\\007'"
 key enter
-wait "=my title" 10000
 click "<Plus>"
 type "t"
 wait "=Terminal 2"
-expect "=my title"
+expect-not "=Terminal 1"
+expect-not "my title"
 quit
