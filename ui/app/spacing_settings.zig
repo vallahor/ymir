@@ -1,6 +1,8 @@
 //! Edit the local layout values in Appearance.
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
 const controls = @import("settings_controls.zig");
 const SectionHeader = ymui.components.SectionHeader;
 const SettingsRow = ymui.components.SettingsRow;
@@ -122,13 +124,12 @@ fn number_row(
     // The number has at most two digits, a space and a two-letter unit.
     var buffer: [5]u8 = undefined;
     const label = std.mem.print(&buffer, "{d} {s}", .{ value.*, unit }) catch unreachable;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .{ .fixed = 52 * scale },
-        .align_x = .center,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), label, .{ .wrap = .none });
-    ymui.row_end(ctx);
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().at(@src()).w(.{ .fixed = 52 * scale }).justify_center()
+            .items_center().child(elements.text(label).whitespace_nowrap()));
+    }
     const more = if (range.interface_font)
         try ymui.IconButton.button(ctx, @src(), .chevron_up, .{
             .size = .medium,
