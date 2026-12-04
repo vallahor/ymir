@@ -2,6 +2,8 @@
 const HostStatus = @This();
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
 
 pub const State = enum {
     hidden,
@@ -72,34 +74,18 @@ pub fn height(status: *const HostStatus, ctx: *const ymui.Context) f32 {
 
 pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
     const heading = title(status.state) orelse return;
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .padding_bottom = .sm,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "host_status",
-        .width = .grow,
-        .fill = .input,
-        .border = .thin,
-        .overlay_border = true,
-        .radius = .inner,
-        .padding = .xs,
-        .gap = .sm,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
-    const text_slot = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .clip_x = true,
-        .padding_left = .sm,
-    });
-    _ = try ymui.label(ctx, @src(), heading, .{ .wrap = .none });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var column = try tree.begin(ctx, div().at(@src()).flex_col().w(.grow).pb(.sm));
+    defer column.end(ctx);
+    var row = try column.begin(ctx, div().at(@src()).tag("host_status").w(.grow).bg(.input)
+        .border_1().overlay_border().rounded(.inner).p(.xs).gap(.sm).items_center());
+    defer row.end(ctx);
     const detail = status.detail[0..status.detail_len];
-    if (detail.len > 0) {
-        _ = try ymui.label(ctx, @src(), detail, .{ .wrap = .none, .color = .muted });
-    }
-    ymui.column_end(ctx);
+    const slot = div().at(@src()).flex_col().w(.grow).overflow_x_hidden().pl(.sm)
+        .child(elements.text(heading).whitespace_nowrap());
+    if (detail.len > 0) _ = slot.child(elements.text(detail).whitespace_nowrap().text_color(.muted));
+    const text_slot = try row.lower_id(ctx, slot);
     try ymui.Tooltip.new(text_slot)
         .text(if (detail.len > 0) detail else heading)
         .side(.above)
