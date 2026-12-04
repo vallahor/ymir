@@ -13,6 +13,8 @@ const ymir_client = @import("ymir_client");
 const wire = ymir_client.wire;
 const Context = ymui.Context;
 const Error = ymui.context.Error;
+const elements = ymui.elements;
+const div = elements.div;
 const Timeline = ymir_client.timeline.Timeline;
 const RowView = ymir_client.timeline.RowView;
 const assert = std.debug.assert;
@@ -276,34 +278,23 @@ pub const Card = struct {
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
         const total = card.seen + @max(card.pending_count, 1);
-        const body = try ymui.column_begin(ctx, @src(), .{
-            .key = .{ .text = card.request() },
-            .tag = "card_body",
-            .width = if (ctx.metrics.unit == .pixel) .grow else .{ .fixed = width },
-            .clip_x = true,
-        });
+        const body = try ctx.make_id(@src(), .{ .text = card.request() });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var column = try tree.begin(ctx, div().with_id(body).flex_col().tag("card_body")
+            .w(if (ctx.metrics.unit == .pixel) .grow else .{ .fixed = width })
+            .overflow_x_hidden());
+        defer column.end(ctx);
         if (total > 1) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .align_y = .center,
-                .gap = .sm,
-            });
-            _ = try ymui.label(ctx, @src(), heading(kind), .{
-                .role = .bold,
-                .color = .warning,
-                .wrap = .none,
-            });
-            try ymui.spacer(ctx, @src(), .none);
             var counter_buf: [24]u8 = undefined;
             const counter = std.mem.print(&counter_buf, "{d}/{d}", .{ card.seen + 1, total }) catch
                 unreachable;
-            _ = try ymui.label(ctx, @src(), counter, .{
-                .tag = "dlg_counter",
-                .role = .small,
-                .color = .accent,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
+            try column.lower(ctx, div().at(@src()).w(.grow).items_center().gap(.sm)
+                .child(elements.text(heading(kind)).text_role(.bold).text_color(.warning)
+                    .whitespace_nowrap())
+                .child(div().w(.grow).h(.grow))
+                .child(elements.text(counter).tag("dlg_counter").text_role(.small)
+                .text_color(.accent).whitespace_nowrap()));
         } else {
             _ = try ymui.label(ctx, @src(), heading(kind), .{
                 .role = .bold,
@@ -342,15 +333,10 @@ pub const Card = struct {
             const body_lines = std.mem.count(u8, view.body, "\n") + 1;
             const is_confirm_code = kind == .confirm and ctx.metrics.unit == .pixel;
             if (is_confirm_code) {
-                _ = try ymui.column_begin(ctx, @src(), .{
-                    .tag = "dlg_code",
-                    .width = .grow,
-                    .fill = .raised,
-                    .border = .thin,
-                    .border_color = .border,
-                    .padding = .sm,
-                    .radius = .round,
-                });
+                const code = try column.begin(ctx, div().at(@src()).flex_col().tag("dlg_code")
+                    .w(.grow).bg(.raised).border_1().border_color(.border).p(.sm)
+                    .rounded(.round));
+                defer code.end(ctx);
                 _ = try ymui.label(ctx, @src(), view.body, .{
                     .role = .mono,
                     .color = .text,
@@ -368,7 +354,6 @@ pub const Card = struct {
                         "dlg_code_more",
                     );
                 }
-                ymui.column_end(ctx);
             } else {
                 _ = try ymui.label(ctx, @src(), view.body, .{ .color = .muted, .wrap = .newlines });
             }
@@ -423,19 +408,12 @@ pub const Card = struct {
             (kind == .confirm or kind == .input or kind == .editor);
         if (pixel_dialog_footer) {
             const scale = ctx.metrics.line / 20;
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .tag = "dlg_footer",
-                .width = .grow,
-                .align_y = .center,
-                .gap = .sm,
-                .padding_top = .sm,
-            });
+            var footer = try column.begin(ctx, div().at(@src()).tag("dlg_footer").w(.grow)
+                .items_center().gap(.sm).pt(.sm));
+            defer footer.end(ctx);
             if (kind == .confirm and card.armed) {
-                _ = try ymui.label(ctx, @src(), "Waiting for approval", .{
-                    .role = .small,
-                    .color = .warning,
-                    .wrap = .none,
-                });
+                try footer.lower(ctx, elements.text("Waiting for approval").text_role(.small)
+                    .text_color(.warning).whitespace_nowrap());
             } else {
                 const guarded = !card.armed and
                     card.since_typed(ctx.now_ms) < dialogs.DIALOG_TYPING_GUARD_MS;
@@ -445,13 +423,10 @@ pub const Card = struct {
                     "Click or press Tab to answer"
                 else
                     hint(kind);
-                _ = try ymui.label(ctx, @src(), footer_hint, .{
-                    .role = .small,
-                    .color = if (card.armed) .faint else .accent,
-                    .wrap = .none,
-                });
+                try footer.lower(ctx, elements.text(footer_hint).text_role(.small)
+                    .text_color(if (card.armed) .faint else .accent).whitespace_nowrap());
             }
-            try ymui.spacer(ctx, @src(), .none);
+            try footer.lower(ctx, div().w(.grow).h(.grow));
             // Measure right-to-left footer button widths matching src/gui/app_dialogs.odin:456-485.
             var cursor_x = width;
             if (kind == .confirm) {
@@ -517,7 +492,6 @@ pub const Card = struct {
                     if (answer == null) answer = .text;
                 }
             }
-            ymui.row_end(ctx);
         } else {
             const guarded = !card.armed and
                 card.since_typed(ctx.now_ms) < dialogs.DIALOG_TYPING_GUARD_MS and
@@ -530,7 +504,6 @@ pub const Card = struct {
                 "Tab or click here to enable keys";
             _ = try ymui.label(ctx, @src(), keys, .{ .color = .faint, .wrap = .none });
         }
-        ymui.column_end(ctx);
         return answer;
     }
 
