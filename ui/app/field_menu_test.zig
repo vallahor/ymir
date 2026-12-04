@@ -10,13 +10,17 @@ const Screen = struct {
     t: ymui.testing.Testing,
 
     fn init(screen: *Screen) !void {
+        try screen.init_scaled(1);
+    }
+
+    fn init_scaled(screen: *Screen, scale: f32) !void {
         screen.app = .init(gpa);
         errdefer screen.app.deinit();
         try screen.app.set_current("s_field");
         screen.app.focus = .composer;
         screen.ctx = try ymui.Context.create(gpa, .{});
         errdefer screen.ctx.destroy(gpa);
-        screen.t = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+        screen.t = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, scale));
         errdefer screen.t.deinit();
         try screen.settle();
     }
@@ -62,6 +66,35 @@ const Screen = struct {
         try screen.settle();
     }
 };
+
+// no reference test: the user asked for a menu at the pointer (2026-12-04, lesson 203)
+test "field menu: the menu opens at the press point and stays inside the window" {
+    for ([_]f32{ 1, 2 }) |scale| {
+        var screen: Screen = undefined;
+        try screen.init_scaled(scale);
+        defer screen.deinit();
+        const prompt = screen.ctx.box_of(screen.ctx.find_tag("prompt").?).?;
+        const point: ymui.metrics.Point = .{
+            .x = @floor(prompt.x + prompt.width / 3),
+            .y = @floor(prompt.y + prompt.height / 2),
+        };
+        for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
+            try screen.t.push(.{ .mouse = .{
+                .button = .right,
+                .action = action,
+                .position = point,
+            } });
+        }
+        try screen.settle();
+        const card = screen.ctx.box_of(screen.ctx.find_tag("field_menu").?).?;
+        const window = screen.ctx.metrics.size;
+        // The prompt is at the bottom: the card opens up from the pointer, its left edge on it.
+        try testing.expectEqual(point.x, card.x);
+        try testing.expectEqual(point.y, card.y + card.height);
+        try testing.expect(card.y >= 0);
+        try testing.expect(card.x + card.width <= window.width);
+    }
+}
 
 test "field menu: Copy puts the selected UTF-8 bytes on the renderer clipboard" {
     var screen: Screen = undefined;
