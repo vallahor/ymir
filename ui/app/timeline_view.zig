@@ -5315,12 +5315,10 @@ fn draw_fence_code(
                 ' ' => columns += 1,
                 else => break,
             };
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = start },
-                .width = .{ .fixed = @as(f32, @floatFromInt(columns)) *
-                    ctx.text_advance(.mono, " ") },
-            });
-            ymui.box_end(ctx);
+            const blank = @as(f32, @floatFromInt(columns)) * ctx.text_advance(.mono, " ");
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().key(start).w(.{ .fixed = blank }));
         } else {
             const tail = bytes[at..stop];
             at += @intCast(std.mem.findScalar(u8, tail, '\t') orelse tail.len);
