@@ -369,7 +369,7 @@ test "worker tab rules: leaving an unpinned tab closes it, a pinned tab stays" {
 }
 
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: supervisor
-// workflow, worker diamond, reviewer eye, oracle glasses.
+// diamond, worker square, reviewer eye, oracle glasses.
 test "worker tab rules: each role shows its own icon in its tab and its sidebar row" {
     var app: App = .init(gpa);
     defer app.deinit();
@@ -398,25 +398,22 @@ test "worker tab rules: each role shows its own icon in its tab and its sidebar 
     }
     _ = try t.settle(ctx, &app);
     var buffer: [64]Icon = undefined;
-    // Tabs: no square anywhere; each role its icon.
+    // Tabs: each role its icon.
     const plain_tab = try icons_in(ctx, "worker_tab_0", &buffer);
-    try T.expect(!has(plain_tab, .square));
-    try T.expect(has(plain_tab, .diamond));
-    try T.expect(has(try icons_in(ctx, "worker_tab_1", &buffer), .workflow));
+    try T.expect(has(plain_tab, .square));
+    try T.expect(!has(plain_tab, .diamond));
+    try T.expect(has(try icons_in(ctx, "worker_tab_1", &buffer), .diamond));
     try T.expect(has(try icons_in(ctx, "worker_tab_2", &buffer), .glasses));
     try T.expect(has(try icons_in(ctx, "worker_tab_3", &buffer), .eye));
-    try T.expect(!has(try icons_in(ctx, "center_tabs", &buffer), .square));
-    // Sidebar rows: the role icon takes the arrow's place; no arrow is left.
-    const plain_row = try icons_in(ctx, "child_0_0", &buffer);
-    try T.expect(has(plain_row, .diamond));
-    try T.expect(!has(plain_row, .corner_down_right));
-    try T.expect(has(try icons_in(ctx, "child_0_1", &buffer), .workflow));
-    try T.expect(has(try icons_in(ctx, "child_0_2", &buffer), .glasses));
-    try T.expect(has(try icons_in(ctx, "child_0_3", &buffer), .eye));
+    // Sidebar rows: the role icon is the row's only icon; no arrow is left.
+    try T.expectEqualSlices(Icon, &.{.square}, try icons_in(ctx, "child_0_0", &buffer));
+    try T.expectEqualSlices(Icon, &.{.diamond}, try icons_in(ctx, "child_0_1", &buffer));
+    try T.expectEqualSlices(Icon, &.{.glasses}, try icons_in(ctx, "child_0_2", &buffer));
+    try T.expectEqualSlices(Icon, &.{.eye}, try icons_in(ctx, "child_0_3", &buffer));
 }
 
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
-test "worker tab rules: the row's activity line has its kind icon and no raw JSON" {
+test "worker tab rules: the row's activity line has no kind icon and no raw JSON" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -437,8 +434,10 @@ test "worker tab rules: the row's activity line has its kind icon and no raw JSO
     try T.expect(try drawn_in(ctx, "worker_bar", "73s · zig build -Dgui"));
     try T.expect(try drawn_prefix_in(ctx, "child_0_0", "73s · zig build"));
     try T.expect(!try drawn_prefix_in(ctx, "child_0_0", "73s · {"));
+    // The role icon is the row's only icon: no activity icon before the line.
     var buffer: [64]Icon = undefined;
-    try T.expect(has(try icons_in(ctx, "child_0_0", &buffer), .hammer));
+    try T.expectEqualSlices(Icon, &.{.square}, try icons_in(ctx, "child_0_0", &buffer));
+    try T.expect(!has(try icons_in(ctx, "worker_bar", &buffer), .hammer));
 }
 
 // no reference test: the reference has no dock (git grep -n -i dock_open a0301b53d -- src/gui);
