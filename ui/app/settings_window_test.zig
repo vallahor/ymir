@@ -182,6 +182,45 @@ test "settings window: the modal has equal insets and keeps the workspace behind
     }
 }
 
+test "settings window: modal caps size centered with inset and content fills modal width" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    for ([_]ymui.Metrics{
+        .pixels(.{ .width = 1920, .height = 1200 }, 1),
+        .pixels(.{ .width = 1280, .height = 800 }, 1),
+    }) |metrics| {
+        s.renderer.frame_metrics = metrics;
+        try s.settle();
+        const root = try s.rect("settings_window");
+        const settings_mod = @import("settings_window.zig");
+        const margin: f32 = @floatFromInt(metrics.space(settings_mod.modal_inset(&metrics)));
+        try testing.expectEqual(metrics.modal_max.width, root.width);
+        try testing.expectEqual(metrics.modal_max.height, root.height);
+        try testing.expect(root.x >= margin);
+        try testing.expect(root.y >= margin);
+        try testing.expectEqual((metrics.size.width - root.width) / 2, root.x);
+        try testing.expectEqual((metrics.size.height - root.height) / 2, root.y);
+        const rows_box = try s.rect("settings_rows");
+        const pad: f32 = @floatFromInt(metrics.px_u16(24, 1));
+        const col_box = try s.rect("settings_column");
+        try testing.expectEqual(rows_box.x + pad, col_box.x);
+        try testing.expectEqual(rows_box.width - 2 * pad, col_box.width);
+    }
+    // Small window: fits inside the frame with its inset, content still fills modal minus padding.
+    s.renderer.frame_metrics = NARROW;
+    try s.settle();
+    const small = try s.rect("settings_window");
+    try testing.expect(small.x > 0 and small.y > 0);
+    try testing.expect(small.x + small.width <= NARROW.size.width);
+    try testing.expect(small.y + small.height <= NARROW.size.height);
+    const small_rows = try s.rect("settings_rows");
+    const small_pad: f32 = @floatFromInt(NARROW.px_u16(24, 1));
+    const small_col = try s.rect("settings_column");
+    try testing.expectEqual(small_rows.x + small_pad, small_col.x);
+    try testing.expectEqual(small_rows.width - 2 * small_pad, small_col.width);
+}
+
 test "settings window: the gear returns to the last page without losing the draft" {
     var s: Screen = undefined;
     try s.init();

@@ -3057,7 +3057,8 @@ pub const App = struct {
             ctx.focus = .none;
         }
         const margin = settings_file.modal_inset(frame_metrics);
-        const settings_modal = ymui.components.Dialog.new().inset(margin).padding(.none)
+        const settings_modal = ymui.components.Dialog.new().inset(margin)
+            .max_size(frame_metrics.modal_max).padding(.none)
             .tag("settings_window").close_on_escape(false);
         const settings = try settings_modal.begin(ctx, @src(), &app.settings_window.shown);
         if (settings.card != null) {

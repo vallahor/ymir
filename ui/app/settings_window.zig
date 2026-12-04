@@ -140,7 +140,7 @@ const Sizes = struct {
         const m = &ctx.metrics;
         const inset: f32 = @floatFromInt(m.space(.sm));
         const row = m.line + 2 * inset;
-        const panel = ymui.components.Dialog.inset_size(m, modal_inset(m));
+        const panel = ymui.components.Dialog.inset_size_capped(m, modal_inset(m), m.modal_max);
         const narrow = panel.width < m.side_panel_frame_min;
         const search_padding: f32 = @floatFromInt(m.space(.xs));
         const scale = m.line / 20;
@@ -1027,7 +1027,8 @@ pub const Window = struct {
             window.reveal = 0;
             _ = try PageColumn.new()
                 .tag("settings_rows")
-                .max_width(controls.PAGE_WIDTH_MAX)
+                .content_tag("settings_column")
+                .max_width(null)
                 .begin(ctx, @src());
             defer PageColumn.end(ctx);
             // With no path from the arguments, the row shows the executable path that
@@ -1049,10 +1050,8 @@ pub const Window = struct {
         _ = try PageColumn.new()
             .key(.{ .number = @backingInt(page) })
             .tag("settings_rows")
-            .max_width(if (page == .appearance and ctx.metrics.unit == .pixel)
-                960
-            else
-                controls.PAGE_WIDTH_MAX)
+            .content_tag("settings_column")
+            .max_width(null)
             .reveal(reveal)
             .begin(ctx, @src());
         defer PageColumn.end(ctx);

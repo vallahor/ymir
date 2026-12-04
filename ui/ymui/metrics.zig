@@ -206,6 +206,8 @@ pub const Metrics = struct {
     /// The narrowest frame that shows a side panel by default: narrower, the main column takes
     /// the whole frame.
     side_panel_frame_min: f32,
+    /// The widest and tallest inset modal (such as Settings), in the unit.
+    modal_max: Size,
 
     /// Pixel padding in layout points. Without a device scale, one point is one pixel.
     pub fn pixel_padding(m: *const Metrics, pixels_wide: f32) f32 {
@@ -260,6 +262,7 @@ pub const Metrics = struct {
             .line = 1,
             .side_panel_width = 28,
             .side_panel_frame_min = 100,
+            .modal_max = .{ .width = 120, .height = 40 },
         };
     }
 
@@ -297,6 +300,7 @@ pub const Metrics = struct {
             .line = 20 * scale,
             .side_panel_width = 224 * scale,
             .side_panel_frame_min = 800 * scale,
+            .modal_max = .{ .width = 960 * scale, .height = 720 * scale },
         };
     }
 
