@@ -532,7 +532,7 @@ test "dock split: dropping on a pane outer edge splits it and dropping on its st
 // no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
 test "dock panels: every tab kind draws, drags to another strip, splits, floats and closes" {
-    const kinds = [_]dock.Item{ .files, .file, .terminal, .plan, .worker, .settings };
+    const kinds = [_]dock.Item{ .files, .file, .plan, .worker, .settings };
     inline for (kinds) |kind| {
         const tag = "dock_tab_" ++ @tagName(kind);
         var f: Fixture = undefined;
@@ -617,7 +617,6 @@ test "dock launcher: + menu items open their own dock panel and second click foc
     const cases = [_]Case{
         .{ .tag = "view_files", .item = .files },
         .{ .tag = "view_plan", .item = .plan },
-        .{ .tag = "view_terminal", .item = .terminal },
     };
     const chat_leaf = f.app.dock.find(.chat).leaf;
     for (cases) |c| {
@@ -777,11 +776,11 @@ fn drawn(
     return error.NotDrawn;
 }
 
-/// The chat's stack holds Files and Terminal; Plan is split to the chat's right.
+/// The chat's stack holds Files and Settings; Plan is split to the chat's right.
 fn split_stacks(app: *App) !void {
     const chat = app.dock.find(.chat).leaf;
     app.dock_open(.files, chat);
-    app.dock_open(.terminal, chat);
+    app.dock_open(.settings, chat);
     app.dock.show(.chat);
     app.dock_open(.plan, app.dock.find(.views).leaf);
     try app.dock.split(.plan, chat, .right);
@@ -837,9 +836,9 @@ test "dock strip: each panel draws as the Diff tab does: icon, label and × at t
     try std.testing.expectEqual(strip.y + strip.height, active.y + active.height);
     try expect_tab(recorded, ctx, "dock_tab_chat", "icon=message_square", null);
     try expect_tab(recorded, ctx, "dock_tab_files", "icon=folder", "dock_close_files");
-    try expect_tab(recorded, ctx, "dock_tab_terminal", "icon=terminal", "dock_close_terminal");
+    try expect_tab(recorded, ctx, "dock_tab_settings", "icon=settings", "dock_close_settings");
     // A label with room stays whole.
-    _ = try drawn(recorded, "text", "\"Terminal\"", try box(ctx, "dock_tab_terminal"));
+    _ = try drawn(recorded, "text", "\"Settings\"", try box(ctx, "dock_tab_settings"));
     // The one panel of a pane draws the same tab, with no "+" before it.
     try expect_tab(recorded, ctx, "dock_tab_plan", "icon=list_todo", "dock_close_plan");
     const plan = try box(ctx, "dock_tab_plan");
@@ -897,7 +896,7 @@ test "dock strip: the active tab is a notebook tab down to the strip bottom, an 
         });
         try std.testing.expectEqual(strip.y + strip.height, fill.y + fill.height);
     }
-    for ([_][]const u8{ "dock_tab_files", "dock_tab_terminal" }) |tag| {
+    for ([_][]const u8{ "dock_tab_files", "dock_tab_settings" }) |tag| {
         const tab = try box(ctx, tag);
         try std.testing.expectError(
             error.NotDrawn,
@@ -999,10 +998,7 @@ test "dock strip: the views tab has a × that hides the panel" {
     try std.testing.expect(app.dock.find_opt(.views) != null);
 }
 
-// reference: src/gui/app_surfaces.odin:151 (a terminal tab is titled by term_title,
-// src/gui/app_term.odin:147: "Terminal 2"; its × closes that terminal, surf_close);
-// testdata/headless/terminal_close.txt:15-18.
-test "dock strip: the terminal tab names its terminal and its × closes it" {
+test "right pane strip: each terminal tab names its terminal and its × closes it" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ui.Context.create(gpa, .{});
@@ -1012,18 +1008,34 @@ test "dock strip: the terminal tab names its terminal and its × closes it" {
     _ = try t.settle(ctx, &app);
     try app.terminals.open();
     try app.terminals.open();
-    app.dock_open(.terminal, app.dock.find(.views).leaf);
     _ = try t.settle(ctx, &app);
-    _ = try drawn(t.recorded(), "text", "\"Terminal 2\"", try box(ctx, "dock_tab_terminal"));
-    try t.click((try box(ctx, "dock_close_terminal")).center());
+    const strip = try box(ctx, "panel_tabs");
+    _ = try drawn(t.recorded(), "text", "\"Diff\"", strip);
+    _ = try drawn(t.recorded(), "text", "\"Terminal 1\"", strip);
+    const t2 = try drawn(t.recorded(), "text", "\"Terminal 2\"", strip);
+    // Click the close button of Terminal 2 (the rightmost close icon inside its tab).
+    const t2_close = try drawn(t.recorded(), "text", "icon=close", .{
+        .x = t2.x + t2.width,
+        .y = strip.y,
+        .width = 40,
+        .height = strip.height,
+    });
+    try t.click(t2_close.center());
     _ = try t.settle(ctx, &app);
-    // Terminal 2 is gone; the panel shows the other terminal.
+    // Terminal 2 is gone; the strip shows Terminal 1 active.
     try std.testing.expectEqual(@as(u32, 1), @backingInt(app.terminals.selected.?));
-    _ = try drawn(t.recorded(), "text", "\"Terminal 1\"", try box(ctx, "dock_tab_terminal"));
-    try t.click((try box(ctx, "dock_close_terminal")).center());
+    try std.testing.expectEqual(null, std.mem.find(u8, t.recorded(), "\"Terminal 2\""));
+    const t1 = try drawn(t.recorded(), "text", "\"Terminal 1\"", strip);
+    const t1_close = try drawn(t.recorded(), "text", "icon=close", .{
+        .x = t1.x + t1.width,
+        .y = strip.y,
+        .width = 40,
+        .height = strip.height,
+    });
+    try t.click(t1_close.center());
     _ = try t.settle(ctx, &app);
     try std.testing.expectEqual(null, app.terminals.selected);
-    try std.testing.expectEqual(null, app.dock.find_opt(.terminal));
+    try std.testing.expectEqual(null, std.mem.find(u8, t.recorded(), "\"Terminal 1\""));
 }
 
 // no reference test: the reference has no dock panels; user decision 12-02 (supervisor mail
@@ -1042,4 +1054,59 @@ test "dock strip: the sidebar's tab reads Explorer" {
     const tab = try box(ctx, "dock_tab_sidebar");
     _ = try drawn(t.recorded(), "text", "\"Explorer\"", tab);
     try std.testing.expectEqualStrings("Explorer", dock.Item.sidebar.label());
+}
+
+test "right pane: one tab strip holds Diff and terminal tabs with no Views label" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.terminals.available = true;
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    // Open Terminal 1 from the right panel's "+" launcher.
+    try t.click_tag(ctx, "surf_plus");
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "view_terminal");
+    _ = try t.settle(ctx, &app);
+
+    // Only one strip exists in the right pane: panel_tabs, never dock_tabs or "Views".
+    try std.testing.expectEqual(null, ctx.find_tag("dock_tabs"));
+    try std.testing.expectEqual(null, ctx.find_tag("dock_tab_views"));
+    try std.testing.expectEqual(null, std.mem.find(u8, t.recorded(), "\"Views\""));
+    const strip = try box(ctx, "panel_tabs");
+    _ = try drawn(t.recorded(), "text", "\"Diff\"", strip);
+    _ = try drawn(t.recorded(), "text", "\"Terminal 1\"", strip);
+    const plus = try box(ctx, "surf_plus");
+    try std.testing.expect(strip.contains(plus.center()));
+
+    // Open Terminal 2 from "+" at the strip end.
+    try t.click_tag(ctx, "surf_plus");
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "view_terminal");
+    _ = try t.settle(ctx, &app);
+
+    try std.testing.expectEqual(null, ctx.find_tag("dock_tabs"));
+    const strip2 = try box(ctx, "panel_tabs");
+    _ = try drawn(t.recorded(), "text", "\"Diff\"", strip2);
+    const term1 = try drawn(t.recorded(), "text", "\"Terminal 1\"", strip2);
+    const term2 = try drawn(t.recorded(), "text", "\"Terminal 2\"", strip2);
+    try std.testing.expect(term1.x < term2.x);
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(app.terminals.selected.?));
+
+    // Selecting Terminal 1 shows Terminal 1; selecting Diff shows the diff toolbar.
+    try t.click(term1.center());
+    _ = try t.settle(ctx, &app);
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(app.terminals.selected.?));
+    try std.testing.expectEqual(null, ctx.find_tag("diff_toolbar"));
+
+    try t.click_tag(ctx, "panel_tab");
+    _ = try t.settle(ctx, &app);
+    try std.testing.expectEqual(null, app.terminals.selected);
+    try std.testing.expect(ctx.find_tag("diff_toolbar") != null);
+
+    // No "Views" label on the dock item itself.
+    try std.testing.expectEqualStrings("Diff", dock.Item.views.label());
 }
