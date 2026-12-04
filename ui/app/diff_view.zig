@@ -1424,17 +1424,12 @@ fn terminal_tabs(ctx: *Context, sizes: Sizes, tabs: *TerminalTabs) Error!Action 
         const tab = slot orelse continue;
         const number = @backingInt(tab.id);
         const selected = tab.id == tabs.selected;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = number },
-            .height = .{ .fixed = sizes.tab_height },
-            .gap = .tab_gap,
-            .insets = .{ .left = .md, .right = .md, .top = .xs, .bottom = .tab_gap },
-            .square_bottom = true,
-            .radius = .round,
-            .fill = if (selected) ctx.options.theme.panel_fill else .none,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
+        const id = try ctx.make_id(@src(), .{ .number = number });
+        var tree = elements.open(ctx);
+        const box = try tree.begin_free(ctx, div().with_id(id).h(.{ .fixed = sizes.tab_height })
+            .gap(.tab_gap).pl(.md).pr(.md).pt(.xs).pb(.tab_gap).rounded(.round).square_bottom()
+            .bg(if (selected) ctx.options.theme.panel_fill else .none).items_center());
+        defer box.end(ctx);
         var title: [24]u8 = undefined;
         const label = std.mem.print(&title, "Terminal {d}", .{number}) catch unreachable;
         if (try ymui.Button.wide(ctx, @src(), label, .{
