@@ -3680,18 +3680,20 @@ pub const App = struct {
             );
         }
         if (pixels or app.worker_bar_bottom) {
-            _ = try ymui.box_begin(ctx, @src(), .{ .height = .grow });
-            ymui.box_end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().at(@src()).h(.grow));
+            if (pixels) try tree.lower(ctx, div().at(@src()).h(.{ .fixed = band.above }));
         }
         if (pixels) {
-            _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = band.above } });
-            ymui.box_end(ctx);
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+            const status_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .w(.grow).justify_center());
             const snapshot = app.workers.snapshot(app.workers.index_at(tab));
             try worker_activity.draw_worker_status_row(ctx, snapshot, row_width);
-            ymui.row_end(ctx);
-            _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = band.below } });
-            ymui.box_end(ctx);
+            status_row.end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().at(@src()).h(.{ .fixed = band.below }));
         }
         if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
         if (app.workers.active != active) return;
