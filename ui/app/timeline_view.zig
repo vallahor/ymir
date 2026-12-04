@@ -6045,8 +6045,12 @@ fn message_footer(
 ) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
-    var footer = try tree.begin(ctx, div().h(.{ .fixed = height }).gap(.md).items_center()
-        .at(@src()));
+    const footer_id = try ctx.make_id(@src(), .none);
+    // The selection input runs before the timeline draws, and its hit pad around the text
+    // above reaches into this row: the row's buttons take their presses first.
+    view.selection.add_skip(footer_id);
+    var footer = try tree.begin(ctx, div().with_id(footer_id).h(.{ .fixed = height }).gap(.md)
+        .items_center());
     defer footer.end(ctx);
     const retry_row: ?u32 = if (row.kind == .agent_message)
         if (timeline) |tl| failed_turn_prompt_row(tl, row) else null
