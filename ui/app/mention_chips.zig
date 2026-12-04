@@ -8,6 +8,8 @@ const mention = @import("mention.zig");
 const SERVER_TRIGGERS = &@import("state.zig").TRIGGERS_DEFAULT;
 
 const Allocator = std.mem.Allocator;
+const elements = ymui.elements;
+const div = elements.div;
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 const assert = std.debug.assert;
@@ -793,22 +795,14 @@ pub fn draw_nav_chooser(
     nav: *NavChooser,
 ) Error!NavOutcome {
     if (!nav.open) return .none;
-    _ = try ymui.column_begin(ctx, src, .{
-        .tag = "mention_nav_pop",
-        .width = .{ .fixed = 440 },
-        .padding = .sm,
-        .gap = .xs,
-        .fill = .surface,
-        .border = .thin,
-        .border_color = .border_focus,
-        .radius = .card,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.label(ctx, @src(), nav.heading(), .{
-        .role = .small,
-        .color = .muted,
-        .wrap = .none,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var pop = try tree.begin(ctx, div().with_id(try ctx.make_id(src, .none)).flex_col().tag("mention_nav_pop")
+        .w(.{ .fixed = 440 }).p(.sm).gap(.xs).bg(.surface).border(.thin)
+        .border_color(.border_focus).rounded(.card));
+    defer pop.end(ctx);
+    try pop.lower(ctx, elements.text(nav.heading()).text_role(.small).text_color(.muted)
+        .whitespace_nowrap());
     var chosen: NavOutcome = .none;
     for (nav.items(), 0..) |entry, i| {
         const selected = i == nav.cursor;
@@ -817,28 +811,13 @@ pub fn draw_nav_chooser(
             entry.path;
         const row_id = try ctx.make_id(@src(), .{ .number = i });
         const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
-        try ymui.element.box_open(ctx, row_id, .{
-            .tag = "mention_nav_row",
-            .direction = .column,
-            .width = .grow,
-            .padding_x = .sm,
-            .padding_y = .xs,
-            .fill = if (selected) .selection else if (hit.hovered) .hover else .none,
-            .radius = .round,
-            .semantic = .button,
-            .accessible_label = entry.name,
-        });
-        _ = try ymui.label(ctx, @src(), entry.name, .{
-            .role = .ui,
-            .color = .strong,
-            .wrap = .none,
-        });
-        _ = try ymui.label(ctx, @src(), loc, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        try pop.lower(ctx, div().with_id(row_id).flex_col().tag("mention_nav_row").w(.grow)
+            .px(.sm).py(.xs).bg(if (selected) .selection else if (hit.hovered) .hover else .none)
+            .rounded(.round).semantic(.button).accessible_label(entry.name)
+            .child(elements.text(entry.name).text_role(.ui).text_color(.strong)
+                .whitespace_nowrap())
+            .child(elements.text(loc).text_role(.small).text_color(.muted)
+            .whitespace_nowrap()));
         if (hit.clicked) chosen = nav.jump(entry);
     }
     return chosen;
