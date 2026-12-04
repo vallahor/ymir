@@ -253,8 +253,9 @@ test "settings about: draw_full renders build details, state reveal, and grammar
         info: AboutInfo,
         revealed: bool = false,
         pub fn run(h: *@This(), c: *ymui.Context) ymui.context.Error!void {
-            _ = try ymui.column_begin(c, @src(), .{ .width = .grow, .height = .grow });
-            defer ymui.column_end(c);
+            const column = try ymui.elements.open(c).begin_and_close(c, ymui.elements.div()
+                .at(@src()).flex_col().w(.grow).h(.grow));
+            defer column.end(c);
             if (try draw_full(c, h.info, &.{})) h.revealed = true;
         }
     };
