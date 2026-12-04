@@ -931,20 +931,12 @@ fn trim_tree(job: *Job) void {
 
 fn remove_retained(job: *Job) void {
     const saved = job.source.fields(job.branch);
-    var held: []const u8 = "";
-    const held_buffer = &job.held_buffer;
-    const refused = retained.ready_to_remove(job.io, job.memory, &saved, held_buffer, &held) catch {
+    const refused = retained.ready_to_remove(job.io, job.memory, &saved) catch {
         job.canceled = true;
         return;
     };
     if (refused) |why| {
-        // The paths that hold the tree, as the reference names them
-        // (src/worker_host/cleanup.odin:566 at a0301b53d).
-        job.why = if (held.len == 0) why.cleanup_text() else std.mem.print(
-            &job.why_buffer,
-            "{s} ({s})",
-            .{ why.cleanup_text(), held },
-        ) catch unreachable;
+        job.why = why.cleanup_text();
         return;
     }
     const outcome = git(job.io, job.memory, saved.wt_repo, &.{
@@ -2039,9 +2031,9 @@ test "workers cleanup: a clean status serves while index, HEAD and merge stay; a
     try testing.expect(std.mem.find(u8, s.actor.get(index).cleanup_why, held) != null);
 }
 
-// no reference test: git grep -n "source changed before removal" a0301b53d -- 'src/**/*test*'
-// finds none. The text comes from src/worker_host/cleanup.odin:566 at a0301b53d.
-test "workers cleanup: files that come before the removal hold the tree and are named" {
+// reference: src/worker_host/retained_tree.odin:47 (the recheck after the save) at a0301b53d.
+// The file holds the tree; the refusal does not name it.
+test "workers cleanup: files that come before the removal hold the tree" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2077,7 +2069,7 @@ test "workers cleanup: files that come before the removal hold the tree and are 
     try testing.expectEqual(@as(usize, 2), inline_executor.count);
     try cleaner.finish(&s, inline_executor.tokens[1]);
     try testing.expectEqualStrings(
-        "cleanup pending: source changed before removal (notes.txt)",
+        "cleanup pending: source changed before removal",
         s.actor.get(index).cleanup_why,
     );
     _ = try Io.Dir.cwd().statFile(io, tree, .{});
