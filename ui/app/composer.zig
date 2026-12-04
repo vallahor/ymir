@@ -1305,7 +1305,8 @@ pub const Composer = struct {
         const card = try card_tree.begin_free(ctx, card_box);
         // In cells the field box has no padding: the field sits at its top, as over a spacer.
         var field_tree = elements.open(ctx);
-        const field_box = div().flex_col().w(.grow).h(.grow);
+        // A name, not a position: the footer row is the next positional box in the card.
+        const field_box = div().id("prompt_field").flex_col().w(.grow).h(.grow);
         if (pixels) _ = field_box.px(.toolbar_pad).pt(.sm);
         const field = try field_tree.begin_free(ctx, field_box);
         try composer.undo.reserve(gpa);
