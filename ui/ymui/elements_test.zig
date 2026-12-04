@@ -1170,3 +1170,75 @@ test "elements: a clip box with the caller's child offset records as begin/end" 
         try std.testing.expectEqualStrings(old, new);
     }
 }
+
+/// One code chip in both APIs, as the timeline draws an inline code span: the paint sits
+/// inside the line and the fill is a faint tint.
+const InsetChip = struct {
+    new_api: bool,
+
+    pub fn run(chip: *InsetChip, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .width = .grow,
+            .height = .grow,
+        });
+        defer element.box_end(ctx);
+        if (chip.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, div().bg(.text).rounded(.chip).border(.thin).items_center()
+                .h(.{ .fixed = 20 }).inset_x(0).inset_y(0).paint_inset_y(2).fill_alpha_max(40)
+                .child(text("code")));
+        }
+        const options: element.BoxOptions = .{
+            .fill = .text,
+            .radius = .chip,
+            .border = .thin,
+            .align_y = .center,
+            .height = .{ .fixed = 20 },
+        };
+        const id = try ctx.make_id(@src(), .none);
+        var declaration = element.box_declaration(ctx, options);
+        declaration.layout.padding = .{};
+        try ctx.open(id, declaration, .{
+            .color = options.fill,
+            .radius = options.radius,
+            .border = options.border,
+            .border_color = options.border_color,
+            .paint_inset_y = 2,
+            .fill_alpha_max = 40,
+        });
+        _ = try element.label(ctx, @src(), "code", .{});
+        ctx.close();
+    }
+};
+
+fn chip_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var chip: InsetChip = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &chip);
+    const frame = try renderer.run_frame(ctx, &t, &chip);
+    // The record gives the fill token, not its alpha: the painted fill gives it.
+    var alpha: ?u8 = null;
+    for (frame.commands) |cmd| {
+        if (cmd.kind == .rectangle) alpha = cmd.kind.rectangle.color.a;
+    }
+    return gpa.print("{s}alpha={any}", .{ t.recorded(), alpha });
+}
+
+test "elements: a chip with a paint inset and a fill alpha cap records as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{
+        .pixels(.{ .width = 240, .height = 120 }, 1),
+        .pixels(.{ .width = 240, .height = 120 }, 2),
+        .cells(30, 8),
+    }) |frame_metrics| {
+        const old = try chip_record(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try chip_record(frame_metrics, true);
+        defer gpa.free(new);
+        try expect(std.mem.find(u8, old, "alpha=40") != null);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}
