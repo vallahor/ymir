@@ -521,8 +521,11 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         else
                             .{};
                         try actor.note_set(run, run.state, run.cause, run.@"error", cut);
+                        run.previous_ended_ms = @max(run.previous_ended_ms, run.ended_ms);
+                        run.ended_ms = 0;
+                        run.nudged = false;
+                        try run.set(actor.gpa, "error", "");
                     } else try run.set(actor.gpa, "note", "");
-                    if (needs_retained_check(run)) try run.set(actor.gpa, "error", "");
                     // No text: it goes on from where it was (reference:
                     // src/worker_host/actor.odin:243, :330).
                     const text = if (r.text.len == 0) RETRY_TEXT else r.text;

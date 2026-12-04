@@ -1949,14 +1949,15 @@ pub fn find_or_adopt(scheduler: *Scheduler, id: []const u8) Error!?u32 {
     return scheduler.actor.find(id);
 }
 
-/// An explicit resume can find an ended run after its retained checkout was removed.
+/// Explicit resume also finds failed shared-tree runs and runs with a retained checkout.
 /// A tick does not adopt these rows or start them on its own.
 pub fn find_for_resume(scheduler: *Scheduler, id: []const u8) Error!?u32 {
     if (try scheduler.find_or_adopt(id)) |index| return index;
     var row = try scheduler.db.prepare(
         "SELECT data FROM run WHERE id = ?1 AND state IN ('done','failed','cancelled','died') " ++
             "AND json_extract(data, '$.cleanup') <> 'deleted' " ++
-            "AND (json_extract(data, '$.wt_ref') <> '' OR " ++
+            "AND ((state = 'failed' AND json_extract(data, '$.worktree') = 0) OR " ++
+            "json_extract(data, '$.wt_ref') <> '' OR " ++
             "json_extract(data, '$.wt_saved_path') <> '' OR json_extract(data, '$.wt_restoring') = 1)",
     );
     defer row.finalize();
@@ -3254,6 +3255,45 @@ fn lost_row(db: Db, id: []const u8, state: run_module.State) !void {
     run.created_ms = 1;
     if (state == .sleeping) run.wait_kind = .message;
     try db_module.run_put(db, testing.allocator, &run, "s1", null);
+}
+
+test "workers scheduler: resume a failed worker from its row after restart" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const source: Run = .{
+        .id = "yw_failed",
+        .parent = "sup:s1",
+        .state = .failed,
+        .cause = .provider,
+        .@"error" = "network error",
+        .ended_ms = 42,
+        .turns = 118,
+        .attempts = 1,
+        .plan = 23,
+        .step = 2,
+        .cwd = "/shared/checkout",
+        .told = true,
+    };
+    try db_module.run_put(s.db, testing.allocator, &source, "s1", "last turn");
+    try testing.expectEqual(0, try s.recover());
+    const index = try s.find_for_resume(source.id) orelse return error.MissingFailedRun;
+    try s.send(.{ .@"resume" = .{ .run = index, .text = "" } });
+    const run = s.actor.get(index);
+    try testing.expectEqual(run_module.State.running, run.state);
+    try testing.expectEqualStrings(source.cwd, run.cwd);
+    try testing.expect(!run.worktree);
+    try testing.expectEqual(source.plan, run.plan);
+    try testing.expectEqual(source.step, run.step);
+    try testing.expectEqual(source.turns, run.turns);
+    try testing.expectEqual(source.attempts + 1, run.attempts);
+    try testing.expectEqual(source.ended_ms, run.previous_ended_ms);
+    try testing.expectEqual(0, run.ended_ms);
+    try testing.expectEqualStrings("", run.@"error");
+    const answer = try row_answer(s.db, source.id);
+    defer testing.allocator.free(answer);
+    try testing.expectEqualStrings("last turn", answer);
 }
 
 fn adopted_events(db: Db) !i64 {
