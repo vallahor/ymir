@@ -2943,8 +2943,9 @@ fn draw_child(
         .needs_you = needs_you,
         .paused = app.side.background.meta[i].paused,
     };
-    // The worker's transcript counts win; without a read, the host's counts show.
-    const live = if (current) app.worker_diff.shown(run) else null;
+    // The worker's Diff view read wins (same files and hide-tests switch as the view); without
+    // a read, the host's counts show.
+    const live = if (current) app.worker_diff.shown(run, app.diff.hide_tests) else null;
     const counts: sidebar_detail.DiffCounts = if (live) |transcript| transcript else if (current) .{
         .added = app.workers.meta[i].diff_add,
         .deleted = app.workers.meta[i].diff_del,
