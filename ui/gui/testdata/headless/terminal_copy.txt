@@ -1,0 +1,19 @@
+# A terminal selection belongs to its screen, not the shell or the timeline.
+size 1400 900
+wait "Main"
+key ctrl+`
+wait "ymir$" 10000
+type "printf 'ABCD\\nEFGH\\n'"
+key enter
+wait "=EFGH" 10000
+drag "=EFGH" "=ABCD"
+key cmd+c
+expect-clip "=CD\nEF"
+clip "not the selection"
+rclick "=CD"
+click "=Copy"
+expect-clip "=CD\nEF"
+rclick "=EF"
+click "=Copy as Markdown"
+expect-clip "=```\nCD\nEF\n```"
+quit
