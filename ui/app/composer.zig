@@ -480,7 +480,7 @@ pub const Composer = struct {
     /// Puts `value` in the box with the caret at its end; a longer text keeps its start.
     pub fn set_text(composer: *Composer, value: []const u8) void {
         composer.exclude = false;
-        composer.field_menu.open = false;
+        composer.field_menu.edit.close();
         const kept = markdown.clip_utf8(value, TEXT_BYTES_MAX);
         @memcpy(composer.bytes[0..kept.len], kept);
         composer.len = @intCast(kept.len);

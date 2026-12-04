@@ -258,6 +258,7 @@ pub const FoldEntry = @import("kit/fold_entry.zig");
 pub const ShimmerLabel = @import("kit/shimmer_label.zig");
 pub const Dialog = @import("kit/dialog.zig").Dialog;
 pub const DialogHeader = @import("kit/dialog_header.zig");
+pub const EditMenu = @import("kit/edit_menu.zig");
 
 pub const Input = @import("input.zig");
 
