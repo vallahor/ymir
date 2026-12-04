@@ -441,7 +441,18 @@ tests and `zig fmt` on its files. Model-visible texts are pinned by tests in the
 After S5, run real `code` and `fix` lanes on `lane` with a trial against `plain` and compare with 7.3
 before S8 starts. The baked default table (4.4) changes only by a user decision.
 
-## 9. Open points for the user
+## 9. User decisions (2026-12-04)
+
+The user answered the three open points below on 2026-12-04:
+
+1. Neon high for integration: the `urgent` route falls back to `antigravity/gemini-4-neon` at effort high
+   (a new run with the work in progress committed, never a resume on another provider).
+2. The host makes the decider call: with a strategies skill set, the host runs the `think` model call that
+   returns a strategy name. The caller pays no round; the call is logged and counted in the strategy stats.
+3. D1 is granted: `lane_merge` publishes to main after main approves the exact merge SHA, with a
+   fast-forward only if main still equals the recorded SHA. The gate runs after the merge.
+
+The questions as they were asked:
 
 1. The `urgent` route has no second model (no Neon for merges, lessons 160 and 188). Choice: wait for the
    reset (proposed), or allow Neon high for integration.
