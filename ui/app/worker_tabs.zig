@@ -208,6 +208,8 @@ pub const Meta = struct {
             meta.specialty = .review;
         }
         if (data.running_tool) |tool| {
+            // Older hosts publish the active call without an activity tag.
+            if (meta.activity == .unknown) meta.activity = .tool;
             meta.tool_call.set(tool.call);
             meta.tool_since_ms = tool.since_ms;
         }
