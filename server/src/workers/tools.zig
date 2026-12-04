@@ -33,6 +33,7 @@ const notes_module = @import("../agent/notes.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const status_push = @import("status_push.zig");
 const nets = @import("../nets/root.zig");
+const net_helper = @import("../codemode/net_helper.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -1194,7 +1195,7 @@ pub const WorkerStartOptions = struct {
     restart: run_module.Restart = .transient,
     priority: i32 = 0,
     /// A repeat of a start with the same request id starts nothing and returns the first
-    /// result (docs/nets.md, decision 11); "": none.
+    /// result (docs/workers.md, decision 11); "": none.
     request_id: []const u8 = "",
 };
 
@@ -2244,7 +2245,7 @@ pub const MsgArgs = struct {
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
     /// A send or call: a repeat with the same request id sends nothing and returns the
-    /// mail of the first (docs/nets.md, decision 11); "": none.
+    /// mail of the first (docs/workers.md, decision 11); "": none.
     request_id: []const u8 = "",
     /// The place of a net run that takes the text as a token; `to` is "net_<run>". "": none.
     place: []const u8 = "",
@@ -2715,12 +2716,12 @@ fn outgoing_priority(urgent: bool, kind: db_module.MailKind) db_module.MailPrior
 }
 
 /// The address of a net run: "net_" and the run id.
-const NET_PREFIX = "net_";
+pub const NET_PREFIX = "net_";
 /// The start of a net run's address that routes a msg to the net with no place given.
 const NET_RUN_PREFIX = NET_PREFIX ++ "nr_";
 
 /// msg{to="net_<run>", place, text}: the text, as a Lua string, becomes a token on an inbox
-/// place of the run (docs/nets.md, "Inbox"). The host's driver sees it on the next poke.
+/// place of the run (docs/workers.md, "Inbox"). The host's driver sees it on the next poke.
 fn msg_net(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
     if (!std.mem.startsWith(u8, args.to, NET_PREFIX)) return coordinator.refuse(
         arena,
@@ -2767,6 +2768,168 @@ fn msg_net(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError
             .{ id, why },
         ),
     };
+}
+
+/// The start tokens that the `tokens` field of a net start gives at most, over all places.
+const NET_START_TOKENS_MAX = 256;
+const NET_TOKENS_SHAPE = "start: tokens is a table of place names, each a list of " ++
+    "strings, numbers or booleans: tokens={job={\"first\"}}";
+
+/// start{net=<markdown>, tokens?}: a net run, an actor under the caller. Its address is
+/// "net_<run>": worker{id} shows it, worker{id, cancel=true} stops it, msg{to, place, text}
+/// puts a token, and its end comes to the caller as mail (docs/workers.md, "Nets").
+pub fn net_start(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    text: []const u8,
+    tokens: std.json.Value,
+) Allocator.Error!Result {
+    const start_tokens = net_start_tokens(arena, tokens) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadTokens => return .{ .text = NET_TOKENS_SHAPE, .failed = true },
+        error.TooManyTokens => return .{
+            .text = try arena.print("start: tokens gives at most {d} tokens", .{
+                NET_START_TOKENS_MAX,
+            }),
+            .failed = true,
+        },
+    };
+    var id_buffer: [19]u8 = undefined;
+    const id = coordinator.new_net_id(&id_buffer);
+    const started = nets.engine.start(
+        arena,
+        arena,
+        coordinator.db,
+        id,
+        text,
+        start_tokens,
+        coordinator.caller.id,
+        coordinator.clock.wall_ms(),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{
+            .text = try arena.print("start net failed: {t}", .{err}),
+            .failed = true,
+        },
+    };
+    var run = switch (started) {
+        .run => |run| run,
+        .refused => |refusals| return .{
+            .text = try arena.print("start net refused:\n{s}", .{
+                try net_helper.format_refusals(arena, text, refusals),
+            }),
+            .failed = true,
+        },
+        .failed => |why| return .{
+            .text = try arena.print("start net failed: {s}", .{why}),
+            .failed = true,
+        },
+    };
+    defer run.deinit(arena);
+    const address = try arena.print(NET_PREFIX ++ "{s}", .{run.id});
+    var receipt: std.Io.Writer.Allocating = .init(arena);
+    try net_helper.format_run_receipt(&receipt.writer, &run, null, null);
+    const out = try arena.print(
+        "Started {s}; its end comes as mail. worker{{id=\"{s}\"}}: status; " ++
+            "cancel=true: stop.\n{s}",
+        .{ address, address, receipt.written() },
+    );
+    return .{
+        .text = out,
+        .details_json = try std.json.Stringify.valueAlloc(arena, .{ .run = address }, .{}),
+    };
+}
+
+/// A net run id: "nr_" and the 16 hex digits of a new worker id, so that its address
+/// "net_nr_..." routes a msg to the net (NET_RUN_PREFIX).
+fn new_net_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
+    var worker_buffer: [19]u8 = undefined;
+    const worker_id = coordinator.new_id(&worker_buffer);
+    assert(worker_id.len == buffer.len);
+    buffer.* = worker_buffer;
+    @memcpy(buffer[0..3], "nr_");
+    return buffer;
+}
+
+/// The start tokens of a `tokens` field: each token is the canonical Lua literal of a JSON
+/// string, integer or boolean.
+fn net_start_tokens(
+    arena: Allocator,
+    tokens: std.json.Value,
+) error{ OutOfMemory, BadTokens, TooManyTokens }![]const nets.engine.StartToken {
+    const places = switch (tokens) {
+        .null => return &.{},
+        .object => |object| object,
+        else => return error.BadTokens,
+    };
+    var list: std.ArrayList(nets.engine.StartToken) = .empty;
+    for (places.keys(), places.values()) |place, items| {
+        if (items != .array) return error.BadTokens;
+        for (items.array.items) |item| {
+            if (list.items.len == NET_START_TOKENS_MAX) return error.TooManyTokens;
+            var literal: std.Io.Writer.Allocating = .init(arena);
+            const written = switch (item) {
+                .string => |string| nets.blocks.write_string(&literal.writer, string),
+                .integer => |integer| literal.writer.print("{d}", .{integer}),
+                .bool => |flag| literal.writer.writeAll(if (flag) "true" else "false"),
+                else => return error.BadTokens,
+            };
+            written catch return error.OutOfMemory;
+            try list.append(arena, .{ .place = place, .token = literal.written() });
+        }
+    }
+    return list.items;
+}
+
+/// worker{id="net_<run>", cancel?}: the status of a net run (places, open ops, last error),
+/// or with cancel its stop. Only the caller that started the run cancels it.
+pub fn net_worker(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    address: []const u8,
+    cancel: bool,
+) Allocator.Error!Result {
+    assert(std.mem.startsWith(u8, address, NET_PREFIX));
+    const id = address[NET_PREFIX.len..];
+    return coordinator.net_worker_run(arena, address, id, cancel) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{ .text = try arena.print("worker failed: {t}", .{err}), .failed = true },
+    };
+}
+
+fn net_worker_run(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    address: []const u8,
+    id: []const u8,
+    cancel: bool,
+) nets.engine.Error!Result {
+    const summary = try nets.store.get_run(coordinator.db, arena, id) orelse return .{
+        .text = try arena.print("worker: no net run {s}", .{id}),
+        .failed = true,
+    };
+    var run = try nets.engine.recover(arena, coordinator.db, id);
+    defer run.deinit(arena);
+    if (cancel) {
+        if (!std.mem.eql(u8, summary.owner, coordinator.caller.id)) return .{
+            .text = try arena.print("worker cancel: {s} is not a run you started", .{address}),
+            .failed = true,
+        };
+        try nets.handlers.cancel_open_workers(arena, coordinator, &run);
+        const author = coordinator.caller.id;
+        const now = coordinator.clock.wall_ms();
+        if (!try nets.engine.control(&run, arena, coordinator.db, .stop, author, now)) return .{
+            .text = try arena.print(
+                "worker cancel: the net run {s} is {t}; nothing to cancel",
+                .{ id, run.state },
+            ),
+            .failed = true,
+        };
+        return .{ .text = try arena.print("Done: cancel {s}.", .{address}) };
+    }
+    var receipt: std.Io.Writer.Allocating = .init(arena);
+    try net_helper.format_run_receipt(&receipt.writer, &run, null, null);
+    return .{ .text = receipt.written() };
 }
 
 const NetPut = union(enum) {

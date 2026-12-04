@@ -205,6 +205,27 @@ test "settings plugins: a slash typed in the folder field stays in the field" {
     try testing.expectEqualStrings("/opt/p", plugins.path());
 }
 
+// no reference test: the headless scripts field_menu.txt:25-29 and text_edit_basics.txt:50-54
+// open Settings with Command comma, click its search field and type there.
+test "settings shortcut: after Command comma the search field takes typed text" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const mac = @import("builtin").os.tag == .macos;
+    const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
+    try screen.t.write_text("hello");
+    try screen.settle();
+    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = ',', .mods = command } });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "settings_search_input");
+    try screen.settle();
+    try screen.t.write_text("font");
+    try screen.settle();
+    const window = &screen.app.settings_window;
+    try testing.expectEqualStrings("font", window.bytes[0..window.len]);
+    try testing.expectEqualStrings("hello", screen.app.composer.text());
+}
+
 test "settings shortcut: Command comma toggles the page unless a card owns the keys" {
     var screen: Screen = .{};
     try screen.init(pixels);

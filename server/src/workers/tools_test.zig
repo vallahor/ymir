@@ -256,7 +256,7 @@ test "workers tools: a start with a request id starts once and returns the first
 }
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
-// spec: docs/nets.md:457 (a `worker` handler takes `task` and the optional `model` only)
+// spec: docs/workers.md:541 (a `worker` handler takes `task` and the optional `model` only)
 // spec: docs/nets/examples/lane-gate-merge.md:32 (`work.run` returns `{task = ...}`)
 test "workers tools: a net worker handler starts a run with only task and model" {
     var rig: Rig = undefined;
@@ -281,7 +281,7 @@ test "workers tools: a net worker handler starts a run with only task and model"
 }
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
-// spec: docs/nets.md:457
+// spec: docs/workers.md:541
 test "workers tools: a net worker handler passes its scout or scout_skip on" {
     var rig: Rig = undefined;
     try rig.init();
@@ -313,7 +313,7 @@ test "workers tools: a net worker handler passes its scout or scout_skip on" {
 }
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
-// spec: docs/nets.md:592 (`stop` cancels the open operations: it ends a worker run)
+// spec: docs/workers.md:676 (`stop` cancels the open operations: it ends a worker run)
 test "workers tools: a net stop ends the worker run of an open worker operation" {
     var rig: Rig = undefined;
     try rig.init();
@@ -368,7 +368,7 @@ const NET_WORKER =
 ;
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
-// spec: docs/nets.md:594
+// spec: docs/workers.md:678
 test "workers tools: a net stop from the wire ends the worker run of an open worker operation" {
     var rig: Rig = undefined;
     try rig.init();
@@ -462,7 +462,7 @@ fn job_tokens(rig: *Rig, id: []const u8) ![]const []const u8 {
 }
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
-// spec: docs/nets.md:66
+// spec: docs/workers.md:150
 test "workers tools: a msg to a net puts its text as a token on an inbox place" {
     var rig: Rig = undefined;
     try rig.init();

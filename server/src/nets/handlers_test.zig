@@ -589,9 +589,9 @@ test "inbox lane handoff checks the send and link at the returned clean tip" {
     const limit = std.Io.Limit.limited(@import("markdown.zig").FILE_BYTES_MAX);
     const path = "docs/nets/examples/inbox-lane.md";
     const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit);
-    const note = try std.Io.Dir.cwd().readFileAlloc(io, "docs/nets.md", arena, limit);
+    const note = try std.Io.Dir.cwd().readFileAlloc(io, "docs/workers.md", arena, limit);
     try fixture.tmp.dir.createDirPath(io, "repo/wt/docs");
-    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/docs/nets.md", .data = note });
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/docs/workers.md", .data = note });
     const setup = try fixture.bash(.none, null, .{ .cmd = "git add . && " ++
         "git -c user.name=t -c user.email=t@t commit -qm note" });
     try testing.expectEqual(0, setup.exit_code);
@@ -695,7 +695,7 @@ test "pinned verifier checks NW1 at two commits without a worker" {
     const limit = std.Io.Limit.limited(@import("markdown.zig").FILE_BYTES_MAX);
     const path = "docs/nets/examples/pinned-verifier.md";
     const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit);
-    const good = try std.Io.Dir.cwd().readFileAlloc(io, "docs/nets.md", arena, limit);
+    const good = try std.Io.Dir.cwd().readFileAlloc(io, "docs/workers.md", arena, limit);
     const wrong = try std.mem.replaceOwned(u8, arena, good, "tools_test.zig#L523", "wrong.zig#L1");
     try fixture.tmp.dir.createDirPath(io, "repo/wt/docs");
     var refusal: store.Refusal = .{};
@@ -703,7 +703,7 @@ test "pinned verifier checks NW1 at two commits without a worker" {
     defer db.close();
     var good_tip: []const u8 = "";
     for ([_][]const u8{ good, wrong }, 0..) |note, i| {
-        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/docs/nets.md", .data = note });
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/docs/workers.md", .data = note });
         const commit = try fixture.bash(.none, null, .{ .cmd = "git add . && " ++
             "git -c user.name=t -c user.email=t@t commit -qm note" });
         try testing.expectEqual(0, commit.exit_code);
@@ -761,7 +761,7 @@ fn eval_args(
 }
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
-// spec: docs/nets.md:457
+// spec: docs/workers.md:541
 test "nets handlers: a worker takes scout recipes as JSON and a scout_skip reason" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

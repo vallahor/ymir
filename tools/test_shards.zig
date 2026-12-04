@@ -148,7 +148,7 @@ fn stage_inputs(io: Io, project: []const u8) !void {
     defer dest.close(io);
     for ([_][]const u8{
         "docs/design/round-table.md",
-        "docs/nets.md",
+        "docs/workers.md",
         "docs/nets/lane.md",
         "docs/nets/integrate.md",
         "server/src/codemode/testdata/match_corpus.lua",
