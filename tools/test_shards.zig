@@ -86,7 +86,7 @@ fn run_lane(init: std.process.Init, config: Config, lane: Lane, finished: *Io.Ev
     const cache = try gate.user_cache_dir(arena, init.environ_map) orelse return error.NoCacheBase;
     try safe_root.require(arena, io, .{ .root = cache });
     try Io.Dir.cwd().createDirPath(io, cache);
-    const root = try gate.private_root(arena, io, cache, "tv2");
+    const root = try gate.private_root(arena, io, cache, "server-test-shards");
     errdefer Io.Dir.cwd().deleteTree(io, root) catch |err|
         std.log.err("test_shards: removing {s}: {t}", .{ root, err });
     const failed = try run_in_root(init, arena, config, lane, root);
@@ -104,12 +104,17 @@ fn run_in_root(
     const io = init.io;
     const home = try arena.print("{s}/h", .{root});
     const tmp = try arena.print("{s}/t", .{root});
-    const project = try arena.print("{s}/p", .{root});
+    const project = try arena.print("{s}/project", .{root});
     const paths = [_][]const u8{ home, tmp, project };
     try safe_root.require(arena, io, .{ .root = root, .paths = &paths });
     for (paths) |path| try Io.Dir.createDirAbsolute(io, path, .default_dir);
     try safe_root.init_git(arena, io, root, project);
     try safe_root.require(arena, io, .{ .root = root, .project = project, .paths = &paths });
+    // Test fixtures under .zig-cache/tmp ask git for changed files. The real checkout ignores
+    // this directory. Without its ignore rules, spill files appear as test-induced changes.
+    var cwd = try Io.Dir.openDirAbsolute(io, project, .{});
+    defer cwd.close(io);
+    try Io.Dir.cwd().copyFile(".gitignore", cwd, ".gitignore", io, .{});
     if (lane == .serial) try stage_inputs(io, project);
 
     // Do not give child processes the worker's state DB, credentials, git overrides or caches.
