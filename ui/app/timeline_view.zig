@@ -1869,9 +1869,7 @@ pub const View = struct {
         try view.add_output(gpa, row, layout);
     }
 
-    /// Marks the last line of each unwrapped code block and output from line `first` that is
-    /// wider than its view, as the draw measures them (`draw_fence`, `output_sideways`).
-    /// reference: src/gui/app_markdown.odin:567 and src/gui/app_tools.odin:715
+    /// Only code fences reserve room. Tool output paints its bar over the bottom inset.
     fn mark_sideways_room(
         view: *View,
         timeline: *const Timeline,
@@ -1885,15 +1883,15 @@ pub const View = struct {
         var i: usize = 0;
         while (i < lines.len) {
             const head = lines[i];
-            if (head.kind != .code and head.kind != .output) {
+            if (head.kind != .code) {
                 i += 1;
                 continue;
             }
             const row = timeline.row(head.row);
-            const wraps = if (head.kind == .code)
-                view.fence_wraps(.{ .row = head.row, .start = head.block_start }, layout.wrap_lines)
-            else
-                view.out_wraps(head.row, layout.wrap_lines);
+            const wraps = view.fence_wraps(.{
+                .row = head.row,
+                .start = head.block_start,
+            }, layout.wrap_lines);
             var widest: f32 = 0;
             var j = i;
             while (j < lines.len) : (j += 1) {
@@ -1901,10 +1899,7 @@ pub const View = struct {
                 if (line.kind != head.kind or line.row != head.row) break;
                 if (line.block_start != head.block_start or line.input != head.input) break;
                 const part = clip(view_part_of(view, line, row));
-                const width = if (line.kind == .code)
-                    @as(f32, @floatFromInt(markdown.tab_fwd(part, part.len))) * cell_w
-                else
-                    mono_width(measure, part);
+                const width = @as(f32, @floatFromInt(markdown.tab_fwd(part, part.len))) * cell_w;
                 widest = @max(widest, width);
             }
             if (!wraps and widest > view_w) lines[j - 1].hbar = true;
@@ -3530,7 +3525,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
                     4 * scale;
                 b.body += rich.FENCE_PAD_Y * scale;
             }
-            if (last_out) b.after += rich.FENCE_PAD_Y * scale + hbar_room(line, scale);
+            if (last_out) b.after += rich.FENCE_PAD_Y * scale;
         },
         .output_bar => {
             b.before = 4 * scale;
