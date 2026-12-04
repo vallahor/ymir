@@ -192,11 +192,7 @@ pub fn draw(
     const counts_w = (if (detail.added.len > 0) ctx.text_size(.mono, detail.added).width else 0) +
         (if (detail.added.len > 0 and detail.deleted.len > 0) gap_run else 0) +
         (if (detail.deleted.len > 0) ctx.text_size(.mono, detail.deleted).width else 0);
-    // The kind icon before the line: a square as tall as the mono line, then one run gap.
-    const kind_icon = now.kind.icon();
-    const kind_side = if (kind_icon != .none) ctx.text_size(.mono, "M").height else 0;
-    const kind_w = if (kind_icon != .none) kind_side + gap_run else 0;
-    const status_room = @max(0, col_width - status_indent - counts_w - kind_w);
+    const status_room = @max(0, col_width - status_indent - counts_w);
     var status_fit_buf: [worker_activity.NOW_BYTES_MAX + 4]u8 = undefined;
     var detail_fit_buf: [worker_activity.NOW_BYTES_MAX + 4]u8 = undefined;
     var status_tip_buf: [DETAIL_BYTES_MAX * 2 + worker_activity.NOW_BYTES_MAX * 2]u8 = undefined;
@@ -214,8 +210,6 @@ pub fn draw(
         .ready = diff.ready,
         .status_indent = status_indent,
         .gap_run = gap_run,
-        .kind_icon = kind_icon,
-        .kind_side = kind_side,
         .status = sidebar_mod.fit_text(
             ctx,
             .mono,
@@ -245,9 +239,6 @@ const Line = struct {
     ready: bool,
     status_indent: f32,
     gap_run: f32,
-    /// What the worker does, before the status; `.none`: no icon.
-    kind_icon: ymui.command.Icon,
-    kind_side: f32,
     status: []const u8,
     now_detail: []const u8,
     now_detail_color: ColorToken,
@@ -258,11 +249,6 @@ const Line = struct {
         const detail = &line.detail;
         const row = div().w_full().items_center();
         if (line.status_indent > 0) _ = row.child(div().w(.{ .fixed = line.status_indent }));
-        if (line.kind_icon != .none) {
-            _ = row.child(ymui.components.IconTile.new(line.kind_icon, line.kind_side)
-                .icon_size(.small).text_color(detail.color));
-            if (line.gap_run > 0) _ = row.child(div().w(.{ .fixed = line.gap_run }));
-        }
         _ = row.child(div().w_full().overflow_x_hidden()
             .tooltip_with(line.status_tip, .{ .side = .above })
             .child(stat(line.status, detail.color)));

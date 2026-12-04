@@ -238,7 +238,7 @@ fn check_frame(driver: *Driver, ctx: *Context, app: *App, main: State, worker: S
     try expect(w.contains(close.center()) and label.x + label.width <= close.x);
     try expect_ink(image, label, worker_fill);
     try expect_ink(image, close, worker_fill);
-    // A plain worker shows its role icon, the diamond, before the caption (lesson 205, user
+    // A plain worker shows its role icon, the square, before the caption (lesson 205, user
     // decision 2026-12-04); a pinned tab also shows its pin there. Stay inside the straight
     // sides and middle height, so the tab edge or its foot cannot supply ink.
     const lead = w.x + 6;
@@ -544,7 +544,7 @@ test "sidebar paint: the worker arrow ink centers on the whole row at both densi
         for (ctx.commands.items) |c| {
             if (c.kind != .text or c.data == .none) continue;
             const data = ctx.data.items[@backingInt(c.data)];
-            if (data.icon == .diamond and row.contains(c.box.center())) arrow = c.box;
+            if (data.icon == .square and row.contains(c.box.center())) arrow = c.box;
         }
         const tile = gui.paint.pixel_rect(arrow orelse return error.MissingArrow, scale);
         const fill = gui.paint.pixel_rect(row, scale);
