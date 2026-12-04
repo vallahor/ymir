@@ -2,7 +2,6 @@
 # A gap of this GUI against the reference scripts is not a bug: each line names the missing part.
 real_approval: the fake provider has no --rules (the model's write call)
 real_reconnect: right pane: no host strip and no Restart host flow
-audit_usage_pace: audit: F3a (ui-audit-1204.md): "Under pace" is drawn in diff_add #14221d, want a text tone (line 10)
 audit_usage_weekly_only: audit: F3b (ui-audit-1204.md): an idle 0 % 5h window with no reset draws "5-hour limit" (line 10)
 a11y_keys_commits: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_menus: workers fixture runs; fails at line 9: still drawn after 5000 ms
