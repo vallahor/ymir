@@ -75,7 +75,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `TextLink` | kit/text_link.zig | ComponentsPage.zig:220 | 3 |
 | `DiffStat` | kit/diff_stat.zig | ComponentsPage.zig:266 | 20 |
 | `ListRow` | kit/list_row.zig | ComponentsPage.zig:286 | 1 |
-| `OverlayBar` | kit/overlay_bar.zig | ComponentsPage.zig section_kit_status | 7 |
+| `OverlayBar` | kit/overlay_bar.zig | ComponentsPage.zig section_kit_status | 9 |
 | `Picker` | kit/picker.zig | ComponentsPage.zig:283 | 2 |
 | `ToastCard` | kit/toast_card.zig | none | 5 |
 | `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs | — |
@@ -403,9 +403,11 @@ var row = ListRow.new().key(index).tag(frame_tag(window, "file", index))
 
 The sideways scrollbar of a box whose lines are wider than its view: a thin thumb over the
 bottom of the box. It floats, so the box keeps its height with or without the bar. It shows
-while the box is hovered or its thumb held, and fades out over 200 ms after a scroll. The
-caller owns the content and the offset; the bar reads the sideways wheel (Shift + wheel too)
-and the thumb drag. Tool output, the Diff view and the file preview use it.
+while the box is hovered (`shown`), the bar itself is hovered or its thumb held, and fades
+out over 200 ms after the pointer leaves or a scroll. The caller owns the content and the
+offset; the bar reads the sideways wheel (Shift + wheel too) and the thumb drag. A list ends
+its rows `OverlayBar.band_height(ctx)` above the box's bottom, so the bar covers no row text.
+Tool output, the Diff view and the file preview use it.
 
 - Begin/end: `bar.wheel(ctx, target)`, `OverlayBar.drag(&grab, ctx, id, box, &bar)`,
   `OverlayBar.draw(ctx, id, tag, box, shown, bar)`.
