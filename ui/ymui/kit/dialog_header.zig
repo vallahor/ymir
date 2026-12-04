@@ -47,8 +47,7 @@ pub fn body(width: element.Sizing) Element {
 /// The row in begin/end code, with the id that `src` gives a box there; true when the close
 /// button fired.
 pub fn show(ctx: *Context, comptime src: SourceLocation, title: []const u8, look: Look) Error!bool {
-    var tree = elements.open(ctx);
-    const row = try tree.begin_and_close(ctx, new(title, look).at(src));
+    const row = try elements.open(ctx).begin_and_close(ctx, new(title, look).at(src));
     defer row.end(ctx);
     return IconButton.button(ctx, @src(), .close, .{
         .size = .medium,
