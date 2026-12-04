@@ -80,6 +80,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `ToastCard` | kit/toast_card.zig | none | 5 |
 | `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs | — |
 | `DialogHeader` | kit/dialog_header.zig | ComponentsPage.zig section_kit | 6 |
+| `EditMenu` | kit/edit_menu.zig | ComponentsPage.zig section_kit_status | 3 |
 
 `SettingsPage` and `ToastCard` have no gallery entry yet.
 
@@ -417,6 +418,24 @@ Tool output, the Diff view and the file preview use it.
 bar.wheel(ctx, target);
 kit.OverlayBar.drag(&files.bar_grab, ctx, bar_id, visible, &bar);
 try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", visible, shown, bar);
+```
+
+### EditMenu
+
+The right-click edit menu of a text surface: a card that opens at the press point. When the
+card does not fit to the right or below, it ends at the point instead; when neither fits, it
+moves inside the window. The caller gives the rows (Cut, Copy, Paste, Select All and its own
+rows) and runs the picked row. The menu owns its place, its card and its dismissal: Escape, a
+press outside the card or a lost focus closes it. The prompt, the settings fields and the
+terminal use it.
+
+- Begin/end: `menu.open_at(point)` on the right press, `menu.take_input(ctx)` while open,
+  `menu.draw(ctx, src, tag, rows)` returns the index of the picked row.
+
+```zig
+// ui/app/field_menu.zig draw_menu
+const index = try menu.draw(ctx, @src(), tag, menu_rows(prompt, enabled, &rows)) orelse
+    return null;
 ```
 
 ### OptionRow
