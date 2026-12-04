@@ -82,6 +82,8 @@ const Hit = struct {
     file: u32,
     y: f32,
     text_x: f32,
+    /// The width of the code cut at the left by the file's sideways scroll.
+    skip_x: f32 = 0,
 };
 
 pub const Body = struct {
@@ -102,6 +104,9 @@ pub const Body = struct {
     pick: Pick = .none,
     first: u32 = 0,
     wheel_remainder: f32 = 0,
+    /// The file under the pointer of this frame's sideways wheel, and the wheel's sum in lines.
+    sideways_file: ?u32 = null,
+    sideways: f32 = 0,
 
     pub fn input(
         body: *Body,
@@ -116,7 +121,17 @@ pub const Body = struct {
             if (ctx.match(event, target, @src()) != .yes) continue;
             const position = switch (event.data) {
                 .wheel => |wheel| {
-                    const rows = ymui.scroll.wheel_rows(&body.wheel_remainder, wheel.delta.y);
+                    const down, const right = ymui.scroll.wheel_axes(wheel);
+                    if (right != 0) {
+                        const y = wheel.position.y - target.box.y;
+                        for (body.hits[0..body.count]) |hit| {
+                            if (y < hit.y or y >= hit.y + g.pitch) continue;
+                            body.sideways_file = hit.file;
+                            body.sideways += right;
+                            break;
+                        }
+                    }
+                    const rows = ymui.scroll.wheel_rows(&body.wheel_remainder, down);
                     const next = @as(i64, body.first) + rows;
                     body.first = @intCast(std.math.clamp(next, 0, std.math.maxInt(u32)));
                     ctx.handle(event, @src());
@@ -131,7 +146,7 @@ pub const Body = struct {
             for (body.hits[0..body.count]) |hit| {
                 if (y < hit.y or y >= hit.y + g.pitch) continue;
                 const x = position.x - target.box.x - hit.text_x;
-                const col: u32 = @intFromFloat(@round(@max(0, x) / g.advance));
+                const col: u32 = @intFromFloat(@round((@max(0, x) + hit.skip_x) / g.advance));
                 const source = store.original(hit.row);
                 const pos: sel.Position = .{ .row = hit.row, .byte = sel.byte_at(source, col) };
                 if (event.data == .mouse and event.data.mouse.action == .press) {
@@ -481,6 +496,7 @@ pub const Body = struct {
         i: u32,
         y: f32,
         marks: Marks,
+        shift: f32,
     ) Error!void {
         const row = store.row(i);
         const gutter = g.gutter(store.section(file).digits);
@@ -551,10 +567,12 @@ pub const Body = struct {
         try line_row.lower(ctx, stripe(g.text_pad, g.pitch, .none, null));
         const line = store.text(i);
         const spans = store.spans(i);
+        // The sideways scroll cuts the code at the left; the gutter stays.
+        const skip = ymui.text_wrap.cut_start(ctx.measure.?, .mono, line, shift);
         if (selected) |range| {
-            const lo = sel.display_byte(source, range[0]);
-            const hi = sel.display_byte(source, range[1]);
-            try code(ctx, line[0..lo], 0, spans, .none);
+            const lo = @max(skip, sel.display_byte(source, range[0]));
+            const hi = @max(lo, sel.display_byte(source, range[1]));
+            try code(ctx, line[skip..lo], skip, spans, .none);
             try code(ctx, line[lo..hi], lo, spans, if (marked) .none else .text_selection);
             try code(ctx, line[hi..], hi, spans, .none);
         } else if (row.kind == .gap and row.gap > 0) {
@@ -562,7 +580,7 @@ pub const Body = struct {
             const label = std.mem.print(&buffer, "{d} unmodified lines", .{row.gap}) catch
                 unreachable;
             _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .faint });
-        } else try marked_code(ctx, line, spans, marks);
+        } else try marked_code(ctx, line, skip, spans, marks);
         line_row.end(ctx);
         if (body.count < VISIBLE_MAX and row.kind != .gap and row.kind != .note) {
             body.hits[body.count] = .{
@@ -570,6 +588,7 @@ pub const Body = struct {
                 .file = file,
                 .y = y,
                 .text_x = gutter + g.separator + g.text_pad,
+                .skip_x = if (skip == 0) 0 else ctx.text_advance(.mono, line[0..skip]),
             };
             body.count += 1;
         }
@@ -635,13 +654,14 @@ fn code(
 fn marked_code(
     ctx: *Context,
     line: []const u8,
+    from: u32,
     spans: []const patch.Span,
     marks: Marks,
 ) Error!void {
-    var at: u32 = 0;
+    var at: u32 = from;
     const pixels = ctx.metrics.unit == .pixel;
     for (marks.hits, 0..) |hit, n| {
-        const start = @min(hit.start, line.len);
+        const start = @max(from, @min(hit.start, line.len));
         const end = @min(hit.end, line.len);
         if (start < at or end <= start) continue;
         try code(ctx, line[at..start], at, spans, .none);
@@ -714,7 +734,7 @@ test "diff body: Targino selection uses Visual bg #2d1524; other themes keep the
         store: *const patch.Store,
         pub fn run(self: *@This(), c: *Context) Error!void {
             const g = Geometry.of(c, @import("spacing.zig").CODE_FONT_DEFAULT);
-            try self.body.draw_line(self.store, c, g, 0, 0, 0, .{});
+            try self.body.draw_line(self.store, c, g, 0, 0, 0, .{}, 0);
         }
     };
 

@@ -5259,7 +5259,7 @@ pub const App = struct {
             .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
                 app.focus == .composer and !app.layout_dialog.open and
-                !app.diff.body.comment_open and !app.status.more.focused(ctx) and
+                !app.settings_window.shown and !app.diff.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette) or
                     (popup == .card and !app.card.armed and !app.card.ask.active() and
