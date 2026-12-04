@@ -897,6 +897,46 @@ fn add_ui(
         fff_install,
         &gui_module,
     );
+    if (gui_module != null and target.query.isNative()) {
+        const gm = gui_module.?;
+        const module = b.createModule(.{
+            .root_source_file = b.path("tools/profile_routes.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{
+                .{ .name = "gui", .module = gm },
+                .{ .name = "ymui", .module = ymui },
+                .{ .name = "ymir_app", .module = app },
+                .{ .name = "ymir_client", .module = client },
+                .{ .name = "ymir_server", .module = server },
+            },
+        });
+        const profile = b.addExecutable(.{ .name = "profile-routes", .root_module = module });
+        const sdl = b.dependency("sdl", .{ .target = b.graph.host, .optimize = optimize });
+        profile.root_module.linkLibrary(sdl.artifact("SDL3"));
+        check.dependOn(&b.addExecutable(.{
+            .name = "check-profile-routes",
+            .root_module = profile.root_module,
+        }).step);
+        const run = b.addRunArtifact(profile);
+        run.clearEnvironment();
+        const allowed_env = [_][]const u8{
+            "PATH",            "YMIR_FFF_LIB",    "YMIR_SCRATCH", "DISPLAY",
+            "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "SYSTEMROOT",
+        };
+        for (allowed_env) |key| {
+            if (b.graph.environ_map.get(key)) |value| run.setEnvironmentVariable(key, value);
+        }
+        if (b.graph.environ_map.get("YMIR_SCRATCH")) |scratch| {
+            run.setEnvironmentVariable("HOME", scratch);
+            run.setEnvironmentVariable("TMPDIR", scratch);
+            run.setEnvironmentVariable("YMIR_STATE_DIR", b.pathJoin(&.{ scratch, "state" }));
+        }
+        run.has_side_effects = true;
+        run.addPassthruArgs();
+        b.step("profile_routes", "Trace the private GUI and runner fixture").dependOn(&run.step);
+    }
     // The frame time and allocations of the begin/end API against the element API.
     const elements_bench_options = b.addOptions();
     elements_bench_options.addOption(bool, "has_gui", gui_module != null);
