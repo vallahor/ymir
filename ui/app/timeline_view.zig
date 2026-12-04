@@ -2703,7 +2703,7 @@ pub const View = struct {
         if (has_executed) {
             if (!try view.add(gpa, .{ .row = row.index, .kind = .input_toggle })) return false;
         }
-        // The server's display of a script shows instead of the script; Copy keeps the script.
+        // Copy uses this same display; the tool arguments still hold the original script.
         const display = if (show_executed) null else try view.lua_display_of(gpa, row);
         const input = if (show_executed)
             row.executed
@@ -2717,6 +2717,7 @@ pub const View = struct {
             .kind = .language,
             .input = true,
             .executed = show_executed,
+            .display = display != null,
             .fence_icon = fence_icon(input_language(row)),
         };
         if (!try view.add(gpa, header)) return false;
@@ -4807,7 +4808,11 @@ fn draw_fence(
                         .tag = "copy_fence",
                         .tooltip_text = if (copied) "" else "Copy code",
                     })) {
-                        try ctx.copy(body);
+                        const shown = if (initial.display)
+                            view.lua_displays.get(row.index)
+                        else
+                            null;
+                        try ctx.copy(if (shown) |display| display.text else body);
                         view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
                         ctx.refresh(@src());
                     }
