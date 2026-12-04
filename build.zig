@@ -440,6 +440,24 @@ pub fn build(b: *std.Build) void {
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
     const check_tests = b.addTest(.{ .root_module = server });
     const check = b.step("check", "Type check the server and its tests");
+    const lint_module = tool_module(b, "ui_lint");
+    lint_module.addAnonymousImport("owners", .{
+        .root_source_file = b.path("ui/ymui/kit/owners.zig"),
+    });
+    const lint = b.addRunArtifact(b.addExecutable(.{
+        .name = "ui_lint",
+        .root_module = lint_module,
+    }));
+    lint.addDirectoryArg(b.path("ui"));
+    const lint_step = b.step("ui_lint", "Check kit ownership and count old UI calls");
+    lint_step.dependOn(&lint.step);
+    check.dependOn(lint_step);
+    const lint_tests = b.addRunArtifact(b.addTest(.{
+        .root_module = lint_module,
+        .filters = test_filters,
+    }));
+    b.step("ui_lint_test", "Test the UI lint rules").dependOn(&lint_tests.step);
+    test_step.dependOn(&lint_tests.step);
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
     const version_tests = b.addTest(.{ .root_module = version_module, .filters = test_filters });

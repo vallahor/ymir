@@ -1009,6 +1009,7 @@ fn tab_begin(
 ) Error!ymui.Id {
     const outline = tab_outline(ctx);
     const id = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .text = @tagName(tab) },
         .tag = @tagName(tab),
         .height = .{ .fixed = sizes.tab_height },
         .insets = insets,

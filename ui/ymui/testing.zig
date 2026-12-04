@@ -271,6 +271,12 @@ pub const Testing = struct {
     }
 
     pub fn end_frame(t: *Testing, frame: *const Frame) !void {
+        if (frame.duplicate_source) |src| {
+            std.debug.print("{s}:{d}:{d}: duplicate id in {s}; give the call a key\n", .{
+                src.file, src.line, src.column, src.fn_name,
+            });
+            return error.DuplicateId;
+        }
         try record(frame, &t.output.writer);
         t.script.events.clear();
         t.frames += 1;

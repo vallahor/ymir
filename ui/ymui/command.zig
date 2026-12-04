@@ -817,6 +817,8 @@ pub const Frame = struct {
     refresh: ?std.lang.SourceLocation = null,
     /// The time (ms, the clock of the input) when a frame is due, if one is.
     wake_at_ms: ?u64 = null,
+    /// The first duplicate id not in the named legacy list. Not part of the frame record.
+    duplicate_source: ?std.lang.SourceLocation = null,
 
     pub fn shape(frame: *const Frame, index: ShapeIndex) Shape {
         return frame.shapes[@backingInt(index)];

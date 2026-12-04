@@ -629,7 +629,7 @@ fn draw_tab(
 ) Error!void {
     const pixel = ctx.metrics.unit == .pixel;
     const pill = options.variant == .pill;
-    var look = element_file.resolve(ctx, if (pill) .subtle else .tab, .none, states);
+    var look = element_file.resolve(ctx, if (pill) .subtle else .tabs_item_look, .none, states);
     look.radius = if (pill) .pill else .none;
     look.border = if (pixel and states.focus) .focus else .none;
     if (states.focus) look.look.border = .focus;
