@@ -684,7 +684,7 @@ fn perform_intent(
         },
         .find_files => try find_files(app, client, arena),
         .list_paths => try list_paths(app, client, arena, app.files_session()),
-        .read_path => try read_path(app, client, arena, app.files_session()),
+        .read_path => try read_path(app, client, arena, app.current()),
         .find_symbols => try find_symbols(app, client, arena),
         .grammars_status => |reason| try grammars_status(app, client, arena, reason),
         .grammars_install => try grammars_install(app, client, arena),
@@ -2227,6 +2227,7 @@ pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const
     if (!client.serves(.@"fs/read")) return app.files.missing();
     const result = client.call(arena, .@"fs/read", .{
         .session = id,
+        .worker = if (app.active_worker_tab()) |tab| app.worker_tab_id(tab) else null,
         .path = path,
         .range = .{ .offset = 0, .length = @import("files_view.zig").SOURCE_BYTES_MAX },
     }) catch |err| {
@@ -2299,6 +2300,7 @@ pub fn read_ask_excerpts(app: *App, client: *Client, arena: Allocator) Error!voi
         }
         const result = client.call(arena, .@"fs/read", .{
             .session = session,
+            .worker = if (app.active_worker_tab()) |tab| app.worker_tab_id(tab) else null,
             .path = req.path,
             .line_range = .{
                 .start = req.start_line,

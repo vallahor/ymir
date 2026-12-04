@@ -9133,6 +9133,143 @@ test "runner: fs/read enforces read policy and serves bounded line_range excerpt
     try testing.expectEqual(@as(usize, 1), count(bad2, "\"kind\":\"invalid_params\""));
 }
 
+fn record_read_worker(fixture: *Fixture, runner: *Runner) !void {
+    const folder = ".ymir/local/worktrees/yw_read";
+    try fixture.tmp.dir.createDirPath(testing.io, folder);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "notes", .data = "main file" });
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = folder ++ "/notes",
+        .data = "worker",
+    });
+    const path = try std.fs.path.join(testing.allocator, &.{ fixture.root, folder });
+    defer testing.allocator.free(path);
+    try @import("../workers/db.zig").run_put(runner.project_db, testing.allocator, &.{
+        .id = "yw_read",
+        .task = "read notes",
+        .name = "reader",
+        .worktree = true,
+        .wt_path = path,
+        .state = .done,
+        .created_ms = T0,
+    }, "s_1", null);
+}
+
+const WORKER_READ = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fs/read\",\"params\":{" ++
+    "\"session\":\"s_1\",";
+
+test "runner: fs/read worker selects the file from its worktree" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try record_read_worker(fixture, &runner);
+    const reply = try send(fixture, &runner, WORKER_READ ++
+        "\"worker\":\"yw_read\",\"path\":\"notes\"}}");
+    defer testing.allocator.free(reply);
+    try testing.expectEqual(1, count(reply, "\"text\":\"worker\""));
+}
+
+test "runner: fs/read worker checks policy on the worker copy, not the main copy" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const worker_path = ".ymir/local/worktrees/yw_read/notes";
+    const rules = try arena.print(
+        "{{\"rules\":[{{\"deny\":\"file.read {s}/{s}\"}}]}}",
+        .{ fixture.root, worker_path },
+    );
+    const roots: @import("../policy/action.zig").Roots = .{
+        .project = fixture.root,
+        .workspace = fixture.root,
+    };
+    const policy = try Policy.load(testing.allocator, &.{rules}, roots);
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
+    defer gate.deinit();
+    gate.roots = roots;
+    var options = fixture.options(fixture.root, null);
+    options.policy = gate.policy_sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try record_read_worker(fixture, &runner);
+    const private_text = "content from the denied worker file";
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = worker_path, .data = private_text });
+    const allowed = try send(fixture, &runner, WORKER_READ ++ "\"path\":\"notes\"}}");
+    defer testing.allocator.free(allowed);
+    try testing.expectEqual(1, count(allowed, "\"text\":\"main file\""));
+    const denied = try send(fixture, &runner, WORKER_READ ++
+        "\"worker\":\"yw_read\",\"path\":\"notes\"}}");
+    defer testing.allocator.free(denied);
+    try testing.expectEqual(1, count(denied, "\"kind\":\"forbidden\""));
+    try testing.expectEqual(0, count(denied, "\"result\":"));
+    try testing.expectEqual(0, count(denied, private_text));
+}
+
+test "runner: fs/read worker refuses an unknown id and paths outside its worktree" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    // The run exists, but only in another project with the same parent session id.
+    const other = try Fixture.init();
+    defer other.deinit();
+    var other_runner = try other.open();
+    defer other_runner.close();
+    try record_read_worker(other, &other_runner);
+    const foreign = try send(fixture, &runner, WORKER_READ ++
+        "\"worker\":\"yw_read\",\"path\":\"notes\"}}");
+    defer testing.allocator.free(foreign);
+    try testing.expectEqual(1, count(foreign, "\"kind\":\"not_found\""));
+    try testing.expectEqual(0, count(foreign, "\"result\":"));
+
+    try record_read_worker(fixture, &runner);
+    const absolute = try send(fixture, &runner, WORKER_READ ++
+        "\"worker\":\"yw_read\",\"path\":\"/notes\"}}");
+    defer testing.allocator.free(absolute);
+    try testing.expectEqual(1, count(absolute, "\"kind\":\"invalid_params\""));
+    try testing.expectEqual(0, count(absolute, "\"result\":"));
+    const missing = try send(fixture, &runner, WORKER_READ ++
+        "\"worker\":\"other\",\"path\":\"notes\"}}");
+    defer testing.allocator.free(missing);
+    try testing.expectEqual(1, count(missing, "\"kind\":\"not_found\""));
+    const parent = try send(fixture, &runner, WORKER_READ ++
+        "\"worker\":\"yw_read\",\"path\":\"../../../../notes\"}}");
+    defer testing.allocator.free(parent);
+    try testing.expectEqual(1, count(parent, "\"kind\":\"invalid_params\""));
+    if (@import("builtin").os.tag != .windows) {
+        try fixture.tmp.dir.symLink(
+            testing.io,
+            "../../../../notes",
+            ".ymir/local/worktrees/yw_read/link",
+            .{},
+        );
+        const link = try send(fixture, &runner, WORKER_READ ++
+            "\"worker\":\"yw_read\",\"path\":\"link\"}}");
+        defer testing.allocator.free(link);
+        try testing.expectEqual(1, count(link, "\"kind\":\"forbidden\""));
+        try testing.expectEqual(0, count(link, "main file"));
+        try fixture.tmp.dir.symLink(
+            testing.io,
+            "../../../..",
+            ".ymir/local/worktrees/yw_read/linked-dir",
+            .{ .is_directory = true },
+        );
+        const nested = try send(fixture, &runner, WORKER_READ ++
+            "\"worker\":\"yw_read\",\"path\":\"linked-dir/notes\"}}");
+        defer testing.allocator.free(nested);
+        try testing.expectEqual(1, count(nested, "\"kind\":\"forbidden\""));
+        try testing.expectEqual(0, count(nested, "\"result\":"));
+        try testing.expectEqual(0, count(nested, "main file"));
+    }
+}
+
 // no reference test: git grep -n 'fs/read' a0301b53d -- 'src/*test*.odin' (the reference
 // viewer colours a file in the GUI, src/gui/app_files.odin:635; over the wire the code spans
 // come with fs/read, gap G03 of docs/gui-parity.md:393)
