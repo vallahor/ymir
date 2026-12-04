@@ -98,7 +98,7 @@ fn paint(
         .side(.below)
         .show(ctx);
     if (options.label_placement == .before) try label(ctx, src, text, row);
-    const track = element.resolve(ctx, .toggle, .none, .{
+    const track = element.resolve(ctx, .toggle_track_look, .none, .{
         .hover = hit.hovered,
         .on = on,
         .disabled = options.disabled,
