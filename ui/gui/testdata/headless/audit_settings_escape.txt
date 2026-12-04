@@ -1,0 +1,10 @@
+# audit F2: Escape leaves Settings (modal rule: Esc, Close or a backdrop press leaves).
+size 1400 900
+wait "Send a prompt to start"
+key cmd+,
+wait "Search settings"
+dump "Settings"
+dump "Close"
+key escape
+wait-gone "Search settings"
+quit
