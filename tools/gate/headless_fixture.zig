@@ -71,6 +71,7 @@ const Builder = enum {
     workers_cleanup_pending,
     worker_stats,
     worker_plan_suite,
+    worker_net_activity,
     settings_quota_migrate,
 };
 
@@ -157,6 +158,7 @@ const USES = [_]Uses{
         "worker_own_plan_button", "worker_assigned_plan", "worker_truthful_progress",
         "microui_planner",        "worker_detail",        "worker_missing_cards",
     } },
+    .{ .builder = .worker_net_activity, .scripts = &.{"worker_net_activity"} },
     .{ .builder = .settings_quota_migrate, .scripts = &.{"settings_quota_migrate"} },
 };
 
@@ -255,6 +257,21 @@ const HostWorker = struct {
     result: []const u8 = "",
     @"error": []const u8 = "",
     plan_summary: ?HostWorkerPlanSummary = null,
+    running_tool: ?HostWorkerRunningTool = null,
+    net: ?HostWorkerNet = null,
+};
+
+const HostWorkerRunningTool = struct {
+    call: []const u8,
+    since_ms: i64,
+};
+
+const HostWorkerNet = struct {
+    run: []const u8,
+    name: []const u8 = "",
+    state: []const u8,
+    transition: []const u8 = "",
+    reason: []const u8 = "",
 };
 
 const HostSessionWorkers = struct {
@@ -2339,6 +2356,73 @@ const builders = struct {
             .title = "Worker plan A",
             .state = if (is_history) "dropped" else "open",
             .steps = if (is_popup) &p1_steps_popup else &p1_steps_basic,
+        });
+    }
+
+    fn worker_net_activity(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("net_root", "2026-11-06T09:00:00.000Z", &.{
+            "user", "Check worker net activity",
+        });
+        try fx.set_args(&.{ "--session", "net_root" });
+        try fx.add_worker("net_root", .{
+            .session = "w_tool",
+            .state = "running",
+            .agent = "worker",
+            .role = "worker",
+            .activity = "tool",
+            .plan = 4,
+            .step = 2,
+            .parent_id = "sup:net_root",
+            .plan_summary = .{
+                .id = 4,
+                .title = "Nets",
+                .step_title = "Remove the Nets tab",
+                .step_state = "active",
+                .steps_total = 3,
+                .steps_done = 1,
+            },
+            .running_tool = .{ .call = "zig build", .since_ms = 1000 },
+            .net = .{
+                .run = "nr_1",
+                .name = "review",
+                .state = "failed",
+                .transition = "build",
+                .reason = "the check failed",
+            },
+        });
+        try fx.add_worker("net_root", .{
+            .session = "w_blocked",
+            .state = "done",
+            .agent = "worker",
+            .role = "worker",
+            .reason = "reported_blocked",
+            .result = "disk below 13 GiB",
+            .plan = 4,
+            .step = 3,
+            .parent_id = "sup:net_root",
+            .plan_summary = .{
+                .id = 4,
+                .title = "Nets",
+                .step_title = "Verify gate",
+                .step_state = "blocked",
+                .steps_total = 3,
+                .steps_done = 2,
+            },
+            .net = .{
+                .run = "nr_2",
+                .name = "gate",
+                .state = "failed",
+                .transition = "verify",
+                .reason = "gate refused",
+            },
+        });
+        try fx.add_worker_session("w_tool", "", "worker: Build lane", "", AT_NOV_04, &.{
+            "user",  "Run the build check",
+            "agent", "Running zig build now.",
+        });
+        try fx.add_worker_session("w_blocked", "", "worker: Blocked lane", "", AT_NOV_04, &.{
+            "user",  "Verify gate",
+            "agent", "Blocked on disk space.",
         });
     }
 

@@ -210,8 +210,8 @@ pub const Action = union(enum) {
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
-pub const Surface = enum(u8) { diff, git, files, plan, nets, pulls };
-pub const LauncherChoice = enum(u8) { diff, files, plan, nets, terminal };
+pub const Surface = enum(u8) { diff, git, files, plan, pulls };
+pub const LauncherChoice = enum(u8) { diff, files, plan, terminal };
 pub const LauncherRequest = struct { choice: LauncherChoice, owner: Launcher };
 const TerminalTabs = @import("TerminalTabs.zig");
 
@@ -1156,7 +1156,6 @@ pub fn panel_strip(
         .files => .folder,
         .plan => .list_todo,
         .pulls => .git_pull_request,
-        .nets => .layers,
     };
     const title = switch (view.surface) {
         .diff => "Diff",
@@ -1164,7 +1163,6 @@ pub fn panel_strip(
         .files => "Files",
         .plan => "Plan",
         .pulls => "Pull requests",
-        .nets => "Nets",
     };
     // The panel tab drags the views panel; a click on it leaves a terminal for the surface.
     const base = try Tab.begin(ctx, .{
@@ -1324,14 +1322,6 @@ fn view_launcher(
     if (plan_picked) {
         launch(view, ctx, owner, .plan);
     }
-    const nets_picked = try ymui.component.menu_item(ctx, @src(), "Nets", "N", .{
-        .tag = "view_nets",
-        .icon = .layers,
-        .selected = view.launcher_choice == .nets,
-    });
-    if (nets_picked) {
-        launch(view, ctx, owner, .nets);
-    }
     if (terminals) |tabs| {
         if (ctx.metrics.unit == .pixel and tabs.available) {
             if (try ymui.component.menu_item(ctx, @src(), "Terminal", "T", .{
@@ -1342,7 +1332,7 @@ fn view_launcher(
                 launch(view, ctx, owner, .terminal);
             }
         }
-        if (picked or files_picked or plan_picked or nets_picked) {
+        if (picked or files_picked or plan_picked) {
             tabs.selected = null;
         }
     }
@@ -1371,7 +1361,7 @@ fn view_launcher(
     if (picked) {
         launch(view, ctx, owner, .diff);
     }
-    return picked or files_picked or nets_picked;
+    return picked or files_picked;
 }
 
 /// Closes the launcher and asks for `choice` in `owner`'s place.

@@ -412,7 +412,7 @@ test "dock layouts: an unknown version or a broken tree loads no tree and keeps 
 // no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
 test "dock panels: every tab kind opens, moves, splits, floats, closes, reopens and persists" {
-    const kinds = [_]dock.Item{ .files, .file, .terminal, .nets, .plan, .worker, .settings };
+    const kinds = [_]dock.Item{ .files, .file, .terminal, .plan, .worker, .settings };
     for (kinds) |kind| {
         var tree: Tree = .default;
         try testing.expect(!tree.contains(kind));

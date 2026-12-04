@@ -528,6 +528,17 @@ pub const WorkerPlanSummary = struct {
     };
 };
 
+/// The net of a worker on `WorkerInfo.net`: the net run, its name and state, the transition
+/// whose worker operation started the run, and why the net failed.
+pub const WorkerNet = struct {
+    run: []const u8,
+    name: []const u8 = "",
+    state: XNetRunState,
+    transition: []const u8 = "",
+    reason: []const u8 = "",
+    pub const omit_empty = .{ "name", "transition", "reason" };
+};
+
 pub const WorkerInfo = struct {
     session: []const u8,
     state: []const u8,
@@ -563,6 +574,8 @@ pub const WorkerInfo = struct {
     running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
     /// The tokens of its last single model call: its context size. `usage` holds sums.
     context_tokens: i64 = 0,
+    /// The net whose worker operation started this run; null: no net started it.
+    net: ?WorkerNet = null,
     pub const omit_empty = .{
         "context_tokens",
         "model",

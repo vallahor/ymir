@@ -13,7 +13,6 @@ pub const discover = @import("discover.zig");
 pub const host_pipe = @import("host_pipe.zig");
 pub const timeline = @import("timeline.zig");
 pub const lua_display = @import("lua_display.zig");
-pub const nets = @import("nets.zig");
 pub const fixture = @import("fixture.zig");
 
 pub const Client = client.Client;
@@ -22,5 +21,4 @@ pub const Message = client.Message;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("client_test.zig");
-    _ = @import("nets_test.zig");
 }

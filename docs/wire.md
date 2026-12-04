@@ -278,6 +278,9 @@ Notes on the served methods:
   `started_ms`, `ended_ms`, `worktree`, `base`, `result`, `error` and `plan_summary`.
   Optional `running_tool` carries the current `call` (the first line, at most 120 bytes) and
   `since_ms` (Unix time in milliseconds). No running tool clears the previous call.
+  Optional `net` names the net whose worker operation started the run: `run`, `name`, `state` (as in
+  `x-ymir/net/list`), `transition` (the transition of the operation) and `reason` (the text of the
+  net's last failure, when `state` is `failed`). The host reads it from the net log in project.db.
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).

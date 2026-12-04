@@ -40,7 +40,6 @@ const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
 const DiffPark = @import("diff_park.zig");
 const git_panel = @import("git_panel.zig");
-const net_panel = @import("net_panel.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const plan_view_file = @import("plan_view.zig");
 const plan_popup_file = @import("plan_popup.zig");
@@ -83,7 +82,7 @@ const STOP_WAIT_MS: u64 = 5000;
 /// A longer project name in the breadcrumb shows its start.
 pub const PROJECT_NAME_BYTES_MAX: u32 = 128;
 
-pub const Error = @import("usage_view.zig").Error || net_panel.Error || Allocator.Error;
+pub const Error = @import("usage_view.zig").Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
 pub const SessionsError = Allocator.Error || error{
     TooManySessions,
@@ -506,7 +505,6 @@ pub const App = struct {
     /// Whether paths name files of the session's project (`x-ymir/fs/exists`).
     paths: @import("PathCache.zig") = .{},
     pulls: @import("PullRequests.zig") = .{},
-    nets: net_panel.Panel,
     plan: plan_view_file.PlanView = .{},
     plan_popup: plan_popup_file.PopupState = .{},
     toasts: toasts_file.Toasts = .{},
@@ -575,7 +573,6 @@ pub const App = struct {
             .diff = .{ .gpa = gpa },
             .git = .init(gpa),
             .worker_profiles = .init(gpa),
-            .nets = .init(gpa),
         };
     }
 
@@ -606,7 +603,6 @@ pub const App = struct {
         app.paths.deinit(app.gpa);
         app.files.deinit(app.gpa);
         app.pulls.deinit();
-        app.nets.deinit();
         app.plan.deinit(app.gpa);
         app.plan_popup.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
@@ -2204,7 +2200,6 @@ pub const App = struct {
         app.session_path_checked = false;
         app.files.result = .loading;
         app.files.open_len = 0;
-        app.nets.on_session_change();
         app.crumb_title_len = 0;
         app.workers = .{};
         app.crumb_menu = .{};
@@ -3761,101 +3756,131 @@ pub const App = struct {
                 ctx.redo_frame(@src());
             }
         }
-        var bar = try column.begin(ctx, div().at(@src()).w(.grow).items_center().bg(.raised)
-            .p(.sm).rounded(.card));
-        defer bar.end(ctx);
-
         const worker_idx = app.workers.index_at(tab);
-        const back = "Back to main";
-        const answer_label = "Answer in session";
-        const has_dialog = card_file.open_request(&app.timeline) != null;
-        if (has_dialog) app.card.blur(ctx);
-        const title = app.worker_tab_label(tab);
-        const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
-        const back_w = @min(ctx.text_size(.ui, back).width + 2 * inset, width * 0.24);
-        const ans_w = if (has_dialog)
-            @min(ctx.text_size(.ui, answer_label).width + 2 * inset, width * 0.18) + inset
-        else
-            0;
-        // reference: src/gui/app_dialogs.odin:251-253 (the worker bar's button reads "planner")
-        const planner_label = "planner";
-        const planner_w = @min(
-            ctx.text_size(.ui, planner_label).width + 2 * inset,
-            width * 0.25,
-        );
-        const reserve = @max(planner_w, back_w + ans_w);
-        {
-            const planner_row = try bar.begin(ctx, div().at(@src()).w(.{ .fixed = reserve })
-                .justify_start().items_center());
-            defer planner_row.end(ctx);
-            const has_plan = app.workers.plan_lengths[worker_idx] > 0;
-            const planner_tip: []const u8 = if (has_plan) "planner" else "No current own plan";
-            if (try ymui.Button.wide(ctx, @src(), planner_label, .{
-                .tag = "worker_planner",
-                .on = app.workers.plan_popups[worker_idx],
-            })) {
-                app.workers.plan_popups[worker_idx] = !app.workers.plan_popups[worker_idx];
-                app.worker_plan_popup_open = app.workers.plan_popups[worker_idx];
-                if (app.workers.plan_popups[worker_idx]) {
-                    try app.plan.request_read(app.gpa, app.project_root(), true);
-                    app.ask(.read_plan);
-                }
-                ctx.refresh(@src());
-            }
-            if (ctx.find_tag("worker_planner")) |pid| {
-                try ymui.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
-            }
-        }
-        const owner = try ctx.make_id(@src(), .{ .number = app.workers.view_keys[worker_idx] });
-        const title_row = try bar.begin(ctx, div().with_id(owner).tag("worker_bar_title").w(.grow)
-            .gap(.sm).justify_center().items_center().child(kit.Label.new(title)));
-        var act_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
         const snap = app.workers.snapshot(worker_idx);
         const meta = &app.workers.meta[worker_idx];
-        var command_buf: [worker_tabs.TOOL_CALL_BYTES_MAX + 32]u8 = undefined;
-        const live_act = if (snap.state == .running and meta.tool_since_ms > 0 and
-            meta.tool_call.len > 0)
-        command: {
-            const elapsed: u64 = @intCast(@max(0, app.wall_ms -| meta.tool_since_ms));
-            ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
-            break :command std.mem.print(&command_buf, "{d}s · {s}", .{
-                elapsed / 1000, meta.tool_call.get(),
-            }) catch unreachable;
-        } else worker_activity.worker_footer_activity(snap, &act_buf);
-        if (live_act.len > 0) {
-            const act_width = ctx.text_size(.small, live_act).width;
-            const slots = worker_activity.worker_footer_slots(
-                .{ .width = @max(0, width - 2 * reserve) },
-                act_width,
-                1,
-            );
-            try worker_activity.worker_center_label(ctx, slots.activity, live_act, .small, .muted);
-        }
-        title_row.end(ctx);
-        var status_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
-        const status_str = worker_activity.worker_status_text(snap, &status_buf);
-        const tip_cap = TITLE_BYTES_MAX + worker_activity.STATUS_BYTES_MAX + 32;
-        var buf: [tip_cap]u8 = undefined;
-        const tip = std.mem.print(&buf, "{s}\nRuns on its own · {s}", .{
-            title, status_str,
-        }) catch unreachable;
-        try ymui.Tooltip.new(owner).text(tip).side(.above).show(ctx);
+        var now_buffers: worker_activity.NowBuffers = .{};
+        const now = worker_activity.worker_now(meta.now_facts(snap, app.wall_ms), &now_buffers);
+        {
+            var bar = try column.begin(ctx, div().at(@src()).w(.grow).items_center().bg(.raised)
+                .p(.sm).rounded(.card));
+            defer bar.end(ctx);
 
-        var actions = try bar.begin(ctx, div().at(@src()).w(.{ .fixed = reserve }).justify_end()
-            .gap(.sm));
-        defer actions.end(ctx);
-        if (has_dialog) {
-            if (try ymui.Button.draw(ctx, @src(), answer_label, .{
-                .tag = "wbar_answer",
-                .variant = .primary,
-            })) {
+            const back = "Back to main";
+            const answer_label = "Answer in session";
+            const has_dialog = card_file.open_request(&app.timeline) != null;
+            if (has_dialog) app.card.blur(ctx);
+            const title = app.worker_tab_label(tab);
+            const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
+            const back_w = @min(ctx.text_size(.ui, back).width + 2 * inset, width * 0.24);
+            const ans_w = if (has_dialog)
+                @min(ctx.text_size(.ui, answer_label).width + 2 * inset, width * 0.18) + inset
+            else
+                0;
+            // reference: src/gui/app_dialogs.odin:251-253 (the worker bar's button reads "planner")
+            const planner_label = "planner";
+            const planner_w = @min(
+                ctx.text_size(.ui, planner_label).width + 2 * inset,
+                width * 0.25,
+            );
+            const reserve = @max(planner_w, back_w + ans_w);
+            {
+                const planner_row = try bar.begin(ctx, div().at(@src()).w(.{ .fixed = reserve })
+                    .justify_start().items_center());
+                defer planner_row.end(ctx);
+                const has_plan = app.workers.plan_lengths[worker_idx] > 0;
+                const planner_tip: []const u8 = if (has_plan) "planner" else "No current own plan";
+                if (try ymui.Button.wide(ctx, @src(), planner_label, .{
+                    .tag = "worker_planner",
+                    .on = app.workers.plan_popups[worker_idx],
+                })) {
+                    app.workers.plan_popups[worker_idx] = !app.workers.plan_popups[worker_idx];
+                    app.worker_plan_popup_open = app.workers.plan_popups[worker_idx];
+                    if (app.workers.plan_popups[worker_idx]) {
+                        try app.plan.request_read(app.gpa, app.project_root(), true);
+                        app.ask(.read_plan);
+                    }
+                    ctx.refresh(@src());
+                }
+                if (ctx.find_tag("worker_planner")) |pid| {
+                    try ymui.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
+                }
+            }
+            const owner = try ctx.make_id(
+                @src(),
+                .{ .number = app.workers.view_keys[worker_idx] },
+            );
+            const title_row = try bar.begin(
+                ctx,
+                div().with_id(owner).tag("worker_bar_title").w(.grow)
+                    .gap(.sm).justify_center().items_center().child(kit.Label.new(title)),
+            );
+            var act_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
+            if (now.live and snap.state == .running and meta.tool_since_ms > 0 and
+                meta.tool_call.len > 0)
+            {
+                // The seconds of the running tool count up once a second.
+                const elapsed: u64 = @intCast(@max(0, app.wall_ms -| meta.tool_since_ms));
+                ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
+            }
+            const show_now = now.live or snap.state != .running or snap.needs_you or
+                snap.paused or snap.is_cleaning() or snap.reason != .none;
+            const live_act = if (show_now)
+                now.line
+            else
+                worker_activity.worker_footer_activity(snap, &act_buf);
+            if (live_act.len > 0) {
+                const title_w = ctx.text_size(.ui, title).width;
+                const act_room = @max(0, width - 2 * reserve - title_w - 2 * inset);
+                const act_width = @min(ctx.text_size(.small, live_act).width, act_room);
+                try worker_activity.worker_center_label(
+                    ctx,
+                    .{ .width = act_width },
+                    live_act,
+                    .small,
+                    .muted,
+                );
+            }
+            title_row.end(ctx);
+            var status_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
+            const status_str = worker_activity.worker_status_text(snap, &status_buf);
+            const tip_cap = TITLE_BYTES_MAX + worker_activity.STATUS_BYTES_MAX +
+                worker_activity.NOW_BYTES_MAX + 40;
+            var buf: [tip_cap]u8 = undefined;
+            var tip_w: std.Io.Writer = .fixed(&buf);
+            // The buffer holds every part whole: the writes cannot fail.
+            tip_w.print("{s}\nRuns on its own · {s}", .{ title, status_str }) catch unreachable;
+            if (now.detail.len > 0) tip_w.print("\n{s}", .{now.detail}) catch unreachable;
+            try ymui.Tooltip.new(owner).text(tip_w.buffered()).side(.above).show(ctx);
+
+            var actions = try bar.begin(
+                ctx,
+                div().at(@src()).w(.{ .fixed = reserve }).justify_end().gap(.sm),
+            );
+            defer actions.end(ctx);
+            if (has_dialog) {
+                if (try ymui.Button.draw(ctx, @src(), answer_label, .{
+                    .tag = "wbar_answer",
+                    .variant = .primary,
+                })) {
+                    app.activate_worker_tab(null);
+                    ctx.refresh(@src());
+                }
+            }
+            if (try ymui.Button.wide(ctx, @src(), back, .{ .tag = "worker_bar_back" })) {
                 app.activate_worker_tab(null);
                 ctx.refresh(@src());
             }
         }
-        if (try ymui.Button.wide(ctx, @src(), back, .{ .tag = "worker_bar_back" })) {
-            app.activate_worker_tab(null);
-            ctx.refresh(@src());
+        // The plan step and the net that drive the worker, under the bar.
+        if (now.detail.len > 0) {
+            const detail_color: ymui.command.ColorToken = if (now.net_failed) .danger else .muted;
+            try column.lower(
+                ctx,
+                div().at(@src()).tag("worker_bar_detail").w(.grow).pt(.xs)
+                    .justify_center().overflow_x_hidden().child(elements.text(now.detail)
+                    .text_role(.small).text_color(detail_color).whitespace_nowrap()),
+            );
         }
     }
 
@@ -3901,7 +3926,6 @@ pub const App = struct {
             .git => try app.draw_git(ctx, width),
             .plan => try app.draw_plan(ctx, width),
             .pulls => try app.draw_pulls(ctx, width),
-            .nets => try app.draw_nets(ctx, width),
         };
         if (pane_action != .none) ctx.refresh(@src());
         switch (pane_action) {
@@ -4091,7 +4115,7 @@ pub const App = struct {
                 try app.draw_center(ctx, center);
             },
             .views => try app.draw_views_card(ctx, rect.width),
-            .files, .file, .terminal, .nets, .plan, .worker, .settings => try app.draw_dock_panel(
+            .files, .file, .terminal, .plan, .worker, .settings => try app.draw_dock_panel(
                 ctx,
                 item,
                 rect,
@@ -4166,7 +4190,6 @@ pub const App = struct {
                     });
                 }
             },
-            .nets => try app.draw_nets_body(ctx, rect.width),
             .plan => try app.draw_plan_body(ctx, rect.width),
             .worker => {
                 if (app.active_worker_tab() orelse
@@ -4302,7 +4325,6 @@ pub const App = struct {
             .files => .folder,
             .file => .file,
             .terminal => .terminal,
-            .nets => .layers,
             .plan => .list_todo,
             .worker => .bot,
             .settings => .settings,
@@ -4730,7 +4752,6 @@ pub const App = struct {
             .files => "ymir: Files",
             .file => "ymir: File",
             .terminal => "ymir: Terminal",
-            .nets => "ymir: Nets",
             .plan => "ymir: Plan",
             .worker => "ymir: Worker",
             .settings => "ymir: Settings",
@@ -5971,7 +5992,7 @@ pub const App = struct {
     fn launcher_key(app: *App, ctx: *Context, key: ymui.event.Key) ?diff_view.LauncherChoice {
         const terminal = ctx.metrics.unit == .pixel and app.terminals.available;
         // The user decision (docs/gui-parity.md:23) leaves Git and pull requests out.
-        const last: diff_view.LauncherChoice = if (terminal) .terminal else .nets;
+        const last: diff_view.LauncherChoice = if (terminal) .terminal else .plan;
         const count = @as(u8, @backingInt(last)) + 1;
         const choice = app.diff.launcher_choice;
         switch (key.code) {
@@ -5980,7 +6001,6 @@ pub const App = struct {
                 'd', 'D' => .diff,
                 'f', 'F' => .files,
                 'p', 'P' => .plan,
-                'n', 'N' => .nets,
                 't', 'T' => if (terminal) .terminal else null,
                 else => null,
             },
@@ -6070,12 +6090,6 @@ pub const App = struct {
                 app.dock_open(.plan, target);
                 if (app.dock.find_opt(.plan)) |place| app.ensure_dock_leaf_shown(place.leaf);
                 app.ask(.read_plan);
-                app.focus = .diff_view;
-            },
-            .nets => {
-                app.dock_open(.nets, target);
-                if (app.dock.find_opt(.nets)) |place| app.ensure_dock_leaf_shown(place.leaf);
-                app.nets.request_refresh();
                 app.focus = .diff_view;
             },
             .terminal => {
@@ -6305,38 +6319,6 @@ pub const App = struct {
         }
         app.diff.pull_tab = app.pulls.selected;
         return action;
-    }
-
-    pub fn show_nets(app: *App) void {
-        app.diff.surface = .nets;
-        app.terminals.selected = null;
-        app.composer.image_preview.shown = false;
-        if (!app.panels.shown(.right)) app.toggle_side(.right);
-        app.nets.request_refresh();
-    }
-
-    fn draw_nets(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_view",
-            .width = .grow,
-            .height = .grow,
-        });
-        defer ymui.column_end(ctx);
-        const action = try diff_view.panel_strip(
-            &app.diff,
-            ctx,
-            .of(&ctx.metrics),
-            app.panel_maxed,
-            null,
-            &app.terminals,
-        );
-        if (app.diff.surface != .nets) return action;
-        try app.draw_nets_body(ctx, width);
-        return action;
-    }
-
-    fn draw_nets_body(app: *App, ctx: *Context, width: f32) Error!void {
-        try app.nets.draw(ctx, width, app.current() != null);
     }
 
     fn open_source(app: *App, ctx: *Context, target: @import("markdown.zig").SourceTarget) void {
@@ -6632,7 +6614,7 @@ pub const App = struct {
                     continue;
                 }
             }
-            if ((app.diff.surface == .pulls or app.diff.surface == .nets) and
+            if (app.diff.surface == .pulls and
                 app.panels.shown(.right))
             {
                 if (key.code == .tab) continue;
