@@ -4911,7 +4911,10 @@ fn draw_fence(
     }
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_target) |target| {
-        if (!wrapped) try kit.OverlayBar.draw(ctx, bar_id, "code_hbar", target.box, hovered, overlay(scroll));
+        if (!wrapped) {
+            const bar = overlay(scroll);
+            try kit.OverlayBar.draw(ctx, bar_id, "code_hbar", target.box, hovered, bar);
+        }
     }
     card_tree.end(ctx);
     return i - 1;
@@ -5030,7 +5033,8 @@ fn draw_output_box(
         }
         if (sideways_scroll) |scroll| {
             const shown = card_box != null;
-            try kit.OverlayBar.draw(ctx, bar_id, "output_hbar", target.box, shown, overlay(scroll.*));
+            const bar = overlay(scroll.*);
+            try kit.OverlayBar.draw(ctx, bar_id, "output_hbar", target.box, shown, bar);
         }
     }
     card_tree.end(ctx);
@@ -5092,10 +5096,21 @@ fn output_vertical_bar(
 }
 
 fn overlay(scroll: markdown.CodeScroll) kit.OverlayBar {
-    return .{ .offset = scroll.offset, .view_width = scroll.view_width, .content_width = scroll.content_width };
+    return .{
+        .offset = scroll.offset,
+        .view_width = scroll.view_width,
+        .content_width = scroll.content_width,
+    };
 }
 
-fn drag_sideways_bar(view: *View, ctx: *Context, id: ymui.Id, box: ymui.metrics.Rect, scroll: *markdown.CodeScroll) void {
+/// A drag of the sideways bar's thumb `id` moves `scroll`; a press on it starts no selection.
+fn drag_sideways_bar(
+    view: *View,
+    ctx: *Context,
+    id: ymui.Id,
+    box: ymui.metrics.Rect,
+    scroll: *markdown.CodeScroll,
+) void {
     view.selection.add_skip(id);
     var bar = overlay(scroll.*);
     kit.OverlayBar.drag(&view.hbar_grab, ctx, id, box, &bar);

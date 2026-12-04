@@ -729,7 +729,10 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, name: []const u8, font: i32) Er
     const bar_id = try ctx.make_id(@src(), .none);
     const pane_target = ctx.target_of(pane);
     // The pane is as wide as its widest line; the view clips it.
-    const visible: ymui.metrics.Rect = if (pane_target) |target| target.clip orelse target.box else .{};
+    const visible: ymui.metrics.Rect = if (pane_target) |target|
+        target.clip orelse target.box
+    else
+        .{};
     // The sideways wheel and the bar go before the list: the list takes every wheel it gets.
     var bar: kit.OverlayBar = .{
         .offset = files.scroll_x,
