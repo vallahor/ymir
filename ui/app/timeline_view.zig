@@ -53,7 +53,8 @@ const plan_view = @import("plan_view.zig");
 const Spacing = @import("spacing.zig");
 const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
-const SelectionPosition = @import("timeline_selection.zig").Position;
+const Selection = @import("timeline_selection.zig");
+const SelectionPosition = Selection.Position;
 pub const Find = find_file.Find;
 const markdown = @import("markdown.zig");
 const PathCache = @import("PathCache.zig");
@@ -381,7 +382,7 @@ const CHECK_NONE: u32 = std.math.maxInt(u32);
 
 pub const View = struct {
     find: Find = .{},
-    selection: @import("timeline_selection.zig") = .{},
+    selection: Selection = .{},
     /// This frame's ordered selection ends, read once before the lines draw.
     selected: ?struct { SelectionPosition, SelectionPosition } = null,
     /// The row under the cursor; null: the view follows the end.
@@ -621,23 +622,48 @@ pub const View = struct {
         view.away = true;
     }
 
+    pub fn selection_sources(view: *const View, timeline: *const Timeline) Selection.Sources {
+        return .{ .view = view, .timeline = timeline };
+    }
+
+    pub fn input_source(view: *const View, row: RowView) Selection.Source {
+        if (row.executed.len > 0 and view.input_executed.isSet(row.index)) return .executed;
+        return if (view.lua_displays.contains(row.index)) .display else .input;
+    }
+
+    pub fn selection_text(view: *const View, row: RowView, source: Selection.Source) ?[]const u8 {
+        return switch (source) {
+            .body => row.body,
+            .output => view.out_text(row.index, row),
+            .input => input_of(row),
+            .executed => row.executed,
+            .display => if (view.lua_displays.get(row.index)) |shown| shown.text else null,
+        };
+    }
+
     fn marks_of(view: *const View, ctx: *Context, row: RowView) Marks {
-        var marks = Marks.of(&view.find, row);
+        return view.source_marks(ctx, row, .body);
+    }
+
+    fn source_marks(view: *const View, ctx: *Context, row: RowView, source: Selection.Source) Marks {
+        const body = view.selection_text(row, source) orelse return .{};
+        const body_offsets = source == .body or (source == .output and body.ptr == row.body.ptr);
+        var marks: Marks = if (body_offsets) Marks.of(&view.find, row) else .{};
         if (view.selected) |ends| {
             const first, const last = ends;
             const first_row = @backingInt(first.row);
             const last_row = @backingInt(last.row);
-            if (row.index >= first_row and row.index <= last_row) {
+            if (source == first.source and row.index >= first_row and row.index <= last_row) {
                 const lo = if (row.index == first_row) first.byte else 0;
-                const hi: u32 = if (row.index == last_row) last.byte else @intCast(row.body.len);
-                if (lo < hi and hi <= row.body.len) {
-                    marks.body = row.body;
+                const hi: u32 = if (row.index == last_row) last.byte else @intCast(body.len);
+                if (lo < hi and hi <= body.len) {
+                    marks.body = body;
                     marks.selected = .{ .start = lo, .end = hi };
                 }
             }
         }
         if (view.pulse) |p| {
-            if (p.row == row.index and ctx.now_ms -| p.started_ms < PULSE_MS) {
+            if (body_offsets and p.row == row.index and ctx.now_ms -| p.started_ms < PULSE_MS) {
                 marks.body = row.body;
                 marks.pulse = .{ .row = .of(p.row), .start = p.lo, .end = p.hi };
                 ctx.wake_at(p.started_ms +| PULSE_MS, @src());
@@ -3723,11 +3749,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         else
             width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
     });
-    view.selected = if (cells) null else view.selection.ordered(timeline);
+    const sources = view.selection_sources(timeline);
+    view.selected = if (cells) null else view.selection.ordered(sources);
     if (view.copy_pending) {
         view.copy_pending = false;
-        if (view.selection.ordered(timeline) != null) {
-            _ = try view.selection.copy_selected(ctx, timeline, .plain);
+        if (view.selected != null) {
+            _ = try view.selection.copy_selected(ctx, sources, .plain);
         } else if (view.cursor) |row| {
             if (row < timeline.row_count()) try ctx.copy(copy_text(timeline.row(row)));
         }
@@ -4295,7 +4322,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else view.rail.reset();
     view.last_first = window.first;
     view.last_list = window.id;
-    if (!cells and !view.ctx_menu.open and view.selection.is_citable(timeline)) {
+    if (!cells and !view.ctx_menu.open and view.selection.is_citable(sources)) {
         if (ctx.target_of(window.id)) |target| {
             try draw_cite_button(view, timeline, ctx, target.box);
         }
@@ -4330,7 +4357,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .copy_selection, .copy_selection_markdown => {
                 const format: @import("timeline_selection.zig").Format =
                     if (action == .copy_selection) .plain else .markdown;
-                _ = try view.selection.copy_selected(ctx, timeline, format);
+                _ = try view.selection.copy_selected(ctx, sources, format);
             },
             .open_image_panel => {
                 if (view.ctx_menu.path().len > 0) view.request_open_image(view.ctx_menu.path());
@@ -4350,7 +4377,8 @@ fn draw_cite_button(
     ctx: *Context,
     list: ymui.metrics.Rect,
 ) Error!void {
-    const end_b = view.selection.end_box(ctx, timeline) orelse return;
+    const sources = view.selection_sources(timeline);
+    const end_b = view.selection.end_box(ctx, sources) orelse return;
     const scale = rich_scale(ctx);
     const pad_y = 6 * scale;
     const inset = 4 * scale;
@@ -4392,7 +4420,7 @@ fn draw_cite_button(
     }
     if (hit.fired()) {
         var w: std.Io.Writer = .fixed(&view.cite_bytes);
-        if (view.selection.write_cite_body(timeline, &w) catch false) {
+        if (view.selection.write_cite_body(sources, &w) catch false) {
             const cited = w.buffered();
             view.cite_len = @intCast(cited.len);
             if (view.selection.anchor) |a| {
@@ -4817,11 +4845,13 @@ fn draw_fence(
             }
         } else {
             const piece = clip(piece_of(view_part_of(view, line, row), line));
+            const source = line_source(line);
+            const marks = view.source_marks(ctx, row, source);
             if (!wrapped) {
                 const eff_scroll = scroll.offset + (if (view.shifted(line)) shift else 0);
                 const vis = markdown.code_visible_range(piece, eff_scroll, view_w, cell_w);
                 const visible = vis.slice(piece);
-                if (!line.input and piece.len > 0) {
+                if (piece.len > 0) {
                     const line_w = @as(f32, @floatFromInt(markdown.tab_fwd(piece, piece.len))) *
                         cell_w;
                     view.selection.add_run(.{
@@ -4830,6 +4860,7 @@ fn draw_fence(
                         .start = .{
                             .row = .of(row.index),
                             .revision = revision,
+                            .source = source,
                             .byte = line.start + line.piece_start,
                         },
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
@@ -4842,19 +4873,20 @@ fn draw_fence(
                     });
                 }
                 try draw_fence_code(
-                    if (line.input) .{} else view.marks_of(ctx, row),
+                    marks,
                     ctx,
                     visible,
                     line.start + line.piece_start + @as(u32, @intCast(vis.start)),
                     code_of(view, line, row),
                 );
             } else {
-                if (!line.input and piece.len > 0) {
+                if (piece.len > 0) {
                     view.selection.add_run(.{
                         .box = lane,
                         .start = .{
                             .row = .of(row.index),
                             .revision = revision,
+                            .source = source,
                             .byte = line.start + line.piece_start,
                         },
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
@@ -4863,7 +4895,7 @@ fn draw_fence(
                     });
                 }
                 try draw_fence_code(
-                    if (line.input) .{} else view.marks_of(ctx, row),
+                    marks,
                     ctx,
                     piece,
                     line.start + line.piece_start,
@@ -4970,16 +5002,6 @@ fn draw_output_box(
         if (line.kind == .no_output) _ = lane_box.child(elements.text("(no output)")
             .text_role(.mono).text_color(.faint_text).whitespace_nowrap());
         const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
-        if (line.kind == .output) {
-            const start = line.start + line.piece_start;
-            const stop = line.start + (if (line.piece_end > 0) line.piece_end else line.len);
-            if (stop <= row.body.len and start < stop) view.selection.add_run(.{
-                .box = lane,
-                .start = .{ .row = .of(row.index), .revision = revision, .byte = start },
-                .end = stop,
-                .role = .mono,
-            });
-        }
         if (line.kind != .no_output) {
             try draw_output_content(
                 view,
@@ -4988,6 +5010,7 @@ fn draw_output_box(
                 line,
                 row,
                 draw_options,
+                revision,
                 offset + if (view.shifted(line)) shift_width else 0,
                 inner_w,
             );
@@ -5214,12 +5237,13 @@ fn draw_output_content(
     line: Line,
     row: RowView,
     draw_options: DrawOptions,
+    revision: u32,
     shift: f32,
     width: f32,
 ) Error!void {
     const part = view_part_of(view, line, row);
     const visible = cut(ctx, .mono, clip(part), shift);
-    const marks = view.marks_of(ctx, row);
+    const marks = view.source_marks(ctx, row, .output);
     const wrapped = line.piece_end > 0;
     const first_col = if (wrapped) 0 else marks.output_start(ctx, part, width);
     const shown = if (wrapped)
@@ -5232,6 +5256,22 @@ fn draw_output_content(
     const text_id = try ctx.make_id(@src(), .none);
     const text_row = try elements.open(ctx).begin_and_close(ctx, div().with_id(text_id));
     defer text_row.end(ctx);
+    if (shown.len > 0) {
+        const start = line.start + @as(u32, @intCast(shown.ptr - part.ptr));
+        view.selection.add_run(.{
+            .box = text_id,
+            .start = .{
+                .row = .of(row.index),
+                .revision = revision,
+                .source = .output,
+                .byte = start,
+            },
+            .end = start + @as(u32, @intCast(shown.len)),
+            .role = .mono,
+            .clipped_code = true,
+            .view_width = width,
+        });
+    }
     const ansi_spans: []const tool_row.AnsiSpan = if (view.tool_outs.find(line.row)) |prep|
         prep.output.spans
     else
@@ -5538,26 +5578,23 @@ fn part_of(line: Line, row: RowView) []const u8 {
     };
 }
 
+fn line_source(line: Line) Selection.Source {
+    if (line.input) {
+        if (line.executed) return .executed;
+        if (line.display) return .display;
+        return .input;
+    }
+    return if (line.kind == .output) .output else .body;
+}
+
 /// Like `part_of`, but slices tool output lines from the ANSI-stripped `ToolOuts` cache and
 /// native codemode input lines from `row.executed` when toggled.
 fn view_part_of(view: *const View, line: Line, row: RowView) []const u8 {
-    if (line.input) {
-        if (line.kind == .language) return part_of(line, row);
-        const src = if (line.executed)
-            row.executed
-        else if (line.display)
-            (if (view.lua_displays.get(line.row)) |shown| shown.text else "")
-        else
-            input_of(row);
-        if (line.start + line.len <= src.len) return src[line.start..][0..line.len];
-        return "";
-    }
-    if (line.kind == .output) {
-        const plain = view.out_text(line.row, row);
-        if (line.start + line.len <= plain.len) return plain[line.start..][0..line.len];
-        return "";
-    }
-    return part_of(line, row);
+    const source = line_source(line);
+    if (source == .body or line.kind == .language) return part_of(line, row);
+    const bytes = view.selection_text(row, source) orelse return "";
+    if (line.start + line.len > bytes.len) return "";
+    return bytes[line.start..][0..line.len];
 }
 
 /// The text role of a line that moves sideways.
@@ -6342,8 +6379,7 @@ fn draw_line(
     defer tree.close();
     const diff = draw_options.diff;
     const part = view_part_of(view, line, row);
-    // Find marks offsets in the row's body; an input line is not a part of it.
-    const marks: Marks = if (line.input) .{} else view.marks_of(ctx, row);
+    const marks = view.source_marks(ctx, row, line_source(line));
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     const site: LinkSite = .{
         .view = view,

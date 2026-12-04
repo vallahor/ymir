@@ -3171,7 +3171,7 @@ pub const App = struct {
                 !blocked and try timeline_view.Find.keys(&app.view, ctx, &app.focus);
             if (!app.view.ctx_menu.open) try app.view.selection.input(
                 ctx,
-                &app.timeline,
+                app.view.selection_sources(&app.timeline),
                 app.view.last_list,
                 &app.view.cursor,
                 &app.view.cursor_pointed,
