@@ -1291,8 +1291,9 @@ const Runner = struct {
         if (runner.project_patch) |bytes| {
             const limit = ymir_app.diff_view.FILES_MAX;
             const files = try ymir_client.diff.files(arena, bytes, limit);
+            app.diff.truncated = files.truncated;
             app.diff.worker.clear();
-            app.take_diff(files);
+            app.take_diff(files.files);
             app.diff.probe_source = false;
             app.put_diff_keep();
         } else if (runner.has_worker_diffs()) {
