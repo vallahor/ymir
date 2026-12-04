@@ -546,6 +546,7 @@ pub const App = struct {
     /// The panel choices of a session's own view, or of a worker view by its id.
     const SessionPanelKeep = struct {
         session: session_views.Id,
+        choices: timeline_view.Choices = .{},
         terminal: ?@import("TerminalTabs.zig").Id = null,
         surface: diff_view.Surface = .diff,
         diff: diff_view.PanelKeep = .{},
@@ -580,6 +581,7 @@ pub const App = struct {
     pub fn deinit(app: *App) void {
         for (app.views.items) |*view| view.deinit(app.gpa);
         app.views.deinit(app.gpa);
+        for (app.session_panel_keeps.items) |*entry| entry.choices.deinit(app.gpa);
         app.session_panel_keeps.deinit(app.gpa);
         app.gpa.free(app.new_draft_key);
         app.diff.clear();
@@ -2007,6 +2009,7 @@ pub const App = struct {
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
         app.reset_panels();
+        if (!same) app.restore_choices(id);
         if (app.views.items.len > 0) {
             app.status.mode_highlight_state = app.views.items[0].mode_highlight;
         }
@@ -2027,7 +2030,8 @@ pub const App = struct {
         if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
             app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1) catch return null;
         } else {
-            _ = app.session_panel_keeps.orderedRemove(0);
+            var oldest = app.session_panel_keeps.orderedRemove(0);
+            oldest.choices.deinit(app.gpa);
         }
         app.session_panel_keeps.appendAssumeCapacity(.{ .session = .of(id) });
         return &app.session_panel_keeps.items[app.session_panel_keeps.items.len - 1];
@@ -2036,6 +2040,7 @@ pub const App = struct {
     fn save_session_panel_keep(app: *App) void {
         const shown = app.diff_view_id() orelse return;
         const entry = app.panel_keep_entry(shown.text()) orelse return;
+        entry.choices.exchange(app.timeline_of(shown.text()));
         entry.surface = app.diff.surface;
         entry.terminal = app.terminals.selected;
         app.diff.save_keep(&entry.diff, 0, 0);
@@ -2075,12 +2080,14 @@ pub const App = struct {
         if (left) |old| {
             if (std.mem.eql(u8, old.text(), shown.text())) return;
             if (app.panel_keep_entry(old.text())) |entry| {
+                entry.choices.exchange(app.timeline_of(old.text()));
                 entry.surface = app.diff.surface;
                 entry.terminal = app.terminals.selected;
                 app.diff.save_keep(&entry.diff, 0, 0);
                 app.save_file_keep(&entry.file);
             }
         }
+        app.restore_choices(shown.text());
         app.restore_surface(shown.text());
         const no_file: FileKeep = .{};
         app.load_file_keep(if (app.find_session_panel_keep(shown.text())) |i|
@@ -2121,6 +2128,19 @@ pub const App = struct {
         app.diff_put = null;
     }
 
+    fn timeline_of(app: *App, id: []const u8) *timeline_view.View {
+        if (app.current()) |root| if (std.mem.eql(u8, root, id)) return &app.view;
+        return &app.worker_view;
+    }
+
+    fn restore_choices(app: *App, id: []const u8) void {
+        const view = app.timeline_of(id);
+        view.reset();
+        if (app.find_session_panel_keep(id)) |i| {
+            app.session_panel_keeps.items[i].choices.exchange(view);
+        }
+    }
+
     fn restore_surface(app: *App, id: []const u8) void {
         app.diff.surface = .diff;
         app.terminals.selected = null;
@@ -2151,7 +2171,8 @@ pub const App = struct {
 
     fn remove_session_panel_keep(app: *App, id: []const u8) void {
         if (app.find_session_panel_keep(id)) |idx| {
-            _ = app.session_panel_keeps.orderedRemove(idx);
+            var removed = app.session_panel_keeps.orderedRemove(idx);
+            removed.choices.deinit(app.gpa);
         }
     }
 
@@ -2232,7 +2253,7 @@ pub const App = struct {
     /// The panels of a session start again at every session change.
     fn reset_panels(app: *App) void {
         if (app.view.find.shown) app.focus = app.view.find.saved_pane;
-        app.view.reset();
+        app.view.reset_content();
         app.status.usage.select(.quota);
         app.status.clear();
         app.settings_window.reset();
