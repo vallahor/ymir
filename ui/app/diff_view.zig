@@ -111,6 +111,8 @@ pub const File = struct {
     is_test: bool = false,
     /// Its section is open: the arrow points down.
     open: bool,
+    /// The sideways scroll of its code, in px.
+    scroll_x: f32 = 0,
 };
 
 /// Metadata for the active worker worktree diff source (`app_panel.odin:485-550`).
@@ -459,6 +461,9 @@ pub const DiffView = struct {
     gpa: std.mem.Allocator,
     rows: patch.Store = .{},
     body: body_file.Body = .{},
+    /// The file of the sideways bar: the last one hovered or scrolled.
+    bar_file: ?u32 = null,
+    bar_grab: f32 = 0,
     find: DiffFind = .{},
     request: ?@import("DiffPending.zig") = null,
     /// A diff load waits: Refresh spins (src/gui/app_panel.odin:387).
@@ -1992,8 +1997,29 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
     // switch from the file tab the next frame draws its rows.
     if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
     const body = &view.body;
+    const list_target = ctx.target_of(list);
+    const bar_id = try ctx.make_id(@src(), .none);
+    if (view.bar_file) |file| {
+        if (file >= view.count) {
+            view.bar_file = null;
+        } else if (list_target) |target| {
+            var bar = file_bar(view, file, g, target.box.width);
+            ymui.components.OverlayBar.drag(&view.bar_grab, ctx, bar_id, target.box, &bar);
+            view.files[file].scroll_x = bar.offset;
+        }
+    }
     try body.draw_selection(ctx, list, g);
     body.input(ctx, list, &view.rows, g);
+    if (body.sideways_file) |file| {
+        if (list_target) |target| {
+            var bar = file_bar(view, file, g, target.box.width);
+            bar.clamp_offset(bar.offset + body.sideways * 2 * ctx.metrics.line);
+            view.files[file].scroll_x = bar.offset;
+            view.bar_file = file;
+        }
+        body.sideways_file = null;
+        body.sideways = 0;
+    }
     body.count = 0;
     // Work backwards in section-sized steps to find the last top row that fills the list.
     var left = height;
@@ -2060,12 +2086,14 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         for (section.first + skipped..section.first + section.count) |row_index| {
             if (y >= height) break;
             const row: u32 = @intCast(row_index);
-            try body.draw_line(&view.rows, ctx, g, index, row, y, view.find.marks(row));
+            const marks = view.find.marks(row);
+            try body.draw_line(&view.rows, ctx, g, index, row, y, marks, file.scroll_x);
             y += g.pitch;
             y += try body.draw_comment_box(ctx, row);
         }
     }
     try body.draw_hover_plus(ctx, list, g);
+    if (list_target) |target| try draw_bar(view, ctx, target, bar_id, g);
     column.end(ctx);
     if (ctx.box_of(list)) |area| {
         try view.find.bar(ctx, &view.rows, area);
@@ -2075,6 +2103,54 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         .none => .none,
         .add => .add_selection,
         .send => .send_selection,
+    };
+}
+
+/// The sideways bar over the bottom of the list `target`, for the file under the pointer;
+/// while no file is under it, the last one hovered or scrolled.
+fn draw_bar(
+    view: *DiffView,
+    ctx: *Context,
+    target: ymui.context.Target,
+    bar_id: ymui.Id,
+    g: body_file.Geometry,
+) Error!void {
+    var hovered: ?u32 = null;
+    if (ctx.hovered(target)) {
+        const y = ctx.pointer.y - target.box.y;
+        for (view.body.hits[0..view.body.count]) |hit| {
+            if (y < hit.y or y >= hit.y + g.pitch) continue;
+            hovered = hit.file;
+            break;
+        }
+    }
+    if (ctx.capture != bar_id) {
+        if (hovered) |file| view.bar_file = file;
+    }
+    const file = view.bar_file orelse return;
+    const bar = file_bar(view, file, g, target.box.width);
+    try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", target.box, hovered != null, bar);
+}
+
+/// The sideways scroll of file `index`: its widest line against the code column of a list
+/// `width` wide.
+fn file_bar(
+    view: *const DiffView,
+    index: u32,
+    g: body_file.Geometry,
+    width: f32,
+) ymui.components.OverlayBar {
+    const section = view.rows.section(index);
+    var widest: usize = 0;
+    for (section.first..section.first + section.count) |row| {
+        const text = view.rows.text(@intCast(row));
+        widest = @max(widest, std.unicode.utf8CountCodepoints(text) catch text.len);
+    }
+    const lead = g.gutter(section.digits) + g.separator + g.text_pad;
+    return .{
+        .offset = view.files[index].scroll_x,
+        .view_width = @max(0, width - lead),
+        .content_width = @as(f32, @floatFromInt(widest)) * g.advance,
     };
 }
 
