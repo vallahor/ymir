@@ -2528,9 +2528,26 @@ test "script card: a drag of the sideways bar's thumb reaches the end of a wide 
     try testing.expect(f.ctx.capture == .none);
 }
 
-// reference: src/gui/app_tools.odin:715 (an unwrapped output wider than its box keeps
-// HBAR_H under its last line for its sideways bar)
-test "script card: a wide output keeps room for its sideways bar under its last line" {
+test "script card: a wide output only scrolls vertically when it hides lines" {
+    const wide: [168]u8 = @splat('x');
+    for ([_]usize{ 13, 200 }) |count| {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        for (1..count) |i| try body.print(gpa, "line {d}\n", .{i});
+        try body.appendSlice(gpa, &wide);
+        var f = try script_card_frame(0, body.items);
+        defer f.deinit();
+        try open_group(&f);
+        f.view.set_open(0, true);
+        _ = try f.record();
+        try f.renderer.move_to(f.ctx, "tool_output");
+        _ = try f.record();
+        try testing.expect(f.ctx.find_tag("output_hbar") != null);
+        try testing.expectEqual(count == 200, f.ctx.find_tag("output_vbar") != null);
+    }
+}
+
+test "script card: a wide output has the same height as a narrow output" {
     var narrow = try script_card_frame(0, "short");
     defer narrow.deinit();
     try open_group(&narrow);
@@ -2540,8 +2557,7 @@ test "script card: a wide output keeps room for its sideways bar under its last 
     var wide: [168]u8 = undefined;
     var f = try wide_output_frame(&wide);
     defer f.deinit();
-    const scale = f.ctx.metrics.line / 20;
-    try testing.expectEqual(short.height + 12 * scale, (try tag_box(&f, "tool_output")).height);
+    try testing.expectEqual(short.height, (try tag_box(&f, "tool_output")).height);
 }
 
 // reference: src/gui/app_markdown.odin:567 (an unwrapped code block wider than its frame keeps
