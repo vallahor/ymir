@@ -31,6 +31,33 @@ fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
     return out[0..count];
 }
 
+test "worker tab: the active command shows elapsed seconds and clears on completion" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    try app.set_current("root");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const run = try std.json.parseFromSliceLeaky(client.wire.WorkerInfo, arena.allocator(),
+        \\{"session":"w_run","state":"running","activity":"tool",
+        \\ "running_tool":{"call":"zig build","since_ms":10000}}
+    , .{ .ignore_unknown_fields = true });
+    try app.update_worker(run);
+    app.open_worker(0);
+    app.wall_ms = 52_000;
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "42s · zig build") != null);
+    app.wall_ms += 1000;
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "43s · zig build") != null);
+    try app.update_worker(.{ .session = "w_run", .state = "running" });
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "zig build") == null);
+}
+
 fn has(icons: []const Icon, icon: Icon) bool {
     return std.mem.findScalar(Icon, icons, icon) != null;
 }
