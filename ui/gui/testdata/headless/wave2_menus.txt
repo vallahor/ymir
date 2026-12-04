@@ -39,7 +39,8 @@ wait-gone "Actions"
 click "alpha one"
 agent-expect get_messages 3000
 wait-session aaa 3000
-rclick 90 149
+# The header and prompt precede the sidebar row in draw order.
+rclick "=alpha one" #3
 wait "=End session"
 click "=End session"
 wait "End this session?"
