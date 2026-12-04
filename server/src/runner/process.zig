@@ -5696,10 +5696,10 @@ test "runner process: a dead provider fails the worker at once with libcurl's te
         .reply = null,
         .cause = .provider,
         .status = 0,
-        .text = "curl: (7) Failed to connect to 127.0.0.1:@ after 0 ms: Could not connect to " ++
+        .text = "curl: (7) Failed to connect to 127.0.0.1:0 after 0 ms: Could not connect to " ++
             "server [transient: gave up after 4 retries]",
         .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
-            "curl: (7) Failed to connect to 127.0.0.1:@ after 0 ms: Could not connect to " ++
+            "curl: (7) Failed to connect to 127.0.0.1:0 after 0 ms: Could not connect to " ++
             "server [transient: gave up after 4 retries]) · cause provider\n" ++
             PROVIDER_END_USAGE ++ "0 s active" ++ PROVIDER_END_COST ++
             "\n\nStatus: failed: provider (provider)\n" ++ PROVIDER_END_NEXT,
@@ -5734,7 +5734,7 @@ const WorkerProviderCase = struct {
     /// Null: no server listens on the provider's port.
     reply: ?@import("../providers/fake.zig").Reply,
     cause: worker_run_module.EndCause,
-    /// The status and text of a transient end, with the port as `@`.
+    /// The status and text of a transient end.
     status: u16 = 503,
     text: []const u8 = "HTTP 503: busy [transient: gave up after 4 retries]",
     delays: []const i64 = &.{},
@@ -5760,15 +5760,19 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     const all_requests = requests_per_turn * (case.delays.len + 1);
     var replies: [15]@import("../providers/fake.zig").Reply = undefined;
     for (&replies) |*reply| reply.* = case.reply orelse break;
-    var server = try Server.init(io, 0, replies[0..all_requests]);
+    // Dial port 0 for the dead provider. Even a competing bind to that exact port
+    // gets a different, OS-assigned port. No listener can take the dead endpoint.
+    const requested_port: u16 = 0;
+    var server = try Server.init(io, requested_port, replies[0..all_requests]);
     defer server.deinit(io, gpa);
+    if (case.reply == null) try testing.expect(server.port != requested_port);
     var serving = try io.concurrent(Server.serve, .{ &server, io, gpa });
     defer serving.cancel(io) catch |err| switch (err) {
         error.Canceled => {},
         else => |other| @panic(@errorName(other)),
     };
     var url: [64]u8 = undefined;
-    const port = if (case.reply == null) try test_closed_port(io) else server.port;
+    const port = if (case.reply == null) requested_port else server.port;
     const descriptor: descriptor_module.Descriptor = .{
         .id = "fake",
         .base_url = try std.mem.print(&url, "http://127.0.0.1:{d}/v1", .{port}),
@@ -5802,7 +5806,7 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
         try testing.expectEqual(attempt + 1, worker.attempts);
         // Each attempt is a new runner whose turn calls the provider again.
         try testing.expectEqual(attempt + 1, runners.spawned);
-        try test_worker_provider_turn(&scheduler, index, &descriptor, &clock, root, case, port);
+        try test_worker_provider_turn(&scheduler, index, &descriptor, &clock, root, case);
         try testing.expectEqual(requests_per_turn * (attempt + 1), fake_served(&server, io));
         try testing.expectEqual(.failed, worker.state);
         try testing.expectEqual(case.cause, worker.cause);
@@ -5831,47 +5835,20 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     try testing.expectEqual(1, mails.len);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const text = try test_transfer_text(arena_state.allocator(), mails[0].text, port);
+    const text = try test_transfer_text(arena_state.allocator(), mails[0].text);
     try testing.expectEqualStrings(case.notice, text);
     if (all_requests == 0) return;
     try serving.await(io);
     try testing.expectEqual(all_requests, server.served);
 }
 
-/// A port that was free a moment ago: nothing listens there. Its digits hold no status that
-/// gives an end cause (a port 50312 reads as a 503). A rejected port stays bound until the
-/// end, so the next bind gets another port: the kernel can hand the port just freed back.
-fn test_closed_port(io: std.Io) !u16 {
-    const Server = @import("../providers/fake.zig").Server;
-    const TRIES_MAX = 32;
-    var held: [TRIES_MAX]Server = undefined;
-    var held_count: u32 = 0;
-    defer for (held[0..held_count]) |*server| server.deinit(io, std.testing.allocator);
-    for (0..TRIES_MAX) |_| {
-        var gone = try Server.init(io, 0, &.{});
-        const port = gone.port;
-        var digits: [8]u8 = undefined;
-        const text = std.mem.print(&digits, "{d}", .{port}) catch unreachable;
-        if (worker_run_module.cause_of_text(text, .provider) == .provider) {
-            gone.deinit(io, std.testing.allocator);
-            return port;
-        }
-        held[held_count] = gone;
-        held_count += 1;
-    }
-    return error.NoClosedPort;
-}
-
-/// `text` with the port as `@` and the milliseconds of a connect failure as 0: both differ
-/// from run to run.
-fn test_transfer_text(arena: std.mem.Allocator, text: []const u8, port: u16) ![]const u8 {
-    const port_text = try arena.print("127.0.0.1:{d} ", .{port});
-    const ported = try std.mem.replaceOwned(u8, arena, text, port_text, "127.0.0.1:@ ");
-    const after = std.mem.find(u8, ported, " after ") orelse return ported;
-    const digits_end = std.mem.findNonePos(u8, ported, after + " after ".len, "0123456789") orelse
-        return ported;
-    if (!std.mem.startsWith(u8, ported[digits_end..], " ms:")) return ported;
-    return arena.print("{s}0{s}", .{ ported[0 .. after + " after ".len], ported[digits_end..] });
+/// Normalize only elapsed connect time; the endpoint itself is deterministic.
+fn test_transfer_text(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const after = std.mem.find(u8, text, " after ") orelse return text;
+    const digits_end = std.mem.findNonePos(u8, text, after + " after ".len, "0123456789") orelse
+        return text;
+    if (!std.mem.startsWith(u8, text[digits_end..], " ms:")) return text;
+    return arena.print("{s}0{s}", .{ text[0 .. after + " after ".len], text[digits_end..] });
 }
 
 /// The requests the fake provider took so far.
@@ -5902,7 +5879,6 @@ fn test_worker_provider_turn(
     clock: *@import("../clock.zig").FakeClock,
     root: []const u8,
     case: WorkerProviderCase,
-    port: u16,
 ) !void {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -5965,7 +5941,7 @@ fn test_worker_provider_turn(
         try testing.expect(ended.exhausted);
         try testing.expectEqualStrings(
             case.text,
-            try test_transfer_text(arena_state.allocator(), line.text, port),
+            try test_transfer_text(arena_state.allocator(), line.text),
         );
     }
     scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
