@@ -7,8 +7,8 @@ wait "=Plan"
 click "=Plan"
 wait "P2 · Current plan B"
 click "=Main"
-wait "=worker: Count" #2 5000
-click "=worker: Count" #2
+wait "=worker: Count" 5000
+click "=worker: Count"
 wait "Counting now" 8000
 wait "planner"
 expect "claude-sonnet-4-6"

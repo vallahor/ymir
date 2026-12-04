@@ -3,7 +3,7 @@ size 1200 900
 wait "Supervise the stats" 5000
 drag 260 300 500 300
 # Assigned scope moved to hover; it is no longer a third sidebar row.
-move "=worker: Count" #2
+move "=worker: Count"
 wait "Assigned step 2: done" 8000
 expect-not "2/3 done"
 advance 1500

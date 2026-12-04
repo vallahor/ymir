@@ -17,7 +17,7 @@ key esc
 wait 300
 # yw_s's card: model · cost · ctx · tokens under its header
 wait "worker: Count" 8000
-move "=worker: Count" #2
+move "=worker: Count"
 advance 1500
 wait "claude-sonnet-4-6 · reported $0.42 · ctx 8%" 3000
 expect "12k in / 1.1k out"

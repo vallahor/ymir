@@ -4,8 +4,8 @@ wait "Worker reference target" 8000
 wait "Send a prompt to start"
 agent {"type":"response","command":"get_state","success":true,"data":{"sessionFile":"main","sessionId":"main"}}
 wait 250
-# The same public title appears in its top tab. Target the sidebar row.
-rclick "Worker reference" #2
+# Target the sidebar row (no worker tab is open).
+rclick "Worker reference target"
 dump
 click "Cite in Main"
 dump
