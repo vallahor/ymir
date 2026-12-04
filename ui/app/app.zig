@@ -546,6 +546,7 @@ pub const App = struct {
     /// The panel choices of a session's own view, or of a worker view by its id.
     const SessionPanelKeep = struct {
         session: session_views.Id,
+        terminal: ?@import("TerminalTabs.zig").Id = null,
         surface: diff_view.Surface = .diff,
         diff: diff_view.PanelKeep = .{},
         git: git_panel.Keep = .{},
@@ -2036,6 +2037,7 @@ pub const App = struct {
         const shown = app.diff_view_id() orelse return;
         const entry = app.panel_keep_entry(shown.text()) orelse return;
         entry.surface = app.diff.surface;
+        entry.terminal = app.terminals.selected;
         app.diff.save_keep(&entry.diff, 0, 0);
         app.git.save_keep(&entry.git);
         app.save_file_keep(&entry.file);
@@ -2074,14 +2076,12 @@ pub const App = struct {
             if (std.mem.eql(u8, old.text(), shown.text())) return;
             if (app.panel_keep_entry(old.text())) |entry| {
                 entry.surface = app.diff.surface;
+                entry.terminal = app.terminals.selected;
                 app.diff.save_keep(&entry.diff, 0, 0);
                 app.save_file_keep(&entry.file);
             }
         }
-        app.diff.surface = if (app.find_session_panel_keep(shown.text())) |i|
-            app.session_panel_keeps.items[i].surface
-        else
-            .diff;
+        app.restore_surface(shown.text());
         const no_file: FileKeep = .{};
         app.load_file_keep(if (app.find_session_panel_keep(shown.text())) |i|
             &app.session_panel_keeps.items[i].file
@@ -2121,10 +2121,22 @@ pub const App = struct {
         app.diff_put = null;
     }
 
+    fn restore_surface(app: *App, id: []const u8) void {
+        app.diff.surface = .diff;
+        app.terminals.selected = null;
+        const i = app.find_session_panel_keep(id) orelse return;
+        const keep = &app.session_panel_keeps.items[i];
+        app.diff.surface = keep.surface;
+        const terminal = keep.terminal orelse return;
+        for (app.terminals.slots) |slot| if (slot) |tab| {
+            if (tab.id == terminal) app.terminals.selected = terminal;
+        };
+    }
+
     fn load_session_panel_keep(app: *App, id: []const u8) void {
+        app.restore_surface(id);
         if (app.find_session_panel_keep(id)) |idx| {
             const entry = &app.session_panel_keeps.items[idx];
-            app.diff.surface = entry.surface;
             app.diff.load_keep(&entry.diff);
             app.git.load_keep(&entry.git);
             app.load_file_keep(&entry.file);
