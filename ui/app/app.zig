@@ -908,7 +908,8 @@ pub const App = struct {
     pub fn update_worker(app: *App, row: wire.WorkerUpdatedData) worker_tabs.Error!void {
         try app.workers.update(row);
         app.side.forest_cache.invalidate();
-        const worker = app.workers.find(row.session).?;
+        // A worker past the slots only changes the counts.
+        const worker = app.workers.find(row.session) orelse return;
         const dismissed = &app.views.items[0].dismissed;
         dismissed.update(&app.workers, worker);
     }
