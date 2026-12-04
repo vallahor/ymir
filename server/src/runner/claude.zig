@@ -68,7 +68,8 @@ pub const PROVIDER = "claude-code";
 /// The context window that the backend reports for each of Claude's models (the app's
 /// CLAUDE_WINDOW).
 pub const WINDOW: i64 = 200_000;
-/// The models that Claude Code runs (`claude-code/<id>`): the aliases of its `--model`.
+/// The models that Claude Code runs (`claude-code/<id>`): the aliases of its `--model`, and
+/// the full ids of models that have no alias.
 pub const MODELS = [_]agent_module.Model{
     .{
         .provider = PROVIDER,
@@ -86,6 +87,12 @@ pub const MODELS = [_]agent_module.Model{
         .provider = PROVIDER,
         .id = "haiku",
         .name = "Claude Haiku (Claude Code)",
+        .context_window = WINDOW,
+    },
+    .{
+        .provider = PROVIDER,
+        .id = "claude-fable-5-2",
+        .name = "Claude Fable 5.2 (Claude Code)",
         .context_window = WINDOW,
     },
 };
