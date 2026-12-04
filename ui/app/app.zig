@@ -12,6 +12,9 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const ymir_client = @import("ymir_client");
 const sidebar = @import("sidebar.zig");
 const session_jump = @import("session_jump.zig");
@@ -1850,26 +1853,19 @@ pub const App = struct {
     fn draw_exited_strip(app: *App, ctx: *Context) Error!void {
         if (!app.exited_strip_shown(ctx)) return;
         const id = app.current() orelse return;
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding_bottom = .sm });
-        defer ymui.column_end(ctx);
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "ymir_exited",
-            .width = .grow,
-            .fill = .input,
-            .border = .thin,
-            .overlay_border = true,
-            .radius = .inner,
-            .padding = .xs,
-            .gap = .sm,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{ .padding_left = .sm });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var outer = try tree.begin(ctx, div().at(@src()).flex_col().w(.grow).pb(.sm));
+        defer outer.end(ctx);
+        var strip = try outer.begin(ctx, div().at(@src()).tag("ymir_exited").w(.grow).bg(.input)
+            .border(.thin).overlay_border().rounded(.inner).p(.xs).gap(.sm).items_center());
+        defer strip.end(ctx);
+        const dot_box = try strip.begin(ctx, div().at(@src()).flex_col().pl(.sm));
         try frame_layout.dot(ctx, @src(), 7 * ctx.metrics.line / 20, .danger);
-        ymui.column_end(ctx);
-        const text_slot = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        _ = try ymui.label(ctx, @src(), "The agent exited", .{ .wrap = .none, .color = .danger });
-        ymui.column_end(ctx);
+        dot_box.end(ctx);
+        const text_slot = try strip.lower_id(ctx, div().at(@src()).flex_col().w(.grow)
+            .overflow_x_hidden()
+            .child(kit.Label.new("The agent exited").whitespace_nowrap().text_color(.danger)));
         try ymui.Tooltip.new(text_slot).text("The agent exited").side(.above).show(ctx);
         const clicked = try ymui.Button.wide(ctx, @src(), "Restart", .{ .tag = "ymir_restart" });
         if (ctx.find_tag("ymir_restart")) |restart_id| {
@@ -2982,15 +2978,17 @@ pub const App = struct {
                     frame_layout.widths(sizes, &app.panels, frame_metrics.size.width).sidebar
                 else
                     0;
+                var side_row: ?elements.Tree = null;
                 if (side > 0) {
-                    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+                    side_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                        .w(.grow).h(.grow));
                     try sidebar.draw(app, ctx, .{
                         .width = side,
                         .height = frame_metrics.size.height,
                         .focused = false,
                     });
                 }
-                defer if (side > 0) ymui.row_end(ctx);
+                defer if (side_row) |row| row.end(ctx);
                 if (!app.settings_window.shown) return;
                 const rich_before = app.view.chat_rich_blocks;
                 var motion: settings_file.Motion = .{
@@ -3682,18 +3680,20 @@ pub const App = struct {
             );
         }
         if (pixels or app.worker_bar_bottom) {
-            _ = try ymui.box_begin(ctx, @src(), .{ .height = .grow });
-            ymui.box_end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().at(@src()).h(.grow));
+            if (pixels) try tree.lower(ctx, div().at(@src()).h(.{ .fixed = band.above }));
         }
         if (pixels) {
-            _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = band.above } });
-            ymui.box_end(ctx);
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+            const status_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .w(.grow).justify_center());
             const snapshot = app.workers.snapshot(app.workers.index_at(tab));
             try worker_activity.draw_worker_status_row(ctx, snapshot, row_width);
-            ymui.row_end(ctx);
-            _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = band.below } });
-            ymui.box_end(ctx);
+            status_row.end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().at(@src()).h(.{ .fixed = band.below }));
         }
         if (app.worker_bar_bottom) try app.draw_worker_bar(ctx, tab, center.width);
         if (app.workers.active != active) return;
@@ -3748,12 +3748,12 @@ pub const App = struct {
     }
 
     fn draw_worker_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
-        const bar_id = try ymui.column_begin(ctx, @src(), .{
-            .tag = "worker_bar",
-            .width = .grow,
-            .padding = .toolbar_pad,
-        });
-        defer ymui.column_end(ctx);
+        const bar_id = try ctx.make_id(@src(), .none);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var column = try tree.begin(ctx, div().with_id(bar_id).tag("worker_bar").flex_col()
+            .w(.grow).p(.toolbar_pad));
+        defer column.end(ctx);
         // The timeline above or below takes the bar's height of the last layout.
         if (ctx.box_of(bar_id)) |bar| {
             if (@abs(bar.height - app.worker_bar_height) > 0.01) {
@@ -3761,14 +3761,9 @@ pub const App = struct {
                 ctx.redo_frame(@src());
             }
         }
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .align_y = .center,
-            .fill = .raised,
-            .padding = .sm,
-            .radius = .card,
-        });
-        defer ymui.row_end(ctx);
+        var bar = try column.begin(ctx, div().at(@src()).w(.grow).items_center().bg(.raised)
+            .p(.sm).rounded(.card));
+        defer bar.end(ctx);
 
         const worker_idx = app.workers.index_at(tab);
         const back = "Back to main";
@@ -3790,12 +3785,9 @@ pub const App = struct {
         );
         const reserve = @max(planner_w, back_w + ans_w);
         {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .{ .fixed = reserve },
-                .align_x = .start,
-                .align_y = .center,
-            });
-            defer ymui.row_end(ctx);
+            const planner_row = try bar.begin(ctx, div().at(@src()).w(.{ .fixed = reserve })
+                .justify_start().items_center());
+            defer planner_row.end(ctx);
             const has_plan = app.workers.plan_lengths[worker_idx] > 0;
             const planner_tip: []const u8 = if (has_plan) "planner" else "No current own plan";
             if (try ymui.Button.wide(ctx, @src(), planner_label, .{
@@ -3814,15 +3806,9 @@ pub const App = struct {
                 try ymui.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
             }
         }
-        const owner = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = app.workers.view_keys[worker_idx] },
-            .tag = "worker_bar_title",
-            .width = .grow,
-            .gap = .sm,
-            .align_x = .center,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), title, .{});
+        const owner = try ctx.make_id(@src(), .{ .number = app.workers.view_keys[worker_idx] });
+        const title_row = try bar.begin(ctx, div().with_id(owner).tag("worker_bar_title").w(.grow)
+            .gap(.sm).justify_center().items_center().child(kit.Label.new(title)));
         var act_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
         const snap = app.workers.snapshot(worker_idx);
         const live_act = worker_activity.worker_footer_activity(snap, &act_buf);
@@ -3835,7 +3821,7 @@ pub const App = struct {
             );
             try worker_activity.worker_center_label(ctx, slots.activity, live_act, .small, .muted);
         }
-        ymui.row_end(ctx);
+        title_row.end(ctx);
         var status_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
         const status_str = worker_activity.worker_status_text(snap, &status_buf);
         const tip_cap = TITLE_BYTES_MAX + worker_activity.STATUS_BYTES_MAX + 32;
@@ -3845,12 +3831,9 @@ pub const App = struct {
         }) catch unreachable;
         try ymui.Tooltip.new(owner).text(tip).side(.above).show(ctx);
 
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .{ .fixed = reserve },
-            .align_x = .end,
-            .gap = .sm,
-        });
-        defer ymui.row_end(ctx);
+        var actions = try bar.begin(ctx, div().at(@src()).w(.{ .fixed = reserve }).justify_end()
+            .gap(.sm));
+        defer actions.end(ctx);
         if (has_dialog) {
             if (try ymui.Button.draw(ctx, @src(), answer_label, .{
                 .tag = "wbar_answer",
@@ -3938,12 +3921,9 @@ pub const App = struct {
 
     /// The Files surface, or an opened file in its own tab beside Diff.
     fn draw_files(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_view",
-            .width = .grow,
-            .height = .grow,
-        });
-        defer ymui.column_end(ctx);
+        const view = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_view").flex_col().size_full());
+        defer view.end(ctx);
         const strip = try diff_view.panel_strip(
             &app.diff,
             ctx,
@@ -3988,8 +3968,11 @@ pub const App = struct {
                 .width = rect.width,
                 .height = sizes.gap + @as(f32, @floatFromInt(space)),
             } }, .tab, .both);
-            _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.gap } });
-            ymui.box_end(ctx);
+            {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, div().at(@src()).h(.{ .fixed = sizes.gap }));
+            }
             try frame_layout.sidebar_body_begin(ctx, @src());
         }
         try sidebar.draw(app, ctx, .{
@@ -4053,9 +4036,14 @@ pub const App = struct {
                     depth += 3;
                     continue;
                 }
-                if (step.node != center) _ = try ymui.box_begin(ctx, @src(), nested);
+                var leaf_box: ?elements.Tree = null;
+                if (step.node != center) {
+                    leaf_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                        .key(number).flex_col().w(.{ .fixed = rect.width })
+                        .h(.{ .fixed = rect.height }));
+                }
                 try app.draw_dock_leaf(ctx, placed, step.node, args);
-                if (step.node != center) ymui.box_end(ctx);
+                if (leaf_box) |box| box.end(ctx);
             }
         }
         if (sides.right != .none and placed.shown[@backingInt(sides.right)]) {
@@ -4076,16 +4064,15 @@ pub const App = struct {
         const strip = diff_view.Sizes.of(&ctx.metrics).strip;
         const rect = placed.item_rect(&app.dock, item, strip);
         const tabs_shown = stack.len > 1;
+        var tabs_box: ?elements.Tree = null;
         if (tabs_shown) {
             const area = placed.rects[@backingInt(node)];
-            _ = try ymui.column_begin(ctx, @src(), .{
-                .width = .{ .fixed = area.width },
-                .height = .{ .fixed = area.height },
-            });
+            tabs_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+                .w(.{ .fixed = area.width }).h(.{ .fixed = area.height }));
             // A closed panel goes from the tree; this frame still draws the body, as before.
             _ = try app.draw_dock_strip(ctx, node, area.width);
         }
-        defer if (tabs_shown) ymui.column_end(ctx);
+        defer if (tabs_box) |box| box.end(ctx);
         switch (item) {
             .sidebar => try app.draw_sidebar_card(ctx, rect, args.sizes),
             .chat => {
@@ -4186,17 +4173,10 @@ pub const App = struct {
                 }
             },
             .settings => {
-                _ = try ymui.column_begin(ctx, @src(), .{
-                    .width = .grow,
-                    .height = .grow,
-                    .padding = .md,
-                    .gap = .sm,
-                });
-                defer ymui.column_end(ctx);
-                _ = try ymui.label(ctx, @src(), "Press ⌘, for full settings", .{
-                    .role = .small,
-                    .color = .muted,
-                });
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, div().at(@src()).flex_col().size_full().p(.md).gap(.sm)
+                    .child(kit.Label.small("Press ⌘, for full settings").text_color(.muted)));
             },
             .sidebar, .chat, .views => unreachable,
         }
@@ -4836,6 +4816,7 @@ pub const App = struct {
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
         const before = app.active_worker_tab();
+        var flow: ?elements.Tree = null;
         if (pixels) {
             const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
             const underlined = before == null and empty and
@@ -4844,7 +4825,8 @@ pub const App = struct {
                 if (!app.panels.shown(.right)) app.toggle_side(.right);
             }
             try frame_layout.pane_body_begin(ctx, @src(), !underlined);
-            _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+            flow = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+                .size_full());
         } else if (center.cell_tab) {
             if (app.worker_tab_count() > 0) {
                 if (try diff_view.main_strip(&app.diff, ctx, sizes, app, false)) {
@@ -4856,8 +4838,8 @@ pub const App = struct {
         // never Main's composer or request card. On return, input resumes next frame.
         if (app.active_worker_tab() != null or before != null) {
             if (app.active_worker_tab()) |tab| try app.draw_worker(ctx, tab, center);
-            if (pixels) {
-                ymui.column_end(ctx);
+            if (flow) |box| {
+                box.end(ctx);
                 ymui.column_end(ctx);
             }
             frame_layout.card_end(ctx);
@@ -4890,7 +4872,7 @@ pub const App = struct {
                 },
                 .open => |index| app.ask(.{ .open = index }),
             }
-            ymui.column_end(ctx);
+            flow.?.end(ctx);
             ymui.column_end(ctx);
             frame_layout.card_end(ctx);
             return;
@@ -5074,9 +5056,14 @@ pub const App = struct {
             .images_folded = app.client_settings.images_folded,
         };
         const has_queue_block = steer_lines > 0 or (local != null and (queue_lines > 0 or recover_lines > 0));
+        var queue_row: ?elements.Tree = null;
+        var queue_column: ?elements.Tree = null;
         if (pixels and has_queue_block) {
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
-            _ = try ymui.column_begin(ctx, @src(), .{ .width = .{ .fixed = width } });
+            var tree = elements.open(ctx);
+            queue_row = try tree.begin(ctx, div().at(@src()).w(.grow).justify_center());
+            queue_column = try queue_row.?.begin_and_close(ctx, div().at(@src()).flex_col()
+                .w(.{ .fixed = width }));
+            tree.close();
         }
         const steer = try pending.draw(
             ctx,
@@ -5166,13 +5153,11 @@ pub const App = struct {
                     .kind = .send,
                 } });
         }
-        if (pixels and has_queue_block) {
-            ymui.column_end(ctx);
-            ymui.row_end(ctx);
-        }
+        if (queue_column) |box| box.end(ctx);
+        if (queue_row) |box| box.end(ctx);
         if (finding and !app.view.find.shown) app.focus = app.view.find.saved_pane;
-        if (pixels) {
-            ymui.column_end(ctx);
+        if (flow) |box| {
+            box.end(ctx);
             if (center.notice) try app.draw_notice(ctx, center);
             if (center.status_lines > 0) try app.draw_status(ctx, center);
         }
@@ -5183,15 +5168,12 @@ pub const App = struct {
         if (popup != .none and !above and !anchored_popup and !card_above) try app.draw_popup(ctx, popup, card_row);
         // The menu, the file list, the dialog card and the grammar notice float above the
         // composer: its box is their parent.
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .align_x = .center,
-            .padding_bottom = if (pixels) .lg else .none,
-        });
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "composer_area",
-            .width = .{ .fixed = width },
-        });
+        var composer_tree = elements.open(ctx);
+        const composer_row = try composer_tree.begin(ctx, div().at(@src()).w(.grow)
+            .justify_center().pb(if (pixels) .lg else .none));
+        const composer_area = try composer_row.begin_and_close(ctx, div().at(@src())
+            .tag("composer_area").flex_col().w(.{ .fixed = width }));
+        composer_tree.close();
         const caret_menu = above and popup == .menu and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
         if (pixels) {
@@ -5254,8 +5236,8 @@ pub const App = struct {
         }
         // The model and access pickers need the chip IDs declared by the composer footer.
         if (anchored_popup or (caret_menu and typed.focused)) try app.draw_popup(ctx, popup, card_row);
-        ymui.column_end(ctx);
-        ymui.row_end(ctx);
+        composer_area.end(ctx);
+        composer_row.end(ctx);
         switch (typed.action) {
             .none => {},
             .model, .access => {
@@ -5301,13 +5283,12 @@ pub const App = struct {
     /// The notice line above the status row: aligned with the row, its close at the right.
     fn draw_notice(app: *App, ctx: *Context, center: Center) Error!void {
         const width = app.status_width(ctx, center.width);
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "notice_row",
-            .width = .{ .fixed = width },
-        });
-        defer ymui.column_end(ctx);
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+            .justify_center());
+        defer row.end(ctx);
+        const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("notice_row").flex_col().w(.{ .fixed = width }));
+        defer column.end(ctx);
         const link = app.rebuild.log_link(&app.composer);
         if (try app.composer.draw_notice(ctx, width, link)) app.rebuild.open_log();
     }
@@ -5326,11 +5307,13 @@ pub const App = struct {
             .empty;
         const pixels = ctx.metrics.unit == .pixel;
         var width = center.width;
+        var row: ?elements.Tree = null;
         if (pixels) {
             width = app.status_width(ctx, width);
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+            row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .justify_center());
         }
-        defer if (pixels) ymui.row_end(ctx);
+        defer if (row) |box| box.end(ctx);
         app.status.compact_blocked = app.command_running() or
             app.timeline.running_compactions > 0 or app.switching;
         app.status.held_suppressed = app.agent_exited or app.switching;
@@ -6123,12 +6106,9 @@ pub const App = struct {
     }
 
     fn draw_terminal(app: *App, ctx: *Context) Error!diff_view.Action {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_view",
-            .width = .grow,
-            .height = .grow,
-        });
-        defer ymui.column_end(ctx);
+        const view = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_view").flex_col().size_full());
+        defer view.end(ctx);
         const strip = try diff_view.panel_strip(
             &app.diff,
             ctx,
@@ -6806,12 +6786,15 @@ pub const OPEN_MARK = "●";
 
 /// An empty place as wide as `sample` in the text role `.ui`, one line high. A label of only
 /// spaces has no height, so a blank place is a box, not a text.
-pub fn blank(ctx: *Context, src: std.builtin.SourceLocation, sample: []const u8) Error!void {
-    _ = try ymui.box_begin(ctx, src, .{
-        .width = .{ .fixed = ctx.text_size(.ui, sample).width },
-        .height = .{ .fixed = ctx.metrics.line },
-    });
-    ymui.box_end(ctx);
+pub fn blank(
+    ctx: *Context,
+    comptime src: std.builtin.SourceLocation,
+    sample: []const u8,
+) Error!void {
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(src).w(.{ .fixed = ctx.text_size(.ui, sample).width })
+        .h(.{ .fixed = ctx.metrics.line }));
 }
 
 /// One frame of the app from a renderer's input: the per-frame call of a client's loop. The

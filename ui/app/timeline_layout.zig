@@ -8,6 +8,9 @@ const std = @import("std");
 const ymui = @import("ymui");
 
 const Allocator = std.mem.Allocator;
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
 const TextRole = ymui.metrics.TextRole;
@@ -71,13 +74,11 @@ pub fn empty_label(state: EmptyState) []const u8 {
 /// First-run prompt shown under the empty timeline when no model provider is configured.
 /// Returns true when the user clicks "Set up a provider" (to open Settings -> Providers).
 pub fn draw_first_run(ctx: *Context) Error!bool {
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "first_run",
-        .width = .grow,
-        .align_x = .center,
-        .gap = .md,
-    });
-    defer ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var column = try tree.begin(ctx, div().at(@src()).tag("first_run").flex_col().w(.grow)
+        .items_center().gap(.md));
+    defer column.end(ctx);
     _ = try ymui.label(
         ctx,
         @src(),
@@ -371,17 +372,12 @@ pub fn draw_mail_tag(ctx: *Context, sender: []const u8, workers: []const WorkerR
         "Sent by {s} (a worker or another session), not typed by you",
         .{sender},
     ) catch sender;
-    const id = try ymui.row_begin(ctx, @src(), .{
-        .tag = "mail_tag",
-        .gap = .xs,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), text, .{
-        .role = .small,
-        .color = .accent,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    const id = id: {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        break :id try tree.lower_id(ctx, div().at(@src()).tag("mail_tag").gap(.xs).items_center()
+            .child(kit.Label.small(text).text_color(.accent).whitespace_nowrap()));
+    };
     try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
 }
 
@@ -410,13 +406,11 @@ pub fn draw_system_details(
     open: *bool,
 ) Error!bool {
     const label = if (open.*) "Hide details" else "Details";
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .width = .grow,
-        .align_x = .center,
-        .gap = .xs,
-    });
-    defer ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var column = try tree.begin(ctx, div().at(@src()).key(index).flex_col().w(.grow)
+        .items_center().gap(.xs));
+    defer column.end(ctx);
     const clicked = try ymui.Button.draw(ctx, @src(), label, .{
         .tag = "err_details",
         .variant = .subtle,
@@ -429,12 +423,8 @@ pub fn draw_system_details(
         ctx.refresh(@src());
     }
     if (open.* and raw.len > 0) {
-        _ = try ymui.label(ctx, @src(), raw, .{
-            .tag = "err_details_raw",
-            .role = .mono,
-            .color = .faint,
-            .wrap = .words,
-        });
+        try column.lower(ctx, kit.Label.mono(raw).tag("err_details_raw").text_color(.faint)
+            .wrap(.words));
     }
     return toggled;
 }
@@ -521,32 +511,17 @@ pub fn draw_card(
     opts: CardOptions,
 ) Error!CardMetrics {
     const m = measure_card(ctx, text, width, opts);
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "timeline_card",
-        .width = .{ .fixed = width },
-        .height = if (m.cut) .{ .fixed = m.height } else .fit,
-        .padding = .sm,
-        .fill = opts.fill,
-        .border = .thin,
-        .border_color = opts.border,
-        .radius = opts.radius,
-        .clip_y = m.cut,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.label(ctx, @src(), text, .{
-        .role = opts.role,
-        .color = opts.color,
-        .wrap = .words,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var card = div().at(@src()).tag("timeline_card").flex_col().w(.{ .fixed = width })
+        .h(if (m.cut) .{ .fixed = m.height } else .fit).p(.sm).bg(opts.fill).border(.thin)
+        .border_color(opts.border).rounded(opts.radius)
+        .child(kit.Label.new(text).text_role(opts.role).text_color(opts.color).wrap(.words));
     if (m.cut) {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .tag = "card_fold_fade",
-            .width = .grow,
-            .height = .{ .fixed = m.fade_height },
-            .fill = opts.fill,
-        });
-        ymui.box_end(ctx);
+        card = card.overflow_y_hidden().child(div().tag("card_fold_fade").w(.grow)
+            .h(.{ .fixed = m.fade_height }).bg(opts.fill));
     }
+    try tree.lower(ctx, card);
     return m;
 }
 
@@ -588,58 +563,27 @@ pub fn draw_image_chips(
         shown += 1;
     }
     // The row keeps its height with no chip, as the band of the bubble counts it.
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "image_chips",
-        .width = .grow,
-        .height = .{ .fixed = height },
-    });
-    defer ymui.row_end(ctx);
-    try ymui.spacer(ctx, @src(), .none);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = try tree.begin(ctx, div().at(@src()).tag("image_chips").w(.grow)
+        .h(.{ .fixed = height }).child(div().size_full()));
+    defer row.end(ctx);
 
     var action: ?ImageChipAction = null;
     for (srcs.len - shown..srcs.len) |i| {
         var lbuf: [32]u8 = undefined;
         const label = image_chip_label(srcs.len, i + 1, &lbuf);
-        if (i > srcs.len - shown) {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = i },
-                .width = .{ .fixed = 6 * scale },
-            });
-            ymui.box_end(ctx);
-        }
+        if (i > srcs.len - shown) try row.lower(ctx, kit.Gap.w(6 * scale).key(i));
         const id = try ctx.make_id(@src(), .{ .number = i });
         const hovered = if (ctx.box_of(id)) |box| ctx.hovered(.{ .id = id, .box = box }) else false;
-        try ymui.element.box_open(ctx, id, .{
-            .tag = "image_chip",
-            .direction = .row,
-            .height = .{ .fixed = height },
-            .align_y = .center,
-            .fill = .bubble,
-            .border = .thin,
-            .border_color = if (hovered) .border_focus else .border,
-            .radius = .card,
-        });
-        try fixed_gap(ctx, @src(), 6 * scale);
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .width = .{ .fixed = height },
-            .height = .{ .fixed = height },
-            .align_x = .center,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.image.glyph(), .{
-            .icon = .image,
-            .color = .muted,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
-        _ = try ymui.label(ctx, @src(), label, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
         // The label's room ends 10 after the label, and it starts 6 after the icon's 6.
-        try fixed_gap(ctx, @src(), 12 * scale);
-        ymui.element.box_end(ctx);
+        try row.lower(ctx, div().with_id(id).tag("image_chip").h(.{ .fixed = height })
+            .items_center().bg(.bubble).border(.thin)
+            .border_color(if (hovered) .border_focus else .border).rounded(.card)
+            .child(kit.Gap.w(6 * scale))
+            .child(kit.IconTile.new(.image, height).text_color(.muted).icon_size(.normal))
+            .child(kit.Label.small(label).text_color(.muted).whitespace_nowrap())
+            .child(kit.Gap.w(12 * scale)));
         if (ctx.box_of(id)) |box| {
             const target: ymui.context.Target = .{ .id = id, .box = box };
             for (ctx.frame_events()) |*ev| {
@@ -666,12 +610,6 @@ pub fn image_chip_height(ctx: *const Context) f32 {
     return ctx.text_size(.small, "Ag").height + 8 * (ctx.metrics.line / 20);
 }
 
-/// An empty box `width` wide in a row.
-fn fixed_gap(ctx: *Context, src: std.lang.SourceLocation, width: f32) Error!void {
-    _ = try ymui.box_begin(ctx, src, .{ .width = .{ .fixed = width } });
-    ymui.box_end(ctx);
-}
-
 /// Filters user message attachments to only the ones currently expanded inline below the bubble.
 pub fn filter_shown_images(
     all_srcs: []const []const u8,
@@ -693,31 +631,16 @@ pub fn filter_shown_images(
 pub fn draw_user_images(ctx: *Context, shown_srcs: []const []const u8) Error!f32 {
     if (shown_srcs.len == 0) return 0;
     const row_h = ctx.metrics.line * 4;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "user_images",
-        .width = .grow,
-        .height = .{ .fixed = row_h },
-        .gap = .sm,
-    });
-    defer ymui.row_end(ctx);
-    try ymui.spacer(ctx, @src(), .none);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = try tree.begin(ctx, div().at(@src()).tag("user_images").w(.grow)
+        .h(.{ .fixed = row_h }).gap(.sm).child(div().size_full()));
+    defer row.end(ctx);
     for (shown_srcs, 0..) |src, i| {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .key = .{ .number = i },
-            .tag = "user_image_tile",
-            .width = .{ .fixed = row_h },
-            .height = .{ .fixed = row_h },
-            .fill = .surface,
-            .border = .thin,
-            .border_color = .border,
-            .radius = .card,
-        });
-        _ = try ymui.label(ctx, @src(), src, .{
-            .role = .small,
-            .color = .faint,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        try row.lower(ctx, div().at(@src()).key(i).tag("user_image_tile")
+            .w(.{ .fixed = row_h }).h(.{ .fixed = row_h }).bg(.surface).border(.thin)
+            .border_color(.border).rounded(.card)
+            .child(kit.Label.small(src).text_color(.faint).whitespace_nowrap()));
     }
     return row_h;
 }
@@ -762,16 +685,11 @@ pub fn draw_user_fold_buttons(
 ) Error!UserFoldAction {
     if (!can_less and !can_more) return .none;
     var action: UserFoldAction = .none;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = row_index },
-        .tag = "user_fold_bar",
-        .width = .{ .percent = 1 },
-        .height = .{ .fixed = height },
-        .gap = .sm,
-        .align_x = .end,
-        .align_y = .center,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = try tree.begin(ctx, div().at(@src()).key(row_index).tag("user_fold_bar")
+        .w(.{ .percent = 1 }).h(.{ .fixed = height }).gap(.sm).justify_end().items_center());
+    defer row.end(ctx);
     if (can_less) {
         if (try ymui.Button.draw(ctx, @src(), "Show less", .{
             .key = .{ .number = row_index },
@@ -1263,21 +1181,12 @@ pub fn format_unseen_label(
 /// Draws the optional "New since" divider above an item when `index + 1 == new_at`.
 pub fn draw_unseen_divider(ctx: *Context, label: []const u8) Error!f32 {
     const h = ctx.metrics.line;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "unseen_divider",
-        .width = .grow,
-        .height = .{ .fixed = h },
-        .align_y = .center,
-        .gap = .sm,
-    });
-    defer ymui.row_end(ctx);
-    try ymui.spacer(ctx, @src(), .none);
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .small,
-        .color = .accent,
-        .wrap = .none,
-    });
-    try ymui.spacer(ctx, @src(), .none);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).tag("unseen_divider").w(.grow).h(.{ .fixed = h })
+        .items_center().gap(.sm).child(div().size_full())
+        .child(kit.Label.small(label).text_color(.accent).whitespace_nowrap())
+        .child(div().size_full()));
     return h;
 }
 

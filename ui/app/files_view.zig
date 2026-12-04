@@ -516,26 +516,18 @@ fn draw_path(
 ) Error!bool {
     const row = try ctx.make_id(@src(), .{ .number = @backingInt(index) });
     const hit = try ymui.element.interact(ctx, @src(), row, .{ .click = false });
-    const states = hit.states(selected, false);
-    const look = try ymui.element.resolve_hover(ctx, @src(), row, .list, states);
     const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
-    try ymui.element.styled_open(ctx, row, look, .{
-        .tag = "files_path",
-        .width = .grow,
-        .height = if (ctx.metrics.unit == .cell) .fit else .{ .fixed = height },
-        .semantic = .tree_item,
-        .accessible_label = files.path(index),
-        .align_y = .center,
-        .gap = .sm,
-        .padding_x = .sm,
-    });
-    defer ymui.row_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
     const icon: ymui.command.Icon = .file;
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = look.text() });
-    _ = try ymui.label(ctx, @src(), name, .{ .color = look.text(), .wrap = .none });
-    if (folder.len > 0) {
-        _ = try ymui.label(ctx, @src(), folder, .{ .color = .muted, .wrap = .none });
-    }
+    var path_row = try tree.begin(ctx, div().with_id(row).hit(hit).style(.list).selected(selected)
+        .tag("files_path").w(.grow)
+        .h(if (ctx.metrics.unit == .cell) .fit else .{ .fixed = height })
+        .semantic(.tree_item).accessible_label(files.path(index)).items_center().gap(.sm)
+        .px(.sm).child(elements.text(icon.glyph()).icon(icon))
+        .child(elements.text(name).whitespace_nowrap())
+        .child(if (folder.len > 0) kit.Label.muted(folder).whitespace_nowrap() else .none));
+    defer path_row.end(ctx);
     const clicked = if (hit.target) |target|
         files.path_pointer(ctx, target, index, options.composer)
     else
@@ -749,35 +741,24 @@ fn draw_line(
     if (hit.fired()) files.active_line = row;
     const active = files.active_line != null and files.active_line.? == row;
     const theme = &ctx.options.theme;
-    try ymui.element.styled_open(ctx, id, .{
-        .states = .{},
-        .look = .{ .fill = if (active) .line_active_bg else .none },
-        .fill_override = if (percent == 0) null else ymui.themes.mix(
-            theme.rgba(.code),
-            theme.rgba(.accent),
-            percent,
-        ),
-        .radius = .none,
-        .border = .none,
-    }, .{
-        .width = .grow,
-        .height = .{ .fixed = pitch },
-        .padding_y = .xs,
-    });
-    defer ymui.row_end(ctx);
     const advance = @max(1, ctx.text_advance(.mono, " "));
-    try kit.Gap.put_w(ctx, @src(), advance + 1);
     const digits = std.math.log10_int(files.lines.items.len - 1) + 1;
-    const number_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-        .w(.{ .fixed = @as(f32, @floatFromInt(digits + 1)) * advance }));
     var number: [7]u8 = undefined; // At most SOURCE_BYTES_MAX lines.
     const label = std.mem.print(&number, "{d}", .{line + 1}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .mono,
-        .color = if (active) .line_number_active else .line_number,
-        .wrap = .none,
-    });
-    number_box.end(ctx);
+    const tree = elements.open(ctx);
+    var line_row = div().with_id(id).w(.grow).h(.{ .fixed = pitch }).py(.xs)
+        .bg(if (active) .line_active_bg else .none).child(kit.Gap.w(advance + 1))
+        .child(div().at(@src()).w(.{ .fixed = @as(f32, @floatFromInt(digits + 1)) * advance })
+        .child(kit.Label.mono(label).whitespace_nowrap()
+        .text_color(if (active) .line_number_active else .line_number)));
+    if (percent > 0) {
+        line_row = line_row.fill_override(
+            ymui.themes.mix(theme.rgba(.code), theme.rgba(.accent), percent),
+        );
+    }
+    // `begin_and_close`: the code draws its own trees inside the row.
+    const code_row = try tree.begin_and_close(ctx, line_row);
+    defer code_row.end(ctx);
     // reference: src/gui/app_files.odin:716: the row in its tree-sitter colors (hl_line).
     const shown = @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX);
     if (shown.len == 0) return;

@@ -61,6 +61,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `Card` | kit/card.zig | gallery_kit.zig:1737 | 0 |
 | `RaisedCard` | kit/raised_card.zig | ComponentsPage.zig:197 | 5 |
 | `CenterRow` | kit/center_row.zig | ComponentsPage.zig:197 | 20 |
+| `ButtonBar` | kit/button_bar.zig | ComponentsPage.zig:206 | 2 |
 | `Collapsible` | kit/collapsible.zig | gallery_kit.zig:1860 | 0 |
 | `Tabs` | kit/tabs.zig | ComponentsPage.zig:431 | 0 |
 | `EmptyState` | kit/empty_state.zig | gallery_kit.zig:1592 | 1 |
@@ -306,6 +307,17 @@ A full-width row whose items sit on one center line, xs apart.
 ```zig
 // ui/app/git_panel.zig:1048
 const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+```
+
+### ButtonBar
+
+A full-width row whose items sit sm apart in its middle, on both axes.
+
+- Chain: `ButtonBar.new()`, then `.child(...)` or a `begin` with the buttons.
+
+```zig
+// ui/app/start_view.zig:136
+var starts = try inner.begin(ctx, kit.ButtonBar.new().at(@src()));
 ```
 
 ### TextLine

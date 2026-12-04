@@ -8,6 +8,9 @@ const std = @import("std");
 const ymui = @import("ymui");
 const dock = @import("dock.zig");
 
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
 const Context = ymui.Context;
 const Metrics = ymui.Metrics;
 const ColorToken = ymui.command.ColorToken;
@@ -711,19 +714,15 @@ pub fn dot_rect(cx: f32, cy: f32, diameter: f32) ymui.metrics.Rect {
 /// Draws a filled circular marker with diameter `diameter`.
 pub fn dot(
     ctx: *Context,
-    src: std.lang.SourceLocation,
+    comptime src: std.lang.SourceLocation,
     diameter: f32,
     color: ColorToken,
 ) Error!void {
     const d = @max(diameter, 1);
-    _ = try ymui.box_begin(ctx, src, .{
-        .tag = "dot",
-        .width = .{ .fixed = d },
-        .height = .{ .fixed = d },
-        .fill = color,
-        .radius = .pill,
-    });
-    ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(src).tag("dot").w(.{ .fixed = d }).h(.{ .fixed = d }).bg(color)
+        .rounded(.pill));
 }
 
 /// State inputs for the composer border bash tag (`!` / `!!`).
@@ -768,20 +767,11 @@ pub fn bash_tag_info(state: BashTagState) ?BashTag {
 /// Draws the composer border bash tag when `!` or `!!` mode is active.
 pub fn draw_bash_tag(ctx: *Context, state: BashTagState) Error!void {
     const info = bash_tag_info(state) orelse return;
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "bash_tag",
-        .padding = .xs,
-        .fill = .surface,
-        .border = .thin,
-        .border_color = info.color,
-        .radius = .pill,
-    });
-    defer ymui.row_end(ctx);
-    _ = try ymui.label(ctx, @src(), info.label, .{
-        .role = .small,
-        .color = info.color,
-        .wrap = .none,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).tag("bash_tag").p(.xs).bg(.surface).border(.thin)
+        .border_color(info.color).rounded(.pill)
+        .child(kit.Label.small(info.label).text_color(info.color).whitespace_nowrap()));
 }
 
 /// Redraw reason buckets counted for the F1 debug overlay (`YMIR_FRAMES`).
@@ -851,22 +841,11 @@ pub fn draw_debug(ctx: *Context, stats: *const DebugStats) Error!void {
     var tbuf: [256]u8 = undefined;
     const fline = frames_text(stats, &fbuf);
     const tline = tiles_text(stats, &tbuf);
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "debug_overlay",
-        .align_x = .end,
-        .padding = .xs,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.label(ctx, @src(), fline, .{
-        .role = .small,
-        .color = .faint,
-        .wrap = .none,
-    });
-    _ = try ymui.label(ctx, @src(), tline, .{
-        .role = .small,
-        .color = .faint,
-        .wrap = .none,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).tag("debug_overlay").flex_col().items_end().p(.xs)
+        .child(kit.Label.small(fline).text_color(.faint).whitespace_nowrap())
+        .child(kit.Label.small(tline).text_color(.faint).whitespace_nowrap()));
 }
 
 test "frame layout: a narrow frame hides the right pane first, then the sidebar" {
