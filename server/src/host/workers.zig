@@ -1544,6 +1544,7 @@ fn take_usage(h: *Host, proc: *Proc, seen_bytes: usize) void {
             const msg: Actor.Msg = .{ .activity = .{
                 .run = sink.run,
                 .tool = tool.name.len > 0,
+                .activity = tool.activity,
                 .name = tool.name,
                 .call = tool.call,
                 .bytes = tool.bytes,

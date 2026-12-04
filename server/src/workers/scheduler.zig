@@ -3368,7 +3368,7 @@ test "workers scheduler: recover live rows with blank defaults" {
         \\ "strategy":"","cleanup":"","held":"","cause":"none","retries":{"none":0,
         \\ "done":0,"login":0,"connection":0,"overload":0,"context_limit":0,"start":0,
         \\ "tool":0,"crash":0,"cancelled":0,"host_restart":0,"provider":0,"limit":0,
-        \\ "quota":0,"other":0},"activity":"requesting"}'),
+        \\ "quota":0,"other":0},"activity":"thinking"}'),
         \\('yw_d', 'sup:s1', 'done', 2, '{"id":"yw_d","parent":"sup:s1",
         \\ "state":"done","created_ms":2,"cleanup":"waiting","activity":""}');
     );
@@ -3378,7 +3378,7 @@ test "workers scheduler: recover live rows with blank defaults" {
         testing.allocator.free(rows);
     }
     try testing.expectEqual(2, rows.len);
-    try testing.expectEqual(run_module.Activity.requesting, rows[0].activity);
+    try testing.expectEqual(run_module.Activity.thinking, rows[0].activity);
     try testing.expectEqual(run_module.Restart.transient, rows[0].restart);
     try testing.expectEqual(run_module.WaitKind.none, rows[0].wait_kind);
     try testing.expectEqual(run_module.Strategy.one_for_all, rows[0].strategy);
@@ -3389,6 +3389,7 @@ test "workers scheduler: recover live rows with blank defaults" {
 
     try testing.expectEqual(2, try scheduler.recover());
     const recovered = scheduler.actor.get(scheduler.actor.find("yw_r").?);
+    try testing.expectEqual(run_module.Activity.requesting, recovered.activity);
     const host_restart = @backingInt(run_module.EndCause.host_restart);
     try testing.expectEqual(1, recovered.retries.counts[host_restart]);
     try testing.expectEqual(1, rig.runners.spawned.items.len);
