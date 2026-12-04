@@ -23,6 +23,7 @@ pub const Record = struct {
     request: u32 = 0,
     start_ns: u64,
     elapsed_ns: u64 = 0,
+    cpu_ns: u64 = 0,
     id: u64 = 0,
     turn: u64 = 0,
     slot: u64 = 0,
