@@ -6,7 +6,7 @@ wait "flow.md" 5000
 move "flow.md"
 click "<File>"
 wait "=Source"
-expect "=Prompt typed"
+wait "=Prompt typed"
 expect "=Agent busy?"
 expect "=yes"
 expect "=run ends"
