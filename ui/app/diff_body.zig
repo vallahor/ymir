@@ -511,13 +511,12 @@ pub const Body = struct {
         // clips only scrolled text (src/gui/app_diff.odin:1093).
         // The fill is a light tint and the bar the solid ink: the syntax colors stay readable
         // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
-        try tinted_box(ctx, @src(), row_tint, .{
-            .key = .{ .number = i },
-            .tag = tag,
-            .width = .{ .percent = 1 },
-            .height = height,
-            .fill = row_fill,
-        });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var line_box = div().key(i).tag(tag).flex_row().w(.{ .percent = 1 }).h(height)
+            .bg(row_fill);
+        if (row_tint) |tint| line_box = line_box.fill_override(tint);
+        var line_row = try tree.begin(ctx, line_box);
         const bar: Color = if (marked) .accent else switch (row.kind) {
             .added, .removed => ink,
             else => .none,
@@ -527,9 +526,9 @@ pub const Body = struct {
         const pixel_bar = @min(g.bar, 2 * ctx.metrics.line / 20);
         const solid = if (ctx.metrics.unit == .pixel) pixel_bar else g.bar;
         const theme_ink = if (marked) null else diff_ink(theme, row.kind);
-        try stripe(ctx, @src(), solid, g.pitch, bar, theme_ink);
-        try stripe(ctx, @src(), g.bar - solid, g.pitch, .none, null);
-        const number = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+        try line_row.lower(ctx, stripe(solid, g.pitch, bar, theme_ink));
+        try line_row.lower(ctx, stripe(g.bar - solid, g.pitch, .none, null));
+        const number = try line_row.begin(ctx, div().at(@src()).flex_row()
             .w(.{ .fixed = gutter - g.bar - g.number_pad }).justify_end().h(height));
         if (row.number > 0) {
             var buf: [10]u8 = undefined;
@@ -546,10 +545,10 @@ pub const Body = struct {
             });
         }
         number.end(ctx);
-        try stripe(ctx, @src(), g.number_pad, g.pitch, .none, null);
+        try line_row.lower(ctx, stripe(g.number_pad, g.pitch, .none, null));
         // The border covers the row fill. Adjacent strips meet at the snapped row edge.
-        try stripe(ctx, @src(), g.separator, g.pitch, .border, null);
-        try stripe(ctx, @src(), g.text_pad, g.pitch, .none, null);
+        try line_row.lower(ctx, stripe(g.separator, g.pitch, .border, null));
+        try line_row.lower(ctx, stripe(g.text_pad, g.pitch, .none, null));
         const line = store.text(i);
         const spans = store.spans(i);
         if (selected) |range| {
@@ -564,7 +563,7 @@ pub const Body = struct {
                 unreachable;
             _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .faint });
         } else try marked_code(ctx, line, spans, marks);
-        ymui.row_end(ctx);
+        line_row.end(ctx);
         if (body.count < VISIBLE_MAX and row.kind != .gap and row.kind != .note) {
             body.hits[body.count] = .{
                 .row = i,
@@ -616,22 +615,6 @@ fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
 }
 
 const Rgba = ymui.command.Rgba;
-
-fn tinted_box(
-    ctx: *Context,
-    src: std.lang.SourceLocation,
-    tint: ?Rgba,
-    options: ymui.element.BoxOptions,
-) Error!void {
-    const id = try ctx.make_id(src, options.key);
-    try ymui.element.styled_open(ctx, id, .{
-        .states = .{},
-        .look = .{ .fill = options.fill },
-        .fill_override = tint,
-        .radius = .none,
-        .border = .none,
-    }, options);
-}
 
 fn code(
     ctx: *Context,
@@ -712,23 +695,12 @@ fn new_selection(file: u32, point: sel.Position, x: f32, clicks: u8) sel.Selecti
     };
 }
 
-fn stripe(
-    ctx: *Context,
-    src: std.lang.SourceLocation,
-    w: f32,
-    h: f32,
-    fill: Color,
-    tint: ?Rgba,
-) Error!void {
-    if (w == 0) return;
-    try tinted_box(ctx, src, tint, .{
-        .width = .{ .fixed = w },
-        .height = .{ .fixed = h },
-        .fill = fill,
-    });
-    ymui.box_end(ctx);
+/// A strip of the row `w` wide: a gutter part, the separator or a pad.
+fn stripe(w: f32, h: f32, fill: Color, tint: ?Rgba) elements.Element {
+    if (w == 0) return .none;
+    const strip = div().w(.{ .fixed = w }).h(.{ .fixed = h }).bg(fill);
+    return if (tint) |ink| strip.fill_override(ink) else strip;
 }
-
 // no reference test: user decision (lesson 164) docs/lessons/decisions/
 // targino-syntax-and-line-number-colours-come-from-targino-nvi.md (targino.nvim init.lua:77)
 test "diff body: Targino selection uses Visual bg #2d1524; other themes keep theirs" {
