@@ -918,3 +918,91 @@ test "kit: DialogHeader puts the bold title left, the close button right, and fi
         try expect_equal(@as(u32, 1), screen.closed);
     }
 }
+
+const TabStrip = struct {
+    selected: u32 = 0,
+    closed: u32 = 0,
+
+    pub fn run(strip: *TabStrip, ctx: *Context) Error!void {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var row = try tree.begin(ctx, div().at(@src()).tag("strip").w(.grow)
+            .h(.{ .fixed = 30 }).gap(.tab_gap));
+        defer row.end(ctx);
+        const names = [_][]const u8{ "Main", "Notes" };
+        const tags = [_][]const u8{ "tab_a", "tab_b" };
+        const closes = [_][]const u8{ "close_a", "close_b" };
+        for (names, tags, closes, 0..) |name, tag, close, index| {
+            const tab = try components.Tab.begin(ctx, .{
+                .id = try ctx.make_id(@src(), .{ .number = index }),
+                .tag = tag,
+                .label = name,
+                .active = index == 0,
+                .icon = .file,
+                .close_tag = close,
+                .join = if (index == 0) .flush_left else .curved,
+            });
+            switch (tab.end(ctx)) {
+                .none => {},
+                .select => strip.selected += 1,
+                .close => strip.closed += 1,
+            }
+        }
+    }
+};
+
+/// The box of the first rectangle whose record line holds `needle`.
+fn rectangle_box(t: *Testing, needle: []const u8) !metrics.Rect {
+    var lines = std.mem.splitScalar(u8, t.recorded(), '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "rectangle ")) continue;
+        if (std.mem.find(u8, line, needle) == null) continue;
+        var fields = std.mem.tokenizeAny(u8, line["rectangle ".len..], ", x");
+        const x = try std.fmt.parseFloat(f32, fields.next() orelse return error.BadRecord);
+        const y = try std.fmt.parseFloat(f32, fields.next() orelse return error.BadRecord);
+        const width = try std.fmt.parseFloat(f32, fields.next() orelse return error.BadRecord);
+        const height = try std.fmt.parseFloat(f32, fields.next() orelse return error.BadRecord);
+        return .{ .x = x, .y = y, .width = width, .height = height };
+    }
+    return error.TagNotFound;
+}
+
+test "kit: Tab fills its pill around the icon, the label and the × under the pointer" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var strip: TabStrip = .{};
+    _ = try t.settle(ctx, &strip);
+    // The active tab fills its whole box; the idle one has no fill at rest.
+    try expect(line_has(&t, "color=tab_active", "tag=tab_a"));
+    try expect(!line_has(&t, "color=hover", ""));
+    const a = try box_of(ctx, "tab_a");
+    const b = try box_of(ctx, "tab_b");
+    const sizes: components.Tab.Sizes = .of(&ctx.metrics);
+    try expect_equal(sizes.height, a.height);
+    try expect_equal(@as(f32, @floatFromInt(ctx.metrics.space(.tab_gap))), b.x - (a.x + a.width));
+
+    try t.move_to(ctx, "tab_b");
+    _ = try t.settle(ctx, &strip);
+    const pill = try rectangle_box(&t, "color=hover radius=inner");
+    try expect_equal(b.x, pill.x);
+    try expect_equal(b.width, pill.width);
+    try expect_equal(b.y + sizes.hover_top, pill.y);
+    try expect_equal(sizes.hover_height, pill.height);
+    const close = try box_of(ctx, "close_b");
+    try expect(pill.x <= close.x and close.x + close.width <= pill.x + pill.width);
+    try expect(pill.y <= close.y and close.y + close.height <= pill.y + pill.height);
+    // The active tab never takes the hover fill.
+    try t.move_to(ctx, "tab_a");
+    _ = try t.settle(ctx, &strip);
+    try expect(!line_has(&t, "color=hover radius=inner", ""));
+
+    try t.click_tag(ctx, "tab_b");
+    _ = try t.settle(ctx, &strip);
+    try expect_equal(@as(u32, 1), strip.selected);
+    try t.click_tag(ctx, "close_b");
+    _ = try t.settle(ctx, &strip);
+    try expect_equal(@as(u32, 1), strip.closed);
+    try expect_equal(@as(u32, 1), strip.selected);
+}

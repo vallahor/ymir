@@ -1141,9 +1141,10 @@ test "components: GalleryKit components page renders and handles clicks in pixel
         _ = try t.settle(ctx, &kit);
         try expect(has(&t, "\"Add message\""));
         const kit_tags = [_][]const u8{
-            "comp_kit_badge",  "comp_kit_spinner",  "comp_kit_toggle",
-            "comp_kit_copy",   "comp_kit_fixed",    "comp_kit_row",
-            "comp_kit_picker", "comp_kit_list_row", "comp_kit_bar",
+            "comp_kit_badge",    "comp_kit_spinner",   "comp_kit_toggle",
+            "comp_kit_copy",     "comp_kit_fixed",     "comp_kit_row",
+            "comp_kit_picker",   "comp_kit_list_row",  "comp_kit_bar",
+            "comp_kit_tab_main", "comp_kit_tab_close",
         };
         for (kit_tags) |kit_tag| try expect(ctx.find_tag(kit_tag) != null);
         if (m.unit == .pixel) {

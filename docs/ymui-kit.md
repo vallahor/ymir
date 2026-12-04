@@ -53,6 +53,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `TextLine` | kit/text_line.zig | ComponentsPage.zig:252 | 5 |
 | `ShimmerLabel` | kit/shimmer_label.zig | ComponentsPage.zig:254 | 3 |
 | `TabBody` | kit/tab_body.zig | ComponentsPage.zig section_kit | 6 |
+| `Tab` | kit/Tab.zig | ComponentsPage.zig section_kit (`lower_tabs`) | 6 |
 | `FoldEntry` | kit/fold_entry.zig | ComponentsPage.zig section_kit | 10 |
 | `Select` | kit/select.zig | ComponentsPage.zig:288 | 0 |
 | `IconTile` | kit/icon_tile.zig | ComponentsPage.zig:210, 230 | 11 |
@@ -426,6 +427,39 @@ var line = ChoiceRow.new(.{
     .hot = hit.hovered,
     .keyed = row == menu.cursor,
 }).with_id(id).tag(tag);
+```
+
+### Tab
+
+One tab of a tab strip, in begin/end code. The box is as high as the strip row. Inside it, below
+`hover_top`, the pill: pad, the role icon, the pin, the icon, the label, the × and half a pad.
+The hover fill is the pill (`.hover`, `.inner` radius), so it holds the icon, the label and the
+×. The active tab fills its box (`.tab_active` in pixels, `.surface` in cells) with square
+bottom corners and `join` into the pane below: `.flush_left` for the strip's first tab,
+`.curved` for the others. An outline theme draws the notebook outline instead. `Tab.Sizes.of`
+gives the sizes (30 px high, 10 px pad, 7 px gap, 14 px ×, scaled with the line); `Tab.chrome`
+is the width of a tab with no label. Neighbor tabs keep the strip's `.tab_gap`. Every strip uses
+it: the center strip, the dock strips, the panel strip, the terminal tabs and the image tabs.
+
+- Begin/end: `Tab.begin(ctx, Tab.Options)` returns the open tab (`id`, `hit`, `closed`); the
+  caller may add a floating part (a worker tab's menu), then `tab.end(ctx)` returns
+  `.none`, `.select` or `.close`. `drag` set: a drag source on that axis (a click selects);
+  null: a click selects. `tab_stop`: the Tab key stops on it.
+
+```zig
+// ui/app/diff_view.zig panel_strip
+const base = try Tab.begin(ctx, .{
+    .id = try ctx.make_id(@src(), .none),
+    .tag = "panel_tab",
+    .label = title,
+    .active = !(beside_diff and view.file_shown),
+    .icon = icon,
+    .close_tag = "tab_close",
+    .join = .flush_left,
+    .drag = .both,
+    .tab_stop = true,
+});
+switch (base.end(ctx)) { ... }
 ```
 
 ### TabBody
