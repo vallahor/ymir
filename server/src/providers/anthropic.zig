@@ -97,7 +97,7 @@ fn sent(role: types.Role, block: Block) bool {
         .image => role == .user,
         .tool_result => role == .user,
         .tool_call => role == .assistant,
-        .thinking => |thinking| role == .assistant and thinking.signature.len > 0,
+        .thinking => |thinking| role == .assistant and thinking.signer() == .anthropic,
         .redacted_thinking => role == .assistant,
     };
 }
