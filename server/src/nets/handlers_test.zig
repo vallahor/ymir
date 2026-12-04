@@ -607,6 +607,33 @@ test "inbox lane handoff checks the send and link at the returned clean tip" {
     var refusal: store.Refusal = .{};
     var db = try store.open(.project, ":memory:", .read_write, &refusal);
     defer db.close();
+    // NW1: a successful-looking answer with no done{} report must not pass the handoff.
+    const refused = try engine.start(gpa, arena, db, "answered", source, &.{.{
+        .place = "brief",
+        .token = "{task = 'inspect', line = '523'}",
+    }}, "owner", 0);
+    try testing.expect(refused == .run);
+    var answered = refused.run;
+    defer answered.deinit(gpa);
+    var ops: std.ArrayList(u32) = .empty;
+    defer ops.deinit(gpa);
+    try testing.expectEqual(.fired, try engine.round(&answered, gpa, db, 0, &ops));
+    const missing_report = try handlers.worker_end(arena, io, .{
+        .id = "yw_docs",
+        .state = .done,
+        .reason = .answered,
+        .worktree = true,
+        .wt_path = fixture.tree,
+    });
+    const failed = try engine.res_of_record(arena, missing_report);
+    const settled = try engine.settle(&answered, gpa, db, ops.items[0], failed, 0);
+    try testing.expectEqual(.settled, settled);
+    try testing.expectEqual(1, answered.tokens.items.len);
+    const expected = try arena.print("{{dirty = false, n = 1, outcome = \"failed\", " ++
+        "reason = \"no clean passing tip\", run = \"yw_docs\", status = \"failed\", tip = \"{s}\"}}", .{
+        worker.tip,
+    });
+    try testing.expectEqualStrings(expected, answered.tokens.items[0].text);
     inline for (.{ "523", "999999" }, .{ "verified", "blocked" }, .{ 0, 1 }) |line, place, exit| {
         const token = try arena.print("{{task = 'inspect', line = '{s}'}}", .{line});
         const started = try engine.start(testing.allocator, arena, db, place, source, &.{.{
@@ -625,6 +652,13 @@ test "inbox lane handoff checks the send and link at the returned clean tip" {
             const op = run.ops.items[0];
             try testing.expectEqual(handler, run.handler_of(op));
             var record = worker;
+            if (handler == .worker) {
+                const parsed = try eval_args(arena, handler, op.args);
+                try testing.expect(parsed == .args);
+                try testing.expectEqualStrings("inspect\nFinish with done{}: use status=\"pass\" " ++
+                    "only if criterion 1 passes; otherwise report issues or blocked. " ++
+                    "A prose answer is not a report.", parsed.args.worker.task);
+            }
             if (handler == .bash) {
                 const parsed = try eval_args(arena, handler, op.args);
                 try testing.expect(parsed == .args);
