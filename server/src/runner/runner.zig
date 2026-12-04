@@ -6338,17 +6338,19 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     }
     args[len..][0..2].* = .{ "--", params.path orelse "." };
     len += 2;
-    // Leave room for the JSON envelope even if each byte needs a six-byte escape.
-    const timeout: std.Io.Timeout = .{ .duration = .{
-        .raw = .fromMilliseconds(2000),
-        .clock = .awake,
-    } };
-    const out = std.process.run(arena, runner.io, .{
-        .argv = args[0..len],
-        .stdout_limit = .limited(512 * 1024),
-        .stderr_limit = .limited(4096),
-        .timeout = timeout.toDeadline(runner.io),
-    }) catch |err| switch (err) {
+    var ls_args: [GIT_SAFE_ARGS + 6][]const u8 = undefined;
+    @memcpy(ls_args[0..GIT_SAFE_ARGS], fixed[0..GIT_SAFE_ARGS]);
+    ls_args[GIT_SAFE_ARGS..].* = .{
+        "ls-files", "--others", "--exclude-standard", "-z", "--", params.path orelse ".",
+    };
+    // Both Git commands only read. Give the listing its own arena while the diff runs.
+    var list_memory: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer list_memory.deinit();
+    var listing = runner.io.async(run_diff_git, .{ list_memory.allocator(), runner.io, &ls_args });
+    const tracked = run_diff_git(arena, runner.io, args[0..len]);
+    const use_list = if (tracked) |patch| patch.term.success() else |_| false;
+    const list_result = if (use_list) listing.await(runner.io) else listing.cancel(runner.io);
+    const out = tracked catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return runner.reply_kind(
             message.id,
@@ -6371,17 +6373,7 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     }
     // Untracked files are no part of the tracked diff: add them as new files after it.
     var text: std.ArrayList(u8) = .fromOwnedSlice(out.stdout);
-    var ls_args: [GIT_SAFE_ARGS + 6][]const u8 = undefined;
-    @memcpy(ls_args[0..GIT_SAFE_ARGS], fixed[0..GIT_SAFE_ARGS]);
-    ls_args[GIT_SAFE_ARGS..].* = .{
-        "ls-files", "--others", "--exclude-standard", "-z", "--", params.path orelse ".",
-    };
-    const listed = std.process.run(arena, runner.io, .{
-        .argv = &ls_args,
-        .stdout_limit = .limited(512 * 1024),
-        .stderr_limit = .limited(4096),
-        .timeout = timeout.toDeadline(runner.io),
-    }) catch |err| switch (err) {
+    const listed = list_result catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // The tracked diff stands alone when the list fails.
         else => null,
@@ -6412,6 +6404,103 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         .base = base_out,
         .shared = shared,
     });
+}
+
+fn run_diff_git(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+) std.process.RunError!std.process.RunResult {
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(2000),
+        .clock = .awake,
+    } };
+    return std.process.run(arena, io, .{
+        .argv = argv,
+        // Leave room for the JSON envelope even if each byte needs a six-byte escape.
+        .stdout_limit = .limited(512 * 1024),
+        .stderr_limit = .limited(4096),
+        .timeout = timeout.toDeadline(io),
+    });
+}
+
+// A rendezvous at the process boundary detects serial Git reads without a speed threshold.
+// Git still produces the data, and the normal runner encodes the highlighted patch.
+test "runner: vcs/diff overlaps Git reads and preserves patch and spans" {
+    const t = std.testing;
+    const Gate = struct {
+        var tracked: std.Io.Event = .unset;
+        var listed: std.Io.Event = .unset;
+
+        fn spawn(
+            userdata: ?*anyopaque,
+            opts: std.process.SpawnOptions,
+        ) std.process.SpawnError!std.process.Child {
+            if (opts.argv.len > GIT_SAFE_ARGS) {
+                const Command = enum { @"diff-files", @"ls-files" };
+                if (std.meta.stringToEnum(Command, opts.argv[GIT_SAFE_ARGS])) |command| {
+                    const arrived, const other = switch (command) {
+                        .@"diff-files" => .{ &tracked, &listed },
+                        .@"ls-files" => .{ &listed, &tracked },
+                    };
+                    arrived.set(t.io);
+                    other.waitTimeout(t.io, .{ .duration = .{
+                        .raw = .fromSeconds(2),
+                        .clock = .awake,
+                    } }) catch return error.Unexpected;
+                }
+            }
+            return t.io.vtable.processSpawn(userdata, opts);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const init = try std.process.run(t.allocator, t.io, .{
+        .argv = &.{ "git", "-C", root, "init", "-q" },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
+    });
+    defer t.allocator.free(init.stdout);
+    defer t.allocator.free(init.stderr);
+    try t.expect(init.term.success());
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.lua", .data = "local n = 9\n" });
+
+    var fake: agent_module.FakeAgent = .init(t.allocator);
+    defer fake.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var highlighter: highlight.Highlighter = .init(t.allocator, t.io, null);
+    defer highlighter.deinit();
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var runner = try Runner.open(t.allocator, t.io, &out.writer, .{
+        .root = root,
+        .launch_folder = root,
+        .session = "s_1",
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .settings_files = .{},
+        .highlighter = &highlighter,
+    });
+    defer runner.close();
+    out.clearRetainingCapacity();
+    var threaded: std.Io.Threaded = .init(t.allocator, .{ .async_limit = .limited(1) });
+    defer threaded.deinit();
+    var vtable = threaded.io().vtable.*;
+    vtable.processSpawn = Gate.spawn;
+    runner.io = .{ .userdata = threaded.io().userdata, .vtable = &vtable };
+    defer runner.io = t.io;
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vcs/diff\"," ++
+        "\"params\":{\"session\":\"s_1\",\"path\":\"a.lua\"}}");
+    try t.expectEqualStrings(
+        \\{"jsonrpc":"2.0","id":1,"result":{"diff":"diff --git a/a.lua b/a.lua\n
+    ++
+        \\new file mode 100644\n--- /dev/null\n+++ b/a.lua\n@@ -0,0 +1 @@\n+local n = 9\n",
+    ++
+        \\"files":[{"path":"a.lua","status":"added","added":1,
+    ++
+        \\"spans":[[89,5,1],[97,1,18],[99,1,10]]}]}}
+    ++ "\n", out.written());
 }
 
 fn path_within(candidate: []const u8, folder: []const u8) bool {
