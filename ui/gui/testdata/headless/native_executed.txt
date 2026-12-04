@@ -9,7 +9,7 @@ agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"to
 agent {"type":"tool_execution_start","toolCallId":"nat1","toolName":"codemode","args":{"code":"local a = tools.read{path=\"a.odin\"}\nlocal b = tools.read{path=\"b.odin\"}\ntext(a, b)\ntools.edit{path=\"a.odin\", oldText=\"x\", newText=\"y\"}"}}
 agent {"type":"tool_execution_end","toolCallId":"nat1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}],"details":{"engine":"native","executed":"-- executed structure (native engine): the statements as they ran, a blank line between groups\n-- a group: the statements whose calls started between two waits for a result (approximate start times)\n-- parallel: read a.odin, read b.odin\nlocal a = tools.read{path=\"a.odin\"}\nlocal b = tools.read{path=\"b.odin\"}\ntext(a, b)\n\ntools.edit{path=\"a.odin\", oldText=\"x\", newText=\"y\"}\n","calls":3}},"isError":false}
 call end_turn
-click "1 tools"
+click "1 tool"
 click "local a = tools.read"
 # the script, as the model wrote it
 wait "=Show as executed"
