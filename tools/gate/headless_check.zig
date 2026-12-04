@@ -2,14 +2,16 @@
 //! binary. `zig build headless -Dgui` builds this program for the host and runs it from the
 //! repository root:
 //!
-//!   headless_check GUI [SCRIPT...]
+//!   headless_check GUI [--jobs N] [SCRIPT...]
 //!
 //! GUI is the ymir binary. With no SCRIPT the check runs every script of the folder and its
 //! subfolders but lib/ (shared defs), less the ones in SKIP; a SCRIPT is a name (`ask`,
 //! `p246_matrix/stop`) or a path, and a named script runs even when SKIP lists it. Each script
 //! runs as `GUI --headless SCRIPT` with a clean environment (`env -i`), a private HOME and state
 //! folder under a short root in /tmp, its own working folder (shots go there), a timeout and a
-//! low priority (`nice`), at most JOBS_MAX at once. The run makes its root (it must not exist
+//! low priority (`nice`), at most N at once (`--jobs N`, default JOBS_DEFAULT); a script in
+//! SERIAL runs alone. Each script's lines wait in a buffer and print in script order, so the
+//! output does not depend on N. The run makes its root (it must not exist
 //! yet) and deletes only its validated root. Real mode uses a fresh root in /tmp and refuses
 //! YMIR_HEADLESS_ROOT. A fixture run can name a new direct child of /tmp with that variable.
 //! A script with a fixture builder (headless_fixture.zig) starts in its BASE/launch with
@@ -37,11 +39,18 @@ const common = @import("common.zig");
 const fixture = @import("headless_fixture.zig");
 const safe_root = @import("safe_root");
 
-const USAGE = "usage: headless_check GUI [SCRIPT...]\n";
+const USAGE = "usage: headless_check GUI [--jobs N] [SCRIPT...]\n";
 const FOLDER = "ui/gui/testdata/headless";
 const PATH = "/usr/bin:/bin";
 const PATH_PARTS_MAX = 256;
-const JOBS_MAX = 4;
+const JOBS_DEFAULT = 4;
+const JOBS_MAX = 64;
+/// The scripts that run with no other script at the same time, with the reason.
+const SERIAL = [_]struct { []const u8, []const u8 }{
+    .{ "modal_covers", "failed once next to other scripts (workers fixture timing)" },
+    .{ "themes_diff", "failed in gate 147f99b2 with 4 jobs (exit 1)" },
+    .{ "sidebar_layout_followup", "timed out in gate 147f99b2 with 4 jobs" },
+};
 const TIMEOUT_S = 180;
 const TAIL_LINES = 8;
 const TAIL_BYTES_MAX = 400;
@@ -129,6 +138,9 @@ const Job = struct {
     lines: std.ArrayList([]const u8) = .empty,
     started_ms: i64 = 0,
     extra: []const Handle = &.{},
+    /// The script's lines until they print in script order.
+    out: Io.Writer.Allocating = undefined,
+    done: bool = false,
 };
 
 const Ctx = struct {
@@ -144,6 +156,7 @@ const Ctx = struct {
     folder: []const u8 = "",
     harness: []const u8 = "",
     real: bool = false,
+    jobs_max: u32 = JOBS_DEFAULT,
     offline: bool = false,
     view_compare: bool = false,
     view_totals: [4]u64 = @splat(0),
@@ -207,6 +220,17 @@ pub fn main(init: std.process.Init) !u8 {
         try out.print_err("{s}", .{USAGE});
         return 2;
     }
+    var jobs_max: u32 = JOBS_DEFAULT;
+    var scripts = args[2..];
+    if (scripts.len >= 1 and std.mem.eql(u8, scripts[0], "--jobs")) {
+        const n = if (scripts.len >= 2) std.fmt.parseInt(u32, scripts[1], 10) catch 0 else 0;
+        if (n < 1 or n > JOBS_MAX) {
+            try out.print_err("{s}", .{USAGE});
+            return 2;
+        }
+        jobs_max = n;
+        scripts = scripts[2..];
+    }
     if (builtin.os.tag == .windows) {
         try out.print_err("headless: the check needs a POSIX host\n", .{});
         return 2;
@@ -220,8 +244,9 @@ pub fn main(init: std.process.Init) !u8 {
         .environ = init.environ_map,
         .cwd = try std.process.currentPathAlloc(io, arena),
         .clock = .now(io, .awake),
+        .jobs_max = jobs_max,
     };
-    return check(&ctx, args[1], args[2..]) catch |err| switch (err) {
+    return check(&ctx, args[1], scripts) catch |err| switch (err) {
         error.Fatal => {
             try out.print_err("error: {s}\n", .{ctx.message});
             return 1;
@@ -1609,13 +1634,25 @@ fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
             });
         }
     }
-    const jobs_max: usize = if (ctx.real) 1 else JOBS_MAX;
+    const jobs_max: usize = if (ctx.real) 1 else ctx.jobs_max;
     var running: std.ArrayList(*Job) = .empty;
     var next_index: usize = 1;
+    var printed: usize = 0;
+    const out = ctx.out;
+    // Each job prints into its own buffer; the buffers print in queue order as jobs end.
+    defer ctx.out = out;
+    for (queue.items) |*job| job.out = .init(ctx.arena);
+    // A setup failure stops the run: the lines of the started jobs still print.
+    errdefer print_rest(out, queue.items, printed);
     const rounds = queue.items.len * (TIMEOUT_S * 1000 / POLL_MS + 10);
     for (0..rounds) |_| {
         while (running.items.len < jobs_max and next_index <= queue.items.len) {
             const job = &queue.items[next_index - 1];
+            // A SERIAL script starts when no other runs, and none starts while it runs.
+            if (running.items.len > 0) {
+                if (is_serial(job.name) or is_serial(running.items[0].name)) break;
+            }
+            ctx.out.out = &job.out.writer;
             var vars: Vars = .{};
             var work: []const u8 = "";
             var ready = true;
@@ -1657,23 +1694,55 @@ fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
             }
             if (!ready) {
                 try ctx.fail(job.name, why);
+                job.done = true;
             } else if (try start_job(ctx, job, &vars, work)) {
                 try running.append(ctx.arena, job);
+            } else {
+                job.done = true;
             }
+            ctx.out = out;
             next_index += 1;
         }
-        if (running.items.len == 0) break;
+        printed = try print_done(out, queue.items, printed);
+        if (running.items.len == 0 and next_index > queue.items.len) break;
         var still: usize = 0;
         for (running.items) |job| {
+            ctx.out.out = &job.out.writer;
             if (try poll(ctx, job)) {
                 kill_all(ctx, job.extra);
+                job.done = true;
             } else {
                 running.items[still] = job;
                 still += 1;
             }
+            ctx.out = out;
         }
         running.shrinkRetainingCapacity(still);
     }
+    _ = try print_done(out, queue.items, printed);
+}
+
+fn print_rest(out: common.Output, jobs: []Job, printed: usize) void {
+    for (jobs[printed..]) |*job| out.out.writeAll(job.out.written()) catch return;
+    out.out.flush() catch return;
+}
+
+fn is_serial(name: []const u8) bool {
+    for (SERIAL) |entry| {
+        if (std.mem.eql(u8, entry[0], name)) return true;
+    }
+    return false;
+}
+
+/// Prints the buffers of the ended jobs from `printed` on, up to the first job that runs; the
+/// new count of printed jobs.
+fn print_done(out: common.Output, jobs: []Job, printed: usize) Fatal!usize {
+    var at = printed;
+    while (at < jobs.len and jobs[at].done) : (at += 1) {
+        try out.out.writeAll(jobs[at].out.written());
+        try out.out.flush();
+    }
+    return at;
 }
 
 const testing = std.testing;
