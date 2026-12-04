@@ -1,6 +1,6 @@
 -- The chunks of the codemode evaluator bench (tools/codemode_bench.zig), kept as data: plain Lua 5.4
--- with print and json only, so both evaluators run them as they are. tools/gate/codemode_parity.zig
--- reads them too. Each entry keeps the form below: a name of word bytes and a long-bracket code.
+-- with print and json only, so both evaluators run them as they are. Each entry keeps the form
+-- below: a name of word bytes and a long-bracket code.
 return {
   { name = "empty", code = [[print("ok")]] },
   { name = "arith", code = [[

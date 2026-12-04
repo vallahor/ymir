@@ -387,7 +387,7 @@ pub fn build(b: *std.Build) void {
     const gate_keep = b.option(bool, "gate_keep", "Gate: keep the clone folder") orelse false;
     if (gate_keep) gate.addArg("--keep");
     gate.addPassthruArgs();
-    b.step("gate", "Run the gate of a revision in a clone (REV BASE after --)")
+    b.step("gate", "Run the gate of a revision in a clone (REV after --)")
         .dependOn(&gate.step);
     // `zig build preview -Dpreview_out=DIR`: a ReleaseFast GUI build of HEAD in DIR/release-SHA
     // and DIR/current (docs/gate.md, tools/gate/preview.zig).

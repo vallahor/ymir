@@ -16,7 +16,7 @@
 - Use the main checkout's `docs/lessons/decisions/` and `lessons{}` for recorded user choices.
 - Save failed gate output under `.ymir/local/runs/` before scratch cleanup.
 - Ask the catalog owner to link a new skill and restart the server if load by name fails.
-- For app drawing, read `a0301b53d` by object ID; see `docs/parity/codemode-harness-policy.md:162`.
+- For app drawing, read `a0301b53d` by object ID in the Odin checkout `/Users/vallahor/projects/odin/ymir`.
 - Kit states: `longbridge/gpui-kit@59d2accb`; `.ymir/local/runs/yw_88e22042139d1b59/kit-spec.md`.
 - Keep `docs/parity/visual` unchanged.
 - Names: `snake_case` for functions and variables, `PascalCase` for types, `SCREAMING_SNAKE_CASE` for constants;
@@ -79,7 +79,7 @@
   Debug is the default mode because it compiles fastest.
 - When a change is done: its tests once, `zig build test -Dfilter=NAME`.
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. A speed claim needs a ReleaseFast measurement.
-- `zig build gate -- REV BASE` runs the gate steps below in a clone and writes `.ymir/local/runs/gate-SHA/`;
+- `zig build gate -- REV` runs the gate steps below in a clone and writes `.ymir/local/runs/gate-SHA/`;
   `zig build preview` makes a ReleaseFast GUI build of HEAD ([docs/gate.md](docs/gate.md)).
 - The gate runs after the merge, on the main tip, in the background. A tip that passes gets the tag
   `green/<sha>`; preview builds and restarts use the last green tip only. A gate failure gets a fix lane at
