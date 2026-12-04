@@ -2139,6 +2139,7 @@ pub const App = struct {
         if (app.find_session_panel_keep(id)) |i| {
             app.session_panel_keeps.items[i].choices.exchange(view);
         }
+        view.restore_top = view.away;
     }
 
     fn restore_surface(app: *App, id: []const u8) void {
