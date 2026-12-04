@@ -164,6 +164,21 @@ const NOTICE_SETTLED = "m.kind = 'child_end' AND m.at >= r.ended AND m.read = 1 
 /// A notice of the run's last end that waits, failed, or is too fresh.
 const NOTICE_OPEN = "m.kind = 'child_end' AND m.at >= r.ended AND (m.read = 0 OR " ++
     "m.failed <> '' OR max(m.delivered, m.at) > ?1)";
+/// Mail from the host with no kind: a notice from before the typed mail. Only its text names
+/// its run.
+const UNTYPED_NOTICE = "u.kind IS NULL AND u.sender = '" ++ db_module.SENDER_YMIR ++ "'";
+/// The maintenance: no unread notice from before the typed mail names the run.
+const NO_UNREAD_OLD_NOTICE = "NOT EXISTS (SELECT 1 FROM mail u WHERE u.read = 0 AND " ++
+    UNTYPED_NOTICE ++ " AND instr(u.text, r.id) > 0)";
+/// The maintenance: a row with the told mark needs its delivered notice row, as the automatic
+/// check does. Only a row from before the mark goes with no notice row.
+const TOLD_LEGACY_SETTLED = "(json_extract(r.data, '$.told') IS NULL OR EXISTS (SELECT 1 FROM " ++
+    "mail m WHERE m.run = r.id AND " ++ NOTICE_SETTLED ++ "))";
+/// Rule 5: no end notice of another run waits unread at it. A parent that ended `done` or
+/// `cancelled` still hears its children (`Actor.report_to`): the result in that notice
+/// reached nobody yet, and it goes with the mail of its recipient.
+const NO_UNREAD_NOTICE = "NOT EXISTS (SELECT 1 FROM mail u WHERE u.recipient = r.id AND " ++
+    "u.read = 0 AND (u.kind = 'child_end' OR (" ++ UNTYPED_NOTICE ++ ")))";
 /// Rule 3: its cleanup does not wait.
 const RESOLVED = "(coalesce(json_extract(r.data, '$.cleanup'), '') IN ('done', 'deleted') OR " ++
     "(coalesce(json_extract(r.data, '$.cleanup'), '') = '' AND " ++
@@ -176,7 +191,7 @@ const NO_OPEN_CHILD = "NOT EXISTS (SELECT 1 FROM run c WHERE c.parent = r.id AND
 /// The ids of one batch after `?3`, at most `?2`, in id order.
 fn select_sql(comptime scope: Scope, comptime tier: Tier) [:0]const u8 {
     const rules = switch (tier) {
-        .whole => " AND " ++ RESOLVED ++ " AND " ++ NO_OPEN_CHILD,
+        .whole => " AND " ++ RESOLVED ++ " AND " ++ NO_OPEN_CHILD ++ " AND " ++ NO_UNREAD_NOTICE,
         // Only a run that still has such rows: one scan of each table, not one per run.
         .partial => " AND NOT " ++ RESOLVED ++ " AND r.id IN (SELECT run FROM event UNION " ++
             "SELECT sender FROM request UNION SELECT unit FROM search_unit WHERE source = " ++
@@ -189,7 +204,8 @@ fn select_sql(comptime scope: Scope, comptime tier: Tier) [:0]const u8 {
             NOTICE_SETTLED ++ " AND " ++ ENDED ++ " AND " ++ TOLD_LIVE ++ rules ++ page,
         .legacy => "SELECT r.id FROM run r WHERE " ++ ENDED ++ " AND " ++ TOLD_LEGACY ++
             " AND r.ended <= ?1 AND NOT EXISTS (SELECT 1 FROM mail m WHERE m.run = r.id AND " ++
-            NOTICE_OPEN ++ ")" ++ rules ++ page,
+            NOTICE_OPEN ++ ") AND " ++ NO_UNREAD_OLD_NOTICE ++ " AND " ++ TOLD_LEGACY_SETTLED ++
+            rules ++ page,
     };
 }
 
