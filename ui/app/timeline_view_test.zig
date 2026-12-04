@@ -3978,26 +3978,22 @@ test "markdown table: a table wider than the chat wraps each cell inside its col
         const right = cmd.box.x + cmd.box.width;
         if (left < box.x or right > box.x + box.width + 0.5) return error.TextPastTable;
         for (rules[0..rule_count]) |x| {
-            if (right > x + 0.5 and left < x - 0.5) {
-                std.debug.print("ACROSS {s} {d}..{d} rule {d}\n", .{
-                    result.bytes(cmd.kind.text.text), left, right, x,
-                });
-                return error.TextAcrossColumn;
-            }
+            if (right > x + 0.5 and left < x - 0.5) return error.TextAcrossColumn;
         }
     }
     try testing.expect(texts > 24);
 }
 
 test "markdown table: a table that fits keeps one line per row" {
-    var f = try table_frame(1600);
+    var f = try MarkdownFrame.init("| Worker | Estado |\n|---|---|\n| HS1 | rodando `a.zig` |\n" ++
+        "| W3 | parado |\n\nafter");
     defer f.deinit();
     const result = try f.frame();
     const box = try tag_box(&f, "markdown_table");
     const list = try tag_box(&f, "timeline");
     const pitch = f.view.pixel_chat.body_line + 12;
-    try testing.expectApproxEqAbs(8 * pitch, box.height, 0.01);
-    try testing.expect(box.width < list.width);
+    try testing.expectApproxEqAbs(3 * pitch, box.height, 0.01);
+    try testing.expect(box.width < list.width / 2);
     var texts: u32 = 0;
     for (result.commands) |cmd| {
         if (cmd.kind != .text) continue;
@@ -4007,7 +4003,7 @@ test "markdown table: a table that fits keeps one line per row" {
         const bottom = @floor((cmd.box.y + cmd.box.height - 0.01 - box.y) / pitch);
         try testing.expectEqual(top, bottom);
     }
-    try testing.expect(texts >= 24);
+    try testing.expect(texts >= 6);
 }
 
 test "markdown table: hover shows Copy as CSV and Copy as Markdown, each copies its form" {
@@ -4034,6 +4030,7 @@ test "markdown table: hover shows Copy as CSV and Copy as Markdown, each copies 
         "a,\"b, c\"\r\n\"say \"\"hi\"\"\",x.zig",
         f.renderer.clipboard_text(),
     );
+    try testing.expect(std.mem.find(u8, try f.record(), "\"Copied\"") != null);
     try click(&f, try Testing.center_of(f.ctx, "copy_table_md"));
     try testing.expectEqualStrings(source, f.renderer.clipboard_text());
     try testing.expectEqual(null, f.view.cursor);
