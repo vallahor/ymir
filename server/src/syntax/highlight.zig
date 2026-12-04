@@ -46,6 +46,7 @@ pub const Span = struct { start: u32, len: u32, role: Role };
 pub const Budget = struct {
     bytes: u32 = INPUT_BYTES_MAX,
     spans: u32 = SPANS_MAX,
+    cut: bool = false,
 };
 
 /// A byte range of an item's text. A highlight of pieces reads them joined by line ends.
@@ -458,6 +459,7 @@ pub const Highlighter = struct {
     ) Allocator.Error![]const Span {
         const id = (try highlighter.query_of(grammar)) orelse return &.{};
         const read = prefix_of(source, budget.bytes);
+        if (read.len < source.len) budget.cut = true;
         if (read.len == 0) return &.{};
         const key: SpanCache.Entry = .{
             .hash = std.hash.Wyhash.hash(0, read),
@@ -485,6 +487,8 @@ pub const Highlighter = struct {
             }
         }
         const found = try highlighter.spans(arena, grammar, source, budget);
+        // Only cache complete results: a hit must not hide a cut at the span limit.
+        if (budget.cut) return found;
         highlighter.mutex.lockUncancelable(highlighter.io);
         defer highlighter.mutex.unlock(highlighter.io);
         try cache.insert(highlighter.arena.child_allocator, key, read, found);
@@ -505,7 +509,10 @@ pub const Highlighter = struct {
         var starts: std.ArrayList(u32) = .empty;
         for (pieces) |piece| {
             assert(@as(usize, piece.start) + piece.len <= text.len);
-            if (joined.items.len + piece.len + 1 > budget.bytes) break;
+            if (joined.items.len + piece.len + 1 > budget.bytes) {
+                budget.cut = true;
+                break;
+            }
             try starts.append(arena, @intCast(joined.items.len));
             try joined.appendSlice(arena, text[piece.start..][0..piece.len]);
             try joined.append(arena, '\n');
@@ -631,6 +638,7 @@ fn paint(
         if (role != .plain) try out.append(arena, .{ .start = at, .len = end - at, .role = role });
         at = end;
     }
+    if (at < length and std.mem.findNone(Role, roles[at..], &.{.plain}) != null) budget.cut = true;
     budget.spans -= @intCast(out.items.len);
     return out.items;
 }
@@ -856,9 +864,8 @@ pub fn wire_spans(
 
 // Items
 
-/// The tools whose items get highlights: a script's code, a read's lines, a write's or an
-/// edit's patch.
-const HighlightTool = enum { codemode, read, write, edit };
+/// Only these tools have a special input script or numbered-line encoding.
+const HighlightTool = enum { codemode, read };
 
 /// The records of a script's `x-ymir/nested` that get highlights (the client reads as many).
 pub const NESTED_RECORDS_MAX = 256;
@@ -873,6 +880,12 @@ pub const ToolItem = struct {
     output: []const u8 = "",
     /// The result JSON.
     details: []const u8 = "",
+    failed: bool = false,
+};
+
+pub const Presented = struct {
+    presentation: protocol.Presentation,
+    highlights: []const protocol.Highlight = &.{},
 };
 
 /// The highlights of a tool item, all within one Budget. A field whose file has no grammar
@@ -882,45 +895,123 @@ pub fn tool_highlights(
     arena: Allocator,
     item: ToolItem,
 ) Allocator.Error![]const protocol.Highlight {
+    return (try present_tool(highlighter, arena, item)).highlights;
+}
+
+/// Live and stored items make the same decision on the same result fields.
+pub fn present_tool(
+    highlighter: ?*Highlighter,
+    arena: Allocator,
+    item: ToolItem,
+) Allocator.Error!Presented {
+    return present_fields(
+        highlighter,
+        arena,
+        item.tool,
+        object_of(arena, item.args),
+        item.output,
+        object_of(arena, item.details),
+        item.failed,
+    );
+}
+
+fn present_fields(
+    highlighter: ?*Highlighter,
+    arena: Allocator,
+    name: []const u8,
+    args: ?std.json.ObjectMap,
+    output: []const u8,
+    details: ?std.json.ObjectMap,
+    failed: bool,
+) Allocator.Error!Presented {
     var budget: Budget = .{};
     var out: std.ArrayList(protocol.Highlight) = .empty;
-    const args = object_of(arena, item.args);
-    if (std.meta.stringToEnum(HighlightTool, item.tool)) |tool| switch (tool) {
-        .codemode => if (string_of(args, "code")) |code| {
-            if (highlighter.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
-                const found = try highlighter.cached_spans(arena, grammar, code, &budget);
+    const tool = std.meta.stringToEnum(HighlightTool, name);
+    if (tool == .codemode) {
+        if (string_of(args, "code")) |code| {
+            if (highlighter) |h| if (h.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
+                const found = try h.cached_spans(arena, grammar, code, &budget);
                 try add_highlight(arena, &out, .@"args.code", 0, found);
-            }
-        },
-        .read => if (string_of(args, "path")) |path| {
-            if (highlighter.grammar_of_path(path)) |grammar| {
-                const pieces = try read_pieces(arena, item.output);
-                const output = item.output;
-                const found = try highlighter.piece_spans(arena, grammar, output, pieces, &budget);
-                try add_highlight(arena, &out, .output, 0, found);
-            }
-        },
-        .write, .edit => if (string_of(args, "path")) |path| {
-            if (highlighter.grammar_of_path(path)) |grammar| {
-                if (string_of(object_of(arena, item.details), "patch")) |patch| {
-                    const pieces = try patch_pieces(arena, patch);
-                    const found = try highlighter.piece_spans(
-                        arena,
-                        grammar,
-                        patch,
-                        pieces,
-                        &budget,
-                    );
-                    try add_highlight(arena, &out, .@"result.patch", 0, found);
-                }
-            }
-        },
-    };
-    const details = object_of(arena, item.details) orelse return out.items;
-    const nested = inner_object(details, "nestedCalls") orelse return out.items;
-    const calls = switch (nested.get("calls") orelse return out.items) {
+            };
+        }
+    }
+    // Only a cut in the output field affects its presentation.
+    budget.cut = false;
+    const kind = try output_kind(
+        highlighter,
+        arena,
+        tool,
+        args,
+        output,
+        details,
+        failed,
+        &budget,
+        &out,
+    );
+    if (highlighter) |h| if (details) |d| try nested_highlights(h, arena, d, &budget, &out);
+    return .{ .presentation = kind, .highlights = out.items };
+}
+
+fn output_kind(
+    highlighter: ?*Highlighter,
+    arena: Allocator,
+    tool: ?HighlightTool,
+    args: ?std.json.ObjectMap,
+    output: []const u8,
+    details: ?std.json.ObjectMap,
+    failed: bool,
+    budget: *Budget,
+    out: *std.ArrayList(protocol.Highlight),
+) Allocator.Error!protocol.Presentation {
+    if (failed) return .failed;
+    if (string_of(details, "patch")) |patch| {
+        const path = string_of(args, "path") orelse return .patch;
+        const h = highlighter orelse return .patch;
+        const grammar = h.grammar_of_path(path) orelse return .patch;
+        const pieces = try patch_pieces(arena, patch);
+        const found = try h.piece_spans(arena, grammar, patch, pieces, budget);
+        try add_highlight(arena, out, .@"result.patch", 0, found);
+        return if (budget.cut) .patch_cut else .patch;
+    }
+    const source = if (details) |d| inner_object(d, "source") else null;
+    const numbered = source == null and tool == .read;
+    if (source != null or numbered) {
+        const h = highlighter orelse return .source_unknown;
+        const path = string_of(source orelse args, "path") orelse return .source_unknown;
+        const grammar = h.grammar_of_path(path) orelse return .source_unknown;
+        const found = if (numbered)
+            try h.piece_spans(arena, grammar, output, try read_pieces(arena, output), budget)
+        else
+            try h.cached_spans(arena, grammar, output, budget);
+        try add_highlight(arena, out, .output, 0, found);
+        return if (budget.cut) .source_cut else .source;
+    }
+    return if (has_sgr(output)) .stdout_ansi else .stdout;
+}
+
+/// Only a CSI with SGR parameters and final `m` declares terminal styling.
+fn has_sgr(output: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.findPos(u8, output, at, "\x1b[")) |start| {
+        at = start + 2;
+        const end = std.mem.findNone(u8, output[at..], "0123456789;:") orelse return false;
+        at += end;
+        if (output[at] == 'm') return true;
+    }
+    return false;
+}
+
+fn nested_highlights(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    details: std.json.ObjectMap,
+    budget: *Budget,
+    out: *std.ArrayList(protocol.Highlight),
+) Allocator.Error!void {
+    const nested = inner_object(details, "nestedCalls") orelse return;
+    const calls = switch (nested.get("calls") orelse return) {
         .array => |array| array.items,
-        else => return out.items,
+        else => return,
     };
     for (calls[0..@min(calls.len, NESTED_RECORDS_MAX)], 0..) |call, index| {
         if (call != .object) continue;
@@ -933,10 +1024,10 @@ pub fn tool_highlights(
         const path = string_of(inner_object(call.object, "arguments"), "path") orelse continue;
         const grammar = highlighter.grammar_of_path(path) orelse continue;
         const pieces = try patch_pieces(arena, patch);
-        const found = try highlighter.piece_spans(arena, grammar, patch, pieces, &budget);
-        try add_highlight(arena, &out, .@"x-ymir/nested", @intCast(index), found);
+        const found = try highlighter.piece_spans(arena, grammar, patch, pieces, budget);
+        try add_highlight(arena, out, .@"x-ymir/nested", @intCast(index), found);
     }
-    return out.items;
+    return;
 }
 
 /// The wire spans of script text `text` (a script's display); none when the server has no
@@ -1094,33 +1185,61 @@ fn diff_file_spans(
     return wire_spans(arena, found);
 }
 
-/// Computes `x-ymir/highlight` for a stored snapshot item that lacks highlights and splices it
-/// into its `"data"` object. Returns `item_json` unchanged when highlights exist or none apply.
+/// Fills missing display metadata on historical items without replacing stored spans.
 pub fn enrich_item_json(
     highlighter: *Highlighter,
     arena: Allocator,
     item_json: []const u8,
 ) Allocator.Error![]const u8 {
-    if (std.mem.find(u8, item_json, "\"x-ymir/highlight\"") != null) return item_json;
     const root = object_of(arena, item_json) orelse return item_json;
-    const kind = string_of(root, "kind") orelse return item_json;
+    const kind = std.meta.stringToEnum(protocol.ItemKind, string_of(root, "kind") orelse
+        return item_json) orelse return item_json;
     const data = inner_object(root, "data") orelse return item_json;
-    if (data.get("x-ymir/highlight") != null) return item_json;
-
-    const highlights: []const protocol.Highlight = if (std.mem.eql(u8, kind, "agent_message")) blk: {
-        const text = string_of(data, "text") orelse return item_json;
-        break :blk try message_highlights(highlighter, arena, text);
-    } else if (std.mem.eql(u8, kind, "tool_call")) blk: {
-        break :blk try tool_highlights_object(highlighter, arena, data);
-    } else return item_json;
-
-    if (highlights.len == 0) return item_json;
+    const has_spans = data.get("x-ymir/highlight") != null;
+    var presentation: ?protocol.Presentation = null;
+    const highlights: []const protocol.Highlight = switch (kind) {
+        .agent_message => blk: {
+            if (has_spans) return item_json;
+            const text = string_of(data, "text") orelse return item_json;
+            break :blk try message_highlights(highlighter, arena, text);
+        },
+        .tool_call => blk: {
+            if (data.get("x-ymir/presentation") != null) return item_json;
+            const status_text = string_of(root, "status") orelse return item_json;
+            const status = std.meta.stringToEnum(protocol.ItemStatus, status_text) orelse
+                return item_json;
+            if (status == .running) return item_json;
+            const tool = string_of(data, "tool") orelse return item_json;
+            const found = try present_fields(
+                highlighter,
+                arena,
+                tool,
+                inner_object(data, "args"),
+                string_of(data, "output") orelse "",
+                inner_object(data, "result"),
+                status == .failed,
+            );
+            presentation = found.presentation;
+            break :blk if (has_spans) &.{} else found.highlights;
+        },
+        else => return item_json,
+    };
+    if (presentation == null and highlights.len == 0) return item_json;
     const data_close = find_data_close(item_json) orelse return item_json;
     var encoded: std.Io.Writer.Allocating = .init(arena);
     const w = &encoded.writer;
     w.writeAll(item_json[0..data_close]) catch return error.OutOfMemory;
     const needs_comma = !is_empty_object_before(item_json, data_close);
     if (needs_comma) w.writeByte(',') catch return error.OutOfMemory;
+    if (presentation) |kind_of_output| {
+        w.print("\"x-ymir/presentation\":\"{t}\"", .{kind_of_output}) catch
+            return error.OutOfMemory;
+        if (highlights.len == 0) {
+            w.writeAll(item_json[data_close..]) catch return error.OutOfMemory;
+            return encoded.written();
+        }
+        w.writeByte(',') catch return error.OutOfMemory;
+    }
     w.writeAll("\"x-ymir/highlight\":[") catch return error.OutOfMemory;
     for (highlights, 0..) |entry, hi| {
         if (hi > 0) w.writeByte(',') catch return error.OutOfMemory;
@@ -1138,74 +1257,6 @@ pub fn enrich_item_json(
     w.writeByte(']') catch return error.OutOfMemory;
     w.writeAll(item_json[data_close..]) catch return error.OutOfMemory;
     return encoded.written();
-}
-
-fn tool_highlights_object(
-    highlighter: *Highlighter,
-    arena: Allocator,
-    data: std.json.ObjectMap,
-) Allocator.Error![]const protocol.Highlight {
-    const tool_name = string_of(data, "tool") orelse return &.{};
-    const kind = std.meta.stringToEnum(HighlightTool, tool_name) orelse return &.{};
-    const args = inner_object(data, "args");
-    const output = string_of(data, "output") orelse "";
-    const result = inner_object(data, "result");
-    var budget: Budget = .{};
-    var out: std.ArrayList(protocol.Highlight) = .empty;
-    switch (kind) {
-        .codemode => if (string_of(args, "code")) |code| {
-            if (highlighter.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
-                const found = try highlighter.cached_spans(arena, grammar, code, &budget);
-                try add_highlight(arena, &out, .@"args.code", 0, found);
-            }
-        },
-        .read => if (string_of(args, "path")) |path| {
-            if (highlighter.grammar_of_path(path)) |grammar| {
-                const pieces = try read_pieces(arena, output);
-                const found = try highlighter.piece_spans(arena, grammar, output, pieces, &budget);
-                try add_highlight(arena, &out, .output, 0, found);
-            }
-        },
-        .write, .edit => if (string_of(args, "path")) |path| {
-            if (highlighter.grammar_of_path(path)) |grammar| {
-                if (string_of(result, "patch")) |patch| {
-                    const pieces = try patch_pieces(arena, patch);
-                    const found = try highlighter.piece_spans(
-                        arena,
-                        grammar,
-                        patch,
-                        pieces,
-                        &budget,
-                    );
-                    try add_highlight(arena, &out, .@"result.patch", 0, found);
-                }
-            }
-        },
-    }
-    const nested_calls: ?[]const std.json.Value = if (result) |res| blk: {
-        const nested = inner_object(res, "nestedCalls") orelse break :blk null;
-        break :blk switch (nested.get("calls") orelse break :blk null) {
-            .array => |array| array.items,
-            else => null,
-        };
-    } else null;
-    if (nested_calls) |calls| {
-        for (calls[0..@min(calls.len, NESTED_RECORDS_MAX)], 0..) |call, index| {
-            if (call != .object) continue;
-            const status = string_of(call.object, "status") orelse continue;
-            switch (std.meta.stringToEnum(NestedStatus, status) orelse continue) {
-                .ok => {},
-                .@"error" => continue,
-            }
-            const patch = string_of(inner_object(call.object, "details"), "patch") orelse continue;
-            const path = string_of(inner_object(call.object, "arguments"), "path") orelse continue;
-            const grammar = highlighter.grammar_of_path(path) orelse continue;
-            const pieces = try patch_pieces(arena, patch);
-            const found = try highlighter.piece_spans(arena, grammar, patch, pieces, &budget);
-            try add_highlight(arena, &out, .@"x-ymir/nested", @intCast(index), found);
-        }
-    }
-    return out.items;
 }
 
 /// Finds the byte index of the closing `}` of the top-level `"data"` object in a JSON object.

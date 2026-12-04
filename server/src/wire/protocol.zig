@@ -295,7 +295,19 @@ pub const AgentMessageData = struct {
     pub const omit_empty = .{ "x-ymir/error", "x-ymir/highlight" };
 };
 
+pub const Presentation = enum {
+    source,
+    source_unknown,
+    source_cut,
+    patch,
+    patch_cut,
+    stdout,
+    stdout_ansi,
+    failed,
+};
+
 pub const ToolCallData = struct {
+    @"x-ymir/presentation": ?Presentation = null,
     tool: []const u8,
     args: Raw,
     output: []const u8 = "",

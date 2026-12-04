@@ -1845,7 +1845,19 @@ pub const AgentMessageData = struct {
     @"x-ymir/highlight": Value = .null,
 };
 
+pub const Presentation = enum {
+    source,
+    source_unknown,
+    source_cut,
+    patch,
+    patch_cut,
+    stdout,
+    stdout_ansi,
+    failed,
+};
+
 pub const ToolCallData = struct {
+    @"x-ymir/presentation": ?Presentation = null,
     tool: []const u8 = "",
     args: Value = .null,
     output: []const u8 = "",

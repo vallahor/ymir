@@ -604,6 +604,27 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/grammar.notice`, `x-ymir/grammar.progress`, `x-ymir/grammars.installed`, `x-ymir/net.updated` | event types | terminal output, oracle progress, the grammar Install notice, grammar install progress and durable net updates |
 | `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
 
+### Tool output presentation
+
+`item.completed` and snapshot `tool_call` data carry `x-ymir/presentation`, a string enum.
+Running items and older servers can omit it. It describes the result, not the script input:
+
+| Value | What the client displays |
+|---|---|
+| `source` | Code. Use `output` spans in the original byte coordinates. |
+| `source_unknown` | Code without an available grammar; show plain text. |
+| `source_cut` | Code with a highlight limit note. Keep spans for the part that fit. |
+| `patch` | Render `result.patch` as a diff, even without a grammar. |
+| `patch_cut` | Render the diff with the spans that fit and a highlight limit note. |
+| `stdout`, `stdout_ansi` | Command output. Apply terminal colors only for `stdout_ansi` (SGR). |
+| `failed` | Failed output. Failure emphasis takes precedence over syntax and SGR colors. |
+
+A tool can declare that its `output` bytes are source with `result.source: {"path":"a.zig"}`.
+A `read` uses `args.path` and highlights its numbered source lines. The same grammar handles
+both. A string `result.patch` declares a patch; `args.path` selects its optional grammar.
+No command name, file extension in stdout, or empty span list changes stdout into source.
+This metadata does not change the text returned to the model.
+
 ### Code spans
 
 The server colours code; a client only draws. `x-ymir/highlight` is a list of entries
@@ -612,8 +633,8 @@ The server colours code; a client only draws. `x-ymir/highlight` is a list of en
 | `field` | The text | When |
 |---|---|---|
 | `args.code` | a codemode call's script | the language of the script (Lua) |
-| `output` | a `read` call's output | the grammar of the path's extension |
-| `result.patch` | a write or edit call's patch | the grammar of the path's extension; the `+`, `-` and context lines get spans |
+| `output` | numbered `read` lines or declared source output | the grammar of the source path |
+| `result.patch` | a tool's typed patch | the path's grammar, on `+`, `-` and context lines |
 | `x-ymir/nested` | record `index` of a script's `x-ymir/nested` calls (`index` absent: 0) | the grammar of the record's path; offsets in the record's `details.patch` |
 | `text` | an agent message's text | each fenced block whose language a grammar names |
 

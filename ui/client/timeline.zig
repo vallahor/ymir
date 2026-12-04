@@ -128,7 +128,10 @@ const NestedStatus = enum { ok, @"error" };
 
 pub const ToolVerb = enum { read, edit, write, bash, ls, shell_list, codemode, ask_user, other };
 
+pub const Presentation = wire.Presentation;
+
 pub const Tool = struct {
+    presentation: ?Presentation = null,
     verb: ToolVerb = .other,
     retained: u32 = 0,
     subject: Span = .{},
@@ -692,6 +695,7 @@ pub const Timeline = struct {
                 if (fields.@"x-ymir/pending" and item.status == .running) data.state = .pending;
                 var tool: Tool = if (detail_old == .tool) detail_old.tool else .{};
                 tool.verb = std.meta.stringToEnum(ToolVerb, fields.tool) orelse .other;
+                tool.presentation = fields.@"x-ymir/presentation";
                 tool.retained = 0;
                 if (retained_envelope(fields.result)) |nested| {
                     if (nested.get("calls")) |calls| {
@@ -766,7 +770,12 @@ pub const Timeline = struct {
                 data.detail = .{ .tool = tool };
                 // The spans of the output do not color an error.
                 var lens: Lens = .initFill(0);
-                if (fields.output.len > 0) lens.set(.body, data.body.len);
+                switch (tool.presentation orelse .source) {
+                    .source, .source_cut => {
+                        if (fields.output.len > 0) lens.set(.body, data.body.len);
+                    },
+                    else => {},
+                }
                 if (block.kind == .script) lens.set(.block, tool.block.len);
                 lens.set(.patch, tool.patch.len);
                 found = try code_of_highlights(scratch, fields.@"x-ymir/highlight", lens, &starts);
@@ -1204,7 +1213,11 @@ fn tool_patch(
     starts: *PatchStarts,
 ) Allocator.Error![]const u8 {
     if (retained_envelope(fields.result)) |nested| return nested_patch(scratch, nested, starts);
-    _ = std.meta.stringToEnum(PatchTool, fields.tool) orelse return "";
+    if (fields.@"x-ymir/presentation") |kind| {
+        if (kind != .patch and kind != .patch_cut) return "";
+    } else {
+        _ = std.meta.stringToEnum(PatchTool, fields.tool) orelse return "";
+    }
     const result = switch (fields.result) {
         .object => |object| object,
         else => return "",
