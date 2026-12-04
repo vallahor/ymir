@@ -1321,6 +1321,8 @@ test "agent mention: a missing path fails with the read's own error and is never
     try fixture.init();
     defer fixture.deinit();
     try fixture.put("src/other.zig", A_ZIG);
+    // A checkout of its own: the miss hint looks for the same name in it, not in the live one.
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
     const prompt = "Read @absent.zig:first@";
     const out = try fixture.expand_text(prompt);
     try expect_expanded(out, prompt);

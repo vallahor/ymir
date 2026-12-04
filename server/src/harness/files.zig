@@ -5893,7 +5893,9 @@ test "harness edit: a missing oldText gets the hint, the near lines and a retry 
         "this may indicate an earlier edit, but does not prove this edit was applied. " ++
         "Original disk context") != null);
     try testing.expectEqualStrings("A\nB\n", try disk(&fixture, "g.txt"));
-    // A missing file names the nearest folder.
+    // A missing file names the nearest folder. A checkout of its own: the hint looks for the
+    // same name in it, not in the live checkout around .zig-cache.
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
     const gone = try fixture.call(
         edit,
         "{\"path\":\"gone.txt\",\"oldText\":\"a\",\"newText\":\"b\"}",
@@ -8327,6 +8329,8 @@ test "harness files: grep and find name a missing root and its nearest folder; f
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
+    // A checkout of its own: the miss hint looks for the same name in it, not in the live one.
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
     try fixture.put("src/a.zig", "fn main() void {}\n");
     var flag: std.atomic.Value(bool) = .init(false);
     const search: Search = .{ .stop = .{ .io = testing.io, .flag = &flag } };
