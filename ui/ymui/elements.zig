@@ -331,6 +331,14 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |x| x.inset_y = value;
         return e;
     }
+    /// Moves the children by (`x`, `y`) inside a clip box (`overflow_hidden`): the scroll
+    /// offset that the caller keeps; the element keeps no scroll state.
+    pub fn child_offset(e: Element, x: f32, y: f32) Element {
+        assert(std.math.isFinite(x));
+        assert(std.math.isFinite(y));
+        if (extra_of(e)) |extra| extra.child_offset = .{ .x = x, .y = y };
+        return e;
+    }
     /// A popup shadow under the element's own box.
     pub fn popup_shadow(e: Element) Element {
         if (node_of(e)) |n| n.flags.popup_shadow = true;
@@ -902,6 +910,8 @@ const Extra = struct {
     /// The insets from `inset_x` and `inset_y`; null: the token padding.
     inset_x: ?f32 = null,
     inset_y: ?f32 = null,
+    /// The caller's scroll offset of the children (`child_offset`).
+    child_offset: clay.Vector2 = .{},
 };
 
 /// Where a floating box attaches (`anchored`), its offset and its layer.
@@ -2097,7 +2107,11 @@ fn div_declaration(
             .z_index = float.layer.z(),
             .pointer_capture_mode = if (float.passthrough) .passthrough else .capture,
         },
-        .clip = .{ .horizontal = node.flags.clip_x, .vertical = node.flags.clip_y },
+        .clip = .{
+            .horizontal = node.flags.clip_x,
+            .vertical = node.flags.clip_y,
+            .child_offset = extra.child_offset,
+        },
         .border = .{
             .color = if (look.border == .none) .{} else ctx.rgba_of(look.border_color),
             .width = .{

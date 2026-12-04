@@ -1108,3 +1108,65 @@ test "elements: a dashed border records as begin/end" {
         try std.testing.expectEqualStrings(old, new);
     }
 }
+
+/// One clip box that the caller scrolls, in both APIs, as the queue list draws it.
+const Scrolled = struct {
+    new_api: bool,
+
+    pub fn run(scrolled: *Scrolled, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .width = .grow,
+            .height = .grow,
+        });
+        defer element.box_end(ctx);
+        if (scrolled.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, div().w(.{ .fixed = 20 }).h(.{ .fixed = 2 }).overflow_hidden()
+                .child_offset(0, -1).child(div().flex_col().w(.grow).child(text("One"))
+                .child(text("Two")).child(text("Three"))));
+        }
+        var clip = element.box_declaration(ctx, .{
+            .width = .{ .fixed = 20 },
+            .height = .{ .fixed = 2 },
+            .clip_x = true,
+            .clip_y = true,
+        });
+        clip.clip.child_offset = .{ .x = 0, .y = -1 };
+        try ctx.open(try ctx.make_id(@src(), .none), clip, .{});
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .direction = .column,
+            .width = .grow,
+        });
+        _ = try element.label(ctx, @src(), "One", .{});
+        _ = try element.label(ctx, @src(), "Two", .{});
+        _ = try element.label(ctx, @src(), "Three", .{});
+        element.box_end(ctx);
+        ctx.close();
+    }
+};
+
+fn scrolled_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var scrolled: Scrolled = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &scrolled);
+    _ = try renderer.run_frame(ctx, &t, &scrolled);
+    return gpa.dupe(u8, t.recorded());
+}
+
+test "elements: a clip box with the caller's child offset records as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{
+        .pixels(.{ .width = 240, .height = 120 }, 1),
+        .pixels(.{ .width = 240, .height = 120 }, 2),
+        .cells(30, 8),
+    }) |frame_metrics| {
+        const old = try scrolled_record(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try scrolled_record(frame_metrics, true);
+        defer gpa.free(new);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}
