@@ -6151,7 +6151,7 @@ pub const App = struct {
     fn draw_terminal_body(app: *App, ctx: *Context) Error!void {
         try frame_layout.body_begin(ctx, @src());
         defer ymui.column_end(ctx);
-        try app.terminals.draw(ctx, app.gpa, app.focus == .diff_view and !app.modal_shown);
+        try app.terminals.draw(ctx, app.focus == .diff_view and !app.modal_shown);
     }
 
     fn draw_plan(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
