@@ -316,7 +316,12 @@ fn open_db(
     const path_z = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(path_z);
     var refusal: store.Refusal = undefined;
-    return try store.open(.project, path_z, .read_write, &refusal);
+    const db = try store.open(.project, path_z, .read_write, &refusal);
+    // The index only speeds the worker list: a file where it cannot be made still opens.
+    store.ensure(db, store.schema.in_place.run_live, &refusal) catch |err| {
+        std.log.warn("workers: the live run index was not made: {t}", .{err});
+    };
+    return db;
 }
 
 /// Pins the worker runner binary in `<root>/.ymir/local/bin/<build id>/`, so a worker that
@@ -844,7 +849,7 @@ pub fn serve_list(h: *Host, ref: host.Ref, id: []const u8, session: []const u8) 
     host.reply_raw(h, ref, id, .result, out.written());
 }
 
-const ReadWorkersError = paths.Error || store.OpenError || db_module.Error;
+const ReadWorkersError = paths.Error || worker_info.ReadError;
 
 /// A list needs only the persisted summary, not a run that the scheduler can restart.
 fn read_workers(

@@ -403,6 +403,7 @@ test "store: tables made on first use keep the version and their text" {
     const objects = [_]schema.Object{
         schema.in_place.approval,     schema.in_place.run_result,   schema.in_place.run_test,
         schema.in_place.run_test_run, schema.in_place.plan_profile, schema.in_place.lesson,
+        schema.in_place.run_live,
     };
     for (objects) |object| {
         try ensure(db, object, &refusal);

@@ -454,6 +454,24 @@ pub fn build(b: *std.Build) void {
         "bench_lua_parse",
         "Run the Lua parse bench (REPS and FILE... after --)",
     ).dependOn(&parse_bench_run.step);
+    // The worker list bench: the read behind workers/list on a project.db of many runs.
+    const worker_list_bench = b.addExecutable(.{
+        .name = "worker-list-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/worker_list_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ymir_server", .module = server }},
+        }),
+    });
+    const worker_list_bench_run = b.addRunArtifact(worker_list_bench);
+    worker_list_bench_run.addPassthruArgs();
+    worker_list_bench_run.setCwd(b.path("."));
+    worker_list_bench_run.has_side_effects = true;
+    b.step(
+        "bench_worker_list",
+        "Time the worker list read (RUNS, LIVE and REPS after --)",
+    ).dependOn(&worker_list_bench_run.step);
 
     // Not installed, so no binary is emitted: the fastest compile check.
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
