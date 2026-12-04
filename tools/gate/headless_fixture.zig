@@ -104,7 +104,9 @@ const USES = [_]Uses{
     .{ .builder = .sidebar_fold_height, .scripts = &.{"sidebar_fold_height"} },
     .{ .builder = .mention_nav, .scripts = &.{"mention_nav"} },
     .{ .builder = .mention_symbols, .scripts = &.{"mention_symbols"} },
-    .{ .builder = .large_paste, .scripts = &.{ "paste_replace", "text_edit_basics" } },
+    .{ .builder = .large_paste, .scripts = &.{
+        "paste_replace", "text_edit_basics", "context_tokens",
+    } },
     .{ .builder = .fixture_sessions, .scripts = &.{"fixture_sessions"} },
     .{ .builder = .claude_subscription, .scripts = &.{
         "claude_subscription_models", "claude_subscription_kept",
