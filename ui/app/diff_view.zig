@@ -2024,8 +2024,10 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         body.sideways = 0;
     }
     body.count = 0;
+    // The rows end above the sideways bar's band: the bar never covers row text.
+    const rows_end = height - ymui.components.OverlayBar.band_height(ctx);
     // Work backwards in section-sized steps to find the last top row that fills the list.
-    var left = height;
+    var left = rows_end;
     var total: u32 = 0;
     var tail: u32 = 0;
     for (0..view.count) |back| {
@@ -2066,7 +2068,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
     var open_file: ?FileIndex = null;
     for (view.files[0..view.count], 0..) |*file, file_index| {
         if (view.hide_tests and file.is_test) continue;
-        if (y >= height) break;
+        if (y + sizes.row > rows_end) break;
         const index: u32 = @intCast(file_index);
         if (skip > 0) {
             skip -= 1;
@@ -2087,7 +2089,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         const skipped = @min(skip, section.count);
         skip -= skipped;
         for (section.first + skipped..section.first + section.count) |row_index| {
-            if (y >= height) break;
+            if (y + g.pitch > rows_end) break;
             const row: u32 = @intCast(row_index);
             const marks = view.find.marks(row);
             try body.draw_line(&view.rows, ctx, g, index, row, y, marks, file.scroll_x);
@@ -2110,7 +2112,8 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
 }
 
 /// The sideways bar over the bottom of the list `target`, for the file under the pointer;
-/// while no file is under it, the last one hovered or scrolled.
+/// while no file is under it, the last one hovered or scrolled. It shows while the pointer
+/// is anywhere over the list, the bar's band included.
 fn draw_bar(
     view: *DiffView,
     ctx: *Context,
@@ -2132,7 +2135,7 @@ fn draw_bar(
     }
     const file = view.bar_file orelse return;
     const bar = file_bar(view, file, g, target.box.width);
-    const shown = hovered != null;
+    const shown = ctx.hovered(target);
     try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", target.box, shown, bar);
 }
 
