@@ -1729,6 +1729,64 @@ test "timeline wheel: the pane's side margins and top pad scroll the list at bot
     try testing.expect(!try shows(&f, "\"Streamed paragraph 1.\""));
 }
 
+const SELECTION_MARKDOWN = "**bold** `inline code` [link](https://example.com/long) plain";
+
+// Use the drawn label boxes, not the source lengths, to put the mouse on each edge.
+test "timeline selection: Markdown glyph edges point into the source" {
+    var f = try MarkdownFrame.init(SELECTION_MARKDOWN);
+    defer f.deinit();
+    f.select = true;
+    const frame_result = try f.frame();
+    const labels = [_][]const u8{ "bold", "inline code", "link", " plain" };
+    var boxes: [labels.len]ymui.metrics.Rect = undefined;
+    for (labels, &boxes) |label, *box| box.* = try label_box(&frame_result, label);
+    const first = boxes[0];
+    const press: ymui.event.Point = .{ .x = first.x, .y = first.center().y };
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press } });
+    _ = try f.frame();
+    for (labels, boxes) |label, box| {
+        const start = std.mem.find(u8, SELECTION_MARKDOWN, label) orelse return error.MissingText;
+        const glyph = box.width / @as(f32, @floatFromInt(label.len));
+        for (0..label.len + 1) |edge| {
+            // Stay just inside this label at a boundary that hides source marks.
+            const x = @as(f32, @floatFromInt(edge)) * glyph;
+            const point: ymui.event.Point = .{
+                .x = box.x + std.math.clamp(x, 0.25, box.width - 0.25),
+                .y = box.center().y,
+            };
+            try f.renderer.push(.{ .motion = .{ .position = point, .button = .left } });
+            _ = try f.frame();
+            const end = f.view.selection.end orelse return error.MissingSelectionEnd;
+            try testing.expectEqual(start + edge, end.byte);
+        }
+    }
+}
+
+test "timeline selection: Markdown drag copies all the drawn text" {
+    var f = try MarkdownFrame.init(SELECTION_MARKDOWN);
+    defer f.deinit();
+    f.select = true;
+    const drawn = try f.frame();
+    const first = try label_box(&drawn, "bold");
+    const last = try label_box(&drawn, " plain");
+    const press: ymui.event.Point = .{ .x = first.x, .y = first.center().y };
+    const release: ymui.event.Point = .{ .x = last.x + last.width, .y = last.center().y };
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press } });
+    try f.renderer.push(.{ .motion = .{ .position = release, .button = .left } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = release,
+    } });
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expectEqualStrings("bold inline code link plain", f.renderer.clipboard_text());
+}
+
 // reference: src/gui/app_select.odin:114-119 (while dragging, the hit test takes the pointer at
 // the timeline's edge) and 456-468 (a drag past the top or bottom scrolls that way each frame).
 test "timeline selection: a drag past the top edge scrolls the list and keeps the selection" {
