@@ -43,6 +43,11 @@ pub fn restore_with_images(
             keep.diff.open_count = @intCast(entry.open_files.len);
             @memcpy(keep.diff.open_mask[0..entry.open_files.len], entry.open_files);
         }
+        if (entry.diff_query.len <= keep.diff.query.len) {
+            keep.diff.query_len = @intCast(entry.diff_query.len);
+            keep.diff.finding = entry.diff_finding;
+            @memcpy(keep.diff.query[0..entry.diff_query.len], entry.diff_query);
+        }
         keep.choices.last_first = entry.top;
         keep.choices.away = entry.away;
         keep.choices.rows_seen = entry.rows_seen;
@@ -513,6 +518,11 @@ fn capture_views(arena: Allocator, app: *const App) Allocator.Error![]const save
             .file = try arena.dupe(u8, path),
             .file_shown = if (live) app.diff.file_shown else parked[i].file.shown,
             .surface = if (live) app.diff.surface else parked[i].surface,
+            .diff_query = try arena.dupe(u8, if (live)
+                app.diff.find.query[0..app.diff.find.len]
+            else
+                diff.query[0..diff.query_len]),
+            .diff_finding = if (live) app.diff.find.shown else diff.finding,
             .pick = diff.pick,
             .turn = diff.turn,
             .first = diff.first,
