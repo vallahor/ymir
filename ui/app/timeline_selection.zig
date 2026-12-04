@@ -22,17 +22,35 @@ fn selectable_kind(kind: wire.ItemKind) bool {
     };
 }
 
+pub const Source = enum { body, input, display, executed, output };
+
+/// Borrowed for one call: positions keep offsets, never slices into the display caches.
+pub const Sources = struct {
+    timeline: *const model.Timeline,
+    view: *const view_file.View,
+};
+
 pub const Position = struct {
     row: model.RowIndex,
     // A row index and its model generation identify the row even after a snapshot reload.
     revision: u32,
     byte: u32,
+    source: Source = .body,
 
-    pub fn valid(p: Position, timeline: *const model.Timeline) bool {
+    fn bytes(p: Position, sources: Sources) ?[]const u8 {
         const i = @backingInt(p.row);
-        if (i >= timeline.row_count() or timeline.row_revision(i) != p.revision) return false;
-        const row = timeline.row(i);
-        return selectable_kind(row.kind) and p.byte <= row.body.len;
+        if (i >= sources.timeline.row_count()) return null;
+        if (sources.timeline.row_revision(i) != p.revision) return null;
+        const row = sources.timeline.row(i);
+        if (!selectable_kind(row.kind)) return null;
+        switch (p.source) {
+            .input, .executed, .display => if (p.source != sources.view.input_source(row)) {
+                return null;
+            },
+            .body, .output => {},
+        }
+        const text = sources.view.selection_text(row, p.source) orelse return null;
+        return if (p.byte <= text.len) text else null;
     }
 
     pub fn before(a: Position, b: Position) bool {
@@ -131,7 +149,7 @@ fn rect_of(box: Rect) markdown.Rect {
 fn hit(
     s: *const Selection,
     ctx: *Context,
-    timeline: *const model.Timeline,
+    sources: Sources,
     lane_box: Rect,
     p: Point,
     dragging: bool,
@@ -146,14 +164,16 @@ fn hit(
     var best_score: f32 = std.math.inf(f32);
     for (s.runs[0..s.count]) |r| {
         const target = ctx.target_of(r.box) orelse continue;
-        if (!r.start.valid(timeline)) continue;
-        const row = timeline.row(@backingInt(r.start.row));
-        if (r.end > row.body.len or r.start.byte > r.end) continue;
-        const bytes = row.body[r.start.byte..r.end];
-        const line = if (r.line_box == .none)
+        const body = r.start.bytes(sources) orelse continue;
+        const row = sources.timeline.row(@backingInt(r.start.row));
+        if (r.end > body.len or r.start.byte > r.end) continue;
+        const bytes = body[r.start.byte..r.end];
+        const band = if (r.line_box == .none)
             target.box
         else
             ctx.box_of(r.line_box) orelse continue;
+        // Rank actual glyph runs, not the extra leading in their line bands.
+        const line = if (target.box.height > 0) target.box else band;
         const base_x = target.box.x + r.left_inset;
         const op_r: markdown.Rect = if (r.clipped_code) .{
             .x = base_x - r.scroll_x,
@@ -190,7 +210,7 @@ fn hit(
                 ctx.metrics.space(.lg) + 4
             else
                 12;
-            const pad_y: f32 = 4;
+            const pad_y = @max(4, band.height / 2);
             if (mouse_y < vis.y - pad_y or mouse_y > vis.y + vis.h + pad_y) continue;
             if (p.x < vis.x - pad_x or p.x > vis.x + vis.w + pad_x) continue;
         }
@@ -248,11 +268,13 @@ fn para_bounds(bytes: []const u8, pos: u32) struct { u32, u32 } {
 
 pub fn ordered(
     s: *const Selection,
-    timeline: *const model.Timeline,
+    sources: Sources,
 ) ?struct { Position, Position } {
     const a = s.anchor orelse return null;
     const b = s.end orelse return null;
-    if (!a.valid(timeline) or !b.valid(timeline)) return null;
+    if (a.source != b.source) return null;
+    if (a.row != b.row and a.source != .body) return null;
+    if (a.bytes(sources) == null or b.bytes(sources) == null) return null;
     const first, const last = if (a.before(b)) .{ a, b } else .{ b, a };
     if (first.row == last.row) {
         if (first.byte == last.byte) return null;
@@ -260,26 +282,26 @@ pub fn ordered(
     }
     // Never bridge a tool or a hidden row.
     if (@backingInt(last.row) != @backingInt(first.row) + 1) return null;
-    const head = timeline.row(@backingInt(first.row)).body;
+    const head = sources.timeline.row(@backingInt(first.row)).body;
     if (first.byte == head.len and last.byte == 0) return null;
     return .{ first, last };
 }
 
-pub fn is_citable(s: *const Selection, timeline: *const model.Timeline) bool {
+pub fn is_citable(s: *const Selection, sources: Sources) bool {
     if (s.capture != .none) return false;
-    const first, const last = s.ordered(timeline) orelse return false;
-    return timeline.row(@backingInt(first.row)).kind == .agent_message and
-        timeline.row(@backingInt(last.row)).kind == .agent_message;
+    const first, const last = s.ordered(sources) orelse return false;
+    return sources.timeline.row(@backingInt(first.row)).kind == .agent_message and
+        sources.timeline.row(@backingInt(last.row)).kind == .agent_message;
 }
 
 /// The caret of the selection's end: its line's box, zero wide at the end byte.
 /// reference: src/gui/app_select.odin:425-428 (`s.end`, the rect the Cite button sits by)
-pub fn end_box(s: *const Selection, ctx: *Context, timeline: *const model.Timeline) ?Rect {
-    _, const last = s.ordered(timeline) orelse return null;
-    const body = timeline.row(@backingInt(last.row)).body;
+pub fn end_box(s: *const Selection, ctx: *Context, sources: Sources) ?Rect {
+    _, const last = s.ordered(sources) orelse return null;
+    const body = last.bytes(sources) orelse return null;
     var matched: ?Rect = null;
     for (s.runs[0..s.count]) |r| {
-        if (r.start.row != last.row) continue;
+        if (r.start.row != last.row or r.start.source != last.source) continue;
         if (last.byte < r.start.byte or last.byte > r.end or r.end > body.len) continue;
         const b = ctx.box_of(r.box) orelse continue;
         const before = body[r.start.byte..last.byte];
@@ -292,19 +314,22 @@ pub fn end_box(s: *const Selection, ctx: *Context, timeline: *const model.Timeli
     return matched;
 }
 
+pub const Format = enum { plain, markdown };
+
 /// Copies the current selection into `ctx.extras.clipboard`, returning `false` if empty or over
 /// `COPY_BYTES_MAX` without leaving a partial write in `ctx.text`.
-/// The text is what the rows draw: a reply's Markdown marks do not show.
+/// Plain text omits Markdown marks. Markdown keeps the selected source bytes.
 /// reference: src/gui/app_select.odin:480 (clip_set of sel_text)
 pub fn copy_selected(
     s: *const Selection,
     ctx: *Context,
-    timeline: *const model.Timeline,
+    sources: Sources,
+    format: Format,
 ) Error!bool {
     // Write into the free capacity of `ctx.text`; only a whole copy takes the bytes.
     const free = ctx.text.unusedCapacitySlice();
     var out: std.Io.Writer = .fixed(free[0..@min(free.len, view_file.COPY_BYTES_MAX)]);
-    s.write_text(timeline, &out) catch |err| switch (err) {
+    s.write_text(sources, &out, format) catch |err| switch (err) {
         error.WriteFailed => return false,
     };
     const size = out.end;
@@ -320,26 +345,28 @@ pub fn copy_selected(
 /// reference: src/gui/app_select.odin:386-402 (sel_text)
 fn write_text(
     s: *const Selection,
-    timeline: *const model.Timeline,
+    sources: Sources,
     out: *std.Io.Writer,
+    format: Format,
 ) std.Io.Writer.Error!void {
-    const first, const last = s.ordered(timeline) orelse return;
+    const first, const last = s.ordered(sources) orelse return;
     const first_i = @backingInt(first.row);
     const last_i = @backingInt(last.row);
     var i = first_i;
     while (i <= last_i) : (i += 1) {
-        const row = timeline.row(i);
+        const row = sources.timeline.row(i);
         if (!selectable_kind(row.kind)) continue;
         const lo: u32 = if (i == first_i) first.byte else 0;
-        const hi: u32 = if (i == last_i) last.byte else @intCast(row.body.len);
-        if (lo >= hi or hi > row.body.len) continue;
+        const body = sources.view.selection_text(row, first.source) orelse return;
+        const hi: u32 = if (i == last_i) last.byte else @intCast(body.len);
+        if (lo >= hi) continue;
         const before = out.end;
         if (before > 0) try out.writeAll("\n\n");
         const text_start = out.end;
-        if (row.kind == .agent_message) {
+        if (format == .plain and row.kind == .agent_message) {
             try markdown.write_plain(row.body, lo, hi, out);
         } else {
-            try out.writeAll(row.body[lo..hi]);
+            try out.writeAll(body[lo..hi]);
         }
         if (out.end == text_start) out.end = before;
     }
@@ -353,12 +380,12 @@ const CITE_PLAIN_BYTES_MAX = 8192;
 /// reference: src/gui/app_select.odin:386-402 (sel_text), 488-499 (cite_body), 554-558
 pub fn write_cite_body(
     s: *const Selection,
-    timeline: *const model.Timeline,
+    sources: Sources,
     out: *std.Io.Writer,
 ) std.Io.Writer.Error!bool {
     var plain_buffer: [CITE_PLAIN_BYTES_MAX]u8 = undefined;
     var plain: std.Io.Writer = .fixed(&plain_buffer);
-    try s.write_text(timeline, &plain);
+    try s.write_text(sources, &plain, .plain);
     const text = std.mem.trim(u8, plain.buffered(), " \t\r\n");
     if (text.len == 0) return false;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -389,7 +416,7 @@ fn hits_skip(s: *const Selection, ctx: *const Context, p: Point) bool {
 pub fn input(
     s: *Selection,
     ctx: *Context,
-    timeline: *const model.Timeline,
+    sources: Sources,
     list: ymui.Id,
     cursor: *?u32,
     cursor_pointed: *bool,
@@ -402,12 +429,12 @@ pub fn input(
         return;
     }
     if (s.anchor) |anchor| {
-        if (!anchor.valid(timeline)) {
+        if (anchor.bytes(sources) == null) {
             // The pressed row no longer occupies this index. Do not copy its replacement.
             if (cursor.* == @backingInt(anchor.row)) cursor.* = null;
             s.clear(ctx);
         } else if (s.end) |end| {
-            if (!end.valid(timeline)) s.clear(ctx);
+            if (end.bytes(sources) == null) s.clear(ctx);
         }
     }
     const lane = ctx.target_of(list) orelse {
@@ -424,7 +451,7 @@ pub fn input(
                     if (s.hits_skip(ctx, mouse.position)) continue;
                     s.clear(ctx);
                     if (ctx.match(event, lane, @src()) != .yes) continue;
-                    const at = s.hit(ctx, timeline, lane.box, mouse.position, false) orelse
+                    const at = s.hit(ctx, sources, lane.box, mouse.position, false) orelse
                         continue;
                     // A press moves no view (src/gui/app_select.odin:438, sel_post): a cursor
                     // on a long row reveals its top, which scrolls the pressed line away and
@@ -433,7 +460,7 @@ pub fn input(
                     if (mouse.clicks == 2 or mouse.clicks == 3) {
                         cursor.* = row_i;
                         cursor_pointed.* = true;
-                        const body = timeline.row(row_i).body;
+                        const body = at.position.bytes(sources) orelse continue;
                         const lo, const hi = if (mouse.clicks == 2)
                             word_bounds(body, at.position.byte)
                         else
@@ -442,11 +469,13 @@ pub fn input(
                             s.anchor = .{
                                 .row = at.position.row,
                                 .revision = at.position.revision,
+                                .source = at.position.source,
                                 .byte = lo,
                             };
                             s.end = .{
                                 .row = at.position.row,
                                 .revision = at.position.revision,
+                                .source = at.position.source,
                                 .byte = hi,
                             };
                         }
@@ -462,11 +491,11 @@ pub fn input(
                     // (src/gui/app_select.odin:470): a press and release is still a click.
                     const y = mouse.position.y;
                     if (y >= lane.box.y and y <= lane.box.y + lane.box.height) {
-                        s.extend(ctx, timeline, lane, mouse.position);
+                        s.extend(ctx, sources, lane, mouse.position);
                     }
                     ctx.capture_release(s.capture);
                     s.capture = .none;
-                    if (s.ordered(timeline) == null) {
+                    if (s.ordered(sources) == null) {
                         // A click: the pane's Copy takes the row, and the view stays in place.
                         if (s.anchor) |anchor| {
                             cursor.* = @backingInt(anchor.row);
@@ -478,7 +507,7 @@ pub fn input(
             },
             .motion => |motion| {
                 if (s.capture == .none or motion.button != .left) continue;
-                s.extend(ctx, timeline, lane, motion.position);
+                s.extend(ctx, sources, lane, motion.position);
             },
             .key => |key| {
                 if (s.anchor == null) continue;
@@ -486,12 +515,12 @@ pub fn input(
                 if (key.code == .escape and key.mods.is_none()) {
                     s.clear(ctx);
                 } else if (letter_c and key.mods.is_command()) {
-                    if (s.ordered(timeline) == null) {
+                    if (s.ordered(sources) == null) {
                         s.clear(ctx);
                         continue;
                     }
                     // Reject an oversized range once, without falling back to a whole-row copy.
-                    if (!try s.copy_selected(ctx, timeline)) s.clear(ctx);
+                    if (!try s.copy_selected(ctx, sources, .plain)) s.clear(ctx);
                 } else continue;
             },
             .focus_lost => {
@@ -510,19 +539,19 @@ pub fn input(
         const bottom = lane.box.y + lane.box.height;
         if (ctx.pointer.y < top) s.edge = ctx.pointer.y - top;
         if (ctx.pointer.y > bottom) s.edge = ctx.pointer.y - bottom;
-        if (s.edge != 0) s.extend(ctx, timeline, lane, ctx.pointer);
+        if (s.edge != 0) s.extend(ctx, sources, lane, ctx.pointer);
     }
 }
 
 fn extend(
     s: *Selection,
     ctx: *Context,
-    timeline: *const model.Timeline,
+    sources: Sources,
     lane: ymui.context.Target,
     p: Point,
 ) void {
     // While dragging, the hit takes a pointer past the top or bottom at that edge.
-    const at = s.hit(ctx, timeline, lane.box, p, true) orelse {
+    const at = s.hit(ctx, sources, lane.box, p, true) orelse {
         s.end = null;
         return;
     };
@@ -536,6 +565,7 @@ test "timeline selection: refuse a copy over the byte cap without a partial writ
     defer ctx.destroy(t.allocator);
     var timeline: model.Timeline = .init(t.allocator);
     defer timeline.deinit();
+    const sources: Sources = .{ .timeline = &timeline, .view = &.{} };
     const head = try t.allocator.alloc(u8, view_file.COPY_BYTES_MAX);
     defer t.allocator.free(head);
     @memset(head, 'a');
@@ -564,12 +594,12 @@ test "timeline selection: refuse a copy over the byte cap without a partial writ
         .anchor = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 0 },
         .end = .{ .row = .of(1), .revision = timeline.row_revision(1), .byte = 1 },
     };
-    try t.expect(!try sel.copy_selected(ctx, &timeline));
+    try t.expect(!try sel.copy_selected(ctx, sources, .plain));
     try t.expectEqual(0, ctx.text.items.len);
     try t.expectEqual(null, ctx.extras.clipboard);
 
     sel.end = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 1 };
-    try t.expect(try sel.copy_selected(ctx, &timeline));
+    try t.expect(try sel.copy_selected(ctx, sources, .plain));
     try t.expectEqualStrings("a", ctx.event_text(ctx.extras.clipboard.?));
 }
 
@@ -582,6 +612,7 @@ test "timeline selection: word_bounds and write_cite_body match reference" {
 
     var timeline: model.Timeline = .init(t.allocator);
     defer timeline.deinit();
+    const sources: Sources = .{ .timeline = &timeline, .view = &.{} };
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const ev =
@@ -598,10 +629,10 @@ test "timeline selection: word_bounds and write_cite_body match reference" {
         .anchor = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 0 },
         .end = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 47 },
     };
-    try t.expect(sel.is_citable(&timeline));
+    try t.expect(sel.is_citable(sources));
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try t.expect(try sel.write_cite_body(&timeline, &w));
+    try t.expect(try sel.write_cite_body(sources, &w));
     try t.expectEqualStrings(
         "> Alpha beta gamma delta.\n>\n> Second paragraph here.\n\n",
         w.buffered(),
@@ -614,6 +645,7 @@ test "timeline selection: a cite of Markdown quotes the drawn text, not its mark
     const t = std.testing;
     var timeline: model.Timeline = .init(t.allocator);
     defer timeline.deinit();
+    const sources: Sources = .{ .timeline = &timeline, .view = &.{} };
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const ev =
@@ -637,7 +669,7 @@ test "timeline selection: a cite of Markdown quotes the drawn text, not its mark
     };
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try t.expect(try sel.write_cite_body(&timeline, &w));
+    try t.expect(try sel.write_cite_body(sources, &w));
     try t.expectEqualStrings(
         "> Plugin openai-codex (CXP) carrega.\n>\n> Provider: dá\n\n",
         w.buffered(),
@@ -653,6 +685,7 @@ test "timeline selection: copy of Markdown copies the drawn text, not its marks"
     defer ctx.destroy(t.allocator);
     var timeline: model.Timeline = .init(t.allocator);
     defer timeline.deinit();
+    const sources: Sources = .{ .timeline = &timeline, .view = &.{} };
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const ev =
@@ -674,7 +707,7 @@ test "timeline selection: copy of Markdown copies the drawn text, not its marks"
             .byte = @intCast(body.len),
         },
     };
-    try t.expect(try sel.copy_selected(ctx, &timeline));
+    try t.expect(try sel.copy_selected(ctx, sources, .plain));
     try t.expectEqualStrings(
         "Some bold text\n\na\n\tb",
         ctx.event_text(ctx.extras.clipboard.?),
@@ -682,6 +715,8 @@ test "timeline selection: copy of Markdown copies the drawn text, not its marks"
 
     sel.anchor.?.byte = 2;
     sel.end.?.byte = 9;
-    try t.expect(try sel.copy_selected(ctx, &timeline));
+    try t.expect(try sel.copy_selected(ctx, sources, .plain));
     try t.expectEqualStrings("me bo", ctx.event_text(ctx.extras.clipboard.?));
+    try t.expect(try sel.copy_selected(ctx, sources, .markdown));
+    try t.expectEqualStrings("me **bo", ctx.event_text(ctx.extras.clipboard.?));
 }

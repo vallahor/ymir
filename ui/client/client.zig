@@ -199,6 +199,9 @@ pub const Client = struct {
     diff_id: ?i64 = null,
     diff_deadline: Io.Timeout = .none,
     diff_line: std.ArrayList(u8) = .empty,
+    catalog_id: ?i64 = null,
+    catalog_deadline: Io.Timeout = .none,
+    catalog_line: std.ArrayList(u8) = .empty,
     provider_usage: usage.Request = .{},
     last_error: RemoteError = .{},
     /// Before the handshake assume legacy support. Experimental methods require opt-in.
@@ -223,6 +226,7 @@ pub const Client = struct {
         client.gpa.free(client.read_buffer);
         client.out.deinit();
         client.diff_line.deinit(client.gpa);
+        client.catalog_line.deinit(client.gpa);
         client.scratch.deinit();
         client.pending_bytes.deinit(client.gpa);
         client.pending_ends.deinit(client.gpa);
@@ -283,6 +287,7 @@ pub const Client = struct {
     /// Ends the link; the subscriptions stay for `reconnect`.
     pub fn close_link(client: *Client) void {
         client.cancel_diff();
+        client.cancel_catalog();
         client.provider_usage = .{};
         if (client.pipe) |pipe| {
             pipe.close(client.io);
@@ -404,6 +409,7 @@ pub const Client = struct {
             if (client.provider_usage.receive(reply_id, client.scratch.allocator(), line)) {
                 continue;
             }
+            if (try client.receive_catalog(reply_id, line)) continue;
             if (try client.receive_diff(reply_id, line)) continue;
             if (reply_id != id) {
                 stale += 1;
@@ -456,9 +462,12 @@ pub const Client = struct {
     /// The message of `line`, or null for a line a reader skips: a reply (no method), or a
     /// durable event at or under its session's delivered seq (sent twice across a reconnect).
     fn take_message(client: *Client, arena: Allocator, line: []const u8) Error!?Message {
-        if (client.provider_usage.id != null or client.diff_id != null) {
+        if (client.provider_usage.id != null or client.diff_id != null or
+            client.catalog_id != null)
+        {
             const head = client.decode_head(line) catch return error.BadMessage;
             if (head.method == null) {
+                if (try client.receive_catalog(integer_id(head), line)) return null;
                 if (try client.receive_diff(integer_id(head), line)) return null;
                 const scratch = client.scratch.allocator();
                 if (client.provider_usage.receive(integer_id(head), scratch, line)) return null;
@@ -516,6 +525,39 @@ pub const Client = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => error.BadMessage,
         };
+    }
+
+    /// Start the model connection without making the frame thread wait for it.
+    pub fn begin_catalog(client: *Client, session: []const u8) Error!void {
+        client.cancel_catalog();
+        client.catalog_id = try client.start_request(.@"model/list", .{ .session = session });
+        client.catalog_deadline = client.deadline_from_now();
+    }
+
+    pub fn cancel_catalog(client: *Client) void {
+        client.catalog_id = null;
+        client.catalog_line.clearRetainingCapacity();
+    }
+
+    fn receive_catalog(client: *Client, id: ?i64, line: []const u8) Error!bool {
+        if (id == null or id != client.catalog_id) return false;
+        if (client.catalog_line.items.len == 0)
+            try client.catalog_line.appendSlice(client.gpa, line);
+        return true;
+    }
+
+    pub fn catalog_wait_ms(client: *const Client) ?u32 {
+        if (client.catalog_id == null) return null;
+        if (client.catalog_line.items.len != 0) return 0;
+        const left = client.catalog_deadline.toDurationFromNow(client.io) orelse return null;
+        return std.math.lossyCast(u32, left.raw.toMilliseconds());
+    }
+
+    pub fn take_catalog(client: *Client, arena: Allocator) Error!wire.ModelListResult {
+        assert(client.catalog_wait_ms() == 0);
+        defer client.cancel_catalog();
+        if (client.catalog_line.items.len == 0) return error.Timeout;
+        return client.decode_reply(arena, .@"model/list", client.catalog_line.items);
     }
 
     pub fn begin_diff(client: *Client, params: wire.Params(.@"vcs/diff")) Error!i64 {

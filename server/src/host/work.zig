@@ -192,12 +192,26 @@ pub fn snapshot_cancel(h: *Host, ref: Ref, session: ?[]const u8, reply: bool) vo
 /// The session's runner changed (started, ended, closed): its fences go, and its reads in
 /// flight fail: with `failure` as internal, else overloaded (subscribe again).
 pub fn snapshot_invalidate(h: *Host, session: []const u8, failure: ?[]const u8) void {
+    change_runner(h, session, failure, null);
+}
+
+pub fn snapshot_started(h: *Host, slot: u32) void {
+    change_runner(h, h.runners[slot].session, null, runners.runner_ref(h, slot));
+}
+
+fn change_runner(h: *Host, session: []const u8, failure: ?[]const u8, started: ?Ref) void {
     for (h.clients, 0..) |*entry, slot| {
         if (!entry.live) continue;
         if (host.find_sub(h, @intCast(slot), session)) |sub| sub.fence = null;
     }
     for (&h.jobs) |*job| {
         if (!job.pending or !std.mem.eql(u8, job.session, session)) continue;
+        // The new runner has not delivered a single line yet. Keep the DB cutoff and
+        // bridge its first events, including when launch finished during the pool read.
+        if (started) |ref| if (job.full and job.runner == null) {
+            job.runner = ref;
+            continue;
+        };
         if (h.client(job.client) != null) {
             if (failure) |text| {
                 host.reply_error(h, job.client, job.id, .internal, text);
@@ -300,7 +314,7 @@ pub fn subscribe(
         job.runner = runners.runner_ref(h, slot);
         job.ready = runner.ready;
         job.observed = runner.observed;
-        if (!runner.ready) {
+        if (!runner.ready and (!job.full or runner.creates_db)) {
             job.state = .waiting_ready;
             return;
         }
@@ -439,7 +453,7 @@ fn snapshot_done(h: *Host, job: *SnapshotJob) void {
         const runner = job.runner orelse break :blk false;
         const ref = runners.runner_ref(h, slot);
         break :blk runner.slot == ref.slot and runner.gen == ref.gen and
-            h.runners[slot].ready == job.ready;
+            (job.full or h.runners[slot].ready == job.ready);
     } else job.runner == null;
     if (!identity or (!job.result.more and !bridge_valid(job))) {
         overloaded(h, job.client, job.id, "snapshot changed; subscribe again");
@@ -1743,6 +1757,49 @@ test "host work: a fork that the stop interrupted mid-statement leaves no sessio
     fork_done(&t.h, 0);
     try testing.expectEqual(State.free, job.state);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "f1", .{}));
+}
+
+test "host work: full subscribe publishes before runner ready and keeps the snapshot cursor" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = try TestHost.create();
+    defer t.destroy();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    try t.h.projects.append(gpa, .{ .id = try gpa.dupe(u8, "p"), .root = try gpa.dupe(u8, root) });
+    const path = try session_module.db_path(gpa, root, "s1");
+    defer gpa.free(path);
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+    var refusal: store.Refusal = .{};
+    {
+        var db = try store.open(.session, path, .read_write, &refusal);
+        defer db.close();
+        try db.exec("INSERT INTO meta (k,id,created,title) VALUES (0,'s1',1,'cold session');" ++
+            "INSERT INTO event (type,at,data) VALUES ('turn.completed',1,'{}');");
+    }
+    const ref = try t.open_client(0);
+    try t.open_runner(0, false);
+    host.handle(&t.h, ref,
+        \\{"id":7,"method":"session/subscribe","params":{"session":"s1","snapshot":"full"}}
+    );
+    try testing.expectEqual(State.running, t.h.jobs[0].state);
+    const timeout_ms = 2000;
+    for (0..timeout_ms) |_| {
+        on_pool(&t.h);
+        if (!t.h.jobs[0].pending) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.SnapshotTimeout;
+    const out = try t.wire(0);
+    try testing.expect(has(out, "\"id\":7,\"result\":{\"last_seq\":1,\"snapshot\":"));
+    try testing.expect(has(out, "cold session"));
+    try t.runner_says(0, "{\"method\":\"runner/ready\"}\n");
+    try t.clear(0);
+    host.fan_out(&t.h, "s1", "duplicate", 1);
+    host.fan_out(&t.h, "s1", "second", 2);
+    host.fan_out(&t.h, "s1", "third", 3);
+    try testing.expectEqualStrings("second\nthird\n", try t.wire(0));
 }
 
 test "host work: a new subscribe replaces the pending one; it waits for runner/ready and takes the runner's cursor; the runner's end fails it" {

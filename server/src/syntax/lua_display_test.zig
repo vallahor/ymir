@@ -118,31 +118,46 @@ test "lua display: node layout of the real Lua grammar" {
     const pairs = [_][2][]const u8{
         .{
             "local states, tracking, attempts = {}, {}, {};gate{};text(r);",
-            "local states, tracking, attempts = {}, {}, {}\ngate {}\ntext(r)",
+            "local states, tracking, attempts = {}, {}, {}\ngate{}\ntext(r)",
         },
         .{
             "f({}, {}, {});local ok=a or(r.exit==0) and(not(r.failed));text(ok)",
-            "f({}, {}, {})\nlocal ok = a or (r.exit == 0) and (not (r.failed))\ntext(ok)",
+            "f({}, {}, {})\nlocal ok=a or(r.exit==0) and(not(r.failed))\ntext(ok)",
         },
         .{ "do text(r); end;", "do\n  text(r)\nend" },
         .{ "return {};", "return {}" },
         .{ "local function f() return 1; end", "local function f()\n  return 1\nend" },
         .{ "local function f() return; end", "local function f()\n  return\nend" },
-        .{ "local x=f;(g)()", "local x = f;\n(g)()" },
-        .{ "f();-- boundary\n(g)()", "f();\n-- boundary\n(g)()" },
+        .{ "local x=f;(g)()", "local x=f;\n(g)()" },
+        .{ "f();-- boundary\n(g)()", "f();-- boundary\n(g)()" },
         .{ "f();;(g)()", "f()\n;\n(g)()" },
         .{
             "local s=\"end; or(x) {}\";-- keep ;\ntext(s);",
-            "local s = \"end; or(x) {}\"\n-- keep ;\ntext(s)",
+            "local s=\"end; or(x) {}\";-- keep ;\ntext(s);",
         },
         // A unary operator holds its operand; - - stays apart (-- opens a comment); not is a
         // word.
         .{
             "for i=math.max(1,#rows-7),#rows do local r=rows[#rows]; f(-x,- -y,~m,not ok) end",
-            "for i = math.max(1, #rows - 7), #rows do\n  local r = rows[#rows]\n" ++
-                "  f(-x, - -y, ~m, not ok)\nend",
+            "for i=math.max(1,#rows-7),#rows do\n  local r=rows[#rows]\n" ++
+                "  f(-x,- -y,~m,not ok)\nend",
         },
     };
+    const lines = [_][]const u8{
+        "text(tools.read{path='a;b'})",
+        "text(tools.read{path=[=[x;y]=]})",
+        "text(tools.bash{command='rg -n \"a|b\" ui/app/{X,Y}.zig | head -50'})",
+        "local function f()",
+        "  text('nested')",
+        "end",
+    };
+    const sample = lines[0] ++ ";" ++ lines[1] ++ ";" ++ lines[2] ++ " " ++
+        lines[3] ++ " text('nested') end";
+    const tree_sample = lua_display.parse(parser, sample) orelse return error.NoTree;
+    defer ts.ts_tree_delete(tree_sample);
+    var shown = (try format_tree(gpa, tree_sample, sample, &.{})) orelse return error.NoDisplay;
+    defer shown.deinit(gpa);
+    try testing.expectEqualStrings(try std.mem.join(arena, "\n", &lines), shown.text);
     for (pairs) |pair| {
         const tree = lua_display.parse(parser, pair[0]) orelse return error.NoTree;
         defer ts.ts_tree_delete(tree);

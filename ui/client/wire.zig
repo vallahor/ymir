@@ -1119,6 +1119,8 @@ pub const LineRange = struct {
 
 pub const FsReadParams = struct {
     session: []const u8,
+    /// Optional worker run id: read relative to that worker's worktree.
+    worker: ?[]const u8 = null,
     path: []const u8,
     range: ?struct { offset: i64, length: i64 } = null,
     line_range: ?LineRange = null,

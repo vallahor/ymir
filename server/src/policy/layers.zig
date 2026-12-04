@@ -141,7 +141,6 @@ pub const Policy = struct {
     roots: Roots,
     /// `@workspace/**`, for the ask mode's free reads; empty without a workspace.
     workspace_glob: []const u8,
-    tmp_glob: []const u8,
     mode: Mode = .auto,
     role: Role = .main,
     /// The most local `ask_timeout_s`, in ms.
@@ -184,7 +183,6 @@ pub const Policy = struct {
         }
         // Allocate before the arena state is copied out: a later node would be lost.
         const workspace_glob = try set_glob(arena, roots.workspace);
-        const tmp_glob = try set_glob(arena, roots.tmp);
         return .{
             .arena_state = arena_state,
             .rules = builder.rules.items,
@@ -196,7 +194,6 @@ pub const Policy = struct {
             .errors = builder.errors.items,
             .roots = roots,
             .workspace_glob = workspace_glob,
-            .tmp_glob = tmp_glob,
             .ask_timeout_ms = builder.ask_timeout_ms,
             .unattended = builder.unattended,
             .escalations = builder.escalations.items,
@@ -378,8 +375,11 @@ pub const Policy = struct {
                 if (subject.kind == .file_write) {
                     const inside_workspace = policy.workspace_glob.len > 0 and
                         rules.glob_match(policy.workspace_glob, subject.target);
-                    const inside_tmp = policy.tmp_glob.len > 0 and
-                        rules.glob_match(policy.tmp_glob, subject.target);
+                    // A directory name is literal, even if the project path contains `*`.
+                    const scratch = policy.roots.scratch;
+                    const inside_tmp = scratch.len > 0 and subject.target.len > scratch.len and
+                        std.mem.startsWith(u8, subject.target, scratch) and
+                        std.fs.path.isSep(subject.target[scratch.len]);
                     if (!inside_workspace and !inside_tmp) return .{
                         .decision = .deny,
                         .layer = .role,

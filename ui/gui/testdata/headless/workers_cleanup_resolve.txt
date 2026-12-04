@@ -2,6 +2,8 @@
 # the hover card fits one physical cleanup line; the cleanup panel retains the full multiline reason;
 # Keep files ends it (the row goes) and leaves every file. The project header's menu cleans up the rest. Fixture
 # workers_cleanup_resolve.sh.
+# These interaction checks use logical coordinates and do not inspect Retina pixels.
+density 1
 size 1400 900
 wait "split the cleanup"
 click "split the cleanup"

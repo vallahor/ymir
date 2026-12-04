@@ -1,16 +1,16 @@
 # Settings → Chat → Reverse tab scrolling: the wheel over an overflowing tab strip moves its tabs the other way
 # (tabs_scroll.txt has the default).
-size 1000 900
+size 1400 900
 wait "Compare role icons"
 click "<Oct_Gear>"
-# the Chat page (the narrow window shows the pages as icons)
-click 286 194
+click "=Chat"
 wait "Reverse tab scrolling"
-# its toggle, under the note (the narrow page stacks it)
-click 350 570
+# The switch is at the right end of the row (x=1096..1132).
+click "=Reverse tab scrolling" x=1114
 wait 200
-shot build/headless-shots/tabs_scroll_reverse-tabs_rev_set.png 260 450 300 150 1
-click "=Close"
+shot build/headless-shots/tabs_scroll_reverse-tabs_rev_set.png 448 260 704 76 1
+click "=Close (Esc)"
+size 1000 900
 wait "Compare role icons"
 wait "Task number 1 for the strip" 8000
 expect-not "PRIVATE SCROLL INSTRUCTIONS"

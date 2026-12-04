@@ -5681,7 +5681,7 @@ fn export_file(
 const FsReadError = codec.EncodeError || std.mem.Allocator.Error || std.Io.Cancelable;
 
 /// `fs/read`: bounded data or a line excerpt from a regular file allowed by the read policy.
-fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) FsReadError!void {
+fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.FsReadParams, arena, message) orelse return;
     const id = message.id;
     const range = params.range;
@@ -5716,20 +5716,24 @@ fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
             return runner.reply_path(id, "path", "expected a relative path inside the project");
         },
     };
-    const abs = try std.fs.path.resolveAlloc(arena, &.{ runner.root, params.path });
+    const folder = if (params.worker) |worker| blk: {
+        const tree = try runner.worker_worktree(arena, id, worker) orelse return;
+        break :blk tree.folder;
+    } else runner.root;
+    const abs = try std.fs.path.resolveAlloc(arena, &.{ folder, params.path });
     if (!try runner.policy.allows_read(arena, abs)) {
         return runner.reply_kind(id, .forbidden, "Cannot read this file");
     }
-    const file = confine.open_file(io, root, params.path) catch |err| switch (err) {
-        error.TooLong, error.Absolute, error.Drive, error.Parent, error.NulByte, error.TooDeep => {
-            return runner.reply_path(id, "path", "expected a relative path inside the project");
-        },
-        error.Missing => return runner.reply_kind(id, .not_found, "File not found"),
-        error.Skipped, error.Refused => {
-            return runner.reply_kind(id, .forbidden, "Cannot read this file");
-        },
-        error.Canceled => return error.Canceled,
-    };
+    // Start at the pinned project handle even for a worker. No component of the recorded
+    // worktree or the requested path can redirect the open through a symlink.
+    const worker_dir = if (params.worker != null) blk: {
+        const relative = try std.fs.path.relativeAlloc(arena, ".", null, runner.root, folder);
+        break :blk confine.open_dir(io, root, relative) catch |err|
+            return runner.fs_read_refused(id, err);
+    } else null;
+    defer if (worker_dir) |dir| dir.close(io);
+    const file = confine.open_file(io, worker_dir orelse root, params.path) catch |err|
+        return runner.fs_read_refused(id, err);
     defer file.close(io);
     const size = file.length(io) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -5767,6 +5771,19 @@ fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
         result.base64 = encoder.encode(try arena.alloc(u8, encoder.calcSize(bytes.len)), bytes);
     }
     try runner.reply(id, result);
+}
+
+fn fs_read_refused(runner: *Runner, id: codec.Raw, err: confine.OpenError) FsReadError!void {
+    switch (err) {
+        error.TooLong, error.Absolute, error.Drive, error.Parent, error.NulByte, error.TooDeep => {
+            return runner.reply_path(id, "path", "expected a relative path inside the project");
+        },
+        error.Missing => return runner.reply_kind(id, .not_found, "File not found"),
+        error.Skipped, error.Refused => {
+            return runner.reply_kind(id, .forbidden, "Cannot read this file");
+        },
+        error.Canceled => return error.Canceled,
+    }
 }
 
 fn utf8_prefix_cap(bytes: []const u8, cap: usize) []const u8 {
@@ -6278,41 +6295,23 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     var shared = false;
 
     if (params.worker) |worker_id| {
-        if (worker_id.len == 0) {
-            return runner.reply_path(message.id, "worker", "expected a worker run id");
-        }
-        const worker_run = (try lookup_worker_run(runner.project_db, arena, worker_id)) orelse {
-            return runner.reply_kind(message.id, .not_found, "no such worker");
-        };
-        if (worker_run.wt_base.len > 0) base_out = worker_run.wt_base;
-        if (against == null and worker_run.wt_base.len > 0) against = worker_run.wt_base;
-        if (worker_run.wt_path.len == 0 or std.mem.eql(u8, worker_run.wt_path, runner.root)) {
-            shared = true;
-            worktree_out = if (worker_run.wt_path.len > 0) worker_run.wt_path else runner.root;
-            target_dir = runner.work;
-        } else {
-            const local_dir = try paths.project_file(arena, .native, runner.root, .state);
-            const wt_root = try paths.join(arena, .native, &.{ local_dir, "worktrees" });
-            const wt_resolved = try std.fs.path.resolveAlloc(arena, &.{worker_run.wt_path});
-            if (!path_within(wt_resolved, wt_root)) {
-                return runner.reply_kind(
-                    message.id,
-                    .forbidden,
-                    "Worker worktree is outside the project worktree folder.",
-                );
-            }
-            worktree_out = wt_resolved;
-            std.Io.Dir.cwd().access(runner.io, wt_resolved, .{}) catch |err| switch (err) {
+        const tree = try runner.worker_worktree(arena, message.id, worker_id) orelse return;
+        target_dir = tree.folder;
+        worktree_out = tree.worktree orelse runner.root;
+        base_out = tree.base;
+        if (against == null) against = tree.base;
+        shared = tree.worktree == null;
+        if (tree.worktree) |folder| {
+            std.Io.Dir.cwd().access(runner.io, folder, .{}) catch |err| switch (err) {
                 error.FileNotFound => return runner.reply(message.id, protocol.VcsDiffResult{
                     .diff = "",
-                    .worktree = worktree_out,
+                    .worktree = folder,
                     .base = base_out,
                     .shared = false,
                     .removed = true,
                 }),
                 else => {},
             };
-            target_dir = wt_resolved;
         }
     }
 
@@ -6421,13 +6420,9 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         &text,
         512 * 1024,
     );
-    const diff_text = text.items;
-    if (!std.unicode.utf8ValidateSlice(diff_text)) return runner.reply_unsupported(
-        message.id,
-        message.method,
-        "diff is not UTF-8",
-    );
-    const parsed_files = try diff_meta.parse_diff_files(arena, diff_text);
+    const diff_text = try display_patch(arena, text.items);
+    // Count the original hunks, even for files whose content cannot go on the wire.
+    const parsed_files = try diff_meta.parse_diff_files(arena, text.items);
     const diff_files = if (runner.highlighter) |highlighter|
         try highlight.attach_diff_highlights(highlighter, arena, diff_text, parsed_files)
     else
@@ -6446,6 +6441,44 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
         .elapsed_ns = runner.clock.monotonic_ns() - start,
         .id = trace.request,
     });
+}
+
+/// Keep valid sections byte-for-byte. For an unreadable section send its headers and
+/// a binary marker. Metadata still borrows the paths from the original (bounded) patch.
+fn display_patch(arena: std.mem.Allocator, patch: []u8) std.mem.Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(patch)) return patch;
+    var display: std.ArrayList(u8) = .empty;
+    var offset: usize = 0;
+    while (offset < patch.len) {
+        const end = if (std.mem.findPos(u8, patch, offset, "\ndiff --git ")) |next|
+            next + 1
+        else
+            patch.len;
+        const section = patch[offset..end];
+        offset = end;
+        if (std.unicode.utf8ValidateSlice(section)) {
+            try display.appendSlice(arena, section);
+            continue;
+        }
+        const headers = if (std.mem.find(u8, section, "\n@@ ")) |hunk|
+            section[0 .. hunk + 1]
+        else
+            section;
+        // Paths too must be valid JSON strings. Preserve valid non-ASCII paths.
+        if (!std.unicode.utf8ValidateSlice(headers)) {
+            var lines = std.mem.splitScalar(u8, headers, '\n');
+            while (lines.next()) |line| {
+                if (!std.unicode.utf8ValidateSlice(line)) {
+                    for (@constCast(line)) |*byte| {
+                        if (byte.* >= 0x80) byte.* = '?';
+                    }
+                }
+            }
+        }
+        try display.appendSlice(arena, headers);
+        try display.appendSlice(arena, "Binary files differ\n");
+    }
+    return display.items;
 }
 
 fn run_diff_git(
@@ -6543,6 +6576,45 @@ test "runner: vcs/diff overlaps Git reads and preserves patch and spans" {
     ++
         \\"spans":[[89,5,1],[97,1,18],[99,1,10]]}]}}
     ++ "\n", out.written());
+}
+
+const WorkerWorktree = struct {
+    folder: []const u8,
+    worktree: ?[]const u8, // Null for a worker that shares the session's working folder.
+    base: ?[]const u8,
+};
+
+/// Resolve only a run recorded in this runner's project. Null means we sent the refusal.
+fn worker_worktree(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    worker: []const u8,
+) !?WorkerWorktree {
+    if (worker.len == 0) {
+        try runner.reply_path(id, "worker", "expected a worker run id");
+        return null;
+    }
+    const run = try lookup_worker_run(runner.project_db, arena, worker) orelse {
+        try runner.reply_kind(id, .not_found, "no such worker");
+        return null;
+    };
+    const base = if (run.wt_base.len > 0) run.wt_base else null;
+    if (run.wt_path.len == 0 or std.mem.eql(u8, run.wt_path, runner.root)) {
+        return .{ .folder = runner.work, .worktree = null, .base = base };
+    }
+    const local = try paths.project_file(arena, .native, runner.root, .state);
+    const parent = try paths.join(arena, .native, &.{ local, "worktrees" });
+    const folder = try std.fs.path.resolveAlloc(arena, &.{run.wt_path});
+    if (!path_within(folder, parent)) {
+        try runner.reply_kind(
+            id,
+            .forbidden,
+            "Worker worktree is outside the project worktree folder.",
+        );
+        return null;
+    }
+    return .{ .folder = folder, .worktree = folder, .base = base };
 }
 
 fn path_within(candidate: []const u8, folder: []const u8) bool {

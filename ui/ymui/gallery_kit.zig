@@ -1122,7 +1122,7 @@ fn theme_card(kit: *GalleryKit, ctx: *Context, id: theme_presets.ThemeId) Error!
     }
 }
 fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
-    const dialog = @import("dialog.zig");
+    const dialog = @import("kit/dialog.zig");
     const toast = @import("toast_host.zig");
     _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
     {
