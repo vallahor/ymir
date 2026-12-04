@@ -225,6 +225,9 @@ pub const StageAction = union(enum) {
 /// Per-session preserved state for the Changes/Diff panel (`src/gui/app_panel_keep.odin:19-29`).
 pub const PanelKeep = struct {
     seen: bool = false,
+    query: [DiffFind.QUERY_BYTES_MAX]u8 = undefined,
+    query_len: u32 = 0,
+    finding: bool = false,
     pick: Pick = .changes,
     turn: u32 = 0,
     picked_file: ?u32 = null,

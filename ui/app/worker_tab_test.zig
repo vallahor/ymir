@@ -187,6 +187,138 @@ fn has(icons: []const Icon, icon: Icon) bool {
 
 // no reference test: the user asked on 2026-12-02 that a worker tab opens only on selection;
 // the reference opens running workers by themselves (src/gui/app_workers.odin, wtab_adopt).
+test "view keep: a pending diff stays with its worker" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.diff.pick = .changes;
+    try app.diff.load(&.{.{ .path = "file" }}, "", "");
+    app.diff.files[0].open = false;
+    app.diff.body.first = 3;
+    app.open_worker(1);
+    try app.diff.load(&.{.{ .path = "other" }}, "", "");
+    app.diff.files[0].open = true;
+    app.open_worker(0);
+    // Leave before A's asynchronous diff arrives. B's files still occupy the renderer.
+    app.open_worker(1);
+    app.open_worker(0);
+    try app.diff.load(&.{.{ .path = "file" }}, "", "");
+    app.put_diff_keep();
+    try T.expect(!app.diff.files[0].open);
+    try T.expectEqual(3, app.diff.body.first);
+}
+
+test "view keep: worker scroll" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.worker_view.last_first = 33;
+    app.worker_view.away = true;
+    app.open_worker(1);
+    app.worker_view.last_first = 5;
+    app.open_worker(0);
+    try T.expectEqual(33, app.worker_view.last_first);
+}
+
+test "view keep: worker find" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.worker_view.find.len = 1;
+    app.worker_view.find.query[0] = 'a';
+    app.open_worker(1);
+    app.worker_view.find.query[0] = 'b';
+    app.open_worker(0);
+    try T.expectEqualStrings("a", app.worker_view.find.query[0..app.worker_view.find.len]);
+}
+
+test "view keep: worker diff query" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.diff.find.query[0] = 'a';
+    app.diff.find.len = 1;
+    app.open_worker(1);
+    app.diff.find.query[0] = 'b';
+    app.diff.find.len = 1;
+    app.open_worker(0);
+    try T.expectEqualStrings("a", app.diff.find.query[0..app.diff.find.len]);
+}
+
+test "view keep: restore the right dock stack by panel identity" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    const right = app.dock.find(.views).leaf;
+    app.open_worker(0);
+    app.dock_open(.files, right);
+    app.open_worker(1);
+    app.dock_open(.plan, right);
+    app.open_worker(0);
+    const leaf = app.dock.leaf(right) orelse return error.NoRightLeaf;
+    try T.expectEqual(.files, leaf.shown());
+}
+
+test "view keep: worker folds" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.worker_view.set_open(3, true);
+    app.open_worker(1);
+    app.worker_view.set_open(3, false);
+    app.open_worker(0);
+    try T.expect(app.worker_view.open.isSet(3));
+}
+
+test "view keep: worker terminal" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    try app.terminals.open();
+    const first = app.terminals.selected;
+    app.open_worker(1);
+    try app.terminals.open();
+    app.open_worker(0);
+    try T.expectEqual(first, app.terminals.selected);
+}
+
+test "view keep: worker right surface" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.diff.surface = .files;
+    app.open_worker(1);
+    app.diff.surface = .plan;
+    app.open_worker(0);
+    try T.expectEqual(.files, app.diff.surface);
+    try app.set_current("other");
+    try app.set_current("root");
+    try T.expectEqual(.diff, app.diff.surface);
+}
+
 test "worker tab rules: a running worker opens no tab until the user selects it" {
     var app: App = .init(gpa);
     defer app.deinit();

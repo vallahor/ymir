@@ -24,6 +24,69 @@ pub fn restore_with_images(
     db: ?Db,
 ) Allocator.Error!void {
     std.debug.assert(app.current() == null and app.views.items.len == 0);
+    const entries = state.view_states;
+    for (entries[entries.len -| App.SESSION_PANEL_KEEPS_MAX..]) |entry| {
+        if (!valid_id(entry.id.bytes)) continue;
+        const keep = app.panel_keep_entry(entry.id.bytes) orelse return error.OutOfMemory;
+        if (entry.terminal) |id| keep.terminal = app.terminals.restore_tab(id);
+        keep.right_item = entry.right_item;
+        keep.surface = entry.surface;
+        if (entry.file.len <= keep.file.bytes.len) {
+            @memcpy(keep.file.bytes[0..entry.file.len], entry.file);
+            keep.file.len = @intCast(entry.file.len);
+            keep.file.shown = entry.file_shown;
+        }
+        if (entry.open_files.len <= keep.diff.open_mask.len) {
+            keep.diff.seen = true;
+            keep.diff.pick = entry.pick;
+            keep.diff.turn = entry.turn;
+            keep.diff.first = entry.first;
+            keep.diff.picked_file = entry.picked;
+            keep.diff.open_count = @intCast(entry.open_files.len);
+            @memcpy(keep.diff.open_mask[0..entry.open_files.len], entry.open_files);
+        }
+        if (entry.diff_query.len <= keep.diff.query.len) {
+            keep.diff.query_len = @intCast(entry.diff_query.len);
+            keep.diff.finding = entry.diff_finding;
+            @memcpy(keep.diff.query[0..entry.diff_query.len], entry.diff_query);
+        }
+        keep.choices.last_first = entry.top;
+        keep.choices.away = entry.away;
+        keep.choices.rows_seen = entry.rows_seen;
+        keep.choices.cursor = if (entry.cursor) |row|
+            if (row < @TypeOf(keep.choices.open).bit_length) row else null
+        else
+            null;
+        keep.choices.cursor_pointed = entry.pointed;
+        keep.choices.shift = @min(entry.shift, screens.timeline_view.LINE_BYTES_MAX);
+        const c = &keep.choices;
+        for (entry.cards) |card| try c.card_folds.put(app.gpa, @bitCast(card.key), card.opened);
+        for (entry.notices) |notice| try c.notice_open.put(app.gpa, notice.row, notice.parts);
+        for (entry.users_open) |row| try c.user_folds.set_open(app.gpa, row, true);
+        for (entry.user_steps) |row| try c.user_folds.user_more_set(app.gpa, row.row, row.steps);
+        for (entry.blocks_wrap) |block| try c.fence_wrap.put(app.gpa, .{
+            .row = block.row,
+            .start = block.start,
+        }, block.wrap);
+        for (entry.blocks_x) |block| try c.code_scrolls.put(app.gpa, .{
+            .row = block.row,
+            .start = block.start,
+        }, .{ .offset = @max(0, block.offset) });
+        for (entry.outputs_back) |row| try c.output_scrolls.put(app.gpa, row.row, .{
+            .back = row.back,
+        });
+        if (entry.query.len <= keep.choices.query.len) {
+            keep.choices.len = @intCast(entry.query.len);
+            keep.choices.shown = entry.finding;
+            @memcpy(keep.choices.query[0..entry.query.len], entry.query);
+        }
+        inline for (@typeInfo(saved.Folds).@"struct".field_names) |field| {
+            const bits = &@field(keep.choices, field);
+            for (@field(entry.folds, field)) |index| {
+                if (index < @TypeOf(bits.*).bit_length) bits.set(index);
+            }
+        }
+    }
     app.contrast = state.settings.contrast;
     app.shadows = state.settings.shadows;
     app.reduce_motion = state.settings.reduce_motion;
@@ -240,6 +303,7 @@ pub fn capture(
     now_ms: i64,
 ) Allocator.Error!void {
     var next = state.*;
+    next.view_states = try capture_views(arena, app);
     if (app.chat_rich_blocks_changed) next.settings.chat_rich_blocks = app.view.chat_rich_blocks;
     next.settings.shadows = app.shadows;
     next.settings.contrast = app.contrast;
@@ -453,6 +517,156 @@ pub fn capture(
     else
         null;
     state.* = next;
+}
+
+/// Store only user choices. The active tab has not gone through the leave callback yet.
+fn capture_views(arena: Allocator, app: *const App) Allocator.Error![]const saved.ViewState {
+    const active = app.diff_view_id();
+    const parked = app.session_panel_keeps.items;
+    const out = try arena.alloc(saved.ViewState, App.SESSION_PANEL_KEEPS_MAX);
+    var count: usize = 0;
+    for (0..parked.len + @intFromBool(active != null)) |i| {
+        const live = i == parked.len;
+        const id = if (live) active.?.text() else parked[i].session.text();
+        if (!live) {
+            if (active) |shown| if (std.mem.eql(u8, shown.text(), id)) continue;
+        }
+        if (count == out.len) {
+            @memmove(out[0 .. count - 1], out[1..count]);
+            count -= 1;
+        }
+        var diff: screens.diff_view.PanelKeep = .{};
+        if (live) {
+            if (app.diff_put) |pending| diff = pending.keep else app.diff.save_keep(&diff, 0, 0);
+        } else diff = parked[i].diff;
+        const path = if (live)
+            app.files.open_path() orelse ""
+        else
+            parked[i].file.bytes[0..parked[i].file.len];
+        var entry: saved.ViewState = .{
+            .id = .{ .bytes = try arena.dupe(u8, id) },
+            .file = try arena.dupe(u8, path),
+            .file_shown = if (live) app.diff.file_shown else parked[i].file.shown,
+            .right_item = if (live) app.right_item() else parked[i].right_item,
+            .surface = if (live) app.diff.surface else parked[i].surface,
+            .diff_query = try arena.dupe(u8, if (live)
+                app.diff.find.query[0..app.diff.find.len]
+            else
+                diff.query[0..diff.query_len]),
+            .diff_finding = if (live) app.diff.find.shown else diff.finding,
+            .pick = diff.pick,
+            .turn = diff.turn,
+            .first = diff.first,
+            .picked = diff.picked_file,
+            .open_files = try arena.dupe(bool, diff.open_mask[0..diff.open_count]),
+        };
+        const terminal = if (live) app.terminals.selected else parked[i].terminal;
+        if (terminal) |selected| {
+            for (app.terminals.slots) |slot| if (slot) |tab| {
+                if (tab.id == selected) entry.terminal = @backingInt(selected);
+            };
+        }
+        const view = if (app.active_worker_tab() == null) &app.view else &app.worker_view;
+        entry.away = if (live) view.away else parked[i].choices.away;
+        entry.top = if (live) view.last_first else parked[i].choices.last_first;
+        entry.rows_seen = if (live) view.rows_seen else parked[i].choices.rows_seen;
+        entry.finding = if (live) view.find.shown else parked[i].choices.shown;
+        entry.query = try arena.dupe(u8, if (live)
+            view.find.query[0..view.find.len]
+        else
+            parked[i].choices.query[0..parked[i].choices.len]);
+        inline for (@typeInfo(saved.Folds).@"struct".field_names) |field| {
+            const bits = if (live) &@field(view, field) else &@field(parked[i].choices, field);
+            const rows = try arena.alloc(u16, bits.count());
+            var iter = bits.iterator(.{});
+            for (rows) |*row| row.* = @intCast(iter.next().?);
+            @field(entry.folds, field) = rows;
+        }
+        entry.cursor = if (live) view.cursor else parked[i].choices.cursor;
+        entry.pointed = if (live) view.cursor_pointed else parked[i].choices.cursor_pointed;
+        entry.shift = if (live) view.shift else parked[i].choices.shift;
+        {
+            const map = if (live) &view.card_folds else &parked[i].choices.card_folds;
+            const rows = try arena.alloc(@TypeOf(entry.cards[0]), map.count());
+            var it = map.iterator();
+            for (rows) |*row| {
+                const pair = it.next().?;
+                row.* = .{ .key = @bitCast(pair.key_ptr.*), .opened = pair.value_ptr.* };
+            }
+            entry.cards = rows;
+        }
+        {
+            const map = if (live) &view.notice_open else &parked[i].choices.notice_open;
+            const rows = try arena.alloc(@TypeOf(entry.notices[0]), map.count());
+            var it = map.iterator();
+            for (rows) |*row| {
+                const pair = it.next().?;
+                row.* = .{ .row = pair.key_ptr.*, .parts = pair.value_ptr.* };
+            }
+            entry.notices = rows;
+        }
+        {
+            const map = if (live) &view.user_folds.steps else &parked[i].choices.user_folds.steps;
+            const rows = try arena.alloc(@TypeOf(entry.user_steps[0]), map.count());
+            var it = map.iterator();
+            for (rows) |*row| {
+                const pair = it.next().?;
+                row.* = .{ .row = @intCast(pair.key_ptr.*), .steps = pair.value_ptr.* };
+            }
+            entry.user_steps = rows;
+        }
+        {
+            const map = if (live) &view.user_folds.opened else &parked[i].choices.user_folds.opened;
+            const rows = try arena.alloc(@TypeOf(entry.users_open[0]), map.count());
+            var it = map.iterator();
+            for (rows) |*row| {
+                const pair = it.next().?;
+                row.* = @intCast(pair.key_ptr.*);
+            }
+            entry.users_open = rows;
+        }
+        {
+            const map = if (live) &view.fence_wrap else &parked[i].choices.fence_wrap;
+            const rows = try arena.alloc(@TypeOf(entry.blocks_wrap[0]), map.count());
+            var it = map.iterator();
+            for (rows) |*row| {
+                const pair = it.next().?;
+                row.* = .{
+                    .row = pair.key_ptr.row,
+                    .start = pair.key_ptr.start,
+                    .wrap = pair.value_ptr.*,
+                };
+            }
+            entry.blocks_wrap = rows;
+        }
+        {
+            const map = if (live) &view.code_scrolls else &parked[i].choices.code_scrolls;
+            const rows = try arena.alloc(@TypeOf(entry.blocks_x[0]), map.count());
+            var it = map.iterator();
+            for (rows) |*row| {
+                const pair = it.next().?;
+                row.* = .{
+                    .row = pair.key_ptr.row,
+                    .start = pair.key_ptr.start,
+                    .offset = pair.value_ptr.offset,
+                };
+            }
+            entry.blocks_x = rows;
+        }
+        {
+            const map = if (live) &view.output_scrolls else &parked[i].choices.output_scrolls;
+            const rows = try arena.alloc(@TypeOf(entry.outputs_back[0]), map.count());
+            var it = map.iterator();
+            for (rows) |*row| {
+                const pair = it.next().?;
+                row.* = .{ .row = pair.key_ptr.*, .back = pair.value_ptr.back };
+            }
+            entry.outputs_back = rows;
+        }
+        out[count] = entry;
+        count += 1;
+    }
+    return out[0..count];
 }
 
 fn capture_draft(

@@ -380,6 +380,54 @@ pub const FrameStats = struct {
 /// No row checks its cache in the next frame.
 const CHECK_NONE: u32 = std.math.maxInt(u32);
 
+/// User choices only. Never retain a transcript or a layout cache with a closed tab.
+pub const Choices = struct {
+    query: @FieldType(Find, "query") = undefined,
+    len: u32 = 0,
+    shown: bool = false,
+    away: bool = false,
+    last_first: u32 = 0,
+    cursor: ?u32 = null,
+    cursor_pointed: bool = false,
+    shift: u32 = 0,
+    rows_seen: u32 = 0,
+    open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    turn_folds_open: turn_fold.OpenSet = .empty,
+    calls_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_wrap: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    output_wrap_set: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    input_executed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    diff_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    user_folds: timeline_layout.UserFoldState = .{},
+    notice_open: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    card_folds: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    fence_wrap: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
+    output_scrolls: std.AutoHashMapUnmanaged(u32, OutputScroll) = .empty,
+    code_scrolls: std.AutoHashMapUnmanaged(BlockKey, markdown.CodeScroll) = .empty,
+    pub fn exchange(choices: *Choices, view: *View) void {
+        inline for (@typeInfo(Choices).@"struct".field_names) |name| {
+            const live = if (@hasField(View, name))
+                &@field(view, name)
+            else
+                &@field(view.find, name);
+            std.mem.swap(@FieldType(Choices, name), &@field(choices, name), live);
+        }
+    }
+
+    pub fn deinit(choices: *Choices, gpa: Allocator) void {
+        choices.user_folds.deinit(gpa);
+        choices.notice_open.deinit(gpa);
+        choices.card_folds.deinit(gpa);
+        choices.fence_wrap.deinit(gpa);
+        choices.output_scrolls.deinit(gpa);
+        choices.code_scrolls.deinit(gpa);
+    }
+};
+
 pub const View = struct {
     find: Find = .{},
     selection: Selection = .{},
@@ -469,6 +517,7 @@ pub const View = struct {
     retry_until_ms: ?u64 = null,
     /// The `Timeline.retry_rev` that `retry_until_ms` counts down.
     retry_seen: u32 = 0,
+    restore_top: bool = false,
     follow_requested: bool = false,
     run_bytes: [RUN_BYTES_MAX]u8 = undefined,
     run_len: u32 = 0,
@@ -972,6 +1021,14 @@ pub const View = struct {
         view.card_folds.deinit(gpa);
         view.folds.deinit(gpa);
         view.* = undefined;
+    }
+
+    pub fn reset_content(view: *View) void {
+        var choices: Choices = .{};
+        choices.exchange(view);
+        view.reset();
+        choices.exchange(view);
+        view.restore_top = view.away;
     }
 
     pub fn reset(view: *View) void {
@@ -3795,7 +3852,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             break;
         }
     }
-    view.rows_seen = rows_now;
+    if (!view.restore_top or rows_now != 0) view.rows_seen = rows_now;
     if (view.follow_requested) view.away = false;
     if (view.pulse) |p| {
         if (ctx.now_ms -| p.started_ms >= View.PULSE_MS) view.pulse = null;
@@ -3831,7 +3888,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         break :blk null;
     } else null;
-    const unseen_jump = unseen_line orelse rail_jump;
+    // A loading worker can draw an empty frame before its snapshot arrives.
+    const kept_top: ?u32 = if (view.restore_top and rows_now != 0)
+        @min(view.last_first, count - 1)
+    else
+        null;
+    const unseen_jump = kept_top orelse unseen_line orelse rail_jump;
     const resize_top: ?u32 = if (pre_resize) |anc| blk: {
         if (anc.row >= view.rows.items.len or anc.row + 1 >= view.line_starts.items.len) {
             break :blk null;
@@ -3977,8 +4039,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else
         "";
     // Scrolled to near the end, the view follows the end again; farther up it stays.
-    if (view.cursor == null) view.away = window.end < count and
-        (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx));
+    if (view.cursor == null and !(view.restore_top and rows_now == 0))
+        view.away = window.end < count and
+            (!measured_rows or below >= FOLLOW_NEAR * rich_scale(ctx));
     const end = @min(window.end, message_count);
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
@@ -4326,7 +4389,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             }
         } else view.rail.reset();
     } else view.rail.reset();
-    view.last_first = window.first;
+    if (!view.restore_top or rows_now != 0) {
+        view.last_first = window.first;
+        view.restore_top = false;
+    }
     view.last_list = window.id;
     if (!cells and !view.ctx_menu.open and view.selection.is_citable(sources)) {
         if (ctx.target_of(window.id)) |target| {

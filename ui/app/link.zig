@@ -464,7 +464,7 @@ fn leave_worker(app: *App, client: *Client, arena: Allocator, next: ?[]const u8)
     const old = try arena.dupe(u8, shown);
     app.worker_load = .{};
     app.worker_timeline.clear();
-    app.worker_view.reset();
+    app.worker_view.reset_content();
     if (app.current()) |root| if (std.mem.eql(u8, root, old)) return;
     if (client.delivered_seq(old) == null) return;
     try client.unsubscribe(arena, old);
@@ -495,7 +495,7 @@ fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8) Err
         return error.BadMessage;
     }
     try app.worker_timeline.load(arena, snapshot);
-    app.worker_view.reset();
+    app.worker_view.reset_content();
     app.set_worker_load(id, .ready);
     // The recorded diff of a worker tab lists the edits of the timeline just read.
     if (app.diff.pick.recorded()) app.diff_pending = true;
