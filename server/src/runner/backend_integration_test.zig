@@ -539,7 +539,8 @@ test "claude catalog: the runner's model list shows the cache, not the seed" {
         .cwd = fake.root,
     });
     defer seed_driver.deinit();
-    var legacy: claude_module.ClaudeAgent = .init(testing.allocator, testing.io, fake_clock.clock(), .{
+    const clock = fake_clock.clock();
+    var legacy: claude_module.ClaudeAgent = .init(testing.allocator, testing.io, clock, .{
         .cwd = fake.root,
         .env = &.{},
         .path_env = "",
