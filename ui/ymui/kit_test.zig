@@ -810,9 +810,7 @@ const HeaderScreen = struct {
     }
 };
 
-// reference: src/gui/app_dialogs.odin:267 (modal_close_btn: the close x at the card's top right)
-// no reference test: git -C odin/ymir grep -n modal_close_btn a0301b53d -- 'src/gui/*test*'
-// finds none; the save layout, End session and cleanup dialogs open with this row.
+// The save layout, End session and cleanup dialogs open with this row.
 test "kit: DialogHeader puts the bold title left, the close button right, and fires on a click" {
     for ([_]metrics.Metrics{ PIXELS, CELLS }) |frame| {
         const ctx = try Context.create(gpa, .{});
