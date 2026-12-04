@@ -406,9 +406,10 @@ test "ymui frame: G1, a call in a loop needs a key" {
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(20, 5));
     defer t.deinit();
-    // This test reads the count, so the frame end lets the two duplicates through.
-    t.duplicate_ids_max = 2;
-    _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = false });
+    try std.testing.expectError(
+        error.DuplicateId,
+        renderer.run_frame(ctx, &t, Loop{ .keyed = false }),
+    );
     try std.testing.expectEqual(2, ctx.duplicate_ids);
     var snapshot = try @import("capture.zig").Capture.take(gpa, ctx);
     defer snapshot.deinit(gpa);
@@ -427,6 +428,24 @@ test "ymui frame: the testing renderer fails a frame with two equal ids" {
         renderer.run_frame(ctx, &t, Loop{ .keyed = false }),
     );
     _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = true });
+}
+
+test "ymui frame: two unnamed trees at the root have equal ids" {
+    const Scene = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            const elements = @import("elements.zig");
+            for (0..2) |_| {
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, elements.div());
+            }
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    try std.testing.expectError(error.DuplicateId, renderer.run_frame(ctx, &t, Scene{}));
 }
 
 const Counter = struct {

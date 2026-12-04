@@ -425,7 +425,7 @@ pub const Menu = struct {
 fn draw_menu_head(ctx: *Context, sizes: Sizes, label: []const u8, tag: []const u8) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, div().at(@src()).tag(tag).w(.grow).h(.{ .fixed = sizes.chip }).px(.sm)
+    try tree.lower(ctx, div().id(tag).tag(tag).w(.grow).h(.{ .fixed = sizes.chip }).px(.sm)
         .items_center().child(elements.text(label).text_role(.small).text_color(.faint_text)
         .whitespace_nowrap()));
 }

@@ -209,93 +209,6 @@ pub fn Driver(comptime Inner: type) type {
     };
 }
 
-/// A function that still makes duplicate ids, and why it stays for now. `src.file` is relative
-/// to the module root (`ui/ymui` or `ui/app`). Remove the entry when the function gets keys
-/// (docs/design/ymui-phase2.md, rule I5); never add one for new code.
-pub const DuplicateAllowed = struct {
-    file: []const u8,
-    function: []const u8,
-    reason: []const u8,
-};
-
-/// The functions whose duplicate ids the testing renderer lets through.
-pub const DUPLICATES_ALLOWED = [_]DuplicateAllowed{
-    .{
-        .file = "elements.zig",
-        .function = "position_src",
-        .reason = "element trees side by side give their unnamed children the same " ++
-            "position ids (rule I4); lane L3 owns elements.zig",
-    },
-    .{
-        .file = "timeline_view.zig",
-        .function = "draw",
-        .reason = "vertical_gap opens one tree per line keyed by the row index, and the " ++
-            "lines of one row repeat it",
-    },
-    .{
-        .file = "timeline_view.zig",
-        .function = "cell_bubble",
-        .reason = "the bubble tree of a row repeats its root and line ids (not traced)",
-    },
-    .{
-        .file = "timeline_view.zig",
-        .function = "bubble_text_images",
-        .reason = "the text pieces between chips are labels in a loop with no key",
-    },
-    .{
-        .file = "timeline_view.zig",
-        .function = "draw_grid",
-        .reason = "one tree per table line keyed by the line index repeats a root id " ++
-            "(not traced)",
-    },
-    .{
-        .file = "sidebar.zig",
-        .function = "draw_line",
-        .reason = "each gap line is a Gap.put_h with one source and no key",
-    },
-    .{
-        .file = "sidebar.zig",
-        .function = "draw_btw",
-        .reason = "the /btw and Oracle rows of one session take the id of the owner's " ++
-            "session id",
-    },
-    .{
-        .file = "Images.zig",
-        .function = "draw_chip",
-        .reason = "the end gap of each chip is a tree with one source and no key",
-    },
-    .{
-        .file = "rich_block_view.zig",
-        .function = "cell_text",
-        .reason = "the cells of a table are labels from one helper with no key",
-    },
-    .{
-        .file = "gallery_kit.zig",
-        .function = "shell_sidebar",
-        .reason = "the gallery shell sidebar repeats an id of its parts (not traced)",
-    },
-};
-
-fn duplicates_allowed(duplicates: command.Duplicates) bool {
-    if (duplicates.dropped) return false;
-    for (duplicates.sources) |src| {
-        if (!duplicate_allowed(src)) {
-            std.debug.print("{s}:{d}:{d}: the same id twice in one frame in {s}; " ++
-                "give the call a key\n", .{ src.file, src.line, src.column, src.fn_name });
-            return false;
-        }
-    }
-    return true;
-}
-
-fn duplicate_allowed(src: std.lang.SourceLocation) bool {
-    for (DUPLICATES_ALLOWED) |allowed| {
-        if (std.mem.eql(u8, allowed.file, src.file) and
-            std.mem.eql(u8, allowed.function, src.fn_name)) return true;
-    }
-    return false;
-}
-
 pub const Testing = struct {
     gpa: std.mem.Allocator,
     frame_metrics: Metrics,
@@ -311,10 +224,6 @@ pub const Testing = struct {
     inset: f32 = 0,
     /// The window drag rectangles of the last frame.
     drag: command.WindowDrag = .{},
-    /// The duplicate ids a frame may have; more fail `end_frame` with `error.DuplicateId`,
-    /// unless each comes from a function in `DUPLICATES_ALLOWED`. Only a test of the duplicate
-    /// count itself raises it.
-    duplicate_ids_max: u32 = 0,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -362,15 +271,16 @@ pub const Testing = struct {
     }
 
     pub fn end_frame(t: *Testing, frame: *const Frame) !void {
+        if (frame.duplicate_source) |src| {
+            std.debug.print("{s}:{d}:{d}: duplicate id in {s}; give the call a key\n", .{
+                src.file, src.line, src.column, src.fn_name,
+            });
+            return error.DuplicateId;
+        }
         try record(frame, &t.output.writer);
         t.script.events.clear();
         t.frames += 1;
         t.clock_ms += t.frame_ms;
-        // Two elements with one id share their state and their input: a key is missing.
-        const duplicates = frame.duplicates;
-        if (duplicates.count > t.duplicate_ids_max and !duplicates_allowed(duplicates)) {
-            return error.DuplicateId;
-        }
     }
 
     pub fn now_ms(t: *Testing) u64 {

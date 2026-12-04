@@ -3578,7 +3578,8 @@ fn vertical_gap(
     if (height <= 0) return;
     var tree = elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, div().key(index).h(.{ .fixed = height }).at(src));
+    const id = try ctx.make_id(src, .{ .number = index });
+    try tree.lower(ctx, div().with_id(id).h(.{ .fixed = height }));
 }
 
 fn empty_hint(ctx: *Context, open: bool, height: f32, text: ?[]const u8) Error!void {
@@ -5445,7 +5446,7 @@ fn draw_grid(
         );
         var tree = elements.open(ctx);
         defer tree.close();
-        var line_box = try tree.begin(ctx, div().key(i).h(.{ .fixed = pitch }).at(@src()));
+        var line_box = try tree.begin(ctx, div().key(i).h(.{ .fixed = pitch }));
         defer line_box.end(ctx);
         const cells = markdown.table_cells(part_of(view.line_at(@intCast(i)), row));
         for (cells.values[0..cells.count], 0..) |cell, j| {
@@ -5691,8 +5692,8 @@ fn cell_bubble(
 ) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
-    var outer = try tree.begin(ctx, div().key(row.index).w(.{ .percent = 1 }).justify_end()
-        .at(@src()));
+    var outer = try tree.begin(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = row.index }))
+        .w(.{ .percent = 1 }).justify_end());
     defer outer.end(ctx);
     var bubble_box = try outer.begin(ctx, div().tag("user_bubble").bg(.raised).rounded(.round)
         .at(@src()));
@@ -5700,8 +5701,7 @@ fn cell_bubble(
     try bubble_box.lower(ctx, kit.Gap.w(inset / 2));
     var column = try bubble_box.begin(ctx, div().flex_col().at(@src()));
     for (lines, 0..) |line, at| {
-        const line_box = try column.begin(ctx, div().key(at).h(.{ .fixed = ctx.metrics.line })
-            .at(@src()));
+        const line_box = try column.begin(ctx, div().key(at).h(.{ .fixed = ctx.metrics.line }));
         try marks.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .wrap = .none });
         line_box.end(ctx);
     }
@@ -6192,7 +6192,9 @@ fn bubble_text_images(
     for (0..text.len) |_| {
         const chip = next_bubble_chip(text, start, chips) orelse break;
         if (start < chip.start) {
-            try marks.label(ctx, @src(), text[start..chip.start], BUBBLE_INK);
+            var ink = BUBBLE_INK;
+            ink.key = .{ .number = start };
+            try marks.label(ctx, @src(), text[start..chip.start], ink);
         }
         const id = try ctx.make_id(@src(), .{ .number = chip.start });
         switch (chip.kind) {
