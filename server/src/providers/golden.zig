@@ -653,6 +653,57 @@ test "providers golden 6: glm: thinking with clear_thinking false, tool_stream, 
     try testing.expect(!contains(groq, "reasoning_content"));
 }
 
+/// An Anthropic thinking signature: opaque base64.
+const ANTHROPIC_SIGNATURE = "EqQBCkYIBxgCKkDsig";
+
+/// A history whose model changed from an OpenAI Responses model to Claude.
+const MIXED_THINKING = [_]Message{
+    .{ .role = .user, .blocks = &.{.{ .text = "Read a.txt, then b.txt." }} },
+    .{ .role = .assistant, .blocks = &.{
+        .{ .thinking = .{ .text = "OpenAI thought.", .signature = REASONING_ITEM } },
+        tool_call("call_1", "read", "{\"path\":\"a.txt\"}"),
+    } },
+    .{ .role = .user, .blocks = &.{text_result("call_1", "a")} },
+    .{ .role = .assistant, .blocks = &.{
+        .{ .thinking = .{ .text = "Claude thought.", .signature = ANTHROPIC_SIGNATURE } },
+        tool_call("call_2", "read", "{\"path\":\"b.txt\"}"),
+    } },
+    .{ .role = .user, .blocks = &.{text_result("call_2", "b")} },
+};
+
+test "providers golden 6: thinking goes back only to the wire that signed it" {
+    const gpa = testing.allocator;
+    const fixture: Fixture = .{ .name = "mixed_thinking", .messages = &MIXED_THINKING };
+    for (&descriptor.BUILT_IN) |*entry| {
+        const body = try body_of(gpa, request_of(entry, fixture), entry);
+        defer gpa.free(body);
+        // A foreign signature is refused by the provider: no body carries both.
+        try testing.expect(!(contains(body, "gAAAAB-x") and contains(body, ANTHROPIC_SIGNATURE)));
+        // The text and the tool calls and results stay.
+        try testing.expect(contains(body, "Read a.txt, then b.txt."));
+        try testing.expect(contains(body, "call_1"));
+        try testing.expect(contains(body, "call_2"));
+    }
+    const anthropic_api = descriptor.find("anthropic") orelse return error.MissingProvider;
+    for ([_]*const Descriptor{ anthropic_api, &descriptor.test_claude_subscription }) |entry| {
+        const body = try body_of(gpa, request_of(entry, fixture), entry);
+        defer gpa.free(body);
+        try testing.expect(contains(
+            body,
+            "{\"type\":\"thinking\",\"thinking\":\"Claude thought.\"," ++
+                "\"signature\":\"" ++ ANTHROPIC_SIGNATURE ++ "\"}",
+        ));
+        try testing.expect(!contains(body, "gAAAAB-x"));
+        try testing.expect(!contains(body, "OpenAI thought."));
+    }
+    const chatgpt = &descriptor.test_chatgpt_direct;
+    const body = try body_of(gpa, request_of(chatgpt, fixture), chatgpt);
+    defer gpa.free(body);
+    try testing.expect(contains(body, REASONING_ITEM));
+    try testing.expect(!contains(body, ANTHROPIC_SIGNATURE));
+    try testing.expect(!contains(body, "Claude thought."));
+}
+
 test "providers golden 6: completion_tokens_field" {
     const gpa = testing.allocator;
     const openai = try fixture_body(gpa, descriptor.find("openai").?, 0, "gpt-4.1");

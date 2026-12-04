@@ -58,6 +58,17 @@ pub const Thinking = struct {
     /// Kept as the bytes that came: Anthropic's signature, or the Responses reasoning item.
     /// Empty when the thinking came from a provider that does not sign it.
     signature: []const u8 = "",
+
+    /// The wire that signed the thinking. A provider refuses a signature of another wire, so
+    /// the history goes back with only the blocks of the wire it is sent to.
+    pub const Signer = enum { none, anthropic, responses };
+
+    /// A Responses reasoning item is a JSON object; an Anthropic signature is base64.
+    pub fn signer(thinking: Thinking) Signer {
+        const signature = std.mem.trim(u8, thinking.signature, " \t\r\n");
+        if (signature.len == 0) return .none;
+        return if (signature[0] == '{') .responses else .anthropic;
+    }
 };
 
 pub const SkillProvenance = struct {
