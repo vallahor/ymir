@@ -5766,12 +5766,10 @@ fn bubble(
 ) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
     assert(ctx.metrics.unit == .pixel);
-    const group = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = row.index },
-        .width = .{ .percent = 1 },
-        .align_x = .end,
-    });
-    defer ymui.column_end(ctx);
+    const group = try ctx.make_id(@src(), .{ .number = row.index });
+    const group_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(group)
+        .flex_col().w(.{ .percent = 1 }).items_end());
+    defer group_tree.end(ctx);
     // reference: src/gui/app_layout.odin:583-587: the attached images as chips over the bubble,
     // right-aligned, only when the text has no inline "[Image #n]" chip; 6 below them.
     if (lines[0].first and view.rows.items[lines[0].row].image_chips) {
@@ -5794,14 +5792,9 @@ fn bubble(
         try vertical_gap(ctx, @src(), row.index, view.image_chips_height - chip_height);
     }
     const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .{ .fixed = width },
-        .padding_x = .lg,
-        .border = .thin,
-        .fill = ctx.options.theme.title_fill,
-        .radius = .bubble,
-        .tag = "user_bubble",
-    });
+    const bubble_tree = try elements.open(ctx).begin_and_close(ctx, div().flex_col()
+        .w(.{ .fixed = width }).px(.lg).border(.thin).bg(ctx.options.theme.title_fill)
+        .rounded(.bubble).tag("user_bubble"));
     try vertical_gap(ctx, @src(), row.index, top - border);
     const body = ctx.metrics.chat.body_line;
     var chips_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -5816,22 +5809,15 @@ fn bubble(
         const chip_id = try ctx.make_id(@src(), .{ .number = row.index });
         view.selection.add_skip(chip_id);
         const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
-        try ymui.element.box_open(ctx, chip_id, .{
-            .tag = "cite_chip",
-            .semantic = .button,
-            .fill = if (hit.hovered) .hover else .surface,
-            .border = .thin,
-            .radius = .round,
-            .padding_x = .sm,
-            .align_y = .center,
-            .height = .{ .fixed = body },
-        });
-        _ = try ymui.label(ctx, @src(), chip_label, .{
-            .role = .small,
-            .color = .accent,
-            .wrap = .none,
-        });
-        ymui.element.box_end(ctx);
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().with_id(chip_id).hit(hit).tag("cite_chip").semantic(.button)
+                .bg(if (hit.hovered) .hover else .surface).border(.thin).rounded(.round).px(.sm)
+                .items_center().h(.{ .fixed = body })
+                .child(elements.text(chip_label).text_role(.small).text_color(.accent)
+                .whitespace_nowrap()));
+        }
         var tip_buf: [512]u8 = undefined;
         var tw: std.Io.Writer = .fixed(&tip_buf);
         var qlines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, quote_slice, "\n"), '\n');
@@ -5865,11 +5851,11 @@ fn bubble(
             if (line_start >= q.lo and line_start < q.hi) continue;
         }
         const line_text = piece_of(part_of(line, row), line);
-        const box = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = at },
-            .height = .{ .fixed = body },
-            .align_y = if (std.mem.findScalar(u8, line_text, '@') != null) .center else .start,
-        });
+        const box = try ctx.make_id(@src(), .{ .number = at });
+        const line_open = elements.open(ctx);
+        var line_box = div().with_id(box).h(.{ .fixed = body });
+        if (std.mem.findScalar(u8, line_text, '@') != null) line_box = line_box.items_center();
+        const line_tree = try line_open.begin_and_close(ctx, line_box);
         view.selection.run(
             box,
             row.index,
@@ -5878,10 +5864,10 @@ fn bubble(
             line.start + line.piece_end,
         );
         try bubble_text(view, gpa, root, ctx, marks, &chips, row.index, at, line_text);
-        ymui.row_end(ctx);
+        line_tree.end(ctx);
     }
     try vertical_gap(ctx, @src(), row.index, bottom - border);
-    ymui.column_end(ctx);
+    bubble_tree.end(ctx);
 
     // reference: src/gui/app_layout.odin:649 (the shown images under the bubble, then the row
     // of the time and the actions)
