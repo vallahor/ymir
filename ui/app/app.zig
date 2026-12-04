@@ -3921,12 +3921,9 @@ pub const App = struct {
 
     /// The Files surface, or an opened file in its own tab beside Diff.
     fn draw_files(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "diff_view",
-            .width = .grow,
-            .height = .grow,
-        });
-        defer ymui.column_end(ctx);
+        const view = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("diff_view").flex_col().size_full());
+        defer view.end(ctx);
         const strip = try diff_view.panel_strip(
             &app.diff,
             ctx,
