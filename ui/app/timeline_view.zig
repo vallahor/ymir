@@ -4714,14 +4714,10 @@ fn draw_fence(
     const view_w = @max(width - 2 * pad_x, 0);
     const cell_w = ctx.text_advance(.mono, " ");
     const wrapped = view.fence_wraps(key, wrap_lines);
-    const card = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = first },
-        .tag = "markdown_fence",
-        .fill = ctx.options.theme.title_fill,
-        .radius = .card,
-        .width = .{ .fixed = width },
-        .clip_x = true,
-    });
+    const card = try ctx.make_id(@src(), .{ .number = first });
+    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card)
+        .tag("markdown_fence").flex_col().bg(ctx.options.theme.title_fill).rounded(.card)
+        .w(.{ .fixed = width }).overflow_x_hidden());
     const card_target = ctx.target_of(card);
     const hovered = if (card_target) |target| ctx.hovered(target) else false;
     const bar_id = try ctx.make_id(@src(), .none);
@@ -4749,6 +4745,11 @@ fn draw_fence(
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, gop.value_ptr);
         scroll = gop.value_ptr.*;
     }
+    const feedback = view.copied_fence;
+    const copied = if (feedback) |f| std.meta.eql(f.key, key) and ctx.now_ms < f.until_ms else false;
+    const copy_src = @src();
+    const wrap_src = @src();
+    const run_src = @src();
     var i = first;
     while (i < end) : (i += 1) {
         const line = view.line_at(i);
@@ -4756,33 +4757,19 @@ fn draw_fence(
             line.block_start != key.start)) break;
         const header = line.kind == .language;
         const height = band(view, ctx, i).body;
-        const lane = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = i },
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .align_y = if (header) .center else .start,
-        });
-        try kit.Gap.put_w(ctx, @src(), pad_x);
+        const lane = try ctx.make_id(@src(), .{ .number = i });
+        const lane_open = elements.open(ctx);
+        const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = height })
+            .child(kit.Gap.w(pad_x));
+        var btns: markdown.CodeButtons = .{ .show_wrap = false, .show_run = false, .show_copy = false };
         if (header) {
+            _ = lane_box.items_center();
             if (line.fence_icon != .default) {
-                {
-                    var tree = elements.open(ctx);
-                    defer tree.close();
-                    try tree.lower(ctx, file_icon(line.fence_icon));
-                }
+                _ = lane_box.child(file_icon(line.fence_icon));
             } else if (line.len > 0) {
-                _ = try ymui.label(ctx, @src(), view_part_of(view, line, row), .{
-                    .role = .small,
-                    .color = .muted,
-                    .wrap = .none,
-                });
+                _ = lane_box.child(elements.text(view_part_of(view, line, row)).text_role(.small)
+                    .text_color(.muted).whitespace_nowrap());
             }
-            const feedback = view.copied_fence;
-            const copied = if (feedback) |f| std.meta.eql(f.key, key) and
-                ctx.now_ms < f.until_ms else false;
-            const copy_src = @src();
-            const wrap_src = @src();
-            const run_src = @src();
             // A press can hold a button while the card itself is not hovered.
             const held = ctx.capture != .none and
                 (ctx.capture == ymui.id.make(lane, copy_src, .none) or
@@ -4792,9 +4779,14 @@ fn draw_fence(
                 input_language(row)
             else
                 first_word(view_part_of(view, line, row));
-            const btns = markdown.code_buttons(language, hovered or held, copied);
+            btns = markdown.code_buttons(language, hovered or held, copied);
             if (btns.show_wrap or btns.show_run or btns.show_copy) {
-                try ymui.spacer(ctx, @src(), .none);
+                _ = lane_box.child(div().w(.grow).h(.grow));
+            }
+        }
+        const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
+        if (header) {
+            if (btns.show_wrap or btns.show_run or btns.show_copy) {
                 const body = if (initial.input)
                     (if (initial.executed) row.executed else input_of(row))
                 else
@@ -4825,7 +4817,9 @@ fn draw_fence(
                     }
                 }
                 if (copied) {
-                    _ = try ymui.label(ctx, @src(), "Copied", .{ .role = .small, .wrap = .none });
+                    var tree = elements.open(ctx);
+                    defer tree.close();
+                    try tree.lower(ctx, elements.text("Copied").text_role(.small).whitespace_nowrap());
                     ctx.wake_at(feedback.?.until_ms, @src());
                 }
                 if (btns.show_copy) {
@@ -4897,13 +4891,13 @@ fn draw_fence(
                 );
             }
         }
-        ymui.row_end(ctx);
+        lane_tree.end(ctx);
     }
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_target) |target| {
         if (!wrapped) try draw_sideways_bar(ctx, bar_id, "code_hbar", target.box, hovered, scroll);
     }
-    ymui.column_end(ctx);
+    card_tree.end(ctx);
     return i - 1;
 }
 
