@@ -30,6 +30,7 @@ const scroll = @import("scroll.zig");
 const button_kit = @import("kit/button.zig");
 const tooltip_file = @import("tooltip.zig");
 const view_file = @import("view.zig");
+const layer_file = @import("layer.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
@@ -47,6 +48,7 @@ pub const StyleId = style_file.StyleId;
 pub const Sizing = element.Sizing;
 pub const ControlSize = metrics.ControlSize;
 pub const Semantic = command.Semantic;
+pub const Layer = layer_file.Layer;
 
 /// The views and widget value refs that one `mount` can reach.
 pub const VIEWS_MAX = 256;
@@ -282,9 +284,60 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.flags.overlay_border = true;
         return e;
     }
+    /// A box out of the parent's flow, placed in window coordinates by `left` and `top` and
+    /// drawn in the order of its `layer` (gpui's `anchored`).
+    pub fn anchored(e: Element) Element {
+        if (extra_of(e)) |x| x.float.to = .root;
+        return e;
+    }
+    /// The x offset of a floating box from its attach point.
+    pub fn left(e: Element, value: f32) Element {
+        if (extra_of(e)) |x| x.float.x = value;
+        return e;
+    }
+    /// The y offset of a floating box from its attach point.
+    pub fn top(e: Element, value: f32) Element {
+        if (extra_of(e)) |x| x.float.y = value;
+        return e;
+    }
+    /// The layer of a floating box: a higher layer draws later.
+    pub fn layer(e: Element, value: Layer) Element {
+        if (extra_of(e)) |x| x.float.layer = value;
+        return e;
+    }
+    /// A floating box that lets the pointer reach the boxes under it.
+    pub fn pointer_passthrough(e: Element) Element {
+        if (extra_of(e)) |x| x.float.passthrough = true;
+        return e;
+    }
+    /// The left and right insets in layout units, in place of the token padding and the room
+    /// for the border on that axis.
+    pub fn inset_x(e: Element, value: f32) Element {
+        assert(value >= 0);
+        if (extra_of(e)) |x| x.inset_x = value;
+        return e;
+    }
+    /// The top and bottom insets in layout units, as `inset_x`.
+    pub fn inset_y(e: Element, value: f32) Element {
+        assert(value >= 0);
+        if (extra_of(e)) |x| x.inset_y = value;
+        return e;
+    }
     /// A popup shadow under the element's own box.
     pub fn popup_shadow(e: Element) Element {
         if (node_of(e)) |n| n.flags.popup_shadow = true;
+        return e;
+    }
+    /// The ink of a text in place of its color token's (a theme's own diff ink); the token
+    /// stays the color of the text for a terminal and for the frame record.
+    pub fn ink(e: Element, rgba: command.Rgba) Element {
+        if (extra_of(e)) |x| x.ink_override = rgba;
+        return e;
+    }
+    /// The target of a link text (a terminal gets it as OSC 8); the text reads as a link.
+    pub fn link_to(e: Element, url: []const u8) Element {
+        assert(url.len > 0);
+        if (extra_of(e)) |x| x.link = url;
         return e;
     }
     /// A one-line text that keeps its advance width, as a line of a wrapped text does.
@@ -820,6 +873,10 @@ const Extra = struct {
     tab_index: u16 = 0,
     tag: []const u8 = "",
     accessible_label: []const u8 = "",
+    /// The target of a link text (`link_to`); empty: not a link.
+    link: []const u8 = "",
+    /// The ink from `ink`; null: the color token's.
+    ink_override: ?command.Rgba = null,
     hover_listener: ListenerIndex = .none,
     key: ListenerIndex = .none,
     change: ListenerIndex = .none,
@@ -831,6 +888,19 @@ const Extra = struct {
     border_sides: element.Sides = .all,
     /// The states from `Element.hit`.
     pre_states: style_file.States = .{},
+    float: Float = .{},
+    /// The insets from `inset_x` and `inset_y`; null: the token padding.
+    inset_x: ?f32 = null,
+    inset_y: ?f32 = null,
+};
+
+/// Where a floating box attaches (`anchored`), its offset and its layer.
+const Float = struct {
+    to: clay.AttachTo = .none,
+    x: f32 = 0,
+    y: f32 = 0,
+    layer: Layer = .page,
+    passthrough: bool = false,
 };
 
 const DEFAULT_EXTRA: Extra = .{};
@@ -1285,6 +1355,29 @@ pub fn text(bytes: []const u8) Element {
     return window_now().add_node(.{ .kind = .text, .payload = .{ .bytes = bytes } });
 }
 
+/// A text with the options of `element.label`, for a caller that builds the options step by step
+/// (the timeline's inline spans). The options with no tree form stay at their defaults.
+pub fn label(bytes: []const u8, options: element.LabelOptions) Element {
+    assert(options.code == .none);
+    assert(options.ink_anchor == .none and options.shine == null and options.file_icon == null);
+    assert(options.icon == .none and options.rotation == 0);
+    var e = text(bytes).text_role(options.role).text_color(options.color).wrap(options.wrap);
+    if (options.type_style != .normal) e = e.type_style(options.type_style);
+    if (options.opacity != 255) e = e.opacity(options.opacity);
+    if (options.tag.len > 0) e = e.tag(options.tag);
+    if (options.accessible_label.len > 0) e = e.accessible_label(options.accessible_label);
+    if (options.text_width == .advance) e = e.advance_width();
+    if (options.link.len > 0) e = e.link_to(options.link);
+    if (options.ink_override) |ink| e = e.ink(ink);
+    if (!std.meta.eql(options.mods, metrics.Modifiers{})) e = e.text_mods(options.mods);
+    switch (options.key) {
+        .none => {},
+        .number => |value| e = e.key(value),
+        .text => |value| e = e.key(std.hash.Wyhash.hash(0, value)),
+    }
+    return e;
+}
+
 // TODO: `args` is a format tuple as `std.Io.Writer.print` takes it; no typed form exists.
 /// A text formatted into the window's text bytes.
 pub fn fmt_text(comptime format: []const u8, args: anytype) Element {
@@ -1717,6 +1810,8 @@ fn lower_text(
     };
     // The text goes straight to the frame, with the values `element.label` gives it (the
     // defaults of `element.LabelOptions` for the rest).
+    const no_link: @import("event.zig").Span = .empty;
+    const link = if (x.link.len > 0) try ctx.add_text(x.link) else no_link;
     try ctx.text_element(id, node.payload.bytes, .{
         .text_color = ctx.rgba_of(color),
         .wrap_mode = switch (node.wrap) {
@@ -1725,7 +1820,7 @@ fn lower_text(
             .none => .none,
         },
     }, .{
-        .semantic = .text,
+        .semantic = if (link.len > 0) .link else .text,
         .label = try ctx.add_text(x.accessible_label),
         .role = if (node.flags.role_set) node.role else inherit.role,
         .type_style = x.type_style,
@@ -1733,7 +1828,7 @@ fn lower_text(
         .text_width = if (node.wrap == .none and !node.flags.advance_width) .label else .advance,
         .ink_anchor = .none,
         .color = color,
-        .ink_override = null,
+        .ink_override = x.ink_override,
         .code = .none,
         .text_opacity = if (node.flags.opacity_set) x.text_opacity else inherit.opacity,
         .shine = null,
@@ -1741,7 +1836,7 @@ fn lower_text(
         .icon_size = x.icon_size orelse .normal,
         .rotation = x.rotation,
         .file_icon = null,
-        .link = .empty,
+        .link = link,
         .tag = tag,
     });
     return id;
@@ -1937,6 +2032,9 @@ fn div_declaration(
             element.box_padding(frame_metrics, node.padding.bottom, side(sides.bottom, border)),
         };
     }
+    if (extra.inset_x) |inset| padding[0..2].* = @splat(@intFromFloat(inset));
+    if (extra.inset_y) |inset| padding[2..4].* = @splat(@intFromFloat(inset));
+    const float = extra.float;
     const sides = extra.border_sides;
     const border_width = frame_metrics.border(look.border);
     var radius = frame_metrics.radius(look.radius);
@@ -1981,6 +2079,12 @@ fn div_declaration(
             .top_right = radius,
             .bottom_left = radius,
             .bottom_right = radius,
+        },
+        .floating = if (float.to == .none) .{} else .{
+            .attach_to = float.to,
+            .offset = .{ .x = float.x, .y = float.y },
+            .z_index = float.layer.z(),
+            .pointer_capture_mode = if (float.passthrough) .passthrough else .capture,
         },
         .clip = .{ .horizontal = node.flags.clip_x, .vertical = node.flags.clip_y },
         .border = .{

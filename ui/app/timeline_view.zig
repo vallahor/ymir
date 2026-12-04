@@ -3615,14 +3615,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.metrics.line;
     const full_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
     var row_budget = full_budget;
-    const outer = try ymui.column_begin(ctx, @src(), .{
-        .width = .grow,
-        .align_x = .center,
-        .height = .{ .fixed = outer_height },
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = top } });
-    ymui.box_end(ctx);
+    const outer = try ctx.make_id(@src(), .none);
+    const outer_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(outer)
+        .flex_col().w(.grow).items_center().h(.{ .fixed = outer_height })
+        .child(div().h(.{ .fixed = top })));
+    defer outer_tree.end(ctx);
     if (view.find.shown) {
         try Find.bar(view, timeline, ctx);
         if (view.find.closing) {
@@ -3695,16 +3692,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else view.working_since_ms = null;
     const count = message_count + @intFromBool(running);
     if (count == 0) {
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .tag = "timeline",
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .direction = .column,
-        });
+        const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag("timeline")
+            .w(.grow).h(.{ .fixed = height }).flex_col());
         // A session whose rows draw no line (an open request: its card shows it) has started.
         const hint = if (timeline.row_count() > 0) "" else options.empty;
         try empty_hint(ctx, options.open, height, hint);
-        ymui.box_end(ctx);
+        empty_tree.end(ctx);
         return;
     }
     const rows_now = timeline.row_count();
@@ -3910,6 +3903,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
     var reply: ?ymui.Id = null;
+    var reply_tree: ?elements.Tree = null;
     var sideways = window.sideways;
     view.clamp_shift(ctx, timeline, window.first, end, width);
     const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
@@ -3921,10 +3915,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         if (last_row != line.row) {
             view.stats.rows_drawn += 1;
             if (!cells and row.kind == .agent_message and !entry.empty_message) {
-                reply = try ymui.column_begin(ctx, @src(), .{
-                    .key = .{ .number = row.index },
-                    .width = .{ .percent = 1 },
-                });
+                const group = try ctx.make_id(@src(), .{ .number = row.index });
+                reply = group;
+                reply_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(group)
+                    .flex_col().w(.{ .percent = 1 }));
             }
         }
         last_row = line.row;
@@ -4029,11 +4023,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 var bytes: [128]u8 = undefined;
                 var writer: std.Io.Writer = .fixed(&bytes);
                 failure.write(&writer) catch unreachable;
-                _ = try ymui.label(ctx, @src(), writer.buffered(), .{
-                    .key = .{ .number = index },
-                    .color = .muted,
-                    .wrap = .none,
-                });
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, elements.text(writer.buffered()).key(index)
+                    .text_color(.muted).whitespace_nowrap());
                 break :body b;
             }
             if (!cells) switch (line.kind) {
@@ -4078,14 +4071,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             };
             const selected = cells and options.focused and view.cursor == line.row and
                 line.kind != .blank;
-            const row_id = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = index },
-                // The list's width, not `.grow`: a grow row in a clipped list takes the width of
-                // the longest line.
-                .width = .{ .percent = 1 },
-                .height = .{ .fixed = b.body },
+            const fill: ColorToken = if (selected and !keeps_fill(line.kind))
+                .selection
+            else
+                fill_of(line.kind, ctx);
+            const row_id = try ctx.make_id(@src(), .{ .number = index });
+            const row_open = elements.open(ctx);
+            // The list's width, not `.grow`: a grow row in a clipped list takes the width of
+            // the longest line.
+            const row_box = div().with_id(row_id).w(.{ .percent = 1 }).h(.{ .fixed = b.body })
                 // A script line and a markdown line are their parts side by side.
-                .gap = switch (line.kind) {
+                .gap(switch (line.kind) {
                     .text, .heading, .list, .quote => .none,
                     .table_head, .table_body, .code => .none,
                     // Code spans side by side; `code_lead` keeps the gap after the indent.
@@ -4094,25 +4090,21 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     // start at one x: the indent only)
                     .auto_notice_body, .auto_notice_more => .none,
                     else => .sm,
-                },
-                .align_y = switch (line.kind) {
-                    .work,
-                    .turn_fold,
-                    .tool,
-                    .rule,
-                    .section,
-                    .nested,
-                    .earlier,
-                    .output_bar,
-                    .input_toggle,
-                    => .center,
-                    else => .start,
-                },
-                .fill = if (selected and !keeps_fill(line.kind))
-                    .selection
-                else
-                    fill_of(line.kind, ctx),
-            });
+                }).bg(fill);
+            switch (line.kind) {
+                .work,
+                .turn_fold,
+                .tool,
+                .rule,
+                .section,
+                .nested,
+                .earlier,
+                .output_bar,
+                .input_toggle,
+                => _ = row_box.items_center(),
+                else => {},
+            }
+            const row_tree = try row_open.begin_and_close(ctx, row_box);
             const row_hot = if (!cells and line.kind == .tool) hot: {
                 const target = ctx.target_of(row_id) orelse break :hot false;
                 break :hot ctx.hovered(target);
@@ -4135,7 +4127,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 if (view.shifted(line)) shift_width else 0,
                 thought_time(timeline, line.row),
             );
-            ymui.row_end(ctx);
+            row_tree.end(ctx);
             break :body b;
         };
         if (reply) |group| {
@@ -4153,7 +4145,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 );
             }
             if (row_end or index + 1 == end) {
-                ymui.column_end(ctx);
+                reply_tree.?.end(ctx);
+                reply_tree = null;
                 reply = null;
             }
         } else {
@@ -4210,7 +4203,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             clock(&clock_bytes, elapsed / 1000),
         }) catch unreachable;
         if (cells) {
-            _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, elements.text(caption).text_color(.muted).whitespace_nowrap());
         } else {
             const step = ymui.anim_step(ctx, @src());
             // The row is as high as the one-line label, so the dot centers on the text line.
@@ -4714,14 +4709,10 @@ fn draw_fence(
     const view_w = @max(width - 2 * pad_x, 0);
     const cell_w = ctx.text_advance(.mono, " ");
     const wrapped = view.fence_wraps(key, wrap_lines);
-    const card = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = first },
-        .tag = "markdown_fence",
-        .fill = ctx.options.theme.title_fill,
-        .radius = .card,
-        .width = .{ .fixed = width },
-        .clip_x = true,
-    });
+    const card = try ctx.make_id(@src(), .{ .number = first });
+    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card)
+        .tag("markdown_fence").flex_col().bg(ctx.options.theme.title_fill).rounded(.card)
+        .w(.{ .fixed = width }).overflow_x_hidden());
     const card_target = ctx.target_of(card);
     const hovered = if (card_target) |target| ctx.hovered(target) else false;
     const bar_id = try ctx.make_id(@src(), .none);
@@ -4749,6 +4740,14 @@ fn draw_fence(
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, gop.value_ptr);
         scroll = gop.value_ptr.*;
     }
+    const feedback = view.copied_fence;
+    const copied = if (feedback) |f|
+        std.meta.eql(f.key, key) and ctx.now_ms < f.until_ms
+    else
+        false;
+    const copy_src = @src();
+    const wrap_src = @src();
+    const run_src = @src();
     var i = first;
     while (i < end) : (i += 1) {
         const line = view.line_at(i);
@@ -4756,33 +4755,23 @@ fn draw_fence(
             line.block_start != key.start)) break;
         const header = line.kind == .language;
         const height = band(view, ctx, i).body;
-        const lane = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = i },
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .align_y = if (header) .center else .start,
-        });
-        try kit.Gap.put_w(ctx, @src(), pad_x);
+        const lane = try ctx.make_id(@src(), .{ .number = i });
+        const lane_open = elements.open(ctx);
+        const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = height })
+            .child(kit.Gap.w(pad_x));
+        var btns: markdown.CodeButtons = .{
+            .show_wrap = false,
+            .show_run = false,
+            .show_copy = false,
+        };
         if (header) {
+            _ = lane_box.items_center();
             if (line.fence_icon != .default) {
-                {
-                    var tree = elements.open(ctx);
-                    defer tree.close();
-                    try tree.lower(ctx, file_icon(line.fence_icon));
-                }
+                _ = lane_box.child(file_icon(line.fence_icon));
             } else if (line.len > 0) {
-                _ = try ymui.label(ctx, @src(), view_part_of(view, line, row), .{
-                    .role = .small,
-                    .color = .muted,
-                    .wrap = .none,
-                });
+                _ = lane_box.child(elements.text(view_part_of(view, line, row)).text_role(.small)
+                    .text_color(.muted).whitespace_nowrap());
             }
-            const feedback = view.copied_fence;
-            const copied = if (feedback) |f| std.meta.eql(f.key, key) and
-                ctx.now_ms < f.until_ms else false;
-            const copy_src = @src();
-            const wrap_src = @src();
-            const run_src = @src();
             // A press can hold a button while the card itself is not hovered.
             const held = ctx.capture != .none and
                 (ctx.capture == ymui.id.make(lane, copy_src, .none) or
@@ -4792,9 +4781,14 @@ fn draw_fence(
                 input_language(row)
             else
                 first_word(view_part_of(view, line, row));
-            const btns = markdown.code_buttons(language, hovered or held, copied);
+            btns = markdown.code_buttons(language, hovered or held, copied);
             if (btns.show_wrap or btns.show_run or btns.show_copy) {
-                try ymui.spacer(ctx, @src(), .none);
+                _ = lane_box.child(div().w(.grow).h(.grow));
+            }
+        }
+        const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
+        if (header) {
+            if (btns.show_wrap or btns.show_run or btns.show_copy) {
                 const body = if (initial.input)
                     (if (initial.executed) row.executed else input_of(row))
                 else
@@ -4825,7 +4819,10 @@ fn draw_fence(
                     }
                 }
                 if (copied) {
-                    _ = try ymui.label(ctx, @src(), "Copied", .{ .role = .small, .wrap = .none });
+                    var tree = elements.open(ctx);
+                    defer tree.close();
+                    try tree.lower(ctx, elements.text("Copied").text_role(.small)
+                        .whitespace_nowrap());
                     ctx.wake_at(feedback.?.until_ms, @src());
                 }
                 if (btns.show_copy) {
@@ -4897,13 +4894,13 @@ fn draw_fence(
                 );
             }
         }
-        ymui.row_end(ctx);
+        lane_tree.end(ctx);
     }
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_target) |target| {
         if (!wrapped) try draw_sideways_bar(ctx, bar_id, "code_hbar", target.box, hovered, scroll);
     }
-    ymui.column_end(ctx);
+    card_tree.end(ctx);
     return i - 1;
 }
 
@@ -4944,14 +4941,10 @@ fn draw_output_box(
         const prev = view.line_at(first - 1);
         break :blk prev.row != row.index or (prev.kind != .output and prev.kind != .no_output);
     };
-    const card = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = first },
-        .tag = "tool_output",
-        .fill = ctx.options.theme.title_fill,
-        .radius = .card,
-        .width = .{ .fixed = width },
-        .clip_x = true,
-    });
+    const card = try ctx.make_id(@src(), .{ .number = first });
+    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card)
+        .tag("tool_output").flex_col().bg(ctx.options.theme.title_fill).rounded(.card)
+        .w(.{ .fixed = width }).overflow_x_hidden());
     if (first_out) try vertical_gap(ctx, @src(), first, pad_y);
     const revision = timeline.row_revision(row.index);
     const card_target = ctx.target_of(card);
@@ -4986,22 +4979,15 @@ fn draw_output_box(
         const line = view.line_at(i);
         if (i != first and (line.row != row.index or
             (line.kind != .output and line.kind != .no_output))) break;
-        const lane = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = i },
-            .width = .grow,
-            .height = .{ .fixed = rich.MONO_PITCH * scale },
-            .gap = .none,
-            .align_y = .start,
-        });
+        const lane = try ctx.make_id(@src(), .{ .number = i });
+        const lane_open = elements.open(ctx);
+        const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = rich.MONO_PITCH * scale })
+            .child(kit.Gap.w(pad_x));
+        if (line.kind == .no_output) _ = lane_box.child(elements.text("(no output)")
+            .text_role(.mono).text_color(.faint_text).whitespace_nowrap());
+        const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
         register_line_selection(view, lane, line, row, revision);
-        try kit.Gap.put_w(ctx, @src(), pad_x);
-        if (line.kind == .no_output) {
-            _ = try ymui.label(ctx, @src(), "(no output)", .{
-                .role = .mono,
-                .color = .faint_text,
-                .wrap = .none,
-            });
-        } else {
+        if (line.kind != .no_output) {
             try draw_output_content(
                 view,
                 gpa,
@@ -5013,7 +4999,7 @@ fn draw_output_box(
                 inner_w,
             );
         }
-        ymui.row_end(ctx);
+        lane_tree.end(ctx);
     }
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_box) |box| {
@@ -5025,7 +5011,7 @@ fn draw_output_box(
             try draw_sideways_bar(ctx, bar_id, "output_hbar", target.box, shown, scroll.*);
         }
     }
-    ymui.column_end(ctx);
+    card_tree.end(ctx);
     return i - 1;
 }
 
@@ -5235,8 +5221,9 @@ fn draw_output_content(
     else
         visible;
     const spans = code_of(view, line, row);
-    const text_id = try ymui.row_begin(ctx, @src(), .{});
-    defer ymui.row_end(ctx);
+    const text_id = try ctx.make_id(@src(), .none);
+    const text_row = try elements.open(ctx).begin_and_close(ctx, div().with_id(text_id));
+    defer text_row.end(ctx);
     const ansi_spans: []const tool_row.AnsiSpan = if (view.tool_outs.find(line.row)) |prep|
         prep.output.spans
     else
@@ -5315,12 +5302,10 @@ fn draw_fence_code(
                 ' ' => columns += 1,
                 else => break,
             };
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = start },
-                .width = .{ .fixed = @as(f32, @floatFromInt(columns)) *
-                    ctx.text_advance(.mono, " ") },
-            });
-            ymui.box_end(ctx);
+            const blank = @as(f32, @floatFromInt(columns)) * ctx.text_advance(.mono, " ");
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().key(start).w(.{ .fixed = blank }));
         } else {
             const tail = bytes[at..stop];
             at += @intCast(std.mem.findScalar(u8, tail, '\t') orelse tail.len);
@@ -5767,12 +5752,10 @@ fn bubble(
 ) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
     assert(ctx.metrics.unit == .pixel);
-    const group = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = row.index },
-        .width = .{ .percent = 1 },
-        .align_x = .end,
-    });
-    defer ymui.column_end(ctx);
+    const group = try ctx.make_id(@src(), .{ .number = row.index });
+    const group_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(group)
+        .flex_col().w(.{ .percent = 1 }).items_end());
+    defer group_tree.end(ctx);
     // reference: src/gui/app_layout.odin:583-587: the attached images as chips over the bubble,
     // right-aligned, only when the text has no inline "[Image #n]" chip; 6 below them.
     if (lines[0].first and view.rows.items[lines[0].row].image_chips) {
@@ -5795,14 +5778,9 @@ fn bubble(
         try vertical_gap(ctx, @src(), row.index, view.image_chips_height - chip_height);
     }
     const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .{ .fixed = width },
-        .padding_x = .lg,
-        .border = .thin,
-        .fill = ctx.options.theme.title_fill,
-        .radius = .bubble,
-        .tag = "user_bubble",
-    });
+    const bubble_tree = try elements.open(ctx).begin_and_close(ctx, div().flex_col()
+        .w(.{ .fixed = width }).px(.lg).border(.thin).bg(ctx.options.theme.title_fill)
+        .rounded(.bubble).tag("user_bubble"));
     try vertical_gap(ctx, @src(), row.index, top - border);
     const body = ctx.metrics.chat.body_line;
     var chips_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -5817,22 +5795,15 @@ fn bubble(
         const chip_id = try ctx.make_id(@src(), .{ .number = row.index });
         view.selection.add_skip(chip_id);
         const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
-        try ymui.element.box_open(ctx, chip_id, .{
-            .tag = "cite_chip",
-            .semantic = .button,
-            .fill = if (hit.hovered) .hover else .surface,
-            .border = .thin,
-            .radius = .round,
-            .padding_x = .sm,
-            .align_y = .center,
-            .height = .{ .fixed = body },
-        });
-        _ = try ymui.label(ctx, @src(), chip_label, .{
-            .role = .small,
-            .color = .accent,
-            .wrap = .none,
-        });
-        ymui.element.box_end(ctx);
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().with_id(chip_id).hit(hit).tag("cite_chip").semantic(.button)
+                .bg(if (hit.hovered) .hover else .surface).border(.thin).rounded(.round).px(.sm)
+                .items_center().h(.{ .fixed = body })
+                .child(elements.text(chip_label).text_role(.small).text_color(.accent)
+                .whitespace_nowrap()));
+        }
         var tip_buf: [512]u8 = undefined;
         var tw: std.Io.Writer = .fixed(&tip_buf);
         var qlines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, quote_slice, "\n"), '\n');
@@ -5866,11 +5837,11 @@ fn bubble(
             if (line_start >= q.lo and line_start < q.hi) continue;
         }
         const line_text = piece_of(part_of(line, row), line);
-        const box = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = at },
-            .height = .{ .fixed = body },
-            .align_y = if (std.mem.findScalar(u8, line_text, '@') != null) .center else .start,
-        });
+        const box = try ctx.make_id(@src(), .{ .number = at });
+        const line_open = elements.open(ctx);
+        var line_box = div().with_id(box).h(.{ .fixed = body });
+        if (std.mem.findScalar(u8, line_text, '@') != null) line_box = line_box.items_center();
+        const line_tree = try line_open.begin_and_close(ctx, line_box);
         view.selection.run(
             box,
             row.index,
@@ -5879,10 +5850,10 @@ fn bubble(
             line.start + line.piece_end,
         );
         try bubble_text(view, gpa, root, ctx, marks, &chips, row.index, at, line_text);
-        ymui.row_end(ctx);
+        line_tree.end(ctx);
     }
     try vertical_gap(ctx, @src(), row.index, bottom - border);
-    ymui.column_end(ctx);
+    bubble_tree.end(ctx);
 
     // reference: src/gui/app_layout.odin:649 (the shown images under the bubble, then the row
     // of the time and the actions)
@@ -6166,55 +6137,17 @@ fn draw_ref_card(ctx: *Context, at: ymui.metrics.Rect, ref: context_block.DiffRe
     const x = @max(8 * scale, @min(at.x + at.width - width, window.width - width - 8 * scale));
     var y = at.y + at.height + 6 * scale;
     if (y + height > window.height - 8 * scale) y = at.y - 6 * scale - height;
-    const card: ymui.element.BoxOptions = .{
-        .direction = .column,
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = height },
-        .fill = .surface,
-        .border = .thin,
-        .border_color = .border_focus,
-        .radius = .round,
-        .popup_shadow = true,
-        .clip_x = true,
-        .clip_y = true,
-    };
-    var declaration = ymui.element.box_declaration(ctx, card);
-    declaration.layout.padding.top = @intFromFloat(pad);
-    declaration.layout.padding.bottom = @intFromFloat(pad);
-    declaration.floating = .{
-        .attach_to = .root,
-        .offset = .{ .x = x, .y = y },
-        .z_index = ymui.layer.Layer.tooltip.z(),
-        .pointer_capture_mode = .passthrough,
-    };
-    const id = try ctx.make_id(@src(), .none);
-    try ctx.open(id, declaration, .{
-        .tag = try ctx.add_tag(id, "diff_ref_card"),
-        .color = card.fill,
-        .border = card.border,
-        .border_color = card.border_color,
-        .radius = card.radius,
-    });
-    defer ctx.close();
-    const inset: u16 = @intFromFloat(pad);
-    {
-        var path_row = ymui.element.box_declaration(ctx, .{
-            .width = .grow,
-            .height = .{ .fixed = small },
-            .clip_x = true,
-        });
-        path_row.layout.padding.left = inset;
-        path_row.layout.padding.right = inset;
-        try ctx.open(try ctx.make_id(@src(), .none), path_row, .{});
-        defer ctx.close();
-        _ = try ymui.label(ctx, @src(), ref.path, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-    }
-    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = 6 * scale } });
-    ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    // The pointer passes through: the chip under the card keeps its hover.
+    const card = div().anchored().left(x).top(y).layer(.tooltip).pointer_passthrough()
+        .tag("diff_ref_card").flex_col().w(.{ .fixed = width }).h(.{ .fixed = height })
+        .bg(.surface).border_1().border_color(.border_focus).rounded(.round)
+        .overflow_hidden().inset_y(pad)
+        .child(div().w(.grow).h(.{ .fixed = small }).overflow_x_hidden().inset_x(pad)
+            .child(elements.text(ref.path).text_role(.small).text_color(.muted)
+            .whitespace_nowrap()))
+        .child(div().h(.{ .fixed = 6 * scale }));
     var lines = std.mem.splitScalar(u8, rows, '\n');
     var index: u32 = 0;
     while (lines.next()) |line| : (index += 1) {
@@ -6222,26 +6155,17 @@ fn draw_ref_card(ctx: *Context, at: ymui.metrics.Rect, ref: context_block.DiffRe
         const fill: ymui.command.ColorToken = if (std.mem.startsWith(u8, line, "+"))
             .diff_add
         else if (std.mem.startsWith(u8, line, "-")) .diff_remove else .none;
-        var row = ymui.element.box_declaration(ctx, .{
-            .width = .grow,
-            .height = .{ .fixed = mono },
-            .fill = fill,
-            .clip_x = true,
-        });
-        row.layout.padding.left = inset;
-        row.layout.padding.right = inset;
-        const row_id = try ctx.make_id(@src(), .{ .number = index });
-        try ctx.open(row_id, row, .{ .color = fill });
-        defer ctx.close();
         var buffer: [REF_TIP_LINE_BYTES_MAX]u8 = undefined;
-        _ = try ymui.label(ctx, @src(), detab(line, &buffer), .{
-            .key = .{ .number = index },
-            .role = .mono,
-            .wrap = .none,
-        });
+        _ = card.child(div().key(index).w(.grow).h(.{ .fixed = mono }).bg(fill)
+            .overflow_x_hidden().inset_x(pad)
+            .child(elements.fmt_text("{s}", .{detab(line, &buffer)}).text_role(.mono)
+            .whitespace_nowrap()));
     }
-    if (!more) return;
-    _ = try ymui.label(ctx, @src(), "…", .{ .role = .mono, .color = .faint, .wrap = .none });
+    if (more) {
+        _ = card.child(elements.text("…").text_role(.mono).text_color(.faint)
+            .whitespace_nowrap());
+    }
+    try tree.lower(ctx, card);
 }
 
 /// `line` with each tab as four spaces, cut at the buffer.
@@ -7118,12 +7042,14 @@ fn draw_line(
                 // In pixels the sign keeps its own column, also while the line moves sideways,
                 // and the code starts after the sign gap: a context line's code takes the same x.
                 if (solid != .none) {
-                    _ = try ymui.label(ctx, @src(), text[0..1], .{
+                    var sign = elements.open(ctx);
+                    defer sign.close();
+                    try sign.lower(ctx, elements.label(text[0..1], .{
                         .role = .mono,
                         .color = solid,
                         .ink_override = diff_ink(ctx, solid),
                         .wrap = .none,
-                    });
+                    }));
                 } else {
                     try kit.Gap.put_w(ctx, @src(), ctx.text_size(.mono, " ").width);
                 }
@@ -7627,56 +7553,33 @@ fn draw_card(
     const scale = rich_scale(ctx);
     const pad = if (pixels) 12 * scale else 1;
     const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = first },
-        .tag = "turn_card",
-        .width = .{ .percent = 1 },
-        .fill = ctx.options.theme.title_fill,
-        .border = if (pixels) .thin else .none,
-        .border_color = .border,
-        .radius = .card,
-        .clip_x = true,
-    });
+    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().key(first)
+        .tag("turn_card").flex_col().w(.{ .percent = 1 }).bg(ctx.options.theme.title_fill)
+        .border(if (pixels) .thin else .none).border_color(.border).rounded(.card)
+        .overflow_x_hidden());
     var i = first;
     while (i <= last) : (i += 1) {
         const line = view.line_at(i);
         const b = band(view, ctx, i);
         if (line.kind == .card_head) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = i },
-                .width = .grow,
-                .height = .{ .fixed = b.body },
-                .align_y = .center,
-            });
             const fold_id = try ctx.make_id(@src(), .{ .number = i });
             const fold = try ymui.element.interact(ctx, @src(), fold_id, .{ .tab = null });
-            try ymui.element.box_open(ctx, fold_id, .{
-                .tag = "turn_card_fold",
-                .semantic = .button,
-                .width = .grow,
-                .height = .grow,
-                .align_y = .center,
-            });
-            try kit.Gap.put_w(ctx, @src(), pad);
-            _ = try ymui.label(ctx, @src(), if (open) "▾" else "▸", .{
-                .color = .muted,
-                .wrap = .none,
-            });
-            try kit.Gap.put_w(ctx, @src(), if (pixels) 2 * scale else 1);
             var title_bytes: [48]u8 = undefined;
             const title = if (card.files == 1)
                 "1 changed file"
             else
                 std.mem.print(&title_bytes, "{d} changed files", .{card.files}) catch unreachable;
-            _ = try ymui.label(ctx, @src(), title, .{ .color = .strong, .wrap = .none });
-            try kit.Gap.put_w(ctx, @src(), if (pixels) 8 * scale else 1);
-            const gap = if (pixels) 6 * scale else 1;
-            {
-                var tree = elements.open(ctx);
-                defer tree.close();
-                try tree.lower(ctx, kit.DiffStat.new(card.add, card.del, gap));
-            }
-            ymui.element.box_end(ctx);
+            const head = try elements.open(ctx).begin_and_close(ctx, div().key(i).w(.grow)
+                .h(.{ .fixed = b.body }).items_center()
+                .child(div().with_id(fold_id).hit(fold).tag("turn_card_fold").semantic(.button)
+                .w(.grow).h(.grow).items_center()
+                .child(kit.Gap.w(pad))
+                .child(elements.text(if (open) "▾" else "▸").text_color(.muted)
+                    .whitespace_nowrap())
+                .child(kit.Gap.w(if (pixels) 2 * scale else 1))
+                .child(elements.text(title).text_color(.strong).whitespace_nowrap())
+                .child(kit.Gap.w(if (pixels) 8 * scale else 1))
+                .child(kit.DiffStat.new(card.add, card.del, if (pixels) 6 * scale else 1))));
             if (fold.fired()) {
                 try view.toggle_card(gpa, row, card.turn, turn_card.BODY, open);
                 ctx.refresh(@src());
@@ -7689,7 +7592,7 @@ fn draw_card(
                 ctx.refresh(@src());
             }
             try kit.Gap.put_w(ctx, @src(), if (pixels) 6 * scale else 1);
-            ymui.row_end(ctx);
+            head.end(ctx);
             continue;
         }
         assert(line.kind == .card_node);
@@ -7699,43 +7602,29 @@ fn draw_card(
         const node_id = try ctx.make_id(@src(), .{ .number = i });
         const hit = try ymui.element.interact(ctx, @src(), node_id, .{ .tab = null });
         const depth: f32 = @floatFromInt(node.depth);
-        try ymui.element.box_open(ctx, node_id, .{
-            .tag = "turn_card_row",
-            .semantic = .button,
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .align_y = .center,
-            .fill = if (hit.hovered) .hover else .none,
-            .radius = .inner,
-        });
-        try kit.Gap.put_w(ctx, @src(), if (pixels) (12 + 16 * depth) * scale else 1 + 2 * depth);
-        if (node.is_dir) {
-            const folder_open = view.card_fold(card.turn, node.path, false);
-            _ = try ymui.label(ctx, @src(), if (folder_open) "▾" else "▸", .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-        } else {
-            try put_file_icon(ctx, node.name);
-        }
-        try kit.Gap.put_w(ctx, @src(), if (pixels) 6 * scale else 1);
-        _ = try ymui.label(ctx, @src(), node.name, .{
-            .role = .small,
-            .color = if (node.is_dir) .text else .muted,
-            .wrap = .none,
-        });
-        try ymui.spacer(ctx, @src(), .none);
+        const folder_open = node.is_dir and view.card_fold(card.turn, node.path, false);
         {
             var tree = elements.open(ctx);
             defer tree.close();
-            try tree.lower(ctx, kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1));
+            const mark = if (node.is_dir)
+                elements.text(if (folder_open) "▾" else "▸").text_role(.small)
+                    .text_color(.muted).whitespace_nowrap()
+            else
+                file_icon_of(node.name);
+            try tree.lower(ctx, div().with_id(node_id).hit(hit).tag("turn_card_row")
+                .semantic(.button).w(.grow).h(.{ .fixed = height }).items_center()
+                .bg(if (hit.hovered) .hover else .none).rounded(.inner)
+                .child(kit.Gap.w(if (pixels) (12 + 16 * depth) * scale else 1 + 2 * depth))
+                .child(mark)
+                .child(kit.Gap.w(if (pixels) 6 * scale else 1))
+                .child(elements.text(node.name).text_role(.small)
+                    .text_color(if (node.is_dir) .text else .muted).whitespace_nowrap())
+                .child(div().w(.grow).h(.grow))
+                .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1))
+                .child(kit.Gap.w(if (pixels) 16 * scale else 1)));
         }
-        try kit.Gap.put_w(ctx, @src(), if (pixels) 16 * scale else 1);
-        ymui.element.box_end(ctx);
         if (hit.fired()) {
             if (node.is_dir) {
-                const folder_open = view.card_fold(card.turn, node.path, false);
                 try view.toggle_card(gpa, row, card.turn, node.path, folder_open);
             } else {
                 view.request_open_diff(card.number, node.path);
@@ -7744,7 +7633,7 @@ fn draw_card(
         }
         if (b.body > height) try vertical_gap(ctx, @src(), i, b.body - height);
     }
-    ymui.column_end(ctx);
+    card_tree.end(ctx);
     return last;
 }
 
@@ -7817,9 +7706,9 @@ const LinkSite = struct {
         const row_key = hash(site.view.link_epoch, site.row.id);
         const offset: u32 = @intCast(shown.ptr - site.row.body.ptr);
         const key = hash(hash(hash(row_key, std.mem.asBytes(&offset)), shown), url.bytes);
-        const id = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = key } });
-        _ = try ymui.label(ctx, @src(), shown, options);
-        ymui.row_end(ctx);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const id = try tree.lower_id(ctx, div().key(key).child(elements.label(shown, options)));
         var target = ctx.target_of(id) orelse return;
         target.clip = ctx.box_of(site.view.last_list) orelse return;
         if (site.column != .none) {
@@ -7900,12 +7789,10 @@ fn draw_inline_color(
         switch (span.kind) {
             .text => if (std.mem.trimStart(u8, shown, " ").len == 0) {
                 // A label of only spaces has no height: the spaces are a blank box.
-                _ = try ymui.box_begin(ctx, @src(), .{
-                    .key = .{ .number = count },
-                    .width = .{ .fixed = ctx.text_advance(.ui, shown) },
-                    .height = .{ .fixed = ctx.metrics.line },
-                });
-                ymui.box_end(ctx);
+                var tree = elements.open(ctx);
+                defer tree.close();
+                try tree.lower(ctx, div().key(count).w(.{ .fixed = ctx.text_advance(.ui, shown) })
+                    .h(.{ .fixed = ctx.metrics.line }));
                 continue;
             },
             .code, .path => {
@@ -7915,14 +7802,15 @@ fn draw_inline_color(
                 const pixels = ctx.metrics.unit == .pixel;
                 const pad: f32 = if (file) rich.FILE_PAD else rich.CODE_PAD;
                 if (pixels) try kit.Gap.put_w(ctx, @src(), pad * rich_scale(ctx));
-                if (file) {
-                    if (pixels) _ = try ymui.row_begin(ctx, @src(), .{
-                        .width = .{ .fixed = rich.FILE_ICON_SLOT * rich_scale(ctx) },
-                    });
-                    try put_file_icon(ctx, shown);
-                    if (pixels) ymui.row_end(ctx);
-                    if (pixels) try file_chip_action(site.view, ctx, diff, chip, shown);
-                }
+                if (file and pixels) {
+                    const slot = rich.FILE_ICON_SLOT * rich_scale(ctx);
+                    {
+                        var tree = elements.open(ctx);
+                        defer tree.close();
+                        try tree.lower(ctx, div().w(.{ .fixed = slot }).child(file_icon_of(shown)));
+                    }
+                    try file_chip_action(site.view, ctx, diff, chip, shown);
+                } else if (file) try put_file_icon(ctx, shown);
                 options.role = if (file) .ui else .mono;
                 try marks.label(
                     ctx,
@@ -7959,11 +7847,10 @@ fn draw_inline_color(
             shown;
         try marks.label(ctx, @src(), body, options);
         if (body.len < shown.len) {
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = count },
-                .width = .{ .fixed = ctx.text_advance(.ui, shown[body.len..]) },
-            });
-            ymui.box_end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            const rest = ctx.text_advance(.ui, shown[body.len..]);
+            try tree.lower(ctx, div().key(count).w(.{ .fixed = rest }));
         }
     }
 }
