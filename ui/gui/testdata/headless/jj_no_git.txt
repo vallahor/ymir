@@ -1,9 +1,0 @@
-# A jj repo that git does not see (fixture jj_no_git.sh): the Git panel tells how to make it work.
-size 1400 900
-wait "Send a prompt to start"
-click "<Plus>"
-wait "=Git"
-click "=Git"
-wait "Not a git repository" 5000
-wait "This jj repository has no git working copy" 5000
-quit

@@ -3,7 +3,6 @@
 real_approval: the fake provider has no --rules (the model's write call)
 real_reconnect: right pane: no host strip and no Restart host flow
 a11y_keys_commits: right pane: no git branches view: does not draw "=main" (line 4)
-a11y_keys_diff: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
 a11y_keys_menus: workers fixture runs; fails at line 9: still drawn after 5000 ms
 a11y_keys_tips: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
 a11y_status: sidebar: no project groups: does not draw "No Project" (line 17)
@@ -19,54 +18,26 @@ center_tabs: workers fixture runs; fails at line 13: not drawn: "=Unnamed worker
 claim_notices: does not draw "Working on it." (line 12)
 code_blocks: drawn 1 times, want none (line 18)
 code_run: does not draw "<Play>" (line 11)
-compact_counts_zero: the Changes view (git): does not draw "=Changes" (line 12)
 compact_live_chat: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 complete_reference_chip: workers fixture runs; fails at line 8: not drawn: "Worker reference" #2; needs worker tabs that open on their own (reference wtabs_adopt, src/gui/app_workers.odin:662); this GUI opens a worker tab only on click (decision zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t)
 context_meter_unknown: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 context_reduction_estimates: does not draw "History summarized · ~145,123 → ~98,765 tokens" (line 7)
 context_tokens: paste file src/gui/app_tokens.odin: FileNotFound (line 5)
-count_scope: the Changes view (git): does not draw "=Changes" (line 11)
 ctx_compress: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 dial: does not draw "Balanced ▾" (line 6)
 diff_copy: does not draw "a.txt" (line 18)
 diff_files: does not draw "a.txt" (line 18)
-diff_find: git branches (the work folder is no git repo): does not draw "=feat" (line 19)
-diff_hscroll: git branches (the work folder is no git repo): does not draw "=feat" (line 15)
-diff_readonly: right pane: the Changes view (git): does not draw "=Changes" (line 4)
 diff_select: does not draw "a.txt" (line 20)
-diff_show_file: right pane: the Changes view (git): does not draw "plan.md" (line 5)
-diff_source: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
-diff_toolbar: right pane: the Changes view (git): does not draw "a_big.txt" (line 6)
 edit_counts: the Show Work toggle: does not draw "Show Work" (line 16)
 error_line: does not draw "retry 1/10: 502 · upstream/network reset" (line 10)
 files_view: the file view has no line pick on the numbers: does not draw "Add to prompt" (line 30)
 find_tool_output: the tool-group row (N tools): does not draw "2 tools" (line 21)
 first_run: the reference start screen (the project name and the provider setup): does not draw "launch" (line 5)
 footers: does not draw "what time is it" (line 18)
-git_branches: a git/jj view: stays skipped
-git_cherry_conflict: a git/jj view: stays skipped
-git_commits: a git/jj view: stays skipped
-git_merge_banner: a git/jj view: stays skipped
-git_panel: a git/jj view: stays skipped
-git_panel_confirm: a git/jj view: stays skipped
-git_panel_files: a git/jj view: stays skipped
-git_panel_keys: a git/jj view: stays skipped
-git_panel_open: a git/jj view: stays skipped
-git_panel_rename: a git/jj view: stays skipped
-git_panel_tabs: a git/jj view: stays skipped
-git_stash_renumber: a git/jj view: stays skipped
-git_w1_commit: a git/jj view: stays skipped
-git_w1_stage: a git/jj view: stays skipped
 grammars_notice: needs host state: grammars
 held_continue: UnknownEventType agent (line 7)
 human_agent_cards: planner fixture runs; fails at line 11: not drawn: "=worker" #1
 images: timeline: the tool-group row (N tools): does not draw "1 tools" (line 5)
-jj_conflict: a git/jj view: stays skipped
-jj_diff_readonly: a git/jj view: stays skipped
-jj_flow: a git/jj view: stays skipped
-jj_no_git: a git/jj view: stays skipped
-jj_panel_tabs: a git/jj view: stays skipped
-jj_rewrite: a git/jj view: stays skipped
 lua_display: timeline: draws "1 tool", not "1 tools" (line 12); its agent lines send no `x-ymir/lua_display` update and the GUI has no Lua formatter (the server formats)
 memory_release: sidebar: no "Show N more" row (line 6)
 mention_chips: composer: the composer sent no prompt (line 4: slash command, mention or queue)
@@ -81,7 +52,6 @@ microui_planner: planner fixture runs; fails at line 6: not drawn: "=worker: Cou
 more_payload: UnknownCommandType agent (line 9)
 more_profiler: workers fixture runs; fails at line 6: not drawn: "Measure the session" #1; needs a profiler fixture: the host fixture has no data for the reference's more_profiler.sh
 native_executed: the tool-group row (N tools): does not draw "1 tools" (line 12)
-nested_diff_patch: the Changes view (git): does not draw "=Changes" (line 12)
 notice_batch: does not draw "yw_one · Message → me" (line 5)
 offline_baseline: needs host state: grammars
 openai_zai_providers: out of scope: this build has no openai-codex provider (user decision)
@@ -97,17 +67,12 @@ p246_matrix/rich: does not draw "P246_RICH_ONE_DONE" (line 4)
 p246_matrix/stop: does not draw "<Square>" (line 2)
 p246_matrix/worker_plan: does not draw "The agent wants 64 workers" (line 4)
 palette_actions: the Actions menu: does not draw "Actions" (line 5)
-panel_btn_style: right pane: the Changes view (git): does not draw "a_big.txt" (line 6)
-panel_keep: right pane: the Changes view (git): does not draw "a01.txt" (line 8)
 panel_keep_worker: workers fixture runs; fails at line 9: not drawn: "a01.txt" #1
-panel_max: right pane: the Changes view (git): does not draw "a_big.txt" (line 5)
 plan_running: planner fixture runs; fails at line 15: not drawn: "The grammar lives in parse.odin" #1; needs plan summary, brief and session on the wire and in the plan views (HF WIP a51e341f, dropped)
 plan_tab: planner fixture runs; fails at line 24: not drawn: "Two workers split it" #1; needs plan summary, brief and session on the wire and in the plan views (HF WIP a51e341f, dropped)
 plugins_client: menus: no client plugins in the palette: does not draw "A client-only palette callback" (line 6)
 pr_detail: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 pr_error: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-pr_list: a git/jj view: the + launcher has no Pull requests (user decision, docs/gui-parity.md:23)
-pr_list_keys: a git/jj view: the + launcher has no Pull requests (user decision, docs/gui-parity.md:23)
 pr_none: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 providers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 qa2_bg_events: timeline: no ask_user card (=Block, line 20)
@@ -151,7 +116,6 @@ tool_output: drawn 1 times, want none (line 16)
 tooltip: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
 usage_gpt: needs host state: usage
 usage_gpt_error: needs host state: usage
-view_keep: right pane: no Git panel: does not draw "<Plus>" (line 13)
 vis2_agent_signal: does not draw "The agent was stopped by SIGKILL" (line 4)
 vis2_worker_result: workers fixture runs; fails at line 22: not drawn: "=Unnamed worker" #1; needs worker tabs that open on their own (reference wtabs_adopt, src/gui/app_workers.odin:662); this GUI opens a worker tab only on click (decision zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t)
 vis3_turn: the opened "5 tools" group does not draw "+1" (line 59)
@@ -159,12 +123,9 @@ vis_delegate_wait: the tool-group row (N tools): does not draw "2 tools" (line 1
 vis_working_holds: does not draw "error: 529 overloaded_error" (line 14)
 wave1_files_btns: right pane: no Files view: does not draw "=README.md" (line 6)
 wave1_pr_btns: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-wave1_stage_btns: right pane: a git/jj view: does not draw "<Plus>" (line 5)
-wave2_diff_menus: git branches (the work folder is no git repo): does not draw "=feat" (line 17)
 wave2_menus: sidebar: the session context menu: does not draw "Mark as unread" (line 7)
 wave3_end_shortcuts: sidebar: the session context menu: does not draw "=End session" (line 9)
 wave3_order: the session … menu: does not draw "<Ellipsis>" (line 8)
-wave3_surf_keys: git branches (the work folder is no git repo): does not draw "=feat" (line 18)
 worker_assigned_plan: planner fixture runs; fails at line 4: not drawn: "=worker: Count" #2; needs worker tabs that open on their own (reference wtabs_adopt, src/gui/app_workers.odin:662); this GUI opens a worker tab only on click (decision zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t)
 worker_chrome_cleanup: workers fixture runs; fails at line 5: not drawn: "Cleanup pending" #1
 worker_detail: workers fixture runs; fails at line 10: not drawn: "worker: Count" #2; needs worker tabs that open on their own (reference wtabs_adopt, src/gui/app_workers.odin:662); this GUI opens a worker tab only on click (decision zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t)
@@ -188,4 +149,3 @@ workers_cleanup: workers fixture runs; fails at line 25: not drawn: "=Unnamed wo
 workers_near: workers fixture runs; fails at line 5: the app sent no prompt in 5000 ms
 wrap_lines: the tool-group row (N tools): does not draw "1 tools" (line 40)
 ymir_worker_model: workers fixture runs; fails at line 10: not drawn: "Tune the model" #2; needs worker tabs that open on their own (reference wtabs_adopt, src/gui/app_workers.odin:662); this GUI opens a worker tab only on click (decision zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t)
-ymui_buttons: right pane: the Changes view (git): does not draw "a_big.txt" (line 6)
