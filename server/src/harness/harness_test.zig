@@ -101,6 +101,13 @@ const Fixture = struct {
         });
     }
 
+    /// Makes the root a checkout of its own. A missing-path hint looks for the same name in
+    /// the checkout that holds the path; without this, that is the live checkout around
+    /// .zig-cache, up to 50 000 entries for each miss.
+    fn own_checkout(fixture: *Fixture) !void {
+        try fixture.tmp.dir.createDirPath(testing.io, "root/.git");
+    }
+
     fn deinit(fixture: *Fixture) void {
         fixture.harness.deinit();
         fixture.arena_state.deinit();
@@ -2522,6 +2529,7 @@ test "harness: grep and find keep a spaced scope; a missing root or a file stays
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    try fixture.own_checkout();
     const arena = fixture.arena_state.allocator();
     try put_file(fixture.root, "Case Space/Keep.odin", "syntax.Kind\n.Comment\nsyntax_color\n");
     try put_file(fixture.root, "Case Space/drop.txt", "syntax_color\n");
@@ -2788,10 +2796,12 @@ test "harness: a path inside the root shows relative, a path outside stays absol
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    try fixture.own_checkout();
     const arena = fixture.arena_state.allocator();
     const io = testing.io;
     var other_dir = testing.tmpDir(.{});
     defer other_dir.cleanup();
+    try other_dir.dir.createDirPath(io, ".git");
     const other = try paths.real_path(
         arena,
         io,
@@ -3076,6 +3086,7 @@ test "harness: a missing path names the nearest folder and its close names" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    try fixture.own_checkout();
     const arena = fixture.arena_state.allocator();
     const root = fixture.root;
     const names =
@@ -3144,6 +3155,7 @@ test "harness: a missing read shows the path relative in each read mode" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    try fixture.own_checkout();
     const arena = fixture.arena_state.allocator();
     const root = fixture.root;
     try put_file(root, "src/gui/app_md_view.odin", "package gui\n");
@@ -3221,6 +3233,7 @@ test "harness: path guesses do not replace a piece path or name a refused candid
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    try fixture.own_checkout();
     const arena = fixture.arena_state.allocator();
     try put_file(fixture.root, "src/only.txt", "unique text\n");
     const piece = fixture.harness.run(arena, .read,

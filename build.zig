@@ -287,6 +287,10 @@ pub fn build(b: *std.Build) void {
         "conformance",
         "Run the script corpus (NAME... after -- limits it)",
     ).dependOn(&conformance.step);
+    // The gate compiles this server in its test step, in the build slot that the long server
+    // test run leaves free; its conformance step then only runs the corpus.
+    b.step("conformance_server", "Compile the server that conformance runs")
+        .dependOn(&conformance_exe.step);
     const doc_check = gate_run(b, "doc_check");
     doc_check.addArtifactArg(exe);
     // The doc check builds the C plugin example of docs/plugins.md with this zig and runs the
@@ -497,6 +501,43 @@ pub fn build(b: *std.Build) void {
         .test_step = test_step,
         .check = check,
     });
+    // `zig build test_times [-Dgui] [-Dfilter=NAME] [-Dtest_times_count=N]`: each test of the
+    // test step run alone through the test runner protocol, the slowest first
+    // (tools/test_times.zig).
+    const test_times = b.addRunArtifact(tool_exe(b, "test_times"));
+    test_times.setCwd(b.path("."));
+    test_times.has_side_effects = true;
+    const slowest = b.option(u32, "test_times_count", "test_times: the slowest tests shown " ++
+        "(default 25)") orelse 25;
+    test_times.addArg(b.fmt("{d}", .{slowest}));
+    add_test_binaries(test_times, test_step);
+    b.step("test_times", "Time each test of the test step alone, the slowest first")
+        .dependOn(&test_times.step);
+}
+
+/// Adds LABEL BIN to `run` for each test binary that `test_step` runs, also through the
+/// steps it depends on (ui_test). LABEL is the root source file of the test module.
+fn add_test_binaries(run: *std.Build.Step.Run, test_step: *std.Build.Step) void {
+    const DEPTH_MAX = 4;
+    var stack: [DEPTH_MAX]*std.Build.Step = undefined;
+    stack[0] = test_step;
+    var depth: usize = 1;
+    while (depth > 0) {
+        depth -= 1;
+        for (stack[depth].dependencies.items) |dependency| {
+            if (dependency.cast(std.Build.Step.Run)) |test_run| {
+                const compile = test_run.producer orelse continue;
+                if (compile.kind != .@"test") continue;
+                const root = compile.root_module.root_source_file orelse continue;
+                run.addArg(root.getDisplayName());
+                run.addArtifactArg(compile);
+            } else if (dependency.tag == .top_level) {
+                if (depth == DEPTH_MAX) std.process.fatal("test_times: steps nest too deep", .{});
+                stack[depth] = dependency;
+                depth += 1;
+            }
+        }
+    }
 }
 
 /// The step that installs fff, the file finder library that ymir-server loads from beside its
@@ -1558,6 +1599,7 @@ fn gate_run(b: *std.Build, name: []const u8) *std.Build.Step.Run {
 /// tests, and `zig build test` runs the tests.
 const TOOL_ROOTS = [_][]const u8{
     "plugin_check",
+    "test_times",
     "gui_pacing_probe",
     "gui_scroll_probe",
     "p0_driver",

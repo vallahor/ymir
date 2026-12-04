@@ -4514,6 +4514,8 @@ test "read defs: bounded_read defaults, errors, direct cancel ignored, batch can
     // This reference directory has only the file "a".
     try fixture.tmp.dir.deleteTree(testing.io, "src");
     try fixture.put("a", "first\r\nsecond\n");
+    // A checkout of its own: the miss hint looks for the same name in it, not in the live one.
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
     // A direct read never checks the cancel flag; a batch checks it before the start.
     var stop: std.atomic.Value(bool) = .init(true);
     fixture.context.stop = &stop;
