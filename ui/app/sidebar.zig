@@ -226,13 +226,13 @@ pub const RowStatus = enum(u8) { idle, unread, running, waiting, failed };
 /// A session's main agent supervises its workers: the row shows the supervisor's icon, and
 /// the status changes only its color (lesson 205).
 pub const StatusMark = struct {
-    icon: Icon = .workflow,
+    icon: Icon = .pyramid,
     color: ColorToken,
 };
 
 pub fn status_icon(status: RowStatus) StatusMark {
     return .{
-        .icon = worker_activity.worker_role_icon(.supervisor, .unknown),
+        .icon = .pyramid,
         .color = status_color(status),
     };
 }
@@ -3018,7 +3018,7 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
     if (!btw.oracle) {
         try line.lower(ctx, kit.Gap.w(indent));
         const arrow = try worker_arrow_icon(ctx, sizes, .corner_down_right, .faint);
-        // A side conversation, not a worker: the diamond names a worker (lesson 205).
+        // A side conversation, not a worker: the square names a worker (lesson 205).
         try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
         ctx.align_icon_to_capital(arrow, try line.lower_id(ctx, kit.SideRow.meta("/btw", ink)));
