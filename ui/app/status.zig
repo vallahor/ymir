@@ -121,13 +121,6 @@ pub const SETTINGS = [_]Setting{
         .values = &.{ "on", "reads", "off" },
     },
     .{
-        .key = "driver",
-        .about = "the backend of new sessions",
-        .scope = .global,
-        .values = &.{ "ymir", "claude-code", "antigravity" },
-        .labels = &.{ "ymir", "Claude Code", "Antigravity" },
-    },
-    .{
         .key = "codemode_preferred",
         .about = "the tool texts prefer codemode",
         .type = .boolean,
@@ -179,21 +172,6 @@ pub const SETTING_KEYS: [SETTINGS.len][]const u8 = keys: {
 };
 
 pub const THINKING_SETTING = setting_index("thinking").?;
-pub const DRIVER_SETTING = setting_index("driver").?;
-
-pub const Driver = enum(u8) {
-    ymir,
-    @"claude-code",
-    antigravity,
-
-    pub fn backend_name(d: Driver) ?[]const u8 {
-        return switch (d) {
-            .ymir => null,
-            .@"claude-code" => "claude-code",
-            .antigravity => "antigravity",
-        };
-    }
-};
 const THINKING_SOURCES: std.EnumArray(wire.SettingLayer, []const u8) = .init(.{
     .default = "",
     .session = "",
@@ -300,9 +278,6 @@ comptime {
     assert(SETTINGS.len < std.math.maxInt(u8));
     for (std.enums.values(Thinking), SETTINGS[THINKING_SETTING].values) |level, name| {
         assert(std.mem.eql(u8, @tagName(level), name));
-    }
-    for (std.enums.values(Driver), SETTINGS[DRIVER_SETTING].values) |d, name| {
-        assert(std.mem.eql(u8, @tagName(d), name));
     }
     for (SETTINGS) |setting| assert(setting.values.len < std.math.maxInt(u8));
 }
@@ -522,11 +497,6 @@ pub const Status = struct {
 
     pub fn model(status: *const Status) []const u8 {
         return status.model_bytes[0..status.model_len];
-    }
-
-    pub fn driver(status: *const Status) Driver {
-        const index = status.current[DRIVER_SETTING] orelse return .ymir;
-        return @fromBackingInt(index);
     }
 
     pub fn is_claude_code(status: *const Status) bool {
@@ -1449,20 +1419,9 @@ test "status: a setting value maps to its index; the model and the stats are kep
     try testing.expect(!status.terminal_focused);
 }
 
-// no reference test: Zig GUI antigravity and claude-code backend driver and thinking support
-test "status: driver setting, thinking provider and backend checks support antigravity" {
+test "status: thinking provider and backend model checks support antigravity" {
     var status: Status = .{};
-    try testing.expectEqual(Driver.ymir, status.driver());
-    try testing.expectEqual(@as(?[]const u8, null), status.driver().backend_name());
-
-    status.set_setting(.{ .key = "driver", .value = .{ .string = "claude-code" } });
-    try testing.expectEqual(Driver.@"claude-code", status.driver());
-    try testing.expectEqualStrings("claude-code", status.driver().backend_name().?);
-
-    status.set_setting(.{ .key = "driver", .value = .{ .string = "antigravity" } });
-    try testing.expectEqual(Driver.antigravity, status.driver());
-    try testing.expectEqualStrings("antigravity", status.driver().backend_name().?);
-    try testing.expectEqualStrings("Antigravity", SETTINGS[DRIVER_SETTING].labels.?[2]);
+    try testing.expectEqual(@as(?u8, null), setting_index("driver"));
 
     status.set_setting(.{ .key = "model", .value = .{ .string = "antigravity/default" } });
     try testing.expect(status.is_antigravity());

@@ -37,10 +37,6 @@ pub const NotifyMode = enum {
     flash,
     system,
 };
-pub const Driver = enum {
-    ymir,
-    claude,
-};
 pub const StartAt = enum {
     launch,
     git_root,
@@ -139,7 +135,6 @@ pub const Settings = struct {
     vcs: VcsMode = .auto,
     side_active_only: bool = false,
     ctx: Context = .{},
-    driver: Driver = .ymir,
     start_at: StartAt = .launch,
     search: SearchTool = .fff,
     stub_days: i32 = 30,

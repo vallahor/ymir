@@ -613,13 +613,9 @@ pub const HandoffItem = union(enum) {
 /// handoff (reference: src/gui/app_providers.odin:613).
 pub fn handoff_text(
     writer: *std.Io.Writer,
-    driver: state_file.Driver,
+    driver_name: []const u8,
     items: []const HandoffItem,
 ) std.Io.Writer.Error!void {
-    const driver_name: []const u8 = switch (driver) {
-        .claude => "Claude Code",
-        .ymir => "ymir",
-    };
     var written: usize = 0;
     const head_prefix = "[Continued from a session that ";
     const head_suffix = " ran. What it did:]";
@@ -1645,7 +1641,7 @@ test "settings providers: auth state helpers, model merge, and handoff summary" 
 test "settings providers: handoff_text summarizes asks, files, commands, and last answer" {
     var buf: [HANDOFF_MAX + 128]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    try handoff_text(&w, .claude, &.{
+    try handoff_text(&w, "Claude Code", &.{
         .{ .user = "Fix the build" },
         .{ .edit_file = "ui/app/settings_providers.zig" },
         .{ .edit_file = "ui/app/settings_providers.zig" },
