@@ -1759,6 +1759,7 @@ pub const WorkerInfo = struct {
     result: []const u8 = "",
     @"error": []const u8 = "",
     plan_summary: ?WorkerPlanSummary = null,
+    running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
 };
 
 /// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.

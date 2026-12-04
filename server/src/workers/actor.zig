@@ -704,7 +704,11 @@ fn tool_seen(actor: *Actor, a: Activity, now_ms: i64, out: *Effects) Error!void 
     const same = a.tool and run.tool_since_ms > 0 and
         std.mem.eql(u8, run.tool_name, a.name) and std.mem.eql(u8, run.tool_call, a.call);
     if (!same) {
-        if (run.long_running) try out.add(.{ .persist = a.run });
+        if (a.tool or run.tool_since_ms > 0) {
+            // Publish the new call (or its end), not repeated output of the same call.
+            entry.shown = null;
+            try out.add(.{ .persist = a.run });
+        }
         long_end(run);
         try run.set(actor.gpa, "tool_name", if (a.tool) a.name else "");
         try run.set(actor.gpa, "tool_call", if (a.tool) a.call else "");

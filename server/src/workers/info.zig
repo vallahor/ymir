@@ -105,6 +105,10 @@ pub fn from_run(
         .result = run.result,
         .@"error" = run.@"error",
         .plan_summary = plan_summary,
+        .running_tool = if (run.state == .running and run.tool_since_ms > 0) .{
+            .call = if (run.tool_call.len > 0) run.tool_call else run.tool_name,
+            .since_ms = run.tool_since_ms,
+        } else null,
     };
 }
 
