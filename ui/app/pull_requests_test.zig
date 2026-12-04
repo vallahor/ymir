@@ -188,7 +188,10 @@ test "Pull requests: Tab reveals a clipped row; Enter and Space open the numbere
     try testing.expectEqual(@as(gh.Number, @fromBackingInt(@intCast(8))), s.app.pulls.selected.?);
     try testing.expect(try s.answer());
     try testing.expect(s.shows("main ← deps"));
-    try s.click("files_back");
+    try s.click("panel_tab");
+    // The panel tab is a Tab stop and keeps the focus; Escape leaves it, and Shift+Tab then
+    // wraps to the last row.
+    try s.press(.escape, .{});
     try s.press(.tab, .{ .shift = true });
     try s.renderer.type_char(' ');
     try s.draw();
