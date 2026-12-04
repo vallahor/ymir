@@ -33,6 +33,7 @@ const secret_mask = @import("../agent/secret_mask.zig");
 const claude_settings = @import("claude_settings.zig");
 const products = @import("../backend/products.zig");
 const notes = @import("../agent/notes.zig");
+const claude_catalog = @import("claude_catalog.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
@@ -68,8 +69,8 @@ pub const PROVIDER = "claude-code";
 /// The context window that the backend reports for each of Claude's models (the app's
 /// CLAUDE_WINDOW).
 pub const WINDOW: i64 = 200_000;
-/// The models that Claude Code runs (`claude-code/<id>`): the aliases of its `--model`, and
-/// the full ids of models that have no alias.
+/// The seed of Claude Code's model list (`claude-code/<id>`): shown only while the route has no
+/// cache file (`claude_catalog`). It never gates use: any valid id is sent.
 pub const MODELS = [_]agent_module.Model{
     .{
         .provider = PROVIDER,
@@ -478,7 +479,7 @@ pub const BackendAgent = struct {
         if (!backend_agent.has_drivers()) {
             return switch (backend_agent.backend) {
                 .ymir, .fake => backend_agent.native.usable(arena, model),
-                .@"claude-code" => agent_module.listed(&MODELS, model),
+                .@"claude-code" => claude_catalog.usable(model),
                 .antigravity => backend_agent.native.usable(arena, model),
             };
         }
@@ -491,7 +492,7 @@ pub const BackendAgent = struct {
                 .@"claude-code" => if (backend_agent.claude_driver) |drv|
                     drv.usable(arena, model)
                 else
-                    agent_module.listed(&MODELS, model),
+                    claude_catalog.usable(model),
                 .ymir, .fake => backend_agent.native.usable(arena, model),
             };
         }

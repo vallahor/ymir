@@ -504,12 +504,9 @@ fn file_path(
 
 pub const WriteError = error{ OutOfMemory, NameTooLong, WriteFailed };
 
-/// Writes the cache file of `list` through a temp file and a rename. The folder is made
-/// 0700 and the file 0600. The caller holds the route's lock.
-pub fn write(io: std.Io, scratch: Allocator, dir: []const u8, list: *const List) WriteError!void {
+/// Makes the cache folder (0700) and its parents.
+pub fn make_dir(io: std.Io, dir: []const u8) error{WriteFailed}!void {
     assert(dir.len > 0);
-    if (!route_valid(list.route)) return error.WriteFailed;
-    const bytes = try encode(scratch, list);
     if (std.fs.path.dirname(dir)) |parent| {
         std.Io.Dir.cwd().createDirPath(io, parent) catch return error.WriteFailed;
     }
@@ -517,6 +514,15 @@ pub fn write(io: std.Io, scratch: Allocator, dir: []const u8, list: *const List)
         error.PathAlreadyExists => {},
         else => return error.WriteFailed,
     };
+}
+
+/// Writes the cache file of `list` through a temp file and a rename. The folder is made
+/// 0700 and the file 0600. The caller holds the route's lock.
+pub fn write(io: std.Io, scratch: Allocator, dir: []const u8, list: *const List) WriteError!void {
+    assert(dir.len > 0);
+    if (!route_valid(list.route)) return error.WriteFailed;
+    const bytes = try encode(scratch, list);
+    try make_dir(io, dir);
     var temp_buffer: [std.fs.max_path_bytes]u8 = undefined;
     var list_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const temp = try file_path(&temp_buffer, dir, list.route, .temp);

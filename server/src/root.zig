@@ -385,6 +385,7 @@ test {
     _ = @import("runner/codemode_text_golden_test.zig");
     _ = @import("runner/claude.zig");
     _ = @import("runner/claude_test.zig");
+    _ = @import("runner/claude_catalog.zig");
     _ = @import("runner/claude_settings_test.zig");
     _ = @import("runner/backend_driver.zig");
     // These tests start shell scripts and talk over Unix sockets; the backend child refuses
