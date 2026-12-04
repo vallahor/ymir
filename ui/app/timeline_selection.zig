@@ -43,6 +43,8 @@ pub const Position = struct {
 
 pub const Run = struct {
     box: ymui.Id,
+    /// Inline segments share their wrapped line's vertical hit band.
+    line_box: ymui.Id = .none,
     clip_box: ymui.Id = .none,
     start: Position,
     end: u32,
@@ -122,21 +124,6 @@ fn byte_at_mono_x(line: []const u8, local_x: f32, cell_width: f32) u32 {
     return @intCast(line.len);
 }
 
-fn byte_at_ui_x(ctx: *Context, role: ymui.metrics.TextRole, bytes: []const u8, x: f32) u32 {
-    if (x <= 0 or bytes.len == 0) return 0;
-    const measure = ctx.measure orelse return 0;
-    var at: u32 = 0;
-    var left: f32 = 0;
-    while (at < bytes.len) {
-        const after = at + ymui.text_wrap.cut_start(measure, role, bytes[at..], 1e-9);
-        const right = ctx.text_advance(role, bytes[0..after]);
-        if (x < (left + right) / 2) break;
-        at = after;
-        left = right;
-    }
-    return at;
-}
-
 fn rect_of(box: Rect) markdown.Rect {
     return .{ .x = box.x, .y = box.y, .w = box.width, .h = box.height };
 }
@@ -163,6 +150,10 @@ fn hit(
         const row = timeline.row(@backingInt(r.start.row));
         if (r.end > row.body.len or r.start.byte > r.end) continue;
         const bytes = row.body[r.start.byte..r.end];
+        const line = if (r.line_box == .none)
+            target.box
+        else
+            ctx.box_of(r.line_box) orelse continue;
         const base_x = target.box.x + r.left_inset;
         const op_r: markdown.Rect = if (r.clipped_code) .{
             .x = base_x - r.scroll_x,
@@ -171,9 +162,9 @@ fn hit(
             .h = target.box.height,
         } else .{
             .x = base_x,
-            .y = target.box.y,
+            .y = line.y,
             .w = @max(target.box.width - r.left_inset, 0),
-            .h = target.box.height,
+            .h = line.height,
         };
         const clip_r: markdown.Rect = if (r.clipped_code) blk: {
             const view_w = if (r.view_width > 0)
@@ -204,10 +195,10 @@ fn hit(
             if (p.x < vis.x - pad_x or p.x > vis.x + vis.w + pad_x) continue;
         }
         if (ch.score >= best_score) continue;
-        const at: u32 = if (r.clipped_code or r.role == .mono) blk: {
+        const at: u32 = if (r.line_box == .none and r.role == .mono) blk: {
             const cell_w = ctx.text_advance(.mono, " ");
             break :blk byte_at_mono_x(bytes, ch.local_x, cell_w);
-        } else byte_at_ui_x(ctx, r.role, bytes, ch.local_x);
+        } else ymui.text_wrap.nearest_edge(ctx.measure.?, r.role, bytes, ch.local_x);
         var position = r.start;
         position.byte += at;
         best = .{ .box = r.box, .position = position };
