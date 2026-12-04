@@ -286,6 +286,7 @@ pub const Child = struct {
     owner: u32,
     index: u32,
     depth: u8 = 0,
+    has_detail: bool = false,
 };
 
 pub const SideChild = struct {
@@ -1490,11 +1491,13 @@ fn add_children(app: *App, owner: u32, card: bool) void {
             worker_depth(app.workers.meta[entry.index].kind, app.workers.session_id(entry.index))
         else
             app.side.background.meta[entry.index].depth;
+        const has_detail = is_cur and app.workers.meta[entry.index].has_now_detail();
         app.side.add(.{
             .line = .{ .child = .{
                 .owner = owner,
                 .index = entry.index,
                 .depth = base_depth +| entry.depth,
+                .has_detail = has_detail,
             } },
             .card = card,
         });
@@ -1759,6 +1762,7 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
     else
         "";
     const state = if (current) app.workers.states[i] else app.side.background.states[i];
+    var now_buffers: worker_activity.NowBuffers = .{};
     var worker: sidebar_card.Worker = .{
         .title = if (title.len > 0) title else "Unnamed worker",
         .id = run,
@@ -1773,6 +1777,10 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
         worker.snapshot = app.workers.snapshot(i);
         worker.result = app.workers.meta[i].result.get();
         worker.progress = app.workers.meta[i].plan_summary.get();
+        worker.now = worker_activity.worker_now(
+            app.workers.meta[i].now_facts(worker.snapshot.?, app.wall_ms),
+            &now_buffers,
+        );
         if (app.workers.meta[i].ended_ms > 0) {
             worker.ended_s = @divTrunc(app.workers.meta[i].ended_ms, 1000);
         }
@@ -1935,7 +1943,7 @@ fn line_height(sizes: Sizes, item: Item) f32 {
     const height = switch (item.line) {
         .pinned_head, .project, .loose => sizes.folder,
         .session => |s| sizes.row + (if (s.has_reason) sizes.reason else 0),
-        .child => sizes.worker,
+        .child => |c| sizes.worker + (if (c.has_detail) sizes.reason else 0),
         .btw => sizes.row,
         .more => sizes.more,
         .divider => sizes.divider,
@@ -2806,7 +2814,7 @@ fn draw_child(
         false;
     var tag: [TAG_BYTES_MAX]u8 = undefined;
     const look: kit.SideRow.Look = .{
-        .height = sizes.worker,
+        .height = sizes.worker + (if (child.has_detail) sizes.reason else 0),
         .hot = hit.hovered,
         .selected = selected,
     };
@@ -2892,12 +2900,18 @@ fn draw_child(
         .ready = app.side.background.meta[i].diff_ready,
     };
     const progress_text = if (current) app.workers.meta[i].plan_summary.get() else "";
+    var now_buffers: worker_activity.NowBuffers = .{};
+    const now: worker_activity.Now = if (current)
+        worker_activity.worker_now(app.workers.meta[i].now_facts(snap, app.wall_ms), &now_buffers)
+    else
+        .{};
     const col_width = @max(0, row_width - inset - row_left - sizes.worker_arrow - sizes.row_right);
     try sidebar_detail.draw(
         ctx,
         snap,
         counts,
         progress_text,
+        now,
         col,
         extra_indent + sizes.worker_title_left,
         app.spacing.pixels(&ctx.metrics, .run),

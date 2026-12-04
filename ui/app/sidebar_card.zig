@@ -53,6 +53,9 @@ pub const View = struct {
     metadata: []const u8,
     description: []const u8,
     progress: []const u8 = "",
+    /// The plan step and the net of the worker.
+    detail: []const u8 = "",
+    detail_color: ColorToken = .muted,
     heading: []const u8,
     body: []const u8,
     footer: []const u8,
@@ -83,6 +86,8 @@ pub const Worker = struct {
     result: []const u8 = "",
     /// Cached planner progress summary (not the human objective).
     progress: []const u8 = "",
+    /// What it does now, with its plan step and its net.
+    now: worker_activity.Now = .{},
     /// Unix timestamp in seconds when the worker ended (0 if unknown or still running).
     ended_s: i64 = 0,
     /// Current Unix timestamp in seconds (0 if unknown).
@@ -151,7 +156,9 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
     if (running) {
         heading = "Now";
         body_color = .muted;
-        if (snap.activity != .unknown or snap.paused or snap.is_cleaning() or
+        if (worker.now.live) {
+            body = worker.now.line;
+        } else if (snap.activity != .unknown or snap.paused or snap.is_cleaning() or
             snap.is_queued() or snap.is_sleeping() or snap.reason != .none)
         {
             body = worker_activity.worker_activity_text(snap, &buffers.activity);
@@ -194,6 +201,8 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
         else
             "No description available.",
         .progress = worker.progress,
+        .detail = worker.now.detail,
+        .detail_color = if (worker.now.net_failed) .danger else .muted,
         .heading = heading,
         .body = body,
         .footer = footer,
@@ -414,7 +423,9 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     else
         0;
 
-    const height = chrome + @as(f32, @floatFromInt(count)) * small + progress_height;
+    const detail_height: f32 = if (view.detail.len > 0) small else 0;
+    const height = chrome + @as(f32, @floatFromInt(count)) * small + progress_height +
+        detail_height;
     const y = std.math.clamp(row.y, margin, @max(margin, frame.height - margin - height));
 
     _ = try ymui.Overlay.new()
@@ -496,8 +507,13 @@ const Card = struct {
         const body_text = joined(&body_buffer, view.heading, view.body);
         const body = fit(ctx, body_text, inner, false, &fit_buffer);
         _ = column.child(space(card.gap_run))
-            .child(line(ctx, body, .small, view.body_color, false, inner))
-            .child(space(card.gap_reply))
+            .child(line(ctx, body, .small, view.body_color, false, inner));
+        if (view.detail.len > 0) {
+            var detail_buffer: [LINE_BYTES_MAX]u8 = undefined;
+            const detail = fit(ctx, view.detail, inner, false, &detail_buffer);
+            _ = column.child(line(ctx, detail, .small, view.detail_color, false, inner));
+        }
+        _ = column.child(space(card.gap_reply))
             .child(line(ctx, view.footer, .small, .faint_text, true, inner));
         return div().child(space(card.pad)).child(column).child(space(card.pad));
     }

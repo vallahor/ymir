@@ -30,6 +30,7 @@ pub fn from_run(
     run: *const Run,
     depth: i64,
     plan_summary: ?protocol.WorkerPlanSummary,
+    net: ?protocol.WorkerNet,
 ) protocol.WorkerInfo {
     const computed = status_module.status_of(run, .{});
     const phase = run.phase orelse computed.phase;
@@ -110,7 +111,68 @@ pub fn from_run(
             .call = if (run.tool_call.len > 0) run.tool_call else run.tool_name,
             .since_ms = run.tool_since_ms,
         } else null,
+        .net = net,
     };
+}
+
+/// The net firings that one read of the net log takes, newest first.
+pub const NET_FIRINGS_MAX: u32 = 1024;
+
+/// One fired operation of a net: the worker run its request id names, and the net's state.
+pub const NetOp = struct {
+    worker: [19]u8,
+    net: protocol.WorkerNet,
+};
+
+/// The newest fired operations of the project's nets, from the net log in project.db
+/// (docs/nets.md, "The net log"). A net starts a worker with the operation id `RUN.N` as its
+/// request id, so the worker's run id is `request_run_id(owner, "RUN.N")`. A project.db with no
+/// net log gives none.
+pub fn load_net_ops(arena: std.mem.Allocator, db: store.Db) ReadError![]const NetOp {
+    {
+        var exists = try db.prepare("SELECT count(*) FROM sqlite_master WHERE type = 'table' " ++
+            "AND name IN ('net_run', 'net_event')");
+        defer exists.finalize();
+        if (!try exists.step() or exists.column_int(0) < 2) return &.{};
+    }
+    var statement = try db.prepare(
+        \\SELECT r.id, r.name, r.owner, r.state, json_extract(e.data, '$.number'),
+        \\ coalesce(json_extract(e.data, '$.transition'), ''),
+        \\ coalesce((SELECT json_extract(f.data, '$.message') FROM net_event f
+        \\  WHERE f.run = r.id AND f.kind = 'failed' AND json_valid(f.data)
+        \\  ORDER BY f.seq DESC LIMIT 1), '')
+        \\ FROM net_run r JOIN net_event e ON e.run = r.id
+        \\ WHERE e.kind = 'fired' AND json_valid(e.data)
+        \\ ORDER BY e.at DESC, e.seq DESC LIMIT ?1
+    );
+    defer statement.finalize();
+    try statement.bind_int(1, NET_FIRINGS_MAX);
+    var ops: std.ArrayList(NetOp) = .empty;
+    var rows: u32 = 0;
+    while (rows < NET_FIRINGS_MAX and try statement.step()) : (rows += 1) {
+        const state = std.meta.stringToEnum(protocol.XNetRunState, statement.column_text(3)) orelse
+            continue;
+        const run = try arena.dupe(u8, statement.column_text(0));
+        const op_id = try arena.print("{s}.{d}", .{ run, statement.column_int(4) });
+        var op: NetOp = .{ .worker = undefined, .net = .{
+            .run = run,
+            .name = try arena.dupe(u8, statement.column_text(1)),
+            .state = state,
+            .transition = try arena.dupe(u8, statement.column_text(5)),
+            .reason = if (state == .failed) try arena.dupe(u8, statement.column_text(6)) else "",
+        } };
+        _ = run_module.request_run_id(&op.worker, statement.column_text(2), op_id);
+        try ops.append(arena, op);
+    }
+    return ops.items;
+}
+
+/// The net of the worker run `run_id` among `ops`; null: no net started it.
+pub fn net_of(ops: []const NetOp, run_id: []const u8) ?protocol.WorkerNet {
+    for (ops) |*op| {
+        if (std.mem.eql(u8, &op.worker, run_id)) return op.net;
+    }
+    return null;
 }
 
 /// Loads one worker's plan summary from `planner_db` (best effort; null when unavailable).
@@ -212,11 +274,12 @@ pub fn read_workers_db(
         try decoded.append(arena, run);
     }
 
+    const net_ops = try load_net_ops(arena, db);
     const out = try arena.alloc(protocol.WorkerInfo, decoded.items.len);
     for (decoded.items, out) |*run, *slot| {
         const depth = depth_in_slice(decoded.items, run);
         const summary = load_plan_summary(arena, planner_db, run.plan, run.step);
-        slot.* = from_run(arena, run, depth, summary);
+        slot.* = from_run(arena, run, depth, summary, net_of(net_ops, run.id));
     }
     return out;
 }
@@ -274,7 +337,7 @@ test "workers info: from_run maps role, phase, reason, needs_you, paused, held, 
         .steps_total = 4,
         .steps_done = 1,
     };
-    const info = from_run(arena, &child_run, depth, summary);
+    const info = from_run(arena, &child_run, depth, summary, null);
     try testing.expectEqualStrings("yw_child", info.session);
     try testing.expectEqualStrings("worker", info.role);
     try testing.expectEqualStrings("reviewer", info.agent);
@@ -296,4 +359,70 @@ test "workers info: from_run maps role, phase, reason, needs_you, paused, held, 
     try testing.expectEqualStrings("S8", info.plan_summary.?.title);
     try testing.expectEqual(@as(i64, 61_200), info.context_tokens);
     try testing.expectEqual(@as(i64, 100), info.usage.?.input);
+}
+
+// no reference test: git grep -n 'net_event' a0301b53d -- src (the net of a worker is new)
+test "workers info: load_net_ops names the net, transition and failure of a net's worker" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(
+        &buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, path, .read_write, &refusal);
+    defer db.close();
+    try testing.expectEqual(0, (try load_net_ops(arena, db)).len);
+
+    const net_store = @import("../nets/store.zig");
+    try net_store.append(db, .{
+        .run = "nr_1",
+        .seq = 1,
+        .at_ms = 10,
+        .kind = .started,
+        .data = "{}",
+        .state = .running,
+        .name = "review",
+        .owner = "s_main",
+    });
+    const fired = "{\"number\":3,\"transition\":\"build\"}";
+    try net_store.append(db, .{
+        .run = "nr_1",
+        .seq = 2,
+        .at_ms = 20,
+        .kind = .fired,
+        .data = fired,
+        .state = .running,
+    });
+    var id_buffer: [19]u8 = undefined;
+    const worker = run_module.request_run_id(&id_buffer, "s_main", "nr_1.3");
+    const ops = try load_net_ops(arena, db);
+    const running = net_of(ops, worker) orelse return error.NoNet;
+    try testing.expectEqualStrings("nr_1", running.run);
+    try testing.expectEqualStrings("review", running.name);
+    try testing.expectEqual(protocol.XNetRunState.running, running.state);
+    try testing.expectEqualStrings("build", running.transition);
+    try testing.expectEqualStrings("", running.reason);
+    try testing.expectEqual(null, net_of(ops, "yw_0000000000000000"));
+
+    const failed_data = "{\"message\":\"the check failed\"}";
+    try net_store.append(db, .{
+        .run = "nr_1",
+        .seq = 3,
+        .at_ms = 30,
+        .kind = .failed,
+        .data = failed_data,
+        .state = .failed,
+    });
+    const failed = net_of(try load_net_ops(arena, db), worker) orelse return error.NoNet;
+    try testing.expectEqual(protocol.XNetRunState.failed, failed.state);
+    try testing.expectEqualStrings("the check failed", failed.reason);
+    const info = from_run(arena, &.{ .id = worker, .state = .running }, 0, null, failed);
+    try testing.expectEqualStrings("build", info.net.?.transition);
 }

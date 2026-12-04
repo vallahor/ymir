@@ -107,7 +107,10 @@ pub fn format_detail(
     }
     const reason = worker_activity.worker_reason_text(snapshot.reason);
     const status = if (reason.len > 0 and !snapshot.needs_you)
-        std.mem.print(&bufs.status, "{s} · {s}", .{ status_raw, reason }) catch status_raw
+        if (snapshot.is_sleeping() and std.mem.startsWith(u8, reason, "Waiting "))
+            reason
+        else
+            std.mem.print(&bufs.status, "{s} · {s}", .{ status_raw, reason }) catch status_raw
     else
         status_raw;
 
@@ -170,12 +173,15 @@ pub fn format_detail(
 }
 
 /// Draw the worker detail line: status left-aligned at `status_indent`, verified patch totals
-/// right-aligned with tooltips for both lifecycle+plan and patch counts.
+/// right-aligned with tooltips for both lifecycle+plan and patch counts. A live `now` line (a
+/// running tool, what holds the worker) takes the status's place; its detail (the plan step and
+/// the net) joins the status tooltip.
 pub fn draw(
     ctx: *Context,
     snapshot: Snapshot,
     diff: DiffCounts,
     progress_text: []const u8,
+    now: worker_activity.Now,
     base_color: ColorToken,
     status_indent: f32,
     gap_run: f32,
@@ -187,26 +193,36 @@ pub fn draw(
         (if (detail.added.len > 0 and detail.deleted.len > 0) gap_run else 0) +
         (if (detail.deleted.len > 0) ctx.text_size(.mono, detail.deleted).width else 0);
     const status_room = @max(0, col_width - status_indent - counts_w);
-    var status_fit_buf: [worker_activity.STATUS_BYTES_MAX + 4]u8 = undefined;
-    var status_tip_buf: [DETAIL_BYTES_MAX * 2]u8 = undefined;
+    var status_fit_buf: [worker_activity.NOW_BYTES_MAX + 4]u8 = undefined;
+    var detail_fit_buf: [worker_activity.NOW_BYTES_MAX + 4]u8 = undefined;
+    var status_tip_buf: [DETAIL_BYTES_MAX * 2 + worker_activity.NOW_BYTES_MAX * 2]u8 = undefined;
+    var tip: std.Io.Writer = .fixed(&status_tip_buf);
+    // The buffer holds every part whole: the writes cannot fail.
+    tip.writeAll(detail.full_status) catch unreachable;
+    if (now.live) tip.print("\n{s}", .{now.line}) catch unreachable;
+    if (progress_text.len > 0) tip.print("\n{s}", .{progress_text}) catch unreachable;
+    if (now.detail.len > 0) tip.print("\n{s}", .{now.detail}) catch unreachable;
     var count_tip_buf: [COUNT_TIP.len + 64]u8 = undefined;
+    const detail_room = @max(0, col_width - status_indent);
+    const sidebar_mod = @import("sidebar.zig");
     var line: Line = .{
         .detail = detail,
         .ready = diff.ready,
         .status_indent = status_indent,
         .gap_run = gap_run,
-        .status = @import("sidebar.zig").fit_text(
+        .status = sidebar_mod.fit_text(
             ctx,
             .mono,
-            detail.status,
+            if (now.live) now.line else detail.status,
             status_room,
             &status_fit_buf,
         ),
-        .status_tip = if (progress_text.len > 0) std.mem.print(
-            &status_tip_buf,
-            "{s}\n{s}",
-            .{ detail.full_status, progress_text },
-        ) catch detail.full_status else detail.full_status,
+        .now_detail = if (now.detail.len > 0)
+            sidebar_mod.fit_text(ctx, .mono, now.detail, detail_room, &detail_fit_buf)
+        else
+            "",
+        .now_detail_color = if (now.net_failed) .danger else .muted,
+        .status_tip = tip.buffered(),
         .count_tip = if (detail.count_tip_note.len > 0) std.mem.print(
             &count_tip_buf,
             "{s}\n{s}",
@@ -216,13 +232,16 @@ pub fn draw(
     try elements.mount(ctx, Line, &line, Line.render);
 }
 
-/// The texts of one detail line; the slices live until `mount` returns.
+/// The texts of one detail block (status + counts, plus an optional step/net detail line);
+/// the slices live until `mount` returns.
 const Line = struct {
     detail: FormattedDetail,
     ready: bool,
     status_indent: f32,
     gap_run: f32,
     status: []const u8,
+    now_detail: []const u8,
+    now_detail_color: ColorToken,
     status_tip: []const u8,
     count_tip: []const u8,
 
@@ -233,17 +252,25 @@ const Line = struct {
         _ = row.child(div().w_full().overflow_x_hidden()
             .tooltip_with(line.status_tip, .{ .side = .above })
             .child(stat(line.status, detail.color)));
-        if (detail.added.len == 0 and detail.deleted.len == 0) return row;
-        const counts = div().items_center().tooltip_with(line.count_tip, .{ .side = .above });
-        if (detail.added.len > 0) {
-            // The add and remove inks (reference THEME.add / THEME.del), not the diff line fills.
-            _ = counts.child(stat(detail.added, if (line.ready) .success else .muted));
+        if (detail.added.len > 0 or detail.deleted.len > 0) {
+            const counts = div().items_center().tooltip_with(line.count_tip, .{ .side = .above });
+            if (detail.added.len > 0) {
+                // The add and remove inks (reference THEME.add / THEME.del), not the diff fills.
+                _ = counts.child(stat(detail.added, if (line.ready) .success else .muted));
+            }
+            if (detail.added.len > 0 and detail.deleted.len > 0 and line.gap_run > 0) {
+                _ = counts.child(div().w(.{ .fixed = line.gap_run }));
+            }
+            if (detail.deleted.len > 0) _ = counts.child(stat(detail.deleted, .danger));
+            _ = row.child(counts);
         }
-        if (detail.added.len > 0 and detail.deleted.len > 0 and line.gap_run > 0) {
-            _ = counts.child(div().w(.{ .fixed = line.gap_run }));
-        }
-        if (detail.deleted.len > 0) _ = counts.child(stat(detail.deleted, .danger));
-        return row.child(counts);
+        if (line.now_detail.len == 0) return row;
+        const extra = div().w_full().items_center();
+        if (line.status_indent > 0) _ = extra.child(div().w(.{ .fixed = line.status_indent }));
+        _ = extra.child(div().w_full().overflow_x_hidden()
+            .tooltip_with(line.status_tip, .{ .side = .above })
+            .child(stat(line.now_detail, line.now_detail_color)));
+        return div().flex_col().w_full().child(row).child(extra);
     }
 
     fn stat(bytes: []const u8, color: ColorToken) elements.Element {

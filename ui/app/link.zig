@@ -22,7 +22,6 @@ const model_tools = @import("model_tools.zig");
 const providers_file = @import("settings_providers.zig");
 const plugins_file = @import("settings_plugins.zig");
 const WorkerDiff = @import("WorkerDiff.zig");
-const net_panel = @import("net_panel.zig");
 
 const wire = ymir_client.wire;
 const queue_link = @import("queue_link.zig");
@@ -45,7 +44,7 @@ const FIND_LIMIT: i64 = mention_file.PATHS_MAX;
 pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = queue_link.Error || ymir_client.timeline.Error ||
-    ymir_client.nets.ApplyError || app_file.SessionsError || ymir_client.diff.Error ||
+    app_file.SessionsError || ymir_client.diff.Error ||
     @import("diff_view.zig").LoadError || error{ NoSnapshot, WrongSession, TooManyProjects };
 /// The errors of a user action that end the loop's pass because the link is gone.
 /// Every other failure of an action is a notice, and the app goes on.
@@ -579,7 +578,6 @@ pub fn has_pending_work(app: *const App) bool {
         app.grammars.census_wanted or
         app.palette.providers.wanted != null or
         app.settings_window.plugins.wanted != null or
-        app.nets.wanted != null or
         app.pending_undo != null or
         (app.current() != null and app.settings_window.fff.wanted != null);
 }
@@ -729,9 +727,6 @@ fn perform_intent(
     }
     if (app.settings_window.plugins.take_wanted()) |call| {
         try plugin_call(app, client, arena, project, call);
-    }
-    if (app.nets.take_wanted()) |call| {
-        try net_call(app, client, arena, call);
     }
     if (app.pending_undo) |*undo| switch (undo.*) {
         .untrash_session => |*u| {
@@ -2613,68 +2608,6 @@ fn grammars_install(app: *App, client: *Client, arena: Allocator) Error!void {
     };
 }
 
-const NET_LIST_LIMIT: i64 = 100;
-const NET_LOG_LIMIT: i64 = 200;
-
-fn net_call(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    call: net_panel.Wanted,
-) Error!void {
-    const session = try arena.dupe(u8, app.current() orelse {
-        app.nets.set_error("Open a session to inspect durable nets");
-        return;
-    });
-    switch (call) {
-        .list => |state| {
-            const result = client.call(arena, .@"x-ymir/net/list", .{
-                .session = session,
-                .state = state,
-                .limit = NET_LIST_LIMIT,
-            }) catch |err| switch (err) {
-                error.Remote => return app.nets.set_error(client.last_error.message()),
-                else => |other| return other,
-            };
-            try app.nets.apply_list(result);
-        },
-        .get => |run_id| {
-            const result = client.call(arena, .@"x-ymir/net/get", .{
-                .session = session,
-                .run = try arena.dupe(u8, run_id.text()),
-                .log_limit = NET_LOG_LIMIT,
-            }) catch |err| switch (err) {
-                error.Remote => return app.nets.set_error(client.last_error.message()),
-                else => |other| return other,
-            };
-            try app.nets.apply_get(arena, result);
-        },
-        .edit => |req| {
-            const result = client.call(arena, .@"x-ymir/net/edit", .{
-                .session = session,
-                .run = try arena.dupe(u8, req.run.text()),
-                .markdown = try arena.dupe(u8, app.nets.editor_text()),
-                .base = try arena.dupe(u8, req.base.text()),
-            }) catch |err| switch (err) {
-                error.Remote => return app.nets.set_error(client.last_error.message()),
-                else => |other| return other,
-            };
-            try app.nets.apply_edit(result);
-        },
-        .control => |req| {
-            const result = client.call(arena, .@"x-ymir/net/control", .{
-                .session = session,
-                .run = try arena.dupe(u8, req.run.text()),
-                .action = req.action,
-            }) catch |err| switch (err) {
-                error.Remote => return app.nets.set_error(client.last_error.message()),
-                else => |other| return other,
-            };
-            try app.nets.apply_control(result);
-        },
-    }
-}
-
 /// `grammar_offer` `never` for this project; the palette's `grammars` row still shows the card.
 fn grammars_never(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
@@ -2863,11 +2796,6 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
             app.grammars.ended(data);
             const note = "grammars: {d} installed, {d} failed";
             app.composer.set_notice(.info, note, .{ data.installed.len, data.failed.len });
-            return .applied;
-        },
-        .@"x-ymir/net.updated" => {
-            const data = decode(wire.NetUpdatedData, scratch, event.data) orelse return change;
-            _ = try app.nets.apply_updated(data);
             return .applied;
         },
         else => return change,

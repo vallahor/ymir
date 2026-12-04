@@ -115,6 +115,10 @@ const RESULT_BYTES_MAX = 192;
 // The runner sends at most 120 bytes of a call (workers/wire.zig).
 pub const TOOL_CALL_BYTES_MAX = 120;
 const PLAN_SUMMARY_BYTES_MAX = 96;
+const STEP_TITLE_BYTES_MAX = 96;
+const HELD_BYTES_MAX = 96;
+const NET_NAME_BYTES_MAX = 64;
+const NET_REASON_BYTES_MAX = 160;
 
 /// Inline bounded UTF-8 text slot.
 fn InlineText(comptime max_bytes: usize) type {
@@ -173,6 +177,15 @@ pub const Meta = struct {
     plan_total: u32 = 0,
     plan_in_progress: u32 = 0,
     plan_blocked: u32 = 0,
+    step: u32 = 0,
+    step_title: InlineText(STEP_TITLE_BYTES_MAX) = .{},
+    /// What holds a queued or waiting worker (`held_reason`); empty: nothing named.
+    held: InlineText(HELD_BYTES_MAX) = .{},
+    /// The net that started the worker; null: none.
+    net_state: ?wire.NetRunState = null,
+    net_name: InlineText(NET_NAME_BYTES_MAX) = .{},
+    net_at: InlineText(NET_NAME_BYTES_MAX) = .{},
+    net_reason: InlineText(NET_REASON_BYTES_MAX) = .{},
 
     pub fn from_wire(data: wire.WorkerInfo) Meta {
         var meta: Meta = .{
@@ -203,6 +216,14 @@ pub const Meta = struct {
         if (data.of.len > 0) meta.of.set(data.of);
         if (data.parent_id.len > 0) meta.parent_id.set(data.parent_id);
         const held_by = worker_activity.HeldBy.parse(data.held_by);
+        if (held_by != .none and held_by != .user) meta.held.set(data.held_reason);
+        if (data.step) |step| meta.step = @intCast(std.math.clamp(step, 0, std.math.maxInt(u32)));
+        if (data.net) |net| {
+            meta.net_state = net.state;
+            meta.net_name.set(net.name);
+            meta.net_at.set(net.transition);
+            meta.net_reason.set(net.reason);
+        }
         const body = if (data.@"error".len > 0)
             data.@"error"
         else if (data.result.len > 0)
@@ -221,6 +242,7 @@ pub const Meta = struct {
         // The usage fields are sums over every call; the ring shows the last call's context.
         meta.ctx_tokens = data.context_tokens;
         if (data.plan_summary) |ps| {
+            meta.step_title.set(ps.step_title);
             meta.plan_done = @intCast(@max(ps.steps_done, 0));
             meta.plan_total = @intCast(@max(ps.steps_total, 0));
             if (ps.steps_total > 0) {
@@ -233,6 +255,37 @@ pub const Meta = struct {
             }
         }
         return meta;
+    }
+
+    /// Whether `now_facts` produces a non-empty step or net detail line.
+    pub fn has_now_detail(self: *const Meta) bool {
+        return self.step > 0 or self.step_title.len > 0 or self.net_state != null;
+    }
+
+    /// What the worker does now, at the wall clock `wall_ms`, for its row and its tab.
+    pub fn now_facts(
+        self: *const Meta,
+        snap: worker_activity.Snapshot,
+        wall_ms: i64,
+    ) worker_activity.NowFacts {
+        const tool = snap.state == .running and self.tool_since_ms > 0 and
+            self.tool_call.len > 0;
+        const elapsed_ms: u64 = @intCast(@max(0, wall_ms -| self.tool_since_ms));
+        return .{
+            .snapshot = snap,
+            .tool_call = if (tool) self.tool_call.get() else "",
+            .tool_elapsed_s = if (tool) elapsed_ms / 1000 else 0,
+            .held = self.held.get(),
+            .blocked_reason = self.result.get(),
+            .step = self.step,
+            .step_title = self.step_title.get(),
+            .net = if (self.net_state) |state| .{
+                .name = self.net_name.get(),
+                .at = self.net_at.get(),
+                .state = state,
+                .reason = self.net_reason.get(),
+            } else null,
+        };
     }
 
     pub fn snapshot(self: *const Meta, state: State) worker_activity.Snapshot {

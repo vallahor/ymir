@@ -713,7 +713,13 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
     const arena = arena_state.allocator();
     const depth = depth_in_actor(&project.scheduler.actor, run);
     const plan_summary = load_project_plan_summary(h, arena, run.plan, run.step);
-    const data: protocol.WorkerUpdatedData = worker_info.from_run(arena, run, depth, plan_summary);
+    const net_ops = worker_info.load_net_ops(arena, project.scheduler.db) catch |err| blk: {
+        std.log.warn("workers: the net log was not read for {s}: {t}", .{ run.id, err });
+        break :blk &.{};
+    };
+    const net = worker_info.net_of(net_ops, run.id);
+    const data: protocol.WorkerUpdatedData =
+        worker_info.from_run(arena, run, depth, plan_summary, net);
     if (host.runners.runner_of(h, session)) |slot| if (h.runners[slot].ready) {
         if (host.runners.send_worker_update(h, slot, &data)) return;
         const why = "its runner did not take it";

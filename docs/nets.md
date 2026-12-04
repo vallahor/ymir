@@ -638,11 +638,9 @@ The model, the user and a plugin can edit the same run. A digest fences each edi
 8. **Recover.** The engine recovers each run when the host starts. Nobody calls it.
 
 The `net{}` helper (`server/src/codemode/net_helper.zig`) implements `check`, `start`, `status`,
-`edit`, `pause`, `resume`, `stop`, `step`, `drive`, and `list` with compact receipts. The GUI
-viewer (`ui/app/net_panel.zig`, opened from the right-pane `+` launcher with key `N`) lists runs,
-draws places, live tokens, transitions, and open operations, replays event history, controls
-`Pause`/`Step`/`Resume`/`Stop`, edits Markdown with live validation and digest fencing, and
-refreshes live on `x-ymir/net.updated`.
+`edit`, `pause`, `resume`, `stop`, `step`, `drive`, and `list` with compact receipts. In the GUI,
+worker sidebar rows and worker tabs show the driving net's name, transition, state and failure
+reason on `WorkerInfo.net` (decision `nets-tab-removed-workers-show-net-state.md`).
 
 | Operation | The model, in codemode | The user, in the GUI | A plugin |
 |---|---|---|---|
