@@ -103,6 +103,11 @@ const Probe = struct {
         try probe.settle();
     }
 
+    fn click_point(probe: *Probe, x: f32, y: f32) !void {
+        try probe.ui.click(.{ .x = x, .y = y });
+        try probe.settle();
+    }
+
     fn box(probe: *Probe, tag: []const u8) !metrics.Rect {
         const id = probe.ctx.find_tag(tag) orelse return error.TagNotFound;
         return probe.ctx.box_of(id) orelse error.BoxNotFound;
@@ -133,6 +138,79 @@ test "ymui menu: full-size card flips and shows shortcuts in cells" {
 
 test "ymui menu: full-size card flips and shows shortcuts in pixels" {
     try geometry(pixels, 160, 22);
+}
+
+fn right(box: metrics.Rect) f32 {
+    return box.x + box.width;
+}
+
+fn bottom(box: metrics.Rect) f32 {
+    return box.y + box.height;
+}
+
+// Read the painted surfaces, not just the hit boxes: inset paint could otherwise
+// hide a row that still takes clicks in the gutter (or vice versa).
+fn painted_row(probe: *Probe, tag: []const u8) !struct { card: metrics.Rect, fill: metrics.Rect } {
+    const id = probe.ctx.find_tag(tag) orelse return error.MissingRow;
+    const hit = probe.ctx.box_of(id) orelse return error.MissingHitBox;
+    var card: ?metrics.Rect = null;
+    for (probe.ctx.commands.items) |cmd| {
+        if (cmd.kind != .rectangle or cmd.data == .none) continue;
+        const data = probe.ctx.data.items[@backingInt(cmd.data)];
+        if (data.color == .raised and cmd.box.contains(hit.center())) card = cmd.box;
+        if (data.id == id) return .{
+            .card = card orelse return error.MissingCard,
+            .fill = cmd.box,
+        };
+    }
+    return error.MissingRowFill;
+}
+
+test "ymui menu: list inset separates first, last and nested row fills and hit targets" {
+    const items: []const menu.Item = &.{
+        .{ .label = "Copy", .tag = "copy" },
+        .{ .label = "More actions", .kind = .submenu, .tag = "more" },
+        .{ .label = "Paste", .parent = 1, .tag = "paste" },
+    };
+    for ([_]f32{ 1, 2 }) |density| {
+        var probe: Probe = try .init(pixels.with_density(density));
+        defer probe.deinit();
+        probe.screen.items = items;
+        try probe.settle();
+        try probe.click("trigger");
+        const first = try painted_row(&probe, "copy");
+        const gap = 4 * density; // Space.sm in device pixels (metrics.zig).
+        const pixel = 1 / density;
+        try equal(gap, (first.fill.x - first.card.x) * density);
+        try equal(gap, (first.fill.y - first.card.y) * density);
+        try equal(gap, (right(first.card) - right(first.fill)) * density);
+        try probe.click_point(first.fill.center().x, first.fill.y - pixel);
+        try equal(null, probe.screen.picked);
+        try probe.click_point(first.fill.center().x, first.fill.y);
+        try equal(@as(?u32, 0), probe.screen.picked);
+
+        try probe.click("trigger");
+        try probe.key(.end);
+        const last = try painted_row(&probe, "more");
+        try equal(gap, (last.fill.x - last.card.x) * density);
+        try equal(gap, (right(last.card) - right(last.fill)) * density);
+        try equal(gap, (bottom(last.card) - bottom(last.fill)) * density);
+        try probe.click_point(last.fill.center().x, bottom(last.fill));
+        try equal(null, probe.ctx.find_tag("paste"));
+        try probe.click_point(last.fill.center().x, bottom(last.fill) - pixel);
+
+        const child = try painted_row(&probe, "paste");
+        try equal(right(last.card), child.card.x);
+        try equal(last.fill.y, child.card.y);
+        try equal(gap, (child.fill.x - child.card.x) * density);
+        try equal(gap, (child.fill.y - child.card.y) * density);
+        try equal(gap, (right(child.card) - right(child.fill)) * density);
+        try equal(gap, (bottom(child.card) - bottom(child.fill)) * density);
+        try probe.click_point(child.fill.x - pixel, child.fill.center().y);
+        try expect(probe.screen.open);
+        try probe.click_point(child.fill.x, child.fill.center().y);
+        try equal(@as(?u32, 2), probe.screen.picked);
+    }
 }
 
 test "ymui menu: disabled rows cannot fire and arrows skip disabled rows and separators" {

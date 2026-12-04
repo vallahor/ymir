@@ -891,7 +891,7 @@ fn draw_menu(
         .card(.{
             .tag = "wk_menu",
             .direction = .column,
-            .padding = .xs,
+            .padding = .sm,
             .gap = .xs,
             .width = .{ .fixed = width },
             .fill = .surface,
