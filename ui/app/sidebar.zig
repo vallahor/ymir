@@ -2301,23 +2301,13 @@ fn side_rename_field(app: *App, ctx: *Context, session_id: []const u8) Error!voi
             },
         }
     }
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "side_rename_field",
-        .width = .grow,
-        .padding_x = .xs,
-        .fill = .surface,
-        .border = .thin,
-        .border_color = .border_focus,
-        .radius = .round,
-        .align_y = .center,
-        .clip_x = true,
-    });
-    _ = try ymui.label(ctx, @src(), rename.text(), .{
-        .role = .medium,
-        .color = .strong,
-        .wrap = .none,
-    });
-    ymui.element.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().with_id(id).tag("side_rename_field").flex_row().w(.grow).px(.xs)
+        .bg(.surface).border_1().border_color(.border_focus).rounded(.round).items_center()
+        .overflow_x_hidden()
+        .child(elements.text(rename.text()).text_role(.medium).text_color(.strong)
+        .whitespace_nowrap()));
 }
 
 /// A session row: its status icon, its title cut with "…", optional waiting/failed reason line,
