@@ -1,0 +1,156 @@
+//! Check Zig tokens, not substrings: comments, strings and whitespace are not calls.
+const std = @import("std");
+const owners = @import("owners");
+const Allow = struct { path: []const u8, count: u32 };
+const ALLOW: []const Allow = @import("ui_lint_allow.zon");
+const Result = struct { old_calls: u32 = 0, copied: ?owners.Look = null };
+
+const Word = enum {
+    other,
+    period,
+    paren,
+    declaration,
+    ctx,
+    open,
+    close,
+    ymui,
+    Overlay,
+    styled_open,
+    box_begin,
+    box_end,
+    row_begin,
+    row_end,
+    column_begin,
+    column_end,
+    scroll_list_begin,
+    scroll_list_end,
+    list_begin,
+    list_end,
+    scroll_area_begin,
+    scroll_area_end,
+    message_begin,
+    message_end,
+    bubble_begin,
+    bubble_end,
+    toolbar_begin,
+    toolbar_end,
+    sidebar_begin,
+    sidebar_end,
+    status_bar_begin,
+    status_bar_end,
+    title_bar_begin,
+    title_bar_end,
+    list_item,
+    menu_item,
+};
+
+fn legacy(prev: [4]Word, current: Word) bool {
+    if (prev[2] == .ymui and prev[3] == .period and current == .Overlay) return true;
+    if (current != .paren or prev[2] == .declaration) return false;
+    return switch (prev[3]) {
+        .open, .close => prev[1] == .ctx and prev[2] == .period,
+        .box_begin, .box_end, .row_begin, .row_end, .column_begin, .column_end, .styled_open, .scroll_list_begin, .scroll_list_end, .list_begin, .list_end, .scroll_area_begin, .scroll_area_end, .message_begin, .message_end, .bubble_begin, .bubble_end, .toolbar_begin, .toolbar_end, .sidebar_begin, .sidebar_end, .status_bar_begin, .status_bar_end, .title_bar_begin, .title_bar_end, .list_item, .menu_item => true,
+        else => false,
+    };
+}
+
+fn scan(path: []const u8, src: [:0]const u8) Result {
+    const app = std.mem.startsWith(u8, path, "app/");
+    const definitions = std.mem.eql(u8, path, "ymui/style.zig") or
+        std.mem.eql(u8, path, "ymui/kit/owners.zig");
+    var prev: [4]Word = @splat(.other);
+    var tokens = std.zig.Tokenizer.init(src);
+    var result: Result = .{};
+    while (true) {
+        const token = tokens.next();
+        const word: Word = switch (token.tag) {
+            .eof => return result,
+            .doc_comment, .container_doc_comment => continue,
+            .period => .period,
+            .l_paren => .paren,
+            .keyword_fn => .declaration,
+            .identifier => blk: {
+                var name = src[token.loc.start..token.loc.end];
+                if (std.mem.startsWith(u8, name, "@\"")) name = name[2 .. name.len - 1];
+                if (!definitions) if (std.meta.stringToEnum(owners.Look, name)) |look| {
+                    if (!std.mem.eql(u8, path, owners.owner(look))) result.copied = look;
+                };
+                break :blk std.meta.stringToEnum(Word, name) orelse .other;
+            },
+            else => .other,
+        };
+        if (app and legacy(prev, word)) result.old_calls += 1;
+        prev = .{ prev[1], prev[2], prev[3], word };
+    }
+}
+
+const SOURCE_BYTES_MAX = 4 * 1024 * 1024;
+const ENTRY_COUNT_MAX = 64 * 1024;
+
+pub fn main(init: std.process.Init) u8 {
+    return run(init) catch |err| {
+        std.log.err("ui_lint: {t}", .{err});
+        return 1;
+    };
+}
+
+fn run(init: std.process.Init) !u8 {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 2) return error.ExpectedUiDirectory;
+    var dir = try std.Io.Dir.cwd().openDir(init.io, args[1], .{ .iterate = true });
+    defer dir.close(init.io);
+    var walk = try dir.walk(init.gpa);
+    defer walk.deinit();
+    var seen: [ALLOW.len]bool = @splat(false);
+    var failed = false;
+    var buffer: [4096]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(init.io, &buffer);
+    for (0..ENTRY_COUNT_MAX) |_| {
+        const entry = try walk.next(init.io) orelse break;
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        const src = try entry.dir.readFileAllocOptions(init.io, entry.basename, init.gpa, .limited(SOURCE_BYTES_MAX), .of(u8), 0);
+        defer init.gpa.free(src);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (entry.path.len > path_buf.len) return error.NameTooLong;
+        const path = path_buf[0..entry.path.len];
+        for (entry.path, path) |c, *out| out.* = if (c == std.fs.path.sep) '/' else c;
+        const result = scan(path, src);
+        if (result.copied) |look| {
+            try stderr.interface.print("ui/{s}: .{t} belongs to ui/{s}\n", .{
+                path, look, owners.owner(look),
+            });
+            failed = true;
+        }
+        const budget: u32 = for (ALLOW, &seen) |item, *found| {
+            if (std.mem.eql(u8, path, item.path)) {
+                found.* = true;
+                break item.count;
+            }
+        } else 0;
+        if (result.old_calls != budget) {
+            try stderr.interface.print("ui/{s}: {d} old calls, allow list has {d}\n", .{
+                path, result.old_calls, budget,
+            });
+            failed = true;
+        }
+    } else return error.TooManyEntries;
+    for (seen, ALLOW) |found, item| {
+        if (found) continue;
+        try stderr.interface.print("ui/{s}: remove stale allow entry\n", .{item.path});
+        failed = true;
+    }
+    try stderr.interface.flush();
+    return @intFromBool(failed);
+}
+
+test "ui lint: a second widget cannot use the tab look" {
+    const src = @embedFile("testdata/copied_tab.zig");
+    try std.testing.expectEqual(owners.Look.tabs_item_look, scan("app/copied.zig", src).copied);
+    try std.testing.expectEqual(null, scan(owners.owner(.tabs_item_look), src).copied);
+}
+
+test "ui lint: an old open in a new app file exceeds its budget" {
+    const src = @embedFile("testdata/old_ui_call.zig");
+    try std.testing.expectEqual(1, scan("app/new.zig", src).old_calls);
+    try std.testing.expectEqual(0, scan("ymui/kit/new.zig", src).old_calls);
+}
