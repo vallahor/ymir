@@ -109,7 +109,40 @@ Done in this commit (backend ACP route, one area):
 - Test `backend_session rule 4: conformance stops on extra tools_seen and ACP` now expects a
   stop on the first disallowed tool. The old expectation was a warning.
 
-## Lane
+## Status (lane AGG, `agy-pre-effect-guard`, 2026-12-04)
+
+User decision 2026-12-04: agy is only a model proxy, and ymir runs every tool through
+codemode. Done:
+
+- **OS sandbox before the effect.** The descriptor field `confinement = .model_proxy`
+  (`descriptor.zig`, set in `products.zig` for `antigravity`) makes `child.start` wrap agy in
+  `model_proxy_profile` (`child.zig`) whatever `sandbox_enabled` says. Writes: the session
+  folder (`--gemini-dir`) and the agy trees only. Hidden (no read, no write): the project
+  folder, its git top and main checkout, ymir's state folder, and the floor's `@ymir_state` and
+  `@secrets` paths of HOME (`policy/layers.zig` `floor_paths`). The ssh agent socket is denied,
+  and `SSH_AUTH_SOCK` is dropped from agy's environment. The session folder and the
+  `ymir-server` bridge binary are revealed again after the hides (`Profile.reveal`, written by
+  `seatbelt.zig` and `bwrap.zig`). The network is open. A tree that holds HOME is never hidden.
+  agy starts in its session folder, and ACP `session/new` gets that folder as `cwd`
+  (`backend_driver.zig` `session_folder`). A missing capability is never accepted for agy.
+- **No OS sandbox: no start.** Where the guard is not available (or passthrough), `child.start`
+  returns `error.SandboxMissing` before any folder or process, with the model-visible text
+  `Antigravity runs only inside ymir's OS sandbox, and the sandbox does not work here: <why>`
+  (`format_sandbox_refusal`).
+- **Nameless `tool_call`.** `decode_update` opens a tool for every `tool_call`, also with no
+  name and no title (it maps to `tool`, so the session stops the child). With no name, only an
+  exact codemode title passes: the tool name or `Run <tool name>` (`map_tool_name`). The old
+  suffix matches (`... codemode`, `__codemode`, a trailing `?`) are gone.
+- **Trace.** The real agy 1.5.24 ran four times under the new profile, without
+  `--dangerously-skip-permissions` (`.ymir/local/runs/yw_6ec0dd9bd009df7c/agy-trace-*`). agy
+  asks before the MCP codemode call, and before a native `read_file` outside its workspace. It
+  does not ask before a native `read_file` inside its workspace (the session folder). So agy
+  does not ask before every native tool: the flag stays, and the sandbox and the stop on the
+  first native tool are the guards.
+
+Open: the bwrap reveal binds have no Linux run here.
+
+## Lane (the plan before the status above)
 
 One lane, `agy-pre-effect-guard`. It needs a user decision and a real-agy trace:
 
