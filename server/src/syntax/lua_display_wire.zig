@@ -170,7 +170,7 @@ test "lua display: the wire display of a script keeps its source and colors its 
     const wire = try std.json.parseFromSliceLeaky(Wire, arena, json, .{});
     try testing.expectEqual(VERSION, wire.version);
     try testing.expectEqualStrings(src, wire.source);
-    try testing.expectEqualStrings(src, wire.text);
+    try testing.expect(std.mem.find(u8, wire.text, "\n  local t = {\n    a = 1,") != null);
     // The runs expand to one source boundary per display boundary, up to the source's end.
     var total: u32 = 0;
     var last: u32 = 0;

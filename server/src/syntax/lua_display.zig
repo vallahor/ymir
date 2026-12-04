@@ -43,11 +43,10 @@ const Kind = enum {
     attribute,
     hash_bang_line,
     table_constructor,
-    arguments,
-    parenthesized_expression,
-    bracket_index_expression,
+    field,
     return_statement,
     empty_statement,
+    unary_expression,
     end,
     @"else",
     elseif,
@@ -55,7 +54,22 @@ const Kind = enum {
     then,
     do,
     repeat,
+    @"or",
+    @"and",
+    not,
     @";",
+    @"{",
+    @"}",
+    @"(",
+    @")",
+    @"[",
+    @"]",
+    @".",
+    @":",
+    @",",
+    @"#",
+    @"-",
+    @"~",
     other,
 };
 
@@ -145,6 +159,9 @@ const Printer = struct {
     /// The next token starts a line.
     line: bool = true,
     failed: bool = false,
+    /// The token after a unary #, - or ~ takes no space (#rows, not # rows).
+    glue: bool = false,
+    previous: Kind = .other,
 
     fn source_of(p: *const Printer, at: u32) ?u32 {
         if (p.input_positions.len == 0) return at;
@@ -160,30 +177,40 @@ const Printer = struct {
             return;
         }
         const s = p.src[start..end];
-        // Only statement boundaries change. In particular, do not normalize whitespace
-        // between tokens, or depend on operator precedence to reconstruct expressions.
-        const gap = p.src[p.last..start];
-        const newline = p.line and p.out.items.len > 0;
-        const indent_bytes = if (newline) indent * 2 else 0;
-        const prefix = if (p.line) @intFromBool(newline) + indent_bytes else gap.len;
-        const added = prefix + s.len;
-        if (p.out.items.len + added > OUTPUT_MAX) return p.fail();
+        const Separator = enum { none, space, newline };
+        var separator: Separator = .space;
+        if (p.line) {
+            separator = if (p.out.items.len > 0) .newline else .none;
+        } else if (p.out.items.len == 0 or opens(p.previous) or closes(kind)) {
+            separator = .none;
+        }
+        if (!p.line and p.previous == .@"{" and kind == .@"}") separator = .none;
+        // Word operators are not call targets.
+        if (!p.line and kind == .@"(" and word_operator(p.previous)) separator = .space;
+        // A unary operator holds its operand, except - before - (-- would open a comment).
+        if (p.glue and !p.line and !(p.previous == .@"-" and s[0] == '-')) separator = .none;
+        p.glue = false;
+        // Never fuse an index opener with a long-string opener into a new token.
+        if (!p.line and p.previous == .@"[" and s[0] == '[') separator = .space;
+        const indent_bytes: usize = if (p.line) indent * 2 else 0;
+        const added = @as(usize, @intFromBool(separator != .none)) + indent_bytes + s.len;
         try p.out.ensureUnusedCapacity(p.gpa, added);
         try p.positions.ensureUnusedCapacity(p.gpa, added);
-        if (p.line) {
-            if (newline) p.out.appendAssumeCapacity('\n');
-            p.out.appendNTimesAssumeCapacity(' ', indent_bytes);
-            p.positions.appendNTimesAssumeCapacity(start, prefix);
-        } else {
-            p.out.appendSliceAssumeCapacity(gap);
-            for (0..gap.len) |i| {
-                p.positions.appendAssumeCapacity(p.last + @as(u32, @intCast(i)) + 1);
-            }
+        switch (separator) {
+            .none => {},
+            .space, .newline => {
+                p.out.appendAssumeCapacity(if (separator == .space) ' ' else '\n');
+                p.positions.appendAssumeCapacity(start);
+            },
         }
+        p.out.appendNTimesAssumeCapacity(' ', indent_bytes);
+        p.positions.appendNTimesAssumeCapacity(start, indent_bytes);
         p.out.appendSliceAssumeCapacity(s);
         for (0..s.len) |i| p.positions.appendAssumeCapacity(start + @as(u32, @intCast(i)) + 1);
         p.line = kind == .comment;
+        p.previous = kind;
         p.last = end;
+        if (p.out.items.len > OUTPUT_MAX) p.failed = true;
     }
 
     fn walk(p: *Printer, node: ts.Node, depth: u32, indent: u32) Allocator.Error!void {
@@ -206,15 +233,12 @@ const Printer = struct {
         const count = ts.ts_node_child_count(node);
         // Complete literals and comments are opaque: their inner nodes and line ends are not
         // layout.
-        const whole = switch (kind) {
-            .string, .comment => true,
-            .arguments, .table_constructor, .parenthesized_expression => true,
-            .bracket_index_expression => true,
-            else => false,
-        };
-        if (whole or count == 0) {
+        if (kind == .string or kind == .comment or count == 0) {
             switch (kind) {
                 .end, .@"else", .elseif, .until => p.line = true,
+                .@"}" => if (p.previous != .@"{") {
+                    p.line = true;
+                },
                 else => {},
             }
             try p.emit(start, end, indent, kind);
@@ -225,6 +249,7 @@ const Printer = struct {
             return;
         }
         const block = kind == .block;
+        const table = kind == .table_constructor;
         const statements = block or kind == .chunk or kind == .return_statement;
         for (0..count) |i| {
             const child = ts.ts_node_child(node, @intCast(i));
@@ -238,7 +263,14 @@ const Printer = struct {
             var child_indent = indent;
             if (block) child_indent += 1;
             if ((block or kind == .chunk) and !separator) p.line = true;
+            if (table and child_kind != .@"{" and child_kind != .@"}") {
+                child_indent += 1;
+                if (child_kind == .field) p.line = true;
+            }
             try p.walk(child, depth + 1, child_indent);
+            if (kind == .unary_expression and i == 0) {
+                p.glue = p.previous == .@"#" or p.previous == .@"-" or p.previous == .@"~";
+            }
         }
         if (block) p.line = true;
     }
@@ -288,6 +320,27 @@ const Printer = struct {
     }
 };
 
+fn opens(kind: Kind) bool {
+    return switch (kind) {
+        .@"(", .@"[", .@".", .@":" => true,
+        else => false,
+    };
+}
+
+fn closes(kind: Kind) bool {
+    return switch (kind) {
+        .@")", .@"]", .@",", .@";", .@".", .@":", .@"(", .@"[" => true,
+        else => false,
+    };
+}
+
+fn word_operator(kind: Kind) bool {
+    return switch (kind) {
+        .@"or", .@"and", .not => true,
+        else => false,
+    };
+}
+
 /// The display of the chunk `root` of `src`; null: no display (an error tree, a construct with
 /// no layout rule, a gap that is not white space, or a limit). `input_positions` maps the
 /// boundaries of the parsed text to those of `src` when the parse read a repaired source; empty:
@@ -310,14 +363,6 @@ pub fn format(
             if (at < last or at > src.len) return null;
             last = at;
         }
-    }
-    // A script with its own lines already has a layout, including trailing whitespace.
-    if (std.mem.findAny(u8, src, "\r\n") != null) {
-        const text = try gpa.dupe(u8, src);
-        errdefer gpa.free(text);
-        const positions = try gpa.alloc(u32, src.len + 1);
-        for (positions, 0..) |*pos, i| pos.* = @intCast(i);
-        return .{ .text = text, .positions = positions };
     }
     var p: Printer = .{ .gpa = gpa, .src = src, .input_positions = input_positions };
     defer p.out.deinit(gpa);
