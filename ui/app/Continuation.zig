@@ -7,6 +7,8 @@ const std = @import("std");
 const markdown = @import("markdown.zig");
 const wire = @import("ymir_client").wire;
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 
@@ -127,17 +129,12 @@ pub fn draw(
     const split = time_text.len > 0 and title_w + time_w + 12 * scale > inner_w;
     const ops = [_]Operation{ .edit_message, .edit_time, .cancel };
 
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .tag = "continuation_card",
-        .width = .{ .fixed = width },
-        .padding = .sm,
-        .gap = .tab_gap,
-        .fill = .input,
-        .border = .thin,
-        .border_color = .border,
-        .radius = .card,
-    });
-    defer ymui.column_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var card = try tree.begin(ctx, div().at(@src()).flex_col().tag("continuation_card")
+        .w(.{ .fixed = width }).p(.sm).gap(.tab_gap).bg(.input).border_1().border_color(.border)
+        .rounded(.card));
+    defer card.end(ctx);
 
     const title_color: ymui.command.ColorToken = if (c.waiting) .warning else .text;
     if (split) {
@@ -154,27 +151,13 @@ pub fn draw(
             .wrap = .none,
         });
     } else {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .gap = .sm,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), title, .{
-            .tag = "continuation_title",
-            .role = .small,
-            .color = title_color,
-            .wrap = .none,
-        });
-        try ymui.spacer(ctx, @src(), .none);
-        if (time_text.len > 0) {
-            _ = try ymui.label(ctx, @src(), time_text, .{
-                .tag = "continuation_time",
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-        }
-        ymui.row_end(ctx);
+        const row = div().at(@src()).w(.grow).gap(.sm).items_center()
+            .child(elements.text(title).tag("continuation_title").text_role(.small)
+                .text_color(title_color).whitespace_nowrap())
+            .child(div().w(.grow).h(.grow));
+        if (time_text.len > 0) _ = row.child(elements.text(time_text).tag("continuation_time")
+            .text_role(.small).text_color(.muted).whitespace_nowrap());
+        try card.lower(ctx, row);
     }
 
     const full_prompt = c.prompt();
@@ -201,13 +184,8 @@ pub fn draw(
     var chosen: ?Operation = null;
     var index: usize = 0;
     while (index < ops.len) {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .key = .{ .number = index },
-            .width = .grow,
-            .gap = .tab_gap,
-            .align_y = .center,
-        });
-        defer ymui.row_end(ctx);
+        const row = try card.begin(ctx, div().key(index).w(.grow).gap(.tab_gap).items_center());
+        defer row.end(ctx);
         var row_x: f32 = 0;
         while (index < ops.len) : (index += 1) {
             if (row_x > 0 and row_x + widths[index] > inner_w) break;

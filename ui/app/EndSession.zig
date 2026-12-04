@@ -9,6 +9,9 @@ const ymui = @import("ymui");
 const clip_utf8 = @import("markdown.zig").clip_utf8;
 
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
+const DialogHeader = ymui.components.DialogHeader;
 const assert = std.debug.assert;
 
 /// A host session id fits.
@@ -160,27 +163,15 @@ pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
     const card = result.card orelse return;
     defer modal.end(ctx);
     const title = if (end.trash) "Move this session to the Trash?" else "End this session?";
-    {
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = inner, .align_y = .center, .gap = .md });
-        defer ymui.row_end(ctx);
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-        _ = try ymui.label(ctx, @src(), title, .{ .role = .bold, .color = .strong });
-        ymui.column_end(ctx);
-        if (try ymui.IconButton.button(ctx, @src(), .close, .{
-            .size = .medium,
-            .tag = "end_session_close",
-            .tooltip_text = "Close (Esc)",
-            .accessible_label = "Close",
-        })) return end.close(ctx);
-    }
+    if (try DialogHeader.show(ctx, @src(), title, .{
+        .width = inner,
+        .close_tag = "end_session_close",
+    })) return end.close(ctx);
     {
         // The card's gap and this padding: 10 logical pixels under the title.
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .width = inner,
-            .gap = .sm,
-            .padding_top = .toolbar_pad,
-        });
-        defer ymui.column_end(ctx);
+        const column = try elements.open(ctx).begin_and_close(ctx, DialogHeader.body(inner)
+            .at(@src()));
+        defer column.end(ctx);
         var why_buffer: [WHY_BYTES_MAX + 16]u8 = undefined;
         const why = std.mem.print(&why_buffer, "It is busy: {s}.", .{
             end.why_bytes[0..end.why_len],
@@ -197,13 +188,9 @@ pub fn draw(end: *EndSession, ctx: *Context) ymui.context.Error!void {
             .color = .muted,
         });
     }
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = inner,
-        .align_x = .end,
-        .gap = .md,
-        .padding_top = .md,
-    });
-    defer ymui.row_end(ctx);
+    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(inner)
+        .justify_end().gap(.md).pt(.md));
+    defer row.end(ctx);
     // Left to right, as Tab goes: End session, then Cancel, the default.
     if (try ymui.Button.draw(ctx, @src(), if (end.trash) "Move to Trash" else "End session", .{
         .tag = "end_session_end",

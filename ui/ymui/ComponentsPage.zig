@@ -49,6 +49,7 @@ const TabBody = components.TabBody;
 const FoldEntry = components.FoldEntry;
 const ShimmerLabel = components.ShimmerLabel;
 const Select = components.Select;
+const DialogHeader = components.DialogHeader;
 const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
@@ -204,7 +205,11 @@ fn section_kit(window: *Window) Element {
         .child(Label.small("RaisedCard, CenterRow:").text_color(.muted))
         .child(FoldSummary.new(.accent, 2))
         .child(ButtonBar.new().tag("comp_kit_bar").child(Label.small("ButtonBar:"))
-        .child(Label.small("Start chat")).child(Label.small("Start worktree"))));
+            .child(Label.small("Start chat")).child(Label.small("Start worktree")))
+        .child(DialogHeader.new("DialogHeader", .{
+        .width = .{ .fixed = 240 },
+        .title_tag = "comp_kit_dialog_title",
+    }).child(DialogHeader.close("comp_kit_dialog_close").tag("comp_kit_dialog_close"))));
     const head_id = ctx.make_id(@src(), .none) catch return .none;
     const hot_id = ctx.make_id(@src(), .none) catch return .none;
     const picked_id = ctx.make_id(@src(), .none) catch return .none;

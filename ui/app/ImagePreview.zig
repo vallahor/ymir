@@ -4,6 +4,9 @@ const std = @import("std");
 const ymui = @import("ymui");
 const Images = @import("Images.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
+const elements = ymui.elements;
+const div = elements.div;
+const text_of = elements.text;
 const Allocator = std.mem.Allocator;
 const Error = ymui.context.Error;
 pub const DrawError = Error || Allocator.Error;
@@ -95,13 +98,12 @@ pub fn draw_queue(
                 .tag = "queue_image_chip",
             });
         } else {
-            const id = try ymui.box_begin(ctx, @src(), .{
-                .key = .{ .number = chip.start },
-                .fill = .raised,
-            });
+            const id = try ctx.make_id(@src(), .{ .number = chip.start });
             preview.add(id, image);
-            _ = try ymui.label(ctx, @src(), "Image", .{ .color = .accent, .wrap = .none });
-            ymui.box_end(ctx);
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, div().with_id(id).bg(.raised)
+                .child(text_of("Image").text_color(.accent).whitespace_nowrap()));
         }
         copied = chip.end;
     }
@@ -122,15 +124,18 @@ pub fn draw(
         try draw_tabs(preview, gpa, pipeline, ctx, width);
         return;
     }
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .padding = .md, .align_y = .center });
-    _ = try ymui.label(ctx, @src(), "Image", .{});
-    try ymui.spacer(ctx, @src(), .none);
-    _ = try ymui.label(ctx, @src(), "Fit", .{ .role = .small });
-    if (try ymui.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
-        preview.shown = false;
-        ctx.refresh(@src());
+    {
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).p(.md)
+            .items_center()
+            .child(text_of("Image"))
+            .child(div().w(.grow).h(.grow))
+            .child(text_of("Fit").text_role(.small)));
+        defer row.end(ctx);
+        if (try ymui.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
+            preview.shown = false;
+            ctx.refresh(@src());
+        }
     }
-    ymui.row_end(ctx);
     const body_width = @max(1, width);
     const display = if (preview.active) |id| preview.pixels[@backingInt(id)] else null;
     _ = try ymui.image(ctx, @src(), .{
@@ -150,15 +155,11 @@ fn draw_tabs(
     width: f32,
 ) DrawError!void {
     const body_width = @max(1, width);
+    var tree = elements.open(ctx);
+    defer tree.close();
     // Top tab strip (switch tab, close tab, close panel).
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "image_tabs",
-        .width = .grow,
-        .padding = .sm,
-        .gap = .xs,
-        .align_y = .center,
-        .clip_x = true,
-    });
+    var strip = try tree.begin(ctx, div().at(@src()).tag("image_tabs").w(.grow).p(.sm).gap(.xs)
+        .items_center().overflow_x_hidden());
     var switch_idx: ?usize = null;
     var close_idx: ?usize = null;
     for (pipeline.tabs.items, 0..) |tab, idx| {
@@ -168,46 +169,26 @@ fn draw_tabs(
         const tab_id = try ctx.make_id(@src(), .{ .number = idx });
         const hit = try ymui.element.interact(ctx, @src(), tab_id, .{ .tab = null });
         if (hit.clicked) switch_idx = idx;
-        try ymui.element.box_open(ctx, tab_id, .{
-            .semantic = .button,
-            .padding_x = .sm,
-            .radius = .inner,
-            .fill = if (active) .raised else if (hit.hovered) .hover else .none,
-            .direction = .row,
-            .gap = .xs,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), label, .{
-            .role = .small,
-            .color = if (active) .text else .muted,
-            .wrap = .none,
-        });
         const close_id = try ctx.make_id(@src(), .{ .number = idx + 1024 });
         const close_hit = try ymui.element.interact(ctx, @src(), close_id, .{ .tab = null });
         if (close_hit.clicked) close_idx = idx;
-        try ymui.element.box_open(ctx, close_id, .{
-            .semantic = .button,
-            .accessible_label = "Close tab",
-            .padding_x = .xs,
-            .radius = .inner,
-            .fill = if (close_hit.hovered) .hover else .none,
-        });
-        _ = try ymui.label(ctx, @src(), ymui.command.Icon.close.glyph(), .{
-            .icon = .close,
-            .icon_size = .small,
-            .color = if (close_hit.hovered) .text else .faint,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
-        ymui.box_end(ctx);
+        try strip.lower(ctx, div().with_id(tab_id).semantic(.button).px(.sm).rounded(.inner)
+            .bg(if (active) .raised else if (hit.hovered) .hover else .none).gap(.xs)
+            .items_center()
+            .child(text_of(label).text_role(.small).text_color(if (active) .text else .muted)
+                .whitespace_nowrap())
+            .child(div().with_id(close_id).semantic(.button).accessible_label("Close tab")
+            .px(.xs).rounded(.inner).bg(if (close_hit.hovered) .hover else .none)
+            .child(text_of(ymui.command.Icon.close.glyph()).icon(.close).icon_size(.small)
+            .text_color(if (close_hit.hovered) .text else .faint).whitespace_nowrap())));
     }
-    try ymui.spacer(ctx, @src(), .none);
+    try strip.lower(ctx, div().w(.grow).h(.grow));
     if (try ymui.Button.wide(ctx, @src(), "Close", .{ .variant = .subtle })) {
         preview.shown = false;
         pipeline.panel_on = false;
         ctx.refresh(@src());
     }
-    ymui.row_end(ctx);
+    strip.end(ctx);
 
     if (close_idx) |idx| {
         const src = pipeline.tabs.items[idx].src;
@@ -257,15 +238,9 @@ fn draw_tabs(
         );
     }
 
-    try ymui.element.box_open(ctx, vp_id, .{
-        .tag = "image_viewport",
-        .width = .{ .fixed = body_width },
-        .height = .{ .fixed = vp_h },
-        .clip_x = true,
-        .clip_y = true,
-        .align_x = .center,
-        .align_y = .center,
-    });
+    const viewport = try tree.begin(ctx, div().with_id(vp_id).tag("image_viewport")
+        .w(.{ .fixed = body_width }).h(.{ .fixed = vp_h }).overflow_hidden().justify_center()
+        .items_center());
     const unreadable = if (pipeline.dims_of(active_src)) |d| d == .unreadable else false;
     const loading = entry.loading and entry.source == null and !unreadable;
     _ = try ymui.image(ctx, @src(), .{
@@ -280,16 +255,12 @@ fn draw_tabs(
         .loading = loading,
         .alt = "Can't open this image",
     });
-    ymui.box_end(ctx);
+    viewport.end(ctx);
 
     // Bottom bar: source message link on left, Fit button + zoom percentage on right.
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "image_bar",
-        .width = .grow,
-        .padding = .sm,
-        .gap = .sm,
-        .align_y = .center,
-    });
+    var bar = try tree.begin(ctx, div().at(@src()).tag("image_bar").w(.grow).p(.sm).gap(.sm)
+        .items_center());
+    defer bar.end(ctx);
     var name_buf: [256]u8 = undefined;
     const named = pipeline.image_name(&name_buf, active_src);
     const caption = if (named) |n| n.name else pipeline.tab_name(&name_buf, active_src);
@@ -301,27 +272,15 @@ fn draw_tabs(
             pipeline.goto_item(item);
             ctx.refresh(@src());
         }
-        try ymui.element.box_open(ctx, src_id, .{
-            .semantic = .button,
-            .padding_x = .xs,
-            .radius = .inner,
-            .fill = if (src_hit.hovered) .hover else .none,
-        });
-        _ = try ymui.label(ctx, @src(), caption, .{
-            .role = .small,
-            .color = .accent,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
+        try bar.lower(ctx, div().with_id(src_id).semantic(.button).px(.xs).rounded(.inner)
+            .bg(if (src_hit.hovered) .hover else .none)
+            .child(text_of(caption).text_role(.small).text_color(.accent).whitespace_nowrap()));
         try ymui.Tooltip.new(src_id).text("Go to its message").side(.above).show(ctx);
     } else {
-        _ = try ymui.label(ctx, @src(), caption, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
+        try bar.lower(ctx, text_of(caption).text_role(.small).text_color(.muted)
+            .whitespace_nowrap());
     }
-    try ymui.spacer(ctx, @src(), .none);
+    try bar.lower(ctx, div().w(.grow).h(.grow));
     if (try ymui.Button.wide(ctx, @src(), "Fit", .{ .variant = .subtle })) {
         pipeline.zoom = 0;
         pipeline.at_x = 0;
@@ -331,12 +290,7 @@ fn draw_tabs(
     var pct_buf: [16]u8 = undefined;
     const pct: u32 = @intFromFloat(@max(1, @round(actual_zoom * 100)));
     const pct_text = std.mem.print(&pct_buf, "{d}%", .{pct}) catch "100%";
-    _ = try ymui.label(ctx, @src(), pct_text, .{
-        .role = .small,
-        .color = .muted,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
+    try bar.lower(ctx, text_of(pct_text).text_role(.small).text_color(.muted).whitespace_nowrap());
 }
 
 fn handle_viewport_input(
