@@ -1019,9 +1019,11 @@ pub fn draw_thumb(
     var column = try tree.begin(ctx, if (right_aligned) column_look.items_end() else column_look);
     defer column.end(ctx);
 
+    // The image fills the box, so the border takes no room and draws over the image edge: with
+    // room, the row pushed the image 1 border right and it hid the top, right and bottom sides.
     const frame = try column.begin(ctx, div().key(key_hash ^ 1).tag("img_thumb_box")
         .w(.{ .fixed = sz.width }).h(.{ .fixed = sz.height }).bg(.code).rounded(.card).border_1()
-        .border_color(.border).justify_center().items_center());
+        .border_color(.border).overlay_border().justify_center().items_center());
     if (entry.loading or !sz.known) {
         _ = try ymui.label(ctx, @src(), "Loading image", .{
             .role = .small,
