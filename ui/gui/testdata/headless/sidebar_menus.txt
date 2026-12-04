@@ -1,8 +1,7 @@
-# The sidebar's right-click menus (sidebar_menus.sh makes the projects): a session row's Rename, Mark as unread, Reveal in
-# Finder; a project header's New session, Copy path, Pin, Hide. projB was left unfolded in state.json: it still is.
+# Session rename, unread and reveal actions; project pinning and folding.
 wait "Send a prompt to start"
 expect "beta one"
-# rename a session no agent has open: kept by ymir
+# A closed row sends the same host update as an open one.
 rclick "alpha two"
 expect "Rename"
 expect "Mark as unread"
@@ -10,6 +9,7 @@ expect "Reveal in Finder"
 click "=Rename"
 type "Renamed work"
 key enter
+agent-expect set_session_name "\"session\":\"aab\",\"name\":\"Renamed work\""
 expect "Renamed work"
 expect-not "alpha two"
 # Esc leaves the title as it was
@@ -19,6 +19,7 @@ type "dropped"
 key esc
 expect "alpha one"
 expect-not "dropped"
+agent-expect-not set_session_name
 # Mark as unread: the row says so on hover
 rclick "Renamed work"
 click "Mark as unread"
@@ -28,28 +29,31 @@ rclick "Renamed work"
 click "Reveal in Finder"
 move 700 600
 expect-not "Done"
-# an open session: agent names it (the header and the timeline name it first)
+# Rename the open session. Its header and prompt precede the sidebar row.
 click "alpha one"
-wait 300
+wait-session aaa
 rclick "alpha one" #3
 expect-not "Mark as unread"
 click "=Rename"
 type "Named by agent"
 key enter
-agent-expect set_session_name
+agent-expect set_session_name "\"session\":\"aaa\",\"name\":\"Named by agent\""
 expect "Named by agent"
-# opening the one ymir named hands its name to agent
+# Opening the other session keeps its name. It does not rename the new current session.
 click "Renamed work"
-agent-expect set_session_name
-# a project header's menu
-rclick "projB"
+wait-session aab
+expect "=Renamed work" #2
+expect "=alpha two"
+agent-expect-not set_session_name
+# The fixture lists all three sessions under its single project header.
+rclick "<Oct_Folder>"
 expect "New session"
 expect "Copy path"
 expect "Hide"
 click "Pin project"
-rclick "projB"
+rclick "<Oct_Folder>"
 expect "Unpin project"
 key esc
 # its fold is kept
-click "projB"
+click "<Oct_Folder>"
 expect-not "beta one"

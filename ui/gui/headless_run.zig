@@ -2262,7 +2262,6 @@ const Runner = struct {
             .continue_command,
             .stop_turn,
             .start_worktree,
-            .rename_session,
             .refresh_projects,
             .trust,
             .remove_skill,
@@ -2270,6 +2269,33 @@ const Runner = struct {
             .more_sessions,
             .btw,
             => {},
+            .rename_session => {
+                // The scripted equivalent of the host's session/update. Rename the target,
+                // not the session on screen: a closed sidebar row can also be renamed.
+                const id = app.pending_rename_id orelse return;
+                defer app.pending_rename_id = null;
+                defer app.pending_rename_len = 0;
+                const index = runner.scripted_find(id.get()) orelse return;
+                const name = app.pending_rename_title[0..app.pending_rename_len];
+                const line = try std.json.Stringify.valueAlloc(arena, .{
+                    .type = CommandType.set_session_name,
+                    .session = id.get(),
+                    .name = name,
+                }, .{});
+                try runner.log_sent(.set_session_name, line);
+                if (runner.refused(.set_session_name)) return;
+                // Replay the update after the original fixture title on the next session/read.
+                const update = try arena.print("{f}\n", .{std.json.fmt(.{
+                    .jsonrpc = "2.0",
+                    .method = "event",
+                    .params = .{
+                        .session = id.get(),
+                        .type = "session.updated",
+                        .data = .{ .title = name },
+                    },
+                }, .{})});
+                try runner.deliver(index, update);
+            },
             .load_diff => try runner.load_scripted_diff(arena),
             .queue_action => |action| try runner.take_back(action),
             // The scripted host takes the write, as the real one takes a valid one.
