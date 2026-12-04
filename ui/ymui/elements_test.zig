@@ -1047,3 +1047,64 @@ test "elements: an anchored box with a layer and insets records as begin/end" {
         try std.testing.expectEqualStrings(old, new);
     }
 }
+
+/// One dashed, unfilled bubble in both APIs, as the queue draws it.
+const Dashed = struct {
+    new_api: bool,
+
+    pub fn run(dashed: *Dashed, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .width = .grow,
+            .height = .grow,
+        });
+        defer element.box_end(ctx);
+        if (dashed.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, div().tag("bubble").flex_col().h(.{ .fixed = 40 })
+                .border(.thin).border_color(.accent).border_dash(.{ .on = 4, .off = 4 })
+                .rounded(.card).px(.md).py(.sm).overflow_x_hidden().child(text("Row")));
+        }
+        const id = try ctx.make_id(@src(), .none);
+        try element.box_open(ctx, id, .{
+            .tag = "bubble",
+            .direction = .column,
+            .height = .{ .fixed = 40 },
+            .border = .thin,
+            .border_color = .accent,
+            .border_dash = .{ .on = 4, .off = 4 },
+            .radius = .card,
+            .padding_x = .md,
+            .padding_y = .sm,
+            .clip_x = true,
+        });
+        _ = try element.label(ctx, @src(), "Row", .{});
+        element.box_end(ctx);
+    }
+};
+
+fn dashed_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var dashed: Dashed = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &dashed);
+    _ = try renderer.run_frame(ctx, &t, &dashed);
+    return gpa.dupe(u8, t.recorded());
+}
+
+test "elements: a dashed border records as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{
+        .pixels(.{ .width = 240, .height = 120 }, 1),
+        .pixels(.{ .width = 240, .height = 120 }, 2),
+        .cells(30, 8),
+    }) |frame_metrics| {
+        const old = try dashed_record(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try dashed_record(frame_metrics, true);
+        defer gpa.free(new);
+        if (frame_metrics.unit == .pixel) try expect(std.mem.find(u8, new, " dash=") != null);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}

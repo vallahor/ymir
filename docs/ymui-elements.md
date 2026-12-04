@@ -93,7 +93,8 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
   `overlay_border`, `popup_shadow`, `text_color`, `text_role`, `type_style`, `text_sm`,
   `font_bold`, `italic`, `underline`, `strike`, `opacity`, `whitespace_nowrap`, `wrap`,
   `hover(Refine)`, `active(Refine)`, `focus(Refine)`. Text color and role pass down to the
-  texts below. `.fill_override(rgba)` paints a mixed color in place of the fill token;
+  texts below. `border_dash(.{ .on = a, .off = b })` dashes the border (lengths in layout
+  units); a dashed box has no fill (the queue bubble). `.fill_override(rgba)` paints a mixed color in place of the fill token;
   `.snap_fill_origin()` puts the fill on whole logical points.
 - Behavior: `tag`, `style(StyleId)`, `selected`, `disabled`, `focusable`, `tab_index`,
   `no_tab_stop`, `control(ControlSize)`, `size(ControlSize)`, `semantic`, `accessible_label`,
