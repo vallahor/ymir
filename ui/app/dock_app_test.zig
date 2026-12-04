@@ -532,7 +532,7 @@ test "dock split: dropping on a pane outer edge splits it and dropping on its st
 // no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
 test "dock panels: every tab kind draws, drags to another strip, splits, floats and closes" {
-    const kinds = [_]dock.Item{ .files, .file, .terminal, .nets, .plan, .worker, .settings };
+    const kinds = [_]dock.Item{ .files, .file, .terminal, .plan, .worker, .settings };
     inline for (kinds) |kind| {
         const tag = "dock_tab_" ++ @tagName(kind);
         var f: Fixture = undefined;
@@ -617,7 +617,6 @@ test "dock launcher: + menu items open their own dock panel and second click foc
     const cases = [_]Case{
         .{ .tag = "view_files", .item = .files },
         .{ .tag = "view_plan", .item = .plan },
-        .{ .tag = "view_nets", .item = .nets },
         .{ .tag = "view_terminal", .item = .terminal },
     };
     const chat_leaf = f.app.dock.find(.chat).leaf;
@@ -778,10 +777,10 @@ fn drawn(
     return error.NotDrawn;
 }
 
-/// The chat's stack holds Nets and Terminal; Plan is split to the chat's right.
+/// The chat's stack holds Files and Terminal; Plan is split to the chat's right.
 fn split_stacks(app: *App) !void {
     const chat = app.dock.find(.chat).leaf;
-    app.dock_open(.nets, chat);
+    app.dock_open(.files, chat);
     app.dock_open(.terminal, chat);
     app.dock.show(.chat);
     app.dock_open(.plan, app.dock.find(.views).leaf);
@@ -837,7 +836,7 @@ test "dock strip: each panel draws as the Diff tab does: icon, label and × at t
     try std.testing.expectEqual(main.height, active.height);
     try std.testing.expectEqual(strip.y + strip.height, active.y + active.height);
     try expect_tab(recorded, ctx, "dock_tab_chat", "icon=message_square", null);
-    try expect_tab(recorded, ctx, "dock_tab_nets", "icon=layers", "dock_close_nets");
+    try expect_tab(recorded, ctx, "dock_tab_files", "icon=folder", "dock_close_files");
     try expect_tab(recorded, ctx, "dock_tab_terminal", "icon=terminal", "dock_close_terminal");
     // A label with room stays whole.
     _ = try drawn(recorded, "text", "\"Terminal\"", try box(ctx, "dock_tab_terminal"));
@@ -855,10 +854,10 @@ test "dock strip: each panel draws as the Diff tab does: icon, label and × at t
     // Same insets as the Diff tab.
     const diff_tab = try box(ctx, "panel_tab");
     const diff_icon = try drawn(recorded, "text", "icon=file_diff", diff_tab);
-    const nets = try box(ctx, "dock_tab_nets");
-    const nets_icon = try drawn(recorded, "text", "icon=layers", nets);
-    try std.testing.expectEqual(diff_icon.x - diff_tab.x, nets_icon.x - nets.x);
-    try std.testing.expectEqual(diff_tab.height, nets.height);
+    const files = try box(ctx, "dock_tab_files");
+    const files_icon = try drawn(recorded, "text", "icon=folder", files);
+    try std.testing.expectEqual(diff_icon.x - diff_tab.x, files_icon.x - files.x);
+    try std.testing.expectEqual(diff_tab.height, files.height);
     try std.testing.expectEqual(sizes.tab_height, diff_tab.height);
 }
 
@@ -898,7 +897,7 @@ test "dock strip: the active tab is a notebook tab down to the strip bottom, an 
         });
         try std.testing.expectEqual(strip.y + strip.height, fill.y + fill.height);
     }
-    for ([_][]const u8{ "dock_tab_nets", "dock_tab_terminal" }) |tag| {
+    for ([_][]const u8{ "dock_tab_files", "dock_tab_terminal" }) |tag| {
         const tab = try box(ctx, tag);
         try std.testing.expectError(
             error.NotDrawn,
@@ -989,7 +988,7 @@ test "dock strip: the views tab has a × that hides the panel" {
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    app.dock_open(.nets, app.dock.find(.views).leaf);
+    app.dock_open(.files, app.dock.find(.views).leaf);
     _ = try t.settle(ctx, &app);
     try std.testing.expect(app.panels.shown(.right));
     const square = try box(ctx, "dock_close_views");

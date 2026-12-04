@@ -1762,6 +1762,18 @@ pub const WorkerInfo = struct {
     running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
     /// The tokens of its last single model call: its context size. `usage` holds sums.
     context_tokens: i64 = 0,
+    /// The net whose worker operation started this run; null: no net started it.
+    net: ?WorkerNet = null,
+};
+
+/// The net of a worker: the net run, its name and state, the transition whose worker
+/// operation started the run, and why the net failed.
+pub const WorkerNet = struct {
+    run: []const u8,
+    name: []const u8 = "",
+    state: NetRunState,
+    transition: []const u8 = "",
+    reason: []const u8 = "",
 };
 
 /// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.
@@ -2075,6 +2087,7 @@ test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
     try testing.expectEqual(false, minimal.needs_you);
     try testing.expectEqual(false, minimal.diff_ready);
     try testing.expectEqual(null, minimal.plan_summary);
+    try testing.expectEqual(null, minimal.net);
 
     const full_json =
         \\{"session":"yw_full","state":"running","plan":4,"step":2,"model":"anthropic/claude-opus-5-5",
@@ -2085,7 +2098,9 @@ test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
         \\"parent_id":"yw_parent","of":"yw_target","depth":2,"started_ms":1700000000000,
         \\"ended_ms":1700000060000,"worktree":"/tmp/wt","base":"main","result":"Done","error":"",
         \\"plan_summary":{"id":4,"title":"GUI Parity","state":"open","step_title":"Sidebar",
-        \\"step_state":"active","steps_total":5,"steps_done":2}}
+        \\"step_state":"active","steps_total":5,"steps_done":2},
+        \\"net":{"run":"nr_1","name":"review","state":"failed","transition":"build",
+        \\"reason":"the check failed"}}
     ;
     const full = try std.json.parseFromSliceLeaky(WorkerInfo, arena, full_json, options);
     try testing.expectEqualStrings("yw_full", full.session);
@@ -2116,6 +2131,12 @@ test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
     try testing.expectEqualStrings("GUI Parity", summary.title);
     try testing.expectEqual(@as(i64, 5), summary.steps_total);
     try testing.expectEqual(@as(i64, 2), summary.steps_done);
+    const net = full.net orelse return error.MissingNet;
+    try testing.expectEqualStrings("nr_1", net.run);
+    try testing.expectEqualStrings("review", net.name);
+    try testing.expectEqual(NetRunState.failed, net.state);
+    try testing.expectEqualStrings("build", net.transition);
+    try testing.expectEqualStrings("the check failed", net.reason);
 }
 
 // no reference test: Zig wire client coverage of server/src/wire/protocol.zig methods and fields

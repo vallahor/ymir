@@ -58,6 +58,129 @@ test "worker tab: the active command shows elapsed seconds and clears on complet
     try T.expect(std.mem.find(u8, t.recorded(), "zig build") == null);
 }
 
+/// Whether a text command inside the box of `tag` draws `text` whole.
+fn drawn_in(ctx: *ymui.Context, tag: []const u8, text: []const u8) !bool {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    const box = ctx.box_of(id) orelse return error.TagNotFound;
+    for (ctx.commands.items) |c| {
+        if (c.kind != .text) continue;
+        if (!std.mem.eql(u8, text, ctx.event_text(c.kind.text.text))) continue;
+        const center: ymui.metrics.Point = .{
+            .x = c.box.x + c.box.width / 2,
+            .y = c.box.y + c.box.height / 2,
+        };
+        if (box.contains(center)) return true;
+    }
+    return false;
+}
+
+/// Whether a text command inside the box of `tag` starts with `prefix`.
+fn drawn_prefix_in(ctx: *ymui.Context, tag: []const u8, prefix: []const u8) !bool {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    const box = ctx.box_of(id) orelse return error.TagNotFound;
+    for (ctx.commands.items) |c| {
+        if (c.kind != .text) continue;
+        if (!std.mem.startsWith(u8, ctx.event_text(c.kind.text.text), prefix)) continue;
+        const center: ymui.metrics.Point = .{
+            .x = c.box.x + c.box.width / 2,
+            .y = c.box.y + c.box.height / 2,
+        };
+        if (box.contains(center)) return true;
+    }
+    return false;
+}
+
+fn update_from_json(app: *App, json: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const row = try std.json.parseFromSliceLeaky(
+        client.wire.WorkerInfo,
+        arena.allocator(),
+        json,
+        options,
+    );
+    try app.update_worker(row);
+}
+
+// no reference test: the user asked on 2026-12-04 that the worker row and tab say what happens
+// now, with the step and the net, when the Nets tab went away.
+test "worker tab: the row and the bar say what happens now, the step and the net" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+    const plan =
+        \\"step":2,"plan":4,"plan_summary":{"id":4,"title":"Nets",
+        \\"step_title":"Remove the Nets tab","steps_total":3,"steps_done":1}
+    ;
+    const net =
+        \\"net":{"run":"nr_1","name":"review","state":"failed","transition":"build",
+        \\"reason":"the check failed"}
+    ;
+    try update_from_json(
+        &app,
+        "{\"session\":\"w_net\",\"state\":\"running\",\"activity\":\"tool\"," ++
+            "\"running_tool\":{\"call\":\"zig build\",\"since_ms\":10000}," ++
+            plan ++ "," ++ net ++ "}",
+    );
+    app.open_worker(0);
+    app.wall_ms = 52_000;
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "child_0_0", "42s · zig build"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "42s · zig build"));
+    const detail = "Step 2: Remove the Nets tab · Net review at build · failed: the check failed";
+    try T.expect(try drawn_in(ctx, "worker_bar", detail));
+    // The sidebar row also shows the step and net detail (ellipsized to the sidebar width).
+    try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Step 2: Remove"));
+
+    // A worker that waits names what holds it, or what it waits on.
+    try update_from_json(
+        &app,
+        "{\"session\":\"w_net\",\"state\":\"sleeping\",\"held_by\":\"lock\"," ++
+            "\"held_reason\":\"a claim\"," ++ plan ++ "}",
+    );
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "child_0_0", "Waiting · a claim"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Waiting · a claim"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Step 2: Remove the Nets tab"));
+
+    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"sleeping\"," ++
+        "\"reason\":\"waiting_worker\"}");
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "child_0_0", "Waiting on a worker"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Waiting on a worker"));
+
+    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"queued\"," ++
+        "\"held_by\":\"global\",\"held_reason\":\"the limit\"}");
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "child_0_0", "Queued · the limit"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Queued · the limit"));
+
+    // A blocked report names its reason when present, and falls back when empty.
+    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"done\"," ++
+        "\"reason\":\"reported_blocked\",\"result\":\"no key\"}");
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "child_0_0", "Blocked · no key"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Blocked · no key"));
+
+    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"done\"," ++
+        "\"reason\":\"reported_blocked\"}");
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Done · Reported"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Done · Reported blocked"));
+
+    // A done report with issues names the issues state.
+    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"done\",\"reason\":\"issues\"}");
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "child_0_0", "Done · Issues"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Done · Issues"));
+}
+
 fn has(icons: []const Icon, icon: Icon) bool {
     return std.mem.findScalar(Icon, icons, icon) != null;
 }
