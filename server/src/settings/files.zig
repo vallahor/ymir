@@ -364,7 +364,7 @@ pub fn build(
             broken.insert(layer);
             continue;
         }
-        var values = raw.values.get(layer);
+        var values = try drop_ignored(arena, path, raw.values.get(layer));
         const narrowed: ?layers.ProjectFile = switch (layer) {
             .project_shared => .shared,
             // Until the trust, the local file may come from the repository too.
@@ -392,6 +392,27 @@ pub fn build(
         .stamps = raw.stamps,
         .raw = raw,
     };
+}
+
+fn drop_ignored(
+    arena: std.mem.Allocator,
+    path: []const u8,
+    values: layers.Values,
+) std.mem.Allocator.Error!layers.Values {
+    var has_ignored = false;
+    for (values.members) |entry| {
+        if (table.is_ignored(entry.key)) {
+            std.log.info("{s}: ignoring retired setting \"{s}\"", .{ path, entry.key });
+            has_ignored = true;
+        }
+    }
+    if (!has_ignored) return values;
+    var kept: std.ArrayList(Member) = .empty;
+    for (values.members) |entry| {
+        if (table.is_ignored(entry.key)) continue;
+        try kept.append(arena, entry);
+    }
+    return .{ .members = try kept.toOwnedSlice(arena) };
 }
 
 /// One key to write: JSON text, or null to remove the key.
@@ -1237,4 +1258,27 @@ test "settings files: the shared project file's hosts apply only when accepted w
     const none = try load(arena, testing.io, tmp.dir, files, .{ .trusted = &.{} });
     try testing.expect(none.stack.get(.project_shared).get("net_allow") == null);
     try testing.expectEqual(@as(usize, 3), none.errors.len);
+}
+
+test "settings files: old driver key is ignored on load without error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try put_file(tmp.dir, "global.json", "{\"driver\":\"claude-code\",\"mode\":\"auto\"}");
+    const loaded = try load(
+        arena,
+        testing.io,
+        tmp.dir,
+        .{ .global = "global.json" },
+        .{ .trusted = &.{} },
+    );
+    try testing.expectEqual(@as(usize, 0), loaded.errors.len);
+    try testing.expectEqual(@as(usize, 0), loaded.bad.len);
+    try testing.expect(table.find("driver") == null);
+    try testing.expect(loaded.stack.get(.global).get("driver") == null);
+    try testing.expectEqualStrings("\"auto\"", loaded.stack.get(.global).get("mode").?);
+    const merged = try layers.merge(arena, &loaded.stack, "driver");
+    try testing.expect(merged.value == null);
 }

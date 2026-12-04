@@ -118,7 +118,6 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `effort_escalate` | one of "off", "on", "force" | `"off"` | global, project shared, project local, session | After a structured failure, send the next request one effort level up: on where the prompt cache keeps, force always, off never. |
 | `session_start` | one of "launch_folder", "git_root" | `"launch_folder"` | global, project shared, project local | Where a new session starts: the folder where ymir was started (or the path given), or the project root (the first folder at or above it with a .git entry). |
 | `worker_start_context` | any JSON value | none | project local | Receiver-local files and role-specific signatures in a worker's first notice. |
-| `driver` | one of "ymir", "claude-code", "antigravity" | `"ymir"` | global | Agent for new sessions. |
 | `claim_policy` | any JSON value | none | global, project shared, project local | How workers claim files. |
 | `checks` | any JSON value | none | global, project shared, project local | The project's checks. |
 | `gate` | any JSON value | none | global, project shared, project local | The gate a worker's result passes before a merge. |

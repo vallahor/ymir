@@ -392,7 +392,8 @@ pub fn merge(
     key: []const u8,
 ) std.mem.Allocator.Error!Value {
     var result: Value = .{ .key = key };
-    if (table.is_removed(key) or std.meta.stringToEnum(table.CreateKey, key) != null) return result;
+    if (table.is_removed(key) or table.is_ignored(key) or
+        std.meta.stringToEnum(table.CreateKey, key) != null) return result;
     const setting = table.find(key);
     if (setting) |known| {
         if (known.default.len > 0) {
@@ -437,7 +438,7 @@ fn key_names(
     for (stacks) |stack| {
         for (stack.values) |values| {
             for (values.members) |entry| {
-                if (table.is_removed(entry.key) or
+                if (table.is_removed(entry.key) or table.is_ignored(entry.key) or
                     std.meta.stringToEnum(table.CreateKey, entry.key) != null) continue;
                 if (contains(names.items, entry.key)) continue;
                 try names.append(gpa, entry.key);
@@ -1299,7 +1300,6 @@ fn narrowable(key: table.Key) ?Narrowable {
         .effort_escalate => null,
         .session_start,
         .worker_start_context,
-        .driver,
         .claim_policy,
         .checks,
         .gate,

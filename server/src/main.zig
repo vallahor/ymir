@@ -13,7 +13,7 @@ const USAGE =
     \\       ymir-server mcp ... (mcp --help)
     \\       ymir-server --mcp-stdio SOCKET
     \\       ymir-server antigravity usage
-    \\       ymir-server --run --root DIR --session ID [--backend ymir|claude-code|antigravity|fake] [--cwd DIR] [--state DIR]
+    \\       ymir-server --run --root DIR --session ID [--backend ymir|fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\       ymir-server update --check
     \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]

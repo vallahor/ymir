@@ -715,7 +715,7 @@ fn fork_done(h: *Host, index: u32) void {
         if (runners.launching(h, job.session)) |slot|
             return runners.join_fork_launch(h, slot, index);
         const after: runners.AfterLaunch = .{ .fork = index };
-        if (runners.runner_for(h, job.project, job.session, null, job.cwd, after)) |_| {
+        if (runners.runner_for(h, job.project, job.session, job.cwd, after)) |_| {
             runners.submit_launches(h);
             return;
         }

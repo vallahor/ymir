@@ -37,7 +37,6 @@ const file_holder = @import("../session/lock.zig").file_holder;
 pub const paths = @import("../platform/paths.zig");
 pub const process = @import("../process/root.zig");
 /// The agent backends of a session; the tags are the wire names.
-pub const Backend = @import("../runner/claude.zig").Backend;
 pub const Clock = @import("../clock.zig").Clock;
 pub const runners = @import("runners.zig");
 pub const work = @import("work.zig");
@@ -173,8 +172,6 @@ pub const StartRequest = struct {
     root: []const u8,
     session: []const u8,
     invocation_root: ?[]const u8 = null,
-    /// A new session's backend; null: the session's own.
-    backend: ?Backend,
     /// A new session's working folder below the root; empty: the root.
     cwd: []const u8,
 };
@@ -1377,7 +1374,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
     const slot = live orelse start: {
         const project_index = session_project(h, session, params, known) orelse
             return reply_error(h, ref, id, .not_found, "no such session");
-        const reserved = runners.runner_for(h, project_index, session, null, "", .request);
+        const reserved = runners.runner_for(h, project_index, session, "", .request);
         break :start reserved orelse return reply_error(h, ref, id, .not_found, "no such session");
     };
     // Admission errors take precedence. Release a new reservation before rejecting usage.
@@ -2013,77 +2010,18 @@ test "host: the working folder is the real path of a folder below the root; .. a
     );
 }
 
-/// An unset, unreadable or invalid preference leaves the runner's own default in use.
-fn default_driver(gpa: std.mem.Allocator, io: std.Io, file: []const u8) ?Backend {
-    if (file.len == 0) return null;
-    const settings = @import("../settings/files.zig");
-    const layers = @import("../settings/layers.zig");
-    var storage: std.heap.ArenaAllocator = .init(gpa);
-    defer storage.deinit();
-    const read = settings.read_layer(storage.allocator(), io, .cwd(), file) catch |err| {
-        std.log.warn("Cannot read the default session driver: {t}", .{err});
-        return null;
-    };
-    const text = layers.plain_string(read.values.get("driver") orelse return null) orelse
-        return null;
-    return switch (std.meta.stringToEnum(Backend, text) orelse return null) {
-        .ymir, .@"claude-code", .antigravity => |backend| backend,
-        .fake => null,
-    };
-}
-
-test "host: the default driver comes from the global settings file for each create" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var temp = std.testing.tmpDir(.{});
-    defer temp.cleanup();
-    try temp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{}" });
-    const file = try temp.dir.realPathFileAlloc(io, "settings.json", gpa);
-    defer gpa.free(file);
-    try std.testing.expectEqual(null, default_driver(gpa, io, file));
-    try temp.dir.writeFile(io, .{
-        .sub_path = "settings.json",
-        .data = "{ driver: 'claude-code' }",
-    });
-    try std.testing.expectEqual(.@"claude-code", default_driver(gpa, io, file).?);
-    try temp.dir.writeFile(io, .{
-        .sub_path = "settings.json",
-        .data = "{ driver: 'fake' }",
-    });
-    try std.testing.expectEqual(null, default_driver(gpa, io, file));
-}
-
-/// session/create {project | root, backend, title}: a new session id; its runner starts now and
+/// session/create {project | root, title}: a new session id; its runner starts now on ymir and
 /// makes session.db. A title that is not empty goes to the index row and to the runner as a
 /// session/update. The settings param is not applied here.
 fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, known: ?u32) void {
     var want = string_member(h, params, "project") orelse "";
     if (known) |index| want = h.projects.items[index].id;
-    const backend_text = string_member(h, params, "backend") orelse "";
     const title = string_member(h, params, "title") orelse "";
-    var backend: ?Backend = null;
-    if (backend_text.len > 0) {
-        // The fake backend is for tests only: a client cannot ask for it.
-        backend = switch (std.meta.stringToEnum(Backend, backend_text) orelse .fake) {
-            .ymir, .@"claude-code", .antigravity => |wanted| wanted,
-            .fake => {
-                reply_error(
-                    h,
-                    ref,
-                    id,
-                    .invalid_params,
-                    "backend: ymir, claude-code or antigravity",
-                );
-                return;
-            },
-        };
-    }
     for (h.projects.items, 0..) |entry, index| {
         if (!std.mem.eql(u8, entry.id, want) and !(want.len == 0 and
             h.projects.items.len == 1)) continue;
         var session_buffer: [18]u8 = undefined;
         const session = new_session_id(h, &session_buffer, "s_");
-        if (backend == null) backend = default_driver(h.gpa, h.io, h.config.settings_file);
         const cwd = work_dir(h, params, entry.root);
         const key = @tagName(
             @import("../settings/table.zig").CreateKey.@"x-ymir/invocation-trust-root",
@@ -2131,9 +2069,9 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
             .title = title,
             .leased = explicit != null,
         };
-        _ = runners.start_session(h, @intCast(index), session, backend, cwd, grant, .{
+        _ = runners.start_session(h, @intCast(index), session, cwd, grant, .{
             .create = create,
-        }) orelse return finish_create(h, create, backend, null);
+        }) orelse return finish_create(h, create, null);
         runners.submit_launches(h);
         return;
     }
@@ -2143,7 +2081,6 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
 pub fn finish_create(
     h: *Host,
     create: runners.AfterLaunch.Create,
-    backend: ?Backend,
     slot: ?u32,
 ) void {
     const runner_slot = slot orelse
@@ -2152,7 +2089,6 @@ pub fn finish_create(
     if (create.leased) runner.lease = create.client;
     session_index.created(h, runner.project, .{
         .id = runner.session,
-        .backend = backend,
         .title = create.title,
         .at_ms = h.now_ms(),
     });
