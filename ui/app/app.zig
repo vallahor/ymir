@@ -6784,12 +6784,15 @@ pub const OPEN_MARK = "●";
 
 /// An empty place as wide as `sample` in the text role `.ui`, one line high. A label of only
 /// spaces has no height, so a blank place is a box, not a text.
-pub fn blank(ctx: *Context, src: std.builtin.SourceLocation, sample: []const u8) Error!void {
-    _ = try ymui.box_begin(ctx, src, .{
-        .width = .{ .fixed = ctx.text_size(.ui, sample).width },
-        .height = .{ .fixed = ctx.metrics.line },
-    });
-    ymui.box_end(ctx);
+pub fn blank(
+    ctx: *Context,
+    comptime src: std.builtin.SourceLocation,
+    sample: []const u8,
+) Error!void {
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(src).w(.{ .fixed = ctx.text_size(.ui, sample).width })
+        .h(.{ .fixed = ctx.metrics.line }));
 }
 
 /// One frame of the app from a renderer's input: the per-frame call of a client's loop. The
