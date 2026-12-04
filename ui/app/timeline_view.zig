@@ -645,7 +645,12 @@ pub const View = struct {
         return view.source_marks(ctx, row, .body);
     }
 
-    fn source_marks(view: *const View, ctx: *Context, row: RowView, source: Selection.Source) Marks {
+    fn source_marks(
+        view: *const View,
+        ctx: *Context,
+        row: RowView,
+        source: Selection.Source,
+    ) Marks {
         const body = view.selection_text(row, source) orelse return .{};
         const body_offsets = source == .body or (source == .output and body.ptr == row.body.ptr);
         var marks: Marks = if (body_offsets) Marks.of(&view.find, row) else .{};
