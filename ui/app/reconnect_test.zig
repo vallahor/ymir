@@ -450,9 +450,7 @@ fn open_older(s: *Screen, id: []const u8, text: []const u8) !void {
         .{ session, text },
     );
     try s.reply(0, snapshot);
-    try s.reply(1, try arena.print("{{\"session\":{s}}}", .{session}));
-    // The previous session stays subscribed in the background (F22): no unsubscribe.
-    try s.reply(2, "{}"); // The optional worker list.
+    // A sidebar switch needs only this snapshot. The previous view stays subscribed.
     s.app.intent = .{ .open = index };
     try link.perform(&s.app, &s.client, arena, PROJECT);
     s.reset();

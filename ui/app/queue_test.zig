@@ -160,6 +160,21 @@ const Screen = struct {
         try t.expectEqual(null, try reader.interface.takeDelimiter('\n'));
     }
 };
+test "link: the sidebar opens history without waiting for a runner reply" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "s_2", .title = "Cold", .status = .idle }});
+    const session = "{\"id\":\"s_2\",\"status\":\"idle\",\"last_seq\":10}";
+    try s.reply(0, "\"result\":{\"last_seq\":10,\"snapshot\":{\"snapshot_seq\":10,\"session\":" ++
+        session ++ ",\"items\":[]}}");
+    s.app.intent = .{ .open = 0 };
+    try link.perform(&s.app, &s.client, s.arena.allocator(), .{ .id = "p" });
+    try t.expectEqualStrings("s_2", s.app.current().?);
+    try t.expectEqual(10, s.client.delivered_seq("s_2").?);
+    try s.requests(&.{ &.{"session/subscribe"}, &.{"model/list"} });
+}
+
 const PENDING =
     \\{"session":"s_1","type":"queue.updated","seq":5,"data":[
     \\{"id":"u_42","mode":"steer","text":"steer text"}]}

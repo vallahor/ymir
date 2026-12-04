@@ -495,6 +495,8 @@ pub const App = struct {
     diff_put: ?DiffPut = null,
     /// Pending VCS RPC action emitted by `git` for the host/client layer to execute.
     pending_git_action: ?git_panel.Action = null,
+    open_details: ?session_views.Id = null,
+    open_palette_due: bool = false,
     diff_pending: bool = false,
     /// The last Git answer of each project, held against the first answer back there.
     diff_park: DiffPark = .empty,
