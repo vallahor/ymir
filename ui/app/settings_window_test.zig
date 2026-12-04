@@ -132,6 +132,63 @@ const Screen = struct {
         return error.TagNotFound;
     }
 
+    /// Scrolls `settings_rows` until `tag` lies inside its viewport.
+    fn scroll_to(s: *Screen, tag: []const u8) !void {
+        const margin: f32 = 2;
+        for (0..120) |_| {
+            const rows = try s.rect("settings_rows");
+            const box = try s.rect(tag);
+            const top_ok = box.y >= rows.y + margin;
+            const bot_ok = box.y + box.height <= rows.y + rows.height - margin;
+            if (top_ok and bot_ok) return;
+            const delta: f32 = if (!top_ok) -3 else 3;
+            try s.renderer.push(.{ .wheel = .{
+                .position = rows.center(),
+                .delta = .{ .x = 0, .y = delta },
+            } });
+            try s.settle();
+        }
+        return error.TagNotFound;
+    }
+
+    /// Scrolls `settings_rows` until an exact `text` command lies inside it.
+    fn scroll_to_text(s: *Screen, text: []const u8) !ymui.metrics.Rect {
+        for ([_]f32{ 3, -3 }) |down| {
+            for (0..120) |_| {
+                const rows = try s.rect("settings_rows");
+                for (s.ctx.commands.items) |command| {
+                    if (command.z != ymui.layer.Layer.modal.z()) continue;
+                    if (command.kind != .text or !rows.contains(command.box.center())) continue;
+                    const span = command.kind.text.text;
+                    const bytes = s.ctx.text.items[span.start..][0..span.len];
+                    if (std.mem.eql(u8, text, bytes)) return command.box;
+                }
+                try s.renderer.push(.{ .wheel = .{
+                    .position = rows.center(),
+                    .delta = .{ .x = 0, .y = down },
+                } });
+                try s.settle();
+            }
+        }
+        return error.TextNotFound;
+    }
+
+    /// Scrolls `settings_rows` until `text` appears in modal draw commands.
+    fn scroll_to_wrapped(s: *Screen, text: []const u8) !bool {
+        if (try s.shows_wrapped(text)) return true;
+        for ([_]f32{ 3, -3 }) |down| {
+            for (0..120) |_| {
+                try s.renderer.push(.{ .wheel = .{
+                    .position = (try s.rect("settings_rows")).center(),
+                    .delta = .{ .x = 0, .y = down },
+                } });
+                try s.settle();
+                if (try s.shows_wrapped(text)) return true;
+            }
+        }
+        return false;
+    }
+
     fn take_write(s: *Screen) !palette.Write {
         const action = s.app.take_intent();
         if (action != .write_setting) return error.MissingWrite;
@@ -1484,17 +1541,19 @@ test "GUI spacing: edit the scale and individual sizes, then restore defaults" {
     screen.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1100 }, 1);
     screen.app.settings_window.open_page(.appearance);
     try screen.settle();
+    try screen.scroll_to("spacing_scale");
     const slider = try screen.rect("spacing_scale");
     try screen.renderer.click(.{ .x = slider.x + 1, .y = slider.center().y });
     try screen.settle();
     try testing.expectEqual(25, screen.app.spacing.scale);
     try testing.expect(screen.shows("25%"));
+    try screen.scroll_to("settings_reset");
     try screen.click("settings_reset");
     try testing.expectEqual(100, screen.app.spacing.scale);
+    try screen.scroll_to("spacing_more");
     try screen.click("spacing_more");
     try testing.expectEqual(14, screen.app.code_font);
-    const rows = try screen.rect("settings_rows");
-    const value = try screen.text_rect("8 px", rows);
+    const value = try screen.scroll_to_text("8 px");
     const code_button = try screen.rect("spacing_more");
     try screen.renderer.click(.{ .x = code_button.center().x, .y = value.center().y });
     try screen.settle();
@@ -1737,18 +1796,16 @@ test "Settings text controls: button widths and painted side insets at both dens
         try expect_button_insets(&screen, "storage_refresh", "Refresh sizes", 12);
         screen.app.settings_window.open_page(.workers);
         try screen.settle();
-        try screen.renderer.push(.{ .wheel = .{
-            .position = (try screen.rect("settings_rows")).center(),
-            .delta = .{ .x = 0, .y = 20 },
-        } });
-        try screen.settle();
+        try screen.scroll_to("worker_profile_duplicate");
         try expect_button_insets(&screen, "worker_profile_duplicate", "Duplicate", 12);
         const narrow = ymui.Metrics.pixels(.{ .width = 560, .height = 1000 }, 1);
         screen.renderer.frame_metrics = narrow.with_density(density);
         try screen.settle();
+        try screen.scroll_to("worker_profile_1");
         try screen.renderer.move_to(screen.ctx, "worker_profile_1");
         try screen.settle();
         try expect_button_insets(&screen, "worker_profile_1", "Save Claude", 10);
+        try screen.scroll_to("worker_profile_3");
         try screen.renderer.move_to(screen.ctx, "worker_profile_3");
         try screen.settle();
         try expect_button_insets(&screen, "worker_profile_3", "Fast", 10);
@@ -1871,7 +1928,7 @@ test "settings keyboard: every shortcut by group, keys in keycaps" {
         "Close a menu, cancel an edit",     "Esc",
     }) |text| {
         errdefer std.debug.print("not shown: {s}\n", .{text});
-        try testing.expect(try s.shows_wrapped(text));
+        try testing.expect(try s.scroll_to_wrapped(text));
     }
     try testing.expect(s.has("settings_keycap"));
     try testing.expect(!s.has("settings_empty"));
@@ -2039,8 +2096,10 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
     try testing.expect(s.has("wk_prewalk"));
 
     // Duplicate -> Rename inline -> Commit with Enter -> Delete with confirmation
+    try s.scroll_to("worker_profile_duplicate");
     try s.click("worker_profile_duplicate");
     try testing.expectEqual(@as(usize, 5), s.app.worker_profiles.config.profiles.items.len);
+    try s.scroll_to("worker_profile_rename");
     try s.click("worker_profile_rename");
     try testing.expect(s.has("worker_profile_name"));
     try s.renderer.write_text(" Custom");
@@ -2052,13 +2111,16 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
         " Custom",
     ));
     // Two-click delete confirmation
+    try s.scroll_to("worker_profile_delete");
     try s.click("worker_profile_delete");
     try testing.expect(s.app.worker_profiles.deleting);
     try s.click("worker_profile_delete");
     try testing.expectEqual(@as(usize, 4), s.app.worker_profiles.config.profiles.items.len);
 
     // Select profile 0, open route model menu, and pick "Agent's default" via Enter
+    try s.scroll_to("worker_profile_0");
     try s.click("worker_profile_0");
+    try s.scroll_to("wk_model_worker");
     try s.click("wk_model_worker");
     try testing.expect(s.has("wk_menu"));
     try testing.expect(s.has("wk_menu_filter"));
@@ -2070,6 +2132,7 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
 
     // Prewalk toggle updates app.prewalk
     try testing.expect(!s.app.prewalk);
+    try s.scroll_to("wk_prewalk");
     try s.click("wk_prewalk");
     try testing.expect(s.app.prewalk);
 }
@@ -2096,6 +2159,7 @@ test "settings fonts: family picker, filter, missing font warning, and reset" {
     try testing.expect(s.shows("System (SF Mono)"));
 
     // Open code font picker, filter for "Jet", and select with Enter
+    try s.scroll_to("font_field_code");
     try s.click("font_field_code");
     try testing.expect(s.has("font_menu"));
     try testing.expect(s.has("font_filter"));
@@ -2203,11 +2267,14 @@ test "settings sandbox: layers, shared narrowing, command parse, summary, and gr
     try testing.expect(s.has("sandbox_1_0"));
     try testing.expect(s.has("sandbox_effective"));
     try testing.expect(s.has("sandbox_bash_effective"));
+    try s.scroll_to("sandbox_effective");
     try testing.expect(try s.shows_wrapped(
         "Now: sandbox On (from the project's shared file), " ++
             "network localhost (from the project's shared file)",
     ));
+    try s.scroll_to("sandbox_bash_effective");
     try testing.expect(s.shows("Bash without asking: read (from the session)"));
+    try s.scroll_to("secret_grant_0_0");
     try testing.expect(s.has("secret_grant_0_0"));
     try testing.expect(s.shows("Allowed for this project: /Users/me/.ssh/config"));
     _ = wire;
@@ -2286,6 +2353,7 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
     try testing.expect(!s.has("ck_fmt_odin"));
 
     // Toggling language server queues servers/enabled=false
+    try s.scroll_to("ck_srv_ols");
     try s.click("ck_srv_ols");
     const srv_toggle = s.app.code_checks.take_pending_toggle();
     try testing.expect(srv_toggle != null);
