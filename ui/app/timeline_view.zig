@@ -7033,12 +7033,14 @@ fn draw_line(
                 // In pixels the sign keeps its own column, also while the line moves sideways,
                 // and the code starts after the sign gap: a context line's code takes the same x.
                 if (solid != .none) {
-                    _ = try ymui.label(ctx, @src(), text[0..1], .{
+                    var sign = elements.open(ctx);
+                    defer sign.close();
+                    try sign.lower(ctx, elements.label(text[0..1], .{
                         .role = .mono,
                         .color = solid,
                         .ink_override = diff_ink(ctx, solid),
                         .wrap = .none,
-                    });
+                    }));
                 } else {
                     try kit.Gap.put_w(ctx, @src(), ctx.text_size(.mono, " ").width);
                 }
