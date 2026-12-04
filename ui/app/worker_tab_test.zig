@@ -202,6 +202,21 @@ test "view keep: worker scroll" {
     try T.expectEqual(33, app.worker_view.last_first);
 }
 
+test "view keep: worker find" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "a", .state = "running" });
+    try app.update_worker(.{ .session = "b", .state = "running" });
+    app.open_worker(0);
+    app.worker_view.find.len = 1;
+    app.worker_view.find.query[0] = 'a';
+    app.open_worker(1);
+    app.worker_view.find.query[0] = 'b';
+    app.open_worker(0);
+    try T.expectEqualStrings("a", app.worker_view.find.query[0..app.worker_view.find.len]);
+}
+
 test "view keep: worker folds" {
     var app: App = .init(gpa);
     defer app.deinit();
