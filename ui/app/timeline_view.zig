@@ -3854,19 +3854,19 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const drawn = if (snap) @round(view_top * density) / density else view_top;
     ctx.scroll_viewport = .{ .id = window.id, .offset_y = drawn };
     view.drawn_origin = measured - drawn;
-    const shifted_rows = snap or pin != 0;
-    if (shifted_rows) {
+    var shifted_rows: ?elements.Tree = null;
+    if (snap or pin != 0) {
         // Recycling already moved the rows by `measured`. Apply only the residual to
         // their layout, not to the list's hit box, viewport clip or sticky button.
         // Allow a device pixel of overdraw below the outer clip for fractional origins.
-        var content = ymui.element.box_declaration(ctx, .{
-            .direction = .column,
-            .width = .{ .percent = 1 },
-            .height = if (view.drawn_origin == 0) .fit else .{ .fixed = height + 1 / density },
-            .clip_y = view.drawn_origin != 0,
-        });
-        content.clip.child_offset.y = view.drawn_origin;
-        try ctx.open(try ctx.make_id(@src(), .none), content, .{});
+        var content_tree = elements.open(ctx);
+        const content = div().at(@src()).flex_col().w(.{ .percent = 1 })
+            .h(if (view.drawn_origin == 0) .fit else .{ .fixed = height + 1 / density })
+            .child_offset(0, view.drawn_origin);
+        shifted_rows = try content_tree.begin_free(ctx, if (view.drawn_origin != 0)
+            content.overflow_y_hidden()
+        else
+            content);
     }
     view.follow_requested = false;
     var below: f32 = 0;
@@ -4217,7 +4217,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
         ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
     }
-    if (shifted_rows) ctx.close();
+    if (shifted_rows) |content| content.end(ctx);
     if (window.end < count) {
         if (try scroll_to_end(ctx, options.queued)) {
             view.cursor = null;
