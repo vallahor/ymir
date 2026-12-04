@@ -951,14 +951,9 @@ pub const Queue = struct {
         const list_box = try list_tree.begin_free(ctx, div().with_id(list_id).tag("queue_list")
             .w(.grow).h(.{ .fixed = view_h }).overflow_hidden());
         const clip_id = try ctx.make_id(@src(), .none);
-        var clip = ymui.element.box_declaration(ctx, .{
-            .width = .grow,
-            .height = .{ .fixed = view_h },
-            .clip_x = true,
-            .clip_y = true,
-        });
-        clip.clip.child_offset = .{ .x = 0, .y = -q.box_scroll };
-        try ctx.open(clip_id, clip, .{});
+        var clip_tree = elements.open(ctx);
+        const clip_box = try clip_tree.begin_free(ctx, div().with_id(clip_id).w(.grow)
+            .h(.{ .fixed = view_h }).overflow_hidden().child_offset(0, -q.box_scroll));
         var content_tree = elements.open(ctx);
         const content = try content_tree.begin_free(ctx, div().at(@src()).flex_col().w(.grow)
             .h(.{ .fixed = content_h }));
@@ -1041,14 +1036,10 @@ pub const Queue = struct {
                         .tag("queue_bubble_scroll").w(.fit).h(.{ .fixed = inner_view })
                         .overflow_hidden());
                     const bclip_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
-                    var bclip = ymui.element.box_declaration(ctx, .{
-                        .width = .fit,
-                        .height = .{ .fixed = inner_view },
-                        .clip_x = true,
-                        .clip_y = true,
-                    });
-                    bclip.clip.child_offset = .{ .x = 0, .y = -q.bubble_scroll[i] };
-                    try ctx.open(bclip_id, bclip, .{});
+                    var bclip_tree = elements.open(ctx);
+                    const bclip = try bclip_tree.begin_free(ctx, div().with_id(bclip_id)
+                        .h(.{ .fixed = inner_view }).overflow_hidden()
+                        .child_offset(0, -q.bubble_scroll[i]));
                     var lines_tree = elements.open(ctx);
                     const lines_box = try lines_tree.begin_free(ctx, div().at(@src()).flex_col()
                         .w(.fit).h(.{ .fixed = inner_content }));
@@ -1064,7 +1055,7 @@ pub const Queue = struct {
                         try q.draw_bubble_line(ctx, images, preview, i, j, inner_vis);
                     }
                     lines_box.end(ctx);
-                    ctx.close();
+                    bclip.end(ctx);
                     scroll_box.end(ctx);
                     bubble_close(ctx, bubble);
                     y_pos += bubble_h;
@@ -1137,7 +1128,7 @@ pub const Queue = struct {
             group.end(ctx);
         }
         content.end(ctx);
-        ctx.close();
+        clip_box.end(ctx);
         list_box.end(ctx);
         if (scrolls and wheel_scroll(
             ctx,
