@@ -1242,3 +1242,73 @@ test "elements: a chip with a paint inset and a fill alpha cap records as begin/
         try std.testing.expectEqualStrings(old, new);
     }
 }
+
+/// One active tab in both APIs, as the diff view draws it: square bottom corners and a join.
+const JoinedTab = struct {
+    new_api: bool,
+    join: @import("command.zig").BottomJoin,
+
+    pub fn run(tab: *JoinedTab, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .width = .grow,
+            .height = .grow,
+        });
+        defer element.box_end(ctx);
+        const id = try ctx.make_id(@src(), .none);
+        if (tab.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            _ = try tree.lower(ctx, div().with_id(id).bg(.raised).rounded(.round).square_bottom()
+                .join(tab.join).h(.{ .fixed = 20 }).items_center().child(text("Tab")));
+            return;
+        }
+        try element.box_open(ctx, id, .{
+            .fill = .raised,
+            .radius = .round,
+            .square_bottom = true,
+            .join = tab.join,
+            .height = .{ .fixed = 20 },
+            .align_y = .center,
+        });
+        _ = try element.label(ctx, @src(), "Tab", .{});
+        element.box_end(ctx);
+    }
+};
+
+fn joined_record(
+    frame_metrics: @import("metrics.zig").Metrics,
+    join: @import("command.zig").BottomJoin,
+    new_api: bool,
+) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var tab: JoinedTab = .{ .new_api = new_api, .join = join };
+    _ = try t.settle(ctx, &tab);
+    const frame = try renderer.run_frame(ctx, &t, &tab);
+    // The record gives the radius token, not the corner shape: the painted fill gives it.
+    var shape: [3]f32 = .{ -1, -1, -1 };
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .rectangle) continue;
+        const r = cmd.kind.rectangle;
+        shape = .{ if (r.square_bottom) 1 else 0, r.join_radius, r.flush_left };
+    }
+    return gpa.print("{s}shape={any}", .{ t.recorded(), shape });
+}
+
+test "elements: a tab with square bottom corners and a join records as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{
+        .pixels(.{ .width = 240, .height = 120 }, 1),
+        .pixels(.{ .width = 240, .height = 120 }, 2),
+        .cells(30, 8),
+    }) |frame_metrics| {
+        for ([_]@import("command.zig").BottomJoin{ .none, .curved, .flush_left }) |join| {
+            const old = try joined_record(frame_metrics, join, false);
+            defer gpa.free(old);
+            const new = try joined_record(frame_metrics, join, true);
+            defer gpa.free(new);
+            try std.testing.expectEqualStrings(old, new);
+        }
+    }
+}
