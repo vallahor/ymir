@@ -541,8 +541,8 @@ pub const App = struct {
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
     worker_bar_bottom: bool = false,
-    /// The worker bar's height in the last layout (pixels).
-    worker_bar_height: f32 = 0,
+    /// The worker bar's height in the last layout (pixels); null: not measured yet.
+    worker_bar_height: ?f32 = null,
 
     pub const SESSION_PANEL_KEEPS_MAX = 64;
     /// The panel choices of a session's own view, or of a worker view by its id.
@@ -3647,7 +3647,8 @@ pub const App = struct {
         var timeline_lines = center.timeline_lines;
         var timeline_height = center.timeline_height;
         if (pixels) {
-            timeline_height = @max(0, center.body_height - app.worker_bar_height - band.height());
+            const bar_height = app.worker_bar_height orelse 0;
+            timeline_height = @max(0, center.body_height - bar_height - band.height());
             timeline_lines = ctx.metrics.lines_in(timeline_height);
         }
         if (timeline_lines > 0) {
@@ -3755,8 +3756,10 @@ pub const App = struct {
             .w(.grow).p(.toolbar_pad));
         defer column.end(ctx);
         // The timeline above or below takes the bar's height of the last layout.
+        // A bar new in this frame has a zero box: the null height lays the frame out again.
         if (ctx.box_of(bar_id)) |bar| {
-            if (@abs(bar.height - app.worker_bar_height) > 0.01) {
+            const last = app.worker_bar_height orelse std.math.inf(f32);
+            if (@abs(bar.height - last) > 0.01) {
                 app.worker_bar_height = bar.height;
                 ctx.redo_frame(@src());
             }

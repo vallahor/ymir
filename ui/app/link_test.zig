@@ -1039,6 +1039,57 @@ test "worker status row: a worker tab ends in the read-only status row, with no 
     }
 }
 
+test "worker footer draws live worker facts from the host" {
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_current("root");
+    const ctx = try Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    var t: Testing = .init(testing.allocator, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    var worker: ymir_client.wire.WorkerInfo = .{
+        .session = "yw_live",
+        .agent = "worker",
+        .state = "running",
+        .phase = "running",
+        .reason = "working",
+        .model = "gpt-6.2-astra",
+        .running_tool = .{ .call = "check", .since_ms = 1000 },
+    };
+    try app.workers.update(worker);
+    app.open_worker(0);
+    // Older hosts send the running tool but omit the optional activity field.
+    const activities = [_][]const u8{ "", "requesting", "thinking", "writing", "tool" };
+    const labels = [_][]const u8{ "Working", "Requesting", "Thinking", "Working", "Working" };
+    for (activities, labels) |activity, expected| {
+        worker.activity = activity;
+        try app.workers.update(worker);
+        _ = try t.settle(ctx, &app);
+        const id = ctx.find_tag("worker_status") orelse return error.MissingRow;
+        const slot = ctx.box_of(id) orelse return error.MissingCenter;
+        for (ctx.commands.items) |cmd| {
+            if (cmd.kind != .text or !slot.contains(cmd.box.center())) continue;
+            if (@abs(slot.center().x - cmd.box.center().x) > 1) continue;
+            try testing.expectEqualStrings(expected, ctx.event_text(cmd.kind.text.text));
+            break;
+        } else return error.MissingCenterLabel;
+        worker.running_tool = null;
+    }
+    const states = [_][]const u8{ "done", "running", "sleeping", "queued" };
+    for (states, [_]bool{ false, true, false, false }) |state, paused| {
+        worker.state = state;
+        worker.paused = paused;
+        try app.workers.update(worker);
+        _ = try t.settle(ctx, &app);
+        const id = ctx.find_tag("worker_status") orelse return error.MissingRow;
+        const row = ctx.box_of(id) orelse return error.MissingRow;
+        for (ctx.commands.items) |cmd| {
+            if (cmd.kind != .text or !row.contains(cmd.box.center())) continue;
+            try testing.expect(@abs(row.center().x - cmd.box.center().x) > 1);
+        }
+    }
+}
+
 test "worker tabs: only the root's fresh updates change the roster; worker input stays local" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
