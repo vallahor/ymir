@@ -139,13 +139,16 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     try fixture.start(gpa, io, &.{});
     const file = try std.fs.path.join(arena, &.{ fixture.project(), "line.txt" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "before\n" });
+    const lines = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
+    const big = try std.fs.path.join(arena, &.{ fixture.project(), "big.txt" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = big, .data = lines });
     var env: std.process.Environ.Map = .init(arena);
     defer env.deinit();
     try env.put("HOME", fixture.root());
     try env.put("TMPDIR", fixture.root());
     try env.put("GIT_CONFIG_NOSYSTEM", "1");
     const git: []const []const []const u8 = &.{
-        &.{ "add", "line.txt" },
+        &.{ "add", "line.txt", "big.txt" },
         &.{ "-c", "user.email=user@example.org", "-c", "user.name=User", "commit", "-m", "Base" },
     };
     for (git) |args| {
@@ -184,8 +187,36 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "after\n" });
     const changed = try client.call(arena, .@"vcs/diff", params);
     const found = try @import("diff.zig").files(arena, changed.diff, 1);
-    try testing.expectEqualStrings("line.txt", found[0].path);
-    try testing.expect(std.mem.find(u8, found[0].patch, "-before\n+after\n") != null);
+    try testing.expectEqualStrings("line.txt", found.files[0].path);
+    try testing.expect(std.mem.find(u8, found.files[0].patch, "-before\n+after\n") != null);
+    // Git detects a moved and edited file as a rename (-M): the client lists it.
+    const moved = try std.fs.path.join(arena, &.{ fixture.project(), "moved big.txt" });
+    const move = try std.process.run(arena, io, .{
+        .argv = &.{ "/usr/bin/git", "mv", "big.txt", "moved big.txt" },
+        .cwd = .{ .path = fixture.project() },
+        .environ_map = &env,
+        .timeout = @import("discover.zig").timeout_of(io, TIMEOUT_MS),
+    });
+    try testing.expect(move.term.success());
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = moved, .data = "zero\n" ++ lines });
+    const renamed = try client.call(arena, .@"vcs/diff", .{
+        .session = session,
+        .against = "HEAD",
+    });
+    try testing.expect(std.mem.find(u8, renamed.diff, "rename to moved big.txt\n") != null);
+    const all = try @import("diff.zig").files_from_result(arena, renamed, 8);
+    try testing.expect(!all.truncated);
+    try testing.expectEqual(2, all.files.len);
+    var saw_rename = false;
+    for (all.files) |item| {
+        if (!std.mem.eql(u8, item.path, "moved big.txt")) continue;
+        saw_rename = true;
+        try testing.expectEqualStrings("big.txt", item.old_path);
+        try testing.expectEqual(wire.VcsFileStatus.renamed, item.status);
+        try testing.expectEqual(1, item.add);
+        try testing.expectEqual(0, item.del);
+    }
+    try testing.expect(saw_rename);
     try testing.expectError(error.Remote, client.call(arena, .@"vcs/diff", .{
         .session = session,
         .path = "../outside",
