@@ -7578,56 +7578,32 @@ fn draw_card(
     const scale = rich_scale(ctx);
     const pad = if (pixels) 12 * scale else 1;
     const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = first },
-        .tag = "turn_card",
-        .width = .{ .percent = 1 },
-        .fill = ctx.options.theme.title_fill,
-        .border = if (pixels) .thin else .none,
-        .border_color = .border,
-        .radius = .card,
-        .clip_x = true,
-    });
+    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().key(first)
+        .tag("turn_card").flex_col().w(.{ .percent = 1 }).bg(ctx.options.theme.title_fill)
+        .border(if (pixels) .thin else .none).border_color(.border).rounded(.card)
+        .overflow_x_hidden());
     var i = first;
     while (i <= last) : (i += 1) {
         const line = view.line_at(i);
         const b = band(view, ctx, i);
         if (line.kind == .card_head) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = i },
-                .width = .grow,
-                .height = .{ .fixed = b.body },
-                .align_y = .center,
-            });
             const fold_id = try ctx.make_id(@src(), .{ .number = i });
             const fold = try ymui.element.interact(ctx, @src(), fold_id, .{ .tab = null });
-            try ymui.element.box_open(ctx, fold_id, .{
-                .tag = "turn_card_fold",
-                .semantic = .button,
-                .width = .grow,
-                .height = .grow,
-                .align_y = .center,
-            });
-            try kit.Gap.put_w(ctx, @src(), pad);
-            _ = try ymui.label(ctx, @src(), if (open) "▾" else "▸", .{
-                .color = .muted,
-                .wrap = .none,
-            });
-            try kit.Gap.put_w(ctx, @src(), if (pixels) 2 * scale else 1);
             var title_bytes: [48]u8 = undefined;
             const title = if (card.files == 1)
                 "1 changed file"
             else
                 std.mem.print(&title_bytes, "{d} changed files", .{card.files}) catch unreachable;
-            _ = try ymui.label(ctx, @src(), title, .{ .color = .strong, .wrap = .none });
-            try kit.Gap.put_w(ctx, @src(), if (pixels) 8 * scale else 1);
-            const gap = if (pixels) 6 * scale else 1;
-            {
-                var tree = elements.open(ctx);
-                defer tree.close();
-                try tree.lower(ctx, kit.DiffStat.new(card.add, card.del, gap));
-            }
-            ymui.element.box_end(ctx);
+            const head = try elements.open(ctx).begin_and_close(ctx, div().key(i).w(.grow)
+                .h(.{ .fixed = b.body }).items_center()
+                .child(div().with_id(fold_id).hit(fold).tag("turn_card_fold").semantic(.button)
+                .w(.grow).h(.grow).items_center()
+                .child(kit.Gap.w(pad))
+                .child(elements.text(if (open) "▾" else "▸").text_color(.muted).whitespace_nowrap())
+                .child(kit.Gap.w(if (pixels) 2 * scale else 1))
+                .child(elements.text(title).text_color(.strong).whitespace_nowrap())
+                .child(kit.Gap.w(if (pixels) 8 * scale else 1))
+                .child(kit.DiffStat.new(card.add, card.del, if (pixels) 6 * scale else 1))));
             if (fold.fired()) {
                 try view.toggle_card(gpa, row, card.turn, turn_card.BODY, open);
                 ctx.refresh(@src());
@@ -7640,7 +7616,7 @@ fn draw_card(
                 ctx.refresh(@src());
             }
             try kit.Gap.put_w(ctx, @src(), if (pixels) 6 * scale else 1);
-            ymui.row_end(ctx);
+            head.end(ctx);
             continue;
         }
         assert(line.kind == .card_node);
@@ -7650,43 +7626,26 @@ fn draw_card(
         const node_id = try ctx.make_id(@src(), .{ .number = i });
         const hit = try ymui.element.interact(ctx, @src(), node_id, .{ .tab = null });
         const depth: f32 = @floatFromInt(node.depth);
-        try ymui.element.box_open(ctx, node_id, .{
-            .tag = "turn_card_row",
-            .semantic = .button,
-            .width = .grow,
-            .height = .{ .fixed = height },
-            .align_y = .center,
-            .fill = if (hit.hovered) .hover else .none,
-            .radius = .inner,
-        });
-        try kit.Gap.put_w(ctx, @src(), if (pixels) (12 + 16 * depth) * scale else 1 + 2 * depth);
-        if (node.is_dir) {
-            const folder_open = view.card_fold(card.turn, node.path, false);
-            _ = try ymui.label(ctx, @src(), if (folder_open) "▾" else "▸", .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-        } else {
-            try put_file_icon(ctx, node.name);
-        }
-        try kit.Gap.put_w(ctx, @src(), if (pixels) 6 * scale else 1);
-        _ = try ymui.label(ctx, @src(), node.name, .{
-            .role = .small,
-            .color = if (node.is_dir) .text else .muted,
-            .wrap = .none,
-        });
-        try ymui.spacer(ctx, @src(), .none);
+        const folder_open = node.is_dir and view.card_fold(card.turn, node.path, false);
         {
             var tree = elements.open(ctx);
             defer tree.close();
-            try tree.lower(ctx, kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1));
+            const mark = if (node.is_dir) elements.text(if (folder_open) "▾" else "▸")
+                .text_role(.small).text_color(.muted).whitespace_nowrap() else file_icon_of(node.name);
+            try tree.lower(ctx, div().with_id(node_id).hit(hit).tag("turn_card_row")
+                .semantic(.button).w(.grow).h(.{ .fixed = height }).items_center()
+                .bg(if (hit.hovered) .hover else .none).rounded(.inner)
+                .child(kit.Gap.w(if (pixels) (12 + 16 * depth) * scale else 1 + 2 * depth))
+                .child(mark)
+                .child(kit.Gap.w(if (pixels) 6 * scale else 1))
+                .child(elements.text(node.name).text_role(.small)
+                .text_color(if (node.is_dir) .text else .muted).whitespace_nowrap())
+                .child(div().w(.grow).h(.grow))
+                .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1))
+                .child(kit.Gap.w(if (pixels) 16 * scale else 1)));
         }
-        try kit.Gap.put_w(ctx, @src(), if (pixels) 16 * scale else 1);
-        ymui.element.box_end(ctx);
         if (hit.fired()) {
             if (node.is_dir) {
-                const folder_open = view.card_fold(card.turn, node.path, false);
                 try view.toggle_card(gpa, row, card.turn, node.path, folder_open);
             } else {
                 view.request_open_diff(card.number, node.path);
@@ -7695,7 +7654,7 @@ fn draw_card(
         }
         if (b.body > height) try vertical_gap(ctx, @src(), i, b.body - height);
     }
-    ymui.column_end(ctx);
+    card_tree.end(ctx);
     return last;
 }
 
