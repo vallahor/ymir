@@ -2233,7 +2233,7 @@ test "script card: vertical bar hides at 16 lines with trailing newline and afte
     try f.renderer.move_to(f.ctx, "tool_output");
     _ = try f.record();
     try testing.expect(f.ctx.find_tag("output_vbar") != null);
-    try click(&f, try label_center(&try f.frame(), "Wrap"));
+    try click(&f, try label_center(&try f.frame(), "No wrap"));
     _ = try f.record();
     try f.renderer.move_to(f.ctx, "tool_output");
     _ = try f.record();
