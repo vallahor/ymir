@@ -326,7 +326,7 @@ fn draw_menu(self: *FontSettings, ctx: *Context, field_id: Id, which: Family, w:
         .card(.{
             .tag = "font_menu",
             .direction = .column,
-            .padding = .xs,
+            .padding = .sm,
             .gap = .xs,
             .width = .{ .fixed = width },
             .fill = .surface,

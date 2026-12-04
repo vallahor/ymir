@@ -22,6 +22,7 @@ const assert = std.debug.assert;
 
 pub const ITEMS_MAX = 256;
 pub const SUBMENU_DEPTH_MAX = 3;
+const CARD_INSET: metrics.Space = .sm;
 const PANE_COUNT_MAX = SUBMENU_DEPTH_MAX + 1;
 const QUERY_BYTES_MAX = 16;
 const TYPE_TIMEOUT_MS = 600;
@@ -250,7 +251,7 @@ fn draw(
     }
     const frame = ctx.metrics.size;
     const row_height = ctx.metrics.control_height(.default);
-    const padding: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
+    const padding: f32 = @floatFromInt(element.box_padding(&ctx.metrics, CARD_INSET, .thin));
     if (frame.width <= 0 or frame.height < row_height + 2 * padding) return .{ .opened = opened };
     const style: PaneStyle = .{
         .options = options,
@@ -509,7 +510,7 @@ fn draw_pane(
             .direction = .column,
             .width = .{ .fixed = size.width },
             .height = .{ .fixed = size.height },
-            .padding = .xs,
+            .padding = CARD_INSET,
             .fill = .raised,
             .border = .thin,
             .radius = .card,

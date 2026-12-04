@@ -10,7 +10,13 @@ dump "Changes"
 shot build/headless-shots/audit_changes-s1.png
 density 2
 shot build/headless-shots/audit_changes-s2.png
+# The first fill begins 4 points below the card edge at y=94. The gutter takes no action.
+click 950 97
+expect "=Uncommitted"
+move "=Uncommitted"
+shot build/headless-shots/audit_changes-last-s2.png
 density 1
+shot build/headless-shots/audit_changes-last-s1.png
 click "=All recorded edits"
 wait-gone "=Uncommitted"
 click "=All recorded edits"

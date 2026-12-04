@@ -705,7 +705,7 @@ fn draw_list(
             .semantic = .menu,
             .direction = .column,
             .width_min = min_width,
-            .padding = .xs,
+            .padding = .sm,
             .gap = .xs,
             .fill = .raised,
             .border = .thin,
