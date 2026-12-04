@@ -11684,8 +11684,10 @@ test "descendant conversation scope through transcript, db and messages" {
     defer fixture.deinit();
     fixture.worker();
     const arena = fixture.memory.allocator();
-    const ids = [_][]const u8{ "yw_b", "yw_grandchild", "yw_sibling", "yw_x", "yw_wrong" };
-    const parents = [_][]const u8{ "yw_a", "yw_b", "sup:s_one", "sup:s_two", "yw_a" };
+    const ids = [_][]const u8{
+        "yw_b", "yw_grandchild", "yw_sibling", "yw_x", "yw_wrong", "yw_unknown",
+    };
+    const parents = [_][]const u8{ "yw_a", "yw_b", "sup:s_one", "sup:s_two", "yw_a", "yw_a" };
     for (ids, parents, 0..) |id, parent_id, i| {
         try db_module.run_put(fixture.runner.db, testing.allocator, &.{
             .id = id,
@@ -11700,6 +11702,7 @@ test "descendant conversation scope through transcript, db and messages" {
         const owner = if (i == 4) "yw_x" else id;
         var writer = try Writer.open(testing.allocator, testing.io, path, owner, 1);
         defer writer.close();
+        if (i == 5) try writer.db.exec("DROP TABLE meta");
         var refusal: store.Refusal = .{};
         try store.ensure(writer.db, schema.in_place.agent_message, &refusal);
         try writer.db.exec(try arena.printSentinel(

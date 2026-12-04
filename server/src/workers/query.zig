@@ -1145,12 +1145,13 @@ pub fn conversation_id(place: Place, id: []const u8) sqlite.Error!bool {
     return row.step();
 }
 
-/// A runner file has the owner's meta row. Older worker files have no meta table.
+/// The path and run tree authorize an id, not the file contents. Require the writer's
+/// owner row in the same database snapshot that supplies the conversation.
 pub fn session_owner(db: sqlite.Db, comptime schema: []const u8, id: []const u8) sqlite.Error!bool {
     var meta = try db.prepare("SELECT type FROM pragma_table_list " ++
         "WHERE schema='" ++ schema ++ "' AND name='meta' COLLATE NOCASE");
     defer meta.finalize();
-    if (!try meta.step()) return std.mem.startsWith(u8, id, "yw_");
+    if (!try meta.step()) return false;
     if (!std.mem.eql(u8, meta.column_text(0), "table")) return false;
     var owner = try db.prepare("SELECT 1 FROM " ++ schema ++ ".meta WHERE k=0 AND id=?1");
     defer owner.finalize();
