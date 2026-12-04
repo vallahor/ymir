@@ -185,15 +185,16 @@ const NO_UNREAD_NOTICE = "NOT EXISTS (SELECT 1 FROM mail u WHERE u.recipient = r
 const RESOLVED = "(coalesce(json_extract(r.data, '$.cleanup'), '') = 'deleted' OR " ++
     "(coalesce(json_extract(r.data, '$.cleanup'), '') IN ('', 'done') AND " ++
     "coalesce(json_extract(r.data, '$.wt_path'), '') = ''))";
-/// Rule 4: no run under it can still end and report to it.
-const NO_OPEN_CHILD = "NOT EXISTS (SELECT 1 FROM run c WHERE c.parent = r.id AND " ++
-    "(c.state IN ('queued', 'running', 'sleeping') OR " ++
-    "coalesce(json_extract(c.data, '$.retry_at'), 0) > 0 OR json_extract(c.data, '$.told') = 0))";
+/// Rule 4: no run under it stays. A child goes only by these rules, so each level holds the
+/// level above it: a run goes after every run of its subtree went, and no run that stays
+/// loses an ancestor (`Actor.session_of`, `Actor.report_to`). The check needs no walk of the
+/// tree, at any depth.
+const NO_CHILD = "NOT EXISTS (SELECT 1 FROM run c WHERE c.parent = r.id)";
 
 /// The ids of one batch after `?3`, at most `?2`, in id order.
 fn select_sql(comptime scope: Scope, comptime tier: Tier) [:0]const u8 {
     const rules = switch (tier) {
-        .whole => " AND " ++ RESOLVED ++ " AND " ++ NO_OPEN_CHILD ++ " AND " ++ NO_UNREAD_NOTICE,
+        .whole => " AND " ++ RESOLVED ++ " AND " ++ NO_CHILD ++ " AND " ++ NO_UNREAD_NOTICE,
         // Only a run that still has such rows: one scan of each table, not one per run.
         .partial => " AND NOT " ++ RESOLVED ++ " AND r.id IN (SELECT run FROM event UNION " ++
             "SELECT sender FROM request UNION SELECT unit FROM search_unit WHERE source = " ++
@@ -217,7 +218,9 @@ const REPORT_SQL = "SELECT r.id, coalesce((SELECT m.text FROM mail m WHERE m.run
 
 /// Counts (dry) or deletes the rows of the runs that may go, in batches of `BATCH_MAX`, one
 /// transaction each. A run that `actor` holds goes only when its entry agrees (ended, told,
-/// saved); the actor then forgets the entry. Texts go in `arena`.
+/// saved) and the actor holds no run under it; the actor then forgets the entry. One call
+/// takes the runs that may go at its start: a parent goes in a later call than its last
+/// child. Texts go in `arena`.
 pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Outcome {
     var outcome: Outcome = .{};
     var gone: std.ArrayList(Gone) = .empty;
@@ -227,35 +230,55 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
         const sql = switch (options.scope) {
             inline else => |scope| comptime select_sql(scope, tier),
         };
-        var after: []const u8 = "";
-        var batches: u32 = 0;
-        while (true) : (batches += 1) {
-            if (batches >= BATCHES_MAX) {
-                outcome.truncated = true;
-                break;
-            }
-            const page = try ids_page(db, arena, sql, cutoff, after);
-            if (page.len == 0) break;
-            after = page[page.len - 1];
-            const ids = try held_by_none(arena, actor, page);
-            if (ids.len == 0) continue;
-            const json = try ids_json(arena, ids);
+        // Every id of the tier before the first delete: a delete frees the parent of a run,
+        // and a real purge must take the runs that its dry run counted, not more.
+        const ids = try eligible(db, arena, actor, sql, cutoff, &outcome.truncated);
+        var start: usize = 0;
+        while (start < ids.len) : (start += BATCH_MAX) {
+            const batch = ids[start..@min(start + BATCH_MAX, ids.len)];
+            const json = try ids_json(arena, batch);
             switch (tier) {
-                .whole => outcome.whole += @intCast(ids.len),
-                .partial => outcome.partial += @intCast(ids.len),
+                .whole => outcome.whole += @intCast(batch.len),
+                .partial => outcome.partial += @intCast(batch.len),
             }
             try count_batch(db, json, tier, &outcome.counts);
             if (options.dry) continue;
             if (tier == .whole) try reports_of(db, arena, json, &gone);
             try delete_batch(db, json, tier, fts);
             if (tier == .whole) {
-                for (ids) |id| actor.forget(id);
+                for (batch) |id| actor.forget(id);
             }
         }
     }
     outcome.gone = try gone.toOwnedSlice(arena);
     if (options.dry) assert(outcome.gone.len == 0);
     return outcome;
+}
+
+/// The ids of every page of `sql` that nothing holds, in id order: at most `BATCHES_MAX` pages;
+/// past them `truncated` says that more runs may wait.
+fn eligible(
+    db: Db,
+    arena: Allocator,
+    actor: *Actor,
+    sql: [:0]const u8,
+    cutoff: i64,
+    truncated: *bool,
+) Error![]const []const u8 {
+    var ids: std.ArrayList([]const u8) = .empty;
+    var after: []const u8 = "";
+    var pages: u32 = 0;
+    while (true) : (pages += 1) {
+        if (pages >= BATCHES_MAX) {
+            truncated.* = true;
+            break;
+        }
+        const page = try ids_page(db, arena, sql, cutoff, after);
+        if (page.len == 0) break;
+        after = page[page.len - 1];
+        try ids.appendSlice(arena, try held_by_none(arena, actor, page));
+    }
+    return ids.items;
 }
 
 fn table_exists(db: Db, name: []const u8) Error!bool {
@@ -288,7 +311,8 @@ fn ids_page(
     return ids.items;
 }
 
-/// The ids whose actor entry, if any, agrees that the run ended, was told and was saved.
+/// The ids whose actor entry, if any, agrees that the run ended, was told and was saved, and
+/// that no run of the actor has as its parent (a child with no row yet holds its parent too).
 fn held_by_none(
     arena: Allocator,
     actor: *Actor,
@@ -304,9 +328,17 @@ fn held_by_none(
             if (entry.preparing or entry.unsaved or entry.dirty) continue;
             if (entry.answer_unsaved != null) continue;
         }
+        if (has_actor_child(actor, id)) continue;
         ids.appendAssumeCapacity(id);
     }
     return ids.items;
+}
+
+fn has_actor_child(actor: *const Actor, id: []const u8) bool {
+    for (actor.entries.items) |entry| {
+        if (!entry.gone and std.mem.eql(u8, entry.run.parent, id)) return true;
+    }
+    return false;
 }
 
 fn ids_json(arena: Allocator, ids: []const []const u8) Allocator.Error![]const u8 {
@@ -789,10 +821,13 @@ test "workers lifetime: a parent stays while a run under it stays" {
         try actor.entries.append(testing.allocator, .{ .run = try run.clone(testing.allocator) });
     }
     // The actor holds a run under yw_h that has no row yet.
-    try put_run(t.db, ended_run("yw_h"));
+    const holder = ended_run("yw_h");
+    try put_run(t.db, holder);
     try put_notice(t.db, "yw_h", "sup:s1", ENDED_AT + 1);
     const unsaved: Run = .{ .id = "yw_n", .parent = "yw_h", .state = .queued };
-    try actor.entries.append(testing.allocator, .{ .run = try unsaved.clone(testing.allocator) });
+    for ([_]Run{ holder, unsaved }) |run| {
+        try actor.entries.append(testing.allocator, .{ .run = try run.clone(testing.allocator) });
+    }
     const outcome = try live(t.db, arena_state.allocator(), &actor, false);
     try testing.expectEqual(0, outcome.whole);
     inline for (.{ "yw_p", "yw_c", "yw_g", "yw_h" }) |id| {
