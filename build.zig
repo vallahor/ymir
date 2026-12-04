@@ -1186,6 +1186,7 @@ fn add_gui(
         rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/system_font.m") });
         rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/toast_shadow_metal.m") });
         gui.linkSystemLibrary("objc", .{});
+        gui.linkFramework("ImageIO", .{});
         gui.linkFramework("Metal", .{});
         gui.linkFramework("QuartzCore", .{});
         gui.linkFramework("AVFoundation", .{});

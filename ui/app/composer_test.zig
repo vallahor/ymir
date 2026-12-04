@@ -1882,6 +1882,32 @@ test "composer images: paste replaces the selection with one atomic chip" {
     try testing.expect(std.mem.find(u8, composer.text(), "pasted-1.png") != null);
 }
 
+test "composer image paste: Finder file URL attaches the file by name" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    screen.app.composer.image_io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const png = @embedFile("testdata/clipboard-file.png");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shot.png", .data = png });
+    const abs = try tmp.dir.realPathFileAlloc(testing.io, "shot.png", gpa);
+    defer gpa.free(abs);
+    const uri = try gpa.print("file://{s}", .{abs});
+    defer gpa.free(uri);
+    try screen.settle();
+    const span = try screen.t.script.events.append_text(gpa, uri);
+    try screen.t.push(.{ .drop = .{
+        .path = span,
+        .position = .{ .x = 0, .y = 0 },
+        .source = .clipboard_file,
+    } });
+    try screen.settle();
+    const composer = &screen.app.composer;
+    try testing.expectEqual(1, composer.images.entries.len);
+    try testing.expectEqualSlices(u8, png, composer.images.content(@fromBackingInt(0)));
+}
+
 // reference: src/attach/attach.odin:131 (mention: relative to root when inside it, else absolute)
 // and src/attach/attach_test.odin:129 (test_mention)
 test "composer drop: a project file becomes a relative mention, another stays absolute" {

@@ -755,7 +755,7 @@ pub const AskCard = struct {
                             ctx.handle(event, @src());
                             ctx.refresh(@src());
                         },
-                        .clipboard_image => {},
+                        .clipboard_image, .clipboard_file => {},
                     },
                     else => {},
                 }
@@ -1588,10 +1588,15 @@ pub const AskCard = struct {
         fn format(
             context: *anyopaque,
             source: ymui.event.Drop.Source,
-            data: []const u8,
+            payload: []const u8,
             text: []const u8,
             caret: u32,
         ) ?[]const u8 {
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const data = if (source == .clipboard_file)
+                Images.clipboard_file_path(&path_buf, payload) orelse return null
+            else
+                payload;
             const drop: *DropCtx = @ptrCast(@alignCast(context));
             const card = drop.card;
             const room = ask.TEXT_BYTES_MAX - text.len;
@@ -1609,7 +1614,7 @@ pub const AskCard = struct {
                         return null) orelse return null;
                     return format_chip_insert(out, chip, text, caret);
                 },
-                .pointer, .file_picker => {
+                .pointer, .file_picker, .clipboard_file => {
                     if (Images.path_is_image(data)) {
                         const chip = (card.register_image_token(data, drop.sources.cwd) catch
                             return null) orelse return null;
