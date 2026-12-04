@@ -58,4 +58,5 @@ test {
     _ = db;
     _ = info;
     _ = typed_wait_harness;
+    _ = @import("lifetime.zig");
 }
