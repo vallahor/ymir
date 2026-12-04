@@ -5524,7 +5524,8 @@ const Grid = struct {
         for (cells.values[0..cells.count], 0..) |cell, i| {
             const shown = clip(cell);
             const size = layout.measure.function(layout.measure.renderer, role, shown);
-            const extent = runs_extent(layout.measure, shown, cell_runs(layout, shown, head, &buffer));
+            const runs = cell_runs(layout, shown, head, &buffer);
+            const extent = runs_extent(layout.measure, shown, runs);
             // The drawn parts (chips with their pads) can be wider than the source text.
             const natural = cell_content(layout, @max(size.width, extent.natural)) + pads;
             grid.widths[i] = @max(grid.widths[i], natural);
