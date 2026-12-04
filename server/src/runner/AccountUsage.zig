@@ -20,6 +20,7 @@ transport: service.Transport,
 claude_login: ?*ClaudeLogin = null,
 
 const vtable: Cache.Reader.VTable = .{ .resolve = resolve, .read = read };
+const AGY: Cache.ProviderId = @fromBackingInt(std.math.maxInt(u32));
 const Source = union(enum) { public: public.Provider, plugin: Host.UsageOwner };
 const Output = [Snapshot.RESPONSE_BYTES_MAX]u8;
 
@@ -33,6 +34,8 @@ fn resolve(context: *anyopaque, scope: Cache.Scope) ?Cache.Key {
     if (!std.mem.eql(u8, scope.session, usage.session)) return null;
     if (scope.provider.len > Cache.PROVIDER_BYTES_MAX) return null;
     const credential: Cache.CredentialGeneration = @fromBackingInt(usage.keys.generation);
+    if (@import("../backend/products.zig").parse_id(scope.provider) == .antigravity)
+        return .{ .credential = credential, .provider = AGY, .plugin = @fromBackingInt(0) };
     var memory: std.heap.ArenaAllocator = .init(usage.gpa);
     defer memory.deinit();
     const credentials: UsageCredentials = .{ .usage = usage, .arena = memory.allocator() };
@@ -76,6 +79,23 @@ fn read(
     var memory: std.heap.ArenaAllocator = .init(usage.gpa);
     defer memory.deinit();
     const arena = memory.allocator();
+    if (key.provider == AGY) {
+        const remaining = deadline_ns -| usage.clock.monotonic_ns();
+        const ms = @min(Cache.READ_TIMEOUT_MS, remaining / std.time.ns_per_ms);
+        if (ms == 0) return error.Unavailable;
+        const quota = try @import("../backend/usage.zig").limits(
+            arena,
+            usage.keys.io,
+            &usage.keys.env,
+            @intCast(ms),
+        );
+        var writer: std.Io.Writer = .fixed(buffer);
+        @import("../wire/codec.zig").encode(&writer, .{
+            .version = Snapshot.VERSION,
+            .windows = &quota.rows,
+        }) catch return error.Unavailable;
+        return .{ .snapshot = @intCast(writer.buffered().len) };
+    }
     const source = source_of(key);
     const credentials: UsageCredentials = .{ .usage = usage, .arena = arena };
     const request: Host.UsageRequest = switch (source) {

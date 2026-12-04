@@ -296,6 +296,50 @@ test "backend_integration: claude-code lists Fable 5.2 and starts it at effort h
     try testing.expectEqualStrings("high", argv[effort_at + 1]);
 }
 
+// no reference test: the Antigravity rows come from `agy models` (agy 1.5.24): one row per model,
+// with the effort suffix (-low, -medium, -high, -xhigh) left to the effort selector.
+test "backend_integration: antigravity model rows come from agy models, read once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock_state: SystemClock = .{ .io = io };
+    const clock = clock_state.clock();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agy",
+        .data = @embedFile("../backend/testdata/antigravity/usage.fixture"),
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    const agy = try tmp.dir.realPathFileAlloc(io, "agy", arena);
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", "/usr/bin:/bin");
+    var cache: descriptor.DiscoveryCache = .init(gpa);
+    defer cache.deinit();
+    const overrides: BackendDriver.BackendOverrides = .{ .antigravity = .{ .path = agy } };
+    const rows = try BackendDriver.discovered_models(arena, io, clock, &cache, &env, overrides);
+    const expected = [_][2][]const u8{
+        .{ "gemini-4-neon", "Gemini 4 Neon (Antigravity)" },
+        .{ "gemini-4-carbon", "Gemini 4 Carbon (Antigravity)" },
+        .{ "gemini-pro-orchestrator", "Orchestrator (Carbon) (Antigravity)" },
+        .{ "claude-opus-5-5", "Claude Opus 5.5 (Antigravity)" },
+    };
+    try testing.expectEqual(expected.len, rows.len);
+    for (expected, rows) |want, row| {
+        try testing.expectEqualStrings("antigravity", row.provider);
+        try testing.expectEqualStrings(want[0], row.id);
+        try testing.expectEqualStrings(want[1], row.name);
+        try testing.expectEqual(BackendDriver.ANTIGRAVITY_WINDOW, row.context_window);
+    }
+    // The list is read once per cache: a later call does not run agy again.
+    try tmp.dir.deleteFile(io, "agy");
+    const again = try BackendDriver.discovered_models(arena, io, clock, &cache, &env, overrides);
+    try testing.expectEqual(expected.len, again.len);
+    try testing.expectEqualStrings("claude-opus-5-5", again[3].id);
+}
+
 // no reference test: grep for "backends" settings in a0301b53d found no override setting tests
 test "backend_integration: settings backends path and max_children overrides" {
     const gpa = testing.allocator;
@@ -790,16 +834,11 @@ test "backend_integration: rate_limit allowed emits no note and allowed_warning 
 }
 
 // no reference test: grep for "antigravity usage" CLI test in a0301b53d found none
-test "backend_integration: antigravity usage command args and output formatting" {
+test "backend_integration: antigravity usage command args and /usage passthrough" {
     try testing.expect(usage_cli.valid_args(&.{"usage"}));
     try testing.expect(!usage_cli.valid_args(&.{}));
     try testing.expect(!usage_cli.valid_args(&.{"quota"}));
     try testing.expect(!usage_cli.valid_args(&.{ "usage", "extra" }));
-
-    try testing.expectEqualStrings(
-        "5-hour: 10% used\nWeekly: 2% used",
-        usage_cli.format_quota_output("\n  5-hour: 10% used\nWeekly: 2% used \r\n"),
-    );
 
     const blocks = products.usage_prompt_blocks();
     try testing.expect(products.is_usage_passthrough(&products.ANTIGRAVITY, blocks));
