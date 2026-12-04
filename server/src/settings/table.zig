@@ -145,7 +145,6 @@ const PROMPT_VARIANT_VALUES = values: {
     break :values names;
 };
 pub const EFFORT_ESCALATE_VALUES = [_][]const u8{ "off", "on", "force" };
-pub const DRIVER_VALUES = [_][]const u8{ "ymir", "claude-code", "antigravity" };
 pub const SESSION_START_VALUES = [_][]const u8{ "launch_folder", "git_root" };
 /// The tags of `backends.Order` (search/backends.zig; layers.zig checks that they agree).
 pub const SEARCH_VALUES = [_][]const u8{ "fff", "rg", "builtin" };
@@ -231,7 +230,6 @@ pub const Key = enum(u8) {
     effort_escalate,
     session_start,
     worker_start_context,
-    driver,
     claim_policy,
     checks,
     gate,
@@ -426,13 +424,6 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = .initOne(.project),
             .effect = "Receiver-local files and role-specific signatures in a worker's first notice.",
         },
-        .driver = .{
-            .kind = .choice,
-            .choices = &DRIVER_VALUES,
-            .default = "\"ymir\"",
-            .layers = .initOne(.global),
-            .effect = "Agent for new sessions.",
-        },
         .claim_policy = .{
             .kind = .any,
             .layers = PROJECT_TOO,
@@ -601,9 +592,19 @@ pub fn expect_of(index: u32) []const u8 {
     unreachable;
 }
 
+/// Keys that old settings files may still carry: ignored on load with one log line, not an error.
+pub const IGNORED = [_][]const u8{"driver"};
+
 pub fn is_removed(name: []const u8) bool {
     for (REMOVED) |removed| {
         if (std.mem.eql(u8, removed, name)) return true;
+    }
+    return false;
+}
+
+pub fn is_ignored(name: []const u8) bool {
+    for (IGNORED) |ignored| {
+        if (std.mem.eql(u8, ignored, name)) return true;
     }
     return false;
 }

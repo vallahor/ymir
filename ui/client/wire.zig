@@ -379,7 +379,6 @@ pub const SessionCreateParams = struct {
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
     title: ?[]const u8 = null,
-    backend: ?[]const u8 = null,
     client_request_id: ?[]const u8 = null,
 };
 
@@ -2293,9 +2292,9 @@ test "wire: optional fields on create, fork, stats, request and event payloads d
     const encode: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     const decode: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
-    const create_p: SessionCreateParams = .{ .root = "/repo", .backend = "antigravity" };
+    const create_p: SessionCreateParams = .{ .root = "/repo" };
     const create_txt = try std.json.Stringify.valueAlloc(arena, create_p, encode);
-    try testing.expect(std.mem.find(u8, create_txt, "\"backend\":\"antigravity\"") != null);
+    try testing.expect(std.mem.find(u8, create_txt, "\"root\":\"/repo\"") != null);
 
     const fork_p: ForkParams = .{
         .session = "s_1",

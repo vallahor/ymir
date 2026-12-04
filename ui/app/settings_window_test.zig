@@ -182,6 +182,45 @@ test "settings window: the modal has equal insets and keeps the workspace behind
     }
 }
 
+test "settings window: modal caps size centered with inset and content fills modal width" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    for ([_]ymui.Metrics{
+        .pixels(.{ .width = 1920, .height = 1200 }, 1),
+        .pixels(.{ .width = 1280, .height = 800 }, 1),
+    }) |metrics| {
+        s.renderer.frame_metrics = metrics;
+        try s.settle();
+        const root = try s.rect("settings_window");
+        const settings_mod = @import("settings_window.zig");
+        const margin: f32 = @floatFromInt(metrics.space(settings_mod.modal_inset(&metrics)));
+        try testing.expectEqual(metrics.modal_max.width, root.width);
+        try testing.expectEqual(metrics.modal_max.height, root.height);
+        try testing.expect(root.x >= margin);
+        try testing.expect(root.y >= margin);
+        try testing.expectEqual((metrics.size.width - root.width) / 2, root.x);
+        try testing.expectEqual((metrics.size.height - root.height) / 2, root.y);
+        const rows_box = try s.rect("settings_rows");
+        const pad: f32 = @floatFromInt(metrics.px_u16(24, 1));
+        const col_box = try s.rect("settings_column");
+        try testing.expectEqual(rows_box.x + pad, col_box.x);
+        try testing.expectEqual(rows_box.width - 2 * pad, col_box.width);
+    }
+    // Small window: fits inside the frame with its inset, content still fills modal minus padding.
+    s.renderer.frame_metrics = NARROW;
+    try s.settle();
+    const small = try s.rect("settings_window");
+    try testing.expect(small.x > 0 and small.y > 0);
+    try testing.expect(small.x + small.width <= NARROW.size.width);
+    try testing.expect(small.y + small.height <= NARROW.size.height);
+    const small_rows = try s.rect("settings_rows");
+    const small_pad: f32 = @floatFromInt(NARROW.px_u16(24, 1));
+    const small_col = try s.rect("settings_column");
+    try testing.expectEqual(small_rows.x + small_pad, small_col.x);
+    try testing.expectEqual(small_rows.width - 2 * small_pad, small_col.width);
+}
+
 test "settings window: the gear returns to the last page without losing the draft" {
     var s: Screen = undefined;
     try s.init();
@@ -1323,18 +1362,12 @@ test "settings security: reference titles, notes and labels; sandbox off hides n
 // reference: src/gui/app_settings.odin:400-418 (page_general: Agent, Start at, Prefer codemode,
 // Streamed codemode) and src/gui/app_search.odin:129 (Search with); texts:
 // src/i18n/i18n.odin:1961-1962 (set_driver) and :2036-2037 (srch_tool)
-test "settings general: reference titles and notes of the agent, codemode and search rows" {
+test "settings general: no Agent row; codemode and search rows stay" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
     try s.app.palette.fill(gpa, .{}, .{}, &.{
-        .{
-            .key = "driver",
-            .type = .string,
-            .scopes = &.{.global},
-            .default = .{ .string = "ymir" },
-        },
         .{
             .key = "codemode_preferred",
             .type = .boolean,
@@ -1355,19 +1388,21 @@ test "settings general: reference titles and notes of the agent, codemode and se
         },
     });
     try s.settle();
+    try testing.expect(!s.has("driver"));
+    const rows_box = try s.rect("settings_rows");
+    for (s.ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
+        if (!rows_box.contains(cmd.box.center())) continue;
+        const span = cmd.kind.text.text;
+        const bytes = s.ctx.text.items[span.start..][0..span.len];
+        try testing.expect(!std.mem.eql(u8, bytes, "Agent"));
+    }
     for ([_][]const u8{
-        "\"Agent\"",
         "\"Start at\"",
         "\"Prefer codemode\"",
         "\"Streamed codemode\"",
         "\"Search with\"",
     }) |text| try testing.expect(s.shows(text));
-    try testing.expect(try s.shows_wrapped("ymir: ymir's own agent with the keys of " ++
-        "Settings → Providers. Claude Code: claude -p with your own Claude login " ++
-        "(a subscription stays " ++
-        "inside Claude Code); its tool asks come to ymir's approval card. Claude Code sessions " ++
-        "run on the session host and are listed and reopened as other sessions; ymir's " ++
-        "workers, context folds and skills do not apply to them. New sessions only"));
     try testing.expect(try s.shows_wrapped("The working folder of a session opened on a " ++
         "folder: the launch folder (or the DIR given), or its git root. The project root " ++
         "(.ymir, AGENTS.md, settings) is the git root either way. Applies the next time ymir " ++
