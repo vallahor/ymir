@@ -1006,30 +1006,34 @@ fn tab_begin(
     tab: PanelTab,
     on: bool,
     insets: ymui.element.Insets,
-) Error!ymui.Id {
+) Error!Tab {
     const outline = tab_outline(ctx);
-    const id = try ymui.row_begin(ctx, @src(), .{
-        .tag = @tagName(tab),
-        .height = .{ .fixed = sizes.tab_height },
-        .insets = insets,
-        .square_bottom = ctx.metrics.unit == .pixel,
-        .join = if (ctx.metrics.unit == .pixel and !outline) .flush_left else .none,
-        .fill = if (!on) .none else if (ctx.metrics.unit == .pixel) .tab_active else .raised,
-        .radius = if (outline) .none else .round,
-        .border = if (outline) .hairline else .none,
-        .border_color = .tab_outline,
-        .border_sides = .{ .bottom = false },
-        .overlay_border = true,
-        .align_y = .center,
-    });
+    const pixels = ctx.metrics.unit == .pixel;
+    const id = try ctx.make_id(@src(), .none);
+    var tree = elements.open(ctx);
+    var e = div().with_id(id).tag(@tagName(tab)).h(.{ .fixed = sizes.tab_height })
+        .join(if (pixels and !outline) .flush_left else .none)
+        .bg(if (!on) .none else if (pixels) .tab_active else .raised)
+        .rounded(if (outline) .none else .round)
+        .border(if (outline) .hairline else .none).border_color(.tab_outline)
+        .border_sides(.{ .bottom = false }).overlay_border().items_center();
+    if (pixels) e = e.square_bottom();
+    if (insets.left) |space| e = e.pl(space);
+    if (insets.right) |space| e = e.pr(space);
+    if (insets.top) |space| e = e.pt(space);
+    if (insets.bottom) |space| e = e.pb(space);
+    const box = try tree.begin_free(ctx, e);
     if (outline) try tab_opening(ctx);
     const inset = switch (tab) {
         .panel_tab => sizes.tab_pad,
         .open_file_tab => @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1),
     };
     try Gap.put_w(ctx, @src(), inset);
-    return id;
+    return .{ .id = id, .box = box };
 }
+
+/// The tab box that `tab_begin` opens, and its id for the tab's drag and click.
+const Tab = struct { id: ymui.Id, box: elements.Tree };
 
 pub const TabAction = enum { none, select, close, pin };
 pub const CenterTab = struct {
@@ -1347,7 +1351,7 @@ pub fn panel_strip(
         action = .close;
     }
     try Gap.put_w(ctx, @src(), tab_tail(ctx, sizes));
-    ymui.row_end(ctx);
+    base.box.end(ctx);
     if (opened) |name| {
         // reference: src/gui/app_panel.odin:98 and app_surfaces.odin:132-135,163: the File
         // tab shows the .File icon, the base name and an x that closes the file.
@@ -1378,8 +1382,8 @@ pub fn panel_strip(
             ctx.refresh(@src());
         }
         try Gap.put_w(ctx, @src(), tab_tail(ctx, sizes));
-        ymui.row_end(ctx);
-        if (!file_on and !closed) if (ctx.target_of(file_tab)) |target| {
+        file_tab.box.end(ctx);
+        if (!file_on and !closed) if (ctx.target_of(file_tab.id)) |target| {
             if (ymui.element.clicked(ctx, @src(), target)) {
                 view.file_shown = true;
                 ctx.refresh(@src());
@@ -1387,8 +1391,8 @@ pub fn panel_strip(
         };
     }
     // The panel tab drags the views panel; a click on it leaves a terminal for the surface.
-    view.dock_views = base;
-    if (ctx.target_of(base)) |target| {
+    view.dock_views = base.id;
+    if (ctx.target_of(base.id)) |target| {
         if (ymui.drag.source(ctx, @src(), target, .tab, .both) and action != .close) {
             if (terminals) |tabs| if (tabs.selected != null) {
                 tabs.selected = null;
