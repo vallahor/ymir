@@ -38,7 +38,7 @@ end
 if type(line) ~= "string" or #line > 8 or not line:match("^[1-9]%d*$") then
   return {blocked = {{n = 1, run = res.run, tip = res.tip, reason = "invalid script test line"}}}
 end
-local at = "' " .. res.tip .. " -- docs/nets.md"
+local at = "' " .. res.tip .. " -- docs/workers.md"
 local grep = "git grep -F -q -e '"
 local cmd = grep .. [[msg{to="net_nr_2", place="job", text="by script"}]] .. at .. " && " ..
   grep .. [[msg to a net needs place=: msg{to="net_nr_2", place="P", text="..."}]] .. at ..

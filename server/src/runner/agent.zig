@@ -17,6 +17,7 @@ const provider_types = @import("../providers/types.zig");
 const rewind_module = @import("../agent/rewind.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const guard = @import("../sandbox/guard.zig");
+const model_catalog = @import("../catalog/model_catalog.zig");
 
 pub const Notice = struct {
     text: []const u8,
@@ -670,6 +671,8 @@ pub const Model = struct {
     id: []const u8,
     name: []const u8 = "",
     context_window: i64 = 0,
+    /// The effort levels the route offers for the model; empty: none or not known.
+    efforts: model_catalog.Efforts = .empty,
 };
 
 pub const Agent = struct {

@@ -105,6 +105,7 @@ const Focus = @import("../agent/focus.zig");
 const explore_module = @import("../harness/explore.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const BackendDriver = @import("backend_driver.zig");
+const model_catalog = @import("../catalog/model_catalog.zig");
 const backend_descriptor = @import("../backend/descriptor.zig");
 const backend_products = @import("../backend/products.zig");
 
@@ -1351,6 +1352,13 @@ pub fn run(
         BackendDriver.ANTIGRAVITY_PROVIDER ++ "/",
     )) effective_start_model else "";
 
+    // A test run reads a catalog only from its own `YMIR_CATALOGS_DIR`: it never runs the
+    // user's claude to refresh a list.
+    const claude_catalogs_dir = if (builtin.is_test and
+        init.environ_map.get(model_catalog.CATALOGS_ENV) == null)
+        ""
+    else
+        try model_catalog.catalogs_dir(arena, init.environ_map, layout.root);
     var claude_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
         .product = .@"claude-code",
         .cwd = launch,
@@ -1369,6 +1377,7 @@ pub fn run(
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
         .default_model = claude_default_model,
+        .catalogs_dir = claude_catalogs_dir,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),

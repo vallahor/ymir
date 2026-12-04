@@ -157,7 +157,7 @@ pub const table = [_]Method{
     entry("x-ymir/providers/models", .view, .client, experimental, .runner),
     // Multi-key / multi-subscription credential pool, failover rules and safety rails.
     entry("x-ymir/providers/pool", .admin, .client, experimental, .host),
-    // Durable nets (docs/nets.md): list, snapshot, digest-fenced edit and control.
+    // Durable nets (docs/workers.md): list, snapshot, digest-fenced edit and control.
     entry("x-ymir/net/list", .view, .client, experimental, .runner),
     entry("x-ymir/net/get", .view, .client, experimental, .runner),
     entry("x-ymir/net/edit", .drive, .client, mutating_experimental, .runner),

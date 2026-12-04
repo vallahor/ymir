@@ -770,6 +770,8 @@ pub const DiscoveryCache = struct {
     probes_run: u32 = 0,
     /// Timeout used for version probes (defaults to `VERSION_PROBE_TIMEOUT_NS`).
     probe_timeout_ns: u64 = VERSION_PROBE_TIMEOUT_NS,
+    /// The output of `agy models`, read once per cache (empty: the read failed). Owned by `gpa`.
+    antigravity_models: ?[]u8 = null,
 
     pub fn init(gpa: Allocator) DiscoveryCache {
         return .{ .gpa = gpa };
@@ -782,6 +784,7 @@ pub const DiscoveryCache = struct {
             entry.value_ptr.deinit_owned(self.gpa);
         }
         self.entries.deinit(self.gpa);
+        if (self.antigravity_models) |text| self.gpa.free(text);
         self.* = undefined;
     }
 

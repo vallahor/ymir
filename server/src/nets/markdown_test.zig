@@ -4,7 +4,7 @@ const std = @import("std");
 const testing = std.testing;
 const markdown = @import("markdown.zig");
 
-/// The skeleton of a net file, byte for byte from docs/nets.md lines 80 to 126.
+/// The skeleton of a net file, byte for byte from docs/workers.md lines 164 to 210.
 const SKELETON =
     \\# net retry-once
     \\
@@ -109,7 +109,7 @@ test "nets markdown: accepted non-canonical text prints as the canonical text" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // Extra spaces in cells, a `|:---|` separator, a limit row with its default value, CR LF
-    // line ends, notes with trailing blank lines (docs/nets.md, "The canonical form").
+    // line ends, notes with trailing blank lines (docs/workers.md, "The canonical form").
     const source = "# net small\r\n\r\n## Purpose\r\n\r\nOne.\r\nTwo.\r\n\r\n## Limits\r\n\r\n" ++
         "| limit | value |\r\n|:---|---:|\r\n| tokens | 256 |\r\n| open | 4 |\r\n\r\n" ++
         "## Places\r\n\r\n|  place | capacity | note  |\r\n|:---|:---:|---|\r\n" ++
@@ -226,7 +226,7 @@ fn check_refusal(
 }
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
-test "nets markdown: every refusal row of docs/nets.md reports its exact text and line" {
+test "nets markdown: every refusal row of docs/workers.md reports its exact text and line" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -512,7 +512,7 @@ const INBOX_NET =
 ;
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
-// spec: docs/nets.md:66
+// spec: docs/workers.md:150
 test "nets markdown: an inbox table names the places that take messages, in canonical text" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

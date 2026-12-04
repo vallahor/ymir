@@ -261,7 +261,7 @@ fn reset_ms(value: std.json.Value) i64 {
 
 /// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)` (RFC 3339) to unix ms; null: unreadable
 /// or before 1970.
-fn iso_ms(text: []const u8) ?i64 {
+pub fn iso_ms(text: []const u8) ?i64 {
     if (text.len < 20) return null;
     if (text[4] != '-' or text[7] != '-' or text[13] != ':' or text[16] != ':') return null;
     if (text[10] != 'T' and text[10] != 't' and text[10] != ' ') return null;

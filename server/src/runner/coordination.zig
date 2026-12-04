@@ -815,9 +815,9 @@ const MsgArgs = struct {
     urgent: bool = false,
     /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
     direct: bool = false,
-    /// A repeat with the same request id sends nothing (docs/nets.md, decision 11).
+    /// A repeat with the same request id sends nothing (docs/workers.md, decision 11).
     request_id: []const u8 = "",
-    /// The inbox place of a net run; `to` is "net_<run>" (docs/nets.md, "Inbox").
+    /// The inbox place of a net run; `to` is "net_<run>" (docs/workers.md, "Inbox").
     place: []const u8 = "",
 };
 
@@ -1468,6 +1468,7 @@ fn start(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const start_fields = @import("../codemode/start_fields.zig");
+    if (try coordination.start_net(arena, args_json)) |result| return result;
     if (try start_fields.unknown(arena, .coordination, args_json)) |refusal| {
         return .{ .text = refusal, .failed = true };
     }
@@ -1522,6 +1523,52 @@ fn start(
     if (result.failed) return result;
     const started = try read_details(Started, arena, result.details_json) orelse return result;
     return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
+}
+
+/// start{net=<markdown>, tokens?}: a net run under the caller (docs/workers.md, "Nets"); the
+/// bell wakes the host's net driver. null: the arguments give no net.
+fn start_net(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!?catalog_module.Result {
+    const fields = parse_args(std.json.Value, arena, args_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (fields != .object) return null;
+    const net = fields.object.get("net") orelse return null;
+    switch (coordination.coordinator.caller.role) {
+        .consultant => return .{
+            .text = "worker start: a consultant starts and commands no workers",
+            .failed = true,
+        },
+        .reviewer => return .{ .text = REVIEWER_STARTS, .failed = true },
+        .oracle => return .{
+            .text = "worker start: an oracle only answers the workers' calls; " ++
+                "the main session starts workers",
+            .failed = true,
+        },
+        .main, .worker => {},
+    }
+    const start_fields = @import("../codemode/start_fields.zig");
+    if (try start_fields.net_problem(arena, fields.object.keys())) |problem| {
+        return .{ .text = problem, .failed = true };
+    }
+    if (net != .string) return .{
+        .text = "start: net is the markdown text of a net",
+        .failed = true,
+    };
+    const result = try coordination.coordinator.net_start(
+        arena,
+        net.string,
+        fields.object.get("tokens") orelse .null,
+    );
+    if (result.failed) return result;
+    coordination.ring_of(requests.SCHEDULER_BELL);
+    const started = try read_details(Started, arena, result.details_json) orelse return result;
+    const details: ForwardDetails = .{ .started = .{ .run = started.run, .text = result.text } };
+    return try with_text(arena, result, details);
 }
 
 const LESSONS_ABOUT_BYTES_MAX = @import("../lessons/store.zig").ABOUT_MAX;
@@ -2380,6 +2427,14 @@ fn wait_helper(
             name.* = id.string;
         }
         break :for_ids names;
+    };
+    // A wait on a net run's end is not built yet; the end comes as mail (docs/workers.md).
+    for (targets) |name| if (std.mem.startsWith(u8, name, Coordinator.NET_PREFIX)) return .{
+        .text = try arena.print(
+            "wait: {s} is a net run; its end comes as mail: wait{{mail=true}}",
+            .{name},
+        ),
+        .failed = true,
     };
     const resolved = coordination.wait_targets(arena, targets) catch |err|
         return failed(arena, "wait", err);
@@ -3395,6 +3450,12 @@ fn worker(
         .text = "worker cancel: a consultant starts and commands no workers",
         .failed = true,
     };
+    // A net run is an actor too: status and cancel take its "net_<run>" address.
+    if (std.mem.startsWith(u8, id, Coordinator.NET_PREFIX)) {
+        const result = try coordination.coordinator.net_worker(arena, id, args.cancel);
+        if (args.cancel and !result.failed) coordination.ring_of(requests.SCHEDULER_BELL);
+        return result;
+    }
     var model: []const u8 = "";
     if (act_model) {
         switch (coordination.coordinator.caller.role) {
@@ -4447,7 +4508,7 @@ fn ask_user(
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
     const caller = coordination.coordinator.caller;
-    // A repeat of a request id asks nothing: it returns the first answer (docs/nets.md,
+    // A repeat of a request id asks nothing: it returns the first answer (docs/workers.md,
     // decision 11). The card reads only `questions`.
     const Keyed = struct { request_id: []const u8 = "" };
     const keyed = std.json.parseFromSliceLeaky(Keyed, arena, args_json, .{
@@ -4743,6 +4804,115 @@ test "runner coordination: a refused start is a failed nested coord call" {
     try testing.expectEqual(1, capture.ends);
     try testing.expect(capture.failed);
     try testing.expectEqualStrings(refusal, capture.output[0..capture.output_len]);
+}
+
+/// The text a script gives in a main session's coordination with an empty catalog.
+fn coordination_script_text(
+    gpa: Allocator,
+    arena: Allocator,
+    source: []const u8,
+) ![]const u8 {
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:test", .session = "test", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var empty: u8 = 0;
+    const catalog_under_test = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(gpa, arena, catalog_under_test, source, .{
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+    });
+    return result.text;
+}
+
+const NET_RUN_SCRIPT =
+    \\local net = [[
+    \\# net inbox
+    \\
+    \\## Purpose
+    \\
+    \\Take jobs by message.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| job | 1 | a job |
+    \\| done | - | - |
+    \\
+    \\## Inbox
+    \\
+    \\| place | note |
+    \\|---|---|
+    \\| job | the job text |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| finish | job | done | lua | - |
+    \\]]
+    \\local function t(v) if type(v) == "table" then return v.text end return v end
+    \\local r = start{net = net, tokens = {job = {"first"}}}
+    \\local out = {t(r), t(worker{id = r.run}), t(worker{id = r.run, cancel = true}),
+    \\  t(worker{id = r.run}), select(2, pcall(worker, {id = r.run, cancel = true})),
+    \\  select(2, pcall(worker, {id = "net_nr_none"}))}
+    \\local text = table.concat(out, "\n--\n")
+    \\return (text:gsub(r.run:sub(5), "RUN"):gsub("digest=%x+", "digest=D"))
+;
+
+// no reference test: a net run as an actor is new (docs/workers.md, "Nets")
+test "runner coordination: a net run starts under the caller, shows status and cancels" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const text = try coordination_script_text(
+        testing.allocator,
+        memory.allocator(),
+        NET_RUN_SCRIPT,
+    );
+    try testing.expectEqualStrings(
+        "Started net_RUN; its end comes as mail. worker{id=\"net_RUN\"}: status; " ++
+            "cancel=true: stop.\n" ++
+            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
+            "\n--\n" ++
+            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
+            "\n--\n" ++
+            "Done: cancel net_RUN." ++
+            "\n--\n" ++
+            "net RUN (inbox) state=stopped digest=D places={job=1, done=0} open=0" ++
+            "\n--\n" ++
+            "worker cancel: the net run RUN is stopped; nothing to cancel" ++
+            "\n--\n" ++
+            "worker: no net run nr_none",
+        text,
+    );
+}
+
+test "runner coordination: a net start refuses worker fields, a bad net and bad tokens" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(start, {net = "x", task = "t"}))
+    , "start: unknown field task; fields: net, tokens");
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(start, {net = 1}))
+    , "start: net is the markdown text of a net");
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(start, {net = "x", tokens = {job = "a"}}))
+    , "start: tokens is a table of place names, each a list of strings, numbers or " ++
+        "booleans: tokens={job={\"first\"}}");
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(wait, {ids = {"net_nr_1"}}))
+    , "wait: net_nr_1 is a net run; its end comes as mail: wait{mail=true}");
+    try expect_coordination_refusal(.reviewer,
+        \\return select(2, pcall(start, {net = "x"}))
+    , "start refused: a reviewer starts no workers; it reviews and reports");
 }
 
 fn expect_coordination_refusal(

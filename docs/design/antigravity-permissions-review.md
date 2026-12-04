@@ -1,0 +1,128 @@
+# Antigravity permissions review
+
+Scope: the launch `agy acp --gemini-dir … --agent ymir --disable-telemetry
+--dangerously-skip-permissions` (`server/src/backend/products.zig:168-177`). Review date:
+2026-12-04, base `4124768be`. The real `agy` was not run.
+
+## Verdict
+
+No policy failure was observed, and none can be shown from ymir code alone. The route has a
+latent policy failure: its only pre-effect guard is that agy honours `tools: []`. ymir cannot
+check that guard. This commit closes two defects in ymir code. Two gaps stay open for one lane
+(see "Lane").
+
+## 1. Can a denied read, write or run take effect?
+
+The guards, in order:
+
+- The agent file has `tools: []` (`products.zig:333-350`). agy reads it. ymir cannot check it.
+- `initialize` sends `fs` and `terminal` client capabilities as false
+  (`wire_acp.zig:205-216`). Each client method other than `session/request_permission` gets
+  -32601 (`wire_acp.zig:431-443`). This closes only the client-delegated route. A native agy
+  tool reads, writes and runs in the agy process, not through ACP.
+- `--dangerously-skip-permissions` tells agy not to ask before its tools. So
+  `on_permission` (`session.zig:1283-1300`) denies a native tool only if agy still asks.
+- `on_tool_start` sees a native tool only from its `session/update` `tool_call`
+  (`wire_acp.zig:546-567`, `session.zig:1315-1336`). agy sends that update when the tool
+  starts. The tool runs in agy at the same time, so the check comes after the effect.
+- The OS sandbox wraps agy only when the process sandbox is on (`child.zig:645-655`, set from
+  `procs_switch()` at `runner/process.zig:1368` and `:1391`).
+
+Path, when agy does not honour `tools: []` (a bug, a new built-in, or a version change):
+
+- **Process sandbox off.** The native tool runs with the user's rights. It can read any file,
+  write any file and run any program. ymir sees it after it starts. Not closed.
+- **Process sandbox on.** `agent_backend_profile` (`child.zig:297-351`) confines writes to the
+  session folder, the agy trees, temp, `/tmp` and the cache trees. The network is open. The
+  profile has no `hide`: the paths that the codemode floor hides (`@ymir_state`, `@secrets`,
+  `sandbox/level.zig:42-43`) stay readable to agy. A native read of ymir state or of a secret
+  can take effect, and the open network can carry it out. A run takes effect inside the write
+  confinement. Writes outside it are closed.
+
+Two ymir defects made the after-the-fact check weaker. This commit fixes both:
+
+- **The first native tool did not stop agy.** It got a warning. Its `tool_call_update` then
+  reached `on_tool_end` (`session.zig:1373-1418`). That function names an unknown id
+  `codemode`, so the native output showed as a codemode result and went into the record. Only
+  the second native tool stopped the child. Now the first one stops it
+  (`session.zig:1315-1336`). `on_line` drops all later lines (`session.zig:870-871`).
+- **The title could make a native tool pass as codemode.** `map_tool_name` matched the title
+  suffix before the name. The title comes from the model's arguments. A `run_command` titled
+  `Run echo mcp_ymir_codemode` was mapped to `codemode`. `on_permission` then sent the allow
+  option, and `on_tool_start` let it run. Now a name that is present decides
+  (`wire_acp.zig:899-917`). The title is a fallback only when the name is absent.
+
+## 2. Is the after-the-fact detection enough?
+
+No. It reports an effect. It does not prevent one. A stop on the first native tool limits the
+damage to one effect, removes the result from ymir's display and record, and usually kills
+agy before the model sees the output. A fast read still finishes before the kill. So the stop
+on the first tool is needed (done here), but it is not enough.
+
+A guard before the effect needs one of these:
+
+- **Let agy ask.** Remove `--dangerously-skip-permissions`. Then agy sends
+  `session/request_permission` before each tool, and `on_permission` already denies all
+  tools except codemode. The 1.5.20 golden trace shows that agy asks before the MCP codemode
+  call (`testdata/antigravity/session.jsonl:12`). It does not show whether that recording
+  used the flag, or whether native tools ask. A real-agy trace must show both before the
+  change.
+- **Force the sandbox for agy.** Start agy only under the OS sandbox, and refuse to start it
+  where the sandbox is off or not available. Add the floor hides (`@ymir_state`, `@secrets`)
+  to `agent_backend_profile`, without the agy trees. This bounds a native tool even when agy
+  ignores `tools: []`.
+
+Use both. The first stops the effect. The second limits it when agy does not ask.
+
+## 3. Does the terms decision constrain the fix?
+
+`docs/lessons/decisions/antigravity-terms-acp-only.md` forbids changing or bypassing the
+official runtime, using credentials outside it, and running a ymir inference loop on agy
+completions. It permits third-party UIs over ACP, headless use and supported customization,
+including MCP.
+
+- Stopping the child, mapping names, and answering `session/request_permission` are ACP
+  client behavior. The terms permit them.
+- Removing `--dangerously-skip-permissions` uses agy's supported permission flow. It does
+  not change agy.
+- An OS sandbox around the unmodified binary does not change agy. It must keep the agy trees
+  writable (`products.zig:211-216`) so that agy keeps its own credentials. It must not read or
+  copy them.
+- Not allowed: patching agy, a proxy that rewrites agy's model traffic, or running agy's tools
+  in ymir instead of agy.
+
+## 4. Fix and test
+
+Done in this commit (backend ACP route, one area):
+
+- `on_tool_start` stops the child on the first native tool. The error text
+  `Antigravity offered tools other than codemode (<tool>); the backend does not run` is the
+  same as before. Only the first native tool no longer produces the warning
+  `Antigravity asked for <tool>; only codemode runs here`.
+- `map_tool_name` lets a present name decide.
+- Test `backend_session rule 4: an agy native tool stops the child before its result shows`
+  is a fake agy: the real `AcpAdapter` gets agy-shaped JSON-RPC lines. A native `read_file`
+  and a native `run_command` with a codemode-like title each stop the child. The later
+  `tool_call_update` with `s3cret` makes no tool row. A permission ask for that
+  `run_command` gets the deny option. Red before the fix (`expected .dead, found .in_turn`,
+  log `.ymir/local/runs/yw_74c5c051f22e8930/red-rule4.log`), green after.
+- Test `backend_session rule 4: conformance stops on extra tools_seen and ACP` now expects a
+  stop on the first disallowed tool. The old expectation was a warning.
+
+## Lane
+
+One lane, `agy-pre-effect-guard`. It needs a user decision and a real-agy trace:
+
+1. Record an agy trace without `--dangerously-skip-permissions`, with a prompt that asks for a
+   native tool. Show that agy asks before native tools and before the MCP codemode call.
+   Then remove the flag from `products.zig:176`. Test: the golden trace with a native tool ask
+   gets the deny option, and no `tool_call` with `in_progress` follows it.
+2. User decision: always run agy under the OS sandbox. Refuse to start it with a clear notice
+   when the process sandbox is off or not available. Add the floor hides to
+   `agent_backend_profile`. Test: with the process sandbox off, `launch_child` for
+   `antigravity` refuses to start or uses a profile. A fake-backend child cannot read a hidden
+   fixture file.
+3. Notes for the same lane: `decode_update` ignores a `tool_call` that has no name and no
+   title (`wire_acp.zig:552`). Such a native tool is not seen at all: treat it as a disallowed
+   tool. The title-only fallback still accepts a title that ends in `codemode`. When the name is
+   absent, accept only an exact title.

@@ -1,4 +1,4 @@
-//! The net log in project.db (docs/nets.md, "The net log"): one `net_run` row per run and its
+//! The net log in project.db (docs/workers.md, "The net log"): one `net_run` row per run and its
 //! events in `net_event`, `seq` from 1 with no gap. Each append is one transaction: the event
 //! row and the run's state go in together, so a crash keeps a whole commit or none of it.
 const std = @import("std");
@@ -10,7 +10,7 @@ const Db = store.Db;
 
 pub const Error = store.OpenError || Allocator.Error;
 
-/// The live runs of one project at one time (docs/nets.md, lesson 138).
+/// The live runs of one project at one time (docs/workers.md, lesson 138).
 pub const LIVE_RUNS_MAX: u32 = 16;
 /// The events one load takes: a checkpoint comes before `history` events.
 pub const EVENTS_MAX: u32 = 100_000 + 2;
