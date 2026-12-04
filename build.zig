@@ -1118,6 +1118,7 @@ fn add_gui(
         gui.linkSystemLibrary("objc", .{});
         gui.linkFramework("Metal", .{});
         gui.linkFramework("QuartzCore", .{});
+        gui.linkFramework("AVFoundation", .{});
         for ([_][]const u8{ "AppKit", "CoreFoundation", "CoreText", "CoreGraphics" }) |framework|
             gui.linkFramework(framework, .{});
     }
@@ -1421,6 +1422,7 @@ fn install_gui(
     const licences = [_]struct { std.Build.LazyPath, []const u8 }{
         .{ sdl_host.path("LICENSE.txt"), "SDL-LICENSE.txt" },
         .{ stb.path("LICENSE"), "stb-LICENSE.txt" },
+        .{ b.path("ui/gui/sherpa/LICENSE"), "sherpa-onnx-LICENSE.txt" },
         .{ b.path("ui/gui/icons/LICENSE"), "lucide-LICENSE.txt" },
         .{ b.path("ui/gui/icons/LICENSE-jetbrains-icons"), "JetBrains-icons-LICENSE.txt" },
         .{ b.path("ui/gui/icons/LICENSE-octicons"), "octicons-LICENSE.txt" },

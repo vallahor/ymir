@@ -1078,6 +1078,10 @@ pub const Window = struct {
             try SettingsPages.draw_appearance_layout(ctx, client_settings);
             return action;
         }
+        if (page == .voice and pixel) {
+            try SettingsPages.draw_voice(ctx, client_settings);
+            return null;
+        }
         if (page == .chat and pixel) {
             try SettingsPages.draw_chat(ctx, client_settings);
             if (main_session and page_has_schema_rows(palette, page)) {

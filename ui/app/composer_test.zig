@@ -1071,11 +1071,25 @@ test "prompt footer: center the attach glyph in the rest, hover and press states
     }
 }
 
+test "voice input: the pixel footer offers recording" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    try expect_tip(&screen, "mic", "Start recording");
+    try screen.t.click_tag(screen.ctx, "mic");
+    try screen.settle();
+    try testing.expect(screen.app.composer.mic_clicked);
+    screen.app.composer.voice = .recording;
+    try screen.settle();
+    try expect_tip(&screen, "mic", "Stop and transcribe");
+}
+
 test "prompt footer: explain unavailable controls and distinguish queue, stop and shell" {
     var screen: Screen = .{};
     try screen.init(pixels);
     defer screen.deinit();
     const app = &screen.app;
+    app.composer.voice = .off;
     for ([_][]const u8{ "attach", "mic" }, [_][]const u8{
         "Attachments are unavailable", "Voice input is unavailable",
     }) |tag, reason| {
@@ -1614,6 +1628,8 @@ test "composer record: align the live footer controls at both densities" {
         try testing.expectEqual(16 + 7 * 26 + 2 / density, model.width);
         try testing.expectEqual(16 + 7 * 16 + 2 / density, access.width);
         try expect_record(&screen, "color=off radius=pill tag=send");
+        app.composer.voice = .off;
+        try screen.settle();
         for ([_]ComposerTag{ .attach, .mic, .send }) |disabled| {
             try screen.t.click_tag(ctx, @tagName(disabled));
             try screen.settle();

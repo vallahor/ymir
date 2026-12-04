@@ -365,7 +365,6 @@ pub const Unsupported = enum(u8) {
     mem,
     die,
     reload,
-    mic,
     @"agent-oracle",
     @"tabs-native",
     @"host-wire",
@@ -464,6 +463,8 @@ pub const TextMatch = enum(u8) { contains, equal };
 
 /// One decoded command.
 pub const Command = union(enum) {
+    /// Fixture transcript to deliver on the next stop.
+    mic: Span,
     echo: Span,
     quit,
     settle,
@@ -1293,11 +1294,11 @@ fn decode(
             .window = std.meta.stringToEnum(WindowAction, argument(args, 0)) orelse
                 return error.BadArgument,
         },
+        .mic => .{ .mic = try script.add_text(gpa, argument(args, 0)) },
         inline .@"stats-reset",
         .mem,
         .die,
         .reload,
-        .mic,
         .@"agent-oracle",
         .@"tabs-native",
         .@"host-wire",
@@ -1479,7 +1480,7 @@ test "headless: a command this GUI lacks parses, so the run fails on its line wi
     const gpa = std.testing.allocator;
     var diagnostics: Diagnostics = .{};
     const source =
-        \\mic
+        \\reload
         \\host-wire other
         \\stats-reset
         \\oracle-ready
@@ -1487,7 +1488,7 @@ test "headless: a command this GUI lacks parses, so the run fails on its line wi
     var script = try parse(gpa, std.testing.io, source, "", &diagnostics);
     defer script.deinit(gpa);
     const commands = script.entries.items(.command);
-    const expected = [_]Unsupported{ .mic, .@"host-wire", .@"stats-reset", .@"oracle-ready" };
+    const expected = [_]Unsupported{ .reload, .@"host-wire", .@"stats-reset", .@"oracle-ready" };
     try std.testing.expectEqual(expected.len, commands.len);
     for (expected, commands) |word, command| try std.testing.expectEqual(word, command.unsupported);
 }

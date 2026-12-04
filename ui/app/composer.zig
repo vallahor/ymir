@@ -197,6 +197,8 @@ pub const Composer = struct {
     remove_image: ?struct { id: ymui.Id, image: Images.ImageId, start: u32 } = null,
     image_io: ?std.Io = null,
     attach_open: bool = false,
+    voice: footer.Voice = .idle,
+    mic_clicked: bool = false,
     pick_files: bool = false,
     dialog_open: bool = false,
     in_flight: Images.AttachmentList = .empty,
@@ -1372,6 +1374,7 @@ pub const Composer = struct {
             input.focused and composer.history_cursor != null and !input.changed,
             if (composer.image_io != null) &composer.attach_open else null,
             options.stopping,
+            if (ctx.metrics.unit == .pixel) composer.voice else .off,
         );
         card.end(ctx);
         composer.typed_prefix = buffer.typed_prefix;

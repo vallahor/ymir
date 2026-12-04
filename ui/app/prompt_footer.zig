@@ -16,7 +16,8 @@ const FooterCx = elements.Cx(Footer);
 const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
     status_file.THINKING_LABEL_BYTES_MAX;
 
-pub const Action = enum { none, model, access, send, steer, stop, pick_files };
+pub const Action = enum { none, model, access, send, steer, stop, mic, pick_files };
+pub const Voice = enum(u8) { off, idle, permission, recording, decoding };
 pub const Submission = enum(u8) {
     empty,
     missing_command,
@@ -93,6 +94,7 @@ pub fn draw(
     attach_open: ?*bool,
     /// Stop sent the abort and the run has not ended: Stop is off until then.
     stopping: bool,
+    voice: Voice,
 ) Error!Action {
     const pixels = ctx.metrics.unit == .pixel;
     const pad: ymui.metrics.Space = if (pixels) .md else .none;
@@ -122,7 +124,8 @@ pub fn draw(
         .access_color = @backingInt(mode_chip.color),
     } });
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
-    const controls_key = (@as(u64, @intFromBool(model_known)) << 10) |
+    const controls_key = (@as(u64, @backingInt(voice)) << 12) |
+        (@as(u64, @intFromBool(model_known)) << 10) |
         (@as(u64, @intFromBool(project_draft)) << 9) |
         (@as(u64, @intFromBool(attach_open != null)) << 8);
     if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ controls_key)) {
@@ -142,6 +145,7 @@ pub fn draw(
         });
         var footer: Footer = .{
             .submission = submission,
+            .voice = voice,
             .recalled = recalled,
             .stopping = stopping,
             .attach = attach_open != null,
@@ -167,6 +171,7 @@ pub fn draw(
 
 /// The inputs of one build of the controls, and what their listeners chose.
 const Footer = struct {
+    voice: Voice,
     submission: Submission,
     recalled: bool,
     stopping: bool,
@@ -200,7 +205,11 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         _ = row.child(chip(.model, footer.model, footer.widths.model, .muted)
             .on_click(cx.listener_with(pick, @backingInt(Action.model))));
     }
-    if (pixels and (footer.recalled or submission == .queue)) {
+    if (footer.voice == .recording or footer.voice == .decoding) {
+        const hint = if (footer.voice == .recording) "Recording…" else "Transcribing…";
+        _ = row.child(div().w_full().overflow_x_hidden().child(elements.text(hint)
+            .tag("voice_status").text_role(.small).text_color(.strong).whitespace_nowrap()));
+    } else if (pixels and (footer.recalled or submission == .queue)) {
         // The hint can shrink to nothing. It must not push either chip or the send target.
         const queue_hint = "Enter queues · ⌘Enter steers";
         const hint = if (footer.recalled) "Esc restores draft" else queue_hint;
@@ -211,8 +220,18 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     _ = row.child(chip(.access, footer.access, footer.widths.access, footer.access_color)
         .on_click(cx.listener_with(pick, @backingInt(Action.access))));
     if (pixels) _ = row.child(gap(.access_mic, scale));
-    _ = row.child(glyph(.mic, .mic, d, "Voice input is unavailable").text_color(.muted)
-        .rounded(if (pixels) .group else .pill).hover(HOVER).hover_when_disabled().disabled(true));
+    const mic_tip = switch (footer.voice) {
+        .idle => "Start recording",
+        .permission => "Waiting for microphone permission",
+        .recording => "Stop and transcribe",
+        .decoding => "Transcribing…",
+        .off => "Voice input is unavailable",
+    };
+    _ = row.child(glyph(.mic, .mic, d, mic_tip)
+        .text_color(if (footer.voice == .recording) .danger else .muted)
+        .rounded(if (pixels) .group else .pill).hover(HOVER).hover_when_disabled()
+        .disabled(footer.voice == .off or footer.voice == .permission or footer.voice == .decoding)
+        .on_click(cx.listener_with(pick, @backingInt(Action.mic))));
     if (pixels) _ = row.child(gap(.mic_send, scale));
     const stop = submission == .stop;
     const enabled = if (stop)

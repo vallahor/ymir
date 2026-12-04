@@ -605,6 +605,7 @@ const Runner = struct {
     current_line: u32 = 0,
     simulated_host_build: [BUILD_ID_BYTES_MAX]u8 = undefined,
     simulated_host_build_len: u8 = 0,
+    mic_result: ?headless.Span = null,
     simulated_host_wire: bool = false,
     host_stale_active: bool = false,
 
@@ -1757,6 +1758,28 @@ const Runner = struct {
             try runner.out.print("export: {s}\n", .{shown orelse "no open session"});
         }
         const image_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
+        const composer = &runner.app.composer;
+        const mic_clicked = composer.mic_clicked;
+        composer.mic_clicked = false;
+        if (!runner.app.client_settings.mic_enabled) {
+            composer.voice = .off;
+        } else if (composer.voice == .off) {
+            composer.voice = .idle;
+        } else if (mic_clicked) {
+            if (runner.mic_result) |words| {
+                if (composer.voice == .recording) {
+                    _ = try composer.insert_at_caret(
+                        runner.gpa,
+                        runner.text(words),
+                        runner.screen.now_ms(),
+                    );
+                    composer.voice = .idle;
+                } else composer.voice = .recording;
+            } else runner.app.toasts.push_error(
+                "No headless microphone fixture.",
+                runner.screen.now_ms(),
+            );
+        }
         if (runner.app.composer.pick_files) runner.app.composer.pick_files = false;
         if (runner.app.files.take_reveal()) |relative| {
             const path = @import("file_reveal.zig").reveal_path(
@@ -1813,7 +1836,8 @@ const Runner = struct {
             runner.project_root,
             false,
         );
-        const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
+        const busy = mic_clicked or host_changed or frame.refresh != null or
+            runner.app.intent != .none or
             runner.app.host_status.action != .none or local_due or
             export_request != null or image_opened or storage_changed or
             github_changed or terminal_changed or plan_exported or runner.app.plan.read_pending;
@@ -3358,6 +3382,7 @@ const Runner = struct {
                 }
                 try runner.settle();
             },
+            .mic => |words| runner.mic_result = words,
             .unsupported => |word| {
                 if (word == .@"host-wire" and runner.real == null) {
                     runner.simulated_host_wire = true;

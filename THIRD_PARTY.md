@@ -55,6 +55,7 @@ The release includes both licences.
 | uucode-hoehrmann: the UTF-8 decoder of uucode | Bjoern Hoehrmann's DFA decoder | with ghostty | MIT | `licenses/uucode-LICENSE_Bjoern_Hoehrmann` (release: `uucode-hoehrmann-LICENSE`) |
 | wuffs | 0.4.0-alpha.10, the copy Ghostty pins | with ghostty (the image decoders of its Kitty graphics) | MIT or Apache-2.0; ymir takes MIT | `LICENSE-MIT` of the package |
 | fff (`libfff_c`) | 0.11.0 | beside ymir-server in a release | MIT | `licenses/fff-LICENSE` |
+| sherpa-onnx C API header | v2.0.1 (`af2d8d81dbfa61c4cea4c568da78f3982edca005`) | GUI local voice input (engine and models are optional runtime installs) | Apache-2.0 | `ui/gui/sherpa/LICENSE` |
 | SDL | SDL 3.4.20, castholm/SDL pinned commit | ymir (the GUI) | zlib | `LICENSE.txt` of the package (installed as `share/licenses/ymir/SDL-LICENSE.txt`) |
 | Zig standard library, `lib/std/Io/Threaded.zig` (threads, futex, thread parking) | Zig 0.17.1: the std of the zig that runs the build, patched at build time by `tools/threaded_patch.zig` for thread parking on Windows (`shared/io_threaded.zig`) | ymir (the GUI) on Windows | MIT, Copyright (c) Zig contributors | `licenses/zig-LICENSE` (the `LICENSE` of the Zig 0.17.1 distribution) |
 | stb_image, stb_image_resize2, stb_image_write | v2.32, v2.50, v1.18 (`server/vendor/stb/ORIGIN.md`) | ymir-server | MIT or public domain | `server/vendor/stb/LICENSE` (release: `stb_image-LICENSE`) |
