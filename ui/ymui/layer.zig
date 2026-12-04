@@ -122,7 +122,9 @@ pub const Overlay = struct {
 
     /// Opens the layer; the elements until `end` are in its card. Returns the card's id.
     pub fn begin(overlay: Overlay, ctx: *Context, src: SourceLocation) Error!Id {
-        return open_layer(ctx, src, overlay.spec);
+        var spec = overlay.spec;
+        if (spec.layer == .menu and ctx.layer == .modal) spec.layer = .tooltip;
+        return open_layer(ctx, src, spec);
     }
 
     pub fn end(ctx: *Context) void {

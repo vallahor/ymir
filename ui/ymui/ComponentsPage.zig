@@ -84,6 +84,7 @@ disabled_buf: text_input.TextBuffer = undefined,
 initialized: bool = false,
 selected_item: u32 = 0,
 virtual_selection: list_file.Selection = .{ .cursor = 1 },
+dialog_open: bool = false,
 popover_open: bool = false,
 menu_open: bool = false,
 last_menu_pick: ?u32 = null,
@@ -104,7 +105,9 @@ fn ensure_init(page: *Page) void {
 
 pub fn draw(page: *Page, ctx: *Context) Error!void {
     page.ensure_init();
-    return elements.mount(ctx, Page, page, Page.render);
+    try elements.mount(ctx, Page, page, Page.render);
+    const dialog = components.Dialog.new().title("Dialog").inset(.xxl);
+    if ((try dialog.begin(ctx, @src(), &page.dialog_open)).card != null) dialog.end(ctx);
 }
 
 pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
@@ -439,6 +442,8 @@ fn section_overlays_tabs(page: *Page, cx: *Cx) Element {
         .child(
             div().flex_col().flex_1().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
                 .child(Label.h3("Popover & Menu"))
+                .child(Button.secondary("dialog").label("Open Dialog")
+                    .on_click(cx.listener(Page.open_dialog)))
                 .child(
                 div().flex_row().gap(.sm).items_center()
                     .child(
@@ -516,6 +521,11 @@ fn pick_item_0(page: *Page, cx: *Cx) void {
 
 fn pick_item_1(page: *Page, cx: *Cx) void {
     page.selected_item = 1;
+    cx.notify();
+}
+
+fn open_dialog(page: *Page, cx: *Cx) void {
+    page.dialog_open = true;
     cx.notify();
 }
 

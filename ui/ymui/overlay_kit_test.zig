@@ -1,7 +1,7 @@
 //! The chained overlay widgets: each setter returns a changed copy and keeps the receiver.
 const std = @import("std");
 const alert = @import("alert.zig");
-const dialog = @import("dialog.zig");
+const dialog = @import("kit/dialog.zig");
 const id_file = @import("id.zig");
 const layer = @import("layer.zig");
 const popover = @import("popover.zig");
