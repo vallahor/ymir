@@ -5542,6 +5542,18 @@ fn expect_stream_proof(wire: @import("../providers/descriptor.zig").Wire, env: [
     const assistant_row = try row_object(arena, log.rows.items[1]);
     const result_row = try row_object(arena, log.rows.items[2]);
     try testing.expectEqualStrings("toolResult", result_row.get("role").?.string);
+    try testing.expect(wire_result.get("ops") == null);
+    try testing.expect(wire_result.get("ops_dropped") == null);
+    const ops = result_row.get("ops") orelse return error.MissingNestedOps;
+    try testing.expectEqual(1, ops.array.items.len);
+    const op = ops.array.items[0].object;
+    try testing.expectEqual(5, op.count());
+    try testing.expectEqualStrings("proof", op.get("tool").?.string);
+    try testing.expectEqualStrings("ok", op.get("outcome").?.string);
+    try testing.expect(op.get("duration_ms").?.integer >= 50);
+    try testing.expectEqual(2, op.get("bytes_in").?.integer);
+    try testing.expectEqual(0, op.get("bytes_out").?.integer);
+    try testing.expectEqual(0, result_row.get("ops_dropped").?.integer);
     const details = result_row.get("details").?.object;
     try testing.expectEqualStrings("native", details.get("engine").?.string);
     try testing.expectEqual(1, details.get("calls").?.integer);
