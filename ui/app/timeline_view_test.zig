@@ -515,7 +515,7 @@ const MarkdownFrame = struct {
     pub fn run(f: *MarkdownFrame, ctx: *Context) !void {
         if (f.select) try f.view.selection.input(
             ctx,
-            &f.timeline,
+            f.view.selection_sources(&f.timeline),
             f.view.last_list,
             &f.view.cursor,
             &f.view.cursor_pointed,
@@ -1868,6 +1868,31 @@ test "timeline wheel: the pane's side margins and top pad scroll the list at bot
     try testing.expect(!try shows(&f, "\"Streamed paragraph 1.\""));
 }
 
+test "timeline selection: a press above a bullet glyph uses its source offset" {
+    const body = "- abcdefghi\n- **Cards:** U1, U3 and TOb\n- Next bullet";
+    for ([_]f32{ 1, 2 }) |scale| {
+        var f = try MarkdownFrame.init(body);
+        defer f.deinit();
+        f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, scale));
+        f.select = true;
+        const drawn = try f.frame();
+        const label = try label_box(&drawn, " U1, U3 and TOb");
+        const previous = try label_box(&drawn, "abcdefghi");
+        const press: ymui.event.Point = .{
+            .x = label.x + label.width * 4 / " U1, U3 and TOb".len,
+            .y = (previous.y + previous.height + label.y) / 2 - 0.25,
+        };
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = press,
+        } });
+        _ = try f.frame();
+        const anchor = f.view.selection.anchor orelse return error.MissingSelectionStart;
+        try testing.expectEqual("- abcdefghi\n- **Cards:** U1,".len, anchor.byte);
+    }
+}
+
 const SELECTION_MARKDOWN = "**bold** `inline code` [link](https://example.com/long) plain";
 
 // Use the drawn label boxes, not the source lengths, to put the mouse on each edge.
@@ -2008,6 +2033,91 @@ test "tool card: a click opens a script row into a fence with Copy and closes it
     const again = try f.record();
     try testing.expect(std.mem.find(u8, again, "local b") == null);
     try testing.expect(std.mem.find(u8, again, "\"+2 lines\"") != null);
+}
+
+test "timeline selection: copy the displayed script and its output separately" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"x=1\"},\"executed\":\"expanded\"," ++
+            "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"x=1\"," ++
+            "\"text\":\"x = 1\",\"map\":[[1,0,0],[2,1,0],[2,2,0],[1,3,0]],\"colors\":[]}," ++
+            "\"output\":\"\\u001b[32mresult\\u001b[0m\"",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    f.select = true;
+    try expect_tool_selection(&f, "x = 1", 0, 5, false);
+    // Only the interior bytes of the green span: neither ANSI escapes nor script bytes.
+    try expect_tool_selection(&f, "result", 1, 5, true);
+    const drawn = try f.frame();
+    try click(&f, try label_center(&drawn, "Show as executed"));
+    try expect_tool_selection(&f, "expanded", 1, 7, false);
+    // A mode switch without a pointer press must not reuse the old byte offsets.
+    f.view.input_executed.unset(0);
+    const sources = f.view.selection_sources(&f.timeline);
+    try testing.expect(f.view.selection.ordered(sources) == null);
+}
+
+test "timeline selection: a raw input range may extend past the output" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"first\\nsecond_line\"},\"output\":\"ok\"",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    f.select = true;
+    try expect_tool_selection(&f, "second_line", 1, 10, false);
+}
+
+fn expect_tool_selection(
+    f: *MarkdownFrame,
+    label: []const u8,
+    lo: usize,
+    hi: usize,
+    menu: bool,
+) !void {
+    const drawn = try f.frame();
+    const box = try label_box(&drawn, label);
+    const cell = box.width / @as(f32, @floatFromInt(label.len));
+    const start: ymui.event.Point = .{
+        .x = box.x + cell * @as(f32, @floatFromInt(lo)),
+        .y = box.center().y,
+    };
+    const end: ymui.event.Point = .{
+        .x = box.x + cell * @as(f32, @floatFromInt(hi)),
+        .y = start.y,
+    };
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try f.renderer.push(.{ .motion = .{ .position = end, .button = .left } });
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+    if (menu) {
+        try f.renderer.push(.{ .mouse = .{ .button = .right, .action = .press, .position = end } });
+        _ = try f.frame();
+        try testing.expect(f.view.ctx_menu.open);
+        try f.renderer.push(.{ .key = .{ .code = .enter } });
+    } else {
+        try f.renderer.push(.{ .key = .{
+            .code = .codepoint,
+            .codepoint = 'c',
+            .mods = .{ .super = true },
+        } });
+    }
+    const painted = try f.frame();
+    try testing.expectEqualStrings(label[lo..hi], f.renderer.clipboard_text());
+    var selected = false;
+    for (painted.commands) |cmd| {
+        if (cmd.kind != .rectangle) continue;
+        if (!std.meta.eql(cmd.kind.rectangle.color, f.ctx.options.theme.rgba(.text_selection))) {
+            continue;
+        }
+        try testing.expect(cmd.box.contains(box.center()));
+        selected = true;
+    }
+    try testing.expect(selected);
 }
 
 test "lua display: an open script shows and copies the server's display" {
