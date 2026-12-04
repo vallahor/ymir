@@ -5,6 +5,8 @@ const ymui = @import("ymui");
 const markdown = @import("markdown.zig");
 const mermaid = @import("mermaid.zig");
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const Error = ymui.context.Error;
 const Size = ymui.metrics.Size;
 
@@ -189,19 +191,11 @@ fn measure_line(ctx: *const Context, line: Content) Size {
 
 fn draw_line(ctx: *Context, line: Content, index: u16, height: f32) Error!void {
     const part = display_line(line);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .width = .grow,
-        .height = .{ .fixed = height },
-        .align_y = .center,
-        .padding_x = .xs,
-    });
-    defer ymui.row_end(ctx);
-    _ = try ymui.label(ctx, @src(), part.text, .{
-        .role = part.role,
-        .wrap = .none,
-        .color = if (line.kind == .quote) .muted else .text,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().key(index).w(.grow).h(.{ .fixed = height }).items_center().px(.xs)
+        .child(elements.text(part.text).text_role(part.role).whitespace_nowrap()
+        .text_color(if (line.kind == .quote) .muted else .text)));
 }
 
 fn measure_source(ctx: *const Context, text: []const u8) Size {
@@ -222,26 +216,16 @@ fn draw_fence(preview: *MarkdownPreview, ctx: *Context, fence: Fence, fit: Fence
     const index = fit.index;
     const source = preview.source_blocks.isSet(index);
     const scale = ctx.metrics.line / 20;
-    _ = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = index },
-        .width = .grow,
-        .height = .{ .fixed = fit.height },
-        .fill = .code,
-        .radius = .card,
-        .clip_x = true,
-        .clip_y = true,
-    });
-    defer ymui.column_end(ctx);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .{ .fixed = 34 * scale },
-        .padding_x = .sm,
-        .align_y = .center,
-    });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var column = try tree.begin(ctx, div().key(index).flex_col().w(.grow)
+        .h(.{ .fixed = fit.height }).bg(.code).rounded(.card).overflow_hidden());
+    defer column.end(ctx);
+    var header = div().at(@src()).w(.grow).h(.{ .fixed = 34 * scale }).px(.sm).items_center();
     if (fence.language == .mermaid) {
-        _ = try ymui.label(ctx, @src(), "mermaid", .{ .role = .small, .color = .muted });
+        header = header.child(elements.text("mermaid").text_role(.small).text_color(.muted));
     }
-    try ymui.spacer(ctx, @src(), .none);
+    const row = try column.begin(ctx, header.child(div().w(.grow).h(.grow)));
     if (fit.diagram) {
         const action = if (source) "Show diagram" else "Show diagram source";
         if (try ymui.IconButton.button(ctx, @src(), .eye, .{
@@ -254,7 +238,7 @@ fn draw_fence(preview: *MarkdownPreview, ctx: *Context, fence: Fence, fit: Fence
             ctx.refresh(@src());
         }
     }
-    ymui.row_end(ctx);
+    row.end(ctx);
     if (fit.diagram and !source) {
         const canvas = ymui.canvas_begin(ctx, @src(), .{
             .tag = "markdown_diagram",
@@ -289,6 +273,7 @@ fn draw_fence(preview: *MarkdownPreview, ctx: *Context, fence: Fence, fit: Fence
 }
 
 fn space(ctx: *Context, height: f32) Error!void {
-    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = height } });
-    ymui.box_end(ctx);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, div().at(@src()).h(.{ .fixed = height }));
 }
