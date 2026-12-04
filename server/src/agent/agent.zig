@@ -340,11 +340,12 @@ pub const ModelControl = struct {
     read: *const fn (*anyopaque, *Native) error{OutOfMemory}!void,
 };
 
-/// A worker's wait tool: its turn ends after the batch, and the run sleeps without a process.
+/// A worker can sleep or return its filed report at a settled tool boundary.
 pub const TurnWait = struct {
+    pub const End = enum { none, wait, report };
+
     context: *anyopaque,
-    /// Whether a wait call of the batch ends the turn.
-    ending_fn: *const fn (*anyopaque) bool,
+    ending_fn: *const fn (*anyopaque, report_candidate: bool) End,
     /// sleeps false: a user message came meanwhile, so the wait is taken back and the turn
     /// goes on.
     settle_fn: *const fn (*anyopaque, sleeps: bool) void,
@@ -1568,7 +1569,7 @@ fn turn(native: *Native) TurnError!TurnResult {
         if (native.stopped()) return .ended;
         try native.take_steers();
         _ = try native.take_supervisor_steers();
-        try native.take_mail();
+        _ = try native.take_mail();
         if (native.config.model_control) |control| try control.read(control.context, native);
         try native.fold_if_due();
         // Steers admitted during the fold stay queued for the following step.
@@ -1620,9 +1621,9 @@ fn turn(native: *Native) TurnError!TurnResult {
                     if (more) continue;
                     return .completed;
                 }
-                const edited = try native.run_batch();
-                try native.prewalk_after(edited);
-                if (native.wait_ends()) return .completed;
+                const batch = try native.run_batch();
+                try native.prewalk_after(batch.edited);
+                if (try native.wait_ends(batch.report_candidate)) return .completed;
             },
         }
     }
@@ -1632,11 +1633,17 @@ fn turn(native: *Native) TurnError!TurnResult {
 
 /// A wait call of the batch ends the turn unless a user message came meanwhile; then the
 /// wait is taken back and the turn goes on (the reference's wait_end).
-fn wait_ends(native: *Native) bool {
+fn wait_ends(native: *Native, report_candidate: bool) TurnError!bool {
     const hook = native.config.turn_wait orelse return false;
-    if (!hook.ending_fn(hook.context)) return false;
+    const end = hook.ending_fn(hook.context, report_candidate);
+    const more = switch (end) {
+        .none => return false,
+        .wait => false,
+        .report => try native.take_supervisor_steers() or try native.take_mail(),
+    };
     native.lock();
-    const sleeps = native.steers.items.len == 0;
+    const skills_pending = if (native.config.skills) |skills| skills.pending() else false;
+    const sleeps = !more and native.steers.items.len == 0 and !(end == .report and skills_pending);
     if (sleeps) native.accepting_steers = false;
     native.unlock();
     hook.settle_fn(hook.context, sleeps);
@@ -1654,12 +1661,13 @@ fn take_supervisor_steers(native: *Native) TurnError!bool {
 
 /// The agent's mail joins the next request: a notice that came while the turn was busy
 /// costs no request of its own. At the turn's end it waits for the idle mail watch.
-fn take_mail(native: *Native) TurnError!void {
+fn take_mail(native: *Native) TurnError!bool {
     var scratch: std.heap.ArenaAllocator = .init(native.gpa);
     defer scratch.deinit();
     const sources = native.notes;
     const texts = try sources.vtable.take_mail(sources.context, scratch.allocator());
     for (texts) |text| try native.append_user_text(text);
+    return texts.len > 0;
 }
 
 /// Put each queued user steer in its own step before selecting a fold boundary.
@@ -3276,8 +3284,10 @@ fn settle_batch_stream(native: *Native, slot: *Slot) void {
     native.stream_ready = false;
 }
 
+const BatchEnd = struct { edited: bool, report_candidate: bool };
+
 /// Admit the calls, run their dependency lanes, then keep their results in answer order.
-fn run_batch(native: *Native) TurnError!bool {
+fn run_batch(native: *Native) TurnError!BatchEnd {
     const batch_ns = native.clock.monotonic_ns();
     const messages = native.history.items();
     const last = messages[messages.len - 1];
@@ -3414,8 +3424,20 @@ fn run_batch(native: *Native) TurnError!bool {
     };
     native.history.messages.appendAssumeCapacity(message);
     saved_results = true;
+    // Do not replace a mixed answer, or hide work the model still needs to interpret.
+    const only_report = candidate: {
+        if (native.config.turn_wait == null or count_calls != 1) break :candidate false;
+        const result = slots[0].result;
+        if (result.is_error or result.ops.len != 0 or result.ops_dropped != 0)
+            break :candidate false;
+        for (last.blocks) |block| {
+            if (block == .text and std.mem.trim(u8, block.text, " \t\r\n").len > 0)
+                break :candidate false;
+        }
+        break :candidate true;
+    };
     try native.rewind_after();
-    return prepared.changed;
+    return .{ .edited = prepared.changed, .report_candidate = only_report };
 }
 
 const PreparedBatch = struct { message: types.Message, changed: bool };

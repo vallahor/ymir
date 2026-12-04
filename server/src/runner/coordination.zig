@@ -84,6 +84,8 @@ shells: ?*Procs = null,
 /// The wait of the worker's wait tool: the turn ends after its batch and the run sleeps.
 /// `arg` is owned (gpa). Null: none. Tool calls of a batch may run at once: `wait_mutex`.
 pending_wait: ?worker_wire.Wait = null,
+/// Only the batch that filed the durable result can use it to end this attempt.
+report_end: std.atomic.Value(enum(u8) { none, filed, ending }) = .init(.none),
 wait_mutex: std.Io.Mutex = .init,
 /// The runner services these requests while the script awaits its catalog result.
 script_wait_mutex: std.Io.Mutex = .init,
@@ -253,17 +255,24 @@ pub fn turn_wait_hook(coordination: *Coordination) native_module.TurnWait {
     return .{ .context = coordination, .ending_fn = wait_ending, .settle_fn = wait_settle };
 }
 
-fn wait_ending(context: *anyopaque) bool {
+fn wait_ending(context: *anyopaque, report_candidate: bool) native_module.TurnWait.End {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
     coordination.wait_mutex.lockUncancelable(coordination.io);
     defer coordination.wait_mutex.unlock(coordination.io);
-    return coordination.pending_wait != null;
+    const report = coordination.report_end.swap(.none, .acq_rel);
+    if (coordination.pending_wait != null) return .wait;
+    if (report == .filed and report_candidate) {
+        coordination.report_end.store(.ending, .release);
+        return .report;
+    }
+    return .none;
 }
 
 /// sleeps false: a message came meanwhile, so the run goes on and the wait is taken back.
 fn wait_settle(context: *anyopaque, sleeps: bool) void {
     if (sleeps) return;
     const coordination: *Coordination = @ptrCast(@alignCast(context));
+    coordination.report_end.store(.none, .release);
     coordination.wait_mutex.lockUncancelable(coordination.io);
     defer coordination.wait_mutex.unlock(coordination.io);
     const pending = coordination.pending_wait orelse return;
@@ -335,6 +344,7 @@ fn owner_helper_call(
     deadline_ms: ?i64,
 ) Allocator.Error!catalog_module.Result {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
+    coordination.report_end.store(.none, .release);
     coordination.coordinator.in_script = true;
     return switch (helper) {
         .claim => coordination.claim(arena, args_json),
@@ -3738,10 +3748,47 @@ fn done(
         .red_green = evidence,
     }, .{});
     const me = coordination.coordinator.caller.id;
-    db_module.result_put(coordination.db, me, at_ms, data) catch |err|
-        std.log.warn("workers: the result of {s} was not saved: {t}", .{ me, err });
+    if (db_module.result_put(coordination.db, me, at_ms, data)) |_| {
+        coordination.report_end.store(.filed, .release);
+    } else |err| std.log.warn("workers: the result of {s} was not saved: {t}", .{ me, err });
     // The model gets the saved result table, as the reference returns it.
     return .{ .text = line, .details_json = data };
+}
+
+/// Read the same attempt-scoped row that wait{} uses. These are the worker's claims,
+/// not a verification of the current checkout. Evidence describes its recorded run.
+pub fn handoff(coordination: *Coordination, arena: Allocator) (db_module.Error ||
+    store.OpenError || std.json.ParseError(std.json.Scanner) ||
+    std.Io.Writer.Error || error{MissingReport})!?[]const u8 {
+    if (coordination.report_end.load(.acquire) != .ending) return null;
+    const id = coordination.coordinator.caller.id;
+    const run = (try db_module.run_get(coordination.db, arena, id)) orelse
+        return error.MissingReport;
+    const data = (try db_module.result_get(coordination.db, arena, &run)) orelse
+        return error.MissingReport;
+    const Fields = struct {
+        status: run_module.Report,
+        summary: []const u8,
+        checks: []const ResultCheck,
+        issues: []const []const u8,
+        not_checked: []const []const u8,
+        sha: []const u8,
+        red_green: []const red_green.Evidence,
+    };
+    const record = try std.json.parseFromSliceLeaky(Fields, arena, data, .{
+        .ignore_unknown_fields = true,
+    });
+    var out: Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.print("Worker report: {t}\n{s}", .{ record.status, record.summary });
+    for (record.checks) |c| try w.print("\nReported check: {s} (exit {d})", .{ c.cmd, c.exit });
+    for (record.issues) |issue| try w.print("\nIssue: {s}", .{issue});
+    for (record.not_checked) |gap| try w.print("\nNot checked: {s}", .{gap});
+    if (record.sha.len > 0) try w.print("\nReported head: {s}", .{record.sha});
+    for (record.red_green) |e| try w.print("\nRecorded evidence: {s}: {t} ({t}: {s})", .{
+        e.@"test", e.verdict, e.how, e.detail,
+    });
+    return out.written();
 }
 
 fn record_test(
@@ -3804,11 +3851,11 @@ fn report_evidence(
     var runs: u32 = 0;
     for (named, evidence) |test_name, *item| {
         const history = switch (try red_green.history(arena, records, test_name, now)) {
-            .verified => |detail| verified: {
-                if (verify) break :verified detail;
+            inline .verified, .stale => |detail, tag| recorded: {
+                if (verify) break :recorded detail;
                 item.* = .{
                     .@"test" = test_name.@"test",
-                    .verdict = .verified,
+                    .verdict = if (tag == .verified) .verified else .not_green_at_head,
                     .how = .history,
                     .detail = detail,
                 };
@@ -5030,7 +5077,7 @@ test "runner coordination: wait{} keeps the wait for the turn's end; a running j
         "tools.bash{{job=\"b{d}\", wait=120}} or wait_for{{path=..., match=..., seconds=...}} " ++
         "in a script, again until it ends; or kill it (tools.bash{{job=\"b{d}\", kill=true}}) " ++
         "first.", .{ job, job, job }), busy.text);
-    try testing.expect(!hook.ending_fn(hook.context));
+    try testing.expectEqual(.none, hook.ending_fn(hook.context, false));
     try testing.expect(coordination.turn_wait() == null);
 
     // After the job's end the wait is kept, with its time limit as wall time.
@@ -5044,7 +5091,7 @@ test "runner coordination: wait{} keeps the wait for the turn's end; a running j
         "Waiting: your turn ends here; you go on when it comes.",
         waited.text,
     );
-    try testing.expect(hook.ending_fn(hook.context));
+    try testing.expectEqual(.wait, hook.ending_fn(hook.context, false));
     const kept = coordination.turn_wait() orelse return error.TestNoWait;
     try testing.expectEqual(run_module.WaitKind.timer, kept.kind);
     try testing.expectEqualStrings("", kept.arg);
@@ -5052,7 +5099,7 @@ test "runner coordination: wait{} keeps the wait for the turn's end; a running j
 
     // A user message came meanwhile: the wait is taken back and the turn goes on.
     hook.settle_fn(hook.context, false);
-    try testing.expect(!hook.ending_fn(hook.context));
+    try testing.expectEqual(.none, hook.ending_fn(hook.context, false));
     try testing.expect(coordination.turn_wait() == null);
 
     // A later wait replaces an earlier one of the same batch; the sleep keeps it.
@@ -8501,6 +8548,171 @@ test "runner coordination: decisions reads a field of another JSON type as the r
     try testing.expect(bad.failed);
 }
 
+test "accepted handoff: pass" {
+    try expect_handoff(.pass, .clean);
+}
+
+test "accepted handoff: issues" {
+    try expect_handoff(.issues, .clean);
+}
+
+test "accepted handoff: blocked" {
+    try expect_handoff(.blocked, .clean);
+}
+
+test "accepted handoff: a mixed response keeps the question and the next finding" {
+    try expect_handoff(.issues, .question);
+}
+
+test "accepted handoff: a later tool result still goes to the model" {
+    try expect_handoff(.pass, .later_call);
+}
+
+fn expect_handoff(status: run_module.Report, case: enum { clean, question, later_call }) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const fake = @import("../providers/fake.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    for ([_][]const u8{ ".ymir/local", "home", "state" }) |path|
+        try tmp.dir.createDirPath(io, path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "state/settings.json",
+        .data = "{\"sandbox\":\"off\"}",
+    });
+    const path = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, path, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    var clock: clock_module.SystemClock = .init(io);
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+    const id = "yw_handoff";
+    const row: run_module.Run = .{
+        .id = id,
+        .task = "Report.",
+        .parent = "sup:s1",
+        .worktree = false,
+        .model = "fake/m",
+    };
+    const index = try host.scheduler.start(try row.clone(gpa));
+    const script = try arena.print("done{{status='{t}',summary='Verdict: hold'," ++
+        "checks={{{{cmd='inspect',exit=0}}}},issues={{'gap'}},not_checked={{'remote'}}}}{s}", .{
+        status, if (case == .later_call) "; text(tools.ls{path='.'})" else "",
+    });
+    const finding = "New finding: the other branch differs. Which revision should I use?";
+    const call: fake.Script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" };
+    const first: fake.Reply = if (case == .question) mixed: {
+        var stream: Io.Writer.Allocating = .init(arena);
+        try fake.write_script(&stream.writer, call, false);
+        const bytes = try std.mem.replaceOwned(
+            u8,
+            arena,
+            stream.written(),
+            "\"content\":\"\"",
+            "\"content\":\"Check the other branch?\"",
+        );
+        break :mixed .{ .recorded = bytes };
+    } else .{ .script = call };
+    const replies = [_]fake.Reply{ first, .{ .script = .{
+        .text = if (case == .clean) "Repeated verdict" else finding,
+    } } };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", try arena.print("{s}/home", .{root}));
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("YMIR_STATE_DIR", try arena.print("{s}/state", .{root}));
+    try env.put("YMIR_WORKERS_DIR", try arena.print("{s}/.ymir/local", .{root}));
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
+    try env.put("YMIR_TRUST_ROOTS", root);
+    const init = try std.process.run(arena, io, .{
+        .argv = &.{ "git", "init", "-q", "--template=" },
+        .cwd = .{ .path = root },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
+    });
+    try testing.expect(init.term.success());
+    const child = child: {
+        const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+        defer {
+            host.stop.store(true, .release);
+            thread.join();
+        }
+        break :child try std.process.run(arena, io, .{
+            .argv = &.{
+                try Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+                "--run",
+                "--worker",
+                "--cwd",
+                root,
+                "--session",
+                id,
+                "--model",
+                "fake/m",
+                "--session-db",
+                try arena.print("{s}/session.db", .{root}),
+            },
+            .cwd = .{ .path = root },
+            .environ_map = &env,
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+        });
+    };
+    errdefer std.debug.print("worker: {s}\n{s}\n", .{ child.stderr, child.stdout });
+    try testing.expect(child.term.success());
+    const end = worker_wire.find_end(arena, child.stdout) orelse return error.MissingWorkerEnd;
+    try testing.expectEqual(.completed, end.status);
+    host.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .done = end.text } } });
+    var reader = try store.open(.project, path, .read_only, &refusal);
+    defer reader.close();
+    const saved = (try db_module.run_get(reader, arena, id)) orelse return error.MissingRun;
+    try testing.expectEqual(status, saved.report);
+    try testing.expectEqual(.done, saved.state);
+    const record = (try db_module.result_get(reader, arena, &saved)) orelse return error.NoReport;
+    const fields = try std.json.parseFromSliceLeaky(std.json.Value, arena, record, .{});
+    const expected = if (case != .clean) finding else try arena.print("Worker report: {s}\n{s}" ++
+        "\nReported check: inspect (exit 0)\nIssue: gap\nNot checked: remote", .{
+        json_string(fields.object.get("status")), json_string(fields.object.get("summary")),
+    });
+    provider.mutex.lockUncancelable(io);
+    defer provider.mutex.unlock(io);
+    if (case == .clean) {
+        try testing.expectEqual(1, provider.bodies.items.len);
+    } else {
+        try testing.expectEqual(2, provider.bodies.items.len);
+        if (case == .question) {
+            const second = provider.bodies.items[1];
+            try testing.expect(std.mem.find(u8, second, "Check the other branch?") != null);
+        }
+    }
+    try testing.expectEqualStrings(expected, end.text);
+    const answer = (try db_module.run_answer(reader, arena, id)) orelse return error.NoAnswer;
+    try testing.expectEqualStrings(expected, answer);
+}
+
 test "runner coordination: done{} gives git facts and red-green evidence to the model" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -8668,7 +8880,8 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     };
     errdefer std.debug.print("report receiver: {s}\n", .{report.text});
     try testing.expect(!report.is_error);
-    const want = try arena.print("issues · {s} · no checks · uncommitted · red_green: 2 verified, 2 not_red_at_base, 1 could_not_run", .{history.head});
+    const want = try arena.print("issues · {s} · no checks · uncommitted · red_green: " ++
+        "1 verified, 2 not_red_at_base, 1 not_green_at_head, 1 could_not_run", .{history.head});
     try expect_result_line(report.text, try arena.print("{s}|nil|true", .{want}));
 
     const after_trees = (try risk_review.git(arena, io, tree, &.{ "worktree", "list", "--porcelain" })) orelse
@@ -8692,7 +8905,8 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
         \\(excludes summaries and keepwarm)
         \\
         \\Result: {s}
-        \\Red-green: pkg.regression: verified (history: red at {s} (uncommitted edits), green at {s} (uncommitted edits); the code changed since)
+    ++ "\nRed-green: pkg.regression: not_green_at_head (history: red at {s} " ++
+        "(uncommitted edits), green at {s} (uncommitted edits); the code changed since)\n" ++
         \\Red-green: pkg.recorded: not_red_at_base (base_run: a red run recorded, no green run after an edit; passes at base {s} with the head's 1 test file(s): it proves nothing)
         \\Red-green: pkg.new: verified (base_run: no red run recorded; fails at base {s} (pkg.new); passes at head {s})
         \\Red-green: pkg.other: not_red_at_base (base_run: no red run recorded; passes at base {s} with the head's 1 test file(s): it proves nothing)
