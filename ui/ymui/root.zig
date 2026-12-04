@@ -286,5 +286,6 @@ test {
     _ = @import("elements_test.zig");
     _ = @import("components_test.zig");
     _ = @import("kit/toast_card.zig");
+    _ = @import("kit/overlay_bar.zig");
     _ = @import("kit_test.zig");
 }

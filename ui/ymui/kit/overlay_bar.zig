@@ -8,6 +8,9 @@ const Id = @import("../id.zig").Id;
 const Rect = @import("../metrics.zig").Rect;
 const ColorToken = @import("../command.zig").ColorToken;
 const element = @import("../element.zig");
+const elements = @import("../elements.zig");
+const Target = @import("../context.zig").Target;
+const scroll_mod = @import("../scroll.zig");
 const Fade = struct { until: u64 = 0, offset: f32 = 0, active: bool = false };
 const FADE_MS = 200;
 const HBAR_H: f32 = 12;
@@ -26,10 +29,10 @@ fn needs_scrollbar(bar: OverlayBar) bool {
 }
 
 /// Read sideways wheel events before the containing vertical list reads them.
- pub fn wheel(bar: *OverlayBar, ctx: *Context, target: @import("../context.zig").Target) void {
+pub fn wheel(bar: *OverlayBar, ctx: *Context, target: Target) void {
     for (ctx.frame_events()) |*event| {
         if (event.data != .wheel or ctx.match(event, target, @src()) != .yes) continue;
-        const _, const right = @import("../scroll.zig").wheel_axes(event.data.wheel);
+        const right = scroll_mod.wheel_axes(event.data.wheel)[1];
         if (right == 0 or !bar.needs_scrollbar()) continue;
         bar.clamp_offset(bar.offset + right * 2 * ctx.metrics.line);
         ctx.handle(event, @src());
@@ -63,7 +66,8 @@ const SidewaysTrack = struct {
     }
 };
 
-pub fn drag( grab: *f32,
+pub fn drag(
+    grab: *f32,
     ctx: *Context,
     id: Id,
     box: Rect,
@@ -119,6 +123,7 @@ pub fn draw(
     fade.offset = scroll.offset;
     const left = fade.until -| ctx.now_ms;
     if (left == 0) return;
+    const left_ms: u32 = @intCast(@min(left, FADE_MS));
     if (!active) ctx.refresh(@src());
     const scale = ctx.metrics.line / 20;
     const track = SidewaysTrack.of(ctx, box, scroll);
@@ -141,7 +146,7 @@ pub fn draw(
         .y = box.height - HBAR_H * scale + (HBAR_H - HBAR_THUMB) / 2 * scale,
         .width = track.thumb,
         .height = HBAR_THUMB * scale,
-    }, if (lit) .text else .focus, @intCast(@min(left, FADE_MS) * 255 / FADE_MS));
+    }, if (lit) .text else .focus, @intCast(left_ms * 255 / FADE_MS));
 }
 
 /// A thumb in `color` at `place` inside the output box, over its lines.
@@ -175,3 +180,59 @@ fn thumb(
     ctx.close();
 }
 
+const TestHost = struct {
+    bar: OverlayBar = .{ .view_width = 200, .content_width = 600 },
+    with_bar: bool = true,
+
+    pub fn run(host: *TestHost, ctx: *Context) Error!void {
+        const id = try ctx.make_id(@src(), .none);
+        const bar_id = try ctx.make_id(@src(), .none);
+        const tree = try elements.open(ctx).begin_and_close(ctx, elements.div().with_id(id)
+            .tag("host").flex_col().w(.{ .fixed = 200 })
+            .child(elements.div().w(.{ .fixed = 200 }).h(.{ .fixed = 40 })));
+        defer tree.end(ctx);
+        const target = ctx.target_of(id) orelse return;
+        host.bar.wheel(ctx, target);
+        if (host.with_bar) try draw(ctx, bar_id, "bar", target.box, true, host.bar);
+    }
+};
+
+// no reference test: the bar is a kit part of this project (user request 2026-12-04)
+test "kit overlay_bar: the bar takes no layout space and a sideways wheel moves it" {
+    const gpa = std.testing.allocator;
+    const Testing = @import("../testing.zig").Testing;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 400, .height = 200 }, 1));
+    defer t.deinit();
+    var host: TestHost = .{ .with_bar = false };
+    _ = try t.settle(ctx, &host);
+    const bare = ctx.box_of(ctx.find_tag("host").?).?;
+    try std.testing.expect(ctx.find_tag("bar") == null);
+    host.with_bar = true;
+    _ = try t.settle(ctx, &host);
+    const host_box = ctx.box_of(ctx.find_tag("host").?).?;
+    try std.testing.expectEqual(bare, host_box);
+    const bar = ctx.box_of(ctx.find_tag("bar") orelse return error.TagNotFound).?;
+    try std.testing.expectEqual(host_box.y + host_box.height - HBAR_H, bar.y);
+    try std.testing.expectEqual(host_box.y + host_box.height, bar.y + bar.height);
+
+    const center = host_box.center();
+    try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 1, .y = 0 } } });
+    _ = try t.settle(ctx, &host);
+    try std.testing.expectEqual(2 * ctx.metrics.line, host.bar.offset);
+    try t.push(.{ .wheel = .{
+        .position = center,
+        .mods = .{ .shift = true },
+        .delta = .{ .x = 0, .y = 1 },
+    } });
+    _ = try t.settle(ctx, &host);
+    try std.testing.expectEqual(4 * ctx.metrics.line, host.bar.offset);
+    try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 100, .y = 0 } } });
+    _ = try t.settle(ctx, &host);
+    try std.testing.expectEqual(400, host.bar.offset);
+
+    host.bar = .{ .view_width = 200, .content_width = 150 };
+    _ = try t.settle(ctx, &host);
+    try std.testing.expect(ctx.find_tag("bar") == null);
+}
