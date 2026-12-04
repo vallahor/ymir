@@ -57,9 +57,10 @@ pub fn new(name: []const u8) Element {
         .semantic(.progress);
 }
 
-fn lower(ctx: *Context, window: *Window, _: Id, node: Element) Error!void {
+fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
     try draw(ctx, @src(), .{
+        .key = .{ .number = @backingInt(id) },
         .tag = meta.tag,
         .size = meta.control_size,
         .accessible_label = if (meta.label.len > 0) meta.label else "Loading",

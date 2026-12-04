@@ -41,6 +41,8 @@ const Frame = command.Frame;
 const Id = id_file.Id;
 const Key = id_file.Key;
 const SourceLocation = std.lang.SourceLocation;
+/// The functions with duplicate ids that one frame keeps.
+const DUPLICATE_SOURCES_MAX = 32;
 
 pub const Options = struct {
     /// Elements and texts of one frame (Clay's own limit is 8192).
@@ -297,6 +299,11 @@ pub const Context = struct {
     previous_ids: std.AutoHashMapUnmanaged(Id, Declaration),
     /// Ids that came twice in the frame: a call in a loop without a key (G1).
     duplicate_ids: u32 = 0,
+    /// The functions that made the duplicate ids of the frame, one entry per function.
+    duplicate_sources: [DUPLICATE_SOURCES_MAX]SourceLocation = undefined,
+    duplicate_sources_len: u32 = 0,
+    /// More functions made duplicate ids than `duplicate_sources` holds.
+    duplicate_sources_dropped: bool = false,
     build_zones: zones_file.Table = .{},
     scope: std.ArrayList(Id),
 
@@ -480,12 +487,28 @@ pub const Context = struct {
         return ctx.add_id(parent, src, @fromBackingInt(if (value == 0) 1 else value));
     }
 
+    /// Keeps the function of a duplicate id once, for the testing renderer.
+    fn note_duplicate(ctx: *Context, src: SourceLocation) void {
+        assert(ctx.duplicate_sources_len <= DUPLICATE_SOURCES_MAX);
+        for (ctx.duplicate_sources[0..ctx.duplicate_sources_len]) |known| {
+            if (std.mem.eql(u8, known.file, src.file) and
+                std.mem.eql(u8, known.fn_name, src.fn_name)) return;
+        }
+        if (ctx.duplicate_sources_len == DUPLICATE_SOURCES_MAX) {
+            ctx.duplicate_sources_dropped = true;
+            return;
+        }
+        ctx.duplicate_sources[ctx.duplicate_sources_len] = src;
+        ctx.duplicate_sources_len += 1;
+    }
+
     /// Records `made` as an id of this frame; a second equal id gets a new one.
     fn add_id(ctx: *Context, parent: Id, src: SourceLocation, made: Id) Error!Id {
         var id = made;
         if (ctx.ids.count() >= ctx.options.elements_max) return error.ElementsFull;
         if (ctx.ids.contains(id)) {
             ctx.duplicate_ids += 1;
+            ctx.note_duplicate(src);
             log.debug("{s}:{d}:{d}: the same id twice in one frame; pass a key", .{ src.file, src.line, src.column });
             var attempt: u64 = 0;
             while (ctx.ids.contains(id)) : (attempt += 1) {
@@ -1123,6 +1146,8 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.canvas.reset();
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
+    ctx.duplicate_sources_len = 0;
+    ctx.duplicate_sources_dropped = false;
     ctx.build_zones.len = 0;
     ctx.build_zones.dropped = 0;
     ctx.extras = .{};
@@ -1314,6 +1339,11 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         .caret_color = ctx.options.theme.rgba(.text),
         .refresh = ctx.refresh_source,
         .wake_at_ms = ctx.wake_at_ms,
+        .duplicates = .{
+            .count = ctx.duplicate_ids,
+            .sources = ctx.duplicate_sources[0..ctx.duplicate_sources_len],
+            .dropped = ctx.duplicate_sources_dropped,
+        },
     };
 }
 
