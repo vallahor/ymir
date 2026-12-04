@@ -332,6 +332,7 @@ fn parse_cleanup_phase(phase: []const u8) worker_activity.CleanupPhase {
 /// Compact sidebar metadata for background sessions' workers.
 pub const BackgroundMeta = struct {
     role: worker_activity.WorkerRole = .unknown,
+    specialty: worker_activity.WorkerSpecialty = .unknown,
     needs_you: bool = false,
     paused: bool = false,
     diff_add: i32 = 0,
@@ -658,6 +659,11 @@ pub const Background = struct {
                 .ended_ms = entry.ended_ms,
                 .depth = @intCast(@min(@max(entry.depth, 0), 255)),
             };
+            // A host that names the role "reviewer" sends a worker with the review specialty.
+            if (worker_activity.WorkerSpecialty.parse(entry.role) == .review) {
+                bg_meta.role = .worker;
+                bg_meta.specialty = .review;
+            }
             if (entry.name.len > 0) bg_meta.name.set(entry.name);
             if (entry.of.len > 0) bg_meta.of.set(entry.of);
             if (entry.parent_id.len > 0) bg_meta.parent_id.set(entry.parent_id);
@@ -750,8 +756,9 @@ pub const Tabs = struct {
         return self.states[self.index_at(tab)] == .running;
     }
 
-    pub fn role_icon(self: *const Tabs, tab: u32) ?@import("ymui").command.Icon {
-        return worker_activity.worker_role_icon(self.meta[self.index_at(tab)].role);
+    pub fn role_icon(self: *const Tabs, tab: u32) @import("ymui").command.Icon {
+        const meta = &self.meta[self.index_at(tab)];
+        return worker_activity.worker_role_icon(meta.role, meta.specialty);
     }
 
     pub fn icon_color(self: *const Tabs, tab: u32) @import("ymui").command.ColorToken {

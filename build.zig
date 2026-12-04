@@ -324,6 +324,13 @@ pub fn build(b: *std.Build) void {
     plugin_check.has_side_effects = true;
     b.step("plugin_check", "Check a plugin package (DIR and its options after --)")
         .dependOn(&plugin_check.step);
+    // `zig build lucide_glyphs`: add the glyphs the bundled Lucide subset lacks, in place.
+    const lucide_glyphs = b.addRunArtifact(tool_exe(b, "lucide_glyphs"));
+    lucide_glyphs.setCwd(b.path("."));
+    lucide_glyphs.addArg("ui/gui/icons/lucide.ttf");
+    lucide_glyphs.has_side_effects = true;
+    b.step("lucide_glyphs", "Add the missing glyphs to ui/gui/icons/lucide.ttf")
+        .dependOn(&lucide_glyphs.step);
     // `zig build p0_driver -Doptimize=ReleaseFast`: the P1 process driver on this build's
     // server, which also runs the fake provider (docs/metrics/p0.md).
     const p0_driver = b.addRunArtifact(tool_exe(b, "p0_driver"));
@@ -1757,6 +1764,7 @@ const TOOL_ROOTS = [_][]const u8{
     "hostlink_probe",
     "net_ab_bench",
     "backend_conformance",
+    "lucide_glyphs",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
