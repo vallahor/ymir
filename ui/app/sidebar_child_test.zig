@@ -138,8 +138,8 @@ test "sidebar session row: selection fill follows the open session" {
     try s.frame();
     try T.expect(try s.selected("session_0"));
     try T.expect(!(try s.selected("session_1")));
-    // The current row keeps the supervisor's icon and takes the current tint; the other row
-    // has none (lesson 205).
+    // The current row keeps the pyramid and takes the current tint; the other row has none
+    // (lesson 205).
     const current_ink = s.ctx.options.theme.session_current_ink orelse return error.NoCurrentInk;
     const current_icon = try s.row_icon("session_0");
     try T.expectEqual(.pyramid, current_icon.icon);
@@ -181,7 +181,7 @@ test "sidebar worker tree: a default worker row is arrow, name, then status and 
     var s = try Screen.init();
     defer s.deinit();
     try s.owner();
-    // A default worker's role icon takes the arrow's place, in its state's color (lesson 205).
+    // A default worker's role icon, the square, in its state's color (lesson 205).
     const arrow = try s.row_icon("child_0_0");
     try T.expectEqual(.square, arrow.icon);
     try T.expectEqual(.danger, arrow.color);
@@ -1015,36 +1015,131 @@ test "sidebar session row: a failed row centers its icon and its title over its 
     try T.expectApproxEqAbs(middle, icon.y + icon.height / 2, 1);
 }
 
-// The user layout of issue #8979 wins over the reference, where the arrow sits on the first
-// line: [arrow on the whole row's middle] [name] {fill} [time], the state line under the name.
-// reference: src/gui/app_sidebar.odin:868-878
-test "sidebar worker tree: the worker arrow on the row's middle, the state under the name" {
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: the role
+// icon sits on the name line, aligned with the title, not in the middle of the two lines.
+test "sidebar worker tree: the role icon on the name line, the state under the name" {
     var s = try Screen.init();
     defer s.deinit();
     try s.owner();
     const title = try s.text_box("child_0_0", "Unnamed worker");
     const state = try s.text_box("child_0_0", "Failed");
-    const row_id = s.ctx.find_tag("child_0_0").?;
-    const row = s.ctx.box_of(row_id).?;
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
     var anchor: ?ymui.command.InkAnchor = null;
-    var arrow: ?ymui.metrics.Rect = null;
+    var icon: ?ymui.metrics.Rect = null;
     for (s.ctx.commands.items) |c| {
         if (c.kind != .text or c.data == .none) continue;
         const data = s.ctx.data.items[@backingInt(c.data)];
         if (data.icon != .square or !row.contains(c.box.center())) continue;
         anchor = data.ink_anchor;
-        arrow = c.box;
+        icon = c.box;
     }
+    const tile = icon orelse return error.IconNotFound;
+    const title_middle = title.y + title.height / 2;
+    // The tile shares the title's middle; its ink centers on the title's capitals.
+    try T.expectApproxEqAbs(title_middle, tile.y + tile.height / 2, 0.5);
     const ink = anchor orelse return error.IconNotFound;
-    try T.expect(ink == .box);
-    try T.expectEqual(row_id, ink.box);
-    // The arrow tile takes the row's vertical middle, left of the name and of the state.
-    const tile = arrow.?;
-    try T.expectApproxEqAbs(row.y + row.height / 2, tile.y + tile.height / 2, 0.5);
+    try T.expect(ink == .adjacent_text);
+    try T.expectEqual(.capital, ink.adjacent_text.center);
+    try T.expectEqual(title, s.ctx.box_of(ink.adjacent_text.id).?);
+    // Not the middle of the two-line row.
+    try T.expect(@abs(row.y + row.height / 2 - (tile.y + tile.height / 2)) > 4);
     try T.expect(tile.x + tile.width <= title.x);
     // The state line starts under the name, below it.
     try T.expectEqual(title.x, state.x);
     try T.expect(state.y >= title.y + title.height);
+}
+
+/// The `.faint` line rectangles that cross the box of row `tag`.
+fn tree_lines(s: *const Screen, tag: []const u8, out: []ymui.metrics.Rect) ![]ymui.metrics.Rect {
+    const row = s.ctx.box_of(s.ctx.find_tag(tag) orelse return error.TagNotFound) orelse
+        return error.TagNotFound;
+    var count: usize = 0;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .rectangle or c.data == .none) continue;
+        if (s.ctx.data.items[@backingInt(c.data)].color != .faint) continue;
+        if (c.box.width > 1 and c.box.height > 1) continue;
+        if (!row.contains(c.box.center())) continue;
+        if (count == out.len) return error.TooManyLines;
+        out[count] = c.box;
+        count += 1;
+    }
+    return out[0..count];
+}
+
+/// The box of the one icon `icon` drawn inside row `tag`.
+fn row_icon_box(s: *const Screen, tag: []const u8, icon: ymui.command.Icon) !ymui.metrics.Rect {
+    const row = s.ctx.box_of(s.ctx.find_tag(tag) orelse return error.TagNotFound) orelse
+        return error.TagNotFound;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none) continue;
+        if (s.ctx.data.items[@backingInt(c.data)].icon != icon) continue;
+        if (row.contains(c.box.center())) return c.box;
+    }
+    return error.IconNotFound;
+}
+
+/// The one line in `lines` that holds the point (x, y).
+fn line_at(lines: []const ymui.metrics.Rect, x: f32, y: f32) !ymui.metrics.Rect {
+    for (lines) |line| {
+        if (x >= line.x and x <= line.x + line.width and y >= line.y and y <= line.y + line.height)
+            return line;
+    }
+    return error.LineNotFound;
+}
+
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: icon tree
+// lines; the reference draws an arrow and no lines (src/gui/app_sidebar.odin:599-612).
+test "sidebar worker tree: lines run from each parent's icon into each child's icon" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.wall_ms = NOW_MS;
+    try s.load_workers(&.{ LEAD, SUB, SUB_DONE });
+    var buffer: [16]ymui.metrics.Rect = undefined;
+    const pyramid = try row_icon_box(&s, "session_0", .pyramid);
+    const session = s.ctx.box_of(s.ctx.find_tag("session_0").?).?;
+    const trunk = pyramid.x + pyramid.width / 2;
+    // The session row: one line from the pyramid's bottom half to the row's bottom.
+    const session_lines = try tree_lines(&s, "session_0", &buffer);
+    try T.expectEqual(1, session_lines.len);
+    const leave = session_lines[0];
+    try T.expectApproxEqAbs(trunk, leave.x + leave.width / 2, 0.01);
+    try T.expect(leave.y > pyramid.y + pyramid.height / 2);
+    try T.expect(leave.y < pyramid.y + pyramid.height);
+    try T.expectApproxEqAbs(session.y + session.height, leave.y + leave.height, 0.01);
+    // The lead: the trunk down to the square's middle and an elbow into its left edge; no
+    // sibling follows, so the trunk stops there; a line leaves the square's bottom.
+    const lead = try row_icon_box(&s, "child_0_0", .square);
+    const lead_row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    const lead_middle = lead.y + lead.height / 2;
+    const lead_x = lead.x + lead.width / 2;
+    const lead_lines = try tree_lines(&s, "child_0_0", &buffer);
+    try T.expectEqual(3, lead_lines.len);
+    const down = try line_at(lead_lines, trunk, lead_row.y + 0.5);
+    try T.expectApproxEqAbs(lead_row.y, down.y, 0.01);
+    try T.expectApproxEqAbs(lead_middle + 0.5, down.y + down.height, 0.01);
+    const elbow = try line_at(lead_lines, (trunk + lead.x) / 2, lead_middle);
+    try T.expectApproxEqAbs(lead_middle, elbow.y + elbow.height / 2, 0.01);
+    try T.expect(elbow.x + elbow.width > lead.x);
+    try T.expect(elbow.x + elbow.width < lead_x - 4);
+    const child = try line_at(lead_lines, lead_x, lead_row.y + lead_row.height - 0.5);
+    try T.expect(child.y > lead_middle + 4);
+    try T.expect(child.y < lead.y + lead.height);
+    try T.expectApproxEqAbs(lead_row.y + lead_row.height, child.y + child.height, 0.01);
+    // The first child: one indent right; its parent's line goes on to the second child.
+    const sub = try row_icon_box(&s, "child_0_1", .square);
+    try T.expectApproxEqAbs(lead_x + 14, sub.x + sub.width / 2, 0.01);
+    const sub_row = s.ctx.box_of(s.ctx.find_tag("child_0_1").?).?;
+    const sub_lines = try tree_lines(&s, "child_0_1", &buffer);
+    try T.expectEqual(3, sub_lines.len);
+    const on = try line_at(sub_lines, lead_x, sub_row.y + sub_row.height - 0.5);
+    try T.expectApproxEqAbs(sub_row.y + sub_row.height, on.y + on.height, 0.01);
+    // The last child: an elbow only, the trunk ends at its middle.
+    const last_lines = try tree_lines(&s, "child_0_2", &buffer);
+    try T.expectEqual(2, last_lines.len);
+    const last_row = s.ctx.box_of(s.ctx.find_tag("child_0_2").?).?;
+    try T.expectError(error.LineNotFound, line_at(last_lines, lead_x, last_row.y +
+        last_row.height - 0.5));
 }
 
 /// The color of the text command `text` inside row `tag`.
