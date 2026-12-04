@@ -981,6 +981,7 @@ const Linked = struct {
             .wrap = .none,
             .text_width = .advance,
             .link = "https://example.com/a",
+            .ink_override = .{ .r = 9, .g = 8, .b = 7, .a = 255 },
         };
         if (linked.new_api) {
             var tree = elements.open(ctx);
@@ -999,7 +1000,13 @@ fn linked_record(new_api: bool) ![]u8 {
     var linked: Linked = .{ .new_api = new_api };
     _ = try t.settle(ctx, &linked);
     _ = try renderer.run_frame(ctx, &t, &linked);
-    return gpa.dupe(u8, t.recorded());
+    // The record has no ink: the text's own data gives it.
+    var ink: ?@import("command.zig").Rgba = null;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        ink = ctx.data.items[@backingInt(cmd.data)].ink_override;
+    }
+    return gpa.print("{s}ink={any}", .{ t.recorded(), ink });
 }
 
 // no reference test: the reference app has no element builder;
@@ -1010,6 +1017,7 @@ test "elements: a label with options and a link records as element.label" {
     const new = try linked_record(true);
     defer gpa.free(new);
     try std.testing.expect(std.mem.find(u8, old, " link=") != null);
+    try std.testing.expect(std.mem.find(u8, old, "ink=null") == null);
     try std.testing.expectEqualStrings(old, new);
 }
 

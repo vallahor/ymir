@@ -84,7 +84,8 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
 - Builders: `div()`, `text(bytes)`, `fmt_text(format, args)`, `widget(Widget)`, `view(...)`.
   `label(bytes, LabelOptions)` is a text with the options of `element.label` (role, color,
   wrap, mods, advance width, key, tag, link), for code that builds the options step by step.
-  `link_to(url)` makes a text a link (a terminal gets it as OSC 8).
+  `link_to(url)` makes a text a link (a terminal gets it as OSC 8); `ink(rgba)` draws a text
+  in a theme's own ink in place of its color token's (the token stays for a terminal).
 - Layout: `flex`, `flex_row`, `flex_col`, `flex_1`, `size_full`, `w_full`, `h_full`, `w`/`h`
   (`Sizing`), `min_w`/`max_w`/`min_h`/`max_h`, `gap`, `p`/`px`/`py`/`pt`/`pb`/`pl`/`pr`,
   `m`/`mx`/`my`/`mt`/`mb`/`ml`/`mr` (`Space` tokens), `items_*`, `justify_*`.

@@ -329,6 +329,12 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.flags.popup_shadow = true;
         return e;
     }
+    /// The ink of a text in place of its color token's (a theme's own diff ink); the token
+    /// stays the color of the text for a terminal and for the frame record.
+    pub fn ink(e: Element, rgba: command.Rgba) Element {
+        if (extra_of(e)) |x| x.ink_override = rgba;
+        return e;
+    }
     /// The target of a link text (a terminal gets it as OSC 8); the text reads as a link.
     pub fn link_to(e: Element, url: []const u8) Element {
         assert(url.len > 0);
@@ -870,6 +876,8 @@ const Extra = struct {
     accessible_label: []const u8 = "",
     /// The target of a link text (`link_to`); empty: not a link.
     link: []const u8 = "",
+    /// The ink from `ink`; null: the color token's.
+    ink_override: ?command.Rgba = null,
     hover_listener: ListenerIndex = .none,
     key: ListenerIndex = .none,
     change: ListenerIndex = .none,
@@ -1351,7 +1359,7 @@ pub fn text(bytes: []const u8) Element {
 /// A text with the options of `element.label`, for a caller that builds the options step by step
 /// (the timeline's inline spans). The options with no tree form stay at their defaults.
 pub fn label(bytes: []const u8, options: element.LabelOptions) Element {
-    assert(options.ink_override == null and options.code == .none);
+    assert(options.code == .none);
     assert(options.ink_anchor == .none and options.shine == null and options.file_icon == null);
     assert(options.icon == .none and options.rotation == 0);
     var e = text(bytes).text_role(options.role).text_color(options.color).wrap(options.wrap);
@@ -1361,6 +1369,7 @@ pub fn label(bytes: []const u8, options: element.LabelOptions) Element {
     if (options.accessible_label.len > 0) e = e.accessible_label(options.accessible_label);
     if (options.text_width == .advance) e = e.advance_width();
     if (options.link.len > 0) e = e.link_to(options.link);
+    if (options.ink_override) |ink| e = e.ink(ink);
     if (!std.meta.eql(options.mods, metrics.Modifiers{})) e = e.text_mods(options.mods);
     switch (options.key) {
         .none => {},
@@ -1820,7 +1829,7 @@ fn lower_text(
         .text_width = if (node.wrap == .none and !node.flags.advance_width) .label else .advance,
         .ink_anchor = .none,
         .color = color,
-        .ink_override = null,
+        .ink_override = x.ink_override,
         .code = .none,
         .text_opacity = if (node.flags.opacity_set) x.text_opacity else inherit.opacity,
         .shine = null,
