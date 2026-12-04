@@ -910,3 +910,140 @@ test "elements: a view mounted in a freed tree box gets its click" {
     try expect_equal(1, around.clicks);
     try expect_equal(0, ctx.duplicate_ids);
 }
+
+/// One floating card in both APIs, as the diff ref card of the timeline draws it: window
+/// coordinates, the tooltip layer, a passthrough pointer and insets in layout units.
+const Floating = struct {
+    new_api: bool,
+
+    pub fn run(floating: *Floating, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{
+            .width = .grow,
+            .height = .grow,
+        });
+        defer element.box_end(ctx);
+        if (floating.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, div().anchored().left(3).top(1).layer(.tooltip)
+                .pointer_passthrough().tag("card").flex_col().w(.{ .fixed = 20 })
+                .bg(.surface).border_1().border_color(.border_focus).rounded(.round)
+                .overflow_hidden().inset_y(2)
+                .child(div().w(.grow).inset_x(2).child(text("Row"))));
+        }
+        var declaration = element.box_declaration(ctx, .{
+            .direction = .column,
+            .width = .{ .fixed = 20 },
+            .fill = .surface,
+            .border = .thin,
+            .border_color = .border_focus,
+            .radius = .round,
+            .clip_x = true,
+            .clip_y = true,
+        });
+        declaration.layout.padding.top = 2;
+        declaration.layout.padding.bottom = 2;
+        declaration.floating = .{
+            .attach_to = .root,
+            .offset = .{ .x = 3, .y = 1 },
+            .z_index = elements.Layer.tooltip.z(),
+            .pointer_capture_mode = .passthrough,
+        };
+        const id = try ctx.make_id(@src(), .none);
+        try ctx.open(id, declaration, .{
+            .tag = try ctx.add_tag(id, "card"),
+            .color = .surface,
+            .border = .thin,
+            .border_color = .border_focus,
+            .radius = .round,
+        });
+        var row = element.box_declaration(ctx, .{ .width = .grow });
+        row.layout.padding.left = 2;
+        row.layout.padding.right = 2;
+        try ctx.open(try ctx.make_id(@src(), .none), row, .{});
+        _ = try element.label(ctx, @src(), "Row", .{});
+        ctx.close();
+        ctx.close();
+    }
+};
+
+const Linked = struct {
+    new_api: bool,
+
+    pub fn run(linked: *Linked, ctx: *Context) Error!void {
+        try element.box_open(ctx, try ctx.make_id(@src(), .none), .{ .width = .grow });
+        defer element.box_end(ctx);
+        const options: element.LabelOptions = .{
+            .key = .{ .number = 3 },
+            .role = .mono,
+            .color = .accent,
+            .mods = .{ .underline = true, .italic = true },
+            .wrap = .none,
+            .text_width = .advance,
+            .link = "https://example.com/a",
+            .ink_override = .{ .r = 9, .g = 8, .b = 7, .a = 255 },
+        };
+        if (linked.new_api) {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            return tree.lower(ctx, elements.label("site", options));
+        }
+        _ = try element.label(ctx, @src(), "site", options);
+    }
+};
+
+fn linked_record(new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 240, .height = 60 }, 1));
+    defer t.deinit();
+    var linked: Linked = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &linked);
+    _ = try renderer.run_frame(ctx, &t, &linked);
+    // The record has no ink: the text's own data gives it.
+    var ink: ?@import("command.zig").Rgba = null;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        ink = ctx.data.items[@backingInt(cmd.data)].ink_override;
+    }
+    return gpa.print("{s}ink={any}", .{ t.recorded(), ink });
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n 'LabelOptions' a0301b53d -- src/gui` none.
+test "elements: a label with options and a link records as element.label" {
+    const old = try linked_record(false);
+    defer gpa.free(old);
+    const new = try linked_record(true);
+    defer gpa.free(new);
+    try std.testing.expect(std.mem.find(u8, old, " link=") != null);
+    try std.testing.expect(std.mem.find(u8, old, "ink=null") == null);
+    try std.testing.expectEqualStrings(old, new);
+}
+
+fn floating_record(frame_metrics: @import("metrics.zig").Metrics, new_api: bool) ![]u8 {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var floating: Floating = .{ .new_api = new_api };
+    _ = try t.settle(ctx, &floating);
+    _ = try renderer.run_frame(ctx, &t, &floating);
+    return gpa.dupe(u8, t.recorded());
+}
+
+// no reference test: the reference app has no element builder;
+// `git grep -n -e 'anchored' -e 'inset_x' a0301b53d -- src/gui` none.
+test "elements: an anchored box with a layer and insets records as begin/end" {
+    for ([_]@import("metrics.zig").Metrics{ .pixels(.{
+        .width = 240,
+        .height = 120,
+    }, 1), .cells(30, 8) }) |frame_metrics| {
+        const old = try floating_record(frame_metrics, false);
+        defer gpa.free(old);
+        const new = try floating_record(frame_metrics, true);
+        defer gpa.free(new);
+        try std.testing.expect(std.mem.find(u8, new, " z=30") != null);
+        try std.testing.expectEqualStrings(old, new);
+    }
+}
