@@ -291,12 +291,31 @@ const Checker = struct {
                 ));
             }
         }
+        if (anchor.len > 0 and !std.mem.endsWith(u8, path, ".md")) {
+            // A code file has no headings: `#L<n>` names a line, which must exist.
+            const text = try c.read_or_null(path) orelse "";
+            if (line_anchor_exists(text, anchor)) return;
+            return c.fail(doc, n, try c.arena.print(
+                "the anchor #{s} is not a line of {s}",
+                .{ anchor, path },
+            ));
+        }
         if (anchor.len > 0 and !(try c.anchors(path)).contains(anchor)) {
             try c.fail(doc, n, try c.arena.print(
                 "the anchor #{s} is not a heading of {s}",
                 .{ anchor, path },
             ));
         }
+    }
+
+    fn line_anchor_exists(text: []const u8, anchor: []const u8) bool {
+        if (anchor.len < 2 or anchor[0] != 'L') return false;
+        const line = std.fmt.parseInt(u32, anchor[1..], 10) catch return false;
+        if (line == 0) return false;
+        const newlines = std.mem.countScalar(u8, text, '\n');
+        const last_open = text.len > 0 and text[text.len - 1] != '\n';
+        const lines = newlines + @intFromBool(last_open);
+        return line <= lines;
     }
 
     fn check_pointer(c: *Checker, doc: []const u8, n: u32, token: []const u8) !void {
@@ -799,4 +818,13 @@ pub fn main(init: std.process.Init) !u8 {
         c.warnings,
     });
     return if (c.failures == 0) 0 else 1;
+}
+
+test "doc_check: a #L anchor into a code file names an existing line" {
+    try std.testing.expect(Checker.line_anchor_exists("a\nb\nc\n", "L3"));
+    try std.testing.expect(Checker.line_anchor_exists("a\nb", "L2"));
+    try std.testing.expect(!Checker.line_anchor_exists("a\nb\nc\n", "L4"));
+    try std.testing.expect(!Checker.line_anchor_exists("a\n", "L0"));
+    try std.testing.expect(!Checker.line_anchor_exists("a\n", "Lx"));
+    try std.testing.expect(!Checker.line_anchor_exists("a\n", "intro"));
 }
