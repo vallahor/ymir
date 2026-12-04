@@ -2735,6 +2735,45 @@ test "app Diff pixels: a triple click on code selects the line's text and Cmd+C 
     try testing.expectEqualStrings("\tnew", t.clipboard_text());
 }
 
+// no reference test: user request 2026-12-04 (sideways scroll of the Diff view)
+test "app Diff pixels: a sideways wheel scrolls the code of its file and the gutter stays" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const wide: [300]u8 = @splat('n');
+    const patch = "@@ -1,2 +1,2 @@\n top\n-old\n+START" ++ wide ++ "\n";
+    try app.diff.load_ordered(&.{
+        .{ .path = "src/x.lua", .add = 1, .del = 1, .patch = patch },
+        .{ .path = "notes.txt", .add = 1, .patch = "--- /dev/null\n@@ -0,0 +1 @@\n+Note\n" },
+    }, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const text_x = app.diff.body.hits[2].text_x;
+    const row = try box_of(ctx, "diff_line_2");
+    try t.push(.{ .wheel = .{ .position = row.center(), .delta = .{ .x = 2, .y = 0 } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.files[0].scroll_x > 0);
+    try testing.expectEqual(0, app.diff.files[1].scroll_x);
+    try testing.expect(ctx.find_tag("diff_hbar") != null);
+    // The gutter keeps its width; the code starts at the same x, cut at the left.
+    try testing.expectEqual(text_x, app.diff.body.hits[2].text_x);
+    try testing.expect(app.diff.body.hits[2].skip_x > 0);
+    try testing.expectEqual(row, try box_of(ctx, "diff_line_2"));
+    const record = t.recorded();
+    try testing.expect(std.mem.find(u8, record, "\"START") == null);
+    // A Shift + wheel goes sideways as well.
+    const first = app.diff.files[0].scroll_x;
+    try t.push(.{ .wheel = .{
+        .position = row.center(),
+        .mods = .{ .shift = true },
+        .delta = .{ .x = 0, .y = 1 },
+    } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.files[0].scroll_x > first);
+}
 test "app right pane: wheel over the diff does not move the timeline" {
     var app: App = undefined;
     try frame_app(&app);

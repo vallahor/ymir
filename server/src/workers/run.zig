@@ -993,7 +993,7 @@ pub fn new_id(buffer: *[19]u8, random: u64) []const u8 {
 /// The seed of the run ids that request ids name.
 const REQUEST_RUN_SEED: u64 = 0x6e65_7473_7275_6e31;
 
-/// The run id that request `id` of `owner` starts (docs/nets.md, decision 11): a repeat of the
+/// The run id that request `id` of `owner` starts (docs/workers.md, decision 11): a repeat of the
 /// request names the same run, so a lookup of the run row finds the first start.
 pub fn request_run_id(buffer: *[19]u8, owner: []const u8, id: []const u8) []const u8 {
     var hasher: std.hash.Wyhash = .init(REQUEST_RUN_SEED);

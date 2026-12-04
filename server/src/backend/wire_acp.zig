@@ -897,7 +897,12 @@ fn append_set_config(
 }
 
 fn map_tool_name(self: *const AcpAdapter, raw_name: []const u8, raw_title: []const u8) []const u8 {
-    if (raw_name.len > 0 and std.mem.eql(u8, raw_name, self.tool_name)) return wire.CODEMODE_TOOL;
+    // A present name decides: the title is written from the model's arguments, so a native
+    // tool titled "Run echo codemode" must not pass as codemode.
+    if (raw_name.len > 0) {
+        if (std.mem.eql(u8, raw_name, self.tool_name)) return wire.CODEMODE_TOOL;
+        return raw_name;
+    }
     const bare = std.mem.trimEnd(u8, raw_title, "?");
     if (std.mem.eql(u8, bare, self.tool_name) or
         std.mem.endsWith(u8, bare, self.tool_name) or
@@ -907,7 +912,6 @@ fn map_tool_name(self: *const AcpAdapter, raw_name: []const u8, raw_title: []con
     {
         return wire.CODEMODE_TOOL;
     }
-    if (raw_name.len > 0) return raw_name;
     if (bare.len > 0) return bare;
     return "tool";
 }

@@ -1,4 +1,4 @@
-//! The Lua blocks of a net on the one evaluator of the server (docs/nets.md, "Guards and
+//! The Lua blocks of a net on the one evaluator of the server (docs/workers.md, "Guards and
 //! blocks"): each call is a new run with only the pure libraries, at most `STEPS_MAX` steps,
 //! and `tok`, `res` and `op` as locals. The returned value comes back as its canonical Lua
 //! literal and, for a table, as its fields: the engine reads outputs and handler arguments
@@ -15,7 +15,7 @@ const LUA_KEYWORDS = @import("markdown.zig").LUA_KEYWORDS;
 
 /// The Lua steps of one block call.
 pub const STEPS_MAX: u32 = 100_000;
-/// The depth of a token table (docs/nets.md, "Tokens").
+/// The depth of a token table (docs/workers.md, "Tokens").
 pub const DEPTH_MAX: u32 = 16;
 /// The entries of one table that a literal takes.
 const ENTRIES_MAX: u32 = 65536;

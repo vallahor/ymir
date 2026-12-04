@@ -1,5 +1,5 @@
 //! The handlers of a net transition that run an effect, and their typed result records
-//! (docs/nets.md, "Handlers"). Each handler passes the policy check of the owner session, runs
+//! (docs/workers.md, "Handlers"). Each handler passes the policy check of the owner session, runs
 //! the exact codemode/server route (`tools.bash` structured, `check{}`, `start{}`, `msg{}`,
 //! `ask_user`, `wait`, engine clock `timer`) and returns a typed result. A guard compares the
 //! fields of the record, never a text.
@@ -28,7 +28,7 @@ const clock_module = @import("../clock.zig");
 const blocks = @import("blocks.zig");
 const engine = @import("engine.zig");
 
-/// The closed set of handlers (docs/nets.md, "The transitions table").
+/// The closed set of handlers (docs/workers.md, "The transitions table").
 pub const Handler = enum { bash, check, worker, msg, ask_user, wait, timer, lua };
 
 /// How the effect of one operation ended.
@@ -76,12 +76,12 @@ pub const WorkerStatus = enum {
 
 /// The exit code of an effect that did not end by itself.
 pub const EXIT_NONE: i64 = -1;
-/// The most bytes of `Record.tail` (docs/nets.md, "Limits").
+/// The most bytes of `Record.tail` (docs/workers.md, "Limits").
 pub const TAIL_BYTES_MAX: u32 = 4096;
 pub const TIMEOUT_S_DEFAULT: u32 = 600;
 /// The time limit of the shell pool that runs the bash tool.
 pub const TIMEOUT_S_MAX: u32 = bash_tool.TIMEOUT_S_MAX;
-/// The longest timer wait, in seconds (7 days; docs/nets.md, "Handlers").
+/// The longest timer wait, in seconds (7 days; docs/workers.md, "Handlers").
 pub const TIMER_S_MAX: u32 = 604_800;
 /// The most continuation bytes of one UTF-8 character.
 const CONTINUATION_BYTES_MAX: u32 = 3;
@@ -231,7 +231,7 @@ pub const ParsedArgs = union(enum) {
     refused: ArgsRefusal,
 };
 
-/// The delivery state of a sent message (docs/nets.md, "Handlers").
+/// The delivery state of a sent message (docs/workers.md, "Handlers").
 pub const MsgState = enum {
     none,
     queued,
@@ -293,7 +293,7 @@ const WaitKey = enum { runs };
 const TimerKey = enum { seconds };
 
 /// Parses and validates `T.run`'s returned table into typed handler arguments. Unknown keys
-/// are refused with their name (docs/nets.md, "Handlers").
+/// are refused with their name (docs/workers.md, "Handlers").
 pub fn parse_args(handler: Handler, returned: blocks.Returned) ParsedArgs {
     assert(handler != .lua);
     if (!returned.is_table or returned.other_keys or returned.not_token != null) {
@@ -593,7 +593,7 @@ pub fn check(
 }
 
 /// Starts a worker run with the request id `op`, after the policy check of the call
-/// `start {task, model}`. A repeat of `op` starts nothing (docs/nets.md, decision 11). The
+/// `start {task, model}`. A repeat of `op` starts nothing (docs/workers.md, decision 11). The
 /// record names the run; `worker_end` gives the record of its end.
 pub fn worker_start(
     arena: Allocator,
@@ -604,7 +604,7 @@ pub fn worker_start(
 ) Allocator.Error!Record {
     assert(args.task.len > 0);
     // The start route needs a scout recipe or a reason to skip it. A net gives its own, which
-    // start checks; with neither, the handler gives its own reason (docs/nets.md, handlers).
+    // start checks; with neither, the handler gives its own reason (docs/workers.md, handlers).
     const scout: ?std.json.Value = if (args.scout.len == 0) null else std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -661,7 +661,7 @@ pub fn worker_status_of_run(run: run_module.Run) WorkerStatus {
 }
 
 /// Ends the worker run of operation `op` when it still runs: a net stop cancels its open
-/// operations (docs/nets.md, "The whole process"). No run, or an ended one: nothing to do.
+/// operations (docs/workers.md, "The whole process"). No run, or an ended one: nothing to do.
 pub fn worker_cancel(
     arena: Allocator,
     coordinator: *Coordinator,
@@ -682,7 +682,7 @@ pub fn worker_cancel(
 }
 
 /// Ends the worker runs of the open worker operations of `run` before a stop: a stop cancels
-/// the open operations (docs/nets.md, "The whole process"). A run that already ended: none.
+/// the open operations (docs/workers.md, "The whole process"). A run that already ended: none.
 pub fn cancel_open_workers(
     arena: Allocator,
     coordinator: *Coordinator,
@@ -935,7 +935,7 @@ pub fn record_of_ask_user(
 }
 
 /// Waits for every run in `args.runs` through the codemode `wait{}` route. `wait` only reads,
-/// so it needs no policy gate (docs/nets.md, "Policy").
+/// so it needs no policy gate (docs/workers.md, "Policy").
 pub fn wait(
     arena: Allocator,
     policy: Policy,

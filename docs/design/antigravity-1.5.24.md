@@ -17,7 +17,7 @@ fork keeps the history replay until a lane shares or copies the conversation fol
 Launch: `agy acp --agent ymir --dangerously-skip-permissions`. The `ymir` agent has
 `tools: []`, ACP `fs` and `terminal` client calls get -32601, and ymir's OS sandbox wraps
 the child when the process sandbox is on. A built-in tool that agy still starts is seen only
-after it starts: the first one warns, the second stops the child. A policy lane reviews this.
+after it starts, and it stops the child. See `antigravity-permissions-review.md`.
 
 Check the existing launch policy against 1.5.24; do not silently change permissions. Omit
 conversation deletion until ownership can be proved. Interactive themes, dictation, remote
