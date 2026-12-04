@@ -673,7 +673,19 @@ pub fn call(
     sink: Sink,
     options: Options,
 ) Error!Outcome {
-    return call_measured(client, detached, lookups, gpa, request, descriptor, credential, abort, sink, options, null);
+    return call_measured(
+        client,
+        detached,
+        lookups,
+        gpa,
+        request,
+        descriptor,
+        credential,
+        abort,
+        sink,
+        options,
+        null,
+    );
 }
 
 /// At most one entry per logical attempt. A stale pooled connection is not a second call.
@@ -684,10 +696,11 @@ pub const RequestTimes = struct {
     fn add(times: *RequestTimes, wall: i64, duration_ns: u64, first_ns: u64) void {
         assert(times.len < ATTEMPTS_MAX);
         assert(first_ns <= duration_ns);
+        const token_offset: i64 = @intCast(first_ns / std.time.ns_per_ms);
         times.items[times.len] = .{
             .request_start_ms = wall,
             .request_end_ms = wall +| @as(i64, @intCast(duration_ns / std.time.ns_per_ms)),
-            .first_token_ms = if (first_ns == 0) null else wall +| @as(i64, @intCast(first_ns / std.time.ns_per_ms)),
+            .first_token_ms = if (first_ns == 0) null else wall +| token_offset,
         };
         times.len += 1;
     }

@@ -84,8 +84,8 @@ test "projected response table from the documented recipe" {
     ;
     const script = try std.mem.concat(arena, u8, &.{ fake, close[0] });
     const result = try run(arena, script);
-    try testing.expectEqualStrings(
-        \\class | rounds | share % | input | output | cache read | model min | timed | time % | gap min
+    try testing.expectEqualStrings("class | rounds | share % | input | output | cache read" ++
+        " | model min | timed | time % | gap min\n" ++
         \\read / explore | 1 | 25.0 | 1 | 2 | 3 | 0.50 | 1 | 100.0 | 1.00
         \\report / answer | 1 | 25.0 | 1 | 1 | 0 | - | 0 | - | 1.00
         \\unresolved / mixed | 2 | 50.0 | 11 | 13 | 15 | - | 0 | - | 1.50

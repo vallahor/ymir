@@ -11719,21 +11719,28 @@ test "descendant conversation scope through transcript, db and messages" {
         ));
     }
     var pass = true;
-    for (ids, 0..) |id, i| {
-        const cases = [_][]const u8{
-            "text(transcript{{id='{s}'}}.text)",
-            "text(db{{name='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
-            "text(query{{from='messages',of='{s}',select='model'}}.rows[1].model)",
+    for ([_]bool{ false, true }) |supervisor| {
+        if (supervisor) fixture.runner.coordinator.caller = .{
+            .id = "sup:s_one",
+            .session = "s_one",
+            .cwd = fixture.root,
         };
-        inline for (cases) |source| {
-            const code = try arena.print(source, .{id});
-            const result = try fixture.run(code);
-            const allowed = i < 2;
-            const marker = if (allowed) id else "not of your session tree";
-            const matched = std.mem.find(u8, result.text, marker) != null;
-            if (result.failed != !allowed or !matched) {
-                std.debug.print("{s}: failed={}, {s}\n", .{ code, result.failed, result.text });
-                pass = false;
+        for (ids, 0..) |id, i| {
+            const cases = [_][]const u8{
+                "text(transcript{{id='{s}'}}.text)",
+                "text(db{{name='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
+                "text(query{{from='messages',of='{s}',select='model'}}.rows[1].model)",
+            };
+            inline for (cases) |source| {
+                const code = try arena.print(source, .{id});
+                const result = try fixture.run(code);
+                const allowed = i < 2 or (supervisor and i == 2);
+                const marker = if (allowed) id else "not of your session tree";
+                const matched = std.mem.find(u8, result.text, marker) != null;
+                if (result.failed != !allowed or !matched) {
+                    std.debug.print("{s}: failed={}, {s}\n", .{ code, result.failed, result.text });
+                    pass = false;
+                }
             }
         }
     }

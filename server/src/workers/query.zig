@@ -1162,7 +1162,8 @@ pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
 /// Project rows have a common supervisor. A worker's conversation grant follows parent
 /// links instead: sharing the supervisor does not make two workers parent and child.
 pub fn conversation_id(place: Place, id: []const u8) sqlite.Error!bool {
-    if (!worker_caller(place.caller)) return tree_id(place, id);
+    // An oracle acts for its source address; its role does not confer a wider tree.
+    if (std.mem.startsWith(u8, place.caller.id, "sup:")) return tree_id(place, id);
     if (std.mem.eql(u8, id, place.caller.id) or std.mem.eql(u8, id, place.caller.session)) {
         return true;
     }

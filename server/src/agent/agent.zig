@@ -2322,10 +2322,9 @@ fn call_once(
 ) transport.Error!transport.Outcome {
     var times: transport.RequestTimes = .{};
     defer {
-        const kind: types.RequestKind = if (collect.cut != null) .ping else if (collect.lines != null)
-            .answer
-        else
-            .fold;
+        const kind: types.RequestKind = if (collect.cut != null)
+            .ping
+        else if (collect.lines != null) .answer else .fold;
         for (times.items[0..times.len]) |time| {
             if (native.log.request_fn) |record| record(native.log.context, kind, time);
             collect.last_request = time;

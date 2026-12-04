@@ -105,6 +105,19 @@ share uses only those measured milliseconds. A dash means unavailable, not zero.
 from the immediately preceding message timestamp to the assistant timestamp, never across runs.
 A missing token field or gap makes that subtotal unavailable. Cache reads are separate from input.
 
+The assistant fields measure the final native HTTP attempt. End time uses monotonic elapsed
+time from the start; `first_token_ms` is the first decoded output delta when available.
+Session table `provider_request` also includes retries, failed attempts, folds and keepwarm
+pings, even if no assistant row follows. For an authorized run use:
+
+```
+db{name=RUN, sql="SELECT kind,count(*),sum(request_end_ms-request_start_ms) FROM provider_request GROUP BY kind"}
+```
+
+Do not add those intervals to the assistant total: that would count final attempts twice.
+Older databases can lack this table. External processes that own their provider connection
+do not expose native HTTP attempt times.
+
 ## Three-run sample on the legacy host
 
 The parent queried its three direct children in ascending `n` order. These are prefixes of
