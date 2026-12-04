@@ -10,6 +10,8 @@
 //!   writes the grandchild pid to `<pidfile>`, prints `ready\n`, and ignores stdin EOF.
 //! - `dump_env [probe1 probe2 probe3]`: prints every environment entry `KEY=VALUE`, then probes
 //!   file creation at up to three optional paths and prints `PROBE_<n>=ok|denied`.
+//! - `read_probe [path...]`: prints `CWD:<cwd>`, then reads each path and prints
+//!   `READ_<n>=ok|denied`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -22,6 +24,7 @@ const Mode = enum {
     block_stdin,
     ignore_stdin_close_group,
     dump_env,
+    read_probe,
 };
 
 const ECHO_BUF_MAX: usize = 64 * 1024;
@@ -50,6 +53,7 @@ pub fn main(init: std.process.Init) !u8 {
             break :blk run_ignore_stdin_close_group(io, pid_file);
         },
         .dump_env => run_dump_env(io, init.environ_map, args[2..]),
+        .read_probe => run_read_probe(io, arena, args[2..]),
     };
 }
 
@@ -192,6 +196,25 @@ fn run_dump_env(
             break :blk true;
         };
         try out.print("PROBE_{d}={s}\n", .{ idx, if (ok) "ok" else "denied" });
+    }
+    try out.flush();
+    return 0;
+}
+
+fn run_read_probe(io: std.Io, arena: std.mem.Allocator, probes: []const []const u8) !u8 {
+    var out_buf: [4096]u8 = undefined;
+    var out_file = std.Io.File.stdout().writer(io, &out_buf);
+    const out = &out_file.interface;
+
+    const cwd = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch "?";
+    try out.print("CWD:{s}\n", .{cwd});
+    for (probes, 0..) |path, idx| {
+        const ok = blk: {
+            _ = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096)) catch
+                break :blk false;
+            break :blk true;
+        };
+        try out.print("READ_{d}={s}\n", .{ idx, if (ok) "ok" else "denied" });
     }
     try out.flush();
     return 0;

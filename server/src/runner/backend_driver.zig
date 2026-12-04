@@ -443,6 +443,16 @@ pub fn init(
     };
 }
 
+/// The child's session folder: `<ymir_home>/backends/<id>/<session_id>`.
+fn session_folder(
+    gpa: Allocator,
+    desc: *const descriptor.Descriptor,
+    config: *const Config,
+) Allocator.Error![]u8 {
+    const ymir_home = if (config.ymir_home.len > 0) config.ymir_home else "/tmp/ymir-backends";
+    return std.fs.path.join(gpa, &.{ ymir_home, "backends", desc.id, config.session_id });
+}
+
 /// Initializes the internal L3/L4/L5 objects in-place (requires a stable pointer to `self`).
 pub fn prepare(self: *BackendDriver) Allocator.Error!void {
     if (self.initialized) return;
@@ -455,13 +465,19 @@ pub fn prepare(self: *BackendDriver) Allocator.Error!void {
         self.thinking_level_buf.items
     else
         self.config.thinking_level);
+    // A model proxy works in its private session folder: the project is hidden from it.
+    const proxy_folder = switch (self.desc.confinement) {
+        .model_proxy => try session_folder(self.gpa, self.desc, &self.config),
+        .session_switch => "",
+    };
+    defer self.gpa.free(proxy_folder);
     self.session = try Session.init(
         self.gpa,
         self.desc,
         self.wire_storage.wire_adapter(),
         child_ops,
         .{
-            .cwd = self.config.cwd,
+            .cwd = if (proxy_folder.len > 0) proxy_folder else self.config.cwd,
             .model = initial_model,
             .level = initial_level,
             .rules_block = self.config.rules_block,
@@ -1771,14 +1787,7 @@ const ChildThreadState = struct {
             },
         };
 
-        const ymir_home = if (self.driver.config.ymir_home.len > 0)
-            self.driver.config.ymir_home
-        else
-            "/tmp/ymir-backends";
-        const session_dir = std.fs.path.join(
-            arena,
-            &.{ ymir_home, "backends", desc.id, self.driver.config.session_id },
-        ) catch return;
+        const session_dir = session_folder(arena, desc, &self.driver.config) catch return;
 
         const mcp_sock = if (self.driver.mcp) |*srv| srv.socket_path() else "";
         const files = products.render_files(arena, desc, .{
@@ -1836,6 +1845,7 @@ const ChildThreadState = struct {
                 .runner_env = &env_map,
                 .extra_env_set = extra_env,
                 .files = files,
+                .bridge_exe = self.driver.config.ymir_server_exe,
                 .guard = self.driver.config.sandbox_guard orelse &fallback_guard,
                 .sandbox_enabled = self.driver.config.sandbox_enabled,
                 .max_children_override = self.driver.config.max_children_override,

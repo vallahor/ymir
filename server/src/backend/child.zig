@@ -27,6 +27,7 @@ const Guard = guard_module.Guard;
 const Capabilities = guard_module.Capabilities;
 const Profile = @import("../sandbox/profile.zig");
 const seatbelt = @import("../sandbox/seatbelt.zig");
+const floor_paths = @import("../policy/layers.zig").floor_paths;
 const lifeline = @import("../platform/lifeline.zig");
 const paths = @import("../platform/paths.zig");
 const private_store = @import("../store/private.zig");
@@ -330,6 +331,24 @@ pub fn agent_backend_profile(
         }
     }
 
+    var profile: Profile = .{
+        .write_roots = write_roots.items,
+        .write_named = write_roots.items,
+        .net = .{ .mode = .on },
+        .writes_open = false,
+    };
+    try set_own_trees(arena, io, &profile, sandbox_trees, home);
+    return profile;
+}
+
+/// Sets the product's own trees (`sandbox_trees`, `~` expanded with `home`) on `profile`.
+fn set_own_trees(
+    arena: Allocator,
+    io: std.Io,
+    profile: *Profile,
+    sandbox_trees: []const []const u8,
+    home: []const u8,
+) Allocator.Error!void {
     var own_resolved: std.ArrayList([]const u8) = .empty;
     var own_names: std.ArrayList([]const u8) = .empty;
     for (sandbox_trees) |raw_tree| {
@@ -339,15 +358,165 @@ pub fn agent_backend_profile(
         try own_resolved.append(arena, resolved);
         try own_names.append(arena, expanded);
     }
+    profile.set_own(own_resolved.items, own_names.items);
+}
 
+/// What a model proxy child must not see, and the binary it may still run.
+pub const ProxyHidden = struct {
+    /// The session's project folder (the launch folder); empty: none.
+    project: []const u8,
+    /// ymir's state folder; empty: none.
+    state: []const u8,
+    /// The ymir-server binary that the child starts as its MCP bridge; empty: none.
+    bridge_exe: []const u8 = "",
+    /// The ssh agent socket (`SSH_AUTH_SOCK`): the agent signs as the user; empty: none.
+    ssh_agent: []const u8 = "",
+};
+
+/// Builds the `model_proxy` sandbox profile: the network open except the ssh agent socket;
+/// writes only in `folder_path` and `sandbox_trees`; hidden: the project with its git top and
+/// main checkout, ymir's state and the floor's `@ymir_state` and `@secrets` paths of `home`.
+/// After the hides, the session folder (read and write) and the bridge binary (read) are
+/// revealed again: the folder lies in ymir's state, and the binary can lie in the project. A
+/// tree that holds `home` is never hidden, so the product keeps its own trees.
+pub fn model_proxy_profile(
+    arena: Allocator,
+    io: std.Io,
+    folder_path: []const u8,
+    sandbox_trees: []const []const u8,
+    home: []const u8,
+    hidden: ProxyHidden,
+) Allocator.Error!Profile {
+    const folder_real = try resolve_writable_path(arena, io, folder_path);
+    const home_real = if (home.len > 0) try resolve_writable_path(arena, io, home) else "";
+
+    var candidates: std.ArrayList([]const u8) = .empty;
+    if (hidden.project.len > 0) {
+        const project = try resolve_writable_path(arena, io, hidden.project);
+        const top = try Profile.git_top(arena, io, project);
+        try candidates.append(arena, project);
+        try candidates.append(arena, top.root);
+        const common_is_git = std.mem.eql(u8, std.fs.path.basename(top.common), ".git");
+        if (top.common.len > 0 and common_is_git) {
+            if (std.fs.path.dirname(top.common)) |main| try candidates.append(arena, main);
+        }
+    }
+    if (hidden.state.len > 0) {
+        try candidates.append(arena, try resolve_writable_path(arena, io, hidden.state));
+    }
+    const floor = try floor_paths(arena, .{
+        .home = home,
+        .state = hidden.state,
+        .project = hidden.project,
+    });
+    for (floor) |entry| {
+        if (entry.set != .ymir_state and entry.set != .secrets) continue;
+        const tree = Profile.glob_tree(entry.glob, false) orelse continue;
+        try candidates.append(arena, try resolve_writable_path(arena, io, tree));
+    }
+
+    var hides: std.ArrayList(Profile.Hide) = .empty;
+    for (candidates.items) |path| {
+        if (std.mem.eql(u8, path, "/")) continue;
+        if (home_real.len > 0 and Profile.in_tree(home_real, path)) continue;
+        if (hidden_by(hides.items, path)) continue;
+        try hides.append(arena, .{ .path = path, .tree = true });
+    }
+    // The candidates are a fixed list: three project trees, the state and the floor's paths.
+    assert(hides.items.len <= Profile.LIST_MAX);
+
+    var reveal: std.ArrayList(Profile.Reveal) = .empty;
+    try reveal.append(arena, .{ .path = folder_real, .write = true });
+    if (hidden.bridge_exe.len > 0) {
+        if (paths.real_path(arena, io, hidden.bridge_exe)) |exe| {
+            try reveal.append(arena, .{ .path = exe, .write = false });
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+    }
+
+    var sockets: []const []const u8 = &.{};
+    if (std.fs.path.isAbsolute(hidden.ssh_agent)) {
+        const socket = paths.real_path(arena, io, hidden.ssh_agent) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => hidden.ssh_agent,
+        };
+        sockets = try arena.dupe([]const u8, &.{socket});
+    }
+
+    const write_roots = try arena.dupe([]const u8, &.{folder_real});
     var profile: Profile = .{
-        .write_roots = write_roots.items,
-        .write_named = write_roots.items,
+        .write_roots = write_roots,
+        .write_named = write_roots,
+        .hide = hides.items,
+        .reveal = reveal.items,
+        .sockets_deny = sockets,
         .net = .{ .mode = .on },
         .writes_open = false,
     };
-    profile.set_own(own_resolved.items, own_names.items);
+    try set_own_trees(arena, io, &profile, sandbox_trees, home);
+    assert(profile.reveal.len >= 1);
     return profile;
+}
+
+fn hidden_by(hides: []const Profile.Hide, path: []const u8) bool {
+    for (hides) |item| {
+        if (Profile.in_tree(path, item.path)) return true;
+    }
+    return false;
+}
+
+/// The sandbox profile of a child in `folder`: a model proxy always gets its own; another
+/// backend gets the `agent_backend` profile while the process sandbox is on; null: none.
+fn child_profile(
+    arena: Allocator,
+    io: std.Io,
+    desc: *const Descriptor,
+    plan: *const Plan,
+    folder_path: []const u8,
+) Allocator.Error!?Profile {
+    return switch (desc.confinement) {
+        .model_proxy => try model_proxy_profile(
+            arena,
+            io,
+            folder_path,
+            desc.sandbox_trees,
+            plan.home,
+            .{
+                .project = plan.cwd,
+                .state = plan.ymir_home,
+                .bridge_exe = plan.bridge_exe,
+                .ssh_agent = plan.runner_env.get("SSH_AUTH_SOCK") orelse "",
+            },
+        ),
+        .session_switch => if (plan.sandbox_enabled)
+            try agent_backend_profile(
+                arena,
+                io,
+                folder_path,
+                desc.sandbox_trees,
+                plan.home,
+                plan.runner_env.get("TMPDIR") orelse "",
+            )
+        else
+            null,
+    };
+}
+
+/// True when `guard` wraps a child in an OS sandbox here.
+fn sandbox_works(guard: *const Guard) bool {
+    return guard.available and guard.kind != .passthrough;
+}
+
+/// Formats the refusal of a model proxy start where no OS sandbox works.
+pub fn format_sandbox_refusal(buf: []u8, product: []const u8, why: []const u8) []const u8 {
+    const reason = if (why.len > 0) why else "no sandbox backend was found";
+    return std.mem.print(
+        buf,
+        "{s} runs only inside ymir's OS sandbox, and the sandbox does not work here: {s}",
+        .{ product, reason },
+    ) catch "the backend runs only inside ymir's OS sandbox, and the sandbox does not work here";
 }
 
 /// Resolves `path` to its canonical real path; if the leaf does not exist yet, resolves the
@@ -487,6 +656,8 @@ pub const Plan = struct {
     runner_env: *const std.process.Environ.Map,
     extra_env_set: []const EnvSet = &.{},
     files: []const SessionFile = &.{},
+    /// The ymir-server binary that the child starts as its MCP bridge; empty: none.
+    bridge_exe: []const u8 = "",
     guard: *const Guard,
     accepted: Capabilities = .empty,
     sandbox_enabled: bool = true,
@@ -506,6 +677,7 @@ pub const StartError = error{
     SystemResources,
     WrongThread,
     UnsupportedPlatform,
+    SandboxMissing,
 };
 
 pub const WriteError = error{
@@ -570,6 +742,11 @@ pub fn start(
     if (IS_WINDOWS) return error.UnsupportedPlatform;
     assert(token_base + TOKEN_SPAN - 1 <= Loop.TOKEN_MAX);
     error_msg.* = "";
+    // A model proxy never runs outside its own sandbox: refuse before any folder or process.
+    if (desc.confinement == .model_proxy and !sandbox_works(plan.guard)) {
+        error_msg.* = format_sandbox_refusal(error_buf, desc.product, plan.guard.why);
+        return error.SandboxMissing;
+    }
 
     self.* = .{
         .gpa = gpa,
@@ -642,17 +819,9 @@ pub fn start(
         self.session_folder.tmp_dir,
         plan.extra_env_set,
     );
-    const profile = if (plan.sandbox_enabled)
-        try agent_backend_profile(
-            arena,
-            io,
-            self.session_folder.folder,
-            desc.sandbox_trees,
-            plan.home,
-            plan.runner_env.get("TMPDIR") orelse "",
-        )
-    else
-        null;
+    const profile = try child_profile(arena, io, desc, &plan, self.session_folder.folder);
+    const model_proxy = desc.confinement == .model_proxy;
+    assert(!model_proxy or profile != null);
 
     var missing: Capabilities = .empty;
     guard_module.spawn(
@@ -665,13 +834,15 @@ pub fn start(
             .options = .{
                 .argv = plan.argv,
                 .env = env_entries,
-                .cwd = plan.cwd,
+                // A model proxy starts in its private session folder, not in the project.
+                .cwd = if (model_proxy) self.session_folder.folder else plan.cwd,
                 .stdio = .{
                     .in_out = pair[1],
                     .err = err_pipe[1],
                 },
             },
-            .accepted = plan.accepted,
+            // A model proxy accepts no missing capability: its profile holds, or it does not start.
+            .accepted = if (model_proxy) .empty else plan.accepted,
         },
         token_base,
         &missing,
@@ -1933,6 +2104,214 @@ test "backend_child: env filtering, private TMPDIR, and agent_backend sandbox pr
     try std.testing.expectEqualStrings("PROBE_1=ok", probe1);
     if (detected.available) {
         try std.testing.expectEqualStrings("PROBE_2=denied", probe2);
+    }
+}
+
+// no reference test: the model proxy profile is new (antigravity-permissions-review.md)
+test "backend_child: model_proxy profile hides the project and ymir state, opens the session" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_root);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const home = try std.fs.path.join(arena, &.{ tmp_root, "home" });
+    const project = try std.fs.path.join(arena, &.{ tmp_root, "project" });
+    const state = try std.fs.path.join(arena, &.{ tmp_root, "state" });
+    const session = try std.fs.path.join(arena, &.{ state, "backends", "test-backend", "s-1" });
+    const own_tree = try std.fs.path.join(arena, &.{ home, "product_state" });
+    for ([_][]const u8{ home, project, session, own_tree }) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+    const ssh = try std.fs.path.join(arena, &.{ home, ".ssh" });
+
+    const agent = try std.fs.path.join(arena, &.{ tmp_root, "agent.sock" });
+    const profile = try model_proxy_profile(arena, io, session, &.{"~/product_state"}, home, .{
+        .project = project,
+        .state = state,
+        .ssh_agent = agent,
+    });
+    try std.testing.expectEqual(Profile.NetMode.on, profile.net.effective());
+    try std.testing.expect(!profile.writes_open);
+    try std.testing.expectEqual(@as(usize, 1), profile.write_roots.len);
+    try std.testing.expectEqualStrings(session, profile.write_roots[0]);
+    try std.testing.expectEqual(@as(usize, 1), profile.own.len);
+    try std.testing.expect(hidden_by(profile.hide, project));
+    try std.testing.expect(hidden_by(profile.hide, state));
+    try std.testing.expect(hidden_by(profile.hide, ssh));
+    try std.testing.expect(!hidden_by(profile.hide, home));
+    try std.testing.expect(!hidden_by(profile.hide, own_tree));
+    try std.testing.expectEqual(@as(usize, 1), profile.reveal.len);
+    try std.testing.expectEqualStrings(session, profile.reveal[0].path);
+    try std.testing.expect(profile.reveal[0].write);
+    try std.testing.expectEqual(@as(usize, 1), profile.sockets_deny.len);
+    try std.testing.expectEqualStrings(agent, profile.sockets_deny[0]);
+
+    var sbpl: std.Io.Writer.Allocating = .init(arena);
+    try seatbelt.write_profile(&sbpl.writer, &profile);
+    const text = sbpl.written();
+    const deny_at = std.mem.find(u8, text, "(deny file-read* file-write*") orelse
+        return error.TestUnexpectedResult;
+    const project_rule = try std.fmt.allocPrint(arena, "(subpath \"{s}\")", .{project});
+    const project_at = std.mem.find(u8, text[deny_at..], project_rule);
+    try std.testing.expect(project_at != null);
+    const reveal_rule = try std.fmt.allocPrint(
+        arena,
+        "(allow file-read* file-write* (subpath \"{s}\"))\n",
+        .{session},
+    );
+    const reveal_at = std.mem.find(u8, text, reveal_rule) orelse
+        return error.TestUnexpectedResult;
+    // A later seatbelt rule wins: the session folder opens again after the hides.
+    try std.testing.expect(reveal_at > deny_at);
+    try std.testing.expect(std.mem.find(u8, text, "deny network-outbound") == null);
+}
+
+// no reference test: the model proxy profile is new (antigravity-permissions-review.md)
+test "backend_child: a model proxy runs in its profile with the process sandbox off" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const detected = guard_module.detect(gpa, io, guard_module.Kind.native());
+    // Gap, not a pass: this host has no OS sandbox (the refusal test covers that route).
+    if (!detected.available) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_root);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const home = try std.fs.path.join(arena, &.{ tmp_root, "home" });
+    const project = try std.fs.path.join(arena, &.{ tmp_root, "project" });
+    const state = try std.fs.path.join(arena, &.{ tmp_root, "state" });
+    const own_tree = try std.fs.path.join(arena, &.{ home, "product_state" });
+    for ([_][]const u8{ project, state, own_tree }) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+    const project_secret = try std.fs.path.join(arena, &.{ project, "secret.txt" });
+    const state_secret = try std.fs.path.join(arena, &.{ state, "secret.txt" });
+    const own_file = try std.fs.path.join(arena, &.{ own_tree, "login.json" });
+    for ([_][]const u8{ project_secret, state_secret, own_file }) |path| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "s3cret" });
+    }
+    const session = try std.fs.path.join(
+        arena,
+        &.{ state, "backends", "test-backend", "proxy-run" },
+    );
+
+    var desc = test_descriptor(&.{"$HOME/product_state"});
+    desc.confinement = .model_proxy;
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var sys_clock: SystemClock = .init(io);
+    var loop = try Loop.init(gpa, io, sys_clock.clock(), .{ .post_max = 16 });
+    defer loop.deinit();
+    var collector: TestCollector = .{ .gpa = gpa };
+    defer collector.deinit();
+
+    const fake_exe = try fake_backend_exe(gpa, io);
+    defer gpa.free(fake_exe);
+    var child: BackendChild = .{};
+    var err_buf: [256]u8 = undefined;
+    var err_msg: []const u8 = "";
+    try child.start(gpa, io, &loop, null, &desc, .{
+        .argv = &.{ fake_exe, "read_probe", project_secret, state_secret, own_file },
+        .cwd = project,
+        .ymir_home = state,
+        .session_id = "proxy-run",
+        .home = home,
+        .runner_env = &env,
+        .bridge_exe = fake_exe,
+        .guard = &detected,
+        // A model proxy ignores both: its profile holds with no capability accepted.
+        .accepted = .full,
+        .sandbox_enabled = false,
+        .callbacks = collector.callbacks(),
+    }, 0, &err_buf, &err_msg);
+    defer child.deinit();
+
+    try drive_until_done(&loop, &child, 10_000);
+    try std.testing.expectEqual(@as(u32, 1), collector.exit_count);
+    try std.testing.expectEqual(@as(?u32, 0), collector.exit_info.code);
+    const expected_cwd = try std.fmt.allocPrint(arena, "CWD:{s}", .{session});
+    const want = [_][]const u8{ expected_cwd, "READ_0=denied", "READ_1=denied", "READ_2=ok" };
+    try std.testing.expectEqual(want.len, collector.lines.items.len);
+    for (want, collector.lines.items) |expected, line| {
+        try std.testing.expectEqualStrings(expected, line);
+    }
+}
+
+// no reference test: the model proxy refusal is new (antigravity-permissions-review.md)
+test "backend_child: a model proxy does not start without an OS sandbox" {
+    if (IS_WINDOWS) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_root);
+
+    var desc = test_descriptor(&.{});
+    desc.confinement = .model_proxy;
+    const Case = struct { guard: Guard, text: []const u8 };
+    const cases = [_]Case{
+        .{
+            .guard = passthrough_guard(),
+            .text = "TestBackend runs only inside ymir's OS sandbox, and the sandbox does not " ++
+                "work here: no sandbox backend was found",
+        },
+        .{
+            .guard = .{
+                .kind = .passthrough,
+                .available = false,
+                .why = "already inside a sandbox (its rules apply)",
+            },
+            .text = "TestBackend runs only inside ymir's OS sandbox, and the sandbox does not " ++
+                "work here: already inside a sandbox (its rules apply)",
+        },
+    };
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var sys_clock: SystemClock = .init(io);
+    var loop = try Loop.init(gpa, io, sys_clock.clock(), .{ .post_max = 16 });
+    defer loop.deinit();
+    for (cases) |case| {
+        var collector: TestCollector = .{ .gpa = gpa };
+        defer collector.deinit();
+        var child: BackendChild = .{};
+        defer child.deinit();
+        var err_buf: [256]u8 = undefined;
+        var err_msg: []const u8 = "";
+        const started = child.start(gpa, io, &loop, null, &desc, .{
+            .argv = &.{"/bin/echo"},
+            .cwd = tmp_root,
+            .ymir_home = tmp_root,
+            .session_id = "refused",
+            .home = tmp_root,
+            .runner_env = &env,
+            .guard = &case.guard,
+            .accepted = .full,
+            .sandbox_enabled = false,
+            .callbacks = collector.callbacks(),
+        }, 0, &err_buf, &err_msg);
+        try std.testing.expectError(error.SandboxMissing, started);
+        try std.testing.expectEqualStrings(case.text, err_msg);
+        // Refused before any effect: no session folder and no exit event.
+        try std.testing.expectEqual(@as(u32, 0), collector.exit_count);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "backends", .{}));
     }
 }
 
