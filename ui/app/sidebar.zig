@@ -2838,17 +2838,20 @@ fn draw_child(
     // name, the time and the state line sit in a column right of it.
     const arrow = try worker_arrow_icon(ctx, sizes);
     ctx.center_icon_ink(arrow, id);
-    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_y = .center });
+    const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+        .w(.grow).overflow_x_hidden());
+    var line = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
+        .w(.grow).items_center());
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
     // Lesson 129: default/worker/reviewer rows show no role icon before title; supervisor/oracle do.
     var extra_indent: f32 = 0;
     if (worker_activity.worker_role_icon(role)) |role_ic| {
-        try kit.IconTile.put(ctx, @src(), role_ic, sizes.icon_tile, col, null);
+        try line.lower(ctx, kit.IconTile.new(role_ic, sizes.icon_tile).text_color(col));
         extra_indent += sizes.icon_tile;
     }
     if (needs_you) {
-        try kit.IconTile.put(ctx, @src(), .triangle_alert, sizes.icon_tile, .warning, null);
+        try line.lower(ctx, kit.IconTile.new(.triangle_alert, sizes.icon_tile)
+            .text_color(.warning));
         extra_indent += sizes.icon_tile;
     }
     var time_buf: [TAG_BYTES_MAX]u8 = undefined;
@@ -2878,10 +2881,10 @@ fn draw_child(
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
     const ink: ColorToken = if (selected or hit.hovered) .strong else .muted;
-    try row.lower(ctx, kit.Gap.w(sizes.worker_title_left));
-    try row.lower(ctx, kit.SideRow.label(shown_title, .small, ink));
-    if (took.len > 0) try row.lower(ctx, kit.SideRow.meta(took, .faint));
-    ymui.row_end(ctx);
+    try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
+    try line.lower(ctx, kit.SideRow.label(shown_title, .small, ink));
+    if (took.len > 0) try line.lower(ctx, kit.SideRow.meta(took, .faint));
+    line.end(ctx);
 
     // Second line: status, plan progress hover, and verified diff counts via sidebar_detail.
     const snap = if (current) app.workers.snapshot(i) else worker_activity.Snapshot{
@@ -2915,7 +2918,7 @@ fn draw_child(
         app.spacing.pixels(&ctx.metrics, .run),
         col_width,
     );
-    ymui.column_end(ctx);
+    column.end(ctx);
     try row.lower(ctx, kit.Gap.w(sizes.row_right));
     row.end(ctx);
 
