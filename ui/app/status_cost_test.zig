@@ -351,6 +351,28 @@ test "status ctx: a click on the ring opens the popover with the counts and Comp
     try testing.expect(ctx.find_tag("status_ctx_popover") == null);
 }
 
+// no reference test: the field list (status_format_setting.zig FIELDS) offers {model}.
+test "status format: {model} draws the model in force; with none it drops with its separator" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    var screen: FormatScreen = .{ .format = "{model} · {cost}" };
+    screen.status.set_stats(.{ .cost = 1.25 });
+    const unknown = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    try testing.expectError(error.MissingLabel, label_box(&unknown, "{model}"));
+    try testing.expectError(error.MissingLabel, label_box(&unknown, "·"));
+    _ = try label_box(&unknown, "$1.25");
+    const model: wire.Value = .{ .string = "anthropic/claude-sonnet-4-6" };
+    screen.status.set_setting(.{ .key = "model", .value = model });
+    const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const name = try label_box(&frame, "claude-sonnet-4-6");
+    const separator = try label_box(&frame, "·");
+    const cost = try label_box(&frame, "$1.25");
+    try testing.expect(name.x + name.width < separator.x);
+    try testing.expect(separator.x < cost.x);
+}
+
 // no reference test: git grep -i 'status_fmt' a0301b53d -- '*_test.odin' finds
 // status_fmt_test.odin (parse, collapse, layout); no live field order.
 test "status format: the live fields use the configured order" {
