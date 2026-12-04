@@ -384,6 +384,12 @@ test "image pipeline: thumb_size and headless draw_row/draw_thumb/draw_caption" 
     defer t.deinit();
     _ = try t.settle(ctx, &harness);
     try testing.expect(harness.height > 0);
+    try pipe.complete_load(gpa, "/a.png", .{ .failed = .{} }, 20);
+    _ = try t.settle(ctx, &harness);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Image data unavailable") != null);
+    try pipe.complete_load(gpa, "/a.png", .{ .failed = .{ .reason = .format } }, 30);
+    _ = try t.settle(ctx, &harness);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Unsupported image format") != null);
 }
 
 // reference: src/gui/app_images.odin:183

@@ -64,6 +64,11 @@ pub const CacheEntry = struct {
     used: u64 = 0,
     retry_at_ms: u64 = 0,
     tries: u32 = 0,
+    failure: ?ymui.images.Failure = null,
+
+    pub fn failure_label(entry: CacheEntry) []const u8 {
+        return if (entry.failure) |reason| reason.label() else "Image data unavailable";
+    }
 };
 
 pub const LoadResult = union(enum) {
@@ -74,6 +79,7 @@ pub const LoadResult = union(enum) {
     },
     failed: struct {
         retryable: bool = false,
+        reason: ?ymui.images.Failure = null,
     },
 };
 
@@ -679,6 +685,7 @@ pub fn complete_load(
             entry.height = ready.height;
         },
         .failed => |fail| {
+            entry.failure = fail.reason;
             if (fail.retryable) {
                 if (pipeline.cache.get(src)) |old| entry.tries = old.tries;
                 entry.tries += 1;
@@ -1034,7 +1041,7 @@ pub fn draw_thumb(
             .alt = "Can't open this image",
         });
     } else {
-        _ = try ymui.label(ctx, @src(), "Can't open this image", .{
+        _ = try ymui.label(ctx, @src(), entry.failure_label(), .{
             .role = .small,
             .color = .muted,
             .wrap = .none,
