@@ -809,7 +809,7 @@ fn host_drive_runner(
 }
 
 /// True when an open op needs the owner's runner: a `bash` or `check`, or a `worker` with no run
-/// yet (the runner loop starts it; docs/nets.md, the net log). A worker that runs settles here.
+/// yet (the runner loop starts it; docs/workers.md, the net log). A worker that runs settles here.
 fn has_open_runner_op(scratch: Allocator, db: Db, run: *const engine.Run, owner: []const u8) bool {
     for (run.ops.items) |op| {
         if (op.res.len > 0) continue;

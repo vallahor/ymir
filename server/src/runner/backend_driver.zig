@@ -51,6 +51,8 @@ const guard_module = @import("../sandbox/guard.zig");
 const Loop = @import("../loop/loop.zig");
 const Clock = @import("../clock.zig").Clock;
 const FileLock = @import("../platform/file_lock.zig");
+const model_catalog = @import("../catalog/model_catalog.zig");
+const claude_catalog = @import("claude_catalog.zig");
 
 pub const ANTIGRAVITY_PROVIDER = products.ANTIGRAVITY_ID;
 pub const ANTIGRAVITY_WINDOW: i64 = products.ANTIGRAVITY.window_default;
@@ -275,6 +277,8 @@ pub const Config = struct {
     fold_at_tokens: u64 = 0,
     fold_keep_tokens: u64 = FoldController.DEFAULT_KEEP_TOKENS,
     default_model: []const u8 = "",
+    /// The model catalog folder (`model_catalog.catalogs_dir`); "": the seed rows only.
+    catalogs_dir: []const u8 = "",
     thinking_level: []const u8 = "",
     start_refusal: ?[]const u8 = null,
     /// Worker mail/steer source (spec 3.8 #3: pushed mail becomes a steer).
@@ -421,6 +425,21 @@ spill_dir_buf: std.ArrayList(u8) = .empty,
 log: transcript.Log = .none,
 /// Highest `agent_message.n` row seen or written by this driver instance.
 last_seen_log_row: i64 = 0,
+
+/// The route's cached model list (Claude Code only), under `catalog_mu`. Lock order: `mu`,
+/// then `catalog_mu`.
+catalog_mu: std.Io.Mutex = .init,
+catalog_shown: ?model_catalog.Shown = null,
+/// The first `model/list` of the driver checks the list once (a new CLI version shows there).
+catalog_checked: bool = false,
+/// The ids that got the unlisted warning in this session (gpa-owned keys).
+catalog_warned: std.StringHashMapUnmanaged(void) = .empty,
+/// The background refresh; `catalog_busy` is true while it runs.
+catalog_thread: ?std.Thread = null,
+catalog_busy: std.atomic.Value(bool) = .init(false),
+/// Discovery of the refresh, apart from the child thread's cache; under `catalog_probe_mu`.
+catalog_probe_mu: std.Io.Mutex = .init,
+catalog_discovery: ?descriptor.DiscoveryCache = null,
 
 pub fn init(
     gpa: Allocator,
@@ -605,6 +624,10 @@ pub fn close(self: *BackendDriver) void {
         thread.join();
         self.child_thread = null;
     }
+    if (self.catalog_thread) |thread| {
+        thread.join();
+        self.catalog_thread = null;
+    }
     if (self.mcp) |*srv| {
         srv.set_abort(true);
         srv.deinit();
@@ -627,6 +650,11 @@ pub fn deinit(self: *BackendDriver) void {
     self.stats_model_buf.deinit(self.gpa);
     self.thinking_level_buf.deinit(self.gpa);
     self.spill_dir_buf.deinit(self.gpa);
+    if (self.catalog_shown) |*shown| shown.deinit();
+    if (self.catalog_discovery) |*cache| cache.deinit();
+    var warned = self.catalog_warned.keyIterator();
+    while (warned.next()) |key| self.gpa.free(key.*);
+    self.catalog_warned.deinit(self.gpa);
     if (self.initialized) {
         self.fold_ctrl.deinit();
         self.session.deinit();
@@ -938,15 +966,23 @@ fn vt_select_model(context: *anyopaque, model: []const u8) Allocator.Error!void 
         if (model_changed) {
             _ = try self.drain_session_events_locked();
         }
+        try self.catalog_warn_locked(bare);
     }
 }
 
 fn vt_models(
     context: *anyopaque,
-    _: Allocator,
+    arena: Allocator,
 ) Allocator.Error![]const agent_module.Model {
     const self = from(context);
-    return models_for(self.config.product);
+    if (!self.catalog_enabled()) return models_for(self.config.product);
+    self.catalog_mu.lockUncancelable(self.io);
+    defer self.catalog_mu.unlock(self.io);
+    const list = try self.catalog_list_locked();
+    self.catalog_kick_locked(list);
+    const shown = list orelse return models_for(self.config.product);
+    if (shown.entries.len == 0) return models_for(self.config.product);
+    return catalog_models(arena, shown);
 }
 
 fn vt_usable(
@@ -955,7 +991,204 @@ fn vt_usable(
     model: []const u8,
 ) Allocator.Error!bool {
     const self = from(context);
-    return agent_module.listed(models_for(self.config.product), model);
+    return switch (self.config.product) {
+        .@"claude-code" => claude_catalog.usable(model),
+        .antigravity => agent_module.listed(models_for(self.config.product), model),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Model catalog (Claude Code): the list of the cache file, refreshed in the background.
+// ---------------------------------------------------------------------------
+
+/// The ids that get the unlisted warning in one session at most.
+const CATALOG_WARNED_MAX = 64;
+
+fn catalog_enabled(self: *const BackendDriver) bool {
+    if (self.config.catalogs_dir.len == 0) return false;
+    return switch (self.config.product) {
+        .@"claude-code" => true,
+        .antigravity => false,
+    };
+}
+
+fn catalog_key_tag(self: *const BackendDriver) model_catalog.KeyTag {
+    const token = self.config.oauth_token orelse "";
+    return model_catalog.key_tag_of(std.mem.trim(u8, token, " \t\r\n"));
+}
+
+/// The list of the cache file, read again when the file changed; null: no file.
+fn catalog_list_locked(self: *BackendDriver) Allocator.Error!?*const model_catalog.List {
+    assert(self.catalog_enabled());
+    if (self.catalog_shown == null) self.catalog_shown = .init(self.gpa);
+    const shown = &self.catalog_shown.?;
+    try shown.reload(self.io, self.config.catalogs_dir, claude_catalog.ROUTE);
+    return shown.get();
+}
+
+/// Starts the background refresh when the list is due and no refresh runs. `model/list`
+/// never waits for it: the next `model/list` shows the new list.
+fn catalog_kick_locked(self: *BackendDriver, list: ?*const model_catalog.List) void {
+    const due = model_catalog.refresh_due(
+        list,
+        self.clock.wall_ms(),
+        self.catalog_key_tag(),
+        "",
+        model_catalog.REFRESH_INTERVAL_MS,
+    );
+    if (self.catalog_checked and due == null) return;
+    if (self.catalog_busy.load(.acquire)) return;
+    if (self.catalog_thread) |thread| {
+        thread.join();
+        self.catalog_thread = null;
+    }
+    self.catalog_checked = true;
+    self.catalog_busy.store(true, .release);
+    self.catalog_thread = std.Thread.spawn(.{}, catalog_thread_main, .{self}) catch |err| {
+        std.log.warn("backend_driver: model list refresh did not start: {t}", .{err});
+        self.catalog_busy.store(false, .release);
+        return;
+    };
+}
+
+fn catalog_thread_main(self: *BackendDriver) void {
+    defer self.catalog_busy.store(false, .release);
+    _ = self.refresh_catalog(.due) catch |err| {
+        std.log.warn("backend_driver: model list refresh failed: {t}", .{err});
+    };
+}
+
+/// Refreshes the route's model list when it is due (`.due`) or at once (`.now`, the
+/// "Refresh models" request). It runs the CLI and blocks; `model/list` calls it only on the
+/// background thread.
+pub fn refresh_catalog(
+    self: *BackendDriver,
+    mode: claude_catalog.RefreshMode,
+) Allocator.Error!claude_catalog.Outcome {
+    assert(self.catalog_enabled());
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env_map = try self.make_env_map(arena);
+    self.catalog_probe_mu.lockUncancelable(self.io);
+    const found = found: {
+        defer self.catalog_probe_mu.unlock(self.io);
+        if (self.catalog_discovery == null) self.catalog_discovery = .init(self.gpa);
+        const probe_guard = guard_module.detect(arena, self.io, guard_module.Kind.native());
+        const result = try self.catalog_discovery.?.discover(
+            self.io,
+            self.clock,
+            self.config.sandbox_guard orelse &probe_guard,
+            .full,
+            self.desc,
+            &env_map,
+            self.config.path_override,
+        );
+        // The cache owns the strings; copy them before the lock is given back.
+        break :found switch (result) {
+            .ready => |ready| CatalogFound{ .ready = .{
+                .exe_path = try arena.dupe(u8, ready.exe_path),
+                .version = try arena.dupe(u8, try version_text(arena, ready.version)),
+            } },
+            .too_old => CatalogFound{ .unavailable = .too_old },
+            .not_found, .probe_failed => CatalogFound{ .unavailable = .missing_cli },
+        };
+    };
+    const cli: claude_catalog.Cli = switch (found) {
+        .unavailable => |why| .{ .unavailable = why },
+        .ready => |ready| cli: {
+            const extra = try products.claude_extra_env(arena, self.config.oauth_token);
+            const tmp = env_map.get("TMPDIR") orelse "/tmp";
+            const entries = try child_module.build_env(arena, &env_map, self.desc, tmp, extra);
+            const child_env = try arena.create(std.process.Environ.Map);
+            child_env.* = .init(arena);
+            for (entries) |entry| {
+                const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+                if (std.process.Environ.Map.validateKeyForPut(key)) {
+                    try child_env.put(key, value);
+                }
+            }
+            break :cli .{ .ready = .{
+                .exe_path = ready.exe_path,
+                .version = ready.version,
+                .env = child_env,
+                .cwd = self.config.cwd,
+            } };
+        },
+    };
+    return claude_catalog.refresh(arena, self.io, cli, .{
+        .dir = self.config.catalogs_dir,
+        .key_tag = self.catalog_key_tag(),
+        .now_ms = self.clock.wall_ms(),
+        .lock_now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
+        .mode = mode,
+    });
+}
+
+const CatalogFound = union(enum) {
+    ready: struct { exe_path: []const u8, version: []const u8 },
+    unavailable: model_catalog.Failure,
+};
+
+fn version_text(arena: Allocator, version: descriptor.Semver) Allocator.Error![]const u8 {
+    return arena.print("{d}.{d}.{d}", .{ version.major, version.minor, version.patch });
+}
+
+/// One warning per session and id for an id that is not in the route's list. The id is still
+/// sent; the route decides (design section 5). A seed id with no list gives no warning.
+fn catalog_warn_locked(self: *BackendDriver, bare: []const u8) Allocator.Error!void {
+    if (!self.catalog_enabled()) return;
+    self.catalog_mu.lockUncancelable(self.io);
+    defer self.catalog_mu.unlock(self.io);
+    const list = try self.catalog_list_locked();
+    const shown: ?*const model_catalog.List = if (list) |found|
+        (if (found.entries.len > 0) found else null)
+    else
+        null;
+    if (shown) |found| {
+        if (model_catalog.listed(found, bare)) return;
+    } else {
+        for (models_for(self.config.product)) |row| {
+            if (std.mem.eql(u8, row.id, bare)) return;
+        }
+    }
+    if (self.catalog_warned.contains(bare)) return;
+    if (self.catalog_warned.count() >= CATALOG_WARNED_MAX) {
+        std.log.info("backend_driver: unlisted model {s} not warned: warning limit", .{bare});
+        return;
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const text = try model_catalog.unlisted_warning(
+        arena_state.allocator(),
+        bare,
+        claude_catalog.ROUTE,
+        shown,
+        self.clock.wall_ms(),
+    );
+    const key = try self.gpa.dupe(u8, bare);
+    errdefer self.gpa.free(key);
+    try self.catalog_warned.put(self.gpa, key, {});
+    try self.push_warning_locked(text);
+}
+
+/// The rows of the route's list as `model/list` shows them.
+fn catalog_models(
+    arena: Allocator,
+    list: *const model_catalog.List,
+) Allocator.Error![]const agent_module.Model {
+    const rows = try arena.alloc(agent_module.Model, list.entries.len);
+    for (list.entries, rows) |entry, *row| {
+        const window = if (entry.window > 0) entry.window else model_catalog.WINDOW_DEFAULT;
+        row.* = .{
+            .provider = claude_catalog.ROUTE,
+            .id = try arena.dupe(u8, entry.id),
+            .name = try arena.dupe(u8, entry.name),
+            .context_window = window,
+            .efforts = entry.efforts,
+        };
+    }
+    return rows;
 }
 
 fn vt_selected(context: *anyopaque) []const u8 {

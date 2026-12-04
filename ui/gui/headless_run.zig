@@ -80,6 +80,10 @@ const SENT_MAX = 10_000;
 const POLL_MS = 16;
 /// The pause between the frames of a settle.
 const SETTLE_POLL_MS = 4;
+/// The frames a settle runs before SETTLE_MS can end it: the frame that takes the input, the
+/// frame that draws its result and a redo. A Debug frame over the Settings modal can take
+/// longer than SETTLE_MS, and the drawn frame must still show what the input changed.
+const SETTLE_FRAMES_MIN = 3;
 /// The steps of a drag between its press and its release.
 const DRAG_STEPS = 8;
 /// The longest failure message.
@@ -1859,9 +1863,10 @@ const Runner = struct {
     fn settle(runner: *Runner) !void {
         const start = runner.now_ms();
         const frames_max = headless.SETTLE_MS / SETTLE_POLL_MS + 1;
-        for (0..frames_max) |_| {
+        for (0..frames_max) |frame| {
             if (!try runner.step()) return;
-            if (runner.now_ms() - start >= headless.SETTLE_MS) return;
+            if (frame + 1 >= SETTLE_FRAMES_MIN and
+                runner.now_ms() - start >= headless.SETTLE_MS) return;
             try runner.sleep(SETTLE_POLL_MS);
         }
     }
