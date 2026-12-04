@@ -438,7 +438,7 @@ fn list(
     const count: u32 = @intCast(matched.len);
     const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
     var width = @max(px(ctx, select_width, 16), px(ctx, 200, 16));
-    for (items) |item| width = @max(width, ctx.text_size(.ui, item).width + 3 * inset);
+    for (items) |item| width = @max(width, ctx.text_size(.ui, item).width + 4 * inset);
     const max_w = @max(px(ctx, 120, 16), ctx.metrics.size.width - px(ctx, 16, 2));
     width = @min(width, max_w);
     const row_height = px(ctx, 26, 1);
@@ -451,7 +451,7 @@ fn list(
         .card(.{
             .tag = "settings_select_list",
             .direction = .column,
-            .padding = .xs,
+            .padding = .sm,
             .gap = .xs,
             .width = .{ .fixed = width },
             .fill = .surface,

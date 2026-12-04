@@ -625,7 +625,7 @@ pub const CtxMenu = struct {
                 .tag = "ctx_menu",
                 .direction = .column,
                 .width = .{ .fixed = pop.width },
-                .padding = .xs,
+                .padding = .sm,
                 .fill = .surface,
                 .border = .thin,
                 .radius = .round,
