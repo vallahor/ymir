@@ -18,7 +18,6 @@ const ymir_client = @import("ymir_client");
 const wire = ymir_client.wire;
 const Context = ymui.Context;
 const elements = ymui.elements;
-const div = elements.div;
 const Error = ymui.context.Error;
 const assert = std.debug.assert;
 
@@ -330,10 +329,8 @@ pub const GrammarCard = struct {
     pub fn draw(card: *GrammarCard, ctx: *Context) Error!?Answer {
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
-        var tree = elements.open(ctx);
-        defer tree.close();
-        const column = try tree.begin(ctx, div().at(@src()).flex_col().tag("grammar_card")
-            .w(.{ .fixed = width }).overflow_x_hidden());
+        const column = try elements.open(ctx).begin_and_close(ctx, elements.div().at(@src())
+            .flex_col().tag("grammar_card").w(.{ .fixed = width }).overflow_x_hidden());
         defer column.end(ctx);
         _ = try ymui.label(ctx, @src(), card.heading(), .{
             .role = .bold,
@@ -390,7 +387,7 @@ pub const GrammarCard = struct {
     fn draw_buttons(card: *GrammarCard, ctx: *Context) Error!?Answer {
         assert(card.notice());
         var answer: ?Answer = null;
-        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        const row = try elements.open(ctx).begin_and_close(ctx, elements.div().at(@src())
             .tag("grammar_buttons").gap(.sm));
         defer row.end(ctx);
         switch (card.mode) {
