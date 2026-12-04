@@ -1,0 +1,97 @@
+//! The socket peer controls when a real vcs/diff reply becomes readable.
+const std = @import("std");
+const testing = std.testing;
+const io = testing.io;
+const gpa = testing.allocator;
+const ymui = @import("ymui");
+const App = @import("app.zig").App;
+const Client = @import("ymir_client").Client;
+const FakeHost = @import("link_test.zig").FakeHost;
+const link = @import("link.zig");
+const project: link.Project = .{ .id = "project" };
+const reply = "{\"id\":1,\"result\":{\"diff\":\"\",\"files\":[" ++
+    "{\"path\":\"late.txt\",\"status\":\"modified\",\"added\":1}]}}\n";
+
+fn delayed_reply(peer: std.Io.net.Stream) !void {
+    try io.sleep(.fromMilliseconds(2000), .awake);
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(reply);
+}
+
+test "diff pending: input draws within 50 ms while the Git reply takes two seconds" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "slow-diff", .timeout_ms = 5000 });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(io);
+    defer peer.close(io);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    app.panel_show();
+    try app.diff.load(&.{.{ .path = "prior.txt" }}, "main", "main");
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var frames: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer frames.deinit();
+    app.diff_pending = false;
+    _ = try frames.settle(ctx, &app);
+    try frames.click_tag(ctx, "prompt");
+    _ = try frames.settle(ctx, &app);
+    app.intent = .none;
+    app.diff_pending = true;
+    try frames.write_text("typing");
+    var future = try io.concurrent(delayed_reply, .{peer});
+    defer if (future.cancel(io)) |_| {} else |_| {};
+    const start = std.Io.Timestamp.now(io, .awake);
+    try link.perform(&app, &client, arena.allocator(), project);
+    _ = try link.read_connected(&app, &client, arena.allocator(), project);
+    _ = try ymui.renderer.run_frame(ctx, &frames, &app);
+    const elapsed = start.untilNow(io, .awake).toMilliseconds();
+    try testing.expectEqualStrings("typing", app.composer.text());
+    try testing.expect(elapsed < 50);
+    try testing.expect(app.diff.loading);
+    try testing.expect(std.mem.find(u8, frames.recorded(), "Refreshing diff…") != null);
+    try testing.expect(std.mem.find(u8, frames.recorded(), "prior.txt") != null);
+    try future.await(io);
+    try testing.expect(try link.read_connected(&app, &client, arena.allocator(), project));
+    try testing.expectEqualStrings("late.txt", app.diff.path(0));
+}
+
+test "diff pending: a source or session switch rejects the previous Git reply" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "switch-diff" });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(io);
+    defer peer.close(io);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    app.panel_show();
+    app.intent = .none;
+    var writer = peer.writer(io, &.{});
+    // Already readable, but the host pump has not yet run.
+    try writer.interface.writeAll(reply);
+    try link.perform(&app, &client, arena.allocator(), project);
+    app.diff.pick = .all;
+    _ = try link.read_connected(&app, &client, arena.allocator(), project);
+    try testing.expectEqual(0, app.diff.count);
+    app.diff.pick = .changes;
+    app.diff_pending = true;
+    try link.perform(&app, &client, arena.allocator(), project);
+    try testing.expect(app.diff.request != null);
+    try app.set_current("other");
+    try writer.interface.writeAll("{\"id\":2" ++ reply["{\"id\":1".len..]);
+    _ = try link.read_connected(&app, &client, arena.allocator(), project);
+    try testing.expectEqual(0, app.diff.count);
+    try testing.expect(app.diff.request == null);
+}

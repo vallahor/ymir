@@ -1439,10 +1439,6 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     const peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
     var writer = peer.writer(testing.io, &.{});
-    try writer.interface.writeAll(comptime git_reply(1, &.{ "root.txt", "b.txt" }) ++
-        git_reply(2, &.{ "a.txt", "w_a.txt" }) ++
-        git_reply(3, &.{ "root.txt", "b.txt" }) ++
-        git_reply(4, &.{ "a.txt", "w_a.txt" }));
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -1455,6 +1451,8 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     app.intent = .none;
     app.diff_pending = true;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try writer.interface.writeAll(comptime git_reply(1, &.{ "root.txt", "b.txt" }));
+    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
     try testing.expectEqual(2, app.diff.count);
     try testing.expectEqualStrings("root.txt", app.diff.path(0));
     app.diff.files[1].open = false;
@@ -1465,6 +1463,8 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     app.intent = .none;
     try testing.expect(app.diff_pending);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try writer.interface.writeAll(comptime git_reply(2, &.{ "a.txt", "w_a.txt" }));
+    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
     try testing.expectEqual(.changes, app.diff.pick);
     try testing.expectEqual(2, app.diff.count);
     try testing.expectEqualStrings("a.txt", app.diff.path(0));
@@ -1476,6 +1476,8 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     app.intent = .none;
     try testing.expect(app.diff_pending);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try writer.interface.writeAll(comptime git_reply(3, &.{ "root.txt", "b.txt" }));
+    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
     try testing.expectEqualStrings("root.txt", app.diff.path(0));
     try testing.expect(app.diff.files[0].open);
     try testing.expect(!app.diff.files[1].open);
@@ -1484,6 +1486,8 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
     app.activate_worker_tab(0);
     app.intent = .none;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try writer.interface.writeAll(comptime git_reply(4, &.{ "a.txt", "w_a.txt" }));
+    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
     try testing.expectEqualStrings("a.txt", app.diff.path(0));
     try testing.expect(!app.diff.files[0].open);
     try testing.expect(app.diff.files[1].open);
