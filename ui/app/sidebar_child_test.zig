@@ -1059,7 +1059,7 @@ fn text_color(s: *const Screen, tag: []const u8, text: []const u8) !ymui.command
 // reference: src/gui/app_worker_diff_test.odin:605 and :461 (recorded_worker_draw_counts: a
 //   polled worker draws +4 in the add color and -2 in the remove color, no "—"; a worker with no
 //   counts draws "—")
-test "sidebar worker rows: a running worker shows its transcript counts; no counts show a dash" {
+test "sidebar worker rows: a running worker shows its git counts; no counts show a dash" {
     var s = try Screen.init();
     defer s.deinit();
     try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
@@ -1070,8 +1070,13 @@ test "sidebar worker rows: a running worker shows its transcript counts; no coun
     _ = try s.text_box("child_0_0", "—");
     _ = try s.text_box("child_0_1", "—");
     const WorkerDiff = @import("WorkerDiff.zig");
-    const key: WorkerDiff.Key = .of(s.app.workers.states[0], &s.app.workers.meta[0]);
-    s.app.worker_diff.finish(.{ .id = "edits", .key = key }, .{ .added = 377, .deleted = 8 });
+    const candidate: WorkerDiff.Candidate = .of(
+        "edits",
+        s.app.workers.states[0],
+        &s.app.workers.meta[0],
+        s.app.wall_ms,
+    );
+    s.app.worker_diff.finish(candidate, s.app.wall_ms, .{ .counts = .{ .added = 377, .deleted = 8 } });
     try s.frame();
     try T.expectEqual(.success, try text_color(&s, "child_0_0", "+377"));
     try T.expectEqual(.danger, try text_color(&s, "child_0_0", "-8"));

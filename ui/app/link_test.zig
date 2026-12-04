@@ -2192,15 +2192,16 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
     try testing.expectEqualStrings("unsent draft", app.composer.text());
 }
 
-// reference: src/gui/app_worker_diff_test.odin:253 (test_worker_recorded_poll_matches_all_ledger:
-//   a poll gives a running worker the totals of its own recorded edits, as its All ledger)
-test "worker diff: a poll counts a running worker's recorded edits from its transcript" {
+// Lesson sidebar-git-counts (the old app's docs/lessons/worker-view/sidebar-git-counts.md): a
+// worker row counts the worker's Diff view read (`vcs/diff` with the worker), not its
+// transcript, and a refresh that fails keeps the count, marked pending.
+test "worker diff: a row counts the worker's vcs/diff read and keeps it after a failed refresh" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
     defer host.deinit(testing.io);
     var client: Client = try .init(gpa, testing.io, .{
-        .name = "worker-diff-poll",
+        .name = "worker-diff-git",
         .timeout_ms = TIMEOUT_MS,
     });
     defer client.deinit();
@@ -2208,51 +2209,29 @@ test "worker diff: a poll counts a running worker's recorded edits from its tran
     const peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
     var writer = peer.writer(testing.io, &.{});
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":5," ++
-        "\"snapshot\":{\"snapshot_seq\":5," ++
-        "\"session\":{\"id\":\"w\",\"status\":\"running\",\"last_seq\":5},\"items\":[" ++
-        "{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
-        "\"data\":{\"text\":\"first\"}}," ++
-        "{\"id\":\"w1\",\"kind\":\"file_change\",\"status\":\"completed\"," ++
-        "\"data\":{\"path\":\"src/a.odin\",\"kind\":\"modify\"," ++
-        "\"diff\":\"@@ -0,0 +1,2 @@\\n+one\\n+two\"}}," ++
-        "{\"id\":\"e1\",\"kind\":\"file_change\",\"status\":\"completed\"," ++
-        "\"data\":{\"path\":\"src/b.odin\",\"kind\":\"modify\"," ++
-        "\"diff\":\"@@ -1 +1 @@\\n-old\\n+new\"}}," ++
-        "{\"id\":\"r1\",\"kind\":\"file_change\",\"status\":\"completed\"," ++
-        "\"data\":{\"path\":\"src/b.odin\",\"kind\":\"modify\"," ++
-        "\"diff\":\"@@ -1 +1 @@\\n-new\\n+old\"}}," ++
-        "{\"id\":\"t1\",\"kind\":\"file_change\",\"status\":\"completed\"," ++
-        "\"data\":{\"path\":\"src/a_test.odin\",\"kind\":\"modify\"," ++
-        "\"diff\":\"@@ -0,0 +1,2 @@\\n+test\\n+only\"}}]}}}\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"diff\":\"\"," ++
+        "\"worktree\":\"wt\",\"base\":\"main\",\"files\":[" ++
+        "{\"path\":\"a.zig\",\"status\":\"modified\",\"added\":940,\"deleted\":33}," ++
+        "{\"path\":\"a_test.zig\",\"status\":\"added\",\"is_test\":true,\"added\":9}]}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{" ++
+        "\"code\":-32603,\"message\":\"Git diff failed, timed out, or exceeded its output limit.\"}}\n");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: App = .init(gpa);
     defer app.deinit();
     try app.set_current("root");
+    app.wall_ms = 1_800_000_000_000;
     try app.workers.update(.{ .session = "w", .state = "running" });
     try link.poll_worker_diffs(&app, &client, arena.allocator());
-    const counts = app.worker_diff.shown("w") orelse return error.TestExpectedCounts;
-    try testing.expect(counts.ready);
-    try testing.expectEqual(6, counts.added);
-    try testing.expectEqual(2, counts.deleted);
-    // A second worker's full snapshot fails. Its worktree still gives verified counts.
-    try app.workers.update(.{ .session = "other", .state = "running" });
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{" ++
-        "\"code\":-32603,\"message\":\"snapshot unavailable\"}}\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"diff\":\"\",\"worktree\":\"wt\"," ++
-        "\"files\":[{\"path\":\"a\",\"status\":\"modified\",\"added\":2,\"deleted\":3}]}}\n");
+    const counts = app.worker_diff.shown("w", false) orelse return error.TestExpectedCounts;
+    try testing.expectEqual(949, counts.added);
+    try testing.expectEqual(33, counts.deleted);
+    try testing.expect(counts.ready and !counts.pending);
+    // The next refresh fails: the count stays, marked pending.
+    app.wall_ms += @import("WorkerDiff.zig").REFRESH_MS;
     try link.poll_worker_diffs(&app, &client, arena.allocator());
-    const other = app.worker_diff.shown("other") orelse return error.MissingWorktreeCounts;
-    try testing.expectEqual(2, other.added);
-    try testing.expectEqual(3, other.deleted);
-    // The read leaves the worker's session again.
-    try testing.expectEqual(null, client.delivered_seq("w"));
-    var buffer: [8192]u8 = undefined;
-    var reader = peer.reader(testing.io, &buffer);
-    const subscribe = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
-    try testing.expect(std.mem.find(u8, subscribe, "\"method\":\"session/subscribe\"") != null);
-    const unsubscribe = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
-    try testing.expect(std.mem.find(u8, unsubscribe, "\"method\":\"session/unsubscribe\"") != null);
+    const kept = app.worker_diff.shown("w", false) orelse return error.CountDropped;
+    try testing.expectEqual(949, kept.added);
+    try testing.expectEqual(33, kept.deleted);
+    try testing.expect(kept.ready and kept.pending);
 }

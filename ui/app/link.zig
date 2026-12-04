@@ -922,84 +922,38 @@ fn load_recorded(app: *App, arena: Allocator) Error!void {
     app.use_recorded_source();
 }
 
-/// Reads the changed transcripts of the open session's workers for the counts of their sidebar
-/// rows, at most `WorkerDiff.READS_MAX` per call (src/gui/app_worker_diff.odin:84-169). A
-/// failed read leaves the row with the host's counts; only a lost link is an error.
+/// Reads the git counts of the open session's workers for the counts of their sidebar rows:
+/// each read is the worker's Diff view read (`vcs/diff` with the worker), at most
+/// `WorkerDiff.READS_MAX` per call, the most important due worker first. A failed read keeps
+/// the last count, pending; only a lost link is an error.
 pub fn poll_worker_diffs(app: *App, client: *Client, arena: Allocator) LinkError!void {
+    const session = app.current() orelse return;
+    const now_ms = app.wall_ms;
     var candidates: [WorkerDiff.ENTRIES_MAX]WorkerDiff.Candidate = undefined;
     const roster = app.workers.count;
     for (candidates[0..roster], 0..) |*candidate, index| {
         const i: u32 = @intCast(index);
-        candidate.* = .{
-            .id = app.workers.session_id(i),
-            .key = .of(app.workers.states[i], &app.workers.meta[i]),
-        };
+        candidate.* = .of(app.workers.session_id(i), app.workers.states[i], &app.workers.meta[i], now_ms);
     }
     var picks: [WorkerDiff.READS_MAX]u32 = undefined;
-    for (app.worker_diff.begin(candidates[0..roster], &picks)) |index| {
+    for (app.worker_diff.begin(candidates[0..roster], now_ms, &picks)) |index| {
         const candidate = candidates[index];
-        const counts = worker_counts(app, client, arena, candidate.id) catch |err| switch (err) {
-            error.Closed, error.NotConnected => |lost| return lost,
-            // The worker on screen reads its own timeline: the next poll counts it.
-            error.Loading => continue,
-            else => fallback: {
-                if (app.workers.meta[index].diff_ready) break :fallback null;
-                const session = app.current() orelse break :fallback null;
-                const result = client.call(arena, .@"vcs/diff", .{
-                    .session = session,
-                    .worker = candidate.id,
-                }) catch |failure| switch (failure) {
-                    error.Closed, error.NotConnected => |lost| return lost,
-                    else => break :fallback null,
-                };
-                if (result.shared or result.removed or result.truncated or result.worktree == null)
-                    break :fallback null;
-                var counts: WorkerDiff.Counts = .{};
-                for (result.files) |file| {
-                    counts.added +|= std.math.lossyCast(u32, file.added);
-                    counts.deleted +|= std.math.lossyCast(u32, file.deleted);
-                }
-                break :fallback counts;
-            },
+        const read: WorkerDiff.Read = read: {
+            const result = client.call(arena, .@"vcs/diff", .{
+                .session = session,
+                .worker = candidate.id,
+            }) catch |failure| switch (failure) {
+                error.Closed, error.NotConnected => |lost| return lost,
+                else => break :read .failed,
+            };
+            if (result.removed) break :read .gone;
+            const counts = WorkerDiff.count_result(arena, result) catch |err| switch (err) {
+                error.OutOfMemory, error.BadPatch, error.TooManyFiles => break :read .failed,
+            };
+            break :read .{ .counts = counts };
         };
-        app.worker_diff.finish(candidate, counts);
+        app.worker_diff.finish(candidate, now_ms, read);
     }
-}
-
-/// The recorded-edit totals of worker `id`. The worker on screen counts its own timeline with
-/// no read; another reads its transcript by subscribe, as its tab does, and leaves it again.
-fn worker_counts(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    id: []const u8,
-) (Error || error{ Loading, Subscribed })!WorkerDiff.Counts {
-    if (app.worker_loaded()) |loaded| {
-        if (std.mem.eql(u8, loaded, id)) {
-            switch (app.worker_load.state) {
-                .loading => return error.Loading,
-                .ready => return WorkerDiff.recorded_counts(
-                    arena,
-                    &app.worker_timeline,
-                    app.project_root(),
-                ),
-                else => {},
-            }
-        }
-    }
-    // The unsubscribe below would end another reader's events of this session.
-    if (client.delivered_seq(id) != null) return error.Subscribed;
-    const subscribed = try client.subscribe(arena, .{ .session = id, .snapshot = .full });
-    client.unsubscribe(arena, id) catch |err| switch (err) {
-        error.Closed, error.NotConnected => |lost| return lost,
-        else => {},
-    };
-    const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
-    if (!std.mem.eql(u8, snapshot.session.id, id)) return error.WrongSession;
-    var timeline: ymir_client.timeline.Timeline = .init(app.gpa);
-    defer timeline.deinit();
-    try timeline.load(arena, snapshot);
-    return WorkerDiff.recorded_counts(arena, &timeline, app.project_root());
 }
 
 /// `/ymir-trust` as a whole `turn/start` text: the agent trusts the session's working tree.
