@@ -206,6 +206,96 @@ test "backend_integration: route selection, discovery gating, and API-key isolat
     );
 }
 
+/// A fake child that keeps the model and effort of its last start.
+const StartCapture = struct {
+    start_count: u32 = 0,
+    model_buffer: [64]u8 = undefined,
+    model_len: u32 = 0,
+    effort_buffer: [16]u8 = undefined,
+    effort_len: u32 = 0,
+
+    fn ops(self: *StartCapture) Session.ChildOps {
+        return .{
+            .ctx = self,
+            .start_fn = start_fn,
+            .write_line_fn = write_fn,
+            .stop_fn = stop_fn,
+        };
+    }
+
+    fn start_fn(ctx: *anyopaque, options: Session.ChildStartOptions) Session.ChildStartResult {
+        const self: *StartCapture = @ptrCast(@alignCast(ctx));
+        if (options.model.len > self.model_buffer.len) return .{ .failed = "model too long" };
+        if (options.effort.len > self.effort_buffer.len) return .{ .failed = "effort too long" };
+        @memcpy(self.model_buffer[0..options.model.len], options.model);
+        self.model_len = @intCast(options.model.len);
+        @memcpy(self.effort_buffer[0..options.effort.len], options.effort);
+        self.effort_len = @intCast(options.effort.len);
+        self.start_count += 1;
+        return .ok;
+    }
+
+    fn write_fn(_: *anyopaque, _: []const u8) bool {
+        return true;
+    }
+
+    fn stop_fn(_: *anyopaque) void {}
+};
+
+// no reference test: Fable 5.2 is a new row of the Claude Code catalog
+test "backend_integration: claude-code lists Fable 5.2 and starts it at effort high" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+    const model = "claude-code/claude-fable-5-2";
+
+    var named = false;
+    for (claude_module.MODELS) |row| {
+        if (std.mem.eql(u8, row.id, "claude-fable-5-2")) {
+            try testing.expectEqualStrings("Claude Fable 5.2 (Claude Code)", row.name);
+            named = true;
+        }
+    }
+    try testing.expect(named);
+    try testing.expect(agent_module.listed(&claude_module.MODELS, model));
+
+    var child: StartCapture = .{};
+    var driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .@"claude-code",
+        .cwd = "/tmp",
+        .session_id = "s_fable",
+        .default_model = model,
+        .thinking_level = "high",
+        .test_child_ops = child.ops(),
+    });
+    defer driver.deinit();
+    const listed = try driver.agent().models(arena);
+    try testing.expect(agent_module.listed(listed, model));
+    try testing.expect(try driver.agent().usable(arena, model));
+
+    try driver.open();
+    try testing.expectEqual(1, child.start_count);
+    const values = try products.build_placeholder_values(arena, &products.CLAUDE_CODE, .{
+        .folder = "/tmp/ymir/backends/claude-code/s_fable",
+        .home = "/Users/alice",
+        .model = child.model_buffer[0..child.model_len],
+        .effort = child.effort_buffer[0..child.effort_len],
+    });
+    const argv = try descriptor.resolve_argv(arena, "claude", &products.CLAUDE_CODE, values);
+    const model_at = for (argv, 0..) |token, index| {
+        if (std.mem.eql(u8, token, "--model")) break index;
+    } else return error.NoModelFlag;
+    try testing.expectEqualStrings("claude-fable-5-2", argv[model_at + 1]);
+    const effort_at = for (argv, 0..) |token, index| {
+        if (std.mem.eql(u8, token, "--effort")) break index;
+    } else return error.NoEffortFlag;
+    try testing.expectEqualStrings("high", argv[effort_at + 1]);
+}
+
 // no reference test: grep for "backends" settings in a0301b53d found no override setting tests
 test "backend_integration: settings backends path and max_children overrides" {
     const gpa = testing.allocator;
