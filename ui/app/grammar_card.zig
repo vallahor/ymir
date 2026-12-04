@@ -17,6 +17,8 @@ const ymir_client = @import("ymir_client");
 
 const wire = ymir_client.wire;
 const Context = ymui.Context;
+const elements = ymui.elements;
+const div = elements.div;
 const Error = ymui.context.Error;
 const assert = std.debug.assert;
 
@@ -328,11 +330,11 @@ pub const GrammarCard = struct {
     pub fn draw(card: *GrammarCard, ctx: *Context) Error!?Answer {
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
-        _ = try ymui.column_begin(ctx, @src(), .{
-            .tag = "grammar_card",
-            .width = .{ .fixed = width },
-            .clip_x = true,
-        });
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const column = try tree.begin(ctx, div().at(@src()).flex_col().tag("grammar_card")
+            .w(.{ .fixed = width }).overflow_x_hidden());
+        defer column.end(ctx);
         _ = try ymui.label(ctx, @src(), card.heading(), .{
             .role = .bold,
             .color = .warning,
@@ -380,7 +382,6 @@ pub const GrammarCard = struct {
             _ = try ymui.label(ctx, @src(), card.hint(), .{ .color = .faint, .wrap = .none });
             break :blk null;
         };
-        ymui.column_end(ctx);
         return answer;
     }
 
@@ -389,7 +390,9 @@ pub const GrammarCard = struct {
     fn draw_buttons(card: *GrammarCard, ctx: *Context) Error!?Answer {
         assert(card.notice());
         var answer: ?Answer = null;
-        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "grammar_buttons", .gap = .sm });
+        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("grammar_buttons").gap(.sm));
+        defer row.end(ctx);
         switch (card.mode) {
             .offer => {
                 const installable = card.installable_count() > 0;
@@ -415,7 +418,6 @@ pub const GrammarCard = struct {
             },
             .hidden, .choose => unreachable,
         }
-        ymui.row_end(ctx);
         return answer;
     }
 
