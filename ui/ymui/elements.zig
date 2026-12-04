@@ -279,6 +279,14 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |x| x.border_override = rgba;
         return e;
     }
+    /// Dashes the border: `on` and `off` lengths in layout units. A dashed border has no fill
+    /// under it, as the fill would show in its gaps.
+    pub fn border_dash(e: Element, dash: command.Dash) Element {
+        assert(dash.on > 0);
+        assert(dash.off > 0);
+        if (extra_of(e)) |x| x.border_dash = dash;
+        return e;
+    }
     /// A pixel border drawn over the content: the padding takes no room for it.
     pub fn overlay_border(e: Element) Element {
         if (node_of(e)) |n| n.flags.overlay_border = true;
@@ -868,6 +876,8 @@ const Extra = struct {
     icon_size: ?command.IconSize = null,
     rotation: f32 = 0,
     border_override: ?command.Rgba = null,
+    /// The dashes from `border_dash`; null: a solid border.
+    border_dash: ?command.Dash = null,
     tooltip_text: []const u8 = "",
     tooltip_options: tooltip_file.Options = .{},
     tab_index: u16 = 0,
@@ -1968,6 +1978,7 @@ fn open_div(
         .fill_override = look.fill_override,
         .border_color = look.border_color,
         .border_override = x.border_override,
+        .border_dash = x.border_dash,
         .border = look.border,
         .radius = look.radius,
         .popup_shadow = node.flags.popup_shadow,
