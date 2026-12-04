@@ -204,7 +204,10 @@ fn section_kit(window: *Window) Element {
         .child(Label.small("RaisedCard, CenterRow:").text_color(.muted))
         .child(FoldSummary.new(.accent, 2))
         .child(ButtonBar.new().tag("comp_kit_bar").child(Label.small("ButtonBar:"))
-        .child(Label.small("Start chat")).child(Label.small("Start worktree"))));
+            .child(Label.small("Start chat")).child(Label.small("Start worktree")))
+        .child(Label.small("Tab:").text_color(.muted))
+        .child(div().tag("comp_kit_tabs").h(.{ .fixed = 30 }).gap(.tab_gap).bg(.tab_bar)
+        .child(elements.widget(.{ .lower = lower_tabs, .data = 0 }))));
     const head_id = ctx.make_id(@src(), .none) catch return .none;
     const hot_id = ctx.make_id(@src(), .none) catch return .none;
     const picked_id = ctx.make_id(@src(), .none) catch return .none;
@@ -266,6 +269,23 @@ fn section_kit(window: *Window) Element {
             .child(Label.small("ShimmerLabel:").text_color(.muted))
             .child(ShimmerLabel.new("Running", .{ .phase = 0.4, .width = 72 })),
     );
+}
+
+/// Tab: an active tab and an idle tab with an icon and a ×, as a tab strip draws them.
+fn lower_tabs(ctx: *Context, _: *Window, _: @import("id.zig").Id, _: Element) Error!void {
+    const labels = [_][]const u8{ "Main", "Notes" };
+    for (labels, 0..) |label, index| {
+        const tab = try components.Tab.begin(ctx, .{
+            .id = try ctx.make_id(@src(), .{ .number = index }),
+            .tag = if (index == 0) "comp_kit_tab_main" else "comp_kit_tab_notes",
+            .label = label,
+            .active = index == 0,
+            .icon = .file,
+            .close_tag = if (index == 0) "comp_kit_tab_close" else "comp_kit_tab_close_notes",
+            .join = if (index == 0) .flush_left else .curved,
+        });
+        _ = tab.end(ctx);
+    }
 }
 
 /// The kit of status marks and small controls: counts, chips, the spinner, the switch, the
