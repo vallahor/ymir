@@ -23,11 +23,6 @@ pub fn valid_args(args: []const []const u8) bool {
     return args.len == 1 and std.meta.stringToEnum(Subcommand, args[0]) != null;
 }
 
-/// Normalizes raw `/usage` text chunks collected from ACP into the printable stdout line.
-pub fn format_quota_output(raw: []const u8) []const u8 {
-    return std.mem.trim(u8, raw, " \t\r\n");
-}
-
 const Group = enum { @"Gemini Models", @"Claude and GPT models" };
 const Window = enum { weekly, @"5h" };
 const Bucket = struct { window: Window, remaining_fraction: f64, reset_time: []const u8 };
@@ -49,8 +44,11 @@ pub fn limits(
     const exe = (descriptor.find_executable(arena, io, &products.ANTIGRAVITY, env, path) catch
         return error.Unavailable) orelse return error.Unavailable;
     var child_env: std.process.Environ.Map = .init(arena);
-    for ([_][]const u8{ "HOME", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME" }) |k| {
-        if (env.get(k)) |v| child_env.put(k, v) catch return error.Unavailable;
+    const names = [_][]const u8{
+        "HOME", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    };
+    for (names) |name| {
+        if (env.get(name)) |value| child_env.put(name, value) catch return error.Unavailable;
     }
     const timeout: std.Io.Timeout = .{
         .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake },
@@ -126,7 +124,9 @@ pub fn run(
     }
 
     const quota = limits(init.arena.allocator(), init.io, init.environ_map, TIMEOUT_MS) catch {
-        try err_out.writeAll("Antigravity usage unavailable; check agy installation and sign-in.\n");
+        try err_out.writeAll(
+            "Antigravity usage unavailable; check agy installation and sign-in.\n",
+        );
         return 1;
     };
     for (quota.rows, quota.reset_text) |row, reset| {
@@ -180,15 +180,9 @@ test "backend_usage: read the four limits through the official CLI" {
 
 // no reference test: grep for "agy_usage" in a0301b53d found Odin src/runner/agy_usage.odin
 // with no unit test.
-test "backend_usage: argument validation and quota output formatting" {
+test "backend_usage: argument validation" {
     try testing.expect(valid_args(&.{"usage"}));
     try testing.expect(!valid_args(&.{}));
     try testing.expect(!valid_args(&.{"status"}));
     try testing.expect(!valid_args(&.{ "usage", "--extra" }));
-
-    try testing.expectEqualStrings(
-        "5h: 12% used\nweekly: 4% used",
-        format_quota_output("  \n\r5h: 12% used\nweekly: 4% used\r\n  "),
-    );
-    try testing.expectEqualStrings("", format_quota_output("   \n\t\r  "));
 }

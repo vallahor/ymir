@@ -700,16 +700,11 @@ test "backend_integration: rate_limit allowed emits no note and allowed_warning 
 }
 
 // no reference test: grep for "antigravity usage" CLI test in a0301b53d found none
-test "backend_integration: antigravity usage command args and output formatting" {
+test "backend_integration: antigravity usage command args and /usage passthrough" {
     try testing.expect(usage_cli.valid_args(&.{"usage"}));
     try testing.expect(!usage_cli.valid_args(&.{}));
     try testing.expect(!usage_cli.valid_args(&.{"quota"}));
     try testing.expect(!usage_cli.valid_args(&.{ "usage", "extra" }));
-
-    try testing.expectEqualStrings(
-        "5-hour: 10% used\nWeekly: 2% used",
-        usage_cli.format_quota_output("\n  5-hour: 10% used\nWeekly: 2% used \r\n"),
-    );
 
     const blocks = products.usage_prompt_blocks();
     try testing.expect(products.is_usage_passthrough(&products.ANTIGRAVITY, blocks));
