@@ -1253,7 +1253,8 @@ test "harness bash: a direct call's cap decides on the relative text, not on the
     const arena = fixture.arena_state.allocator();
     // Each stream stays in memory; both raw are over the cap, both relative are far under it.
     const line_bytes = fixture.root.len + "/x\n".len;
-    const count = @min(40_000 / line_bytes, 900);
+    // A typed count: @min with the 900 bound alone infers u10, and 2 * count overflows.
+    const count: usize = @min(40_000 / line_bytes, 900);
     try testing.expect(2 * count * line_bytes > 51_200);
     const command = try arena.print(
         "{{\"command\":\"for i in $(seq 1 {d}); do echo \\\"$PWD/x\\\"; " ++
