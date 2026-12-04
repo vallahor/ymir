@@ -681,6 +681,7 @@ fn draw_button(
     variant: ymui.Button.Variant,
 ) ymui.context.Error!bool {
     return ymui.Button.draw(ctx, @src(), label, .{
+        .key = .{ .text = tag },
         .tag = tag,
         .variant = variant,
         .size = .large,
