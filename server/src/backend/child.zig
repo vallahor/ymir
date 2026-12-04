@@ -504,6 +504,17 @@ fn child_profile(
     };
 }
 
+/// The profile that a child spawns under: a model proxy never spawns without its profile.
+fn spawn_profile(
+    confinement: descriptor.Confinement,
+    profile: ?*const Profile,
+) error{SandboxMissing}!?*const Profile {
+    return switch (confinement) {
+        .session_switch => profile,
+        .model_proxy => profile orelse error.SandboxMissing,
+    };
+}
+
 /// True when `guard` wraps a child in an OS sandbox here.
 fn sandbox_works(guard: *const Guard) bool {
     return guard.available and guard.kind != .passthrough;
@@ -821,7 +832,12 @@ pub fn start(
     );
     const profile = try child_profile(arena, io, desc, &plan, self.session_folder.folder);
     const model_proxy = desc.confinement == .model_proxy;
-    assert(!model_proxy or profile != null);
+    const built = if (profile) |*p| p else null;
+    const spawn_with = spawn_profile(desc.confinement, built) catch |err| {
+        const why = "no sandbox profile was built";
+        error_msg.* = format_sandbox_refusal(error_buf, desc.product, why);
+        return err;
+    };
 
     var missing: Capabilities = .empty;
     guard_module.spawn(
@@ -830,7 +846,7 @@ pub fn start(
         loop,
         plan.guard,
         .{
-            .profile = if (profile) |*p| p else null,
+            .profile = spawn_with,
             .options = .{
                 .argv = plan.argv,
                 .env = env_entries,
@@ -2323,6 +2339,18 @@ test "backend_child: a model proxy does not start without an OS sandbox" {
 }
 
 // no reference test: backend/child.zig is new in this repo and absent at a0301b53d
+// no reference test: the model proxy profile is new (antigravity-permissions-review.md)
+test "backend_child: a model proxy without its profile is refused, not spawned bare" {
+    try std.testing.expectError(error.SandboxMissing, spawn_profile(.model_proxy, null));
+    const profile: Profile = .{};
+    try std.testing.expectEqual(
+        @as(?*const Profile, &profile),
+        try spawn_profile(.model_proxy, &profile),
+    );
+    const none = try spawn_profile(.session_switch, null);
+    try std.testing.expectEqual(@as(?*const Profile, null), none);
+}
+
 test "backend_child: max_children cap refuses extra child and frees slot on exit" {
     if (IS_WINDOWS) return;
     const gpa = std.testing.allocator;

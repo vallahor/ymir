@@ -128,7 +128,8 @@ codemode. Done:
 - **No OS sandbox: no start.** Where the guard is not available (or passthrough), `child.start`
   returns `error.SandboxMissing` before any folder or process, with the model-visible text
   `Antigravity runs only inside ymir's OS sandbox, and the sandbox does not work here: <why>`
-  (`format_sandbox_refusal`).
+  (`format_sandbox_refusal`). A model proxy without its built profile is refused the same way
+  (`spawn_profile`, why: `no sandbox profile was built`), never spawned bare.
 - **Nameless `tool_call`.** `decode_update` opens a tool for every `tool_call`, also with no
   name and no title (it maps to `tool`, so the session stops the child). With no name, only an
   exact codemode title passes: the tool name or `Run <tool name>` (`map_tool_name`). The old
@@ -140,7 +141,17 @@ codemode. Done:
   does not ask before every native tool: the flag stays, and the sandbox and the stop on the
   first native tool are the guards.
 
-Open: the bwrap reveal binds have no Linux run here.
+The profile that the code writes for agy (HOME, the worktree as project, a stand-in state
+folder) is in `.ymir/local/runs/yw_6ec0dd9bd009df7c/agy-profile-code.sb`. agy 1.5.24 answers
+ACP `initialize` and `session/new` under it.
+
+Open:
+
+- The bwrap reveal binds have no Linux run here.
+- Reads are a deny list: agy can still read user folders that are not the project, ymir's state
+  or a floor secret (for example another checkout under `~/projects`).
+- The MCP sockets of all ymir sessions are in `/private/tmp/ymir-mcp-*`, outside the hides: agy
+  can connect to another session's socket (same user; that session's policy still applies).
 
 ## Lane (the plan before the status above)
 
