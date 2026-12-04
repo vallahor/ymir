@@ -1094,8 +1094,10 @@ fn app_loop(
             else if (frames_max != null) .forced else null;
             frames += 1;
             const before = app.host_status.state;
+            const had_diff = app.diff_pending and app.panels.shown(.right);
             const had_host_work = ymir_app.link.has_pending_work(app);
             connection.perform(app, arena, renderer.now_ms());
+            if (had_diff and !app.diff_pending) pending = .intent;
             if (app.host_status.state != before) pending = .host;
             if (had_host_work and !ymir_app.link.has_pending_work(app)) pending = .intent;
             // New worker counts draw; a worker behind the read budget gets the next poll.
@@ -1144,6 +1146,9 @@ fn app_loop(
         else
             due;
         if (app.current() != null) if (app.status.usage.wait_ms(clock)) |delay| {
+            timeout_ms = @min(timeout_ms orelse delay, delay);
+        };
+        if (HostConnection.online(app)) if (connection.client.diff_wait_ms()) |delay| {
             timeout_ms = @min(timeout_ms orelse delay, delay);
         };
         if (connection.wait_ms(app, renderer.now_ms())) |delay| {
