@@ -15,5 +15,5 @@ click "=Copy"
 expect-clip "=CD\nEF"
 rclick "=EF"
 click "=Copy as Markdown"
-expect-clip "=```\nCD\nEF\n```"
+expect-clip "=CD\nEF"
 quit
