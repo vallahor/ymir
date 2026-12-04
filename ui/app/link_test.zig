@@ -1644,6 +1644,128 @@ test "worker timeline: a finished worker with no session reads its transcript by
     try testing.expectEqualStrings("audit worker", app.worker_label(0));
 }
 
+/// Applies the events that came, up to a limit.
+fn drain_events(app: *App, client: *Client, scratch: std.mem.Allocator) !u32 {
+    var applied: u32 = 0;
+    for (0..16) |_| {
+        const message = try client.poll_message(scratch) orelse return applied;
+        if (try link.apply(app, scratch, message) == .applied) applied += 1;
+    }
+    return error.TooManyMessages;
+}
+
+/// Lets the next ask for a run's events come due, then performs it.
+fn poll_worker(
+    t: *Testing,
+    ctx: *Context,
+    app: *App,
+    client: *Client,
+    scratch: std.mem.Allocator,
+) !void {
+    _ = try t.settle(ctx, app);
+    t.clock_ms += app_file.WORKER_POLL_MS;
+    _ = try t.settle(ctx, app);
+    try testing.expectEqual(app_file.Intent.worker_poll, app.intent);
+    try link.perform(app, client, scratch, .{ .id = "project" });
+}
+
+// reference: src/gui/app_workers.odin:902 (worker_tick reads the worker's transcript again while
+// it runs). The user's capture of 2026-12-04: "Thinking for 27m 11s" stayed the last row while
+// the worker ran dozens of tools; the host sends no event of a run read from its run folder.
+test "worker run: a run read from its run folder shows each new thought, tool row and result" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-run-poll",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000," ++
+        "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+        "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_r\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"u_1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"turn\":\"t1\",\"data\":{\"text\":\"Scan the tree.\"}}," ++
+        "{\"id\":\"r_1\",\"kind\":\"reasoning\",\"status\":\"running\",\"turn\":\"t1\"," ++
+        "\"data\":{\"text\":\"Plan the scan.\"}}]}}}\n");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "yw_r", .state = "running" });
+    app.open_worker(0);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(2, app.worker_timeline.row_count());
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(100, 30));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Thinking") != null);
+
+    // The thought ends and a tool starts.
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"last_seq\":1}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":2," ++
+        "\"type\":\"item.completed\",\"item\":\"r_1\",\"data\":{\"id\":\"r_1\"," ++
+        "\"kind\":\"reasoning\",\"status\":\"completed\",\"turn\":\"t1\"," ++
+        "\"data\":{\"text\":\"Plan the scan.\"}}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":3," ++
+        "\"type\":\"item.started\",\"item\":\"c_1\",\"data\":{\"id\":\"c_1\"," ++
+        "\"kind\":\"tool_call\",\"status\":\"running\",\"turn\":\"t1\"," ++
+        "\"data\":{\"tool\":\"bash\",\"args\":{\"command\":\"ls -la src\"}}}}}\n");
+    try poll_worker(&t, ctx, &app, &client, scratch);
+    try testing.expectEqual(2, try drain_events(&app, &client, scratch));
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(3, app.worker_timeline.row_count());
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Thought\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Thinking") == null);
+    try testing.expect(
+        std.mem.find(u8, t.recorded(), "1 tool · ran 1 command · 1 running\"") != null,
+    );
+
+    // The tool's result, then the next tool.
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"last_seq\":3}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":4," ++
+        "\"type\":\"item.completed\",\"item\":\"c_1\",\"data\":{\"id\":\"c_1\"," ++
+        "\"kind\":\"tool_call\",\"status\":\"completed\",\"turn\":\"t1\"," ++
+        "\"data\":{\"tool\":\"bash\",\"args\":{\"command\":\"ls -la src\"}," ++
+        "\"output\":\"main.zig\\n\"}}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":5," ++
+        "\"type\":\"item.started\",\"item\":\"c_2\",\"data\":{\"id\":\"c_2\"," ++
+        "\"kind\":\"tool_call\",\"status\":\"running\",\"turn\":\"t1\"," ++
+        "\"data\":{\"tool\":\"bash\",\"args\":{\"command\":\"wc -l src/main.zig\"}}}}}\n");
+    try poll_worker(&t, ctx, &app, &client, scratch);
+    try testing.expectEqual(2, try drain_events(&app, &client, scratch));
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(4, app.worker_timeline.row_count());
+    try testing.expect(
+        std.mem.find(u8, t.recorded(), "2 tools · ran 2 commands · 1 running\"") != null,
+    );
+
+    // The worker ends: one more ask brings its last events, then the asks stop.
+    try app.workers.update(.{ .session = "yw_r", .state = "done" });
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"last_seq\":5}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"yw_r\",\"seq\":6," ++
+        "\"type\":\"item.started\",\"item\":\"a_1\",\"data\":{\"id\":\"a_1\"," ++
+        "\"kind\":\"agent_message\",\"status\":\"completed\",\"turn\":\"t1\"," ++
+        "\"data\":{\"text\":\"Scan done.\"}}}}\n");
+    try poll_worker(&t, ctx, &app, &client, scratch);
+    try testing.expectEqual(1, try drain_events(&app, &client, scratch));
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Scan done.") != null);
+    t.clock_ms += 10 * app_file.WORKER_POLL_MS;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent.none, app.intent);
+}
+
 // reference: src/gui/app_worker_refresh_test.odin:485 (worker_tab_label uses worker name at once)
 test "worker objective: workers/list name shows on tab at once and survives empty session/read" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

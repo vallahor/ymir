@@ -2048,6 +2048,7 @@ const Runner = struct {
             .write_setting => |chosen| return runner.log_setting(chosen),
             .none,
             .worker_read,
+            .worker_poll,
             .more_sessions,
             .create,
             .start_chat,
@@ -2240,7 +2241,7 @@ const Runner = struct {
         // A chat path chip is a file chip when the Files host has the file.
         if (runner.files_host) |host| try link.paths_exist(app, host.client, arena, host.session);
         switch (intent) {
-            .none, .grammars_status, .grammars_install, .grammars_never => {},
+            .none, .grammars_status, .grammars_install, .grammars_never, .worker_poll => {},
             .worker_read => try runner.load_scripted_worker(arena),
             .set_worker_model => |pick| try runner.perform_scripted_set_worker_model(arena, pick),
             // The scripted host does not serve `session/close`.
