@@ -3520,6 +3520,112 @@ test "timeline view: unwrapped code block clips overflow until wrap toggle is cl
     try testing.expect(std.mem.find(u8, wrapped, "LASTWORD") != null);
 }
 
+// no reference test: the reference clips a script line at the card's right edge; user
+// decision 2026-12-04 (this task): a script line wraps at the card with a hanging indent.
+test "script card: a long script line wraps inside the card under its indent" {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    try line.appendSlice(gpa, "    local value = w00");
+    for (1..40) |n| try line.print(gpa, " + w{d:0>2}", .{n});
+    try line.appendSlice(gpa, " + LASTWORD");
+    const fields = try std.mem.concat(gpa, u8, &.{
+        "\"args\":{\"code\":\"tools.edit{path=\\\"a.zig\\\", oldText=[=[\\n",
+        line.items,
+        "\\n]=]}\"},\"output\":\"done\"",
+    });
+    defer gpa.free(fields);
+    var f = try MarkdownFrame.init_tool("codemode", fields, "completed");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    const result = try f.frame();
+    const card = try tag_box(&f, "markdown_fence");
+    var first: ?ymui.metrics.Rect = null;
+    var first_len: usize = 0;
+    var last: ?ymui.metrics.Rect = null;
+    var rows: u32 = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        const text = result.bytes(cmd.kind.text.text);
+        if (std.mem.find(u8, text, " + w") == null and !std.mem.endsWith(u8, text, "LASTWORD")) {
+            continue;
+        }
+        rows += 1;
+        // No glyph of the line passes the card's right edge.
+        try testing.expect(cmd.box.x + cmd.box.width <= card.x + card.width);
+        try testing.expect(cmd.box.x >= card.x);
+        if (std.mem.startsWith(u8, text, "local value")) {
+            first = cmd.box;
+            first_len = text.len;
+        }
+        if (std.mem.endsWith(u8, text, "LASTWORD")) last = cmd.box;
+    }
+    try testing.expect(rows >= 2);
+    const head = first orelse return error.LabelNotShown;
+    const tail = last orelse return error.LabelNotShown;
+    try testing.expect(tail.y > head.y);
+    // A mono column: the advance of one letter of the first row's label.
+    const column = head.width / @as(f32, @floatFromInt(first_len));
+    // The first row starts after its 4-column indent; a continuation row 2 columns further.
+    try testing.expectApproxEqAbs(head.x + 2 * column, tail.x, 0.01);
+    // Copy keeps the script's bytes.
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
+    const code = try std.mem.concat(gpa, u8, &.{
+        "tools.edit{path=\"a.zig\", oldText=[=[\n", line.items, "\n]=]}",
+    });
+    defer gpa.free(code);
+    // The test renderer keeps the start of a copy.
+    const kept = @min(code.len, ymui.testing.clipboard_bytes_max);
+    try testing.expectEqualStrings(code[0..kept], f.renderer.clipboard_text());
+}
+
+// no reference test: user report 2026-12-04, a running script card lost the end of line 1
+// and all of line 2.
+test "script card: a running script shows every line of its script, wrapped" {
+    const script = "local r = tools.bash({command=\"zig build test -Dgui -j2 " ++
+        "-Dfilter='sideways bar' --summary all 2>&1 | grep -E 'run test|error' | head; " ++
+        "echo EXIT ${PIPESTATUS[0]}\", timeout=1800},{structured=true})\n" ++
+        "text(r.text or r.tail)";
+    // The script streams in: the card first draws its first 100 bytes, then all of it.
+    const partial = try gpa.print("\"args\":{{\"code\":{f}}}", .{
+        std.json.fmt(script[0..100], .{}),
+    });
+    defer gpa.free(partial);
+    var f = try MarkdownFrame.init_tool("codemode", partial, "running");
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.record();
+    const json = try f.arena.allocator().print(
+        "{{\"snapshot_seq\":2," ++
+            "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":2}}," ++
+            "\"items\":[{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"running\"," ++
+            "\"data\":{{\"tool\":\"codemode\",\"args\":{{\"code\":{f}}}}}}}]}}",
+        .{std.json.fmt(script, .{})},
+    );
+    try f.load(json);
+    _ = try f.record();
+    const result = try f.frame();
+    const card = try tag_box(&f, "markdown_fence");
+    var drawn: std.ArrayList(u8) = .empty;
+    defer drawn.deinit(gpa);
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
+        const text = result.bytes(cmd.kind.text.text);
+        if (std.mem.find(u8, script, text) == null) continue;
+        try testing.expect(cmd.box.x + cmd.box.width <= card.x + card.width);
+        for (text) |byte| if (byte != ' ') try drawn.append(gpa, byte);
+    }
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    for (script) |byte| if (byte != ' ' and byte != '\n') try want.append(gpa, byte);
+    try testing.expectEqualStrings(want.items, drawn.items);
+}
+
 /// A 1000 px wide frame of `turns` turns: a user message "Question <n>" and a reply
 /// "Answer <n>". The column is 704 px wide, so 148 px of room stay at its left.
 fn rail_frame(turns: u32, reply_lines: u32) !MarkdownFrame {

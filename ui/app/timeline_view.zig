@@ -1978,7 +1978,7 @@ pub const View = struct {
             const wraps = view.fence_wraps(.{
                 .row = head.row,
                 .start = head.block_start,
-            }, layout.wrap_lines);
+            }, layout.wrap_lines or head.input);
             var widest: f32 = 0;
             var j = i;
             while (j < lines.len) : (j += 1) {
@@ -2693,6 +2693,39 @@ pub const View = struct {
         }
     }
 
+    /// The pieces of wrapped input line `content` at `width`. The text after the indent wraps
+    /// at the width less the hang (`input_hang`): the first piece keeps the indent, each
+    /// continuation piece draws at the hang, and no piece passes `width`.
+    fn add_input_pieces(
+        view: *View,
+        gpa: Allocator,
+        measure: MeasureText,
+        base: Line,
+        content: []const u8,
+        width: f32,
+    ) Allocator.Error!void {
+        var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        const cell_w = measure.function(measure.renderer, .mono, " ").width;
+        const hang = input_hang(content, cell_w, width);
+        if (hang == 0) {
+            const runs = plain_runs(content, .mono, &runs_buffer);
+            return view.add_pieces(gpa, measure, base, content, runs, width);
+        }
+        const lead: u32 = @intCast(input_indent(content));
+        const tail = content[lead..];
+        const runs = plain_runs(tail, .mono, &runs_buffer);
+        view.pieces.clearRetainingCapacity();
+        try text_wrap.wrap(gpa, measure, tail, runs, width - hang, &view.pieces);
+        try view.cached.ensureUnusedCapacity(gpa, view.pieces.items.len);
+        for (view.pieces.items, 0..) |piece, index| {
+            var line = base;
+            line.piece_start = if (index == 0) 0 else lead + piece.start;
+            line.piece_end = lead + piece.end;
+            line.continued = index > 0;
+            view.cached.appendAssumeCapacity(line);
+        }
+    }
+
     /// The body's lines; false at `LINES_MAX`.
     fn add_lines(view: *View, gpa: Allocator, row: RowView, kind: LineKind, with_markdown: bool) Allocator.Error!bool {
         var lines: markdown.Lines = .init(row.body, with_markdown);
@@ -2804,9 +2837,10 @@ pub const View = struct {
         };
         if (!try view.add(gpa, header)) return false;
         const fence: BlockKey = .{ .row = row.index, .start = 0 };
-        const wrapped = layout.pixel_scale > 0 and view.fence_wraps(fence, layout.wrap_lines);
+        // A script line wraps unless its fence's Wrap is off: an edit's text must not hide
+        // past the card's edge.
+        const wrapped = layout.pixel_scale > 0 and view.fence_wraps(fence, true);
         const inner = layout.width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
-        var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
         var lines: markdown.Lines = .init(input, false);
         while (lines.next()) |line| {
             if (view.cached.items.len - view.row_start >= LINES_MAX) return false;
@@ -2821,8 +2855,7 @@ pub const View = struct {
                 .len = line.len,
             };
             if (wrapped) {
-                const runs = plain_runs(content, .mono, &runs_buffer);
-                try view.add_pieces(gpa, layout.measure, base, content, runs, inner);
+                try view.add_input_pieces(gpa, layout.measure, base, content, inner);
                 continue;
             }
             base.piece_end = line.len;
@@ -3327,6 +3360,26 @@ fn bullet_of(item: markdown.ListItem, buffer: *[16]u8) []const u8 {
 pub fn copy_text(row: RowView) []const u8 {
     const text = if (row.body.len > 0) row.body else row.title;
     return markdown.clip_utf8(text, COPY_BYTES_MAX);
+}
+
+/// The columns a continuation piece of a wrapped input line starts right of the line's indent:
+/// the hanging indent that marks it as a continuation.
+const INPUT_HANG_COLUMNS: u32 = 2;
+
+/// The x from the text's left edge where the continuation pieces of wrapped input line
+/// `content` start: its indent and INPUT_HANG_COLUMNS. Zero, no hang: the line has only its
+/// indent, or the hang leaves less than half of `width` to the text.
+fn input_hang(content: []const u8, cell_w: f32, width: f32) f32 {
+    const lead = input_indent(content);
+    if (lead == content.len) return 0;
+    const columns = markdown.tab_fwd(content, lead) + INPUT_HANG_COLUMNS;
+    const hang = @as(f32, @floatFromInt(columns)) * cell_w;
+    return if (hang * 2 > width) 0 else hang;
+}
+
+/// The bytes of the indent of `content`: its leading spaces and tabs.
+fn input_indent(content: []const u8) usize {
+    return std.mem.findNone(u8, content, " \t") orelse content.len;
 }
 
 /// The piece of `content` that a wrapped line shows.
@@ -4779,7 +4832,7 @@ fn draw_fence(
     const pad_x = rich.FENCE_PAD_X * scale;
     const view_w = @max(width - 2 * pad_x, 0);
     const cell_w = ctx.text_advance(.mono, " ");
-    const wrapped = view.fence_wraps(key, wrap_lines);
+    const wrapped = view.fence_wraps(key, wrap_lines or initial.input);
     const card = try ctx.make_id(@src(), .{ .number = first });
     const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card)
         .tag("markdown_fence").flex_col().bg(ctx.options.theme.title_fill).rounded(.card)
@@ -4950,6 +5003,15 @@ fn draw_fence(
                     code_of(view, line, row),
                 );
             } else {
+                const hang = if (line.input and line.continued)
+                    input_hang(view_part_of(view, line, row), cell_w, view_w)
+                else
+                    0;
+                if (hang > 0) {
+                    var tree = elements.open(ctx);
+                    defer tree.close();
+                    try tree.lower(ctx, div().w(.{ .fixed = hang }));
+                }
                 if (piece.len > 0) {
                     view.selection.add_run(.{
                         .box = lane,
@@ -4961,7 +5023,7 @@ fn draw_fence(
                         },
                         .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
                         .role = .mono,
-                        .left_inset = pad_x,
+                        .left_inset = pad_x + hang,
                     });
                 }
                 try draw_fence_code(
