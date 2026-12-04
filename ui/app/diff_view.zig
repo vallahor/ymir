@@ -460,6 +460,7 @@ pub const DiffView = struct {
     rows: patch.Store = .{},
     body: body_file.Body = .{},
     find: DiffFind = .{},
+    request: ?@import("DiffPending.zig") = null,
     /// A diff load waits: Refresh spins (src/gui/app_panel.odin:387).
     loading: bool = false,
     wants_refresh: bool = false,
@@ -901,7 +902,7 @@ pub const DrawOptions = struct {
 pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) Error!Action {
     const width = options.width;
     const sizes: Sizes = .of(&ctx.metrics);
-    view.loading = options.loading;
+    view.loading = options.loading or view.request != null;
     const pane_id = try ctx.make_id(@src(), .none);
     const pane = try elements.open(ctx).begin_and_close(ctx, div().with_id(pane_id)
         .tag("diff_view").flex_col().w(.grow).h(.grow));
@@ -912,6 +913,12 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     if (view.worker.active) try draw_worker_source_context(view, ctx, sizes, pane_width);
     if (try source_menu(view, ctx, options.turns)) view.wants_refresh = true;
     if (try base_menu(view, ctx)) view.wants_refresh = true;
+    if (view.request != null) {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().at(@src()).tag("diff_refreshing").w(.grow).px(.md).py(.xs)
+            .child(elements.text("Refreshing diff…").text_role(.small).text_color(.muted)));
+    }
     if (view.truncated) {
         var tree = elements.open(ctx);
         defer tree.close();
@@ -923,8 +930,8 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     }
     const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).h(.grow));
     const visible = view.visible_count();
-    const show_empty = view.error_len > 0 or
-        (view.source != .pending and visible == 0);
+    const show_empty = view.request == null and (view.error_len > 0 or
+        (view.source != .pending and visible == 0));
     const files_action: Action = if (show_empty) empty: {
         var empty_buf: [192]u8 = undefined;
         var tree = elements.open(ctx);
@@ -1980,7 +1987,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         .tag("diff_list").flex_col().w(.grow).h(.grow).overflow_hidden());
     // While a load runs the toolbar spins; the source's own empty text shows after it. With
     // no load (no session yet) the panel is the session's: src/gui/app_panel.odin:192,236.
-    const empty = options.project_open and view.count == 0 and !options.loading;
+    const empty = options.project_open and view.count == 0 and !view.loading;
     if (empty and ctx.metrics.unit == .pixel) {
         try elements.mount(ctx, DiffView, view, render_empty);
     }

@@ -55,13 +55,14 @@ test "diff pending: input draws within 50 ms while the Git reply takes two secon
     try testing.expectEqualStrings("typing", app.composer.text());
     try testing.expect(elapsed < 50);
     try testing.expect(app.diff.loading);
+    try testing.expect(std.mem.find(u8, frames.recorded(), "Refreshing diff…") != null);
     try testing.expect(std.mem.find(u8, frames.recorded(), "prior.txt") != null);
     try future.await(io);
     try testing.expect(try link.read_connected(&app, &client, arena.allocator(), project));
     try testing.expectEqualStrings("late.txt", app.diff.path(0));
 }
 
-test "diff pending: a source switch rejects the previous Git reply" {
+test "diff pending: a source or session switch rejects the previous Git reply" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var host = try FakeHost.init(io);
     defer host.deinit(io);
@@ -84,4 +85,13 @@ test "diff pending: a source switch rejects the previous Git reply" {
     app.diff.pick = .all;
     _ = try link.read_connected(&app, &client, arena.allocator(), project);
     try testing.expectEqual(0, app.diff.count);
+    app.diff.pick = .changes;
+    app.diff_pending = true;
+    try link.perform(&app, &client, arena.allocator(), project);
+    try testing.expect(app.diff.request != null);
+    try app.set_current("other");
+    try writer.interface.writeAll("{\"id\":2" ++ reply["{\"id\":1".len..]);
+    _ = try link.read_connected(&app, &client, arena.allocator(), project);
+    try testing.expectEqual(0, app.diff.count);
+    try testing.expect(app.diff.request == null);
 }

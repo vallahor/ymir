@@ -195,6 +195,10 @@ pub const Client = struct {
     pending_head: u32 = 0,
     subscriptions: [SUBSCRIPTIONS_MAX]Subscription = undefined,
     subscription_count: u32 = 0,
+    /// Only the latest Git request can complete. Both socket readers route its line here.
+    diff_id: ?i64 = null,
+    diff_deadline: Io.Timeout = .none,
+    diff_line: std.ArrayList(u8) = .empty,
     provider_usage: usage.Request = .{},
     last_error: RemoteError = .{},
     /// Before the handshake assume legacy support. Experimental methods require opt-in.
@@ -218,6 +222,7 @@ pub const Client = struct {
         client.close_link();
         client.gpa.free(client.read_buffer);
         client.out.deinit();
+        client.diff_line.deinit(client.gpa);
         client.scratch.deinit();
         client.pending_bytes.deinit(client.gpa);
         client.pending_ends.deinit(client.gpa);
@@ -277,6 +282,7 @@ pub const Client = struct {
 
     /// Ends the link; the subscriptions stay for `reconnect`.
     pub fn close_link(client: *Client) void {
+        client.cancel_diff();
         client.provider_usage = .{};
         if (client.pipe) |pipe| {
             pipe.close(client.io);
@@ -384,18 +390,7 @@ pub const Client = struct {
         comptime method: wire.Method,
         params: wire.Params(method),
     ) Error!wire.Result(method) {
-        // The host would answer method_not_found: the same error, with no round trip.
-        if (!client.served.contains(method)) {
-            client.set_last_error(method, .{
-                .code = METHOD_NOT_FOUND_CODE,
-                .message = NOT_SERVED_MESSAGE,
-                .data = .{ .kind = @tagName(wire.ErrorKind.method_not_found) },
-            });
-            return error.Remote;
-        }
-        const id = client.next_id;
-        client.next_id += 1;
-        try client.send_request(@tagName(method), id, params);
+        const id = try client.start_request(method, params);
         const deadline = client.deadline_from_now();
         var stale: u32 = 0;
         while (stale <= STALE_REPLIES_MAX) {
@@ -409,23 +404,12 @@ pub const Client = struct {
             if (client.provider_usage.receive(reply_id, client.scratch.allocator(), line)) {
                 continue;
             }
+            if (try client.receive_diff(reply_id, line)) continue;
             if (reply_id != id) {
                 stale += 1;
                 continue;
             }
-            const reply = std.json.parseFromSliceLeaky(Reply, arena, line, DECODE) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.BadMessage,
-            };
-            if (reply.@"error") |failure| {
-                client.set_last_error(method, failure);
-                return error.Remote;
-            }
-            const result = reply.result orelse return error.BadMessage;
-            return std.json.parseFromValueLeaky(wire.Result(method), arena, result, DECODE) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => error.BadMessage,
-            };
+            return client.decode_reply(arena, method, line);
         }
         return error.Backlog;
     }
@@ -472,9 +456,10 @@ pub const Client = struct {
     /// The message of `line`, or null for a line a reader skips: a reply (no method), or a
     /// durable event at or under its session's delivered seq (sent twice across a reconnect).
     fn take_message(client: *Client, arena: Allocator, line: []const u8) Error!?Message {
-        if (client.provider_usage.id != null) {
+        if (client.provider_usage.id != null or client.diff_id != null) {
             const head = client.decode_head(line) catch return error.BadMessage;
             if (head.method == null) {
+                if (try client.receive_diff(integer_id(head), line)) return null;
                 const scratch = client.scratch.allocator();
                 if (client.provider_usage.receive(integer_id(head), scratch, line)) return null;
             }
@@ -490,6 +475,83 @@ pub const Client = struct {
             .request, .unknown => {},
         }
         return message;
+    }
+
+    fn start_request(
+        client: *Client,
+        comptime method: wire.Method,
+        params: wire.Params(method),
+    ) Error!i64 {
+        // The host would answer method_not_found: the same error, with no round trip.
+        if (!client.served.contains(method)) {
+            client.set_last_error(method, .{
+                .code = METHOD_NOT_FOUND_CODE,
+                .message = NOT_SERVED_MESSAGE,
+                .data = .{ .kind = @tagName(wire.ErrorKind.method_not_found) },
+            });
+            return error.Remote;
+        }
+        const id = client.next_id;
+        client.next_id += 1;
+        try client.send_request(@tagName(method), id, params);
+        return id;
+    }
+
+    fn decode_reply(
+        client: *Client,
+        arena: Allocator,
+        comptime method: wire.Method,
+        line: []const u8,
+    ) Error!wire.Result(method) {
+        const reply = std.json.parseFromSliceLeaky(Reply, arena, line, DECODE) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadMessage,
+        };
+        if (reply.@"error") |failure| {
+            client.set_last_error(method, failure);
+            return error.Remote;
+        }
+        const result = reply.result orelse return error.BadMessage;
+        return std.json.parseFromValueLeaky(wire.Result(method), arena, result, DECODE) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => error.BadMessage,
+        };
+    }
+
+    pub fn begin_diff(client: *Client, params: wire.Params(.@"vcs/diff")) Error!i64 {
+        client.cancel_diff();
+        const id = try client.start_request(.@"vcs/diff", params);
+        client.diff_id = id;
+        client.diff_deadline = client.deadline_from_now();
+        return id;
+    }
+
+    pub fn cancel_diff(client: *Client) void {
+        client.diff_id = null;
+        client.diff_line.clearRetainingCapacity();
+    }
+
+    fn receive_diff(client: *Client, id: ?i64, line: []const u8) Error!bool {
+        if (id == null or id != client.diff_id) return false;
+        if (client.diff_line.items.len == 0) try client.diff_line.appendSlice(client.gpa, line);
+        return true;
+    }
+
+    /// Wake even if the host never writes the reply.
+    pub fn diff_wait_ms(client: *const Client) ?u32 {
+        if (client.diff_id == null) return null;
+        if (client.diff_line.items.len != 0) return 0;
+        const left = client.diff_deadline.toDurationFromNow(client.io) orelse return null;
+        return std.math.lossyCast(u32, left.raw.toMilliseconds());
+    }
+
+    pub fn take_diff(client: *Client, arena: Allocator) Error!?wire.Result(.@"vcs/diff") {
+        assert(client.diff_id != null);
+        const line = client.diff_line.items;
+        if (line.len == 0 and client.diff_wait_ms() != 0) return null;
+        defer client.cancel_diff();
+        if (line.len == 0) return error.Timeout;
+        return try client.decode_reply(arena, .@"vcs/diff", line);
     }
 
     fn find_subscription(client: *Client, session: []const u8) ?*Subscription {
