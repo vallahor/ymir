@@ -2298,6 +2298,7 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
     try h.start(&replies, false);
     defer h.close();
     h.native.config.pricer = db_pricer.pricer();
+    h.retry_clock.set_wall_ms(1_800_000_000_000);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [128]u8 = undefined;
@@ -2336,6 +2337,9 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
     // Read the same rows as the benchmark, not the live totals or telemetry.
     var reader = try Sqlite.Db.open(database_path, .read_only);
     defer reader.close();
+    var attempts = try reader.prepare("SELECT request_start_ms, request_end_ms, first_token_ms " ++
+        "FROM provider_request WHERE kind='answer' ORDER BY n");
+    defer attempts.finalize();
     var rows = try reader.prepare("SELECT data FROM agent_message ORDER BY n");
     defer rows.finalize();
     const Role = enum { user, assistant, toolResult };
@@ -2377,7 +2381,11 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
         const started = parsed.value.request_start_ms orelse return error.MissingRequestStart;
         const ended = parsed.value.request_end_ms orelse return error.MissingRequestEnd;
         const first = parsed.value.first_token_ms orelse return error.MissingFirstToken;
-        try testing.expect(started > 0);
+        try testing.expect(try attempts.step());
+        try testing.expectEqual(1_800_000_000_000, started);
+        try testing.expectEqual(started, attempts.column_int(0));
+        try testing.expectEqual(ended, attempts.column_int(1));
+        try testing.expectEqual(first, attempts.column_int(2));
         try testing.expect(started <= first and first <= ended);
         const usage = parsed.value.usage orelse return error.MissingAnswerUsage;
         try testing.expectEqualStrings("fake/m", parsed.value.model orelse "");
@@ -2401,6 +2409,7 @@ test "agent core: fake provider usage and cost reach session.db per answer" {
         }
     }
     try testing.expect(!try rows.step());
+    try testing.expect(!try attempts.step());
 }
 
 // reference: src/harness/harness_test.odin:276
