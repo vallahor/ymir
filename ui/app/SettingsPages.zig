@@ -146,6 +146,59 @@ pub fn set_trigger_symbol(table: *state.TriggerTable, index: usize, symbol: u21)
     return true;
 }
 
+/// Local dictation needs no host session or provider credential.
+pub fn draw_voice(ctx: *Context, cs: *ClientSettings) Error!void {
+    const Select = ymui.components.Select;
+    try SectionHeader.new("Microphone").show(ctx, @src());
+    _ = try SettingsRow.new("Voice input")
+        .description("Record into the composer. Audio stays on this device.").begin(ctx, @src());
+    if (try ymui.Toggle.draw(ctx, @src(), "", &cs.mic_enabled, .{ .tag = "mic_enabled" }))
+        ctx.refresh(@src());
+    SettingsRow.end(ctx);
+
+    _ = try SettingsRow.new("Transcription model")
+        .description("Uses the local sherpa-onnx engine and models in ~/.ymir.").begin(ctx, @src());
+    var model: u32 = @backingInt(cs.mic_model);
+    const models = [_][]const u8{ "Parakeet TDT v3", "Whisper Turbo" };
+    if ((try Select.new(&model, &models).tag("mic_model").show(ctx, @src())).changed) {
+        cs.mic_model = @fromBackingInt(@as(u8, @intCast(model)));
+        ctx.refresh(@src());
+    }
+    SettingsRow.end(ctx);
+
+    const inputs = &cs.inputs;
+    var labels: [Devices.MAX + 1][]const u8 = undefined;
+    labels[0] = "System default";
+    var selected: u32 = if (cs.mic_device == .default) 0 else std.math.maxInt(u32);
+    for (0..inputs.count) |i| {
+        labels[i + 1] = inputs.names[i][0..inputs.lengths[i]];
+        if (cs.mic_device == inputs.ids[i]) selected = @intCast(i + 1);
+    }
+    _ = try SettingsRow.new("Input device").begin(ctx, @src());
+    const device_select = Select.new(&selected, labels[0 .. 1 + inputs.count]).tag("mic_device")
+        .placeholder("Device unavailable");
+    if ((try device_select.show(ctx, @src())).changed) {
+        cs.mic_device = if (selected == 0) .default else inputs.ids[selected - 1];
+        ctx.refresh(@src());
+    }
+    SettingsRow.end(ctx);
+
+    const languages = [_][]const u8{
+        "Automatic", "English", "Portuguese", "German",  "Spanish",
+        "French",    "Italian", "Japanese",   "Chinese",
+    };
+    const whisper = cs.mic_model == .@"whisper-turbo";
+    _ = try SettingsRow.new("Language").description("Parakeet detects the language automatically.")
+        .begin(ctx, @src());
+    var language: u32 = if (whisper) @backingInt(cs.mic_language) else 0;
+    const lang_select = Select.new(&language, &languages).tag("mic_language").disabled(!whisper);
+    if ((try lang_select.show(ctx, @src())).changed) {
+        cs.mic_language = @fromBackingInt(@as(u8, @intCast(language)));
+        ctx.refresh(@src());
+    }
+    SettingsRow.end(ctx);
+}
+
 /// General page client rows: Notifications and Questions
 /// (reference: src/gui/app_settings.odin:419-429).
 pub fn draw_general(
