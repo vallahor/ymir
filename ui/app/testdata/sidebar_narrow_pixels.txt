@@ -18,14 +18,14 @@ text 101,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 135,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 44x70
 rectangle 10,84 44x94 color=background radius=card
-text 33,92 14x14 role=ui color=accent "⧉" icon=workflow
+text 33,92 14x14 role=ui color=accent "⋔" icon=workflow
 scissor_start 58,99 0x0
 scissor_end 0,0 0x0
 rectangle 14,114 36x30 color=selection radius=round tag=session_1
-text 33,122 14x14 role=ui color=focus "⧉" icon=workflow
+text 33,122 14x14 role=ui color=focus "⋔" icon=workflow
 scissor_start 58,129 0x0
 scissor_end 0,0 0x0
-text 33,152 14x14 role=ui color=warning "⧉" icon=workflow
+text 33,152 14x14 role=ui color=warning "⋔" icon=workflow
 scissor_start 58,159 0x0
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
