@@ -43,9 +43,10 @@ pub const PROJECTS_MAX: u32 = 32;
 /// A longer project name or branch shows its start.
 pub const NAME_BYTES_MAX: u32 = 64;
 /// The lines of the list: a row per session, a gap, a header and a "Show more" per project,
-/// Pinned header, No Project divider/header, and child worker / btw / oracle rows.
+/// Pinned header, No Project divider/header, child worker / btw / oracle rows, and the
+/// "+N more" and "N need you" rows of the open owner and each background owner.
 pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
-    4 + 3 * workers.WORKERS_MAX;
+    4 + 3 * workers.WORKERS_MAX + 2 * (workers.Background.OWNERS_MAX + 1);
 /// The bytes of a cut title.
 pub const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
@@ -294,6 +295,18 @@ pub const SideChild = struct {
     oracle: bool,
 };
 
+/// An owner's workers with no row each, as one count row below its worker rows.
+pub const WorkerRest = struct {
+    owner: u32,
+    kind: enum(u8) {
+        /// Live workers past the roster slots.
+        more,
+        /// Workers whose cleanup waits for a person.
+        need_you,
+    },
+    count: u32,
+};
+
 pub const Gap = enum(u8) { folder, folded };
 
 /// One line of the list.
@@ -304,6 +317,7 @@ pub const Line = union(enum) {
     session: SessionLine,
     child: Child,
     btw: SideChild,
+    rest: WorkerRest,
     more: More,
     gap: Gap,
     divider,
@@ -1502,6 +1516,19 @@ fn add_children(app: *App, owner: u32, card: bool) void {
             .card = card,
         });
     }
+    const counts = app.worker_counts(owner);
+    if (counts.more > 0) {
+        app.side.add(.{
+            .line = .{ .rest = .{ .owner = owner, .kind = .more, .count = counts.more } },
+            .card = card,
+        });
+    }
+    if (counts.need_you > 0) {
+        app.side.add(.{
+            .line = .{ .rest = .{ .owner = owner, .kind = .need_you, .count = counts.need_you } },
+            .card = card,
+        });
+    }
 }
 
 pub const Direction = enum(u8) { up, down };
@@ -1945,7 +1972,7 @@ fn line_height(sizes: Sizes, item: Item) f32 {
         .session => |s| sizes.row + (if (s.has_reason) sizes.reason else 0),
         .child => |c| sizes.worker + (if (c.has_detail) sizes.reason else 0),
         .btw => sizes.row,
-        .more => sizes.more,
+        .rest, .more => sizes.more,
         .divider => sizes.divider,
         .gap => |gap| switch (gap) {
             .folder => sizes.folder_gap,
@@ -2059,6 +2086,14 @@ fn draw_line(
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
         .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
+        .rest => |rest| {
+            var line: PlainLine = .{
+                .sizes = sizes,
+                .line = .{ .rest = .{ .rest = rest, .card = item.card } },
+                .at = at,
+            };
+            try elements.mount(ctx, PlainLine, &line, PlainLine.render);
+        },
         .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
         .gap => {
             var tree = elements.open(ctx);
@@ -2073,14 +2108,21 @@ fn draw_line(
     }
 }
 
-/// A line of the list with no state of its own: the Pinned header, a divider, or a project's
-/// Show more and Show less links. `at` is the line's index: it names the line's id.
+/// A line of the list with no state of its own: the Pinned header, a divider, an owner's
+/// worker count row, or a project's Show more and Show less links. `at` is the line's index:
+/// it names the line's id.
 const PlainLine = struct {
     sizes: Sizes,
-    line: union(enum) { pinned, divider, more: struct { more: More, card: bool, less: bool } },
+    line: union(enum) {
+        pinned,
+        divider,
+        rest: struct { rest: WorkerRest, card: bool },
+        more: struct { more: More, card: bool, less: bool },
+    },
     at: usize,
     picked: enum { none, more, less } = .none,
     name: [TAG_BYTES_MAX]u8 = undefined,
+    tag: [TAG_BYTES_MAX]u8 = undefined,
 
     const Cx = elements.Cx(PlainLine);
 
@@ -2096,6 +2138,21 @@ const PlainLine = struct {
                 .whitespace_nowrap()),
             .divider => return row.tag("side_divider").h(.{ .fixed = s.divider })
                 .child(div().w(.{ .percent = 1 }).h(.{ .fixed = 1 }).bg(.border)),
+            .rest => |line| {
+                const owner = line.rest.owner;
+                const count = line.rest.count;
+                const tag = switch (line.rest.kind) {
+                    .more => std.mem.print(&plain.tag, "worker_more_{d}", .{owner}),
+                    .need_you => std.mem.print(&plain.tag, "worker_need_you_{d}", .{owner}),
+                } catch unreachable;
+                const text = switch (line.rest.kind) {
+                    .more => elements.fmt_text("+{d} more", .{count}),
+                    .need_you => elements.fmt_text("{d} need you", .{count}),
+                };
+                return row.tag(tag).h(.{ .fixed = s.more })
+                    .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0))
+                    .child(text.text_role(.small).text_color(.muted).whitespace_nowrap());
+            },
             .more => |line| {
                 const more = cx.listener(pick_more);
                 var links = row.h(.{ .fixed = s.more }).gap(.xs)
@@ -3270,6 +3327,22 @@ fn cleanup_waiting_in(
                     .needs_you = true,
                 };
             }
+            count += 1;
+        }
+        // The workers that take no row: the open owner's roster and the others' rosters keep
+        // them apart.
+        const need_you = if (current)
+            app.workers.need_you[0..app.workers.need_you_kept]
+        else
+            app.side.background.need_you_of(app.session_id(owner));
+        for (need_you) |*run| {
+            if (count == out.len) return out[0..count];
+            out[count] = .{
+                .id = run.id.get(),
+                .label = run.label(),
+                .result = run.result.get(),
+                .needs_you = true,
+            };
             count += 1;
         }
     }
