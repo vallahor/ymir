@@ -2484,6 +2484,7 @@ fn draw_files(
         body.sideways = 0;
     }
     body.count = 0;
+    body.clear_skips();
     // A find hit opens its file and marks its row (src/gui/app_diff.odin:722).
     if (view.find.take()) |hit| {
         view.files[hit.file].open = true;
@@ -2585,6 +2586,7 @@ fn draw_files(
                 .changed => ctx.refresh(@src()),
                 .open => open_file = @fromBackingInt(index),
             }
+            body.add_skip_band(y, sizes.row);
             y += sizes.row;
         }
         if (!file.open) continue;
@@ -3639,6 +3641,88 @@ test "diff view: omitted files draw rows with counts, note, and aligned columns"
         try std.testing.expect(std.mem.find(u8, rec, "\"+1.2k\"") != null);
         try std.testing.expect(std.mem.find(u8, rec, "\"-400\"") != null);
     }
+}
+
+test "diff view: file header controls keep clicks while code drags still cross the header" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var view: DiffView = .{ .gpa = gpa };
+    defer view.clear();
+    const patch_text = "@@ -1 +1 @@\n-old line\n+new line\n";
+    try view.load(&.{
+        .{ .path = "a.zig", .patch = patch_text },
+        .{ .path = "b.zig", .patch = patch_text },
+    }, "feat", "main");
+    const Screen = struct {
+        v: *DiffView,
+        opened: ?FileIndex = null,
+        pub fn run(self: *@This(), c: *Context) Error!void {
+            const action = try draw(self.v, c, false, .{
+                .width = c.metrics.size.width,
+                .code_font = @import("spacing.zig").CODE_FONT_DEFAULT,
+            });
+            switch (action) {
+                .open_file => |file| self.opened = file,
+                else => {},
+            }
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 480 }, 1));
+    defer t.deinit();
+    var screen: Screen = .{ .v = &view };
+    _ = try t.settle(ctx, &screen);
+
+    // 1) Clicking open_0 on the first file header opens file 0 without starting selection.
+    try t.click_tag(ctx, "open_0");
+    _ = try t.settle(ctx, &screen);
+    try testing.expectEqual(@as(?FileIndex, @fromBackingInt(0)), screen.opened);
+    try testing.expect(view.body.selection == null);
+
+    // 2) Clicking copy_0 copies file 0's path without starting selection.
+    try t.click_tag(ctx, "copy_0");
+    _ = try t.settle(ctx, &screen);
+    try testing.expectEqual(@as(?u32, 0), view.copied);
+    try testing.expect(view.body.selection == null);
+
+    // 3) Clicking open_1 on a middle file header (between two open files) opens file 1.
+    screen.opened = null;
+    try t.click_tag(ctx, "open_1");
+    _ = try t.settle(ctx, &screen);
+    try testing.expectEqual(@as(?FileIndex, @fromBackingInt(1)), screen.opened);
+    try testing.expect(view.body.selection == null);
+
+    // 4) Dragging from a code line up onto file_0's header extends selection to start of row 0
+    //    and does not toggle the file closed.
+    const list_box = ctx.box_of(ctx.find_tag("diff_list") orelse return error.TagNotFound).?;
+    const hdr0 = ctx.box_of(ctx.find_tag("file_0") orelse return error.TagNotFound).?;
+    try testing.expect(view.body.count >= 2);
+    const hit1 = view.body.hits[1];
+    const start_pt: ymui.event.Point = .{
+        .x = list_box.x + hit1.text_x + 24,
+        .y = list_box.y + hit1.y + 8,
+    };
+    const over_hdr: ymui.event.Point = .{
+        .x = hdr0.x + hdr0.width - 12,
+        .y = hdr0.y + hdr0.height / 2,
+    };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start_pt } });
+    try t.push(.{ .motion = .{ .position = over_hdr, .button = .left } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = over_hdr } });
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.files[0].open);
+    try testing.expect(view.body.selection != null);
+    try testing.expectEqual(@as(u32, 0), view.body.selection.?.end.row);
+    try testing.expectEqual(@as(u32, 0), view.body.selection.?.end.byte);
+
+    // 5) Clicking the file_0 header row toggles it closed, then open again.
+    try t.click(over_hdr);
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(!view.files[0].open);
+    try t.click(over_hdr);
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.files[0].open);
 }
 
 test {

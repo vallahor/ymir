@@ -1,5 +1,5 @@
 //! Pixel selection across visible timeline runs (user bubbles, assistant Markdown, clipped code,
-//! and tool output). A view owns one session's runs.
+//! reasoning, and tool output). A view owns one session's runs.
 //! reference: src/gui/app_select.odin:32-483
 const Selection = @This();
 const std = @import("std");
@@ -8,6 +8,7 @@ const ymir_client = @import("ymir_client");
 const model = ymir_client.timeline;
 const wire = ymir_client.wire;
 const markdown = ymui.markdown;
+const shared = ymui.selection;
 const view_file = @import("timeline_view.zig");
 const Context = ymui.Context;
 const Rect = ymui.metrics.Rect;
@@ -20,7 +21,26 @@ const SKIPS_MAX = 512;
 
 fn selectable_kind(kind: wire.ItemKind) bool {
     return switch (kind) {
-        .user_message, .agent_message, .tool_call, .command => true,
+        .user_message, .agent_message, .reasoning, .tool_call, .command => true,
+        else => false,
+    };
+}
+
+pub fn default_source(kind: wire.ItemKind) Source {
+    return switch (kind) {
+        .tool_call, .command => .output,
+        else => .body,
+    };
+}
+
+pub fn row_visible_in_span(sources: Sources, row_i: u32) bool {
+    if (row_i >= sources.timeline.row_count()) return false;
+    if (row_i < sources.view.folds.items.len and sources.view.folds.items[row_i].hidden) {
+        return false;
+    }
+    return switch (sources.timeline.row(row_i).kind) {
+        .user_message, .agent_message => true,
+        .reasoning, .tool_call, .command => sources.view.open.isSet(row_i),
         else => false,
     };
 }
@@ -60,6 +80,10 @@ pub const Position = struct {
         if (a.row == b.row) return a.byte < b.byte;
         return @backingInt(a.row) < @backingInt(b.row);
     }
+
+    fn with_byte(p: Position, byte: u32) Position {
+        return .{ .row = p.row, .revision = p.revision, .source = p.source, .byte = byte };
+    }
 };
 
 pub const Run = struct {
@@ -89,6 +113,12 @@ layout: ?u64 = null,
 capture: ymui.Id = .none,
 anchor: ?Position = null,
 end: ?Position = null,
+drag_mode: shared.DragMode = .char,
+press_pos: Point = .{ .x = 0, .y = 0 },
+drag_moved: bool = false,
+unit_lo: ?Position = null,
+unit_hi: ?Position = null,
+click_tracker: shared.ClickTracker = .{},
 /// How far the dragging pointer is past the list's top (negative) or bottom (positive), in
 /// the frame's unit; 0: inside, or no drag.
 edge: f32 = 0,
@@ -153,8 +183,50 @@ fn byte_at_mono_x(line: []const u8, local_x: f32, cell_width: f32) u32 {
     return @intCast(line.len);
 }
 
-fn rect_of(box: Rect) markdown.Rect {
-    return .{ .x = box.x, .y = box.y, .w = box.width, .h = box.height };
+fn run_rects(
+    r: Run,
+    ctx: *const Context,
+    lane_box: Rect,
+) ?struct { op: Rect, vis: Rect } {
+    const target = ctx.target_of(r.box) orelse return null;
+    const band = if (r.line_box == .none)
+        target.box
+    else
+        ctx.box_of(r.line_box) orelse return null;
+    // Rank actual glyph runs, not the extra leading in their line bands.
+    const line = if (target.box.height > 0) target.box else band;
+    const base_x = target.box.x + r.left_inset;
+    const op_r: Rect = if (r.clipped_code) .{
+        .x = base_x - r.scroll_x,
+        .y = target.box.y,
+        .width = @max(r.content_width, target.box.width - r.left_inset),
+        .height = target.box.height,
+    } else .{
+        .x = base_x,
+        .y = line.y,
+        .width = @max(target.box.width - r.left_inset, 0),
+        .height = line.height,
+    };
+    const clip_r: Rect = if (r.clipped_code) blk: {
+        const view_w = if (r.view_width > 0)
+            r.view_width
+        else
+            @max(target.box.width - r.left_inset, 0);
+        const local: Rect = .{
+            .x = base_x,
+            .y = target.box.y,
+            .width = view_w,
+            .height = target.box.height,
+        };
+        const card_r = if (r.clip_box != .none)
+            ctx.box_of(r.clip_box) orelse lane_box
+        else
+            lane_box;
+        break :blk shared.intersect(shared.intersect(local, card_r), lane_box);
+    } else lane_box;
+    const vis = shared.intersect(op_r, clip_r);
+    if (vis.width <= 0 or vis.height <= 0) return null;
+    return .{ .op = op_r, .vis = vis };
 }
 
 fn hit(
@@ -163,79 +235,61 @@ fn hit(
     sources: Sources,
     lane_box: Rect,
     p: Point,
-    dragging: bool,
 ) ?Hit {
     if (s.layout != ctx.frame_index) return null;
-    const lane_rect = rect_of(lane_box);
-    const mouse_y = if (dragging and lane_rect.h > 0)
-        std.math.clamp(p.y, lane_rect.y + 1, lane_rect.y + @max(lane_rect.h - 1, 1))
-    else
-        p.y;
-    var best: ?Hit = null;
-    var best_score: f32 = std.math.inf(f32);
-    for (s.runs[0..s.count]) |r| {
-        const target = ctx.target_of(r.box) orelse continue;
-        const body = r.start.bytes(sources) orelse continue;
-        const row = sources.timeline.row(@backingInt(r.start.row));
-        if (r.end > body.len or r.start.byte > r.end) continue;
-        const bytes = body[r.start.byte..r.end];
-        const band = if (r.line_box == .none)
-            target.box
-        else
-            ctx.box_of(r.line_box) orelse continue;
-        // Rank actual glyph runs, not the extra leading in their line bands.
-        const line = if (target.box.height > 0) target.box else band;
-        const base_x = target.box.x + r.left_inset;
-        const op_r: markdown.Rect = if (r.clipped_code) .{
-            .x = base_x - r.scroll_x,
-            .y = target.box.y,
-            .w = @max(r.content_width, target.box.width - r.left_inset),
-            .h = target.box.height,
-        } else .{
-            .x = base_x,
-            .y = line.y,
-            .w = @max(target.box.width - r.left_inset, 0),
-            .h = line.height,
-        };
-        const clip_r: markdown.Rect = if (r.clipped_code) blk: {
-            const view_w = if (r.view_width > 0)
-                r.view_width
-            else
-                @max(target.box.width - r.left_inset, 0);
-            const local: markdown.Rect = .{
-                .x = base_x,
-                .y = target.box.y,
-                .w = view_w,
-                .h = target.box.height,
-            };
-            const card_r = if (r.clip_box != .none)
-                if (ctx.box_of(r.clip_box)) |cb| rect_of(cb) else lane_rect
-            else
-                lane_rect;
-            break :blk local.intersect(card_r).intersect(lane_rect);
-        } else lane_rect;
-        const ch = markdown.clipped_hit_x(op_r, clip_r, p.x, mouse_y) orelse continue;
-        if (!dragging) {
-            const vis = op_r.intersect(clip_r);
-            const pad_x: f32 = if (row.kind == .user_message)
-                ctx.metrics.space(.lg) + 4
-            else
-                12;
-            const pad_y = @max(4, band.height / 2);
-            if (mouse_y < vis.y - pad_y or mouse_y > vis.y + vis.h + pad_y) continue;
-            if (p.x < vis.x - pad_x or p.x > vis.x + vis.w + pad_x) continue;
+    var matcher = shared.HitMatcher.init(p);
+    var i: u32 = 0;
+    while (i < s.count) {
+        const r = s.runs[i];
+        if (r.line_box == .none) {
+            defer i += 1;
+            const body = r.start.bytes(sources) orelse continue;
+            if (r.end > body.len or r.start.byte > r.end) continue;
+            const rects = run_rects(r, ctx, lane_box) orelse continue;
+            matcher.consider_band(
+                i,
+                rects.op,
+                rects.vis,
+                rects.vis.y,
+                rects.vis.y + rects.vis.height,
+            );
+            continue;
         }
-        if (ch.score >= best_score) continue;
-        const at: u32 = if (r.line_box == .none and r.role == .mono) blk: {
-            const cell_w = ctx.text_advance(.mono, " ");
-            break :blk byte_at_mono_x(bytes, ch.local_x, cell_w);
-        } else ymui.text_wrap.nearest_edge(ctx.measure.?, r.role, bytes, ch.local_x);
-        var position = r.start;
-        position.byte += at;
-        best = .{ .box = r.box, .position = position };
-        best_score = ch.score;
+        // Group consecutive inline runs on the same wrapped line so they share one vertical glyph
+        // band (without extra line leading) and compete strictly horizontally on that line.
+        const group = r.line_box;
+        var j = i;
+        var band_top: f32 = std.math.inf(f32);
+        var band_bottom: f32 = -std.math.inf(f32);
+        while (j < s.count and s.runs[j].line_box == group) : (j += 1) {
+            const sub = s.runs[j];
+            const body = sub.start.bytes(sources) orelse continue;
+            if (sub.end > body.len or sub.start.byte > sub.end) continue;
+            const rects = run_rects(sub, ctx, lane_box) orelse continue;
+            band_top = @min(band_top, rects.vis.y);
+            band_bottom = @max(band_bottom, rects.vis.y + rects.vis.height);
+        }
+        var k = i;
+        while (k < j) : (k += 1) {
+            const sub = s.runs[k];
+            const body = sub.start.bytes(sources) orelse continue;
+            if (sub.end > body.len or sub.start.byte > sub.end) continue;
+            const rects = run_rects(sub, ctx, lane_box) orelse continue;
+            matcher.consider_band(k, rects.op, rects.vis, band_top, band_bottom);
+        }
+        i = j;
     }
-    return best;
+    const found = matcher.finish() orelse return null;
+    const win = s.runs[found.index];
+    const body = win.start.bytes(sources) orelse return null;
+    const bytes = body[win.start.byte..win.end];
+    const at: u32 = if (win.line_box == .none and win.role == .mono) blk: {
+        const cell_w = ctx.text_advance(.mono, " ");
+        break :blk byte_at_mono_x(bytes, found.local_x, cell_w);
+    } else ymui.text_wrap.nearest_edge(ctx.measure.?, win.role, bytes, found.local_x);
+    var position = win.start;
+    position.byte += at;
+    return .{ .box = win.box, .position = position };
 }
 
 pub fn clear(s: *Selection, ctx: *Context) void {
@@ -243,38 +297,18 @@ pub fn clear(s: *Selection, ctx: *Context) void {
     s.capture = .none;
     s.anchor = null;
     s.end = null;
+    s.drag_mode = .char;
+    s.drag_moved = false;
+    s.unit_lo = null;
+    s.unit_hi = null;
 }
 
-fn is_word_byte(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
+fn word_bounds(bytes: []const u8, pos: u32) [2]u32 {
+    return shared.word_bounds(bytes, pos);
 }
 
-fn word_bounds(bytes: []const u8, pos: u32) struct { u32, u32 } {
-    if (bytes.len == 0) return .{ 0, 0 };
-    const len: u32 = @intCast(bytes.len);
-    var idx = @min(pos, len - 1);
-    if (pos == len and idx > 0 and is_word_byte(bytes[idx - 1])) idx -= 1;
-    const want_word = is_word_byte(bytes[idx]);
-    var lo = idx;
-    while (lo > 0 and is_word_byte(bytes[lo - 1]) == want_word and bytes[lo - 1] != '\n') {
-        lo -= 1;
-    }
-    var hi = idx + 1;
-    while (hi < len and is_word_byte(bytes[hi]) == want_word and bytes[hi] != '\n') {
-        hi += 1;
-    }
-    return .{ lo, hi };
-}
-
-fn para_bounds(bytes: []const u8, pos: u32) struct { u32, u32 } {
-    if (bytes.len == 0) return .{ 0, 0 };
-    const len: u32 = @intCast(bytes.len);
-    const idx = @min(pos, len - 1);
-    var lo = idx;
-    while (lo > 0 and bytes[lo - 1] != '\n') lo -= 1;
-    var hi = idx;
-    while (hi < len and bytes[hi] != '\n') hi += 1;
-    return .{ lo, hi };
+fn para_bounds(bytes: []const u8, pos: u32) [2]u32 {
+    return shared.para_bounds(bytes, pos);
 }
 
 pub fn ordered(
@@ -283,18 +317,19 @@ pub fn ordered(
 ) ?struct { Position, Position } {
     const a = s.anchor orelse return null;
     const b = s.end orelse return null;
-    if (a.source != b.source) return null;
-    if (a.row != b.row and a.source != .body) return null;
+    if (a.row == b.row and a.source != b.source) return null;
     if (a.bytes(sources) == null or b.bytes(sources) == null) return null;
     const first, const last = if (a.before(b)) .{ a, b } else .{ b, a };
     if (first.row == last.row) {
         if (first.byte == last.byte) return null;
         return .{ first, last };
     }
-    // Never bridge a tool or a hidden row.
-    if (@backingInt(last.row) != @backingInt(first.row) + 1) return null;
-    const head = sources.timeline.row(@backingInt(first.row)).body;
-    if (first.byte == head.len and last.byte == 0) return null;
+    const head = first.bytes(sources) orelse return null;
+    if (@backingInt(last.row) == @backingInt(first.row) + 1 and
+        first.byte == head.len and last.byte == 0)
+    {
+        return null;
+    }
     return .{ first, last };
 }
 
@@ -365,17 +400,25 @@ fn write_text(
     const last_i = @backingInt(last.row);
     var i = first_i;
     while (i <= last_i) : (i += 1) {
+        if (i > first_i and i < last_i and !row_visible_in_span(sources, i)) continue;
         const row = sources.timeline.row(i);
         if (!selectable_kind(row.kind)) continue;
+        const src = if (i == first_i)
+            first.source
+        else if (i == last_i)
+            last.source
+        else
+            default_source(row.kind);
+        const body = sources.view.selection_text(row, src) orelse continue;
         const lo: u32 = if (i == first_i) first.byte else 0;
-        const body = sources.view.selection_text(row, first.source) orelse return;
         const hi: u32 = if (i == last_i) last.byte else @intCast(body.len);
         if (lo >= hi) continue;
         const before = out.end;
         if (before > 0) try out.writeAll("\n\n");
         const text_start = out.end;
-        if (format == .plain and row.kind == .agent_message) {
-            try markdown.write_plain(row.body, lo, hi, out);
+        const is_md = row.kind == .agent_message or row.kind == .reasoning;
+        if (format == .plain and is_md and src == .body) {
+            try markdown.write_plain(body, lo, hi, out);
         } else {
             try out.writeAll(body[lo..hi]);
         }
@@ -452,6 +495,10 @@ pub fn input(
         s.clear(ctx);
         return;
     };
+    const pane = if (sources.view.last_outer != .none)
+        ctx.target_of(sources.view.last_outer) orelse lane
+    else
+        lane;
     if (s.capture != .none and ctx.capture != s.capture) s.clear(ctx);
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
@@ -461,47 +508,54 @@ pub fn input(
                 if (mouse.action == .press) {
                     if (s.skips_full or s.hits_skip(ctx, mouse.position)) continue;
                     s.clear(ctx);
-                    if (ctx.match(event, lane, @src()) != .yes) continue;
-                    const at = s.hit(ctx, sources, lane.box, mouse.position, false) orelse
-                        continue;
-                    // A press moves no view (src/gui/app_select.odin:438, sel_post): a cursor
-                    // on a long row reveals its top, which scrolls the pressed line away and
-                    // ends the drag. A click with no range puts the cursor on release.
+                    if (ctx.match(event, pane, @src()) != .yes) continue;
+                    const at = s.hit(ctx, sources, lane.box, mouse.position) orelse continue;
+                    const clicks = s.click_tracker.resolve(
+                        mouse.clicks,
+                        ctx.now_ms,
+                        mouse.position,
+                    );
                     const row_i = @backingInt(at.position.row);
-                    if (mouse.clicks == 2 or mouse.clicks == 3) {
+                    if (clicks == 2 or clicks >= 3) {
                         cursor.* = row_i;
                         cursor_pointed.* = true;
                         const body = at.position.bytes(sources) orelse continue;
-                        const lo, const hi = if (mouse.clicks == 2)
+                        const bounds = if (clicks == 2)
                             word_bounds(body, at.position.byte)
                         else
                             para_bounds(body, at.position.byte);
-                        if (hi > lo) {
-                            s.anchor = .{
-                                .row = at.position.row,
-                                .revision = at.position.revision,
-                                .source = at.position.source,
-                                .byte = lo,
-                            };
-                            s.end = .{
-                                .row = at.position.row,
-                                .revision = at.position.revision,
-                                .source = at.position.source,
-                                .byte = hi,
-                            };
-                        }
+                        const lo = at.position.with_byte(bounds[0]);
+                        const hi = at.position.with_byte(bounds[1]);
+                        s.drag_mode = if (clicks == 2) .word else .para;
+                        s.press_pos = mouse.position;
+                        s.drag_moved = true;
+                        s.unit_lo = lo;
+                        s.unit_hi = hi;
+                        s.anchor = lo;
+                        s.end = hi;
+                        s.capture = list;
+                        ctx.capture_set(list);
                     } else {
+                        s.drag_mode = .char;
+                        s.press_pos = mouse.position;
+                        s.drag_moved = false;
                         s.anchor = at.position;
+                        s.end = at.position;
                         // The list holds the drag: the pressed line can scroll out of view.
                         s.capture = list;
                         ctx.capture_set(list);
                     }
                 } else {
                     if (s.capture == .none) continue;
+                    if (s.drag_mode == .char and !s.drag_moved and
+                        shared.past_drag_threshold(s.press_pos, mouse.position))
+                    {
+                        s.drag_moved = true;
+                    }
                     // A release past an edge keeps the end that the drag left there
                     // (src/gui/app_select.odin:470): a press and release is still a click.
                     const y = mouse.position.y;
-                    if (y >= lane.box.y and y <= lane.box.y + lane.box.height) {
+                    if (s.drag_moved and y >= lane.box.y and y <= lane.box.y + lane.box.height) {
                         s.extend(ctx, sources, lane, mouse.position);
                     }
                     ctx.capture_release(s.capture);
@@ -518,6 +572,13 @@ pub fn input(
             },
             .motion => |motion| {
                 if (s.capture == .none or motion.button != .left) continue;
+                if (s.drag_mode == .char and !s.drag_moved) {
+                    if (!shared.past_drag_threshold(s.press_pos, motion.position)) {
+                        ctx.handle(event, @src());
+                        continue;
+                    }
+                    s.drag_moved = true;
+                }
                 s.extend(ctx, sources, lane, motion.position);
             },
             .key => |key| {
@@ -545,11 +606,8 @@ pub fn input(
     }
     // reference: src/gui/app_select.odin:456-468 (past the top or bottom, the drag scrolls that
     // way each frame, and the end follows the text at that edge)
-    if (s.capture != .none) {
-        const top = lane.box.y;
-        const bottom = lane.box.y + lane.box.height;
-        if (ctx.pointer.y < top) s.edge = ctx.pointer.y - top;
-        if (ctx.pointer.y > bottom) s.edge = ctx.pointer.y - bottom;
+    if (s.capture != .none and s.drag_moved) {
+        s.edge = shared.edge_delta(ctx.pointer.y, lane.box.y, lane.box.y + lane.box.height);
         if (s.edge != 0) s.extend(ctx, sources, lane, ctx.pointer);
     }
 }
@@ -561,12 +619,28 @@ fn extend(
     lane: ymui.context.Target,
     p: Point,
 ) void {
-    // While dragging, the hit takes a pointer past the top or bottom at that edge.
-    const at = s.hit(ctx, sources, lane.box, p, true) orelse {
-        s.end = null;
-        return;
-    };
-    s.end = at.position;
+    const at = s.hit(ctx, sources, lane.box, p) orelse return;
+    switch (s.drag_mode) {
+        .char => s.end = at.position,
+        .word, .para => {
+            const unit_lo = s.unit_lo orelse return;
+            const unit_hi = s.unit_hi orelse return;
+            const body = at.position.bytes(sources) orelse return;
+            const bounds = if (s.drag_mode == .word)
+                word_bounds(body, at.position.byte)
+            else
+                para_bounds(body, at.position.byte);
+            const hit_lo = at.position.with_byte(bounds[0]);
+            const hit_hi = at.position.with_byte(bounds[1]);
+            if (hit_lo.before(unit_lo)) {
+                s.anchor = unit_hi;
+                s.end = hit_lo;
+            } else {
+                s.anchor = unit_lo;
+                s.end = if (unit_hi.before(hit_hi)) hit_hi else unit_hi;
+            }
+        },
+    }
 }
 
 // reference: src/gui/app_select.odin:387-404 (selection text cap and atomic clipboard write)

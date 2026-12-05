@@ -13,6 +13,7 @@ const id_file = @import("../id.zig");
 const markdown = @import("../markdown.zig");
 const metrics = @import("../metrics.zig");
 const scroll_file = @import("../scroll.zig");
+const selection = @import("../selection.zig");
 const text_wrap = @import("../text_wrap.zig");
 const tooltip = @import("tooltip.zig");
 const Clipboard = @import("clipboard.zig");
@@ -530,10 +531,12 @@ pub fn draw_inline(
         }
         switch (span.kind) {
             .text => if (std.mem.trimStart(u8, shown, " ").len == 0) {
+                const selected = marks_selected(marks, shown);
                 var tree = elements.open(ctx);
                 defer tree.close();
-                const space_box = div().key(count).w(.{ .fixed = ctx.text_advance(.ui, shown) })
+                var space_box = div().key(count).w(.{ .fixed = ctx.text_advance(.ui, shown) })
                     .h(.{ .fixed = ctx.metrics.line });
+                if (selected) space_box = space_box.bg(.text_selection);
                 record_run(link_opts, events, try tree.lower_id(ctx, space_box), shown, .ui);
                 continue;
             },
@@ -593,13 +596,28 @@ pub fn draw_inline(
             shown;
         try emit_label(ctx, @src(), marks, link_opts, events, body, options);
         if (body.len < shown.len) {
+            const tail = shown[body.len..];
+            const selected = marks_selected(marks, tail);
             var tree = elements.open(ctx);
             defer tree.close();
-            const rest = ctx.text_advance(.ui, shown[body.len..]);
-            const id = try tree.lower_id(ctx, div().key(count).w(.{ .fixed = rest }));
-            record_run(link_opts, events, id, shown[body.len..], .ui);
+            const rest = ctx.text_advance(.ui, tail);
+            var box = div().key(count).w(.{ .fixed = rest });
+            if (selected) box = box.h(.{ .fixed = ctx.metrics.line }).bg(.text_selection);
+            const id = try tree.lower_id(ctx, box);
+            record_run(link_opts, events, id, tail, .ui);
         }
     }
+}
+
+fn marks_selected(marks: TextMarks, slice: []const u8) bool {
+    const span = marks.selected orelse return false;
+    if (slice.len == 0 or marks.body.len == 0) return false;
+    const body_lo = @intFromPtr(marks.body.ptr);
+    const body_hi = body_lo + marks.body.len;
+    const addr = @intFromPtr(slice.ptr);
+    if (addr < body_lo or addr + slice.len > body_hi) return false;
+    const base = addr - body_lo;
+    return span.start < base + slice.len and span.end > base;
 }
 
 fn record_run(
@@ -782,7 +800,9 @@ pub fn draw_code_label(
         var tree = elements.open(ctx);
         defer tree.close();
         const tab_width = columns * ctx.text_advance(.mono, " ");
-        try tree.lower(ctx, div().key(base + index + 1).w(.{ .fixed = tab_width }).at(@src()));
+        var tab_box = div().key(base + index + 1).w(.{ .fixed = tab_width }).at(@src());
+        if (marks_selected(marks, rest[tab..end])) tab_box = tab_box.h(.grow).bg(.text_selection);
+        try tree.lower(ctx, tab_box);
         index += 2;
         rest = rest[end..];
     }
@@ -952,6 +972,14 @@ pub fn end_table_card(ctx: *Context) void {
     ctx.close();
 }
 
+fn table_copy_bar_src() SourceLocation {
+    return @src();
+}
+
+pub fn table_copy_bar_id(card: Id) Id {
+    return id_file.make(card, table_copy_bar_src(), .none);
+}
+
 /// Floating Copy-as-CSV and Copy-as-Markdown action bar at the top right of a table header.
 /// Uses kit `Clipboard` with lazy copy (`value = null`); caller writes clipboard bytes on return.
 pub fn draw_table_copy_bar(
@@ -960,10 +988,9 @@ pub fn draw_table_copy_bar(
     card_hovered: bool,
     bar_height: f32,
 ) Error!TableCopyFormat {
-    const bar_src = @src();
     const csv_src = @src();
     const markdown_src = @src();
-    const bar = id_file.make(card, bar_src, .none);
+    const bar = table_copy_bar_id(card);
     const copied = Clipboard.is_copied(ctx, bar, csv_src, .none) or
         Clipboard.is_copied(ctx, bar, markdown_src, .none);
     const bar_hovered = if (ctx.target_of(bar)) |target| ctx.hovered(target) else false;
@@ -984,7 +1011,7 @@ pub fn draw_table_copy_bar(
         .offset = .{ .x = -gap, .y = 0 },
         .z_index = ctx.layer.z() + 1,
     };
-    try ctx.open(try ctx.make_id(bar_src, .none), declaration, .{ .color = .surface });
+    try ctx.open(try ctx.make_id(table_copy_bar_src(), .none), declaration, .{ .color = .surface });
     defer ctx.close();
     var action: TableCopyFormat = .none;
     if (try Clipboard.draw(ctx, csv_src, null, .{
@@ -1583,12 +1610,13 @@ const DocSelection = struct {
     count: u32 = 0,
     skips: [DOC_SKIPS_MAX]Id = undefined,
     skip_count: u32 = 0,
-    clicks: u8 = 0,
-    last_click_ms: u64 = 0,
-    last_click_pos: metrics.Point = .{ .x = 0, .y = 0 },
-    drag_mode: enum(u8) { char, word, para } = .char,
+    click_tracker: selection.ClickTracker = .{},
+    drag_mode: selection.DragMode = .char,
+    press_pos: metrics.Point = .{ .x = 0, .y = 0 },
+    drag_moved: bool = false,
     drag_lo: u32 = 0,
     drag_hi: u32 = 0,
+    edge: f32 = 0,
 
     fn clear(s: *DocSelection) void {
         s.anchor = null;
@@ -1597,6 +1625,9 @@ const DocSelection = struct {
         s.count = 0;
         s.skip_count = 0;
         s.layout = 0;
+        s.drag_mode = .char;
+        s.drag_moved = false;
+        s.edge = 0;
     }
 
     fn begin(s: *DocSelection, ctx: *const Context) void {
@@ -1641,46 +1672,40 @@ const DocSelection = struct {
         body: []const u8,
         lane_box: metrics.Rect,
         p: metrics.Point,
-        dragging: bool,
     ) ?u32 {
         if (s.layout != ctx.frame_index) return null;
-        const mouse_y = if (dragging and lane_box.height > 0)
-            std.math.clamp(p.y, lane_box.y + 1, lane_box.y + @max(lane_box.height - 1, 1))
-        else
-            p.y;
-        var best: ?u32 = null;
-        var best_score: f32 = std.math.inf(f32);
-        for (s.runs[0..s.count]) |r| {
+        var matcher = selection.HitMatcher.init(p);
+        for (s.runs[0..s.count], 0..) |r, idx| {
             if (r.end > body.len) continue;
             const target = ctx.target_of(r.box) orelse continue;
             const b = target.box;
             if (b.height <= 0) continue;
-            const dy: f32 = if (mouse_y < b.y)
-                b.y - mouse_y
-            else if (mouse_y > b.y + b.height)
-                mouse_y - (b.y + b.height)
-            else
-                0;
             const left = b.x + r.left_inset;
-            const right = b.x + b.width;
-            const dx: f32 = if (p.x < left)
-                left - p.x
-            else if (p.x > right)
-                p.x - right
+            const op: metrics.Rect = .{
+                .x = left - r.scroll_x,
+                .y = b.y,
+                .width = @max(b.width - r.left_inset, 0) + r.scroll_x,
+                .height = b.height,
+            };
+            const clip: metrics.Rect = if (r.clipped_code)
+                selection.intersect(.{
+                    .x = left,
+                    .y = b.y,
+                    .width = @max(b.width - r.left_inset, 0),
+                    .height = b.height,
+                }, lane_box)
             else
-                0;
-            const score = dy * 1000 + dx;
-            if (score >= best_score) continue;
-            best_score = score;
-            const slice = body[r.start..r.end];
-            const local_x = (p.x - left) + r.scroll_x;
-            const offset = if (r.clipped_code)
-                doc_byte_at_mono_x(slice, local_x, ctx.text_advance(.mono, " "))
-            else
-                doc_byte_at_x(ctx, r.role, slice, local_x);
-            best = r.start + offset;
+                lane_box;
+            matcher.consider(@intCast(idx), op, clip);
         }
-        return best;
+        const found = matcher.finish() orelse return null;
+        const r = s.runs[found.index];
+        const slice = body[r.start..r.end];
+        const offset = if (r.clipped_code)
+            doc_byte_at_mono_x(slice, found.local_x, ctx.text_advance(.mono, " "))
+        else
+            doc_byte_at_x(ctx, r.role, slice, found.local_x);
+        return r.start + offset;
     }
 
     fn input(
@@ -1688,10 +1713,13 @@ const DocSelection = struct {
         ctx: *Context,
         body: []const u8,
         list_id: Id,
+        outer_id: Id,
         allow_input: bool,
     ) Error!void {
+        s.edge = 0;
         if (!allow_input or ctx.metrics.unit != .pixel or body.len == 0) return;
         const lane = ctx.target_of(list_id) orelse return;
+        const pane = if (outer_id != .none) ctx.target_of(outer_id) orelse lane else lane;
         const lane_box = lane.box;
         if (s.capture != .none and ctx.capture != s.capture) {
             s.capture = .none;
@@ -1702,7 +1730,7 @@ const DocSelection = struct {
                 .mouse => |m| {
                     if (m.button != .left) continue;
                     if (m.action == .press) {
-                        if (ctx.match(ev, lane, @src()) != .yes) {
+                        if (ctx.match(ev, pane, @src()) != .yes) {
                             if (s.anchor != null) {
                                 ctx.capture_release(s.capture);
                                 s.capture = .none;
@@ -1713,36 +1741,28 @@ const DocSelection = struct {
                             continue;
                         }
                         if (s.over_skip(ctx, m.position)) continue;
-                        const pos = s.hit(ctx, body, lane_box, m.position, false) orelse continue;
-                        const clicks: u8 = if (m.clicks >= 2)
-                            @intCast(@min(m.clicks, 3))
-                        else blk: {
-                            const near = @abs(m.position.x - s.last_click_pos.x) <= 6 and
-                                @abs(m.position.y - s.last_click_pos.y) <= 6;
-                            break :blk if (near and ctx.now_ms -| s.last_click_ms <= 450)
-                                @min(s.clicks + 1, 3)
-                            else
-                                1;
-                        };
-                        s.clicks = clicks;
-                        s.last_click_ms = ctx.now_ms;
-                        s.last_click_pos = m.position;
+                        const pos = s.hit(ctx, body, lane_box, m.position) orelse continue;
+                        const clicks = s.click_tracker.resolve(m.clicks, ctx.now_ms, m.position);
+                        s.press_pos = m.position;
                         if (clicks == 2) {
-                            const lo, const hi = doc_word_bounds(body, pos);
+                            const lo, const hi = selection.word_bounds(body, pos);
                             s.drag_mode = .word;
+                            s.drag_moved = true;
                             s.drag_lo = lo;
                             s.drag_hi = hi;
                             s.anchor = lo;
                             s.end = hi;
                         } else if (clicks >= 3) {
-                            const lo, const hi = doc_para_bounds(body, pos);
+                            const lo, const hi = selection.para_bounds(body, pos);
                             s.drag_mode = .para;
+                            s.drag_moved = true;
                             s.drag_lo = lo;
                             s.drag_hi = hi;
                             s.anchor = lo;
                             s.end = hi;
                         } else {
                             s.drag_mode = .char;
+                            s.drag_moved = false;
                             s.anchor = pos;
                             s.end = pos;
                         }
@@ -1751,10 +1771,15 @@ const DocSelection = struct {
                         ctx.handle(ev, @src());
                         ctx.refresh(@src());
                     } else if (m.action == .release and s.capture != .none) {
+                        if (s.drag_mode == .char and !s.drag_moved and
+                            selection.past_drag_threshold(s.press_pos, m.position))
+                        {
+                            s.drag_moved = true;
+                        }
                         const in_y = m.position.y >= lane_box.y and
                             m.position.y <= lane_box.y + lane_box.height;
-                        if (in_y) {
-                            if (s.hit(ctx, body, lane_box, m.position, true)) |pos| {
+                        if (s.drag_moved and in_y) {
+                            if (s.hit(ctx, body, lane_box, m.position)) |pos| {
                                 s.update_drag(body, pos);
                             }
                         }
@@ -1766,7 +1791,14 @@ const DocSelection = struct {
                 },
                 .motion => |m| {
                     if (s.capture == .none or m.button != .left) continue;
-                    if (s.hit(ctx, body, lane_box, m.position, true)) |pos| {
+                    if (s.drag_mode == .char and !s.drag_moved) {
+                        if (!selection.past_drag_threshold(s.press_pos, m.position)) {
+                            ctx.handle(ev, @src());
+                            continue;
+                        }
+                        s.drag_moved = true;
+                    }
+                    if (s.hit(ctx, body, lane_box, m.position)) |pos| {
                         s.update_drag(body, pos);
                         ctx.refresh(@src());
                     }
@@ -1798,30 +1830,28 @@ const DocSelection = struct {
                 else => {},
             }
         }
+        if (s.capture != .none and s.drag_moved) {
+            s.edge = selection.edge_delta(ctx.pointer.y, lane_box.y, lane_box.y + lane_box.height);
+            if (s.edge != 0) {
+                if (s.hit(ctx, body, lane_box, ctx.pointer)) |pos| s.update_drag(body, pos);
+            }
+        }
     }
 
     fn update_drag(s: *DocSelection, body: []const u8, pos: u32) void {
         switch (s.drag_mode) {
             .char => s.end = pos,
             .word => {
-                const lo, const hi = doc_word_bounds(body, pos);
-                if (lo < s.drag_lo) {
-                    s.anchor = s.drag_hi;
-                    s.end = lo;
-                } else {
-                    s.anchor = s.drag_lo;
-                    s.end = @max(hi, s.drag_hi);
-                }
+                const lo, const hi = selection.word_bounds(body, pos);
+                const pair = selection.extend_unit_bytes(s.drag_lo, s.drag_hi, lo, hi);
+                s.anchor = pair[0];
+                s.end = pair[1];
             },
             .para => {
-                const lo, const hi = doc_para_bounds(body, pos);
-                if (lo < s.drag_lo) {
-                    s.anchor = s.drag_hi;
-                    s.end = lo;
-                } else {
-                    s.anchor = s.drag_lo;
-                    s.end = @max(hi, s.drag_hi);
-                }
+                const lo, const hi = selection.para_bounds(body, pos);
+                const pair = selection.extend_unit_bytes(s.drag_lo, s.drag_hi, lo, hi);
+                s.anchor = pair[0];
+                s.end = pair[1];
             },
         }
     }
@@ -1841,38 +1871,6 @@ const DocSelection = struct {
         return true;
     }
 };
-
-fn doc_is_word_byte(b: u8) bool {
-    return std.ascii.isAlphanumeric(b) or b == '_' or b >= 0x80;
-}
-
-fn doc_word_bounds(bytes: []const u8, pos: u32) struct { u32, u32 } {
-    if (bytes.len == 0) return .{ 0, 0 };
-    const len: u32 = @intCast(bytes.len);
-    var idx = @min(pos, len - 1);
-    if (pos == len and idx > 0 and doc_is_word_byte(bytes[idx - 1])) idx -= 1;
-    const want_word = doc_is_word_byte(bytes[idx]);
-    var lo = idx;
-    while (lo > 0 and doc_is_word_byte(bytes[lo - 1]) == want_word and bytes[lo - 1] != '\n') {
-        lo -= 1;
-    }
-    var hi = idx + 1;
-    while (hi < len and doc_is_word_byte(bytes[hi]) == want_word and bytes[hi] != '\n') {
-        hi += 1;
-    }
-    return .{ lo, hi };
-}
-
-fn doc_para_bounds(bytes: []const u8, pos: u32) struct { u32, u32 } {
-    if (bytes.len == 0) return .{ 0, 0 };
-    const len: u32 = @intCast(bytes.len);
-    const idx = @min(pos, len - 1);
-    var lo = idx;
-    while (lo > 0 and bytes[lo - 1] != '\n') lo -= 1;
-    var hi = idx;
-    while (hi < len and bytes[hi] != '\n') hi += 1;
-    return .{ lo, hi };
-}
 
 fn doc_byte_at_x(ctx: *const Context, role: TextRole, slice: []const u8, local_x: f32) u32 {
     if (local_x <= 0 or slice.len == 0) return 0;
@@ -2527,7 +2525,7 @@ pub const Document = struct {
     ) DocumentError!void {
         doc.laid_out = 0;
         const body = doc.source.items;
-        try doc.selection.input(ctx, body, doc.last_list, !options.has_dialog);
+        try doc.selection.input(ctx, body, doc.last_list, options.wheel_area, !options.has_dialog);
         doc.selection.begin(ctx);
         try doc.ensure_layout(gpa, ctx, width, options);
 
@@ -2543,6 +2541,12 @@ pub const Document = struct {
         else
             0;
 
+        const edge = doc.selection.edge;
+        const reach = 40 * rich_scale(ctx);
+        const nudge = if (edge == 0 or line_h <= 0)
+            0
+        else
+            std.math.clamp(edge, -reach, reach) / 2 / line_h;
         var window = try scroll_file.scroll_list_begin(ctx, @src(), count, .{
             .key = .{ .text = options.document_key },
             .tag = options.scroll_tag,
@@ -2550,8 +2554,12 @@ pub const Document = struct {
             .row_height = height / @as(f32, @floatFromInt(row_budget)),
             .width = .{ .fixed = width },
             .wheel_area = options.wheel_area,
+            .nudge = nudge,
             .measured = if (cells) null else .{ .last_first = last_first, .reveal_first = 0 },
         });
+        if ((edge < 0 and window.first > 0) or (edge > 0 and window.end < count)) {
+            ctx.refresh(@src());
+        }
         defer scroll_file.scroll_list_end(ctx);
         doc.last_list = window.id;
 
@@ -2981,6 +2989,7 @@ pub const Document = struct {
             }
         }
         const bar_h = ctx.metrics.chat.body_line + 2 * rich.TABLE_PAD_Y * scale;
+        doc.selection.add_skip(table_copy_bar_id(card_id));
         switch (try draw_table_copy_bar(ctx, card_id, card_hovered, bar_h)) {
             .none => {},
             .csv => {
