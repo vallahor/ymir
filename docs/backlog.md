@@ -36,6 +36,11 @@ Last update: 2026-11-23.
   aliases and changes to executable lookup. Enforce the boundary at execution as well as during parsing.
 - **Histogram diff** (M). It gives more readable patches. It is slower on typical edits in ReleaseFast, so
   Myers stays. The branch `ymir/yw_9114bfcadd91cf24` keeps the work.
+- **Codex CLI as a backend** (M, blocked). `codex/<model>` through the Codex CLI stays off: a native
+  Codex tool returns agent state without a call to ymir, and no control denies the native tools, so the
+  policy would not see those actions. Until the CLI can deny them, `openai-codex` signs in with the Codex
+  CLI login and ymir runs the tools. The design doc and the work are commit `966eaaf71` (branch
+  `ymir/yw_d34baa461d26d089`), kept in the local archive bundle `branches-1205.bundle`.
 - **H22 rare gap** (S). A notice skips the hold, but a restart reloads its run as held. If its told mark
   fails, the notice goes only at the next restart.
 - **`run_summary` table** (S). Nothing fills it.
