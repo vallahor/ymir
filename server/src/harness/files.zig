@@ -821,9 +821,12 @@ fn confine_error(err: confine.OpenError) LoadError {
     };
 }
 
-/// Opens `full` and rejects folders, FIFOs and special devices. A native stat before the open
-/// keeps a FIFO from blocking the open; the open goes through `io`, so its admission applies.
-/// The native stats keep the file cost of a plain read at one `io` open.
+/// Opens `full` and rejects folders, FIFOs and special devices. Every open goes through `io` so
+/// its admission applies. On targets with O_EXLOCK (Darwin/BSD), `Io.Threaded` passes O_SHLOCK
+/// and O_NONBLOCK to `openat` and clears O_NONBLOCK, so the `io` open runs first without blocking
+/// on a FIFO or device and without a pre-open stat. Other POSIX targets keep a pre-open stat
+/// because Zig 0.17.1 `Io.Dir.OpenFileOptions` has no general non-blocking open flag.
+/// Native `fstat` on the handle keeps the file cost of a plain read at one `io` open.
 fn open_regular_file(io: Io, full: []const u8) LoadError!Io.File {
     assert(full.len > 0);
     if (builtin.os.tag == .windows) {
@@ -838,6 +841,49 @@ fn open_regular_file(io: Io, full: []const u8) LoadError!Io.File {
         return file;
     }
     const c = std.c;
+    if (@hasField(std.posix.O, "EXLOCK")) {
+        var locked = true;
+        const file = Io.Dir.cwd().openFile(io, full, .{
+            .lock = .shared,
+            .lock_nonblocking = true,
+        }) catch |err| switch (err) {
+            // Darwin returns EOPNOTSUPP on a FIFO or socket without blocking; a lockless mount or
+            // LOCK_EX regular file returns FileLocksUnsupported or WouldBlock. Fall back to an
+            // unlocked open only when the path is a regular file.
+            error.FileLocksUnsupported, error.WouldBlock => blk: {
+                const path_z = std.posix.toPosixPath(full) catch return error.NameTooLong;
+                const mode = posix_path_mode(&path_z) orelse
+                    return if (err == error.FileLocksUnsupported) error.NotRegularFile else err;
+                switch (mode & c.S.IFMT) {
+                    c.S.IFREG => {
+                        locked = false;
+                        break :blk try Io.Dir.cwd().openFile(io, full, .{});
+                    },
+                    c.S.IFDIR => return error.IsDir,
+                    else => return error.NotRegularFile,
+                }
+            },
+            error.NoDevice => {
+                const path_z = std.posix.toPosixPath(full) catch return error.NameTooLong;
+                if (posix_path_mode(&path_z)) |mode| switch (mode & c.S.IFMT) {
+                    c.S.IFREG, c.S.IFDIR => {},
+                    else => return error.NotRegularFile,
+                };
+                return error.NoDevice;
+            },
+            else => |other| return other,
+        };
+        errdefer file.close(io);
+        const mode = posix_fd_mode(file.handle) orelse return error.Unexpected;
+        switch (mode & c.S.IFMT) {
+            c.S.IFREG => {
+                if (locked) file.unlock(io);
+                return file;
+            },
+            c.S.IFDIR => return error.IsDir,
+            else => return error.NotRegularFile,
+        }
+    }
     const path_z = std.posix.toPosixPath(full) catch return error.NameTooLong;
     // A failed probe falls through: the open reports the error after its admission.
     if (posix_path_mode(&path_z)) |mode| switch (mode & c.S.IFMT) {
@@ -9873,4 +9919,150 @@ test "harness files: whole-file bytes read refuses a FIFO without blocking" {
     try testing.expect(!watch.timed_out.load(.acquire));
     try testing.expect(res.failed);
     try testing.expect(std.mem.find(u8, res.text, "not a regular file") != null);
+}
+
+test "harness files: open swap to FIFO refuses without blocking" {
+    // skip: requires POSIX O_EXLOCK non-blocking open in std.Io.Threaded.
+    if (builtin.os.tag == .windows or !@hasField(std.posix.O, "EXLOCK"))
+        return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "swap.txt", .data = "regular\n" });
+    const full = try arena.print("{s}/swap.txt", .{root});
+    const full_z = try std.posix.toPosixPath(full);
+
+    const Probe = struct {
+        var target_z: [std.posix.PATH_MAX - 1:0]u8 = undefined;
+        var swapped = false;
+
+        fn open(
+            ctx: ?*anyopaque,
+            dir: Io.Dir,
+            path: []const u8,
+            opts: Io.Dir.OpenFileOptions,
+        ) Io.File.OpenError!Io.File {
+            if (!swapped and std.mem.endsWith(u8, path, "/swap.txt")) {
+                swapped = true;
+                _ = std.c.unlink(&target_z);
+                if (mkfifo(&target_z, 0o600) != 0) return error.Unexpected;
+            }
+            return testing.io.vtable.dirOpenFile(ctx, dir, path, opts);
+        }
+    };
+    Probe.target_z = full_z;
+    Probe.swapped = false;
+    var io = testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Probe.open;
+    io.vtable = &vtable;
+
+    const Watch = struct {
+        io: Io,
+        fifo: [std.posix.PATH_MAX - 1:0]u8,
+        done: Io.Event = .unset,
+        timed_out: std.atomic.Value(bool) = .init(false),
+
+        fn run(w: *@This()) void {
+            w.done.waitTimeout(w.io, .{ .duration = .{
+                .raw = .fromMilliseconds(250),
+                .clock = .awake,
+            } }) catch {
+                w.timed_out.store(true, .release);
+                const fd = std.c.open(&w.fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
+                if (fd >= 0) _ = std.c.close(fd);
+            };
+        }
+    };
+    var watch: Watch = .{ .io = testing.io, .fifo = full_z };
+    const thread = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+    const context: Context = .{ .io = io, .root = root };
+    const args = Args.parse(arena, "{\"path\":\"swap.txt\"}");
+    const res = try read(arena, &context, args, false);
+    watch.done.set(testing.io);
+    thread.join();
+    try testing.expect(Probe.swapped);
+    try testing.expect(!watch.timed_out.load(.acquire));
+    try testing.expect(res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "not a regular file") != null);
+}
+
+test "harness files: open admission refuses denied FIFO and reads locked or 0444 file" {
+    // skip: requires POSIX O_EXLOCK non-blocking open in std.Io.Threaded.
+    if (builtin.os.tag == .windows or !@hasField(std.posix.O, "EXLOCK"))
+        return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const fifo_full = try arena.print("{s}/denied.fifo", .{root});
+    const fifo_z = try std.posix.toPosixPath(fifo_full);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(&fifo_z, 0o600));
+
+    const Deny = struct {
+        fn open(
+            ctx: ?*anyopaque,
+            dir: Io.Dir,
+            path: []const u8,
+            opts: Io.Dir.OpenFileOptions,
+        ) Io.File.OpenError!Io.File {
+            if (std.mem.endsWith(u8, path, "/denied.fifo")) return error.AccessDenied;
+            return testing.io.vtable.dirOpenFile(ctx, dir, path, opts);
+        }
+    };
+    var io = testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Deny.open;
+    io.vtable = &vtable;
+
+    const denied_ctx: Context = .{ .io = io, .root = root };
+    const denied_args = Args.parse(arena, "{\"path\":\"denied.fifo\"}");
+    const denied = try read(arena, &denied_ctx, denied_args, false);
+    try testing.expect(denied.failed);
+    try testing.expect(std.mem.find(u8, denied.text, "Permission_Denied") != null);
+    try testing.expect(std.mem.find(u8, denied.text, "not a regular file") == null);
+
+    // A read-only (0444) file and an exclusively locked file both read, and open drops its lock.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ro.txt", .data = "readonly\n" });
+    const ro_full = try arena.print("{s}/ro.txt", .{root});
+    const ro_z = try std.posix.toPosixPath(ro_full);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(&ro_z, 0o444));
+    defer _ = std.c.chmod(&ro_z, 0o600);
+
+    const normal_ctx: Context = .{ .io = testing.io, .root = root };
+    const ro_res = try read(arena, &normal_ctx, Args.parse(arena, "{\"path\":\"ro.txt\"}"), false);
+    try testing.expect(!ro_res.failed);
+    try testing.expect(std.mem.find(u8, ro_res.text, "readonly") != null);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "locked.txt", .data = "locked\n" });
+    const held = try tmp.dir.openFile(testing.io, "locked.txt", .{
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    defer held.close(testing.io);
+    const lock_res = try read(
+        arena,
+        &normal_ctx,
+        Args.parse(arena, "{\"path\":\"locked.txt\"}"),
+        false,
+    );
+    try testing.expect(!lock_res.failed);
+    try testing.expect(std.mem.find(u8, lock_res.text, "locked") != null);
+
+    // An unlocked regular file does not retain a shared lock while its handle stays open.
+    const opened = try open_regular_file(testing.io, ro_full);
+    defer opened.close(testing.io);
+    const exclusive = try tmp.dir.openFile(testing.io, "ro.txt", .{
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    exclusive.close(testing.io);
+
+    // A character device is rejected on its opened handle.
+    try testing.expectError(error.NotRegularFile, open_regular_file(testing.io, "/dev/null"));
 }
