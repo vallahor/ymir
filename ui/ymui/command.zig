@@ -300,6 +300,8 @@ pub const Icon = enum(u8) {
     brain,
     /// The oracle role (lesson 206); a glyph that `zig build lucide_glyphs` adds.
     triangle,
+    /// Symbol mention icon (reference: src/ui/icons.odin:18, 151).
+    at_sign,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -397,6 +399,7 @@ pub const Icon = enum(u8) {
             .image => "▣",
             .brain => "◎",
             .triangle => "△",
+            .at_sign => "@",
             .none => "",
             .close => "×",
             .menu => "≡",
