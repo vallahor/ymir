@@ -146,6 +146,65 @@ pub const UiRole = enum {
         };
         theme.colors.set(token, color);
     }
+
+    pub fn read(role: UiRole, theme: *const Theme) Rgba {
+        return switch (role) {
+            .panel => theme.rgba(theme.panel_fill),
+            .add_gut => theme.diff_add_gutter orelse .{},
+            .del_gut => theme.diff_remove_gutter orelse .{},
+            .diff_select_gut => theme.diff_selection_bg orelse .{},
+            .canvas => theme.rgba(.background),
+            .dim => theme.rgba(.muted),
+            .faint_ui => theme.rgba(.faint),
+            .sel => theme.rgba(.selection),
+            .select => theme.rgba(.text_selection),
+            .add => theme.rgba(.success),
+            .warn => theme.rgba(.warning),
+            .add_bg => theme.rgba(.diff_add),
+            .del_bg => theme.rgba(.diff_remove),
+            inline else => |same| theme.rgba(@field(ymui.command.ColorToken, @tagName(same))),
+        };
+    }
+
+    pub fn label(role: UiRole) []const u8 {
+        return switch (role) {
+            .canvas => "Canvas",
+            .surface => "Surface",
+            .panel => "Panel",
+            .text => "Text",
+            .strong => "Strong text",
+            .dim => "Muted text",
+            .faint_text => "Faint text",
+            .faint_ui => "Faint UI",
+            .border => "Border",
+            .border_focus => "Focus border",
+            .focus => "Focus ring",
+            .hover => "Hover",
+            .sel => "Selection",
+            .bubble => "Bubble",
+            .input => "Input",
+            .code => "Code background",
+            .select => "Text selection",
+            .accent => "Accent",
+            .danger => "Danger",
+            .add => "Success",
+            .warn => "Warning",
+            .add_bg => "Diff add",
+            .del_bg => "Diff remove",
+            .off => "Off",
+            .splitter => "Splitter",
+            .tab_hover => "Tab hover",
+            .add_gut => "Diff add gutter",
+            .del_gut => "Diff remove gutter",
+            .diff_select_gut => "Diff select gutter",
+            .pane_border => "Pane border",
+            .title_bar => "Title bar",
+            .tab_bar => "Tab bar",
+            .tab_active => "Active tab",
+            .border_variant => "Subtle divider",
+            .tab_outline => "Tab outline",
+        };
+    }
 };
 
 pub const CODE_ROLE = std.StaticStringMap(ymui.command.CodeRole).initComptime(.{
