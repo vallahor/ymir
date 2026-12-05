@@ -2597,6 +2597,116 @@ test "usage chip: refused once then ok, 429 hold, and slow read keep windows vis
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"65%\"") != null);
 }
 
+test "usage chip: unavailable reply with failure reason shows status and popover" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const usage = &screen.app.status.usage;
+    const Clock = @import("ProviderUsage.zig").Clock;
+    const clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_795_435_213_000 };
+    var request: ymir_client.provider_usage.Request = .{};
+
+    const limited =
+        \\{"jsonrpc":"2.0","id":2,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"claude-subscription","failure":"limited","error":"HTTP 429",
+        \\"retry_in_ms":60000}}}
+    ;
+    const expired =
+        \\{"jsonrpc":"2.0","id":3,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"claude-subscription","failure":"login_expired"}}}
+    ;
+    const no_source =
+        \\{"jsonrpc":"2.0","id":4,"result":{"value":{"version":1,"state":"unavailable"}}}
+    ;
+
+    usage.connected(true);
+    try testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(2);
+    usage.sent(clock);
+    try testing.expect(request.receive(2, screen.arena.allocator(), limited));
+    _ = usage.advance(&request, clock, true);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("provider_usage") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Usage limited\"") != null);
+
+    try screen.t.move_to(screen.ctx, "provider_usage");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("provider_usage_popover") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Claude usage\"") != null);
+    try testing.expect(
+        std.mem.find(u8, screen.t.recorded(), "\"Usage rate limited (HTTP 429)\"") != null,
+    );
+
+    usage.source_changed();
+    request.begin(3);
+    usage.sent(clock);
+    try testing.expect(request.receive(3, screen.arena.allocator(), expired));
+    _ = usage.advance(&request, clock, true);
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Usage: login expired\"") != null);
+
+    usage.source_changed();
+    request.begin(4);
+    usage.sent(clock);
+    try testing.expect(request.receive(4, screen.arena.allocator(), no_source));
+    _ = usage.advance(&request, clock, true);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("provider_usage") == null);
+}
+
+test "usage chip: antigravity shows 5h and weekly meters of active model in status row" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const status = &screen.app.status;
+    status.set_setting(.{
+        .key = "model",
+        .value = .{ .string = "antigravity/gemini-4-neon" },
+    });
+    const usage = &status.usage;
+    const Clock = @import("ProviderUsage.zig").Clock;
+    const clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_795_435_213_000 };
+    var request: ymir_client.provider_usage.Request = .{};
+    const agy_reply =
+        \\{"jsonrpc":"2.0","id":2,"result":{"value":{"version":1,"state":"fresh",
+        \\"provider":"antigravity","updated_at_ms":1795434673000,"windows":[
+        \\{"kind":"quota","label":"Gemini Models weekly","used_fraction":0.01,
+        \\"resets_at_ms":1795546813000,"period_ms":604800000},
+        \\{"kind":"quota","label":"Gemini Models 5h","used_fraction":0.05,
+        \\"resets_at_ms":1795449613000,"period_ms":18000000},
+        \\{"kind":"quota","label":"Claude and GPT models weekly","used_fraction":0.0,
+        \\"resets_at_ms":1795546813000,"period_ms":604800000},
+        \\{"kind":"quota","label":"Claude and GPT models 5h","used_fraction":0.0,
+        \\"resets_at_ms":1795449613000,"period_ms":18000000}]}}}
+    ;
+    usage.connected(true);
+    try testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(2);
+    usage.sent(clock);
+    try testing.expect(request.receive(2, screen.arena.allocator(), agy_reply));
+    _ = usage.advance(&request, clock, true);
+    try screen.settle();
+
+    const row_recorded = screen.t.recorded();
+    try testing.expect(screen.ctx.find_tag("provider_usage") != null);
+    try testing.expect(screen.ctx.find_tag("usage_meter") != null);
+    try testing.expect(std.mem.find(u8, row_recorded, "\"Usage\"") == null);
+    try testing.expect(std.mem.find(u8, row_recorded, "\"5h\"") != null);
+    try testing.expect(std.mem.find(u8, row_recorded, "\"5%\"") != null);
+    try testing.expect(std.mem.find(u8, row_recorded, "\"wk\"") != null);
+    try testing.expect(std.mem.find(u8, row_recorded, "\"1%\"") != null);
+
+    try screen.t.move_to(screen.ctx, "provider_usage");
+    try screen.settle();
+    const pop_recorded = screen.t.recorded();
+    try testing.expect(screen.ctx.find_tag("provider_usage_popover") != null);
+    try testing.expect(std.mem.find(u8, pop_recorded, "\"Antigravity usage\"") != null);
+    try testing.expect(std.mem.find(u8, pop_recorded, "\"Gemini Models weekly\"") != null);
+    try testing.expect(std.mem.find(u8, pop_recorded, "\"Gemini Models 5h\"") != null);
+    try testing.expect(std.mem.find(u8, pop_recorded, "\"Claude and GPT models weekly\"") != null);
+    try testing.expect(std.mem.find(u8, pop_recorded, "\"Claude and GPT models 5h\"") != null);
+}
+
 // reference: src/gui/app_usage.odin:413-516 (draw_usage_popup: 280 px wide, 6 px above the
 // chip, its x clamped into the status row; head "%s usage" and "updated %s ago"; per window its
 // name, "%.0f%% used", the bar, the pace and "resets in %s"); strings: src/i18n/i18n.odin:1220,

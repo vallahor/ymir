@@ -12,6 +12,7 @@ const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 const DecodeError = error{InvalidSnapshot};
 
 pub const State = enum { fresh, stale, unavailable };
+pub const Failure = enum { none, limited, refused, no_answer, no_login, login_expired };
 pub const Kind = enum { quota, balance };
 pub const Label = enum { @"5h", wk, monthly, credits, other };
 pub const Outcome = union(enum) { snapshot: Snapshot, refused, failed };
@@ -51,6 +52,8 @@ pub const Snapshot = struct {
     provider: Text(64) = .{},
     updated_at_ms: ?i64 = null,
     retry_in_ms: ?u32 = null,
+    failure: Failure = .none,
+    err: Text(32) = .{},
     storage: [ROWS_MAX]Row = undefined,
     count: u8 = 0,
 
@@ -65,6 +68,8 @@ const Input = struct {
     provider: ?[]const u8 = null,
     updated_at_ms: ?i64 = null,
     retry_in_ms: ?u32 = null,
+    failure: ?[]const u8 = null,
+    @"error": ?[]const u8 = null,
     windows: ?[]const Window = null,
 };
 
@@ -123,8 +128,17 @@ fn snapshot_of(input: Input) DecodeError!Snapshot {
         .state = input.state,
         .updated_at_ms = input.updated_at_ms,
         .retry_in_ms = input.retry_in_ms,
+        .failure = if (input.failure) |name|
+            std.meta.stringToEnum(Failure, name) orelse .none
+        else
+            .none,
     };
     if (input.provider) |provider| snapshot.provider = try .init(provider);
+    if (input.@"error") |err_text| {
+        if (Text(32).init(err_text)) |parsed| {
+            snapshot.err = parsed;
+        } else |_| {}
+    }
     switch (input.state) {
         .unavailable => {
             if (input.windows != null or input.updated_at_ms != null) return error.InvalidSnapshot;
@@ -217,4 +231,30 @@ test "provider_usage: retry_in_ms decodes within cap and rejects overflow" {
     const parsed = decode(arena.allocator(), ok);
     try std.testing.expectEqual(@as(?u32, 60_000), parsed.snapshot.retry_in_ms);
     try std.testing.expectEqual(Outcome.failed, decode(arena.allocator(), too_long));
+}
+
+test "provider_usage: failure and error decode on unavailable snapshots" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const limited =
+        \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"claude-subscription","failure":"limited","error":"HTTP 429",
+        \\"retry_in_ms":60000}}}
+    ;
+    const expired =
+        \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"claude-subscription","failure":"login_expired"}}}
+    ;
+    const unknown =
+        \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"claude-subscription","failure":"future_reason"}}}
+    ;
+    const a = decode(arena.allocator(), limited);
+    try std.testing.expectEqual(Failure.limited, a.snapshot.failure);
+    try std.testing.expectEqualStrings("HTTP 429", a.snapshot.err.slice());
+    const b = decode(arena.allocator(), expired);
+    try std.testing.expectEqual(Failure.login_expired, b.snapshot.failure);
+    try std.testing.expectEqualStrings("", b.snapshot.err.slice());
+    const c = decode(arena.allocator(), unknown);
+    try std.testing.expectEqual(Failure.none, c.snapshot.failure);
 }

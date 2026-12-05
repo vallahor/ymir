@@ -59,13 +59,16 @@ pub const Reader = struct {
             u64,
             *[Snapshot.RESPONSE_BYTES_MAX]u8,
         ) ReadError!ReadResult,
+        /// Optional: why `resolve` returned null for a known usage provider (no secret bytes).
+        reason: ?*const fn (*anyopaque, Scope) Failure = null,
     };
 };
 
 pub const State = enum { unavailable, fresh, stale };
 /// Why the last read failed: the provider held the reads (a retry-after answer, as a 429 or a
-/// 5xx), refused them with another status, or no answer came. `none` after a good read.
-pub const Failure = enum { none, limited, refused, no_answer };
+/// 5xx), refused them with another status, no answer came, or a plan login is missing or expired.
+/// `none` after a good read or for a provider with no usage source.
+pub const Failure = enum { none, limited, refused, no_answer, no_login, login_expired };
 pub const View = struct {
     authorized: bool = false,
     state: State = .unavailable,
@@ -158,7 +161,7 @@ fn finish(cache: *UsageCache, flight: Flight, now_ns: u64, result: Outcome) void
                 },
                 // A refused read holds nothing; the next timed read comes as after a good one.
                 .refused => entry.due_at_ns = after_ms(now_ns, TTL_MS),
-                .none => unreachable,
+                .none, .no_login, .login_expired => unreachable,
             }
         },
         .canceled => unreachable,
@@ -205,7 +208,13 @@ pub fn pull(
         cache.select(reader.vtable.resolve(reader.context, scope));
         cache.finish(flight, clock.monotonic_ns(), outcome);
     }
-    return cache.view(clock.monotonic_ns());
+    var result = cache.view(clock.monotonic_ns());
+    if (!result.authorized and scope.provider.len > 0) {
+        if (reader.vtable.reason) |reason_fn| {
+            result.failure = reason_fn(reader.context, scope);
+        }
+    }
+    return result;
 }
 
 fn read(

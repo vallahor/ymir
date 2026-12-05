@@ -19,7 +19,7 @@ keys: *const Keys,
 transport: service.Transport,
 claude_login: ?*ClaudeLogin = null,
 
-const vtable: Cache.Reader.VTable = .{ .resolve = resolve, .read = read };
+const vtable: Cache.Reader.VTable = .{ .resolve = resolve, .read = read, .reason = reason };
 const AGY: Cache.ProviderId = @fromBackingInt(std.math.maxInt(u32));
 const Source = union(enum) { public: public.Provider, plugin: Host.UsageOwner };
 const Output = [Snapshot.RESPONSE_BYTES_MAX]u8;
@@ -56,6 +56,31 @@ fn resolve(context: *anyopaque, scope: Cache.Scope) ?Cache.Key {
             };
         },
     }
+}
+
+/// Explains why `resolve` returned null for a built-in Claude plan provider.
+fn reason(context: *anyopaque, scope: Cache.Scope) Cache.Failure {
+    const usage: *AccountUsage = @ptrCast(@alignCast(context));
+    if (!std.mem.eql(u8, scope.project_root, usage.root)) return .none;
+    if (!std.mem.eql(u8, scope.session, usage.session)) return .none;
+    if (scope.provider.len > Cache.PROVIDER_BYTES_MAX) return .none;
+    if (@import("../backend/products.zig").parse_id(scope.provider) == .antigravity) return .none;
+    var memory: std.heap.ArenaAllocator = .init(usage.gpa);
+    defer memory.deinit();
+    const credentials: UsageCredentials = .{ .usage = usage, .arena = memory.allocator() };
+    if (usage.plugins.usage_source(scope.provider, credentials.source()) != .builtin) return .none;
+    const provider = public.source_of(scope.provider) orelse return .none;
+    return switch (public.endpoint(provider).credential) {
+        .key_env => .none,
+        .claude_login => blk: {
+            const login = usage.claude_login orelse break :blk .no_login;
+            const found = login.read(memory.allocator()) catch break :blk .no_login;
+            break :blk switch (found) {
+                .token => .none,
+                .failure => |failure| if (failure == .expired) .login_expired else .no_login,
+            };
+        },
+    };
 }
 
 fn source_of(key: Cache.Key) Source {
