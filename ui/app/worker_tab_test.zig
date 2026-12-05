@@ -905,3 +905,39 @@ test "worker tab menu: Escape and a click outside close it" {
         try T.expectEqual(.closed, app.diff.launcher);
     }
 }
+
+test "worker tab: wire effort shows next to model in status bar and sidebar card" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer t.deinit();
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{
+        .session = "w_a",
+        .state = "running",
+        .name = "parser",
+        .model = "anthropic/claude-opus-5-5",
+        .effort = .medium,
+    });
+    app.open_worker(0);
+    _ = try t.settle(ctx, &app);
+
+    try T.expectEqualStrings("medium", app.workers.meta[0].thinking.get());
+    try T.expect(std.mem.find(u8, t.recorded(), "claude-opus-5-5 · medium") != null);
+
+    // Background worker also keeps model and effort for its sidebar hover card.
+    const bg_rows = [_]client.wire.WorkerInfo{.{
+        .session = "w_bg",
+        .state = "running",
+        .name = "reviewer",
+        .model = "openai-chatgpt/gpt-6.2-astra",
+        .effort = .high,
+    }};
+    try app.side.background.append("other_root", &bg_rows, &.{});
+    const bg_meta = &app.side.background.meta[0];
+    try T.expectEqualStrings("openai-chatgpt/gpt-6.2-astra", bg_meta.model.get());
+    try T.expectEqualStrings("high", bg_meta.thinking.get());
+}
