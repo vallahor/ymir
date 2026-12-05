@@ -454,6 +454,7 @@ fn step_argv(arena: Allocator, step: Step, in: StepInputs) error{OutOfMemory}![]
             "build",
             "headless",
             "-Dgui",
+            "-Doptimize=ReleaseSafe",
             j,
             try arena.print("-Dheadless_jobs={d}", .{in.case_jobs}),
         }),
@@ -594,8 +595,17 @@ test "gate: the headless step passes the case jobs" {
         .case_jobs = 4,
         .conformance = true,
     });
-    try std.testing.expectEqual(6, argv.len);
-    try std.testing.expectEqualStrings("-Dheadless_jobs=4", argv[5]);
+    const want = [_][]const u8{
+        "zig",
+        "build",
+        "headless",
+        "-Dgui",
+        "-Doptimize=ReleaseSafe",
+        "-j2",
+        "-Dheadless_jobs=4",
+    };
+    try std.testing.expectEqual(want.len, argv.len);
+    for (want, argv) |w, got| try std.testing.expectEqualStrings(w, got);
 }
 
 test "gate: the test step compiles the conformance server only when conformance runs" {
