@@ -992,6 +992,23 @@ pub fn close(self: *Session) Allocator.Error!void {
     self.state = .dead;
 }
 
+/// Stops a child stuck in sign-in wait or refusal and returns the session to `.idle`.
+pub fn reset_after_auth_stop(self: *Session) Allocator.Error!void {
+    self.child.disarm_cancel_timer();
+    if (self.held_prompt) |*hp| {
+        hp.deinit(self.gpa);
+        self.held_prompt = null;
+    }
+    for (self.steer_queue.items) |*st| st.deinit(self.gpa);
+    self.steer_queue.clearRetainingCapacity();
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    _ = try self.adapter.encode(arena_state.allocator(), .close);
+    self.stop_child_now();
+    self.start_attempts = 0;
+    if (self.state != .dead) self.state = .idle;
+}
+
 /// Enters the `.folding` state and sends a hidden summary prompt on the current session.
 /// Used by layer 5 (`fold.zig`).
 pub fn send_fold_prompt(self: *Session, prompt_text: []const u8) Allocator.Error!void {
@@ -1899,6 +1916,7 @@ fn clone_event(arena: Allocator, ev: SessionEvent) Allocator.Error!SessionEvent 
             .auth_required = .{
                 .url = try arena.dupe(u8, a.url),
                 .hint = try arena.dupe(u8, a.hint),
+                .waiting = a.waiting,
             },
         },
         .limit => |l| .{

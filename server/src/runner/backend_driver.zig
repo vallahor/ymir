@@ -288,6 +288,8 @@ pub const Config = struct {
     start_refusal: ?[]const u8 = null,
     /// Worker mail/steer source (spec 3.8 #3: pushed mail becomes a steer).
     notes: ?notes_module.Sources = null,
+    /// Bounded wait (ms) for an in-browser ACP sign-in before failing the turn.
+    auth_wait_ms: u64 = AcpAdapter.AUTH_WAIT_MS,
     /// Optional L4 child seam override for deterministic unit/integration tests.
     test_child_ops: ?Session.ChildOps = null,
     /// Optional codemode execution hook for deterministic tests.
@@ -426,6 +428,8 @@ const ChildAction = union(enum) {
     stop,
     arm_cancel_timer: u64,
     disarm_cancel_timer,
+    arm_auth_wait_timer: u64,
+    disarm_auth_wait_timer,
     shutdown,
 
     fn deinit(self: ChildAction, gpa: Allocator) void {
@@ -436,13 +440,20 @@ const ChildAction = union(enum) {
                 if (s.effort.len > 0) gpa.free(s.effort);
             },
             .write_line => |line| gpa.free(line),
-            .stop, .arm_cancel_timer, .disarm_cancel_timer, .shutdown => {},
+            .stop,
+            .arm_cancel_timer,
+            .disarm_cancel_timer,
+            .arm_auth_wait_timer,
+            .disarm_auth_wait_timer,
+            .shutdown,
+            => {},
         }
     }
 };
 
 const ACTION_WAKE_TOKEN: Loop.Token = 10;
 const CANCEL_TIMER_TOKEN: Loop.Token = 11;
+const AUTH_WAIT_TIMER_TOKEN: Loop.Token = 12;
 const CHILD_TOKEN_BASE: Loop.Token = 100;
 
 gpa: Allocator,
@@ -476,6 +487,8 @@ child_shutdown: bool = false,
 turn_active: bool = false,
 turn_terminal_emitted: bool = false,
 runner_message_open: bool = false,
+/// Monotonic deadline (ns) for an in-flight ACP browser sign-in wait.
+auth_wait_deadline_ns: ?u64 = null,
 /// Number of MCP `codemode` tool calls actively executing on the MCP server thread.
 mcp_calls_in_flight: u32 = 0,
 /// A codemode call's result metadata (`run_codemode_cb`) by its product call id, until its
@@ -690,6 +703,7 @@ pub fn close(self: *BackendDriver) void {
         pending.decided = true;
         self.approval_cond.broadcast(self.io);
     }
+    self.disarm_auth_wait_locked();
     if (self.initialized) {
         self.session.close() catch |err| {
             std.log.warn("backend_driver: session close failed: {t}", .{err});
@@ -796,7 +810,9 @@ pub fn feed_exit(self: *BackendDriver, info: BackendChild.ExitInfo) Allocator.Er
 pub fn handshake_in_progress(self: *BackendDriver) bool {
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
-    return self.initialized and self.session.state == .starting;
+    return self.initialized and
+        self.session.state == .starting and
+        self.auth_wait_deadline_ns == null;
 }
 
 /// Acquires the bounded cross-process lock protecting Antigravity spawn + ACP `initialize`.
@@ -820,6 +836,17 @@ pub fn fire_cancel_timeout(self: *BackendDriver) Allocator.Error!void {
         defer self.mu.unlock(self.io);
         try self.session.on_cancel_timeout();
         should_wake = try self.drain_session_events_locked();
+    }
+    if (should_wake) self.notify_wake();
+}
+
+/// Checks whether an active ACP sign-in wait exceeded its deadline and wakes the runner.
+pub fn check_auth_wait_timeout(self: *BackendDriver) Allocator.Error!void {
+    var should_wake = false;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        should_wake = try self.expire_auth_wait_locked();
     }
     if (should_wake) self.notify_wake();
 }
@@ -927,6 +954,7 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
     defer self.mu.unlock(self.io);
     try self.prepare_handoff_from_log_locked();
     try self.record_user_log_locked(input);
+    self.disarm_auth_wait_locked();
     self.turn_active = true;
     self.turn_terminal_emitted = false;
     self.turn_usage_reported = false;
@@ -975,10 +1003,17 @@ fn vt_abort(context: *anyopaque) bool {
         pending.decided = true;
         self.approval_cond.broadcast(self.io);
     }
+    const was_auth_wait = self.auth_wait_deadline_ns != null;
+    self.disarm_auth_wait_locked();
     if (!self.initialized or !self.turn_active) return false;
     self.fold_ctrl.cancel() catch |err| {
         std.log.warn("backend_driver: cancel failed: {t}", .{err});
     };
+    if (was_auth_wait and self.session.state == .starting) {
+        self.session.reset_after_auth_stop() catch |err| {
+            std.log.warn("backend_driver: auth abort reset failed: {t}", .{err});
+        };
+    }
     _ = self.drain_session_events_locked() catch |err| {
         std.log.warn("backend_driver: drain on abort failed: {t}", .{err});
     };
@@ -994,6 +1029,10 @@ fn vt_next(context: *anyopaque) ?Output {
 
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
+
+    _ = self.expire_auth_wait_locked() catch |err| {
+        std.log.warn("backend_driver: auth wait timeout failed: {t}", .{err});
+    };
 
     if (self.current_output) |*prev| {
         prev.deinit();
@@ -1382,6 +1421,13 @@ fn sync_stats_model_locked(self: *BackendDriver) Allocator.Error!void {
 
 fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
     try self.sync_stats_model_locked();
+    if (self.auth_wait_deadline_ns != null and
+        (self.session.state == .ready or
+            self.session.state == .idle or
+            self.session.state == .dead))
+    {
+        self.disarm_auth_wait_locked();
+    }
     const events = try self.session.take_events();
     defer self.gpa.free(events);
     if (events.len == 0) return false;
@@ -1391,6 +1437,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
         defer owned.deinit();
         switch (owned.event) {
             .agent_start => {
+                self.disarm_auth_wait_locked();
                 self.turn_active = true;
                 self.turn_terminal_emitted = false;
                 self.turn_usage_reported = false;
@@ -1630,25 +1677,47 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 emitted = true;
             },
             .auth_required => |auth| {
-                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-                errdefer arena_state.deinit();
-                const a = arena_state.allocator();
-                const msg = if (auth.url.len > 0)
-                    try std.fmt.allocPrint(a, "{s}: {s} ({s})", .{
-                        self.desc.product,
-                        auth.hint,
-                        auth.url,
-                    })
-                else
-                    try std.fmt.allocPrint(a, "{s}: {s}", .{ self.desc.product, auth.hint });
-                self.turn_active = false;
-                self.turn_terminal_emitted = true;
-                self.runner_message_open = false;
-                try self.outputs.append(self.gpa, .{
-                    .arena = arena_state,
-                    .output = .{ .failure = .{ .text = msg } },
-                });
-                emitted = true;
+                if (auth.url.len > 0) {
+                    self.arm_auth_wait_locked();
+                    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                    errdefer arena_state.deinit();
+                    const a = arena_state.allocator();
+                    const msg = try std.fmt.allocPrint(
+                        a,
+                        "{s}: sign in with Google in the browser: {s}",
+                        .{ self.desc.product, auth.url },
+                    );
+                    try self.outputs.append(self.gpa, .{
+                        .arena = arena_state,
+                        .output = .{ .note = .{
+                            .level = .info,
+                            .text = msg,
+                        } },
+                    });
+                    emitted = true;
+                } else if (auth.waiting) {
+                    self.arm_auth_wait_locked();
+                } else {
+                    self.disarm_auth_wait_locked();
+                    try self.session.reset_after_auth_stop();
+                    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                    errdefer arena_state.deinit();
+                    const a = arena_state.allocator();
+                    const hint = if (auth.hint.len > 0) auth.hint else self.desc.login_hint;
+                    const msg = try std.fmt.allocPrint(
+                        a,
+                        "{s}: {s}",
+                        .{ self.desc.product, hint },
+                    );
+                    self.turn_active = false;
+                    self.turn_terminal_emitted = true;
+                    self.runner_message_open = false;
+                    try self.outputs.append(self.gpa, .{
+                        .arena = arena_state,
+                        .output = .{ .failure = .{ .text = msg } },
+                    });
+                    emitted = true;
+                }
             },
             .limit => |lim| {
                 // Spec 3.8 #4: rate-limit / rejected quota stops the turn with product text
@@ -1683,6 +1752,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
             },
             .agent_end => {},
             .agent_settled => |s| {
+                self.disarm_auth_wait_locked();
                 if (self.pending_call.has_recordable_data()) {
                     if (self.pending_call.stop == null) {
                         self.pending_call.stop = map_turn_stop(s.stop, s.aborted);
@@ -2224,6 +2294,54 @@ fn child_disarm_cancel_cb(ctx: *anyopaque) void {
     };
 }
 
+fn arm_auth_wait_locked(self: *BackendDriver) void {
+    if (self.auth_wait_deadline_ns != null) return;
+    const wait_ms = self.config.auth_wait_ms;
+    const delay_ns = wait_ms *| std.time.ns_per_ms;
+    self.auth_wait_deadline_ns = self.clock.monotonic_ns() +| delay_ns;
+    if (self.child_loop != null) {
+        self.push_child_action_locked(.{ .arm_auth_wait_timer = wait_ms }) catch |err| {
+            std.log.warn("backend_driver: queue auth timer failed: {t}", .{err});
+        };
+    }
+}
+
+fn disarm_auth_wait_locked(self: *BackendDriver) void {
+    if (self.auth_wait_deadline_ns == null) return;
+    self.auth_wait_deadline_ns = null;
+    if (self.child_loop != null) {
+        self.push_child_action_locked(.disarm_auth_wait_timer) catch |err| {
+            std.log.warn("backend_driver: queue auth disarm failed: {t}", .{err});
+        };
+    }
+}
+
+fn expire_auth_wait_locked(self: *BackendDriver) Allocator.Error!bool {
+    const deadline = self.auth_wait_deadline_ns orelse return false;
+    if (self.clock.monotonic_ns() < deadline) return false;
+    self.disarm_auth_wait_locked();
+    if (self.initialized) {
+        try self.session.reset_after_auth_stop();
+    }
+    if (!self.turn_active) return false;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    errdefer arena_state.deinit();
+    const a = arena_state.allocator();
+    const msg = try std.fmt.allocPrint(
+        a,
+        "{s}: the sign-in was not finished in the browser; {s}",
+        .{ self.desc.product, self.desc.login_hint },
+    );
+    self.turn_active = false;
+    self.turn_terminal_emitted = true;
+    self.runner_message_open = false;
+    try self.outputs.append(self.gpa, .{
+        .arena = arena_state,
+        .output = .{ .failure = .{ .text = msg } },
+    });
+    return true;
+}
+
 fn start_child_thread(self: *BackendDriver) Allocator.Error!void {
     if (self.child_thread != null) return;
     self.child_shutdown = false;
@@ -2238,6 +2356,7 @@ const ChildThreadState = struct {
     child: BackendChild = undefined,
     child_live: bool = false,
     cancel_timer: ?Loop.TimerId = null,
+    auth_wait_timer: ?Loop.TimerId = null,
     handshake_lock: ?FileLock = null,
     handshake_lock_deadline_ns: u64 = 0,
 
@@ -2446,6 +2565,7 @@ fn child_thread_main(driver: *BackendDriver) void {
     defer {
         st.release_handshake_lock();
         if (st.cancel_timer) |tid| _ = loop.timer_cancel(tid) catch false;
+        if (st.auth_wait_timer) |tid| _ = loop.timer_cancel(tid) catch false;
         if (st.child_live) {
             st.child.close();
             st.child.deinit();
@@ -2478,6 +2598,10 @@ fn child_thread_main(driver: *BackendDriver) void {
                 },
                 .stop => {
                     st.release_handshake_lock();
+                    if (st.auth_wait_timer) |tid| {
+                        _ = loop.timer_cancel(tid) catch false;
+                        st.auth_wait_timer = null;
+                    }
                     if (st.child_live) st.child.stop();
                 },
                 .arm_cancel_timer => |ms| {
@@ -2491,8 +2615,26 @@ fn child_thread_main(driver: *BackendDriver) void {
                         st.cancel_timer = null;
                     }
                 },
+                .arm_auth_wait_timer => |ms| {
+                    if (st.auth_wait_timer) |tid| _ = loop.timer_cancel(tid) catch false;
+                    const delay_ns = ms *| std.time.ns_per_ms;
+                    st.auth_wait_timer = loop.timer_after(
+                        delay_ns,
+                        AUTH_WAIT_TIMER_TOKEN,
+                    ) catch null;
+                },
+                .disarm_auth_wait_timer => {
+                    if (st.auth_wait_timer) |tid| {
+                        _ = loop.timer_cancel(tid) catch false;
+                        st.auth_wait_timer = null;
+                    }
+                },
                 .shutdown => {
                     st.release_handshake_lock();
+                    if (st.auth_wait_timer) |tid| {
+                        _ = loop.timer_cancel(tid) catch false;
+                        st.auth_wait_timer = null;
+                    }
                     should_exit = true;
                 },
             }
@@ -2506,6 +2648,11 @@ fn child_thread_main(driver: *BackendDriver) void {
                 st.cancel_timer = null;
                 driver.fire_cancel_timeout() catch |err| {
                     std.log.warn("backend_driver: cancel timeout failed: {t}", .{err});
+                };
+            } else if (ev.token == AUTH_WAIT_TIMER_TOKEN) {
+                st.auth_wait_timer = null;
+                driver.check_auth_wait_timeout() catch |err| {
+                    std.log.warn("backend_driver: auth wait timeout failed: {t}", .{err});
                 };
             } else if (st.child_live and st.child.owns(ev.token)) {
                 st.child.handle(ev);

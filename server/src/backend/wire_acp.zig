@@ -14,16 +14,27 @@ pub const DEFAULT_LOGIN_HINT = "run `agy` once and sign in with Google";
 pub const SUBSCRIPTION_ERROR = "this Google account has no plan that includes Antigravity";
 pub const REFUSAL_ERROR = "Antigravity: the model refused this request.";
 pub const STDERR_AUTH_PREFIX = "Open the following link to authenticate the ACP server: ";
+pub const PREFERRED_AUTH_METHOD = "oauth-personal";
+/// Maximum time (ms) a turn waits for an in-browser ACP `authenticate` sign-in.
+pub const AUTH_WAIT_MS: u64 = 5 * 60_000;
 
 pub const CONVERSATION_LOST_ERROR =
     "Antigravity: conversation not found; a new conversation starts.";
 
 const AUTH_REQUIRED_CODE: i64 = -32000;
 const RESOURCE_NOT_FOUND_CODE: i64 = -32002;
+const AUTH_METHODS_MAX: usize = 32;
+const AUTH_ATTEMPTS_MAX: u32 = 1;
+
+/// Closed set of ACP `authMethods[].type` kinds that run inside the agent process.
+const AuthMethodType = enum {
+    agent,
+};
 
 /// Closed set of outbound JSON-RPC call kinds tracked by numeric `id`.
 const PendingCall = enum {
     initialize,
+    authenticate,
     session_new,
     prompt,
     set_model,
@@ -130,6 +141,9 @@ initialized: bool = false,
 next_id: u64 = 0,
 pending_config: u32 = 0,
 ready_deferred: bool = false,
+auth_attempts: u32 = 0,
+auth_in_flight: bool = false,
+auth_methods: std.ArrayList([]u8) = .empty,
 saved_models: std.ArrayList(SavedModel) = .empty,
 saved_levels: std.ArrayList([]u8) = .empty,
 pending_calls: std.AutoHashMapUnmanaged(u64, PendingCall) = .empty,
@@ -163,6 +177,8 @@ pub fn deinit(self: *AcpAdapter) void {
     free_slice(self.gpa, &self.current_model);
     free_slice(self.gpa, &self.current_level);
     free_slice(self.gpa, &self.level_config);
+    self.clear_auth_methods();
+    self.auth_methods.deinit(self.gpa);
     self.clear_saved_options();
     self.saved_models.deinit(self.gpa);
     self.saved_levels.deinit(self.gpa);
@@ -218,6 +234,8 @@ pub fn encode(
                 // Already initialized (e.g. L5 fold opening a fresh session on the same child).
                 free_slice(self.gpa, &self.session_id);
                 self.clear_tools();
+                self.auth_attempts = 0;
+                self.auth_in_flight = false;
                 try self.append_session_new(arena, &lines);
             }
         },
@@ -314,6 +332,9 @@ pub fn encode(
             self.initialized = false;
             self.pending_config = 0;
             self.ready_deferred = false;
+            self.auth_attempts = 0;
+            self.auth_in_flight = false;
+            self.clear_auth_methods();
             free_slice(self.gpa, &self.session_id);
             self.pending_calls.clearRetainingCapacity();
             self.clear_asks();
@@ -377,9 +398,18 @@ pub fn decode(
     switch (kind) {
         .initialize => {
             self.initialized = true;
+            self.auth_attempts = 0;
+            self.auth_in_flight = false;
+            try self.apply_auth_methods(res);
+            try self.append_session_new(arena, &replies);
+        },
+        .authenticate => {
+            self.auth_in_flight = false;
             try self.append_session_new(arena, &replies);
         },
         .session_new => {
+            self.auth_attempts = 0;
+            self.auth_in_flight = false;
             try self.decode_session_new_result(arena, res, &events, &replies);
         },
         .set_model, .set_level => {
@@ -404,7 +434,6 @@ pub fn stderr_line(
     arena: Allocator,
     text: []const u8,
 ) Allocator.Error![]const wire.Event {
-    _ = self;
     const idx = std.mem.indexOf(u8, text, STDERR_AUTH_PREFIX) orelse return &.{};
     const url = std.mem.trim(u8, text[idx + STDERR_AUTH_PREFIX.len ..], " \t\r\n");
     if (url.len == 0) return &.{};
@@ -413,6 +442,8 @@ pub fn stderr_line(
     events[0] = .{
         .auth_required = .{
             .url = try arena.dupe(u8, url),
+            .hint = try arena.dupe(u8, self.login_hint),
+            .waiting = true,
         },
     };
     return events;
@@ -782,6 +813,8 @@ fn decode_error_response(
     const code = wire.json_i64(err_val, "code");
     const msg = wire.json_str(err_val, "message");
 
+    if (kind == .authenticate) self.auth_in_flight = false;
+
     if (std.mem.indexOf(u8, raw_err, "SUBSCRIPTION_REQUIRED") != null) {
         try events.append(arena, .{
             .err = .{
@@ -792,11 +825,41 @@ fn decode_error_response(
         return;
     }
 
-    if (code == AUTH_REQUIRED_CODE) {
+    if (kind == .authenticate) {
         try events.append(arena, .{
             .auth_required = .{
                 .url = "",
                 .hint = try arena.dupe(u8, self.login_hint),
+                .waiting = false,
+            },
+        });
+        return;
+    }
+
+    if (code == AUTH_REQUIRED_CODE) {
+        if (kind == .session_new and
+            !self.auth_in_flight and
+            self.auth_attempts < AUTH_ATTEMPTS_MAX)
+        {
+            if (self.pick_auth_method()) |method_id| {
+                self.auth_attempts += 1;
+                self.auth_in_flight = true;
+                try self.append_authenticate(arena, replies, method_id);
+                try events.append(arena, .{
+                    .auth_required = .{
+                        .url = "",
+                        .hint = try arena.dupe(u8, self.login_hint),
+                        .waiting = true,
+                    },
+                });
+                return;
+            }
+        }
+        try events.append(arena, .{
+            .auth_required = .{
+                .url = "",
+                .hint = try arena.dupe(u8, self.login_hint),
+                .waiting = false,
             },
         });
         return;
@@ -805,7 +868,7 @@ fn decode_error_response(
     // agy lost the conversation (another app's session, or a worker that ended): open a new
     // one, so the next prompt does not fail on the same id again.
     if (code == RESOURCE_NOT_FOUND_CODE) switch (kind) {
-        .initialize, .session_new => {},
+        .initialize, .authenticate, .session_new => {},
         .prompt, .set_model, .set_level => {
             // A second lost call of the same conversation finds the new one already asked for.
             if (self.session_id.len > 0) {
@@ -833,7 +896,7 @@ fn decode_error_response(
     else
         try arena.dupe(u8, "ACP request failed");
     switch (kind) {
-        .initialize, .session_new => {
+        .initialize, .authenticate, .session_new => {
             try events.append(arena, .{
                 .err = .{ .class = .fatal, .message = display },
             });
@@ -880,6 +943,19 @@ fn append_call(
     try lines.append(arena, buf.items);
 }
 
+fn append_authenticate(
+    self: *AcpAdapter,
+    arena: Allocator,
+    lines: *std.ArrayList([]const u8),
+    method_id: []const u8,
+) Allocator.Error!void {
+    var params: std.ArrayList(u8) = .empty;
+    try params.appendSlice(arena, "{\"methodId\":");
+    try wire.append_json_string(&params, arena, method_id);
+    try params.append(arena, '}');
+    try self.append_call(arena, lines, .authenticate, "authenticate", params.items);
+}
+
 fn append_session_new(
     self: *AcpAdapter,
     arena: Allocator,
@@ -890,6 +966,35 @@ fn append_session_new(
     try wire.append_json_string(&params, arena, self.cwd);
     try params.appendSlice(arena, ",\"mcpServers\":[]}");
     try self.append_call(arena, lines, .session_new, "session/new", params.items);
+}
+
+fn apply_auth_methods(self: *AcpAdapter, res: std.json.Value) Allocator.Error!void {
+    self.clear_auth_methods();
+    const methods_val = wire.json_field(res, "authMethods") orelse return;
+    if (methods_val != .array) return;
+    for (methods_val.array.items) |item| {
+        if (self.auth_methods.items.len >= AUTH_METHODS_MAX) break;
+        const id = wire.json_str(item, "id");
+        if (id.len == 0) continue;
+        const kind_str = wire.json_str(item, "type");
+        if (kind_str.len > 0 and std.meta.stringToEnum(AuthMethodType, kind_str) == null) {
+            continue;
+        }
+        try self.auth_methods.append(self.gpa, try self.gpa.dupe(u8, id));
+    }
+}
+
+fn pick_auth_method(self: *const AcpAdapter) ?[]const u8 {
+    for (self.auth_methods.items) |id| {
+        if (std.mem.eql(u8, id, PREFERRED_AUTH_METHOD)) return id;
+    }
+    if (self.auth_methods.items.len > 0) return self.auth_methods.items[0];
+    return null;
+}
+
+fn clear_auth_methods(self: *AcpAdapter) void {
+    for (self.auth_methods.items) |id| self.gpa.free(id);
+    self.auth_methods.clearRetainingCapacity();
 }
 
 fn append_set_config(
@@ -1454,4 +1559,141 @@ test "wire_acp: synthetic 1.4.1 level, perms, -32601, stops, auth and cancel" {
     try testing.expect(
         std.mem.indexOf(u8, reset_out.lines[0], "\"method\":\"session/new\"") != null,
     );
+}
+
+test "acp: an auth-required error sends authenticate, then opens the session again" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Start sends initialize (id 1).
+    const start_out = try adapter.encode(arena, .{ .start = .{ .cwd = "/w" } });
+    try testing.expectEqual(@as(usize, 1), start_out.lines.len);
+
+    // Initialize advertises authMethods; adapter prefers oauth-personal and sends session/new (2).
+    const init_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+            "\"authMethods\":[{\"id\":\"other-auth\"}," ++
+            "{\"id\":\"oauth-personal\",\"name\":\"Log in with Google\"}]}}",
+    );
+    try testing.expectEqual(@as(usize, 1), init_out.lines.len);
+    try testing.expect(
+        std.mem.indexOf(u8, init_out.lines[0], "\"method\":\"session/new\"") != null,
+    );
+
+    try testing.expectEqual(@as(u64, 5 * 60_000), AUTH_WAIT_MS);
+
+    // Error -32000 on session/new (id 2) sends authenticate (id 3) with methodId oauth-personal.
+    const auth_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2," ++
+            "\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), auth_out.lines.len);
+    try testing.expect(
+        std.mem.indexOf(u8, auth_out.lines[0], "\"method\":\"authenticate\"") != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(u8, auth_out.lines[0], "\"methodId\":\"oauth-personal\"") != null,
+    );
+    try testing.expectEqual(@as(usize, 1), auth_out.events.len);
+    try testing.expect(auth_out.events[0].auth_required.waiting);
+
+    // Answer to authenticate (id 3) repeats session/new (id 4).
+    const retry_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}",
+    );
+    try testing.expectEqual(@as(usize, 1), retry_out.lines.len);
+    try testing.expect(
+        std.mem.indexOf(u8, retry_out.lines[0], "\"method\":\"session/new\"") != null,
+    );
+
+    // Second session/new (id 4) succeeds and emits ready.
+    const ready_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"sessionId\":\"sess-auth-1\"," ++
+            "\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-neon\"," ++
+            "\"options\":[{\"value\":\"gemini-4-neon\",\"name\":\"Neon\"}]}]}}",
+    );
+    try testing.expectEqual(@as(usize, 1), ready_out.events.len);
+    try testing.expectEqualStrings("sess-auth-1", ready_out.events[0].ready.session_id);
+}
+
+test "acp: authenticate skips non-agent methods and stops on refusal or repeat -32000" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/w" } });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+            "\"authMethods\":[{\"id\":\"term-only\",\"type\":\"terminal\"}," ++
+            "{\"id\":\"custom-oauth\",\"type\":\"agent\"}]}}",
+    );
+
+    // First -32000 picks custom-oauth (skipping terminal method).
+    const auth_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2," ++
+            "\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), auth_out.lines.len);
+    try testing.expect(
+        std.mem.indexOf(u8, auth_out.lines[0], "\"methodId\":\"custom-oauth\"") != null,
+    );
+
+    // Authenticate refusal emits non-waiting auth_required with hint and does not retry.
+    const refused = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3," ++
+            "\"error\":{\"code\":-32603,\"message\":\"user declined\"}}",
+    );
+    try testing.expectEqual(@as(usize, 0), refused.lines.len);
+    try testing.expectEqual(@as(usize, 1), refused.events.len);
+    try testing.expect(!refused.events[0].auth_required.waiting);
+    try testing.expectEqualStrings(DEFAULT_LOGIN_HINT, refused.events[0].auth_required.hint);
+
+    // Fresh session/new: authenticate succeeds, but a second -32000 hits AUTH_ATTEMPTS_MAX.
+    const reset = try adapter.encode(arena, .{ .start = .{ .cwd = "/w" } });
+    try testing.expectEqual(@as(usize, 1), reset.lines.len);
+    const sn_id = adapter.next_id;
+    const req_auth = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"no\"}}}}",
+            .{sn_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), req_auth.lines.len);
+    const auth_id = adapter.next_id;
+    const after_auth = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}", .{
+            auth_id,
+        }),
+    );
+    try testing.expectEqual(@as(usize, 1), after_auth.lines.len);
+    const retry_sn_id = adapter.next_id;
+    const second_fail = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"no\"}}}}",
+            .{retry_sn_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 0), second_fail.lines.len);
+    try testing.expectEqual(@as(usize, 1), second_fail.events.len);
+    try testing.expect(!second_fail.events[0].auth_required.waiting);
+    try testing.expectEqualStrings(DEFAULT_LOGIN_HINT, second_fail.events[0].auth_required.hint);
 }
