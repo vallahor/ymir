@@ -5,6 +5,8 @@
 //! NUL in the first 8 KiB (git's own binary test).
 
 const std = @import("std");
+const diff_meta = @import("diff_meta.zig");
+const protocol = @import("../wire/protocol.zig");
 
 /// An untracked file bigger than this is not shown.
 pub const FILE_BYTES_MAX = 256 * 1024;
@@ -17,7 +19,8 @@ pub const Error = std.mem.Allocator.Error;
 
 /// Appends one added-file patch per readable text file of `names` (NUL-separated paths of
 /// `git ls-files --others -z`, relative to `dir`) to `out` while `out` stays within
-/// `bytes_max`. A name that git would quote is left out: the header parsers take plain paths.
+/// `bytes_max`. Readable text files past `bytes_max` go into `omitted` (up to `omitted_max`)
+/// and return true (`truncated`). A name that git would quote is left out.
 pub fn append_patches(
     io: std.Io,
     arena: std.mem.Allocator,
@@ -25,19 +28,43 @@ pub fn append_patches(
     names: []const u8,
     out: *std.ArrayList(u8),
     bytes_max: usize,
-) Error!void {
+    omitted: *std.ArrayList(protocol.VcsDiffOmitted),
+    omitted_max: usize,
+) Error!bool {
     var inspected: u32 = 0;
+    var truncated = false;
     var parts = std.mem.splitScalar(u8, names, 0);
     while (parts.next()) |name| {
         if (name.len == 0 or needs_quote(name)) continue;
-        if (inspected == FILES_MAX) return;
+        if (inspected == FILES_MAX) return truncated;
         inspected += 1;
         const full = try std.fs.path.join(arena, &.{ dir, name });
         const data = try read_text(io, arena, full) orelse continue;
-        const patch = try added_patch(arena, name, data);
-        if (out.items.len + patch.len > bytes_max) return;
-        try out.appendSlice(arena, patch);
+        if (!truncated) {
+            const patch = try added_patch(arena, name, data);
+            if (out.items.len + patch.len <= bytes_max) {
+                try out.appendSlice(arena, patch);
+                continue;
+            }
+            truncated = true;
+        }
+        if (omitted.items.len < omitted_max) {
+            try omitted.append(arena, .{
+                .path = try arena.dupe(u8, name),
+                .added = @intCast(text_line_count(data)),
+                .removed = 0,
+                .binary = false,
+                .is_test = diff_meta.is_test_file(name),
+            });
+        }
     }
+    return truncated;
+}
+
+fn text_line_count(data: []const u8) usize {
+    if (data.len == 0) return 0;
+    const body = if (data[data.len - 1] == '\n') data[0 .. data.len - 1] else data;
+    return std.mem.countScalar(u8, body, '\n') + 1;
 }
 
 /// Git quotes a path with a control byte, a quote or a backslash (core.quotePath=false).

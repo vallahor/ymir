@@ -110,6 +110,10 @@ pub const File = struct {
     del: u32,
     status: wire.VcsFileStatus = .modified,
     is_test: bool = false,
+    /// Patch was omitted because the diff exceeded the output limit.
+    omitted: bool = false,
+    /// Omitted file is binary.
+    binary: bool = false,
     /// Its section is open: the arrow points down.
     open: bool,
     /// The sideways scroll of its code, in px.
@@ -607,7 +611,9 @@ pub const DiffView = struct {
                 .del = file.del,
                 .status = status,
                 .is_test = file.is_test,
-                .open = open,
+                .omitted = file.omitted,
+                .binary = file.binary,
+                .open = if (file.omitted) false else open,
             };
         }
         view.count = @intCast(files.len);
@@ -776,7 +782,7 @@ pub const DiffView = struct {
     /// One visible section is open: the toolbar offers Collapse all, else Expand all.
     pub fn any_open(view: *const DiffView) bool {
         for (view.files[0..view.count]) |file| {
-            if (view.hide_tests and file.is_test) continue;
+            if (file.omitted or (view.hide_tests and file.is_test)) continue;
             if (file.open) return true;
         }
         return false;
@@ -1813,7 +1819,7 @@ fn toggle_all(pass: *ToolbarPass, _: *ToolbarCx) void {
     const view = pass.view;
     const open = view.any_open();
     for (view.files[0..view.count]) |*file| {
-        if (view.hide_tests and file.is_test) continue;
+        if (file.omitted or (view.hide_tests and file.is_test)) continue;
         file.open = !open;
     }
     view.body.clear_selection();
@@ -2204,6 +2210,7 @@ fn file_row(view: *DiffView, ctx: *Context, index: u32, percent: u8) Error!enum 
     switch (pass.action) {
         .none => return .none,
         .toggle => {
+            if (file.omitted) return .none;
             file.open = !file.open;
             if (!file.open) view.body.clear_selection();
         },
@@ -2230,7 +2237,8 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     const fill: ColorToken = if (pixels) theme.panel_fill else .raised;
     var row = ListRow.new().key(index).tag(frame_tag(window, "file", index))
         .w(.{ .percent = 1 }).h(.{ .fixed = sizes.row }).px(.md).bg(fill).items_center()
-        .overflow_x_hidden().on_click(row_listener(cx, .toggle));
+        .overflow_x_hidden();
+    if (!file.omitted) row = row.on_click(row_listener(cx, .toggle));
     if (pixels) row = row.pr(.lg).snap_fill_origin();
     if (pass.percent > 0) {
         row = row.fill_override(ymui.themes.mix(
@@ -2242,8 +2250,12 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     const copied = view.copied == index;
     const gap = if (pixels) m.gap(.sm) else 0;
     const button = sizes.row_button;
+    const lead = if (file.omitted)
+        div().w(.{ .fixed = sizes.row_icon })
+    else
+        icon_cell(pixels, ymui.components.Chevron.new(file.open), sizes.row_icon);
     row = row
-        .child(icon_cell(pixels, ymui.components.Chevron.new(file.open), sizes.row_icon))
+        .child(lead)
         .child(icon_cell(pixels, ymui.components.Icon.file(file.icon), sizes.row_icon))
         .child(Gap.w(if (pixels) m.gap(.toolbar_pad) else 0))
         .child(row_path(view.path(index), path_color(view, index)))
@@ -2262,7 +2274,16 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
     }
     const overhang = m.gap(.label_overhang);
     const count_gap = if (pixels) m.gap(.toolbar_pad) + overhang else 0;
-    return row.child(div().flex_1())
+    row = row.child(div().flex_1());
+    if (file.omitted) {
+        const note = if (file.binary) "Binary · patch omitted" else "Patch omitted";
+        row = row.child(elements.text(note).tag(frame_tag(window, "omitted", index))
+            .text_role(.small).text_color(.muted).whitespace_nowrap());
+        if (file.add > 0 or file.del > 0) {
+            row = row.child(Gap.w(if (pixels) m.gap(.md) else m.gap(.sm)));
+        }
+    }
+    return row
         .child(DiffStat.new(file.add, file.del, count_gap))
         .child(Gap.w(overhang));
 }
@@ -2993,6 +3014,78 @@ test "diff view: a worker's picker row names its worktree" {
     view.no_git = false;
     view.worker.active = false;
     try std.testing.expectEqualStrings("Changes", branch_row_label(&view).?);
+}
+
+test "diff view: omitted files draw rows with counts, note, and aligned columns" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const result: wire.VcsDiffResult = .{
+        .diff = "diff --git a/src/a.zig b/src/a.zig\n--- a/src/a.zig\n+++ b/src/a.zig\n" ++
+            "@@ -1 +1,2 @@\n-old\n+new1\n+new2\n",
+        .files = &.{
+            .{ .path = "src/a.zig", .status = .modified, .added = 2, .deleted = 1 },
+        },
+        .omitted = &.{
+            .{ .path = "src/big.zig", .added = 1200, .removed = 400 },
+            .{ .path = "assets/bin.dat", .binary = true },
+        },
+        .truncated = true,
+    };
+    const parsed = try ymir_client.diff.files_from_result(arena.allocator(), result, FILES_MAX);
+    var view: DiffView = .{ .gpa = gpa };
+    defer view.clear();
+    try view.load_ordered(parsed.files, "main", "HEAD");
+    view.truncated = result.truncated or parsed.truncated;
+
+    try std.testing.expectEqual(3, view.count);
+    try std.testing.expectEqual(1202, view.totals().add);
+    try std.testing.expectEqual(401, view.totals().del);
+    try std.testing.expect(view.files[0].open);
+    try std.testing.expect(!view.files[1].open);
+    try std.testing.expect(!view.files[2].open);
+    try std.testing.expect(view.any_open());
+
+    const Screen = struct {
+        v: *DiffView,
+        pub fn run(self: *@This(), ctx: *Context) !void {
+            _ = try draw(self.v, ctx, false, .{
+                .width = ctx.metrics.size.width,
+                .code_font = 13,
+            });
+        }
+    };
+    for ([2]f32{ 480, 960 }) |width| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = width, .height = 400 }, 1));
+        defer t.deinit();
+        var screen: Screen = .{ .v = &view };
+        _ = try t.settle(ctx, &screen);
+        ctx.refresh(@src());
+        _ = try t.settle(ctx, &screen);
+
+        const rec = t.recorded();
+        try std.testing.expect(ctx.find_tag("diff_truncated") != null);
+        const r0 = ctx.box_of(ctx.find_tag("file_0") orelse return error.TagNotFound).?;
+        const r1 = ctx.box_of(ctx.find_tag("file_1") orelse return error.TagNotFound).?;
+        const r2 = ctx.box_of(ctx.find_tag("file_2") orelse return error.TagNotFound).?;
+        // D3 & D4: rows share x/width and stack without overlap.
+        try std.testing.expect(@abs(r0.x - r1.x) <= 1 and @abs(r1.x - r2.x) <= 1);
+        try std.testing.expect(@abs(r0.width - r1.width) <= 1 and @abs(r1.width - r2.width) <= 1);
+        try std.testing.expect(@abs((r0.x + r0.width) - (r1.x + r1.width)) <= 1);
+        try std.testing.expect(@abs((r1.x + r1.width) - (r2.x + r2.width)) <= 1);
+        try std.testing.expect(r1.y >= r0.y + r0.height);
+        try std.testing.expect(r2.y >= r1.y + r1.height);
+        // Normal row has no omitted tag; omitted rows have omitted note tags and text.
+        try std.testing.expectEqual(null, ctx.find_tag("omitted_0"));
+        try std.testing.expect(ctx.find_tag("omitted_1") != null);
+        try std.testing.expect(ctx.find_tag("omitted_2") != null);
+        try std.testing.expect(std.mem.find(u8, rec, "\"Patch omitted\"") != null);
+        try std.testing.expect(std.mem.find(u8, rec, "\"Binary · patch omitted\"") != null);
+        try std.testing.expect(std.mem.find(u8, rec, "\"+1.2k\"") != null);
+        try std.testing.expect(std.mem.find(u8, rec, "\"-400\"") != null);
+    }
 }
 
 test {

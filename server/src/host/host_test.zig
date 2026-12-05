@@ -146,7 +146,7 @@ fn sleep_ms(ms: c_int) void {
 
 // no reference test: session/export is a Zig wire method (00-phases.md:782)
 test "wire: the session/export schema id" {
-    try testing.expectEqualStrings("c12b1a32877e88af", &host.wire_id());
+    try testing.expectEqualStrings("8dd1f8eab584d1b0", &host.wire_id());
 }
 
 test "host: handshake, forwarding, an ask, raw fan-out and runner exit through the socket" {
