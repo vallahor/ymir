@@ -3474,19 +3474,32 @@ pub const App = struct {
         }
         const blocking_modal = app.quit_dialog.open or app.cleanup.open or
             app.end_session.open or app.layout_dialog.open;
+        var splitter_buf: [frame_layout.SPLITTER_RECTS_MAX]ymui.metrics.Rect = undefined;
+        const splitter_skips = if (!app.panel_maxed)
+            frame_layout.splitter_rects(
+                &app.panels,
+                &app.dock,
+                &app.dock_placed,
+                frame_metrics,
+                sizes,
+                &splitter_buf,
+            )
+        else
+            splitter_buf[0..0];
         if (blocking_modal or settings.card != null) {
             // Modal dialogs own keyboard and paste events when open.
         } else if (worker_view) {
             if (app.palette.shown and !app.palette.from_footer) {
                 try app.palette_keys(ctx);
             } else {
-                if (!app.worker_view.ctx_menu.open) try app.worker_view.selection.input(
+                if (!app.worker_view.ctx_menu.open) try app.worker_view.selection.input_with_skips(
                     ctx,
                     app.worker_view.selection_sources(&app.worker_timeline),
                     app.worker_view.last_list,
                     &app.worker_view.cursor,
                     &app.worker_view.cursor_pointed,
                     !app.panel_maxed and !app.skills.shown and app.focus == .timeline,
+                    splitter_skips,
                 );
                 try app.take_keys(ctx);
                 if (app.palette.shown and !app.palette.from_footer) try app.palette_keys(ctx);
@@ -3530,13 +3543,14 @@ pub const App = struct {
             }
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
                 !blocked and try timeline_view.Find.keys(&app.view, ctx, &app.focus);
-            if (!app.view.ctx_menu.open) try app.view.selection.input(
+            if (!app.view.ctx_menu.open) try app.view.selection.input_with_skips(
                 ctx,
                 app.view.selection_sources(&app.timeline),
                 app.view.last_list,
                 &app.view.cursor,
                 &app.view.cursor_pointed,
                 !finding and !app.panel_maxed and !app.skills.shown and app.focus == .timeline,
+                splitter_skips,
             );
             if (app.skills.shown) {
                 if (app.skills.take_keys(
