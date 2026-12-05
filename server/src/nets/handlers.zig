@@ -838,6 +838,9 @@ fn parse_msg_receipt(text: []const u8) MsgReceipt {
     return .{ .id = id, .state = state };
 }
 
+/// Refusal text returned when a net runs `ask_user` without an attached user card.
+pub const ASK_NO_CARD = ask_card.NO_CARD;
+
 const ASK_CARD_OUTCOMES = std.StaticStringMap(Outcome).initComptime(.{
     .{ ask_card.TIMED_OUT, .timeout },
     .{ ask_card.STOPPED, .interrupted },

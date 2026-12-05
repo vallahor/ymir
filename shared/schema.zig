@@ -520,6 +520,11 @@ pub const in_place = struct {
         \\CREATE TABLE net_event (run TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
         \\ kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run, seq)) WITHOUT ROWID
     };
+    /// project.db: exclusive cross-process net driver claims (server/src/nets/store.zig).
+    pub const net_claim: Object = .{ .name = "net_claim", .sql =
+        \\CREATE TABLE net_claim (run TEXT PRIMARY KEY, holder TEXT NOT NULL,
+        \\ claimed INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID
+    };
     /// planner.db: the project's backlog (workers/backlog.zig). AUTOINCREMENT: a removed
     /// item's id is never given again.
     pub const backlog: Object = .{ .name = "backlog", .sql =

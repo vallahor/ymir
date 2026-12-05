@@ -88,6 +88,8 @@ pub const DriveRunnerSink = struct {
 pub const ProjectDb = struct {
     index: u32,
     db: Db,
+    /// Sessions of this project with an open interactive turn and a live drive client.
+    interactive_sessions: []const []const u8 = &.{},
 };
 
 /// Summary of one drive pass, used for timer re-arming and test assertions.
@@ -169,6 +171,15 @@ pub const Driver = struct {
 
     /// Drives every active (`running` or `paused`) net run in `db`.
     pub fn drive_db(self: *Driver, db: Db, project_index: u32) DriveStats {
+        return self.drive_db_sessions(db, project_index, &.{});
+    }
+
+    fn drive_db_sessions(
+        self: *Driver,
+        db: Db,
+        project_index: u32,
+        interactive_sessions: []const []const u8,
+    ) DriveStats {
         if (self.stopped) return .{};
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -182,7 +193,7 @@ pub const Driver = struct {
         var stats: DriveStats = .{};
         for (run_ids) |run_id| {
             if (self.stopped) break;
-            const res = self.drive_run(db, project_index, run_id);
+            const res = self.drive_run_sessions(db, project_index, run_id, interactive_sessions);
             stats.settled += res.settled;
             if (res.op_in_flight) stats.open_runs += 1;
             if (res.finished) stats.finished += 1;
@@ -201,7 +212,11 @@ pub const Driver = struct {
         var total: DriveStats = .{};
         for (projects) |entry| {
             if (self.stopped) break;
-            const stats = self.drive_db(entry.db, entry.index);
+            const stats = self.drive_db_sessions(
+                entry.db,
+                entry.index,
+                entry.interactive_sessions,
+            );
             total.settled += stats.settled;
             total.open_runs += stats.open_runs;
             total.finished += stats.finished;
@@ -261,8 +276,18 @@ pub const Driver = struct {
         self.armed_deadline_ms = null;
     }
 
-    /// Drives one net run under the per-run single-flight guard.
+    /// Drives one net run under the per-run single-flight and cross-process claim guards.
     pub fn drive_run(self: *Driver, db: Db, project_index: u32, run_id: []const u8) RunDriveResult {
+        return self.drive_run_sessions(db, project_index, run_id, &.{});
+    }
+
+    fn drive_run_sessions(
+        self: *Driver,
+        db: Db,
+        project_index: u32,
+        run_id: []const u8,
+        interactive_sessions: []const []const u8,
+    ) RunDriveResult {
         if (self.stopped) return .{};
         if (self.in_flight.contains(run_id)) return .{};
 
@@ -276,6 +301,13 @@ pub const Driver = struct {
                 self.gpa.free(kv.key);
             }
         }
+
+        const claim = (net_store.claim_run(db, run_id, self.clock.wall_ms()) catch |err| {
+            std.log.warn("net_driver: claim {s} failed: {t}", .{ run_id, err });
+            return .{};
+        }) orelse return .{};
+        var claim_held = true;
+        defer if (claim_held) claim.release();
 
         var run = engine.recover(self.gpa, db, run_id) catch |err| {
             std.log.warn("net_driver: recover {s} failed: {t}", .{ run_id, err });
@@ -301,6 +333,15 @@ pub const Driver = struct {
         while (round_index < DRIVE_ROUNDS_MAX) : (round_index += 1) {
             if (self.stopped) break;
             const now_ms = self.clock.wall_ms();
+            const kept = net_store.renew_claim(
+                &claim,
+                now_ms,
+                net_store.CLAIM_LEASE_MS,
+            ) catch |err| {
+                std.log.warn("net_driver: renew {s} failed: {t}", .{ run_id, err });
+                break;
+            };
+            if (!kept) break;
 
             const ticked = engine.tick(&run, self.gpa, db, now_ms) catch |err| {
                 // Concurrent `net{drive=...}` can advance `seq` or hold the write lock: yield.
@@ -342,6 +383,7 @@ pub const Driver = struct {
                     owner,
                     op,
                     now_ms,
+                    interactive_sessions,
                 ) catch |err| {
                     if (err == error.OutOfMemory) return .{};
                     break;
@@ -364,6 +406,11 @@ pub const Driver = struct {
             }
             if (settled_here == 0) break;
         }
+
+        // Release the DB claim before dispatching `host/net.drive` or waking listeners so the
+        // runner process can acquire it immediately without hitting `RunBusy`.
+        claim.release();
+        claim_held = false;
 
         const was_active = initial_state == .running or initial_state == .paused;
         const now_finished = run.state == .ended or run.state == .failed;
@@ -426,6 +473,7 @@ pub const Driver = struct {
         owner: []const u8,
         op: engine.Op,
         now_ms: i64,
+        interactive_sessions: []const []const u8,
     ) Allocator.Error!OpDriveResult {
         const handler = run.handler_of(op);
         assert(handler != .lua);
@@ -451,8 +499,9 @@ pub const Driver = struct {
                 op.args,
                 now_ms,
             ),
+            .ask_user => try self.resolve_ask_user(scratch, owner, op.args, interactive_sessions),
             // Runner-scoped handlers need policy/approval/catalog context; leave open.
-            .bash, .check, .ask_user => null,
+            .bash, .check => null,
             .timer, .lua => unreachable,
         };
 
@@ -562,6 +611,26 @@ pub const Driver = struct {
             .id = sent.id,
             .state = .queued,
         } };
+    }
+
+    fn resolve_ask_user(
+        self: *Driver,
+        scratch: Allocator,
+        owner: []const u8,
+        op_args: []const u8,
+        interactive_sessions: []const []const u8,
+    ) Allocator.Error!?handlers.Result {
+        if (owner_is_interactive(owner, interactive_sessions)) return null;
+        return switch (try engine.parse_op_args(self.gpa, scratch, .ask_user, op_args)) {
+            .args => .{ .ask_user = .{
+                .outcome = .refused,
+                .tail = handlers.ASK_NO_CARD,
+            } },
+            .refused => |why| .{ .ask_user = .{
+                .outcome = .refused,
+                .tail = try why.text(scratch, .ask_user),
+            } },
+        };
     }
 
     fn notify_finished(
@@ -748,7 +817,8 @@ fn drive_host(h: *Host, from_timer: bool) void {
     const driver = if (h.net_driver) |*d| d else return;
     if (h.stopping or driver.stopped) return;
     var projects_buf: [host.PROJECTS_MAX]ProjectDb = undefined;
-    const projects = collect_open_projects(h, &projects_buf);
+    var sessions_buf: [host.RUNNERS_MAX][]const u8 = undefined;
+    const projects = collect_open_projects(h, &projects_buf, &sessions_buf);
     const stats = if (from_timer)
         driver.on_timer_projects(projects)
     else
@@ -756,15 +826,52 @@ fn drive_host(h: *Host, from_timer: bool) void {
     h.open_net_runs = stats.open_runs;
 }
 
-fn collect_open_projects(h: *Host, out: *[host.PROJECTS_MAX]ProjectDb) []const ProjectDb {
+fn collect_open_projects(
+    h: *Host,
+    out: *[host.PROJECTS_MAX]ProjectDb,
+    sessions_buf: *[host.RUNNERS_MAX][]const u8,
+) []const ProjectDb {
     var count: usize = 0;
+    var used_sessions: usize = 0;
     for (h.workers) |*project| {
         if (!project.open) continue;
         if (count >= out.len) break;
-        out[count] = .{ .index = project.index, .db = project.db };
+        const start = used_sessions;
+        for (h.runners) |entry| {
+            if (used_sessions >= sessions_buf.len) break;
+            if (entry.state != .live or !entry.turn_open) continue;
+            if (entry.project != project.index) continue;
+            if (!session_has_drive_client(h, entry.session)) continue;
+            sessions_buf[used_sessions] = entry.session;
+            used_sessions += 1;
+        }
+        out[count] = .{
+            .index = project.index,
+            .db = project.db,
+            .interactive_sessions = sessions_buf[start..used_sessions],
+        };
         count += 1;
     }
     return out[0..count];
+}
+
+fn session_has_drive_client(h: *Host, session: []const u8) bool {
+    if (session.len == 0) return false;
+    for (h.clients, 0..) |*client_entry, client_slot| {
+        if (!client_entry.live) continue;
+        if (@backingInt(client_entry.level) < @backingInt(host.Level.drive)) continue;
+        if (host.find_sub(h, @intCast(client_slot), session) != null) return true;
+    }
+    return false;
+}
+
+fn owner_is_interactive(owner: []const u8, interactive_sessions: []const []const u8) bool {
+    const session = if (std.mem.startsWith(u8, owner, "sup:")) owner[4..] else owner;
+    if (session.len == 0) return false;
+    for (interactive_sessions) |live_session| {
+        if (std.mem.eql(u8, live_session, session)) return true;
+    }
+    return false;
 }
 
 fn host_ring(context: *anyopaque, project_index: u32, who: []const u8) void {
