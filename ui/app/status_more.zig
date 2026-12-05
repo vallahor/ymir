@@ -251,7 +251,7 @@ pub fn draw_at(
 const TRUST_LABEL = "Not trusted · Trust";
 const TRUST_TIP = "{s} is not trusted yet: its AGENTS.md, skills, .ymir/checks.json, " ++
     ".ymir/roots.json and shared settings do not reach the agent.\nTrust it only if you know " ++
-    "where it comes from (also /ymir-trust or ymir-server --trust DIR)";
+    "where it comes from (also /ymir-trust or ymir --trust DIR)";
 const TRUST_TIP_BYTES_MAX = 1024;
 const HELD_LABEL_BYTES_MAX = 64;
 const HELD_TIP_BYTES_MAX = 2048;

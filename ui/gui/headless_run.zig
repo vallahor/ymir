@@ -2532,10 +2532,20 @@ const Runner = struct {
         key: []const u8,
         value: []const u8,
     ) !void {
+        try runner.setting_value_update(index, scope, key, .{ .string = value });
+    }
+
+    fn setting_value_update(
+        runner: *Runner,
+        index: u32,
+        scope: wire.WriteScope,
+        key: []const u8,
+        value: wire.Value,
+    ) !void {
         const data: wire.SettingsUpdatedData = .{
             .scope = scope,
             .key = key,
-            .value = .{ .string = value },
+            .value = value,
         };
         const arena = runner.arena_state.allocator();
         const format = "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++
@@ -2618,6 +2628,7 @@ const Runner = struct {
             model: ?wire.ModelInfo = null,
             thinkingLevel: ?[]const u8 = null,
             thinkingSource: ?[]const u8 = null,
+            workspaceTrust: ?wire.Value = null,
         };
         const arena = runner.arena_state.allocator();
         const state = std.json.parseFromSliceLeaky(State, arena, data, .{
@@ -2629,6 +2640,15 @@ const Runner = struct {
         if (state.model) |model| {
             const name = try arena.print("{s}/{s}", .{ model.provider, model.id });
             try runner.setting_update(index, .session, "model", name);
+        }
+        // The host gives the agent's state as `x-ymir/state`; the status reads its trust there.
+        if (state.workspaceTrust != null) {
+            const value = std.json.parseFromSliceLeaky(wire.Value, arena, data, .{}) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return,
+                };
+            try runner.setting_value_update(index, .session, "x-ymir/state", value);
         }
         const level = state.thinkingLevel orelse return;
         const source = state.thinkingSource orelse "";
