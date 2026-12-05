@@ -5198,15 +5198,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             }
         }
     }
-    if (!cells and view.ctx_menu.open) {
+    if (!cells) {
         var menu_items: [ctx_menu.ROWS_MAX]ctx_menu.MenuItem = undefined;
         const items: []const ctx_menu.MenuItem = switch (view.ctx_menu.kind) {
             .selection => view.ctx_menu.selection_rows(.{}, &menu_items),
             .image => ctx_menu.CtxMenu.image_rows(.{}, &menu_items),
             else => &.{},
         };
-        const chosen = view.ctx_menu.take_input(ctx, items, options.has_dialog) orelse
-            try view.ctx_menu.draw(ctx, items);
+        const chosen = try view.ctx_menu.show(ctx, items, options.has_dialog);
         if (chosen) |action| switch (action) {
             .copy_selection, .copy_selection_markdown => {
                 const format: @import("timeline_selection.zig").Format =

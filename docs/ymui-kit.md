@@ -92,6 +92,8 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs, gallery_kit.zig:1131 | 2 |
 | `DialogHeader` | kit/dialog_header.zig | ComponentsPage.zig section_kit | 6 |
 | `EditMenu` | kit/edit_menu.zig | ComponentsPage.zig section_kit_status | 3 |
+| `Menu` | kit/menu.zig | ComponentsPage.zig section_overlays_tabs, gallery_kit.zig | 6 |
+| `ContextMenu` | kit/context_menu.zig | ComponentsPage.zig section_kit_status, gallery_kit.zig | 2 |
 
 `ToastCard` has no gallery entry yet.
 
@@ -527,6 +529,48 @@ const index = try menu.draw(ctx, @src(), tag, menu_rows(prompt, enabled, &rows))
     return null;
 ```
 
+### Menu
+
+An action menu anchored to a control: rows, separators, check and radio items, shortcut hints
+and submenus (`Item.parent`), each pane a card in the popup layer. Each card pads
+`.menu_hover_inset` and parts rows by `.menu_row_gap` (rule A11). The caller owns `open`.
+
+- Keys: Up and Down move with wrap, Home and End go to the ends, typed letters move to the next
+  row that starts with them, Enter or Space picks, Right opens a submenu, Left closes it, Escape
+  closes the deepest pane, Tab closes the menu. Disabled rows and separators are skipped. A close
+  returns the focus to the control that opened the menu.
+- `Item`: `.label`, `.shortcut`, `.tag`, `.kind` (`.action`, `.separator`, `.checked`, `.radio`,
+  `.submenu`), `.disabled`, `.parent`, `.tip` (a tooltip beside the row, also the reason of a
+  disabled row), `.icon` (the mark column of an action row).
+- Chain: `Menu.new()`, then `.key`, `.tag` (the root card), `.disabled`, `.tab_index`, `.side`,
+  `.width`, `.origin`.
+- Begin/end: `.show(ctx, src, anchor, &open, items)` every frame, also when closed; it returns
+  `Menu.Result` (`opened`, `closed`, `picked`: the item index). `.dropdown(ctx, src, label,
+  &open, items, options)` is a primary button with a caret that opens the menu.
+- Element: `.element(name, &open, trigger, items)` with `.on_pick` and `.on_close`.
+
+```zig
+// ui/app/files_view.zig draw_menu
+const result = try ymui.Menu.new().tag("files_menu")
+    .show(ctx, @src(), anchor, &shown, MENU_ITEMS);
+```
+
+### ContextMenu
+
+A `Menu` that a right press or Shift+F10 on a target opens: at the press point with no row lit
+(Down lights the first row), or at the target center with the first row lit for Shift+F10. A
+caller that takes the right press itself opens it with `.at(point)` and its own `open`.
+
+- Chain: `ContextMenu.new()`, then `.key`, `.tag`, `.disabled`, `.width`, `.at`.
+- Begin/end: `.show(ctx, src, target, &open, items)` every frame, also when closed; `.none` as
+  the target opens it only at the `.at` point.
+
+```zig
+// ui/app/ctx_menu.zig CtxMenu.show
+const result = try ymui.ContextMenu.new().tag("ctx_menu").at(menu.at)
+    .show(ctx, @src(), .none, &open, rows[0..items.len]);
+```
+
 ### OptionRow
 
 One answer choice of a question card: the key hint, the label and the description. A picked or
@@ -849,7 +893,6 @@ SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @s
 | `ListItem` | `ListItem.new(name)`, `ListItem.menu(name, title, hint)` | ComponentsPage.zig:361 | 0 |
 | `List` | `List.new(name)`, `List.virtual(...)` | ComponentsPage.zig:359 | 0 |
 | `MeasuredList` | `MeasuredList.new(...)` | none | 0 |
-| `Menu` | `Menu.new(name, &open, trigger, items, options)` | ComponentsPage.zig:412 | 0 |
 | `Checkbox` | `Checkbox.new(key)` (`checkbox.zig`) | gallery_kit.zig:453 | 8 |
 | `RadioGroup` | `RadioGroup.new(key)` (`radio.zig`) | gallery_kit.zig:467 | 0 |
 | `Slider` | `Slider.new(key)` (`slider.zig`) | gallery_kit.zig:401 | 2 |
@@ -881,6 +924,6 @@ These are gone. Use the kit component in the right column.
 These old files still draw with the begin/end API. Each gets one kit implementation later, and
 its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
 divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
-`scroll_area.zig`, `canvas.zig`, `badge.zig`, `menu.zig`,
+`scroll_area.zig`, `canvas.zig`, `badge.zig`,
 `image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
 `measured_list.zig`, and the gallery-only files.

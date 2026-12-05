@@ -997,35 +997,18 @@ fn worker_menu(
         view.launcher = .worker;
         ctx.refresh(@src());
     };
-    if (view.launcher != .worker or view.worker_menu_owner != id) return false;
-    const box = ctx.box_of(id) orelse return false;
-    const menu_w = if (ctx.find_tag("view_menu")) |mid|
-        (if (ctx.box_of(mid)) |r| r.width else 0)
-    else
-        0;
-    const x = std.math.clamp(box.x, 0, @max(0, ctx.metrics.size.width - menu_w));
-    _ = try ymui.Overlay.new()
-        .origin(.{ .x = x, .y = box.y + box.height })
-        .trap(true)
-        .card(.{
-            .tag = "view_menu",
-            .direction = .column,
-            .padding = .menu_hover_inset,
-            .gap = .menu_row_gap,
-            .fill = .surface,
-            .border = .thin,
-            .radius = .round,
-        })
-        .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
-    if (try ymui.list_item(ctx, @src(), if (pinned) "Unpin tab" else "Pin tab", .{
+    var open = view.launcher == .worker and view.worker_menu_owner == id;
+    const items = [_]ymui.Menu.Item{.{
+        .label = if (pinned) "Unpin tab" else "Pin tab",
         .tag = "worker_pin",
         .icon = .oct_pin,
-    })) {
+    }};
+    const result = try ymui.Menu.new().tag("view_menu").key(.{ .number = @backingInt(id) })
+        .show(ctx, @src(), id, &open, &items);
+    if (!open and view.launcher == .worker and view.worker_menu_owner == id) {
         view.launcher = .closed;
-        return true;
     }
-    return false;
+    return result.picked != null;
 }
 
 /// What a click on a worker tab or its menu does.
@@ -2679,10 +2662,10 @@ fn branch_row_label(view: *const DiffView) ?[]const u8 {
 /// Commits ▸ needs wire data that the client does not have yet.
 fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!bool {
     if (!view.source_menu) return false;
-    const Item = ymui.menus.Item;
+    const Item = ymui.Menu.Item;
     const Entry = struct { pick: Pick, turn: u32 = 0 };
-    var items: [ymui.menus.ITEMS_MAX]Item = undefined;
-    var entries: [ymui.menus.ITEMS_MAX]Entry = undefined;
+    var items: [ymui.Menu.ITEMS_MAX]Item = undefined;
+    var entries: [ymui.Menu.ITEMS_MAX]Entry = undefined;
     var labels: [TURNS_MAX][SOURCE_LABEL_BYTES_MAX]u8 = undefined;
     var tags: [TURNS_MAX][TAG_BYTES_MAX]u8 = undefined;
     var count: u32 = 0;
@@ -2730,9 +2713,8 @@ fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!boo
         }
     }
     const anchor = view.source_button;
-    const result = try ymui.menu(ctx, @src(), anchor, &view.source_menu, items[0..count], .{
-        .tag = "source_menu",
-    });
+    const result = try ymui.Menu.new().tag("source_menu")
+        .show(ctx, @src(), anchor, &view.source_menu, items[0..count]);
     const index = result.picked orelse return false;
     assert(index < count);
     view.pick = entries[index].pick;
@@ -2743,7 +2725,7 @@ fn source_menu(view: *DiffView, ctx: *Context, turns: []const TurnRef) Error!boo
 /// The open base branch picker under the `base` button (`app_panel.odin:704`).
 fn base_menu(view: *DiffView, ctx: *Context) Error!bool {
     if (!view.base_menu) return false;
-    const Item = ymui.menus.Item;
+    const Item = ymui.Menu.Item;
     const defaults = [_][]const u8{ "HEAD", "main", "master" };
     var candidates: [6][]const u8 = undefined;
     var count: usize = 0;
@@ -2776,9 +2758,8 @@ fn base_menu(view: *DiffView, ctx: *Context) Error!bool {
             .kind = .{ .radio = std.mem.eql(u8, cand, cur) },
         };
     }
-    const result = try ymui.menu(ctx, @src(), view.base_button, &view.base_menu, items[0..count], .{
-        .tag = "base_menu",
-    });
+    const result = try ymui.Menu.new().tag("base_menu")
+        .show(ctx, @src(), view.base_button, &view.base_menu, items[0..count]);
     const picked = result.picked orelse return false;
     if (picked >= count) return false;
     view.set_base(candidates[picked]);
