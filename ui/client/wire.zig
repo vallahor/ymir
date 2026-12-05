@@ -112,6 +112,7 @@ pub const Method = enum {
     @"session/stats",
     @"session/read",
     @"session/export",
+    @"session/items",
     @"files/history",
     @"files/undo",
     @"turn/start",
@@ -448,6 +449,19 @@ pub const SubscribeResult = struct {
 pub const SessionParams = struct {
     session: []const u8,
     root: ?[]const u8 = null,
+};
+
+/// The items before `before`: a snapshot's `history_cursor` or a page's `next`.
+pub const ItemsParams = struct {
+    session: []const u8,
+    before: ?[]const u8 = null,
+    limit: ?u32 = null,
+};
+
+/// Oldest first; no `next`: the page starts at the first item.
+pub const ItemsResult = struct {
+    items: []const Item = &.{},
+    next: ?[]const u8 = null,
 };
 
 pub const ExportTarget = enum(u8) { stream, file };
@@ -1499,6 +1513,7 @@ pub fn Params(comptime method: Method) type {
         .@"settings/schema",
         => SessionParams,
         .@"session/export" => SessionExportParams,
+        .@"session/items" => ItemsParams,
         .@"files/history" => FilesHistoryParams,
         .@"files/undo" => FilesUndoParams,
         .@"workers/start" => WorkersStartParams,
@@ -1570,6 +1585,7 @@ pub fn Result(comptime method: Method) type {
         .@"session/stats" => SessionStats,
         .@"session/read" => SessionReadResult,
         .@"session/export" => SessionExportResult,
+        .@"session/items" => ItemsResult,
         .@"files/history" => FilesHistoryResult,
         .@"files/undo" => FilesUndoResult,
         .@"turn/start" => TurnStartResult,

@@ -28,6 +28,8 @@ pub const PATCH_PATH_MARK: u8 = '=';
 const PATCH_NOTE_BYTES: u32 = 64;
 /// The row changes the change log keeps; a reader further behind takes every row as changed.
 pub const CHANGES_MAX: u32 = 256;
+/// The bytes of a history cursor (`Snapshot.history_cursor`, `ItemsResult.next`).
+pub const HISTORY_BYTES_MAX: u32 = 64;
 /// The code spans of one text of a row; the text after the last one shows plain.
 pub const CODE_SPANS_MAX: u32 = 16 * 1024;
 /// The code spans of all rows; a text past it keeps none.
@@ -361,6 +363,10 @@ pub const Timeline = struct {
     change_log: [CHANGES_MAX]RowChange = undefined,
     change_count: u32 = 0,
     change_next: u32 = 0,
+    /// The `before` of the items older than the first row: a cut snapshot's `history_cursor`,
+    /// then the `next` of each page `prepend` took. Empty: the first row is the first item.
+    history_bytes: [HISTORY_BYTES_MAX]u8 = undefined,
+    history_len: u8 = 0,
 
     pub fn init(gpa: Allocator) Timeline {
         return .{ .gpa = gpa };
@@ -385,11 +391,74 @@ pub const Timeline = struct {
         timeline.running_compactions = 0;
         timeline.retry = null;
         timeline.last_seq = 0;
-        // Every row of a reader's cache is gone.
+        timeline.history_len = 0;
+        timeline.forget_rows();
+    }
+
+    /// Every row of a reader's cache is gone: a clear, or rows put before the first row.
+    fn forget_rows(timeline: *Timeline) void {
         timeline.revision +%= 1;
         timeline.log_floor = timeline.revision;
         timeline.change_count = 0;
         timeline.change_next = 0;
+    }
+
+    /// The `before` of the items older than the first row; null: the first row is the first
+    /// item of the session.
+    pub fn history_cursor(timeline: *const Timeline) ?[]const u8 {
+        if (timeline.history_len == 0) return null;
+        return timeline.history_bytes[0..timeline.history_len];
+    }
+
+    fn set_history(timeline: *Timeline, cursor: ?[]const u8) Error!void {
+        const bytes = cursor orelse "";
+        if (bytes.len > HISTORY_BYTES_MAX) return error.BadData;
+        @memcpy(timeline.history_bytes[0..bytes.len], bytes);
+        timeline.history_len = @intCast(bytes.len);
+    }
+
+    /// Puts a `session/items` page of older items before the first row and keeps its `next`
+    /// as the history cursor; an item that has a row already is left out. Returns the rows
+    /// added: each row before moves down by that count, so a reader lays out every row again,
+    /// as after a clear. On an error the timeline does not change.
+    pub fn prepend(timeline: *Timeline, scratch: Allocator, page: wire.ItemsResult) Error!u32 {
+        const next = page.next orelse "";
+        if (next.len > HISTORY_BYTES_MAX) return error.BadData;
+        var older: Timeline = .init(timeline.gpa);
+        defer older.deinit();
+        for (page.items) |item| {
+            if (timeline.find(item.id) != null) continue;
+            try older.put_item(scratch, item);
+        }
+        const added: u32 = @intCast(older.rows.len);
+        if (added > ROWS_MAX - timeline.rows.len) return error.TooManyRows;
+        const byte_shift: u32 = @intCast(older.store.items.len);
+        const span_shift: u32 = @intCast(older.code_spans.items.len);
+        if (timeline.store.items.len > TEXT_BYTES_MAX - byte_shift) return error.TextTooLarge;
+        if (timeline.code_spans.items.len > CODE_SPANS_TOTAL_MAX - span_shift) {
+            return error.TextTooLarge;
+        }
+        try older.store.appendSlice(timeline.gpa, timeline.store.items);
+        try older.code_spans.appendSlice(timeline.gpa, timeline.code_spans.items);
+        try older.rows.ensureUnusedCapacity(timeline.gpa, timeline.rows.len);
+        errdefer comptime unreachable;
+        for (0..timeline.rows.len) |index| {
+            var moved = timeline.rows.get(index);
+            shift_row(&moved, byte_shift, span_shift, added);
+            older.rows.appendAssumeCapacity(moved);
+        }
+        timeline.turn.start += byte_shift;
+        timeline.dead_bytes += older.dead_bytes;
+        timeline.dead_spans += older.dead_spans;
+        std.mem.swap(std.MultiArrayList(Row), &timeline.rows, &older.rows);
+        std.mem.swap(std.ArrayList(u8), &timeline.store, &older.store);
+        std.mem.swap(std.ArrayList(CodeSpan), &timeline.code_spans, &older.code_spans);
+        timeline.forget_rows();
+        @memset(timeline.rows.items(.revision), timeline.revision);
+        @memcpy(timeline.history_bytes[0..next.len], next);
+        timeline.history_len = @intCast(next.len);
+        assert(timeline.rows.len <= ROWS_MAX);
+        return added;
     }
 
     /// The rows changed after revision `since` (a reader's last `revision`); null when the
@@ -544,6 +613,7 @@ pub const Timeline = struct {
         }
         for (snapshot.items) |item| try timeline.put_item(scratch, item);
         for (snapshot.requests) |request| try timeline.put_request(scratch, request, null);
+        try timeline.set_history(snapshot.history_cursor);
         timeline.last_seq = snapshot.snapshot_seq;
         try timeline.compact_if_needed();
     }
@@ -1126,6 +1196,30 @@ pub const Timeline = struct {
     }
 };
 
+/// Moves a row behind `rows` rows put before it: its texts behind `bytes` store bytes, its
+/// code ranges behind `spans` code spans, and the rows it names behind `rows`.
+fn shift_row(row: *Row, bytes: u32, spans: u32, rows: u32) void {
+    for ([_]*Span{ &row.id, &row.turn, &row.title, &row.body, &row.extra, &row.images }) |span|
+        span.start += bytes;
+    for (std.enums.values(CodeTarget)) |target| row.code.getPtr(target).start += spans;
+    switch (row.detail) {
+        .tool => |*tool| {
+            const texts = [_]*Span{
+                &tool.subject,   &tool.call_id, &tool.block,    &tool.patch,
+                &tool.verb_text, &tool.run,     &tool.executed, &tool.lua_display,
+            };
+            for (texts) |span| span.start += bytes;
+            if (tool.parent.get()) |parent| tool.parent = .of(parent + rows);
+        },
+        .request => |*request_row| {
+            request_row.answer_text.start += bytes;
+            request_row.default_text.start += bytes;
+            if (request_row.target.get()) |target| request_row.target = .of(target + rows);
+        },
+        .text, .command, .file_change, .notice, .compaction => {},
+    }
+}
+
 /// The base64 data of image `ordinal` (1-based) of `RowView.images`; null: no such image.
 pub fn user_image(images: []const u8, ordinal: u32) ?[]const u8 {
     assert(ordinal > 0);
@@ -1704,6 +1798,78 @@ test "timeline: a full snapshot loads items, a request item and the open request
     );
     try testing.expectEqual(State.completed, timeline.row(3).state);
     try testing.expectEqual(Answer.value, timeline.row(3).detail.request.answer);
+}
+
+// no reference test: git grep -n "history_cursor" a0301b53d -- src/gui (the reference reads
+// the whole history at once, app_hist.odin:14)
+test "timeline: prepend puts an older page before the first row and keeps its cursor" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":9,"session":{"id":"s","status":"running","last_seq":9},
+        \\ "turn":{"id":"t_1","status":"running"},
+        \\ "items":[
+        \\  {"id":"t_a","kind":"tool_call","status":"running",
+        \\   "data":{"tool":"bash","args":{"command":"ls"}}},
+        \\  {"id":"i_3","kind":"agent_message","status":"completed","data":{"text":"new"}}
+        \\ ],
+        \\ "requests":[{"request":"r_1","session":"s","item":"t_a","kind":"tool",
+        \\   "reason":"bash: ls","available_decisions":["once"]}],
+        \\ "history_cursor":"3"}
+    , DECODE);
+    try timeline.load(arena, snapshot);
+    try testing.expectEqualStrings("3", timeline.history_cursor().?);
+    try testing.expectEqual(@as(?u32, 0), timeline.row(2).detail.request.target.get());
+    const seen = timeline.revision;
+
+    // A cursor over the limit is refused, and the timeline stays as it was.
+    const long_next: [HISTORY_BYTES_MAX + 1]u8 = @splat('1');
+    try testing.expectError(error.BadData, timeline.prepend(arena, .{ .next = &long_next }));
+    try testing.expectEqual(3, timeline.row_count());
+    try testing.expectEqual(seen, timeline.revision);
+
+    const page = try std.json.parseFromSliceLeaky(wire.ItemsResult, arena,
+        \\{"items":[
+        \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"first"}},
+        \\  {"id":"t_0","kind":"tool_call","status":"completed","data":{"tool":"read","args":{}}},
+        \\  {"id":"t_a","kind":"tool_call","status":"completed","data":{"tool":"bash","args":{}}}
+        \\ ],"next":"1"}
+    , DECODE);
+    try testing.expectEqual(2, try timeline.prepend(arena, page));
+    try testing.expectEqual(5, timeline.row_count());
+    try testing.expectEqualStrings("i_1", timeline.row(0).id);
+    try testing.expectEqualStrings("first", timeline.row(0).body);
+    try testing.expectEqualStrings("read", timeline.row(1).title);
+    // The rows before keep their texts and the rows they name, behind the page.
+    try testing.expectEqualStrings("t_a", timeline.row(2).id);
+    try testing.expectEqualStrings("bash", timeline.row(2).title);
+    try testing.expectEqual(State.running, timeline.row(2).state);
+    try testing.expectEqualStrings("new", timeline.row(3).body);
+    try testing.expectEqualStrings("r_1", timeline.row(4).id);
+    try testing.expectEqual(@as(?u32, 2), timeline.row(4).detail.request.target.get());
+    try testing.expectEqualStrings("1", timeline.history_cursor().?);
+    try testing.expectEqual(null, timeline.changes_since(seen));
+    try testing.expectEqual(9, timeline.last_seq);
+
+    // An event after the prepend finds its row at its new index.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":10,"session":"s","type":"item.completed","data":{"id":"t_a",
+        \\ "kind":"tool_call","status":"completed","data":{"tool":"bash","args":{}}}}
+    );
+    try testing.expectEqual(State.completed, timeline.row(2).state);
+
+    // The first page: no next, no cursor.
+    const first = try std.json.parseFromSliceLeaky(wire.ItemsResult, arena,
+        \\{"items":[{"id":"i_0","kind":"agent_message","status":"completed",
+        \\ "data":{"text":"zero"}}]}
+    , DECODE);
+    try testing.expectEqual(1, try timeline.prepend(arena, first));
+    try testing.expectEqualStrings("zero", timeline.row(0).body);
+    try testing.expectEqualStrings("first", timeline.row(1).body);
+    try testing.expectEqual(null, timeline.history_cursor());
 }
 
 test "timeline: the store drops dead text and keeps every row's text" {
