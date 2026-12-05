@@ -2543,7 +2543,7 @@ test "worker diff: a row counts the worker's vcs/diff read and keeps it after a 
         "{\"path\":\"a_test.zig\",\"status\":\"added\",\"is_test\":true,\"added\":9}]}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{" ++
         "\"code\":-32603,\"message\":" ++
-        "\"Git diff failed, timed out, or exceeded its output limit.\"}}\n");
+        "\"Git diff timed out.\"}}\n");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: App = .init(gpa);
