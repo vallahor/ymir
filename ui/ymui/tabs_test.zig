@@ -5,7 +5,7 @@ const element = @import("element.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
 const KeyCode = @import("event.zig").KeyCode;
-const menu = @import("menu.zig");
+const Menu = @import("kit/menu.zig");
 
 const gpa = std.testing.allocator;
 const expect = std.testing.expect;
@@ -26,7 +26,7 @@ const Screen = struct {
         disabled_items: []const bool = &.{ false, true, false },
         closable_items: []const bool = &.{ false, true, true },
         content: ?[]const Tabs.Content = null,
-        menus: ?[]const []const menu.Item = null,
+        menus: ?[]const []const Menu.Item = null,
     };
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
@@ -271,7 +271,7 @@ test "ymui tabs: rich content fits around the label and shares its tab action" {
     }
 }
 
-const PIN_MENU: []const menu.Item = &.{.{ .label = "Pin tab", .tag = "pin_tab" }};
+const PIN_MENU: []const Menu.Item = &.{.{ .label = "Pin tab", .tag = "pin_tab" }};
 
 fn expect_no_tab_action(probe: *const Probe) !void {
     try expectEqual(0, probe.screen.selected);

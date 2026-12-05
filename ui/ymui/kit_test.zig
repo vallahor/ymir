@@ -6,7 +6,7 @@ const components = @import("components.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const elements = @import("elements.zig");
-const menu = @import("menu.zig");
+const Menu = @import("kit/menu.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
 
@@ -1087,7 +1087,7 @@ fn painted_fill(ctx: *const Context, tag: []const u8) !PaintedFill {
 
 const MenuRowGapScreen = struct {
     open: bool = true,
-    const ITEMS = [_]menu.Item{
+    const ITEMS = [_]Menu.Item{
         .{ .label = "Changes", .tag = "row_a", .kind = .{ .radio = true } },
         .{ .label = "All recorded edits", .tag = "row_b", .kind = .{ .radio = false } },
         .{ .label = "Uncommitted", .tag = "row_c", .kind = .{ .radio = false } },
@@ -1100,7 +1100,7 @@ const MenuRowGapScreen = struct {
             .height = .{ .fixed = 24 },
         });
         element.box_end(ctx);
-        _ = try menu.menu(ctx, @src(), anchor, &screen.open, &ITEMS, .{ .tag = "menu_card" });
+        _ = try Menu.new().tag("menu_card").show(ctx, @src(), anchor, &screen.open, &ITEMS);
     }
 };
 

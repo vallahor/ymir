@@ -2765,43 +2765,17 @@ fn side_target_row(
     return false;
 }
 
-/// Escape, a press outside the card or a lost focus closes the target menu
-/// (src/gui/app_ctxmenu.odin:131). The right press that opened it does not.
-fn target_menu_dismissed(menu: *sidebar_actions.TargetMenu, ctx: *Context) bool {
-    for (ctx.frame_events()) |*event| {
-        if (event.handled) continue;
-        switch (event.data) {
-            .key => |key| {
-                if (key.action != .press or key.code != .escape) continue;
-                ctx.handle(event, @src());
-            },
-            .mouse => |mouse| {
-                if (mouse.action != .press) continue;
-                const same_open_click = mouse.button == .right and
-                    mouse.position.x == menu.at.x and mouse.position.y == menu.at.y;
-                if (same_open_click) continue;
-                if (ctx.box_of(menu.card)) |box| {
-                    if (box.contains(mouse.position)) continue;
-                }
-                ctx.drop_presses(@src());
-            },
-            .focus_lost => {},
-            else => continue,
-        }
-        menu.clear();
-        ctx.refresh(@src());
-        return true;
-    }
-    return false;
-}
-
 /// Render the open target action context menu (Copy ID / Cite / Message) when open.
 fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     const menu = &app.side.target_menu;
-    if (!menu.open) return;
+    if (!menu.open) {
+        _ = try show_target_menu(menu, ctx, &.{});
+        return;
+    }
     const owner_id = menu.target.owner_id();
     const owner_idx = app.find_session(owner_id) orelse {
         menu.clear();
+        _ = try show_target_menu(menu, ctx, &.{});
         return;
     };
     const is_cur = app.is_current(owner_idx);
@@ -2857,55 +2831,75 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
     else
         true;
 
-    if (target_menu_dismissed(menu, ctx)) return;
-    // The card opens at the pointer and stays inside the window (src/gui/app_ctxmenu.odin:123).
-    const last = if (ctx.box_of(menu.card)) |box| box else Rect{};
-    const pad: f32 = 4;
-    const origin: ymui.metrics.Point = .{
-        .x = std.math.clamp(menu.at.x, pad, @max(ctx.metrics.size.width - last.width - pad, pad)),
-        .y = std.math.clamp(menu.at.y, pad, @max(ctx.metrics.size.height - last.height - pad, pad)),
-    };
-    const layer = try ymui.Overlay.new()
-        .origin(origin)
-        .trap(true)
-        .card(.{
-            .tag = "target_menu",
-            .direction = .column,
-            .width = .fit,
-            .padding = .menu_hover_inset,
-            .gap = .menu_row_gap,
-            .fill = .surface,
-            .border = .thin,
-            .radius = .round,
-        })
-        .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
-    menu.card = layer;
-
+    const TargetRow = enum { copy_id, cite, ask, model, resume_worker };
+    const ROWS_MAX = std.enums.values(TargetRow).len;
+    var rows: [ROWS_MAX]TargetRow = undefined;
+    var items: [ROWS_MAX]ymui.Menu.Item = undefined;
+    var count: usize = 0;
     const actions = [_]struct {
+        row: TargetRow,
         act: sidebar_actions.TargetAction,
         label: []const u8,
         tag: []const u8,
+        disabled: bool,
     }{
-        .{ .act = .copy_id, .label = "Copy ID", .tag = "target_copy_id" },
-        .{ .act = if (cite_disabled) .cite_disabled else .cite, .label = "Cite in Main", .tag = "target_cite" },
-        .{ .act = if (ask_disabled) .ask_disabled else .ask, .label = "Ask to send message…", .tag = "target_message" },
+        .{
+            .row = .copy_id,
+            .act = .copy_id,
+            .label = "Copy ID",
+            .tag = "target_copy_id",
+            .disabled = false,
+        },
+        .{
+            .row = .cite,
+            .act = if (cite_disabled) .cite_disabled else .cite,
+            .label = "Cite in Main",
+            .tag = "target_cite",
+            .disabled = cite_disabled,
+        },
+        .{
+            .row = .ask,
+            .act = if (ask_disabled) .ask_disabled else .ask,
+            .label = "Ask to send message…",
+            .tag = "target_message",
+            .disabled = ask_disabled,
+        },
     };
-    for (actions) |item| {
-        const src = @src();
-        const tip = sidebar_actions.side_target_tip(&menu.target, &sessions, draft_state, item.act);
-        const key: ymui.id.Key = .{ .text = item.tag };
-        const picked = try ymui.list_item(ctx, src, item.label, .{ .tag = item.tag, .key = key });
-        const item_id = ymui.id.make(layer, src, key);
-        if (tip.len > 0) try ymui.Tooltip.new(item_id).text(tip).side(.beside).show(ctx);
-        if (picked) {
+    for (actions) |action| {
+        const act = action.act;
+        rows[count] = action.row;
+        items[count] = .{
+            .label = action.label,
+            .tag = action.tag,
+            .disabled = action.disabled,
+            .tip = sidebar_actions.side_target_tip(&menu.target, &sessions, draft_state, act),
+        };
+        count += 1;
+    }
+    // A Ymir worker's "Change model…": the models level picks the worker's model.
+    // reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu) and src/i18n/i18n.odin:2112.
+    const worker = if (menu.target.kind == .worker) menu.target.id else null;
+    if (worker != null and menu.target.worker_kind == .ymir) {
+        rows[count] = .model;
+        items[count] = .{ .label = "Change model…", .tag = "target_model" };
+        count += 1;
+    }
+    if (menu.target.kind == .worker and paused) {
+        rows[count] = .resume_worker;
+        items[count] = .{ .label = "Resume", .tag = "target_resume" };
+        count += 1;
+    }
+    const picked = try show_target_menu(menu, ctx, items[0..count]) orelse return;
+    switch (rows[picked]) {
+        .copy_id, .cite, .ask => {
             var out_buf: [sidebar_actions.INSERT_BYTES_MAX]u8 = undefined;
             const existing = app.composer.text();
+            const action = actions[picked].act;
             const outcome = sidebar_actions.side_target_pick(
                 &menu.target,
                 &sessions,
                 draft_state,
-                item.act,
+                action,
                 existing,
                 existing.len,
                 app.active_worker_tab() != null,
@@ -2920,31 +2914,31 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
                     app.focus = .composer;
                 },
             }
-            menu.clear();
-            ctx.refresh(@src());
-            return;
-        }
+        },
+        .model => {
+            app.palette.open_worker_models(worker.?);
+            if (app.intent == .none) app.intent = .palette_load;
+        },
+        .resume_worker => if (menu.target.id) |id| app.request_resume(id),
     }
-    // A Ymir worker's "Change model…": the models level picks the worker's model.
-    // reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu) and src/i18n/i18n.odin:2112.
-    if (menu.target.kind == .worker and menu.target.worker_kind == .ymir) {
-        if (menu.target.id) |worker| {
-            if (try ymui.list_item(ctx, @src(), "Change model…", .{ .tag = "target_model" })) {
-                app.palette.open_worker_models(worker);
-                if (app.intent == .none) app.intent = .palette_load;
-                menu.clear();
-                ctx.refresh(@src());
-                return;
-            }
-        }
-    }
-    if (menu.target.kind == .worker and paused) {
-        if (try ymui.list_item(ctx, @src(), "Resume", .{ .tag = "target_resume" })) {
-            if (menu.target.id) |id| app.request_resume(id);
-            menu.clear();
-            ctx.refresh(@src());
-        }
-    }
+    menu.clear();
+    ctx.refresh(@src());
+}
+
+/// The target menu at the pointer with the kit `ContextMenu`: its keys, a press outside and a
+/// lost focus close it (src/gui/app_ctxmenu.odin:131). Call it every frame, also when closed,
+/// so that a close returns the focus. Returns the index of the picked item.
+fn show_target_menu(
+    menu: *sidebar_actions.TargetMenu,
+    ctx: *Context,
+    items: []const ymui.Menu.Item,
+) Error!?u32 {
+    var open = menu.open and items.len > 0;
+    const result = try ymui.ContextMenu.new().tag("target_menu").at(menu.at)
+        .show(ctx, @src(), .none, &open, items);
+    // A pick keeps the target for the caller, which clears the menu after its action.
+    if (menu.open and !open and result.picked == null) menu.clear();
+    return result.picked;
 }
 
 /// The x of a session row's pyramid center: the tree's first line runs there.
@@ -3414,17 +3408,13 @@ fn find_project_by_key(app: *const App, key: []const u8) ?u8 {
 /// Draws and dispatches the sidebar right-click context menu (`ctx_menu.CtxMenu`).
 fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
     const menu = &app.side.ctx_menu;
-    if (!menu.open) return;
     var items_buf: [ctx_menu_file.ROWS_MAX]ctx_menu_file.MenuItem = undefined;
     var hidden_buf: [64]u8 = undefined;
     var cleanup_buf: [64]u8 = undefined;
     var blocked_buf: [@import("Rebuild.zig").NOTE_BYTES_MAX]u8 = undefined;
     const items: []const ctx_menu_file.MenuItem = switch (menu.kind) {
         .session => blk: {
-            const idx = app.find_session(menu.path()) orelse {
-                menu.close();
-                return;
-            };
+            const idx = app.find_session(menu.path()) orelse break :blk &.{};
             const sid = app.session_id(idx);
             const is_cur = app.is_current(idx);
             const is_open = is_cur or app.find_open(sid) != null;
@@ -3440,10 +3430,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
             }, &items_buf);
         },
         .project => blk: {
-            const p_idx = find_project_by_key(app, menu.cwd()) orelse {
-                menu.close();
-                return;
-            };
+            const p_idx = find_project_by_key(app, menu.cwd()) orelse break :blk &.{};
             const pkey = project_key(app, p_idx);
             const pinned = app.side.projects[p_idx].pinned or
                 state_file.is_pinned(app.ui_state.pinned_projects.items, pkey);
@@ -3469,10 +3456,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                 .cleanup_waiting = @intCast(waiting.len),
             }, &items_buf, &hidden_buf, &cleanup_buf);
         },
-        else => {
-            menu.close();
-            return;
-        },
+        else => &.{},
     };
 
     const raw_target = if (menu.kind == .project) menu.cwd() else menu.path();
@@ -3481,8 +3465,7 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
     @memcpy(target_path_buf[0..target_path_len], raw_target);
     const target_path = target_path_buf[0..target_path_len];
 
-    const chosen = menu.take_input(ctx, items, false) orelse try menu.draw(ctx, items);
-    const action = chosen orelse return;
+    const action = try menu.show(ctx, items, false) orelse return;
 
     switch (action) {
         .rename_session => {

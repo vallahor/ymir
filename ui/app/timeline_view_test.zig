@@ -633,7 +633,7 @@ const MarkdownFrame = struct {
     }
 
     pub fn run(f: *MarkdownFrame, ctx: *Context) !void {
-        if (f.select) try f.view.selection.input(
+        if (f.select and !f.view.ctx_menu.open) try f.view.selection.input(
             ctx,
             f.view.selection_sources(&f.timeline),
             f.view.last_list,
@@ -2286,6 +2286,54 @@ test "timeline selection: a raw input range may extend past the output" {
     try expect_tool_selection(&f, "second_line", 1, 10, false);
 }
 
+// no reference test: user report 2026-12-05 (a right-click menu stayed open after a click
+//   elsewhere); the selection takes the press before the menu reads it.
+test "timeline selection menu: Escape and a press on the text outside the card close it" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"first\\nsecond_line\"},\"output\":\"ok\"",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    f.select = true;
+    for ([_]bool{ false, true }) |outside| {
+        const drawn = try f.frame();
+        const box = try label_box(&drawn, "second_line");
+        const start: ymui.event.Point = .{ .x = box.x + 1, .y = box.center().y };
+        const end: ymui.event.Point = .{ .x = box.x + box.width - 1, .y = start.y };
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = start,
+        } });
+        try f.renderer.push(.{ .motion = .{ .position = end, .button = .left } });
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .release,
+            .position = end,
+        } });
+        _ = try f.frame();
+        try f.renderer.push(.{ .mouse = .{ .button = .right, .action = .press, .position = end } });
+        _ = try f.frame();
+        try testing.expect(f.view.ctx_menu.open);
+        try testing.expect(f.ctx.find_tag("ctx_menu") != null);
+        if (outside) {
+            // A press on the text left of the card, where the selection takes it first.
+            const card = f.ctx.box_of(f.ctx.find_tag("ctx_menu").?).?;
+            try testing.expect(start.x < card.x);
+            try click(&f, start);
+        } else {
+            try f.renderer.push(.{ .key = .{ .code = .escape } });
+            _ = try f.frame();
+        }
+        _ = try f.frame();
+        try testing.expect(!f.view.ctx_menu.open);
+        try testing.expect(f.ctx.find_tag("ctx_menu") == null);
+    }
+}
+
 fn expect_tool_selection(
     f: *MarkdownFrame,
     label: []const u8,
@@ -2308,9 +2356,15 @@ fn expect_tool_selection(
     try f.renderer.push(.{ .motion = .{ .position = end, .button = .left } });
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
     if (menu) {
+        // The left press of the drag clears the focus at the end of its frame when nothing
+        // takes it: the menu opens in a frame of its own, as a right-click after a drag does.
+        _ = try f.frame();
         try f.renderer.push(.{ .mouse = .{ .button = .right, .action = .press, .position = end } });
         _ = try f.frame();
         try testing.expect(f.view.ctx_menu.open);
+        // A pointer open lights no row: Down lights Copy, Enter picks it.
+        try f.renderer.push(.{ .key = .{ .code = .down } });
+        _ = try f.frame();
         try f.renderer.push(.{ .key = .{ .code = .enter } });
     } else {
         try f.renderer.push(.{ .key = .{

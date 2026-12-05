@@ -56,9 +56,9 @@ pub fn take_input(preview: *ImagePreview, ctx: *ymui.Context, available: bool) b
 pub fn draw_menu(preview: *ImagePreview, ctx: *ymui.Context) Error!void {
     const chip = preview.menu orelse return;
     var open = true;
-    const result = try ymui.menu(ctx, @src(), chip.id, &open, &.{
+    const result = try ymui.Menu.new().side(.above).show(ctx, @src(), chip.id, &open, &.{
         .{ .label = "Open in panel" },
-    }, .{ .side = .above });
+    });
     if (result.picked != null) preview.request = chip.image;
     if (!open) preview.menu = null;
 }

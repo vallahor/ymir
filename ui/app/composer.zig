@@ -71,6 +71,8 @@ pub const DrawOptions = struct {
     width: f32,
     /// The composer takes the keys.
     focused: bool,
+    /// A right-click menu outside the composer is open: the field leaves it the key focus.
+    menu_holds_focus: bool = false,
     /// The open session's timeline: its user messages are the history of Up and Down.
     timeline: *const Timeline,
     /// The height available to the editor, footer and notice.
@@ -1776,7 +1778,8 @@ pub const Composer = struct {
                 .wrap_width(if (pixels) wrap_width(frame_metrics, options.width) else null)
                 .enter(.submit)
                 .history_keys(true)
-                .focus(if (composer.image_preview.menu != null or composer.attach_open)
+                .focus(if (composer.image_preview.menu != null or composer.attach_open or
+                    options.menu_holds_focus)
                     null
                 else
                     editing)

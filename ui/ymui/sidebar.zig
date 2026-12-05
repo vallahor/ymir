@@ -143,7 +143,7 @@ pub const ItemOptions = struct {
 };
 
 pub const ItemResult = struct {
-    /// Can anchor a menu via `menu.context_menu`.
+    /// Can anchor a menu via `ContextMenu`.
     id: Id,
     fired: bool,
 };
