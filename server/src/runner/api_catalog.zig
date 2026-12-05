@@ -501,3 +501,175 @@ test "api catalog: Refresh models caches openai-codex and model/list shows it" {
     try testing.expectEqualStrings("GPT-6.2-Sol", found.name);
     try testing.expectEqual(@as(i64, 272_000), found.context_window);
 }
+
+test "api catalog: openai-codex with no login answers the Codex sign-in text" {
+    const CodexLogin = @import("codex_login.zig");
+    const plugin = @import("../plugin/root.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const env_path = try std.fs.path.join(arena, &.{ base, "env" });
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    var keys: provider_keys.Keys = try .init(gpa, io, &shell, env_path);
+    defer keys.deinit();
+    var fake_http: FakeListing = .{
+        .status = 200,
+        .body = "{\"models\":[{\"slug\":\"gpt-6.2-codex\"," ++
+            "\"display_name\":\"GPT 6.2 Codex\",\"context_window\":272000}]}",
+    };
+
+    // 1. No env token and no Codex login: openai-codex answers Failure.unavailable text;
+    //    other providers keep "this provider has no key".
+    const no_login_sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = null,
+        .sign_in = false,
+        .transport = fake_http.transport(),
+    };
+    const codex_no_login = try Runner.provider_models_get(
+        arena,
+        no_login_sources,
+        "openai-codex",
+    );
+    try testing.expectEqualStrings("provider", codex_no_login.refused.path);
+    try testing.expectEqualStrings(
+        CodexLogin.Failure.unavailable.text(),
+        codex_no_login.refused.text,
+    );
+    const chatgpt_no_key = try Runner.provider_models_get(
+        arena,
+        no_login_sources,
+        "openai-chatgpt",
+    );
+    try testing.expectEqualStrings("this provider has no key", chatgpt_no_key.refused.text);
+    const openai_no_key = try Runner.provider_models_get(arena, no_login_sources, "openai");
+    try testing.expectEqualStrings("this provider has no key", openai_no_key.refused.text);
+
+    // 2. Fake Codex CLI login without an enabled codex-oauth plugin is not invoked.
+    const FakeCodex = struct {
+        reply: []const u8,
+        reads: u32 = 0,
+
+        fn run(
+            context: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: std.Io,
+            _: []const []const u8,
+            _: []const u8,
+            _: bool,
+        ) CodexLogin.RunResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.reads += 1;
+            return .{ .output = self.reply };
+        }
+    };
+    const signed_out = "{\"id\":2,\"result\":{\"authMethod\":null,\"authToken\":null}}";
+    var fake_codex: FakeCodex = .{ .reply = signed_out };
+    var codex_login: CodexLogin = .{
+        .gpa = gpa,
+        .io = io,
+        .exe = "codex-fake",
+        .app_server_run = .{ .context = &fake_codex, .run_fn = FakeCodex.run },
+        .temp_dir = base,
+    };
+    const gated_sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = null,
+        .codex_login = &codex_login,
+        .sign_in = false,
+        .transport = fake_http.transport(),
+    };
+    const gated = try Runner.provider_models_get(arena, gated_sources, "openai-codex");
+    try testing.expectEqual(@as(u32, 0), fake_codex.reads);
+    try testing.expectEqualStrings(CodexLogin.Failure.unavailable.text(), gated.refused.text);
+
+    // 3. With an enabled codex-oauth plugin, signed-out and api-key answers report their texts.
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg/plugin.json",
+        .data = "{\"id\":\"codex-pkg\",\"version\":\"0.1.0\",\"contract\":1," ++
+            "\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"main.lua\"," ++
+            "\"roles\":\"server\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg/main.lua",
+        .data =
+        \\return function(op)
+        \\ if op == 'register' then
+        \\  return '[{"kind":"provider","id":"openai-codex","wire":"responses",' ..
+        \\   '"base":"https://chatgpt.com/backend-api/codex",' ..
+        \\   '"credential_strategy":"codex-oauth","override":true}]'
+        \\ end
+        \\ return '{}'
+        \\end
+        ,
+    });
+    var host: plugin.Host = try .init(gpa, io, .{
+        .root = base,
+        .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
+        .built_in_providers = &.{},
+    });
+    defer host.deinit();
+    try host.install(arena, try std.fs.path.join(arena, &.{ base, "pkg" }), null);
+    try host.set(arena, "codex-pkg", .trust, null);
+    try host.set(arena, "codex-pkg", .enable, null);
+    try host.reload(arena, null);
+
+    const enabled_sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = &host,
+        .codex_login = &codex_login,
+        .sign_in = false,
+        .transport = fake_http.transport(),
+    };
+    const out_res = try Runner.provider_models_get(arena, enabled_sources, "openai-codex");
+    try testing.expectEqual(@as(u32, 1), fake_codex.reads);
+    try testing.expectEqualStrings(CodexLogin.Failure.no_login.text(), out_res.refused.text);
+
+    fake_codex.reply = "{\"id\":2,\"result\":" ++
+        "{\"authMethod\":\"apiKey\",\"authToken\":\"sk-secret\"}}";
+    const key_res = try Runner.provider_models_get(arena, enabled_sources, "openai-codex");
+    try testing.expectEqualStrings(CodexLogin.Failure.api_key.text(), key_res.refused.text);
+    try testing.expect(std.mem.find(u8, key_res.refused.text, "sk-secret") == null);
+
+    // 4. Valid Codex CLI login token lists models with the Codex headers.
+    const claims = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-2\"}," ++
+        "\"exp\":4102444800}";
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const payload = try arena.alloc(u8, encoder.calcSize(claims.len));
+    const encoded = encoder.encode(payload, claims);
+    const cli_token = try std.mem.concat(arena, u8, &.{ "e30.", encoded, ".sig" });
+    fake_codex.reply = try std.fmt.allocPrint(
+        arena,
+        "{{\"id\":2,\"result\":{{\"authMethod\":\"chatgpt\",\"authToken\":\"{s}\"}}}}",
+        .{cli_token},
+    );
+    const ok_res = try Runner.provider_models_get(arena, enabled_sources, "openai-codex");
+    try testing.expectEqual(@as(usize, 1), ok_res.models.models.len);
+    try testing.expectEqualStrings("gpt-6.2-codex", ok_res.models.models[0].id);
+    const bearer = try std.mem.concat(arena, u8, &.{ "Bearer ", cli_token });
+    try testing.expectEqualStrings(bearer, fake_http.authorization);
+    try testing.expectEqualStrings(
+        "OpenAI-Beta: responses=experimental\noriginator: ymir\nChatGPT-Account-Id: acct-2\n",
+        fake_http.headers,
+    );
+
+    // 5. YMIR_CODEX_ACCESS_TOKEN keeps priority over Codex CLI login.
+    const reads_before_env = fake_codex.reads;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "env",
+        .data = "YMIR_CODEX_ACCESS_TOKEN=env-tok\n",
+    });
+    try keys.reload(arena, &.{CodexLogin.TOKEN_ENV});
+    const env_res = try Runner.provider_models_get(arena, enabled_sources, "openai-codex");
+    try testing.expectEqual(reads_before_env, fake_codex.reads);
+    try testing.expectEqual(@as(usize, 1), env_res.models.models.len);
+    try testing.expectEqualStrings("Bearer env-tok", fake_http.authorization);
+}

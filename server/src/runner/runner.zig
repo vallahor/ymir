@@ -84,6 +84,7 @@ const env_file = @import("env_file.zig");
 const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
 const UsageCache = @import("../providers/UsageCache.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
+const CodexLogin = @import("codex_login.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const SUBSCRIPTION_PROVIDER = @import("claude_login.zig").PROVIDER;
 const grammars = @import("../syntax/grammars.zig");
@@ -317,6 +318,8 @@ grammar_jobs: ?*GrammarJobs = null,
 keys: ?*provider_keys.Keys = null,
 /// The ChatGPT sign-in of the Providers page. Null: none here.
 signin: ?*ChatgptSignin = null,
+/// The Codex CLI login of the runner. Null: none here.
+codex_login: ?*CodexLogin = null,
 /// Sends the check of a key before ymir's env file keeps it. Null: no check can go out, so
 /// a key of a provider with a check URL is refused.
 key_check: ?provider_check.Transport = null,
@@ -8723,7 +8726,7 @@ fn subscription_key(strategy: CredentialStrategy) []const u8 {
     return switch (strategy) {
         .@"claude-subscription" => @import("claude_login.zig").TOKEN_ENV,
         .@"chatgpt-oauth" => @import("chatgpt_login.zig").ACCESS_ENV,
-        .@"codex-oauth" => api_catalog.Login.codex.key_env(),
+        .@"codex-oauth" => CodexLogin.TOKEN_ENV,
     };
 }
 
@@ -8790,9 +8793,21 @@ pub fn provider_models_get(
         key_env = descriptor.key_env;
         url = try api_catalog.models_url(arena, descriptor.base_url);
     }
-    const key = sources.keys.env.get(key_env) orelse "";
+    var key = sources.keys.env.get(key_env) orelse "";
+    var no_key_text: []const u8 = if (login == .codex)
+        CodexLogin.Failure.unavailable.text()
+    else
+        "this provider has no key";
+    if (key.len == 0 and login == .codex and
+        subscription_of(sources.plugins, provider) == .@"codex-oauth")
+    {
+        if (sources.codex_login) |codex| switch (try codex.credential(arena, .none)) {
+            .token => |token| key = token,
+            .failure => |failure| no_key_text = failure.text(),
+        };
+    }
     if (key.len == 0 or !provider_check.secret_ok(key)) {
-        return .{ .refused = .{ .path = "provider", .text = "this provider has no key" } };
+        return .{ .refused = .{ .path = "provider", .text = no_key_text } };
     }
     const headers = if (login) |route| try route.headers(arena, key) else &.{};
     var listed: []const api_catalog.Listed = &.{};
@@ -8841,6 +8856,8 @@ pub const ProviderSources = struct {
     keys: *provider_keys.Keys,
     plugins: ?*Host,
     signin: ?*ChatgptSignin = null,
+    /// The Codex CLI login: used for `openai-codex` when no env token is set.
+    codex_login: ?*CodexLogin = null,
     /// The ChatGPT row signs in in the browser (`x-ymir/providers/signin`).
     sign_in: bool,
     /// Sends the check of a key; null: no check can go out.
@@ -9002,6 +9019,7 @@ fn provider_sources(runner: *Runner, keys: *provider_keys.Keys) ProviderSources 
         .keys = keys,
         .plugins = runner.plugins,
         .signin = runner.signin,
+        .codex_login = runner.codex_login,
         .sign_in = runner.signin != null,
         .transport = runner.key_check,
         .catalogs_dir = runner.catalogs_dir,

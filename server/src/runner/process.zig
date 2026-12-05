@@ -30,6 +30,7 @@ const ChatgptLogin = @import("chatgpt_login.zig");
 const env_file_module = @import("env_file.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const ClaudeLogin = @import("claude_login.zig");
+const CodexLogin = @import("codex_login.zig");
 const safe_root = @import("safe_root");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig");
@@ -1258,6 +1259,8 @@ pub fn run(
     chatgpt_signin.login = &chatgpt;
     // The Claude subscription reads Claude Code's login and asks Claude Code to renew it.
     var claude_login: ClaudeLogin = .init(gpa, io, init.environ_map);
+    // The Codex route reads Codex CLI's login and asks Codex CLI to renew it.
+    var codex_login: CodexLogin = .init(gpa, io, init.environ_map);
     const run_thinking = if (worker_run) |row| row.thinking.level_of() else null;
     const worker_model = if (worker_run) |row| row.model else "";
     var model_control: WorkerModelControl = .{
@@ -1268,6 +1271,7 @@ pub fn run(
         .registry = &plugin_host.registry,
         .chatgpt = &chatgpt,
         .claude_login = &claude_login,
+        .codex_login = &codex_login,
         .model = worker_model,
         .thinking = if (worker_run) |row| row.thinking else .unset,
         .thinking_from = if (worker_run) |row| row.thinking_from else .unset,
@@ -1376,6 +1380,7 @@ pub fn run(
     models.pool_rotator = if (pool_rotator) |*pr| pr else null;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
+    models.codex_login = &codex_login;
     models.worker_model = worker_model;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
@@ -1735,6 +1740,7 @@ pub fn run(
     models.worker_control = if (model_control.db != null) &model_control else null;
     runner.keys = &keys;
     runner.signin = &chatgpt_signin;
+    runner.codex_login = &codex_login;
     // A test build sends no key to a real provider.
     runner.key_check = if (builtin.is_test) null else service_http.transport();
     runner.catalogs_dir = catalogs_dir;
@@ -2222,11 +2228,15 @@ const OwnProvider = enum { fake };
 fn login_of(
     chatgpt: ?*ChatgptLogin,
     claude_login: ?*ClaudeLogin,
+    codex_login: ?*CodexLogin,
     config: ModelConfig,
 ) ?Native.Login {
     if (config.credential_strategy) |strategy| return switch (strategy) {
         .@"chatgpt-oauth" => if (chatgpt) |login| login.login() else null,
-        .@"codex-oauth" => null,
+        .@"codex-oauth" => if (config.secret.len == 0)
+            (if (codex_login) |login| login.login() else null)
+        else
+            null,
         .@"claude-subscription" => if (config.secret.len == 0)
             (if (claude_login) |login| login.login() else null)
         else
@@ -2262,6 +2272,7 @@ const WorkerModelControl = struct {
     registry: *const plugin.Registry,
     chatgpt: *ChatgptLogin,
     claude_login: *ClaudeLogin,
+    codex_login: *CodexLogin,
     model: []const u8,
     thinking: worker_run_module.Thinking,
     thinking_from: worker_run_module.ThinkingSource,
@@ -2436,7 +2447,10 @@ const WorkerModelControl = struct {
         if (model.len > 0 and !std.mem.eql(u8, control.model, model)) {
             const entries = control.registry.entries;
             const config = try model_of(scratch, model, control.env, entries);
-            if (config) |candidate| if (can_use(candidate)) {
+            if (config) |candidate| if (provider_available(
+                native.fold_plugins,
+                candidate.descriptor.id,
+            ) and can_use(candidate)) {
                 const arena = control.owned.allocator();
                 const stored = (try model_of(arena, model, control.env, entries)).?;
                 const descriptor = try arena.create(descriptor_module.Descriptor);
@@ -2447,6 +2461,7 @@ const WorkerModelControl = struct {
                 native.config.login = login_of(
                     control.chatgpt,
                     control.claude_login,
+                    control.codex_login,
                     stored,
                 );
                 native.config.transport.provider = hook_of(native.fold_plugins, stored);
@@ -2701,7 +2716,8 @@ fn custom_models(
         );
         // Custom URL variable names fold the reserved provider IDs' hyphens into underscores.
         if (std.mem.eql(u8, provider, "claude_subscription") or
-            std.mem.eql(u8, provider, "openai_chatgpt")) continue;
+            std.mem.eql(u8, provider, "openai_chatgpt") or
+            std.mem.eql(u8, provider, "openai_codex")) continue;
         const ids = env.get(try custom_var(arena, provider, "MODELS")) orelse continue;
         var parts = std.mem.splitScalar(u8, ids, ',');
         while (parts.next()) |part| {
@@ -2746,6 +2762,7 @@ pub fn project_models(
     var keys: provider_keys.Keys = try .init(arena, io, &env, env_file);
     defer keys.deinit();
     var claude_login: ClaudeLogin = .init(arena, io, &env);
+    var codex_login: CodexLogin = .init(arena, io, &env);
     var chatgpt: ChatgptLogin = .init(arena, io, env_file);
     var service_http: plugin.service.HttpTransport = .init(arena, io);
     defer service_http.deinit();
@@ -2769,6 +2786,7 @@ pub fn project_models(
     models.keys = &keys;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
+    models.codex_login = &codex_login;
     var backend_cache: backend_descriptor.DiscoveryCache = .init(arena);
     defer backend_cache.deinit();
     var settings_stack = settings_layers.empty_stack();
@@ -2839,9 +2857,11 @@ pub fn project_providers(
         error.OutOfMemory => return error.OutOfMemory,
         else => loaded = null,
     };
+    var codex_login: CodexLogin = .init(arena, io, &env);
     const sources: Runner.ProviderSources = .{
         .keys = &keys,
         .plugins = loaded,
+        .codex_login = &codex_login,
         .sign_in = true,
         // A test build sends no key to a real provider.
         .transport = if (builtin.is_test) null else service_http.transport(),
@@ -2949,7 +2969,8 @@ fn model_usable(
 
 fn is_subscription(id: []const u8) bool {
     return std.mem.eql(u8, id, ClaudeLogin.PROVIDER) or
-        std.mem.eql(u8, id, ChatgptLogin.PROVIDER);
+        std.mem.eql(u8, id, ChatgptLogin.PROVIDER) or
+        std.mem.eql(u8, id, CodexLogin.PROVIDER);
 }
 
 /// A Claude Code token from the environment is a fallback to the explicit Ymir token.
@@ -3007,7 +3028,7 @@ fn plugin_model_of(
         },
         .@"codex-oauth" => {
             auth = .subscription;
-            key_env = api_catalog.Login.codex.key_env();
+            key_env = CodexLogin.TOKEN_ENV;
             quirks = descriptor_module.CODEX_QUIRKS;
         },
     };
@@ -3647,6 +3668,8 @@ const Models = struct {
     chatgpt: ?*ChatgptLogin = null,
     /// The Claude Code login: the Claude subscription calls without a token of the user's own.
     claude_login: ?*ClaudeLogin = null,
+    /// The Codex CLI login: the Codex route calls without a token of the user's own.
+    codex_login: ?*CodexLogin = null,
     provider_catalogs: [plugin.descriptor.DESCRIPTORS_MAX]?provider_catalog.Cache.Slot =
         @splat(null),
     /// The session's tools: the codemode description follows the tools mode.
@@ -3923,7 +3946,12 @@ const Models = struct {
         const full = std.mem.trim(u8, setting, " \t\r\n");
         const found = try model_of(arena, full, models.env, entries) orelse return null;
         if (!provider_available(models.fold_plugins, found.descriptor.id)) return null;
-        const login = login_of(models.chatgpt, models.claude_login, found);
+        const login = login_of(
+            models.chatgpt,
+            models.claude_login,
+            models.codex_login,
+            found,
+        );
         if (login == null and found.descriptor.auth != .none and found.secret.len == 0) {
             return null;
         }
@@ -4053,7 +4081,12 @@ const Models = struct {
             models.native_ready = true;
         }
         models.native.config.window = config.window;
-        models.native.config.login = login_of(models.chatgpt, models.claude_login, config);
+        models.native.config.login = login_of(
+            models.chatgpt,
+            models.claude_login,
+            models.codex_login,
+            config,
+        );
         models.native.config.credential_rotator = if (models.pool_rotator) |pr| blk: {
             const count = pr.slot_count_for(config.descriptor.id);
             if (count >= 2 or (count >= 1 and config.secret.len == 0)) {
@@ -4325,6 +4358,13 @@ const Models = struct {
         if (credential.len == 0 and provider.credential_strategy == .@"claude-subscription") {
             // Optional metadata must not run the child or start sign-in just to renew.
             if (models.claude_login) |login| switch (try login.read(arena)) {
+                .token => |token| credential = token,
+                .failure => {},
+            };
+        }
+        if (credential.len == 0 and provider.credential_strategy == .@"codex-oauth") {
+            // Optional metadata must not renew the Codex login just to list models.
+            if (models.codex_login) |login| switch (try login.read(arena)) {
                 .token => |token| credential = token,
                 .failure => {},
             };
@@ -16041,6 +16081,7 @@ test "runner process: worker starts with antigravity + effort and live-switches 
     defer registry.deinit();
     var chatgpt: ChatgptLogin = .init(gpa, io, "");
     var claude_login: ClaudeLogin = .init(gpa, io, &env);
+    var codex_login: CodexLogin = .init(gpa, io, &env);
 
     var models: Models = .init(gpa, io, clock, &env, false, .{
         .descriptor = undefined,
@@ -16132,6 +16173,7 @@ test "runner process: worker starts with antigravity + effort and live-switches 
         .registry = &registry,
         .chatgpt = &chatgpt,
         .claude_login = &claude_login,
+        .codex_login = &codex_login,
         .model = "antigravity/gemini-4-neon",
         .thinking = .high,
         .thinking_from = .worker_start,
@@ -16806,4 +16848,236 @@ test "runner: plugin_model_of maps codex-oauth plugin descriptor to codex header
         descriptor_module.CacheSafe.yes,
         config.descriptor.flags.effort_cache_safe,
     );
+}
+
+test "runner: codex-oauth with no env token takes the Codex CLI login and lists its models" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const claims = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-1\"}," ++
+        "\"exp\":4102444800}";
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const payload = try arena.alloc(u8, encoder.calcSize(claims.len));
+    const encoded = encoder.encode(payload, claims);
+    const cli_token = try std.mem.concat(arena, u8, &.{ "e30.", encoded, ".sig" });
+    const ok_reply = try std.fmt.allocPrint(
+        arena,
+        "{{\"id\":2,\"result\":{{\"authMethod\":\"chatgpt\",\"authToken\":\"{s}\"}}}}",
+        .{cli_token},
+    );
+    const signed_out = "{\"id\":2,\"result\":{\"authMethod\":null,\"authToken\":null}}";
+
+    const FakeCodex = struct {
+        reply: []const u8,
+        reads: u32 = 0,
+
+        fn run(
+            context: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: std.Io,
+            _: []const []const u8,
+            _: []const u8,
+            _: bool,
+        ) CodexLogin.RunResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.reads += 1;
+            return .{ .output = self.reply };
+        }
+    };
+    const FakeCatalogHttp = struct {
+        arena: std.mem.Allocator,
+        authorization: []const u8 = "",
+        headers: []const u8 = "",
+        calls: u32 = 0,
+
+        fn transport(self: *@This()) plugin.service.Transport {
+            return .{ .context = self, .send_fn = send, .exchange_fn = exchange };
+        }
+
+        fn send(
+            context: ?*anyopaque,
+            _: std.mem.Allocator,
+            request: plugin.service.Send,
+        ) plugin.service.Transport.Error!plugin.service.Response {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            self.authorization = try self.arena.dupe(u8, request.authorization);
+            var joined: std.ArrayList(u8) = .empty;
+            for (request.headers) |header| {
+                try joined.print(self.arena, "{s}: {s}\n", .{ header.name, header.value });
+            }
+            self.headers = joined.items;
+            return .{
+                .status = 200,
+                .body = "{\"models\":[{\"slug\":\"gpt-6.2-codex\"," ++
+                    "\"display_name\":\"GPT 6.2 Codex\",\"context_window\":272000}]}",
+            };
+        }
+
+        fn exchange(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: plugin.service.WebSocket,
+        ) plugin.service.Transport.WebSocketError![]const []const u8 {
+            return error.Transport;
+        }
+    };
+    const CodexNative = struct {
+        const NativePlug = plugin.NativePlugin;
+        const api: NativePlug.Api = .{
+            .struct_size = @sizeOf(NativePlug.Api),
+            .abi_major = NativePlug.ABI_MAJOR,
+            .abi_minor = NativePlug.ABI_MINOR,
+            .contract_major = NativePlug.CONTRACT_MAJOR,
+            .create = create,
+            .invoke = invoke,
+            .destroy = destroy,
+        };
+
+        fn entry(_: u32, _: u32) callconv(.c) ?*const NativePlug.Api {
+            return &api;
+        }
+
+        fn create(_: NativePlug.String, context: ?*?*anyopaque) callconv(.c) i32 {
+            context.?.* = null;
+            return 0;
+        }
+
+        fn destroy(_: ?*anyopaque) callconv(.c) void {}
+
+        fn invoke(
+            _: ?*anyopaque,
+            op: NativePlug.String,
+            _: NativePlug.String,
+            _: NativePlug.String,
+            emit: @import("ymir_plugin_h").ymir_plugin_emit,
+            receiver: ?*anyopaque,
+        ) callconv(.c) i32 {
+            const name = op.data[0..op.len];
+            const out: []const u8 = if (std.mem.endsWith(u8, name, ".models.request"))
+                "{\"method\":\"GET\",\"path\":\"/backend-api/codex/models?client_version=1.0.0\"}"
+            else
+                "{\"version\":1,\"models\":[{\"id\":\"gpt-6.2-codex\"," ++
+                    "\"name\":\"GPT 6.2 Codex\",\"window\":272000}]}";
+            emit.?(receiver, 0, .{ .data = out.ptr, .len = out.len });
+            return 0;
+        }
+    };
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var fake_http: FakeCatalogHttp = .{ .arena = arena };
+    var host: plugin.Host = try .init(gpa, io, .{
+        .root = root,
+        .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
+        .built_in_providers = &.{},
+        .services = .{ .transport = fake_http.transport(), .credentials = .of_environ(&env) },
+    });
+    defer host.deinit();
+    {
+        const packages = try gpa.alloc(plugin.Package, 1);
+        errdefer gpa.free(packages);
+        var native_pkg: plugin.NativePlugin = undefined;
+        try native_pkg.start(gpa, CodexNative.entry, "{}", null);
+        packages[0] = .{
+            .arena = .init(gpa),
+            .manifest = .{
+                .id = "codex-pkg",
+                .version = "1",
+                .runtime = .native,
+                .entry = "unused",
+                .roles = .server,
+            },
+            .runtime = .{ .native = native_pkg },
+        };
+        host.active = packages;
+    }
+    try host.registry.publish(arena, &.{.{
+        .plugin = "codex-pkg",
+        .descriptors = &.{.{ .provider = .{
+            .id = plugin.descriptor.CODEX_ID,
+            .wire = .responses,
+            .base = plugin.descriptor.CODEX_BASE,
+            .credential_strategy = .@"codex-oauth",
+            .override = true,
+            .models_origin = "https://chatgpt.com",
+        } }},
+    }}, null);
+
+    var fake_codex: FakeCodex = .{ .reply = ok_reply };
+    var codex_login: CodexLogin = .{
+        .gpa = gpa,
+        .io = io,
+        .exe = "codex-fake",
+        .app_server_run = .{ .context = &fake_codex, .run_fn = FakeCodex.run },
+        .temp_dir = root,
+    };
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var models = plugin_models(&env, &clock, &host.registry);
+    defer models.deinit();
+    models.fold_plugins = &host;
+    models.codex_login = &codex_login;
+
+    // 1. With no env token, select wires the Codex CLI login and prepares the CLI token.
+    try models.agent().select_model("openai-codex/gpt-6.2-sol");
+    try testing.expectEqualStrings("", models.native.config.credential.secret);
+    const active_login = models.native.config.login orelse return error.TestExpectedEqual;
+    var cred_buf: [@import("../providers/adapter.zig").CREDENTIAL_BYTES_MAX]u8 = undefined;
+    const prepared = active_login.prepare(undefined, .{}, &cred_buf, .none);
+    try testing.expect(prepared.failure == null);
+    try testing.expectEqualStrings(cli_token, prepared.credential.secret);
+    try testing.expectEqual(@as(u32, 1), fake_codex.reads);
+
+    // 2. Model rows read the Codex CLI login and list the live models with Codex headers.
+    const rows = try models.model_rows(arena, .session);
+    const listed = for (rows) |row| {
+        if (std.mem.eql(u8, row.provider, "openai-codex") and
+            std.mem.eql(u8, row.id, "gpt-6.2-codex")) break row;
+    } else return error.TestExpectedEqual;
+    try testing.expectEqualStrings("GPT 6.2 Codex", listed.name);
+    try testing.expectEqual(@as(i64, 272_000), listed.context_window);
+    const expected_auth = try std.mem.concat(arena, u8, &.{ "Bearer ", cli_token });
+    try testing.expectEqualStrings(expected_auth, fake_http.authorization);
+    try testing.expectEqualStrings(
+        "OpenAI-Beta: responses=experimental\noriginator: ymir\nChatGPT-Account-Id: acct-1\n",
+        fake_http.headers,
+    );
+    const reads_before_env = fake_codex.reads;
+
+    // 3. YMIR_CODEX_ACCESS_TOKEN keeps priority over the Codex CLI login.
+    try env.put(CodexLogin.TOKEN_ENV, "env-codex-token");
+    try models.agent().select_model("openai-codex/gpt-6.2-codex");
+    try testing.expectEqualStrings("env-codex-token", models.native.config.credential.secret);
+    try testing.expect(models.native.config.login == null);
+    models.clear_provider_catalogs();
+    _ = try models.model_rows(arena, .session);
+    try testing.expectEqual(reads_before_env, fake_codex.reads);
+    try testing.expectEqualStrings("Bearer env-codex-token", fake_http.authorization);
+
+    // 4. Signed-out CLI fails prepare with approved text (no token) and omits project rows.
+    _ = env.swapRemove(CodexLogin.TOKEN_ENV);
+    fake_codex.reply = signed_out;
+    try models.agent().select_model("openai-codex/gpt-6.2-sol");
+    const signed_out_prep = models.native.config.login.?.prepare(undefined, .{}, &cred_buf, .none);
+    try testing.expectEqualStrings(CodexLogin.Failure.no_login.text(), signed_out_prep.failure.?);
+    models.clear_provider_catalogs();
+    const project_rows = try models.model_rows(arena, .project);
+    for (project_rows) |row| {
+        try testing.expect(!std.mem.eql(u8, row.provider, "openai-codex"));
+    }
+
+    // 5. Revoked plugin never invokes the Codex CLI login.
+    const reads_before_revoke = fake_codex.reads;
+    host.revoked.set(0);
+    models.clear_provider_catalogs();
+    _ = try models.model_rows(arena, .session);
+    try testing.expectEqual(reads_before_revoke, fake_codex.reads);
 }
