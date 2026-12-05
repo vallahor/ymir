@@ -4260,6 +4260,89 @@ test "markdown table: a table that fits keeps one line per row" {
     try testing.expect(texts >= 6);
 }
 
+/// A press and a release on the element with `tag` with the timeline selection on, as in the
+/// app: the button must stay drawn while it is held, and the release must copy.
+fn click_held(f: *MarkdownFrame, tag: []const u8) !void {
+    const box = try tag_box(f, tag);
+    // One pixel below the top: the nearest point to the text above, within the selection's pad.
+    const point: ymui.event.Point = .{ .x = box.center().x, .y = box.y + 1 };
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    _ = try f.record();
+    // The held button is still drawn: the press went to it, not to the selection.
+    if (f.ctx.find_tag(tag) == null) return error.ButtonGoneWhileHeld;
+    try testing.expectEqual(.none, f.view.selection.capture);
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
+    _ = try f.record();
+}
+
+test "timeline selection: a press on a hover-only Copy button copies and starts no selection" {
+    const table = "| a | b |\n|---|---|\n| c | d |";
+    var f = try MarkdownFrame.init("Intro\n\n```sh\nls -la\n```\n\n" ++ table ++ "\n\nafter");
+    defer f.deinit();
+    f.select = true;
+    _ = try f.record();
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    _ = try f.record();
+    try click_held(&f, "copy_fence");
+    try testing.expectEqualStrings("ls -la", f.renderer.clipboard_text());
+    try testing.expectEqual(null, f.view.cursor);
+
+    try f.renderer.move_to(f.ctx, "markdown_table");
+    _ = try f.record();
+    try click_held(&f, "copy_table_csv");
+    try testing.expectEqualStrings("a,b\r\nc,d", f.renderer.clipboard_text());
+    try f.renderer.move_to(f.ctx, "markdown_table");
+    _ = try f.record();
+    try click_held(&f, "copy_table_md");
+    try testing.expectEqualStrings(table, f.renderer.clipboard_text());
+    try testing.expectEqual(null, f.view.cursor);
+}
+
+// Each file chip lists its id in the selection's skips before the message footer does: 80
+// chips filled the old list of 64, and the footer's Copy lost its press to the selection.
+test "timeline selection: the Copy of a message with many file chips takes the press" {
+    var body: [80 * 10 + 64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&body);
+    for (0..80) |index| try w.print("`f{d:0>2}.zig` ", .{index});
+    try w.writeAll("\n\nThe last line is plain text.");
+    var f = try MarkdownFrame.init(w.buffered());
+    defer f.deinit();
+    f.select = true;
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    const layout = try f.frame();
+    try f.renderer.push(.{ .motion = .{ .position = try label_center(&layout, "f00.zig") } });
+    _ = try f.record();
+    try testing.expect(!f.view.selection.skips_full);
+    try click_held(&f, "copy_message");
+    // The testing renderer keeps the start of a copy.
+    const kept = ymui.testing.clipboard_bytes_max;
+    try testing.expectEqualStrings(w.buffered()[0..kept], f.renderer.clipboard_text());
+    try testing.expectEqual(null, f.view.cursor);
+}
+
+// A layout with more targets than the list holds has targets that are not listed: a press can
+// be on one of them, so the selection does not take it.
+test "timeline selection: a full skip list leaves a press on the text to the elements" {
+    var f = try MarkdownFrame.init("A plain line of text.");
+    defer f.deinit();
+    f.select = true;
+    const layout = try f.frame();
+    const point = try label_center(&layout, "A plain line of text.");
+    for (0..513) |index| f.view.selection.add_skip(@fromBackingInt(index + 1));
+    try testing.expect(f.view.selection.skips_full);
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    _ = try f.record();
+    try testing.expectEqual(.none, f.view.selection.capture);
+    try testing.expectEqual(null, f.view.selection.anchor);
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
+    _ = try f.record();
+    // With room in the list, the same press starts a selection.
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    _ = try f.record();
+    try testing.expect(f.view.selection.capture != .none);
+}
+
 test "markdown table: hover shows Copy as CSV and Copy as Markdown, each copies its form" {
     const source = "| a | b, c |\n|---|---|\n| say \"hi\" | `x.zig` |";
     var f = try MarkdownFrame.init("Intro\n\n" ++ source ++ "\n\nafter");

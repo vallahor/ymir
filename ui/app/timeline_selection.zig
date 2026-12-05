@@ -14,6 +14,9 @@ const Rect = ymui.metrics.Rect;
 const Point = ymui.event.Point;
 const Error = ymui.context.Error;
 const RUNS_MAX = 512;
+/// The buttons and chips of one layout that take their own presses. A screen of file chips
+/// lists one per chip; a footer, a bar or a Cite button one each.
+const SKIPS_MAX = 512;
 
 fn selectable_kind(kind: wire.ItemKind) bool {
     return switch (kind) {
@@ -77,8 +80,11 @@ pub const Run = struct {
 // Existing drawn line boxes, not a second layout or a copy of the model text.
 runs: [RUNS_MAX]Run = undefined,
 count: u32 = 0,
-skips: [64]ymui.Id = undefined,
-skip_count: u8 = 0,
+skips: [SKIPS_MAX]ymui.Id = undefined,
+skip_count: u16 = 0,
+/// The last layout had more targets than `skips` holds: a press can be on a target that is not
+/// listed, so a press starts no selection and goes to the elements.
+skips_full: bool = false,
 layout: ?u64 = null,
 capture: ymui.Id = .none,
 anchor: ?Position = null,
@@ -95,13 +101,18 @@ pub fn reset(s: *Selection) void {
 pub fn begin(s: *Selection, ctx: *const Context) void {
     s.count = 0;
     s.skip_count = 0;
+    s.skips_full = false;
     s.layout = ctx.frame_index + 1;
 }
 
 /// Register an interactive target (Cite button, inline file chip, quote chip) whose clicks must
 /// not be intercepted or clear selection before the target handles them.
 pub fn add_skip(s: *Selection, id: ymui.Id) void {
-    if (id == .none or s.skip_count >= s.skips.len) return;
+    if (id == .none) return;
+    if (s.skip_count >= s.skips.len) {
+        s.skips_full = true;
+        return;
+    }
     s.skips[s.skip_count] = id;
     s.skip_count += 1;
 }
@@ -448,7 +459,7 @@ pub fn input(
             .mouse => |mouse| {
                 if (mouse.button != .left) continue;
                 if (mouse.action == .press) {
-                    if (s.hits_skip(ctx, mouse.position)) continue;
+                    if (s.skips_full or s.hits_skip(ctx, mouse.position)) continue;
                     s.clear(ctx);
                     if (ctx.match(event, lane, @src()) != .yes) continue;
                     const at = s.hit(ctx, sources, lane.box, mouse.position, false) orelse
