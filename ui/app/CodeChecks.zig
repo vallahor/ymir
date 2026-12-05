@@ -127,6 +127,7 @@ arena: ?std.heap.ArenaAllocator = null,
 checks: []Checker = &.{},
 servers: []Server = &.{},
 loaded: bool = false,
+loading: bool = false,
 load_requested: bool = false,
 last_project_bytes: [PATH_BYTES_MAX]u8 = undefined,
 last_project_len: usize = 0,
@@ -255,12 +256,14 @@ pub fn load_from_texts(
     self.checks = check_list.items;
     self.servers = server_list.items;
     self.loaded = true;
+    self.loading = false;
 }
 
 /// Draw Settings -> Code checks (`page_checks`).
 pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
     if (!self.loaded) {
         try self.load_from_texts(gpa, null, null);
+        self.loading = true;
         self.load_requested = true;
     }
 
@@ -293,24 +296,30 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
             cmd_text;
 
         const base_key: u64 = @as(u64, @intCast(idx)) * 2;
-        _ = try SettingsRow.new(ch.id)
-            .key(.{ .number = base_key })
-            .description(desc)
-            .begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        var tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
-        const tag = std.mem.print(&tag_buf, "ck_on_{s}", .{ch.id}) catch "ck_on";
-        var on = ch.enabled;
-        if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
-            .key = .{ .number = base_key },
-            .tag = tag,
-        })) {
-            ch.enabled = on;
-            self.queue_toggle(.checks, ch.id, .enabled, on);
-            ctx.refresh(@src());
+        var row_tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
+        const row_tag = std.mem.print(&row_tag_buf, "ck_row_{s}", .{ch.id}) catch "ck_row";
+        {
+            _ = try SettingsRow.new(ch.id)
+                .key(.{ .number = base_key })
+                .tag(row_tag)
+                .description(desc)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
+            var tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
+            const tag = std.mem.print(&tag_buf, "ck_on_{s}", .{ch.id}) catch "ck_on";
+            var on = if (self.loading) false else ch.enabled;
+            if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
+                .key = .{ .number = base_key },
+                .tag = tag,
+                .disabled = self.loading,
+            })) {
+                ch.enabled = on;
+                self.queue_toggle(.checks, ch.id, .enabled, on);
+                ctx.refresh(@src());
+            }
         }
 
-        if (ch.format.len > 0 and ch.enabled) {
+        if (ch.format.len > 0 and (self.loading or ch.enabled)) {
             var fmt_title_buf: [ID_BYTES_MAX + 32]u8 = undefined;
             const fmt_title = std.mem.print(
                 &fmt_title_buf,
@@ -326,18 +335,27 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
                     "the rest of the file, and its git blame, stay as they are",
                 .{fmt_cmd},
             ) catch fmt_cmd;
+            var fmt_row_tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
+            const fmt_row_tag = std.mem.print(
+                &fmt_row_tag_buf,
+                "ck_fmt_row_{s}",
+                .{ch.id},
+            ) catch "ck_fmt_row";
 
             _ = try SettingsRow.new(fmt_title)
                 .key(.{ .number = base_key + 1 })
+                .tag(fmt_row_tag)
                 .description(fmt_desc)
+                .child(true)
                 .begin(ctx, @src());
             defer SettingsRow.end(ctx);
             var fmt_tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
             const fmt_tag = std.mem.print(&fmt_tag_buf, "ck_fmt_{s}", .{ch.id}) catch "ck_fmt";
-            var fmt_on = ch.format_on;
+            var fmt_on = if (self.loading) false else ch.format_on;
             if (try ymui.Toggle.draw(ctx, @src(), "", &fmt_on, .{
                 .key = .{ .number = base_key + 1 },
                 .tag = fmt_tag,
+                .disabled = self.loading,
             })) {
                 ch.format_on = fmt_on;
                 self.queue_toggle(.checks, ch.id, .format_on, fmt_on);
@@ -370,10 +388,11 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
         defer SettingsRow.end(ctx);
         var tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "ck_srv_{s}", .{srv.id}) catch "ck_srv";
-        var on = srv.enabled;
+        var on = if (self.loading) false else srv.enabled;
         if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
             .key = .{ .number = key_num },
             .tag = tag,
+            .disabled = self.loading,
         })) {
             srv.enabled = on;
             self.queue_toggle(.servers, srv.id, .enabled, on);

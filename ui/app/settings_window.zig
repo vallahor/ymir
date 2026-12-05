@@ -2162,7 +2162,7 @@ fn unset_text(field: index.Field) []const u8 {
 /// "NAME · provider" of a model entry `provider/id` with its display name; the name alone
 /// when the entry has no display name.
 fn model_label(out: []u8, name: []const u8, display: []const u8) []const u8 {
-    const clip = @import("markdown.zig").clip_utf8;
+    const clip = ymui.markdown.clip_utf8;
     const provider = name[0 .. std.mem.findScalar(u8, name, '/') orelse name.len];
     if (display.len == 0) return clip(name, out.len);
     return std.mem.print(out, "{s} · {s}", .{ display, provider }) catch clip(display, out.len);

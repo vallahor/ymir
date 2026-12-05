@@ -180,7 +180,7 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
         {
             body = worker_activity.worker_activity_text(snap, &buffers.activity);
         } else {
-            body = "No current activity.";
+            body = "Starting…";
         }
     } else if (worker.ended_s > 0 and worker.now_s > 0) {
         var age_buf: [sidebar_mod.TAG_BYTES_MAX]u8 = undefined;
@@ -205,7 +205,16 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
         metadata = buffers.metadata[0..take];
     }
 
-    if (body.len == 0) body = "No current activity.";
+    if (body.len == 0) {
+        body = if (failed)
+            "No error details recorded."
+        else if (queued)
+            "Waiting for a worker slot."
+        else if (worker.state == .sleeping)
+            "Waiting for input or a wake signal."
+        else
+            "No summary recorded.";
+    }
 
     const desc = trim_blank(worker.description);
     const task = trim_blank(worker.task);
@@ -329,7 +338,12 @@ pub fn oracle_view(oracle: Oracle, buffers: *Buffers) View {
         body_color = .danger;
         status_color = .danger;
     }
-    if (body.len == 0) body = "No current activity.";
+    if (body.len == 0) {
+        body = if (oracle.failed)
+            "No error details recorded."
+        else
+            "Ready for a question.";
+    }
 
     const desc = trim_blank(oracle.description);
     return .{
@@ -1043,7 +1057,7 @@ test "sidebar_card: real adapters give the reference card texts" {
     v = oracle_view(oracle, &bufs);
     try testing.expectEqualStrings("Oracle", v.kind);
     try testing.expectEqualStrings("Oracle's actual name", v.title);
-    try testing.expectEqualStrings("No current activity.", v.body);
+    try testing.expectEqualStrings("Ready for a question.", v.body);
     try testing.expectEqualStrings("", v.description);
     try testing.expectEqual(.none, v.description_kind);
     try testing.expectEqualStrings("estimated <$0.01 · ctx 38% · 12k in / 1.1k out", v.stats);
@@ -1057,7 +1071,7 @@ test "sidebar_card: real adapters give the reference card texts" {
     v = oracle_view(.{ .session_id = "" }, &bufs);
     try testing.expectEqualStrings("Unnamed conversation", v.title);
     try testing.expectEqualStrings("", v.stats);
-    try testing.expectEqualStrings("No current activity.", v.body);
+    try testing.expectEqualStrings("Ready for a question.", v.body);
 }
 
 // reference: src/gui/app_sidebar_card.odin:134 (side_card_stats)
@@ -1120,4 +1134,43 @@ test "sidebar_card: worker_view falls back to task brief and omits empty descrip
     }, &bufs);
     try testing.expectEqual(.none, blank.description_kind);
     try testing.expectEqualStrings("", blank.description);
+}
+
+test "sidebar_card: running worker shows loading state, not empty text, in frame" {
+    const gpa = testing.allocator;
+    const widths = [_]f32{ 520, 960 };
+    for (widths) |w| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = w, .height = 480 }, 1));
+        defer t.deinit();
+
+        const Screen = struct {
+            state: workers.State,
+            pub fn run(self: *@This(), c: *Context) Error!void {
+                var bufs: Buffers = .{};
+                const view = worker_view(.{
+                    .title = "Worker",
+                    .id = "yw_1",
+                    .state = self.state,
+                }, &bufs);
+                try draw(c, .{ .x = 8, .y = 20, .width = 180, .height = 24 }, view, 6, 8);
+            }
+        };
+        var screen: Screen = .{ .state = .running };
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(ctx.find_tag("worker_card") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "Now: Starting…") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "No current activity.") == null);
+
+        screen.state = .done;
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(std.mem.find(u8, t.recorded(), "Result: No summary recorded.") != null);
+
+        screen.state = .failed;
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(
+            std.mem.find(u8, t.recorded(), "Why it failed: No error details recorded.") != null,
+        );
+    }
 }

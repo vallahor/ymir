@@ -438,7 +438,7 @@ pub fn format_alert_body(
         .input => blk: {
             const prefix = "Needs your answer: ";
             const avail = buffer.len - prefix.len;
-            const clipped = @import("markdown.zig").clip_utf8(dialog_title, avail);
+            const clipped = ymui.markdown.clip_utf8(dialog_title, avail);
             @memcpy(buffer[0..prefix.len], prefix);
             @memcpy(buffer[prefix.len .. prefix.len + clipped.len], clipped);
             break :blk buffer[0 .. prefix.len + clipped.len];
@@ -524,7 +524,7 @@ pub const AlertNotice = struct {
         background: bool,
     ) AlertNotice {
         var out: AlertNotice = .{ .kind = kind, .background = background };
-        const clipped_title = @import("markdown.zig").clip_utf8(project_title, out.title_bytes.len);
+        const clipped_title = ymui.markdown.clip_utf8(project_title, out.title_bytes.len);
         @memcpy(out.title_bytes[0..clipped_title.len], clipped_title);
         out.title_len = @intCast(clipped_title.len);
         const body_text = format_alert_body(&out.body_bytes, kind, dialog_title);

@@ -72,6 +72,17 @@ pub const Store = struct {
         return store.used;
     }
 
+    /// Reads an existing value of `T` at `key` without taking a slot or touching its lifetime.
+    pub fn peek(store: *const Store, comptime T: type, key: Key) ?*const T {
+        comptime assert(@sizeOf(T) <= value_bytes_max);
+        comptime assert(@alignOf(T) <= value_align_max);
+        const type_hash = comptime std.hash.Wyhash.hash(0, @typeName(T));
+        const index = store.map.get(key) orelse return null;
+        const slot = &store.slots[index];
+        if (slot.type_hash != type_hash) return null;
+        return @ptrCast(&slot.bytes);
+    }
+
     /// The value of `T` at `key`; `initial` when the key holds none. The read marks it used.
     pub fn get(store: *Store, comptime T: type, key: Key, initial: T) Error!*T {
         comptime assert(@sizeOf(T) <= value_bytes_max);

@@ -104,6 +104,7 @@ fn record_box(recorded: []const u8, head: []const u8, part: []const u8) ?Rect {
 const badges = @import("badge.zig");
 const KeyHint = @import("kit/key_hint.zig");
 const Badge = @import("kit/badge.zig");
+const KitTag = @import("kit/tag.zig");
 
 const Chips = struct {
     disabled: bool = false,
@@ -195,13 +196,13 @@ const Tag = struct {
     removable: bool = true,
 
     pub fn run(screen: Tag, ctx: *Context) Error!void {
-        if (try badges.tag(ctx, @src(), "Zig", .{
+        if ((try KitTag.draw(ctx, @src(), "Zig", .{
             .tag = "chip",
             .remove_tag = "remove",
             .remove_label = "Remove Zig",
             .disabled = screen.disabled,
             .removable = screen.removable,
-        })) screen.fired.* += 1;
+        })).removed) screen.fired.* += 1;
     }
 };
 

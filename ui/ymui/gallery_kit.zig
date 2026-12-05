@@ -23,6 +23,7 @@ const KeyHint = @import("kit/key_hint.zig");
 const Badge = @import("kit/badge.zig");
 const progress = @import("progress.zig");
 const Spinner = @import("kit/spinner.zig");
+const Tag = @import("kit/tag.zig");
 const chart = @import("chart.zig");
 const plot = @import("plot.zig");
 const elements = @import("elements.zig");
@@ -68,6 +69,7 @@ page: Page = .none,
 
 // forms: fields, settings rows, sections.
 forms_wrap: bool = true,
+forms_wrap_code: bool = false,
 forms_density: u32 = 1,
 forms_name: [64]u8 = undefined,
 forms_name_len: u32 = 0,
@@ -300,6 +302,17 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         }
         if (try Toggle.draw(ctx, @src(), "Wrap", &kit.forms_wrap, .{
             .tag = "forms_wrap",
+        })) ctx.refresh(@src());
+    }
+    if (kit.forms_wrap) {
+        _ = try SettingsRow.new("Wrap code blocks")
+            .tag("forms_wrap_code_row")
+            .description("Break long lines inside fenced code blocks too.")
+            .child(true)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (try Toggle.draw(ctx, @src(), "Wrap code", &kit.forms_wrap_code, .{
+            .tag = "forms_wrap_code",
         })) ctx.refresh(@src());
     }
     {
@@ -1563,11 +1576,11 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
         .{ .face = .{ .text = "List" } },
         .{ .face = .{ .text = "Grid" } },
     }, .{});
-    if (kit.content_tag and try badges.tag(ctx, @src(), "Zig", .{
+    if (kit.content_tag and (try Tag.draw(ctx, @src(), "Zig", .{
         .tone = .accent,
         .remove_tag = "content_remove",
         .remove_label = "Remove Zig",
-    })) {
+    })).removed) {
         kit.content_tag = false;
         ctx.refresh(@src());
     }
@@ -1581,6 +1594,11 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
         kit.content_tag = true;
         ctx.refresh(@src());
     }
+    _ = try EmptyState.new("No workers")
+        .variant(.compact)
+        .tag("content_empty_compact")
+        .description("Compact variant for menus and inline lists.")
+        .show(ctx, @src());
 }
 
 fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {

@@ -236,6 +236,8 @@ pub const Testing = struct {
     drag: command.WindowDrag = .{},
     /// Set to false by tests that intentionally assert `error.DuplicateId`.
     log_duplicate_id: bool = true,
+    /// Set to false by tests that intentionally assert `error.NestedSettingsRow`.
+    log_nested_settings_row: bool = true,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -290,6 +292,16 @@ pub const Testing = struct {
                 });
             }
             return error.DuplicateId;
+        }
+        if (frame.nested_settings_row_source) |src| {
+            if (t.log_nested_settings_row) {
+                std.debug.print(
+                    "{s}:{d}:{d}: SettingsRow opened inside another SettingsRow in {s}; " ++
+                        "close the first row first\n",
+                    .{ src.file, src.line, src.column, src.fn_name },
+                );
+            }
+            return error.NestedSettingsRow;
         }
         try record(frame, &t.output.writer);
         t.script.events.clear();

@@ -13,8 +13,10 @@ script: they work the same on macOS, Linux and Windows. Run them from a checkout
    `USERPROFILE`, `TEMP` and `TMP` on Windows. `YMIR_FFF_LIB` is set, `PATH` is passed through, and
    `ZIG_GLOBAL_CACHE_DIR` keeps the zig cache of the old home. Each step uses the zig that runs `zig build gate`.
 3. It runs the steps in this order, each with its log file: `fetch` (`zig build --fetch`), `fmt`
-   (`zig fmt --check --exclude zig-pkg .`), `test` (`zig build test -Dgui --summary all`), `conformance`,
-   `doc_check` and `headless` (`zig build headless -Dgui -Dheadless_jobs=N`). Each build gets `-j2`.
+   (`zig fmt --check --exclude zig-pkg .`), `test` (`zig build test -Dgui --summary all`),
+   `conformance`, `doc_check` and `headless`
+   (`zig build headless -Dgui -Doptimize=ReleaseSafe -Dheadless_jobs=N`). Each build gets `-j2`.
+   Run `zig build headless -Dgui -Doptimize=ReleaseSafe` for a full local headless run.
    When `conformance` runs too, the `test` step also builds `conformance_server`: its ReleaseSafe
    compile uses the build slot that the long server test run leaves free.
    The port parity checks ended (user decision 2026-12-03,

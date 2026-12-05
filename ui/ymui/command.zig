@@ -825,6 +825,8 @@ pub const Frame = struct {
     wake_at_ms: ?u64 = null,
     /// The first duplicate id not in the named legacy list. Not part of the frame record.
     duplicate_source: ?std.lang.SourceLocation = null,
+    /// The first SettingsRow opened inside another SettingsRow. Not part of the frame record.
+    nested_settings_row_source: ?std.lang.SourceLocation = null,
 
     pub fn shape(frame: *const Frame, index: ShapeIndex) Shape {
         return frame.shapes[@backingInt(index)];

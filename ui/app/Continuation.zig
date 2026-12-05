@@ -4,7 +4,7 @@
 
 const Continuation = @This();
 const std = @import("std");
-const markdown = @import("markdown.zig");
+const markdown = ymui.markdown;
 const wire = @import("ymir_client").wire;
 const ymui = @import("ymui");
 const elements = ymui.elements;

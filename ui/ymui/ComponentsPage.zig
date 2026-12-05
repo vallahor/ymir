@@ -36,6 +36,7 @@ const ListRow = components.ListRow;
 const Markdown = components.Markdown;
 const Picker = components.Picker;
 const Spinner = components.Spinner;
+const Tag = components.Tag;
 const Toggle = components.Toggle;
 const RaisedCard = components.RaisedCard;
 const CenterRow = components.CenterRow;
@@ -338,6 +339,7 @@ fn section_kit_status(page: *Page) Element {
                 .child(Gap.w(16))
                 .child(Badge.new("Online", .success).tag("comp_kit_badge"))
                 .child(Badge.new("Failed", .danger))
+                .child(Tag.new("Zig", .accent).tag("comp_kit_tag"))
                 .child(Gap.w(16))
                 .child(Spinner.new("comp_kit_spinner").size(.md).tag("comp_kit_spinner"))
                 .child(Toggle.new("comp_kit_toggle").label("Wrap").selected(true)
