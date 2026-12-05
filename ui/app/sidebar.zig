@@ -2890,15 +2890,19 @@ fn tree_trunk_x(sizes: Sizes, card: bool) f32 {
     return sizes.row_left + (if (card) sizes.card_indent else 0) + sizes.icon_tile / 2;
 }
 
-/// The half width and half height of an icon's ink at `pixels`, so a tree line ends on the
-/// drawing (lesson 205: "devem ir ate o desenho do icon e sair dele tambem"). Lucide draws on
-/// a 24-unit grid with a stroke 2 units wide, and the painter centers the ink in the icon's
-/// box: the values are the outer stroke edges from the center, from the icon data.
+/// The half width of an icon's ink on its middle row and the half height of its ink at
+/// `pixels`, so a tree line ends on the drawing (lesson 205: "devem ir ate o desenho do icon e
+/// sair dele tambem"): the tick meets the ink on the middle row, the line down leaves the
+/// bottom. Lucide draws on a 24-unit grid with a stroke 2 units wide, and the painter centers
+/// the ink in the icon's box: the values are the outer stroke edges from the center, from the
+/// icon data.
 fn ink_half(icon: Icon, pixels: f32) ymui.metrics.Point {
     const grid: ymui.metrics.Point = switch (icon) {
         .square => .{ .x = 10, .y = 10 },
         .pyramid => .{ .x = 10.8, .y = 11 },
-        .triangle => .{ .x = 11, .y = 10 },
+        // The left side runs from (10.27, 4) to (2.27, 18): on the middle row (y 12) its
+        // outer edge is at x 4.55, 7.45 from the center (lesson 206).
+        .triangle => .{ .x = 7.45, .y = 10 },
         .message_square => .{ .x = 11, .y = 10.4 },
         else => .{ .x = 11, .y = 11 },
     };

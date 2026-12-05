@@ -678,6 +678,104 @@ test "sidebar paint: tree lines touch the icon ink at both densities" {
     }
 }
 
+// no reference test: lesson 206 (sidebar-role-icons), user decisions 2026-12-04: icon tree
+// with one child of each role under a session; the reference draws no lines.
+test "sidebar paint: each role's child gets its icon, a tick into it and one indent" {
+    const roles = [_]struct { role: []const u8, icon: ymui.command.Icon }{
+        .{ .role = "supervisor", .icon = .diamond },
+        .{ .role = "worker", .icon = .square },
+        .{ .role = "reviewer", .icon = .circle },
+        .{ .role = "oracle", .icon = .triangle },
+    };
+    for ([_]u8{ 1, 2 }) |density| {
+        const scale: f32 = @floatFromInt(density);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.workers_cleanup_s = -1;
+        try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+        try app.set_current("root");
+        try expect(!app.load_workers(&.{
+            .{
+                .session = "w_sup",
+                .state = "running",
+                .role = "supervisor",
+                .parent_id = "sup:root",
+            },
+            .{
+                .session = "w_plain",
+                .state = "running",
+                .role = "worker",
+                .parent_id = "sup:root",
+            },
+            .{
+                .session = "w_review",
+                .state = "done",
+                .role = "reviewer",
+                .parent_id = "sup:root",
+            },
+            .{
+                .session = "w_oracle",
+                .state = "running",
+                .role = "oracle",
+                .parent_id = "sup:root",
+            },
+        }));
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        var image = try driver.inner.capture(gpa);
+        defer image.deinit(gpa);
+        const line = rgba_color(ctx.options.theme.rgba(.faint));
+        const session_box = try box(ctx, "session_0");
+        const session = gui.paint.pixel_rect(session_box, scale);
+        const pyramid = gui.paint.pixel_rect(try icon_in(ctx, session_box, .pyramid), scale);
+        // The line starts just under the pyramid: up from the session row's bottom it meets
+        // the pyramid's ink.
+        const trunk = column_of(image, pyramid, session.y + session.height - 1, line) orelse
+            return error.MissingTrunk;
+        const session_ground = pixel_at(image, session.x + 1, session.y + session.height - 1);
+        const session_bottom = session.y + session.height - 1;
+        try expect_line_meets_ink(image, trunk, session_bottom, 0, -1, line, session_ground);
+        const trunk_middle = @as(f32, @floatFromInt(trunk)) + scale / 2;
+        for (roles, 0..) |role, index| {
+            var tag_buffer: [16]u8 = undefined;
+            const tag = try std.mem.print(&tag_buffer, "child_0_{d}", .{index});
+            const row_box = try box(ctx, tag);
+            const row = gui.paint.pixel_rect(row_box, scale);
+            // Each role its icon.
+            const tile = gui.paint.pixel_rect(try icon_in(ctx, row_box, role.icon), scale);
+            const ground = pixel_at(image, row.x + 1, row.y + 1);
+            // The line comes down into each child's row.
+            try std.testing.expectEqual(line, pixel_at(image, trunk, row.y));
+            // One tick, one logical pixel thick, from the line into the icon's ink.
+            var tick_rows: u32 = 0;
+            var y = row.y;
+            while (y < row.y + row.height) : (y += 1) {
+                if (!std.mem.eql(u8, &pixel_at(image, tile.x - 1, y), &line)) continue;
+                tick_rows += 1;
+                try expect_line_meets_ink(image, tile.x - 1, y, 1, 0, line, ground);
+            }
+            try std.testing.expectEqual(density, tick_rows);
+            // The child's icon is one indent (14 logical px) right of the line.
+            const tile_middle = @as(f32, @floatFromInt(tile.x)) +
+                @as(f32, @floatFromInt(tile.width)) / 2;
+            try std.testing.expectApproxEqAbs(14 * scale, tile_middle - trunk_middle, 1);
+            // The line runs on past every child but the last.
+            const bottom = pixel_at(image, trunk, row.y + row.height - 1);
+            try std.testing.expectEqual(index + 1 < roles.len, std.mem.eql(u8, &bottom, &line));
+        }
+    }
+}
+
 /// The first device column of `area`'s width with the `line` color at row `y`.
 fn column_of(image: Image, area: gui.paint.PixelRect, y: i32, line: Color) ?i32 {
     var x = area.x;
