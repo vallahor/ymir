@@ -1,5 +1,3 @@
 {
-  "path": "plain-file.txt",
-  "oldText": "Plain-folder file contents.",
-  "newText": "Edited plain folder contents."
+  "code": "tools.edit{path=\"plain-file.txt\", oldText=\"Plain-folder file contents.\", newText=\"Edited plain folder contents.\"}"
 }

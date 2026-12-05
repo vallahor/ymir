@@ -1,5 +1,7 @@
-# real --tool-name edit --tool-args plain_edit.json --text `plain-file.txt:3` --delay 450
+# real --tool-name codemode --tool-args plain_edit.json --text `plain-file.txt:3` --delay 450
 size 1400 900
+wait "=Start chat"
+click "=Start chat"
 wait "=Send a prompt to start"
 type "Change the plain file"
 key enter
