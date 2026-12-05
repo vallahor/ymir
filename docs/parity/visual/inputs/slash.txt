@@ -1,8 +1,0 @@
-size 1400 900
-density 2
-settle
-type "/"
-settle
-dump-color
-shot frame.png
-quit

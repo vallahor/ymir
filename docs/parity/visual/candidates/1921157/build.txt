@@ -1,5 +1,0 @@
-Build Summary: 31/31 steps succeeded
-gui success
-+- install ymir success
-   +- compile exe ymir debug native success 9s MaxRSS:589M
-

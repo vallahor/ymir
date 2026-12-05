@@ -52,7 +52,7 @@ translated headers, the Debug server, etc. show reused edges within the build. R
 sharing a module declaration is not a shared compiled Zig test binary. `-Dfilter` at line 23
 is a repeatable *name substring* passed to `addTest`, not a path or a prune of `test_step`.
 A different filter can require another compile; even zero-test roots can compile and start.
-`cache_oracle`, `visual_test` and `visual_regions` are separate targets, not this gate's 2 min.
+`cache_oracle` is a separate target, not this gate's 2 min.
 
 Debug buys fast compile and diagnostic checks. Don't change the whole suite to ReleaseSafe on
 the strength of a CPU-heavy draw or parse benchmark. `build.zig:272-289` deliberately builds a

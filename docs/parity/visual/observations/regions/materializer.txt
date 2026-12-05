@@ -1,3 +1,0 @@
-1/2 scene_highlights.test.scene materializer: known and unknown use exact message and patch offsets...OK
-2/2 scene_highlights.test.scene materializer: reject stale identity, bad targets and invalid ranges...OK
-All 2 tests passed.
