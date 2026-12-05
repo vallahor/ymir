@@ -1,0 +1,42 @@
+# Narrowing the Diff pane by dragging the right splitter shrinks the source label with "…"
+# first and keeps totals and toolbar icons inside the pane; widening restores the full label.
+size 1400 600
+density 1
+wait "Send a prompt to start"
+type "edit"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "edit", "arguments": {"path": "src/foo.zig"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "edit", "args": {"path": "src/foo.zig"}}
+agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "edit", "result": {"content": [{"type": "text", "text": "ok"}], "details": {"patch": "--- a/src/foo.zig\n+++ b/src/foo.zig\n@@ -1,4 +1,5 @@\n ctx a\n-old line one\n-old line two\n+new line one\n+new line two\n+new line three\n ctx b\n"}}, "isError": false}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+click "=Changes"
+click "=All recorded edits"
+wait-gone "=Uncommitted"
+expect "=All recorded edits"
+expect "+3"
+expect "-2"
+expect "<Refresh_Cw>"
+expect "<Chevrons_Down_Up>"
+# Narrow the Diff pane from 540 px down to 360 px by dragging the right splitter right.
+drag 857 200 1037 200
+wait 200
+expect "+3"
+expect "-2"
+expect "<Refresh_Cw>"
+expect "<Chevrons_Down_Up>"
+expect "<Folder_Tree>"
+expect-not "=All recorded edits"
+expect "…"
+# Widen back to 540 px: full label returns.
+drag 1037 200 857 200
+wait 200
+expect "=All recorded edits"
+expect "+3"
+expect "-2"
+quit
