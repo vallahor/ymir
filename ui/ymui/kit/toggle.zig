@@ -82,6 +82,10 @@ fn paint(
     on: bool,
     options: Options,
 ) Error!void {
+    const accessible_label = if (text.len > 0) text else ctx.settings_row_title();
+    if (accessible_label.len == 0 and ctx.unnamed_toggle_source == null) {
+        ctx.unnamed_toggle_source = src;
+    }
     var row = element.resolve(ctx, .subtle, .xs, hit.states(false, options.disabled));
     // The track paints the checked look; the switch owns the checked state.
     row.states.on = on;
@@ -91,7 +95,7 @@ fn paint(
         .gap = .md,
         .tag = options.tag,
         .semantic = .toggle,
-        .accessible_label = text,
+        .accessible_label = accessible_label,
     });
     if (options.hint.len > 0) try tooltip.Tooltip.new(id)
         .text(options.hint)

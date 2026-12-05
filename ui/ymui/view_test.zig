@@ -54,7 +54,8 @@ const Probe = struct {
     }
 
     const FrameError = context.Error ||
-        error{ LayoutFailed, DuplicateId, NestedSettingsRow } || std.Io.Writer.Error;
+        error{ LayoutFailed, DuplicateId, NestedSettingsRow, UnnamedToggle } ||
+        std.Io.Writer.Error;
 
     fn frame(p: *Probe, row: *Row) FrameError!void {
         _ = try renderer.run_frame(p.ctx, &p.screen, row);
