@@ -9560,3 +9560,55 @@ test "runner: vcs/diff lists untracked files as added; binary, big and linked on
         "@@ -0,0 +1,2 @@\n+n1\n+n2\n") != null);
     try testing.expect(std.mem.find(u8, result.diff, "hidden") == null);
 }
+
+// no reference test: git grep -n 'session/items' a0301b53d -- src (the reference does not serve it)
+test "runner: session/items serves the page before a cursor and refuses a bad limit or cursor" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    for ([_][]const u8{ "it_1", "it_2", "it_3" }) |id| {
+        const event: protocol.Event = .{
+            .session = "s_1",
+            .turn = "t_1",
+            .type = .@"item.completed",
+            .at = "A",
+            .item = id,
+            .data = .{ .json = "{}" },
+        };
+        const item: protocol.Item = .{
+            .id = id,
+            .kind = .user_message,
+            .status = .completed,
+            .at = "A",
+            .data = .{ .json = "{}" },
+        };
+        _ = try runner.writer.append(T0, event, item);
+    }
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/items\",\"para" ++
+        "ms\":{\"session\":\"s_1\",\"limit\":2}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/items\",\"para" ++
+        "ms\":{\"session\":\"s_1\",\"before\":\"2\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/items\",\"para" ++
+        "ms\":{\"session\":\"s_1\",\"limit\":201}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/items\",\"para" ++
+        "ms\":{\"session\":\"s_1\",\"before\":\"x\"}}");
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    const tail = "\",\"kind\":\"user_message\",\"status\":\"completed\",\"at\":\"A\",\"data\":{}}";
+    const item_1 = "{\"id\":\"it_1" ++ tail;
+    const item_2 = "{\"id\":\"it_2" ++ tail;
+    const item_3 = "{\"id\":\"it_3" ++ tail;
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[" ++ item_2 ++ "," ++ item_3 ++
+            "],\"next\":\"2\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"items\":[" ++ item_1 ++ "]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602," ++
+            "\"message\":\"limit: 1 to 200\"," ++
+            "\"data\":{\"kind\":\"invalid_params\",\"path\":\"limit\"}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32602,\"message\":\"before: a " ++
+            "history_cursor or next value\"," ++
+            "\"data\":{\"kind\":\"invalid_params\",\"path\":\"before\"}}}\n",
+        lines,
+    );
+}

@@ -161,7 +161,7 @@ later `initialize` replies.
 | `x-ymir/net/control` | drive | runner | `session`, `run`, `action`, `client_request_id` | `{run, state, digest, net_seq, firings, seq, progress, error}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/export` | view (file: drive) | runner | `session`, `target`, `path` (required for file) | `{text, more}` or `{path}` |
-| `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
+| `session/items` | view | runner | `session`, `before`, `limit`, `kinds` | `{items, next}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
 | `project/sessions` | view | host | `project` or `root`, `limit`, `before` | `{sessions, next}` |
 | `skills/set` | admin | runner | `session`, `name`, `on` | `{seq}` |
@@ -548,6 +548,11 @@ cutoff, then:
   `items` (oldest first; at most 200 items and about 1 MiB, or with `full` every item that fits in one message),
   the `queue` of a running turn, `requests`, `settings`, `workers`, `presence`, and for a cut list
   `history_cursor` and `x-ymir/skills`. The live events after `snapshot_seq` follow the reply.
+- **Older items.** `session/items {session, before: history_cursor}` gives the items before the cut, oldest first,
+  with the same limits (`limit`: 1 to 200, default 200; `kinds` keeps only those item kinds). Its `next` is the
+  `before` of the page before it; no `next`: the page starts at the first item. Test:
+  `server/src/runner/runner_test.zig` "runner: session/items serves the page before a cursor and refuses a bad
+  limit or cursor".
 - **Replay.** With `after_seq` at or under the cutoff, the reply is `{last_seq}`, and the stored events after
   `after_seq` follow it, in order, as `event` lines. Then the live events follow.
 - A replay stops after the event that crosses the client's output limit, or at 16,384 lines. The client then gets
@@ -698,7 +703,7 @@ local requests = {
   { id = 1, method = "session/read", params = { session = "s_doc" } },
   { id = 2, method = "turn/start", params = { session = "s_doc", input = { text = "hello" } } },
   { id = 3, method = "nope/never", params = {} },
-  { id = 4, method = "session/items", params = { session = "s_doc" } },
+  { id = 4, method = "session/end", params = { session = "s_doc" } },
 }
 local input = {}
 for _, r in ipairs(requests) do
@@ -728,7 +733,7 @@ end
 assert(replies[1].result.session.id == "s_doc")
 assert(replies[2].result.queued == false and replies[2].result.seq >= 1)
 assert(replies[3].error.code == -32601 and replies[3].error.data.kind == "method_not_found")
-assert(replies[4].error.data.kind == "unsupported" and replies[4].error.data.capability == "session/items")
+assert(replies[4].error.data.kind == "unsupported" and replies[4].error.data.capability == "session/end")
 local started, completed
 for i, t in ipairs(events) do
   if t == "turn.started" and not started then started = i end

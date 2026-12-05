@@ -60,7 +60,7 @@ pub const table = [_]Method{
     entry("session/read", .view, .client, .{}, .runner),
     entry("session/subscribe", .view, .client, .{}, .host),
     entry("session/unsubscribe", .view, .client, .{}, .host),
-    entry("session/items", .view, .client, .{}, .none),
+    entry("session/items", .view, .client, .{}, .runner),
     entry("session/update", .admin, .client, mutating, .runner),
     entry("session/stats", .view, .client, .{}, .runner),
     entry("session/policy_log", .view, .client, .{}, .runner),
@@ -250,13 +250,13 @@ test "methods: table lookups and the advertised list" {
     try testing.expect(find("nope/never") == null);
     try testing.expectEqual(Index.@"turn/start", find("turn/start").?);
     try testing.expectEqualStrings("turn/start", @tagName(Index.@"turn/start"));
-    try testing.expectEqual(Served.none, get(find("session/items").?).served);
+    try testing.expectEqual(Served.runner, get(find("session/items").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("workers/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 75), advertised.len);
+    try testing.expectEqual(@as(usize, 76), advertised.len);
     for ([_][]const u8{
         "x-ymir/session/trash",
         "x-ymir/session/untrash",
@@ -348,6 +348,5 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqualStrings("initialize", advertised[0]);
     for (advertised) |name| {
         try testing.expect(!std.mem.eql(u8, name, "initialized"));
-        try testing.expect(!std.mem.eql(u8, name, "session/items"));
     }
 }
