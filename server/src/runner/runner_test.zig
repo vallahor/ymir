@@ -9514,6 +9514,37 @@ test "runner: fs/read gives the tree-sitter code spans of a text file with a gra
     try testing.expectEqual(@as(usize, 0), count(text, "\"spans\""));
 }
 
+test "runner: fs/read highlights fenced code blocks inside a markdown file" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const md = "# Guide\n\n```lua\nlocal n = 9\n```\n";
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "guide.md", .data = md });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.highlighter = &highlighter;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const Reply = struct { result: protocol.FsReadResult };
+
+    const req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fs/read\"," ++
+        "\"params\":{\"session\":\"s_1\",\"path\":\"guide.md\"}}";
+    const reply = try send(fixture, &runner, req);
+    defer testing.allocator.free(reply);
+    const decoded = try codec.decode(Reply, arena, reply, null);
+    try testing.expectEqualStrings(md, decoded.result.text.?);
+    const kw_start: u32 = @intCast(std.mem.find(u8, md, "local").?);
+    const keyword: u32 = @backingInt(protocol.HighlightRole.keyword);
+    var found = false;
+    for (decoded.result.spans) |span| {
+        if (span[0] == kw_start and span[1] == 5 and span[2] == keyword) found = true;
+    }
+    try testing.expect(found);
+}
+
 // no reference test: git grep -n 'vcs/diff' a0301b53d -- 'src/*test*.odin' 'src/**/*test*.odin' (vcs/diff metadata and worker selector are Zig wire extensions)
 test "runner: vcs/diff includes file status, is_test and optional worker worktree" {
     const fixture = try Fixture.init();

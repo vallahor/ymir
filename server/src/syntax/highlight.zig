@@ -567,6 +567,39 @@ pub const Highlighter = struct {
         text: []const u8,
         budget: *Budget,
     ) Allocator.Error![]const Span {
+        return highlighter.markdown_fence_spans(arena, text, budget, null);
+    }
+
+    /// The spans of a file at `path`: for markdown, each recognized fenced code block uses its
+    /// own language grammar while bytes outside those bodies keep the markdown grammar.
+    pub fn file_spans(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        path: []const u8,
+        source: []const u8,
+        budget: *Budget,
+    ) Allocator.Error![]const Span {
+        const grammar = highlighter.grammar_of_path(path) orelse return &.{};
+        if (grammar.language != grammars.builtin_grammar(.markdown).language) {
+            return highlighter.spans(arena, grammar, source, budget);
+        }
+        var ranges: std.ArrayList(ByteRange) = .empty;
+        const fences = try highlighter.markdown_fence_spans(arena, source, budget, &ranges);
+        var md_budget: Budget = .{};
+        const base = try highlighter.spans(arena, grammar, source, &md_budget);
+        if (ranges.items.len == 0) return base;
+        return merge_markdown_spans(arena, base, fences, ranges.items);
+    }
+
+    const ByteRange = struct { start: u32, end: u32 };
+
+    fn markdown_fence_spans(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        text: []const u8,
+        budget: *Budget,
+        ranges: ?*std.ArrayList(ByteRange),
+    ) Allocator.Error![]const Span {
         var out: std.ArrayList(Span) = .empty;
         var fence: ?Fence = null;
         var block_start: u32 = 0;
@@ -583,6 +616,11 @@ pub const Highlighter = struct {
                 if (!closes or found.info.len > 0) continue;
                 fence = null;
                 const grammar = highlighter.grammar_of_language(open.info) orelse continue;
+                const block_end: u32 = @intCast(position);
+                if (ranges) |list| try list.append(arena, .{
+                    .start = block_start,
+                    .end = block_end,
+                });
                 const block = text[block_start..position];
                 const block_spans = try highlighter.spans(arena, grammar, block, budget);
                 try out.ensureUnusedCapacity(arena, block_spans.len);
@@ -601,6 +639,10 @@ pub const Highlighter = struct {
         const open = fence orelse return out.items;
         if (position < text.len) return out.items;
         const grammar = highlighter.grammar_of_language(open.info) orelse return out.items;
+        if (ranges) |list| try list.append(arena, .{
+            .start = block_start,
+            .end = @intCast(text.len),
+        });
         const block_spans = try highlighter.spans(arena, grammar, text[block_start..], budget);
         try out.ensureUnusedCapacity(arena, block_spans.len);
         for (block_spans) |span| {
@@ -609,6 +651,57 @@ pub const Highlighter = struct {
                 .len = span.len,
                 .role = span.role,
             });
+        }
+        return out.items;
+    }
+
+    fn merge_markdown_spans(
+        arena: Allocator,
+        base: []const Span,
+        fences: []const Span,
+        ranges: []const ByteRange,
+    ) Allocator.Error![]const Span {
+        var out: std.ArrayList(Span) = .empty;
+        try out.ensureTotalCapacity(arena, base.len + fences.len + ranges.len);
+        var bi: usize = 0;
+        var fi: usize = 0;
+        var ri: usize = 0;
+        var base_pos: u32 = 0;
+        while (bi < base.len or fi < fences.len) {
+            if (bi < base.len) {
+                const b = base[bi];
+                const b_start = @max(b.start, base_pos);
+                const b_end = b.start + b.len;
+                if (b_start >= b_end) {
+                    bi += 1;
+                    continue;
+                }
+                while (ri < ranges.len and ranges[ri].end <= b_start) : (ri += 1) {}
+                if (ri < ranges.len and b_start >= ranges[ri].start) {
+                    base_pos = ranges[ri].end;
+                    if (base_pos >= b_end) bi += 1;
+                    continue;
+                }
+                const piece_end = if (ri < ranges.len and b_end > ranges[ri].start)
+                    ranges[ri].start
+                else
+                    b_end;
+                if (fi < fences.len and fences[fi].start < b_start) {
+                    try out.append(arena, fences[fi]);
+                    fi += 1;
+                    continue;
+                }
+                try out.append(arena, .{
+                    .start = b_start,
+                    .len = piece_end - b_start,
+                    .role = b.role,
+                });
+                base_pos = piece_end;
+                if (piece_end >= b_end) bi += 1;
+            } else {
+                try out.append(arena, fences[fi]);
+                fi += 1;
+            }
         }
         return out.items;
     }
