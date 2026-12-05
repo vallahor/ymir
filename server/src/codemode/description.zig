@@ -95,6 +95,8 @@ const HEAD_SEARCH =
     \\  tail/log waits -> tail{path="run.log",n=30,match="ERROR"}; wait_for{path="run.log",match="EXIT",seconds=120}; processes -> procs{match="X"}. match is literal unless regex=true. Prefer an owned job when a producer can fail.
     \\  Background command -> local j=tools.bash({command="sleep 9; make",background=true},{structured=true}).job; ...; local r=tools.bash({job=j,wait=120},{structured=true}) (r.state, r.exit, r.tail). Foreground bash defaults to 120 s; set timeout=N for longer work.
     \\  Build/test chain -> steps{{"build","make"},{"test","make test"}}; project tests -> tests{packages={"pkg"}} (inspect ok, failures, leaks and log).
+++ "\n  Check, fmt, tests -> steps{filters={\"name\"}, base?=\"main\"} " ++
+    "(stops on first failure; pass checks=\"from_run\" or checks=r to done{}).\n" ++
     \\  sqlite3 -> db{name="F",sql="SELECT ..."}.rows; session messages -> transcript{id="ID"}; jq -> read_json("f.json"), jsonl("f.jsonl"), json.decode(s).
     \\  Bulk -> review preview paths/counts; use expect=N justified by scope, not copied from total, instead of dry=true. Claims files; mismatch stops before writes.
     \\
