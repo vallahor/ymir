@@ -40,7 +40,7 @@ Last update: 2026-11-23.
   goes on (user 2026-12-05). Warning: Codex CLI 0.174.0 has a native collaboration tool namespace
   (`list_agents`, `spawn_agent`, `send_message`, `interrupt_agent`) that runs without a call to ymir,
   and no known setting denies it before dispatch. Those actions do not pass ymir's policy. Design and
-  probes: `docs/design/codex-backend.md` on branch `ymir/yw_d34baa461d26d089`.
+  probes: the design doc `codex-backend.md` on branch `ymir/yw_d34baa461d26d089`.
 - **H22 rare gap** (S). A notice skips the hold, but a restart reloads its run as held. If its told mark
   fails, the notice goes only at the next restart.
 - **`run_summary` table** (S). Nothing fills it.
