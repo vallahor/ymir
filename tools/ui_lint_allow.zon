@@ -42,7 +42,6 @@
     .{ .path = "app/timeline_layout.zig", .raw_scale = 6 },
     .{ .path = "app/timeline_rail.zig", .count = 13, .raw_scale = 14 },
     .{ .path = "app/timeline_view.zig", .count = 12, .raw_scale = 47, .raw_fixed = 6 },
-    .{ .path = "app/toasts.zig", .count = 2, .raw_scale = 6 },
     .{ .path = "app/usage_view.zig", .count = 4, .raw_scale = 19 },
     .{ .path = "app/worker_activity.zig", .raw_scale = 1 },
 }

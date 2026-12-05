@@ -13,7 +13,7 @@ const elements = @import("../elements.zig");
 const id_file = @import("../id.zig");
 const metrics = @import("../metrics.zig");
 const style_file = @import("../style.zig");
-const tooltip_file = @import("../tooltip.zig");
+const tooltip_file = @import("tooltip.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;

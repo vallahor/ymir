@@ -9,7 +9,7 @@ const component = @import("component.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const id_file = @import("id.zig");
-const tooltip = @import("tooltip.zig");
+const tooltip = @import("kit/tooltip.zig");
 
 const Context = context.Context;
 const Error = context.Error;

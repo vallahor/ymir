@@ -15,7 +15,7 @@ const id_file = @import("id.zig");
 const metrics = @import("metrics.zig");
 const text_edit = @import("text_edit.zig");
 const text_input = @import("text_input.zig");
-const tooltip_file = @import("tooltip.zig");
+const tooltip_file = @import("kit/tooltip.zig");
 
 const Context = context.Context;
 const Error = context.Error;

@@ -18,6 +18,7 @@ const Element = elements.Element;
 const Window = elements.Window;
 const div = elements.div;
 const ToastCard = ymui.components.ToastCard;
+const ToastHost = ymui.components.ToastHost;
 
 /// The toasts that show at once: a new one drops the oldest.
 pub const TOAST_MAX: u32 = 4;
@@ -543,15 +544,16 @@ fn error_card(ctx: *Context, card: *const Card, height: *f32, button: []const u8
 /// Computes the bottom-edge Y for the toast stack so it clears the composer when the composer
 /// extends beneath the bottom-right corner (src/gui/app_toasts.odin:175).
 pub fn stack_base_y(ctx: *const Context, toast_width: f32) f32 {
-    const scale = ctx.metrics.line / 20;
-    const margin = 16 * scale;
+    const margin = ctx.metrics.gap(.xl);
+    const gap = ctx.metrics.gap(.md);
+    const min_y = 8 * ctx.metrics.line;
     const base = ctx.metrics.size.height - margin;
     const composer_id = ctx.find_tag("prompt_card") orelse return base;
     const c = ctx.box_of(composer_id) orelse return base;
     if (c.x + c.width > ctx.metrics.size.width - toast_width - margin and
-        c.y < base and c.y - 8 * scale >= 160 * scale)
+        c.y < base and c.y - gap >= min_y)
     {
-        return @min(base, c.y - 8 * scale);
+        return @min(base, c.y - gap);
     }
     return base;
 }
@@ -561,28 +563,17 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const now = ctx.now_ms;
     if (toasts.count == 0) return .none;
     const pixel = ctx.metrics.unit == .pixel;
-    const scale = ctx.metrics.line / 20;
-    const toast_w = @min(380 * scale, @max(0, ctx.metrics.size.width - 2 * ctx.metrics.gap(.xl)));
-    const default_base = ctx.metrics.size.height - 16 * scale;
+    const toast_w = if (pixel) ToastCard.width(ctx) else 40;
+    const default_base = ctx.metrics.size.height - ctx.metrics.gap(.xl);
     const base_y = if (pixel) stack_base_y(ctx, toast_w) else default_base;
     const lift_y = if (pixel and base_y < default_base) default_base - base_y else 0;
     // The stack's padding is its space from the frame's edges.
-    const stack_id = try ymui.Overlay.new()
-        .layer(.toast)
-        .occlusion(.except_scroll)
+    const stack = try ToastHost.new()
+        .tag("toasts")
         .placement(.bottom_right)
-        .card(.{
-            .tag = "toasts",
-            .direction = .column,
-            .padding = if (pixel) .xl else .sm,
-            .gap = .md,
-        })
+        .padding(if (pixel) .xl else .sm)
         .begin(ctx, @src());
-    // The stack's box of the last layout: the pointer over it holds the toasts.
-    const held = if (ctx.box_of(stack_id)) |box|
-        ctx.hovered(.{ .id = stack_id, .box = box, .layer = .toast })
-    else
-        false;
+    const held = stack.held;
     var index = toasts.count;
     while (index > 0) {
         index -= 1;
@@ -620,7 +611,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         }
     }
     try ymui.components.Gap.put_h(ctx, @src(), lift_y);
-    ymui.Overlay.end(ctx);
+    ToastHost.end(ctx);
     if (undo_at) |at| {
         action = toasts.undo_toast(at);
         ctx.refresh(@src());

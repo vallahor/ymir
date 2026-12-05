@@ -1,17 +1,20 @@
-//! Edge stacks of notices. The caller owns the queue and handles close results.
+//! Edge stacks of notices. Built on `ymui.elements`: supports both a self-contained queue
+//! (`show`) with 8 edge placements (A7: 24 px from window edges, 16 px horizontal padding)
+//! and a custom-card stack container (`begin`/`end`) used by the app.
 const std = @import("std");
-const command = @import("command.zig");
-const context = @import("context.zig");
-const element = @import("element.zig");
-const ids = @import("id.zig");
-const layer = @import("layer.zig");
-const metrics = @import("metrics.zig");
-const toast_card = @import("kit/toast_card.zig");
+const command = @import("../command.zig");
+const context = @import("../context.zig");
+const element = @import("../element.zig");
+const elements = @import("../elements.zig");
+const ids = @import("../id.zig");
+const metrics = @import("../metrics.zig");
+const toast_card = @import("toast_card.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
 const Error = context.Error;
 const SourceLocation = std.lang.SourceLocation;
+const div = elements.div;
 
 pub const TOASTS_MAX = 4;
 pub const TEXT_BYTES_MAX = 512;
@@ -30,6 +33,7 @@ pub const Placement = enum(u8) {
     left_center,
     right_center,
 };
+
 pub const Notice = struct {
     text: []const u8,
     title: []const u8 = "",
@@ -41,8 +45,15 @@ pub const Notice = struct {
     placement: ?Placement = null,
 };
 
-/// The edge stacks of a queue of notices, chained: `ToastHost.new().placement(.top_right)`,
-/// then `show(ctx, @src(), &toasts)` once per frame.
+/// Result of opening a custom-card notice stack with `ToastHost.begin`.
+pub const Stack = struct {
+    id: ids.Id,
+    /// True when the pointer hovers the stack box from the previous layout.
+    held: bool,
+};
+
+/// The edge stacks of notices, chained: `ToastHost.new().placement(.top_right)`,
+/// then `show(ctx, @src(), &toasts)` or `begin(ctx, @src())` / `ToastHost.end(ctx)`.
 pub const ToastHost = struct {
     options: Options = .{},
 
@@ -56,7 +67,7 @@ pub const ToastHost = struct {
         return next;
     }
 
-    /// Tag on each card. Controls use `toast_action` and `toast_close`.
+    /// Tag on each card (for `show`) or on the stack container (for `begin`).
     pub fn tag(host: ToastHost, value: []const u8) ToastHost {
         var next = host;
         next.options.tag = value;
@@ -76,6 +87,13 @@ pub const ToastHost = struct {
         return next;
     }
 
+    /// Stack edge padding for `begin`/`end`. Null uses `.xxl` in pixels and `.sm` in cells.
+    pub fn padding(host: ToastHost, value: metrics.Space) ToastHost {
+        var next = host;
+        next.options.padding = value;
+        return next;
+    }
+
     /// Declare after menus and modals so those layers get the first chance to handle Escape.
     /// Each stack starts with its newest card. Older cards that do not fit still time out.
     pub fn show(
@@ -86,7 +104,64 @@ pub const ToastHost = struct {
     ) Error!Result {
         return draw_host(ctx, src, toasts, host.options);
     }
+
+    /// Open a custom-card stack on `Layer.toast` with `.except_scroll` occlusion.
+    /// Pair with `ToastHost.end(ctx)`.
+    pub fn begin(host: ToastHost, ctx: *Context, src: SourceLocation) Error!Stack {
+        const frame = ctx.metrics.size;
+        const pad = host.options.padding orelse
+            if (ctx.metrics.unit == .pixel) metrics.Space.xxl else metrics.Space.sm;
+        const outer_id = try ctx.make_id(src, .{ .text = "toast_host_frame" });
+        const stack_id = try ctx.make_id(src, host.options.key);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var outer = div()
+            .with_id(outer_id)
+            .anchored()
+            .left(0)
+            .top(0)
+            .layer(.toast)
+            .pointer_passthrough()
+            .w(.{ .fixed = frame.width })
+            .h(.{ .fixed = frame.height });
+        outer = align_frame(outer, host.options.placement);
+        var outer_tree = try tree.begin(ctx, outer);
+        errdefer outer_tree.end(ctx);
+        const stack_tree = try outer_tree.begin(ctx, div()
+            .with_id(stack_id)
+            .flex_col()
+            .tag(host.options.tag)
+            .p(pad)
+            .gap(.md));
+        errdefer stack_tree.end(ctx);
+        try ctx.layer_push(.toast, stack_id, 2, false, .except_scroll);
+        const held = if (ctx.box_of(stack_id)) |box|
+            ctx.hovered(.{ .id = stack_id, .box = box, .layer = .toast })
+        else
+            false;
+        return .{ .id = stack_id, .held = held };
+    }
+
+    /// Close a stack opened by `begin`.
+    pub fn end(ctx: *Context) void {
+        ctx.layer_pop();
+    }
 };
+
+fn align_frame(box: elements.Element, place: Placement) elements.Element {
+    var out = box;
+    switch (place) {
+        .top_left, .bottom_left, .left_center => out = out.justify_start(),
+        .top_right, .bottom_right, .right_center => out = out.justify_end(),
+        .top_center, .bottom_center => out = out.justify_center(),
+    }
+    switch (place) {
+        .top_left, .top_center, .top_right => out = out.items_start(),
+        .bottom_left, .bottom_center, .bottom_right => out = out.items_end(),
+        .left_center, .right_center => out = out.items_center(),
+    }
+    return out;
+}
 
 const Options = struct {
     key: ids.Key = .none,
@@ -96,6 +171,7 @@ const Options = struct {
     /// The host has no Tab stops.
     tab_index: u16 = 0,
     placement: Placement = .bottom_right,
+    padding: ?metrics.Space = null,
 };
 
 pub const CloseCause = enum(u8) { timeout, escape, button, action };
@@ -197,7 +273,7 @@ fn draw_host(
         if (reasons[index] != null) continue;
         if (layout.cards[index]) |card| {
             const origin = layout.origin(ctx.metrics, card);
-            reasons[index] = try draw_card(ctx, entry, card.options, origin, options.disabled);
+            reasons[index] = try draw_card(ctx, entry, card.spec, origin, options.disabled);
         } else if (entry.layout_id != .none) {
             entry.layout_id = .none;
             ctx.refresh(src);
@@ -223,8 +299,16 @@ fn draw_host(
     return result;
 }
 
+const CardSpec = struct {
+    key: ids.Key,
+    tag: []const u8,
+    width: f32,
+    height: f32,
+    border: command.ColorToken,
+};
+
 const StackCard = struct {
-    options: element.BoxOptions,
+    spec: CardSpec,
     placement: Placement,
     offset: f32,
 };
@@ -241,8 +325,8 @@ const StackLayout = struct {
 
     fn origin(layout: *const StackLayout, frame: metrics.Metrics, card: StackCard) metrics.Point {
         const inset = edge_inset(frame);
-        const width = card.options.width.fixed;
-        const bottom = frame.size.height - inset - card.options.height.fixed;
+        const width = card.spec.width;
+        const bottom = frame.size.height - inset - card.spec.height;
         const middle = (frame.size.height - layout.heights.get(card.placement)) / 2;
         return .{
             .x = switch (card.placement) {
@@ -276,15 +360,15 @@ fn measure_stacks(
         const index = entries.len - 1 - reverse_index;
         if (reasons[index] != null) continue;
         const entry = &entries[index];
-        const placement = entry.placement orelse options.placement;
+        const place = entry.placement orelse options.placement;
         const key = ids.make(host_id, @src(), .{ .number = @backingInt(entry.id) });
-        const card = card_options(ctx, entry, .{ .number = @backingInt(key) }, options.tag);
-        const offset = offsets.get(placement);
-        const end = offset + card.height.fixed;
-        offsets.set(placement, end + gap);
-        if (card.width.fixed <= 0 or end > height_max) continue;
-        layout.cards[index] = .{ .options = card, .placement = placement, .offset = offset };
-        layout.heights.set(placement, end);
+        const spec = card_spec(ctx, entry, .{ .number = @backingInt(key) }, options.tag);
+        const offset = offsets.get(place);
+        const end = offset + spec.height;
+        offsets.set(place, end + gap);
+        if (spec.width <= 0 or end > height_max) continue;
+        layout.cards[index] = .{ .spec = spec, .placement = place, .offset = offset };
+        layout.heights.set(place, end);
     }
     return layout;
 }
@@ -329,12 +413,12 @@ fn take_escape(ctx: *Context, src: SourceLocation) bool {
     return false;
 }
 
-fn card_options(
+fn card_spec(
     ctx: *const Context,
     entry: *const Entry,
     key: ids.Key,
     tag: []const u8,
-) element.BoxOptions {
+) CardSpec {
     const border: command.ColorToken = switch (entry.tone) {
         .info => .border_focus,
         .success => .success,
@@ -342,41 +426,57 @@ fn card_options(
         .danger => .danger,
     };
     const cell = ctx.metrics.unit == .cell;
-    var card: element.BoxOptions = if (cell) .{
-        .key = key,
-        .width = .{ .fixed = 40 },
-        .height = .{ .fixed = 3 },
-        .gap = .sm,
-        .align_y = .center,
-        .fill = .surface,
-        .border = .thin,
-        .border_color = border,
-        .radius = .card,
-    } else toast_card.pixels(ctx, key, border);
+    const base_w: f32 = if (cell) 40 else toast_card.width(ctx);
+    const base_h: f32 = if (cell) 3 else toast_card.height(ctx);
     const available = @max(0, ctx.metrics.size.width - 2 * edge_inset(ctx.metrics));
-    card.width.fixed = @min(card.width.fixed, available);
-    card.padding_x = if (cell) .sm else .xl;
-    card.tag = tag;
-    card.clip_x = true;
-    card.clip_y = true;
-    if (entry.title_len != 0) card.height.fixed += ctx.metrics.line;
-    return card;
+    return .{
+        .key = key,
+        .tag = tag,
+        .width = @min(base_w, available),
+        .height = base_h + if (entry.title_len != 0) ctx.metrics.line else 0,
+        .border = border,
+    };
 }
 
 fn draw_card(
     ctx: *Context,
     entry: *Entry,
-    card: element.BoxOptions,
+    spec: CardSpec,
     origin: metrics.Point,
     disabled: bool,
 ) Error!?CloseCause {
-    const layout_id = try layer.Overlay.new()
+    const cell = ctx.metrics.unit == .cell;
+    const layout_id = try ctx.make_id(@src(), spec.key);
+    const theme = &ctx.options.theme;
+    const override = if (!cell and spec.border == .success) theme.notice_success_border else null;
+
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var card = div()
+        .with_id(layout_id)
+        .tag(spec.tag)
+        .anchored()
+        .left(origin.x)
+        .top(origin.y)
         .layer(.toast)
-        .origin(origin)
-        .occlusion(.except_scroll)
-        .card(card)
-        .begin(ctx, @src());
-    defer layer.Overlay.end(ctx);
+        .w(.{ .fixed = spec.width })
+        .h(.{ .fixed = spec.height })
+        .px(if (cell) .sm else .xl)
+        .gap(if (cell) .sm else .lg)
+        .items_center()
+        .bg(.surface)
+        .border(.thin)
+        .border_color(spec.border)
+        .rounded(.card)
+        .overflow_hidden();
+    if (!cell) {
+        card = card.border_rgba(override).overlay_border().popup_shadow();
+    }
+    var card_tree = try tree.begin(ctx, card);
+    errdefer card_tree.end(ctx);
+    try ctx.layer_push(.toast, layout_id, 1, false, .except_scroll);
+    defer ctx.layer_pop();
+
     if (layout_id != entry.layout_id) ctx.refresh(@src());
     entry.layout_id = layout_id;
     if (ctx.target_of(layout_id)) |target| {
@@ -386,40 +486,35 @@ fn draw_card(
             if (ctx.match_point(focus.position, target) == .yes) focus.handled = true;
         }
     }
-    try draw_message(ctx, entry);
+
+    var msg_col = div().w(.grow).flex_col().overflow_x_hidden();
+    if (entry.title_len != 0) {
+        msg_col = msg_col.child(elements.text(entry.title[0..entry.title_len])
+            .text_role(.bold)
+            .text_color(.strong)
+            .whitespace_nowrap());
+    }
+    msg_col = msg_col.child(toast_card.message(entry.text[0..entry.text_len]));
+    try card_tree.lower(ctx, msg_col);
+
     var cause: ?CloseCause = null;
     if (entry.action_len) |len| {
-        if (try control(ctx, @src(), .{ .action = entry.action[0..len] }, disabled)) {
+        const action: Control = .{ .action = entry.action[0..len] };
+        if (try draw_control(&card_tree, ctx, @src(), action, disabled)) {
             cause = .action;
         }
     }
-    if (try control(ctx, @src(), .close, disabled)) {
+    if (try draw_control(&card_tree, ctx, @src(), .close, disabled)) {
         if (cause == null) cause = .button;
     }
     return cause;
 }
 
-fn draw_message(ctx: *Context, entry: *const Entry) Error!void {
-    _ = try element.box_begin(ctx, @src(), .{
-        .width = .grow,
-        .direction = .column,
-        .clip_x = true,
-    });
-    defer element.box_end(ctx);
-    if (entry.title_len != 0) {
-        _ = try element.label(ctx, @src(), entry.title[0..entry.title_len], .{
-            .role = .bold,
-            .color = .strong,
-            .wrap = .none,
-        });
-    }
-    try toast_card.draw_message(ctx, entry.text[0..entry.text_len]);
-}
-
 const Control = union(enum) { close, action: []const u8 };
 
 // The shared card's buttons take focus. Notice controls are pointer-only instead.
-fn control(
+fn draw_control(
+    tree: *elements.Tree,
     ctx: *Context,
     src: SourceLocation,
     kind: Control,
@@ -432,26 +527,31 @@ fn control(
         .action => |text| text,
     };
     const icon: command.Icon = if (kind == .close) .close else .none;
-    try element.box_open(ctx, id, .{
-        .tag = if (kind == .close) "toast_close" else "toast_action",
-        .semantic = .button,
-        .accessible_label = label,
-        .states = hit.states(false, disabled),
-        .width = if (kind == .close) .{ .fixed = ctx.metrics.line } else .fit,
-        .width_max = ctx.metrics.size.width / 3,
-        .height = .grow,
-        .align_x = .center,
-        .align_y = .center,
-        .clip_x = true,
-    });
-    defer element.box_end(ctx);
-    _ = try element.label(ctx, @src(), if (kind == .close) icon.glyph() else label, .{
-        .color = if (disabled) .faint else if (hit.hovered) .strong else switch (kind) {
-            .close => .faint,
-            .action => .accent,
-        },
-        .icon = icon,
-        .wrap = .none,
-    });
+    const color: command.ColorToken = if (disabled)
+        .faint
+    else if (hit.hovered)
+        .strong
+    else switch (kind) {
+        .close => .faint,
+        .action => .accent,
+    };
+    const btn = div()
+        .with_id(id)
+        .hit(hit)
+        .tag(if (kind == .close) "toast_close" else "toast_action")
+        .semantic(.button)
+        .accessible_label(label)
+        .disabled(disabled)
+        .w(if (kind == .close) .{ .fixed = ctx.metrics.line } else .fit)
+        .max_w(ctx.metrics.size.width / 3)
+        .h(.grow)
+        .justify_center()
+        .items_center()
+        .overflow_x_hidden()
+        .child(elements.text(if (kind == .close) icon.glyph() else label)
+        .text_color(color)
+        .icon(icon)
+        .whitespace_nowrap());
+    try tree.lower(ctx, btn);
     return hit.clicked;
 }

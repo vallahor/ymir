@@ -113,6 +113,7 @@ pill_selected: u32 = 0,
 kit_select: u32 = 0,
 edit_menu: components.EditMenu = .{},
 last_edit_pick: ?u32 = null,
+toasts: components.Toasts = .{},
 
 fn ensure_init(page: *Page) void {
     if (page.initialized) return;
@@ -132,6 +133,7 @@ pub fn draw(page: *Page, ctx: *Context) Error!void {
     const dialog = components.Dialog.new().title("Dialog").inset(.xxl)
         .resizable(&page.dialog_size);
     if ((try dialog.begin(ctx, @src(), &page.dialog_open)).card != null) dialog.end(ctx);
+    _ = try components.ToastHost.new().show(ctx, @src(), &page.toasts);
 }
 
 pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
@@ -154,7 +156,7 @@ fn section_markdown() Element {
         .child(Markdown.with_options(
         "### Document preview\n" ++
             "Scrollable documents share `Markdown.Document` with `.mode = .document`.",
-        .{ .mode = .document, .tag = "comp_kit_markdown_doc" },
+        .{ .mode = .document, .tag = "comp_kit_markdown_doc", .key = .{ .text = "doc" } },
     ));
 }
 
@@ -528,8 +530,14 @@ fn section_overlays_tabs(page: *Page, cx: *Cx) Element {
         .child(
             div().flex_col().flex_1().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
                 .child(Label.h3("Popover & Menu"))
-                .child(Button.secondary("dialog").label("Open Dialog")
-                    .on_click(cx.listener(Page.open_dialog)))
+                .child(
+                    div().flex_row().gap(.sm).items_center()
+                        .child(Button.secondary("dialog").label("Open Dialog")
+                            .on_click(cx.listener(Page.open_dialog)))
+                        .child(Button.secondary("toast").tag("comp_toast_btn")
+                        .label("Show Toast")
+                        .on_click(cx.listener(Page.push_toast))),
+                )
                 .child(
                 div().flex_row().gap(.sm).items_center()
                     .child(
@@ -612,6 +620,11 @@ fn pick_item_1(page: *Page, cx: *Cx) void {
 
 fn open_dialog(page: *Page, cx: *Cx) void {
     page.dialog_open = true;
+    cx.notify();
+}
+
+fn push_toast(page: *Page, cx: *Cx) void {
+    _ = page.toasts.push(.{ .text = "Saved changes", .tone = .success }) catch return;
     cx.notify();
 }
 

@@ -1,18 +1,28 @@
-//! A window shows one passive tooltip. Resolve requests after building the page so the
+//! A window shows one hoverable tooltip. Resolve requests after building the page so the
 //! last hovered control wins and the delay arms only one wake on the renderer clock.
+//! Moving the pointer from the trigger into the tooltip keeps it open; leaving closes it
+//! after `CLOSE_MS`.
 const std = @import("std");
-const context = @import("context.zig");
-const element = @import("element.zig");
-const event = @import("event.zig");
-const id_file = @import("id.zig");
-const Layer = @import("layer.zig").Layer;
-const wrap = @import("text_wrap.zig");
+const command = @import("../command.zig");
+const context = @import("../context.zig");
+const element = @import("../element.zig");
+const elements = @import("../elements.zig");
+const event = @import("../event.zig");
+const id_file = @import("../id.zig");
+const metrics = @import("../metrics.zig");
+const wrap = @import("../text_wrap.zig");
+
 const Id = id_file.Id;
 const Context = context.Context;
 const Error = context.Error;
-const COLD_MS = 500;
-const WARM_MS = 300;
+const Rect = metrics.Rect;
+const div = elements.div;
+
+pub const COLD_MS: u64 = 500;
+pub const WARM_MS: u64 = 300;
+pub const CLOSE_MS: u64 = 150;
 const LINES_MAX = 20;
+const TEXT_BYTES_MAX = 1024;
 
 pub const Side = enum { above, below, beside };
 pub const Appearance = enum { standard, subtle };
@@ -84,16 +94,55 @@ pub const Options = struct {
 pub const Request = struct {
     appearance: Appearance,
     owner: Id,
-    box: @import("metrics.zig").Rect,
+    box: Rect,
     text: event.Span,
     side: Side,
     shortcut: ?Shortcut = null,
     notation: Notation = NATIVE_NOTATION,
 };
-const State = struct {
+
+const Phase = enum { idle, waiting, visible, closing, muted };
+
+pub const State = struct {
     owner: Id = .none,
-    phase: enum { idle, waiting, visible, muted } = .idle,
+    phase: Phase = .idle,
     deadline_ms: u64 = 0,
+    close_deadline_ms: u64 = 0,
+    tip_box: Rect = .{},
+    owner_box: Rect = .{},
+    appearance: Appearance = .standard,
+    side: Side = .below,
+    shortcut: ?Shortcut = null,
+    notation: Notation = NATIVE_NOTATION,
+    text_bytes: [TEXT_BYTES_MAX]u8 = undefined,
+    text_len: u16 = 0,
+
+    fn text(state: *const State) []const u8 {
+        return state.text_bytes[0..state.text_len];
+    }
+
+    fn save(state: *State, ask: Request, bytes: []const u8) void {
+        const len: usize = @min(bytes.len, TEXT_BYTES_MAX);
+        @memcpy(state.text_bytes[0..len], bytes[0..len]);
+        state.text_len = @intCast(len);
+        state.owner_box = ask.box;
+        state.appearance = ask.appearance;
+        state.side = ask.side;
+        state.shortcut = ask.shortcut;
+        state.notation = ask.notation;
+    }
+
+    fn request(state: *const State) Request {
+        return .{
+            .appearance = state.appearance,
+            .owner = state.owner,
+            .box = state.owner_box,
+            .text = .empty,
+            .side = state.side,
+            .shortcut = state.shortcut,
+            .notation = state.notation,
+        };
+    }
 };
 
 /// The hint of one control, chained: `Tooltip.new(id).text("Copy").side(.above).show(ctx)`.
@@ -163,33 +212,119 @@ pub const Tooltip = struct {
     }
 };
 
+fn pointer_on_tip(ctx: *const Context, state: *const State) bool {
+    if (!ctx.support_hover or !ctx.window_focused) return false;
+    if (state.tip_box.width <= 0 or state.tip_box.height <= 0) return false;
+    if (!state.tip_box.contains(ctx.pointer)) return false;
+    return ctx.match_point(ctx.pointer, .{
+        .id = .none,
+        .box = state.tip_box,
+        .layer = .tooltip,
+    }) == .yes;
+}
+
+fn clear_state(state: *State) void {
+    state.owner = .none;
+    state.phase = .idle;
+    state.deadline_ms = 0;
+    state.close_deadline_ms = 0;
+    state.tip_box = .{};
+}
+
 pub fn finish(ctx: *Context) Error!void {
-    const key: @import("state.zig").Key = .{ .id = .none, .slot = 1 };
+    const state = &ctx.tooltip_state;
     const ask = ctx.tooltip_request orelse {
-        const state = try ctx.store.find(State, key) orelse return;
-        if (state.phase == .visible) state.deadline_ms = ctx.now_ms +| WARM_MS;
-        if (state.phase == .waiting) state.deadline_ms = 0;
+        if (state.phase == .closing and ctx.now_ms >= state.close_deadline_ms) {
+            state.owner = .none;
+            state.phase = .idle;
+            state.close_deadline_ms = 0;
+            state.tip_box = .{};
+            return;
+        }
+        if (ctx.pointer_focus.items.len != 0) {
+            clear_state(state);
+            return;
+        }
+        switch (state.phase) {
+            .idle => return,
+            .waiting => {
+                clear_state(state);
+                return;
+            },
+            .muted => {
+                state.owner = .none;
+                state.phase = .idle;
+                return;
+            },
+            .visible, .closing => {
+                if (!ctx.ids.contains(state.owner)) {
+                    clear_state(state);
+                    return;
+                }
+                if (pointer_on_tip(ctx, state)) {
+                    state.phase = .visible;
+                    state.close_deadline_ms = 0;
+                    state.tip_box = try draw(ctx, state.request(), state.text());
+                    return;
+                }
+                if (state.phase == .visible) {
+                    state.phase = .closing;
+                    state.close_deadline_ms = ctx.now_ms +| CLOSE_MS;
+                    state.deadline_ms = ctx.now_ms +| WARM_MS;
+                }
+                if (ctx.now_ms < state.close_deadline_ms) {
+                    ctx.wake_at(state.close_deadline_ms, @src());
+                    state.tip_box = try draw(ctx, state.request(), state.text());
+                    return;
+                }
+                state.owner = .none;
+                state.phase = .idle;
+                state.close_deadline_ms = 0;
+                state.tip_box = .{};
+                return;
+            },
+        }
+    };
+    if (state.phase == .closing and ctx.now_ms >= state.close_deadline_ms) {
         state.owner = .none;
         state.phase = .idle;
+        state.close_deadline_ms = 0;
+        state.tip_box = .{};
+    }
+    // Keep a hoverable tooltip open when the pointer moves onto it over another trigger.
+    if ((state.phase == .visible or state.phase == .closing) and
+        ask.owner != state.owner and
+        ctx.pointer_focus.items.len == 0 and
+        ctx.ids.contains(state.owner) and
+        pointer_on_tip(ctx, state))
+    {
+        state.phase = .visible;
+        state.close_deadline_ms = 0;
+        state.tip_box = try draw(ctx, state.request(), state.text());
         return;
-    };
-    const state = try ctx.store.get(State, key, .{});
+    }
     if (ask.owner != state.owner) {
         const warm = switch (state.phase) {
-            .visible => true,
+            .visible, .closing => true,
             .idle => ctx.now_ms < state.deadline_ms,
             .waiting, .muted => false,
         };
         state.owner = ask.owner;
         state.phase = if (warm) .visible else .waiting;
         state.deadline_ms = ctx.now_ms +| COLD_MS;
+        state.close_deadline_ms = 0;
+    } else if (state.phase == .closing) {
+        state.phase = .visible;
+        state.close_deadline_ms = 0;
     }
     if (ctx.pointer_focus.items.len != 0) {
         state.phase = .muted;
         state.deadline_ms = 0;
+        state.close_deadline_ms = 0;
+        state.tip_box = .{};
     }
     switch (state.phase) {
-        .idle => unreachable,
+        .idle, .closing => unreachable,
         .muted => return,
         .waiting => if (ctx.now_ms < state.deadline_ms) {
             ctx.wake_at(state.deadline_ms, @src());
@@ -198,10 +333,12 @@ pub fn finish(ctx: *Context) Error!void {
         .visible => {},
     }
     state.phase = .visible;
-    try draw(ctx, ask);
+    const bytes = ctx.event_text(ask.text);
+    state.save(ask, bytes);
+    state.tip_box = try draw(ctx, ask, bytes);
 }
 
-fn draw(ctx: *Context, ask: Request) Error!void {
+fn draw(ctx: *Context, ask: Request, bytes: []const u8) Error!Rect {
     const window = ctx.metrics.size;
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const pad: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .md, .thin));
@@ -212,7 +349,7 @@ fn draw(ctx: *Context, ask: Request) Error!void {
     else
         @floatFromInt(element.box_padding(&ctx.metrics, .tab_gap, .thin));
     const available = @min(28 * ctx.metrics.line, window.width - 2 * gap) - 2 * pad;
-    if (available <= 0) return;
+    if (available <= 0) return .{};
     var binding: [Shortcut.BYTES_MAX]u8 = undefined;
     const shortcut = if (ask.shortcut) |key| key.display(ask.notation, &binding) else "";
     const binding_gap = ctx.metrics.gap(.lg);
@@ -227,7 +364,6 @@ fn draw(ctx: *Context, ask: Request) Error!void {
         false;
     const reserved = if (show_binding) binding_width else 0;
     const limit = available - reserved;
-    const bytes = ctx.event_text(ask.text);
     var buffer: [LINES_MAX]wrap.Piece = undefined;
     var scratch: std.heap.FixedBufferAllocator = .init(std.mem.asBytes(&buffer));
     const arena = scratch.allocator();
@@ -252,7 +388,7 @@ fn draw(ctx: *Context, ask: Request) Error!void {
         width = @max(width, size.width);
         height += size.height;
     }
-    if (lines.items.len == 0) return;
+    if (lines.items.len == 0) return .{};
     width = @min(limit, if (show_binding) @ceil(width) else width) + reserved + 2 * pad;
     const beside = ctx.metrics.gap(.lg);
     const right = ask.box.x + ask.box.width + beside;
@@ -267,86 +403,78 @@ fn draw(ctx: *Context, ask: Request) Error!void {
     };
     const x = switch (ask.side) {
         .above, .below => ask.box.center().x - width / 2,
-        .beside => if (right + width <= window.width - gap) right else ask.box.x - beside - width,
+        .beside => if (right + width <= window.width - gap)
+            right
+        else
+            ask.box.x - beside - width,
     };
-    const y = if (ask.side == .beside) ask.box.center().y - height / 2 else if (use_above)
+    const y = if (ask.side == .beside)
+        ask.box.center().y - height / 2
+    else if (use_above)
         above
     else
         below;
-    const card: element.BoxOptions = .{
-        .direction = if (show_binding) .row else .column,
-        .align_y = if (show_binding) .center else .start,
-        .gap = if (show_binding) .lg else .none,
-        .width = .{ .fixed = width },
-        .padding_y = .tab_gap,
-        .padding_x = .md,
-        .fill = if (subtle) .background else .bubble,
-        .border = .thin,
-        .border_color = .border_focus,
-        .radius = .chip,
-    };
-    var decl = element.box_declaration(ctx, card);
-    if (subtle) {
-        decl.layout.padding.top = @intFromFloat(pad_y);
-        decl.layout.padding.bottom = @intFromFloat(pad_y);
-        const stroke: u16 = @intFromFloat(@max(1, @round(scale)));
-        decl.border.width = .{ .top = stroke, .bottom = stroke, .left = stroke, .right = stroke };
-    }
-    decl.floating = .{
-        .attach_to = .root,
-        .offset = .{
-            .x = @max(gap, @min(x, window.width - width - gap)),
-            .y = @max(gap, @min(y, window.height - height - gap)),
-        },
-        .z_index = Layer.tooltip.z(),
-        .pointer_capture_mode = .passthrough,
-    };
-    const id = try ctx.make_id(@src(), .none);
-    // This float is paint only: unlike a menu it must not occlude its own owner.
-    try ctx.open(id, decl, .{
-        .color = card.fill,
-        .border = card.border,
-        .border_color = card.border_color,
-        .radius = card.radius,
-    });
-    defer ctx.close();
-    const color: @import("command.zig").ColorToken = if (subtle) .text else .strong;
-    if (show_binding) {
-        {
-            _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .direction = .column });
-            defer ctx.close();
-            try draw_lines(ctx, bytes, lines.items, color);
-        }
-        _ = try element.label(ctx, @src(), shortcut, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-    } else try draw_lines(ctx, bytes, lines.items, color);
-}
+    const ox = @max(gap, @min(x, window.width - width - gap));
+    const oy = @max(gap, @min(y, window.height - height - gap));
 
-fn draw_lines(
-    ctx: *Context,
-    bytes: []const u8,
-    lines: []const wrap.Piece,
-    color: @import("command.zig").ColorToken,
-) Error!void {
-    std.debug.assert(lines.len <= LINES_MAX);
-    for (lines, 0..) |line, i| {
-        _ = try element.label(ctx, @src(), bytes[line.start..line.end], .{
-            .key = .{ .number = i },
-            .role = .small,
-            .color = color,
-            .wrap = .none,
-        });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    // This float is paint only: unlike a menu it must not occlude its own owner.
+    var card = div()
+        .at(@src())
+        .anchored()
+        .left(ox)
+        .top(oy)
+        .layer(.tooltip)
+        .pointer_passthrough()
+        .w(.{ .fixed = width })
+        .bg(if (subtle) .background else .bubble)
+        .border(.thin)
+        .border_color(.border_focus)
+        .rounded(.chip);
+    if (show_binding) {
+        card = card.flex_row().items_center().gap(.lg);
+    } else {
+        card = card.flex_col();
     }
+    if (subtle) {
+        card = card.pad_exact(pad_y, pad, pad_y, pad);
+    } else {
+        card = card.px(.md).py(.tab_gap);
+    }
+    const color: command.ColorToken = if (subtle) .text else .strong;
+    if (show_binding) {
+        var col = div().w(.grow).flex_col();
+        for (lines.items, 0..) |line, i| {
+            col = col.child(elements.text(bytes[line.start..line.end])
+                .key(i)
+                .text_role(.small)
+                .text_color(color)
+                .whitespace_nowrap());
+        }
+        card = card
+            .child(col)
+            .child(elements.text(shortcut)
+            .text_role(.small)
+            .text_color(.muted)
+            .whitespace_nowrap());
+    } else {
+        for (lines.items, 0..) |line, i| {
+            card = card.child(elements.text(bytes[line.start..line.end])
+                .key(i)
+                .text_role(.small)
+                .text_color(color)
+                .whitespace_nowrap());
+        }
+    }
+    try tree.lower(ctx, card);
+    return .{ .x = ox, .y = oy, .width = width, .height = height };
 }
 
 // reference: src/ymui/tooltip_test.odin:83 (muted after a click; anchor flip and snap at :94)
 test "ymui tooltip: real commands bound and flip all sides, then a press mutes the owner" {
     const testing = std.testing;
-    const frame_run = @import("renderer.zig").run_frame;
-    const Rect = @import("metrics.zig").Rect;
+    const frame_run = @import("../renderer.zig").run_frame;
     const Screen = struct {
         side: Side,
         x: element.Align = .center,
@@ -372,7 +500,8 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
         }
     };
     const long_hint: [800]u8 = @splat('w');
-    const many_lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21";
+    const many_lines =
+        "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21";
     const cases = [_]Screen{
         .{ .side = .below },
         .{ .side = .above },
@@ -385,8 +514,8 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
     for (cases) |screen| {
         const ctx = try Context.create(testing.allocator, .{});
         defer ctx.destroy(testing.allocator);
-        const size: @import("metrics.zig").Size = .{ .width = 800, .height = screen.height };
-        var t: @import("testing.zig").Testing = .init(testing.allocator, .pixels(size, 1));
+        const size: metrics.Size = .{ .width = 800, .height = screen.height };
+        var t: @import("../testing.zig").Testing = .init(testing.allocator, .pixels(size, 1));
         defer t.deinit();
         t.frame_ms = 0;
         _ = try frame_run(ctx, &t, screen);
@@ -420,7 +549,7 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
                 try testing.expectEqual(1, fills);
                 try testing.expectEqual(theme.rgba(.strong), ink.color);
                 const role = frame.user_data(&cmd).?.role;
-                try testing.expectEqual(@import("metrics.zig").TextRole.small, role);
+                try testing.expectEqual(metrics.TextRole.small, role);
                 try testing.expectEqual(box.x + 8, cmd.box.x);
                 const row: f32 = @floatFromInt(labels);
                 try testing.expectEqual(box.y + 3 + row * 14, cmd.box.y);
@@ -502,8 +631,7 @@ test "ymui tooltip: shortcut text uses the reference's platform notation" {
 //   git grep -i shortcut a0301b53d -- src/ymui/tooltip_test.odin finds none.
 test "ymui tooltip: a muted shortcut stays beside the hint at both densities" {
     const testing = std.testing;
-    const frame_run = @import("renderer.zig").run_frame;
-    const Rect = @import("metrics.zig").Rect;
+    const frame_run = @import("../renderer.zig").run_frame;
     const Screen = struct {
         hint: []const u8,
 
@@ -530,9 +658,9 @@ test "ymui tooltip: a muted shortcut stays beside the hint at both densities" {
         const ctx = try Context.create(testing.allocator, .{});
         defer ctx.destroy(testing.allocator);
         const gpa = testing.allocator;
-        const Metrics = @import("metrics.zig").Metrics;
-        const size: @import("metrics.zig").Size = .{ .width = case.width, .height = 120 };
-        var t: @import("testing.zig").Testing = .init(gpa, Metrics.pixels(size, 1)
+        const Metrics = metrics.Metrics;
+        const size: metrics.Size = .{ .width = case.width, .height = 120 };
+        var t: @import("../testing.zig").Testing = .init(gpa, Metrics.pixels(size, 1)
             .with_density(density));
         defer t.deinit();
         const screen: Screen = .{ .hint = case.hint };

@@ -4,9 +4,7 @@
 const std = @import("std");
 const command = @import("../command.zig");
 const context = @import("../context.zig");
-const element = @import("../element.zig");
 const elements = @import("../elements.zig");
-const Key = @import("../id.zig").Key;
 
 const Context = context.Context;
 const Element = elements.Element;
@@ -23,28 +21,6 @@ pub fn width(ctx: *const Context) f32 {
 /// The card height in pixels for one line of text.
 pub fn height(ctx: *const Context) f32 {
     return 36 * (ctx.metrics.line / 20);
-}
-
-/// The card of a host that opens it as a layer box, with the sizes of `new`.
-pub fn pixels(ctx: *const Context, key: Key, border: command.ColorToken) element.BoxOptions {
-    std.debug.assert(ctx.metrics.unit == .pixel);
-    const theme = &ctx.options.theme;
-    return .{
-        .key = key,
-        .tag = "toast",
-        .width = .{ .fixed = width(ctx) },
-        .height = .{ .fixed = height(ctx) },
-        .padding_x = .lg,
-        .gap = .lg,
-        .fill = .surface,
-        .border = .thin,
-        .border_color = border,
-        .border_override = if (border == .success) theme.notice_success_border else null,
-        .overlay_border = true,
-        .popup_shadow = true,
-        .radius = .card,
-        .align_y = .center,
-    };
 }
 
 /// The card row; its children are the message and the buttons.
@@ -87,24 +63,6 @@ fn close_glyph() Element {
     const icon: command.Icon = .close;
     return elements.text(icon.glyph()).icon(icon).whitespace_nowrap();
 }
-
-/// A message line in a box that the caller opened with the begin/end API.
-pub fn draw_message(ctx: *Context, bytes: []const u8) context.Error!void {
-    var line: MessageLine = .{ .bytes = bytes };
-    try elements.mount(ctx, MessageLine, &line, MessageLine.render);
-}
-
-const MessageLine = struct {
-    bytes: []const u8,
-
-    fn render(
-        line: *MessageLine,
-        _: *elements.Window,
-        _: *elements.Cx(MessageLine),
-    ) Element {
-        return message(line.bytes).id("toast_message");
-    }
-};
 
 const SavedCard = struct {
     closed: u32 = 0,
