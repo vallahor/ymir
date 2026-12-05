@@ -145,10 +145,10 @@ const SavedCost = struct {
 };
 
 const SavedAnswer = struct {
-    input: i64 = 0,
-    output: i64 = 0,
-    cacheRead: i64 = 0,
-    cacheWrite: i64 = 0,
+    input: ?i64 = null,
+    output: ?i64 = null,
+    cacheRead: ?i64 = null,
+    cacheWrite: ?i64 = null,
     costAccounting: ?SavedCost = null,
     cost: ?struct { total: f64 = 0 } = null,
 
@@ -172,10 +172,10 @@ pub const SavedUsage = struct {
     cost: SavedCost = .{},
 
     fn add(usage: *SavedUsage, answer: SavedAnswer) void {
-        const input = @max(0, answer.input);
-        const output = @max(0, answer.output);
-        const cache_read = @max(0, answer.cacheRead);
-        const cache_write = @max(0, answer.cacheWrite);
+        const input = @max(0, answer.input orelse 0);
+        const output = @max(0, answer.output orelse 0);
+        const cache_read = @max(0, answer.cacheRead orelse 0);
+        const cache_write = @max(0, answer.cacheWrite orelse 0);
         usage.input +|= input;
         usage.output +|= output;
         usage.cache_read +|= cache_read;
@@ -538,4 +538,28 @@ test "message log: metric: load 10k messages" {
         "metric message log load {d} messages: {d:.3} ms",
         .{ MESSAGES, @as(f64, @floatFromInt(elapsed)) / 1e6 },
     );
+}
+
+test "message log: restore_usage tolerates null usage fields from proxied backends" {
+    var db = try memory_db(true);
+    defer db.close();
+    var message_log: MessageLog = .{ .db = db };
+    const data = [_][]const u8{
+        "{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":null,\"output\":null," ++
+            "\"cacheRead\":null,\"cacheWrite\":null,\"thinking\":null," ++
+            "\"costAccounting\":{\"reported\":0,\"estimated\":0,\"known\":1," ++
+            "\"estimates\":0,\"unknown\":0},\"cost\":{\"total\":0}}}",
+        "{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":15,\"output\":7," ++
+            "\"cacheRead\":200,\"cacheWrite\":null,\"thinking\":5," ++
+            "\"costAccounting\":{\"reported\":0,\"estimated\":0,\"known\":1," ++
+            "\"estimates\":0,\"unknown\":0},\"cost\":{\"total\":0}}}",
+    };
+    for (data) |row| _ = (try message_log.insert(5, row, 100)) orelse return error.NotStored;
+    const saved = try restore_usage(testing.allocator, db);
+    try testing.expectEqual(@as(i64, 15), saved.input);
+    try testing.expectEqual(@as(i64, 7), saved.output);
+    try testing.expectEqual(@as(i64, 200), saved.cache_read);
+    try testing.expectEqual(@as(i64, 0), saved.cache_write);
+    try testing.expectEqual(@as(i64, 2), saved.cost.known);
+    try testing.expectEqual(@as(i64, 0), saved.cost.unknown);
 }

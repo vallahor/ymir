@@ -130,6 +130,9 @@ pub const ToolsSeenEvent = struct {
 
 pub const MessageEndEvent = struct {
     stop: MessageStop,
+    usage: ?UsageEvent = null,
+    model: []const u8 = "",
+    ttft_ms: ?i64 = null,
 };
 
 pub const ToolStartEvent = struct {
@@ -151,13 +154,30 @@ pub const PermissionEvent = struct {
     options: []const PermissionOption = &.{},
 };
 
+/// Which usage fields a backend actually reported (absent/null differs from 0).
+pub const UsageReported = packed struct(u8) {
+    input: bool = false,
+    output: bool = false,
+    cache_read: bool = false,
+    cache_write: bool = false,
+    thought: bool = false,
+    _: u3 = 0,
+};
+
 pub const UsageEvent = struct {
     input: u64 = 0,
     output: u64 = 0,
     cache_read: u64 = 0,
     cache_write: u64 = 0,
+    cache_write_1h: u64 = 0,
     thought: u64 = 0,
     cost: f64 = 0,
+    reported: UsageReported = .{},
+
+    pub fn any_reported(u: UsageEvent) bool {
+        return u.reported.input or u.reported.output or u.reported.cache_read or
+            u.reported.cache_write or u.reported.thought;
+    }
 };
 
 pub const ContextEvent = struct {
@@ -194,6 +214,7 @@ pub const RestartNeededEvent = struct {
 pub const Event = union(enum) {
     ready: ReadyEvent,
     tools_seen: ToolsSeenEvent,
+    request_start,
     text_delta: []const u8,
     thinking_delta: []const u8,
     message_end: MessageEndEvent,
@@ -272,24 +293,34 @@ pub fn json_bool(value: ?std.json.Value, key: []const u8) bool {
     };
 }
 
+/// Extracts a non-negative integer field from `value`, or null when missing/non-numeric.
+pub fn json_optional_u64(value: ?std.json.Value, key: []const u8) ?u64 {
+    const f = json_field(value, key) orelse return null;
+    return switch (f) {
+        .integer => |n| if (n >= 0) @intCast(n) else 0,
+        .float => |n| if (std.math.isFinite(n) and n >= 0) @intFromFloat(n) else null,
+        else => null,
+    };
+}
+
+/// Extracts a signed integer field from `value`, or null when missing/non-numeric.
+pub fn json_optional_i64(value: ?std.json.Value, key: []const u8) ?i64 {
+    const f = json_field(value, key) orelse return null;
+    return switch (f) {
+        .integer => |n| n,
+        .float => |n| if (std.math.isFinite(n)) @intFromFloat(n) else null,
+        else => null,
+    };
+}
+
 /// Extracts a non-negative integer field from `value` or returns `0`.
 pub fn json_u64(value: ?std.json.Value, key: []const u8) u64 {
-    const f = json_field(value, key) orelse return 0;
-    return switch (f) {
-        .integer => |n| if (n > 0) @intCast(n) else 0,
-        .float => |n| if (n > 0) @intFromFloat(n) else 0,
-        else => 0,
-    };
+    return json_optional_u64(value, key) orelse 0;
 }
 
 /// Extracts a signed integer field from `value` or returns `0`.
 pub fn json_i64(value: ?std.json.Value, key: []const u8) i64 {
-    const f = json_field(value, key) orelse return 0;
-    return switch (f) {
-        .integer => |n| n,
-        .float => |n| @intFromFloat(n),
-        else => 0,
-    };
+    return json_optional_i64(value, key) orelse 0;
 }
 
 /// Extracts a floating-point field from `value` or returns `0`.

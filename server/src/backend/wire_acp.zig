@@ -729,14 +729,26 @@ fn decode_prompt_result(
 ) Allocator.Error!void {
     self.clear_tools();
     if (wire.json_field(res, "usage")) |u| {
+        const inp = wire.json_optional_u64(u, "inputTokens");
+        const out = wire.json_optional_u64(u, "outputTokens");
+        const cr = wire.json_optional_u64(u, "cachedReadTokens");
+        const cw = wire.json_optional_u64(u, "cachedWriteTokens");
+        const th = wire.json_optional_u64(u, "thoughtTokens");
         try events.append(arena, .{
             .usage = .{
-                .input = wire.json_u64(u, "inputTokens"),
-                .output = wire.json_u64(u, "outputTokens"),
-                .cache_read = wire.json_u64(u, "cachedReadTokens"),
-                .cache_write = wire.json_u64(u, "cachedWriteTokens"),
-                .thought = wire.json_u64(u, "thoughtTokens"),
+                .input = inp orelse 0,
+                .output = out orelse 0,
+                .cache_read = cr orelse 0,
+                .cache_write = cw orelse 0,
+                .thought = th orelse 0,
                 .cost = 0,
+                .reported = .{
+                    .input = inp != null,
+                    .output = out != null,
+                    .cache_read = cr != null,
+                    .cache_write = cw != null,
+                    .thought = th != null,
+                },
             },
         });
     }
