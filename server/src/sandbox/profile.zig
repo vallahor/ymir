@@ -34,7 +34,8 @@ reveal: []const Reveal = &.{},
 /// Unix sockets no process may connect to (the ssh agent signs as the user).
 sockets_deny: []const []const u8 = &.{},
 /// Path prefixes (not trees) of Unix sockets no process may connect to: the MCP sockets of
-/// other ymir sessions. Linux holds them only with `read_roots` (the folders are not bound).
+/// other ymir sessions. Under bwrap without `read_roots`, each prefix's parent folder is hidden
+/// with a fresh tmpfs before `reveal` and `sockets_allow`.
 socket_prefixes_deny: []const []const u8 = &.{},
 /// Unix sockets the process may connect to after every socket denial: a model proxy's own MCP
 /// socket.

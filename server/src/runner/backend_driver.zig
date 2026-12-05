@@ -53,6 +53,7 @@ const secret_mask = @import("../agent/secret_mask.zig");
 const Loop = @import("../loop/loop.zig");
 const Clock = @import("../clock.zig").Clock;
 const FileLock = @import("../platform/file_lock.zig");
+const paths = @import("../platform/paths.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
 const claude_catalog = @import("claude_catalog.zig");
 
@@ -1201,15 +1202,19 @@ pub fn refresh_catalog(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var env_map = try self.make_env_map(arena);
+    const fallback_guard = if (self.config.sandbox_guard == null)
+        guard_module.detect(arena, self.io, guard_module.Kind.native())
+    else
+        undefined;
+    const guard = self.config.sandbox_guard orelse &fallback_guard;
     self.catalog_probe_mu.lockUncancelable(self.io);
     const found = found: {
         defer self.catalog_probe_mu.unlock(self.io);
         if (self.catalog_discovery == null) self.catalog_discovery = .init(self.gpa);
-        const probe_guard = guard_module.detect(arena, self.io, guard_module.Kind.native());
         const result = try self.catalog_discovery.?.discover(
             self.io,
             self.clock,
-            self.config.sandbox_guard orelse &probe_guard,
+            guard,
             .full,
             self.desc,
             &env_map,
@@ -1229,8 +1234,15 @@ pub fn refresh_catalog(
         .unavailable => |why| .{ .unavailable = why },
         .ready => |ready| cli: {
             const extra = try products.claude_extra_env(arena, self.config.oauth_token);
-            const tmp = env_map.get("TMPDIR") orelse "/tmp";
-            const entries = try child_module.build_env(arena, &env_map, self.desc, tmp, extra);
+            const tmp = env_map.get("TMPDIR") orelse env_map.get("TEMP") orelse
+                env_map.get("TMP") orelse "";
+            const entries = try child_module.build_env(
+                arena,
+                &env_map,
+                self.desc,
+                if (tmp.len > 0) tmp else "/tmp",
+                extra,
+            );
             const child_env = try arena.create(std.process.Environ.Map);
             child_env.* = .init(arena);
             for (entries) |entry| {
@@ -1239,15 +1251,26 @@ pub fn refresh_catalog(
                     try child_env.put(key, value);
                 }
             }
+            const home = if (self.config.home.len > 0)
+                self.config.home
+            else
+                env_map.get("HOME") orelse "";
+            const account_home = paths.account_home(arena) catch "";
             break :cli .{ .ready = .{
                 .exe_path = ready.exe_path,
                 .version = ready.version,
                 .env = child_env,
-                .cwd = self.config.cwd,
+                .sandbox = .{
+                    .home = home,
+                    .account_home = account_home,
+                    .project = self.config.cwd,
+                    .ymir_home = self.config.ymir_home,
+                    .temp_base = tmp,
+                },
             } };
         },
     };
-    return claude_catalog.refresh(arena, self.io, cli, .{
+    return claude_catalog.refresh(arena, self.io, guard, cli, .{
         .dir = self.config.catalogs_dir,
         .key_tag = self.catalog_key_tag(),
         .now_ms = self.clock.wall_ms(),
