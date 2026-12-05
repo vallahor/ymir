@@ -1,0 +1,1076 @@
+//! The end of a worker run (docs/design/worker-lifetime.md): once its end notice reached its
+//! parent, its rows leave project.db, and the host trims its run folder to the final report.
+//! A run whose cleanup still waits loses only its events, requests and search unit.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const db_module = @import("db.zig");
+const Actor = @import("actor.zig");
+const paths = @import("../platform/paths.zig");
+const run_module = @import("run.zig");
+const search = @import("../search/search.zig");
+
+const Db = db_module.Db;
+pub const RunFolder = @import("../settings/table.zig").WorkerRunFolder;
+
+/// A notice counts as settled this long after its delivery: the parent's transcript holds it.
+pub const GRACE_MS: i64 = 60 * std.time.ms_per_s;
+/// How often the host looks for runs that may go.
+pub const CHECK_MS: i64 = 60 * std.time.ms_per_s;
+/// The runs one transaction deletes at most.
+pub const BATCH_MAX: u32 = 64;
+/// The batches one purge call runs at most per tier; past it `Outcome.truncated` says so.
+pub const BATCHES_MAX: u32 = 1024;
+/// The file a trimmed run folder keeps.
+pub const REPORT_FILE = "report.md";
+/// The open operations of the live nets that one purge reads at most. With more, no run goes
+/// and `Outcome.truncated` says so: a run that an operation names must not go unseen.
+pub const NET_OPS_MAX: u32 = 4096;
+/// The entries of one run folder that a trim deletes at most.
+pub const ENTRIES_MAX: u32 = 4096;
+
+pub const Error = db_module.Error;
+
+/// `live`: the automatic check, which needs the delivered notice row. `legacy`: the
+/// maintenance, which also takes rows written before the told mark and the notice's `run`.
+pub const Scope = enum { live, legacy };
+/// `whole`: every row of the run goes. `partial`: its cleanup waits, so its row, mail and
+/// folder stay; its events, requests and search unit go.
+pub const Tier = enum { whole, partial };
+
+pub const Table = enum {
+    event,
+    request,
+    search_doc,
+    search_unit,
+    mail,
+    summary,
+    run_summary,
+    session,
+    link,
+    run,
+};
+
+pub const Count = struct { rows: u64 = 0, bytes: u64 = 0 };
+
+/// A run that went whole, with the text its folder keeps (empty: none).
+pub const Gone = struct { id: []const u8, report: []const u8 };
+
+pub const Options = struct {
+    scope: Scope,
+    /// Count only; change nothing.
+    dry: bool,
+    now_ms: i64,
+};
+
+pub const Outcome = struct {
+    whole: u32 = 0,
+    partial: u32 = 0,
+    counts: std.EnumArray(Table, Count) = .initFill(.{}),
+    /// The runs that went whole (a real purge only), in `arena`.
+    gone: []const Gone = &.{},
+    /// A tier stopped at `BATCHES_MAX`: more runs may wait.
+    truncated: bool = false,
+};
+
+const IDS = "(SELECT value FROM json_each(?1))";
+const REPORTS = std.fmt.comptimePrint("{d}", .{@backingInt(search.Source.reports)});
+
+fn text_bytes(comptime column: []const u8) []const u8 {
+    return "length(CAST(" ++ column ++ " AS BLOB))";
+}
+
+const Target = struct { table: Table, where: []const u8, bytes: []const u8, partial: bool };
+
+/// What goes, in this order (search_fts goes before search_doc, the run row last).
+const TARGETS = [_]Target{
+    .{ .table = .event, .where = "run IN " ++ IDS, .bytes = text_bytes("text"), .partial = true },
+    .{
+        .table = .request,
+        .where = "sender IN " ++ IDS,
+        .bytes = text_bytes("body"),
+        .partial = true,
+    },
+    .{
+        .table = .search_doc,
+        .where = "source = " ++ REPORTS ++ " AND unit IN " ++ IDS,
+        .bytes = text_bytes("title") ++ " + " ++ text_bytes("body"),
+        .partial = true,
+    },
+    .{
+        .table = .search_unit,
+        .where = "source = " ++ REPORTS ++ " AND unit IN " ++ IDS,
+        .bytes = text_bytes("stamp"),
+        .partial = true,
+    },
+    .{
+        .table = .mail,
+        .where = "recipient IN " ++ IDS ++ " OR (read = 1 AND (sender IN " ++ IDS ++
+            " OR run IN " ++ IDS ++ "))",
+        .bytes = text_bytes("text"),
+        .partial = false,
+    },
+    .{
+        .table = .summary,
+        .where = "session IN " ++ IDS,
+        .bytes = text_bytes("text"),
+        .partial = false,
+    },
+    .{
+        .table = .run_summary,
+        .where = "run IN " ++ IDS,
+        .bytes = text_bytes("result") ++ " + " ++ text_bytes("error"),
+        .partial = false,
+    },
+    .{
+        .table = .session,
+        .where = "kind = 'run' AND id IN " ++ IDS,
+        .bytes = text_bytes("title"),
+        .partial = false,
+    },
+    .{
+        .table = .link,
+        .where = "a IN " ++ IDS ++ " OR b IN " ++ IDS,
+        .bytes = text_bytes("a") ++ " + " ++ text_bytes("b"),
+        .partial = false,
+    },
+    .{
+        .table = .run,
+        .where = "id IN " ++ IDS,
+        .bytes = text_bytes("data") ++ " + " ++ text_bytes("answer"),
+        .partial = false,
+    },
+};
+
+comptime {
+    assert(TARGETS.len == std.enums.values(Table).len);
+    assert(TARGETS[TARGETS.len - 1].table == .run);
+}
+
+/// The FTS rows of the search docs that go; the table exists only after a search index opened.
+const FTS_DELETE = "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM search_doc WHERE " ++
+    "source = " ++ REPORTS ++ " AND unit IN " ++ IDS ++ ")";
+
+// The rules of docs/design/worker-lifetime.md, on run `r`. `?1`: the settled cutoff
+// (now - GRACE_MS).
+
+/// Rule 1: ended, no automatic retry pending.
+const ENDED = "r.state IN ('done', 'failed', 'cancelled', 'died') AND " ++
+    "coalesce(json_extract(r.data, '$.retry_at'), 0) = 0";
+/// Rule 2: the end notice went out.
+const TOLD_LIVE = "json_extract(r.data, '$.told') = 1";
+/// A row written before the told mark existed has no `told` member: the old host told at once.
+const TOLD_LEGACY = "coalesce(json_extract(r.data, '$.told'), 1) = 1";
+/// The notice of the run's last end reached its reader `GRACE_MS` ago.
+const NOTICE_SETTLED = "m.kind = 'child_end' AND m.at >= r.ended AND m.read = 1 AND " ++
+    "m.failed = '' AND max(m.delivered, m.at) <= ?1";
+/// A notice of the run's last end that waits, failed, or is too fresh.
+const NOTICE_OPEN = "m.kind = 'child_end' AND m.at >= r.ended AND (m.read = 0 OR " ++
+    "m.failed <> '' OR max(m.delivered, m.at) > ?1)";
+/// Mail from the host with no kind: a notice from before the typed mail. Only its text names
+/// its run.
+const UNTYPED_NOTICE = "u.kind IS NULL AND u.sender = '" ++ db_module.SENDER_YMIR ++ "'";
+/// The maintenance: no unread notice from before the typed mail names the run.
+const NO_UNREAD_OLD_NOTICE = "NOT EXISTS (SELECT 1 FROM mail u WHERE u.read = 0 AND " ++
+    UNTYPED_NOTICE ++ " AND instr(u.text, r.id) > 0)";
+/// The maintenance: a row with the told mark needs its delivered notice row, as the automatic
+/// check does. Only a row from before the mark goes with no notice row.
+const TOLD_LEGACY_SETTLED = "(json_extract(r.data, '$.told') IS NULL OR EXISTS (SELECT 1 FROM " ++
+    "mail m WHERE m.run = r.id AND " ++ NOTICE_SETTLED ++ "))";
+/// Rule 5: no end notice of another run waits unread at it. A parent that ended `done` or
+/// `cancelled` still hears its children (`Actor.report_to`): the result in that notice
+/// reached nobody yet, and it goes with the mail of its recipient.
+const NO_UNREAD_NOTICE = "NOT EXISTS (SELECT 1 FROM mail u WHERE u.recipient = r.id AND " ++
+    "u.read = 0 AND (u.kind = 'child_end' OR (" ++ UNTYPED_NOTICE ++ ")))";
+/// Rule 3: its cleanup does not wait and none of its worktrees stays. `done` with a worktree
+/// path is a worktree that a person keeps (`cleanup_decide`, `keep`): the row stays for a
+/// resume and a later cleanup. A cleanup that removes the worktree clears the path.
+const RESOLVED = "(coalesce(json_extract(r.data, '$.cleanup'), '') = 'deleted' OR " ++
+    "(coalesce(json_extract(r.data, '$.cleanup'), '') IN ('', 'done') AND " ++
+    "coalesce(json_extract(r.data, '$.wt_path'), '') = ''))";
+/// Rule 4: no run under it stays. A child goes only by these rules, so each level holds the
+/// level above it: a run goes after every run of its subtree went, and no run that stays
+/// loses an ancestor (`Actor.session_of`, `Actor.report_to`). The check needs no walk of the
+/// tree, at any depth.
+const NO_CHILD = "NOT EXISTS (SELECT 1 FROM run c WHERE c.parent = r.id)";
+
+/// The ids of one batch after `?3`, at most `?2`, in id order.
+fn select_sql(comptime scope: Scope, comptime tier: Tier) [:0]const u8 {
+    const rules = switch (tier) {
+        .whole => " AND " ++ RESOLVED ++ " AND " ++ NO_CHILD ++ " AND " ++ NO_UNREAD_NOTICE,
+        // Only a run that still has such rows: one scan of each table, not one per run.
+        .partial => " AND NOT " ++ RESOLVED ++ " AND r.id IN (SELECT run FROM event UNION " ++
+            "SELECT sender FROM request UNION SELECT unit FROM search_unit WHERE source = " ++
+            REPORTS ++ ")",
+    };
+    const page = " AND r.id > ?3 ORDER BY r.id LIMIT ?2";
+    return switch (scope) {
+        // From the notice rows: the mail table is read once, not once per run.
+        .live => "SELECT DISTINCT r.id FROM mail m JOIN run r ON r.id = m.run WHERE " ++
+            NOTICE_SETTLED ++ " AND " ++ ENDED ++ " AND " ++ TOLD_LIVE ++ rules ++ page,
+        .legacy => "SELECT r.id FROM run r WHERE " ++ ENDED ++ " AND " ++ TOLD_LEGACY ++
+            " AND r.ended <= ?1 AND NOT EXISTS (SELECT 1 FROM mail m WHERE m.run = r.id AND " ++
+            NOTICE_OPEN ++ ") AND " ++ NO_UNREAD_OLD_NOTICE ++ " AND " ++ TOLD_LEGACY_SETTLED ++
+            rules ++ page,
+    };
+}
+
+/// The text a trimmed folder keeps: the last end notice, else the final answer.
+const REPORT_SQL = "SELECT r.id, coalesce((SELECT m.text FROM mail m WHERE m.run = r.id AND " ++
+    "m.kind = 'child_end' ORDER BY m.id DESC LIMIT 1), r.answer) FROM run r WHERE r.id IN " ++ IDS;
+
+/// Counts (dry) or deletes the rows of the runs that may go, in batches of `BATCH_MAX`, one
+/// transaction each. A run that `actor` holds goes only when its entry agrees (ended, told,
+/// saved) and the actor holds no run under it; the actor then forgets the entry. One call
+/// takes the runs that may go at its start: a parent goes in a later call than its last
+/// child. Texts go in `arena`.
+pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Outcome {
+    var outcome: Outcome = .{};
+    var gone: std.ArrayList(Gone) = .empty;
+    const cutoff = options.now_ms - GRACE_MS;
+    const fts = try table_exists(db, "search_fts");
+    const nets = (try net_holds(db, arena)) orelse {
+        outcome.truncated = true;
+        return outcome;
+    };
+    inline for (.{ Tier.whole, Tier.partial }) |tier| {
+        const sql = switch (options.scope) {
+            inline else => |scope| comptime select_sql(scope, tier),
+        };
+        // Every id of the tier before the first delete: a delete frees the parent of a run,
+        // and a real purge must take the runs that its dry run counted, not more.
+        const ids = try eligible(db, arena, actor, &nets, sql, cutoff, &outcome.truncated);
+        var start: usize = 0;
+        while (start < ids.len) : (start += BATCH_MAX) {
+            const batch = ids[start..@min(start + BATCH_MAX, ids.len)];
+            const json = try ids_json(arena, batch);
+            switch (tier) {
+                .whole => outcome.whole += @intCast(batch.len),
+                .partial => outcome.partial += @intCast(batch.len),
+            }
+            try count_batch(db, json, tier, &outcome.counts);
+            if (options.dry) continue;
+            if (tier == .whole) try reports_of(db, arena, json, &gone);
+            try delete_batch(db, json, tier, fts);
+            if (tier == .whole) {
+                for (batch) |id| actor.forget(id);
+            }
+        }
+    }
+    outcome.gone = try gone.toOwnedSlice(arena);
+    if (options.dry) assert(outcome.gone.len == 0);
+    return outcome;
+}
+
+/// The ids of every page of `sql` that nothing holds, in id order: at most `BATCHES_MAX` pages;
+/// past them `truncated` says that more runs may wait.
+fn eligible(
+    db: Db,
+    arena: Allocator,
+    actor: *Actor,
+    nets: *const NetHolds,
+    sql: [:0]const u8,
+    cutoff: i64,
+    truncated: *bool,
+) Error![]const []const u8 {
+    var ids: std.ArrayList([]const u8) = .empty;
+    var after: []const u8 = "";
+    var pages: u32 = 0;
+    while (true) : (pages += 1) {
+        if (pages >= BATCHES_MAX) {
+            truncated.* = true;
+            break;
+        }
+        const page = try ids_page(db, arena, sql, cutoff, after);
+        if (page.len == 0) break;
+        after = page[page.len - 1];
+        try ids.appendSlice(arena, try held_by_none(arena, actor, nets, page));
+    }
+    return ids.items;
+}
+
+fn table_exists(db: Db, name: []const u8) Error!bool {
+    var statement = try db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, name);
+    return try statement.step();
+}
+
+/// The ids of the next page after `after`, in `arena`.
+fn ids_page(
+    db: Db,
+    arena: Allocator,
+    sql: [:0]const u8,
+    cutoff: i64,
+    after: []const u8,
+) Error![]const []const u8 {
+    var statement = try db.prepare(sql);
+    defer statement.finalize();
+    try statement.bind_int(1, cutoff);
+    try statement.bind_int(2, BATCH_MAX);
+    try statement.bind_text(3, after);
+    var ids: std.ArrayList([]const u8) = try .initCapacity(arena, BATCH_MAX);
+    while (try statement.step()) {
+        if (ids.items.len >= BATCH_MAX) return error.BadRow;
+        ids.appendAssumeCapacity(try arena.dupe(u8, statement.column_text(0)));
+    }
+    return ids.items;
+}
+
+/// The ids whose actor entry, if any, agrees that the run ended, was told and was saved, and
+/// that no run of the actor has as its parent (a child with no row yet holds its parent too),
+/// and that no open operation of a live net names.
+fn held_by_none(
+    arena: Allocator,
+    actor: *Actor,
+    nets: *const NetHolds,
+    page: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    var ids: std.ArrayList([]const u8) = try .initCapacity(arena, page.len);
+    for (page) |id| {
+        if (actor.find(id)) |index| {
+            const entry = &actor.entries.items[index];
+            if (!entry.run.state.terminal()) continue;
+            if (!entry.run.told) continue;
+            if (entry.run.retry_at != 0) continue;
+            if (entry.preparing or entry.unsaved or entry.dirty) continue;
+            if (entry.answer_unsaved != null) continue;
+        }
+        if (has_actor_child(actor, id)) continue;
+        if (nets.names(id)) continue;
+        ids.appendAssumeCapacity(id);
+    }
+    return ids.items;
+}
+
+fn has_actor_child(actor: *const Actor, id: []const u8) bool {
+    for (actor.entries.items) |entry| {
+        if (!entry.gone and std.mem.eql(u8, entry.run.parent, id)) return true;
+    }
+    return false;
+}
+
+/// The worker runs that the open operations of the live nets name. A net reads the run row to
+/// settle its operation (host/net_driver.zig, `resolve_worker`, `resolve_wait`): with the row
+/// gone a `wait` never settles, and a `worker` operation starts its worker again.
+const NetHolds = struct {
+    /// For each open operation, the run id that it starts if its handler is `worker`.
+    workers: []const []const u8 = &.{},
+    /// The arguments of each open operation: a `wait` lists its runs there.
+    args: []const []const u8 = &.{},
+
+    fn names(holds: *const NetHolds, id: []const u8) bool {
+        for (holds.workers) |worker| {
+            if (std.mem.eql(u8, worker, id)) return true;
+        }
+        for (holds.args) |args| {
+            if (std.mem.find(u8, args, id) != null) return true;
+        }
+        return false;
+    }
+};
+
+/// A net that can still settle an operation.
+const NET_LIVE = "n.state IN ('running', 'paused', 'failed')";
+/// The last checkpoint of the net: it lists the operations open at that event.
+const NET_CHECKPOINT = "coalesce((SELECT max(c.seq) FROM net_event c WHERE c.run = n.id AND " ++
+    "c.kind = 'checkpoint'), 0)";
+/// No later event settled the operation with the number that follows.
+const NET_UNSETTLED = "NOT EXISTS (SELECT 1 FROM net_event s WHERE s.run = n.id AND " ++
+    "s.kind = 'settled' AND s.seq > e.seq AND json_extract(s.data, '$.number') = ";
+/// Owner, net run, number and arguments of each open operation of the live nets: the ones in
+/// the last checkpoint, and the ones fired after it. A firing of a `lua` transition opens no
+/// operation and has no arguments.
+const NET_OPEN_OPS = "SELECT n.owner, n.id, json_extract(j.value, '$.number'), " ++
+    "json_extract(j.value, '$.args') FROM net_run n JOIN net_event e ON e.run = n.id " ++
+    "JOIN json_each(CASE WHEN json_valid(e.data) THEN e.data ELSE '{}' END, '$.ops') j " ++
+    "WHERE " ++ NET_LIVE ++ " AND e.kind = 'checkpoint' AND e.seq = " ++ NET_CHECKPOINT ++
+    " AND " ++ NET_UNSETTLED ++ "json_extract(j.value, '$.number')) " ++
+    "UNION ALL SELECT n.owner, n.id, json_extract(e.data, '$.number'), " ++
+    "json_extract(e.data, '$.args') FROM net_run n JOIN net_event e ON e.run = n.id " ++
+    "WHERE " ++ NET_LIVE ++ " AND e.kind = 'fired' AND json_valid(e.data) AND e.seq > " ++
+    NET_CHECKPOINT ++ " AND coalesce(json_extract(e.data, '$.args'), '') <> '' AND " ++
+    NET_UNSETTLED ++ "json_extract(e.data, '$.number')) LIMIT ?1";
+
+/// Reads the open operations of the live nets from the net log in project.db (docs/workers.md,
+/// "The net log"). A project.db with no net log gives none. Null: more than `NET_OPS_MAX`.
+fn net_holds(db: Db, arena: Allocator) Error!?NetHolds {
+    if (!try table_exists(db, "net_run") or !try table_exists(db, "net_event")) return .{};
+    var statement = try db.prepare(NET_OPEN_OPS);
+    defer statement.finalize();
+    try statement.bind_int(1, NET_OPS_MAX + 1);
+    var workers: std.ArrayList([]const u8) = .empty;
+    var args: std.ArrayList([]const u8) = .empty;
+    while (try statement.step()) {
+        if (workers.items.len >= NET_OPS_MAX) return null;
+        const op_id = try arena.print("{s}.{d}", .{
+            statement.column_text(1),
+            statement.column_int(2),
+        });
+        var buffer: [19]u8 = undefined;
+        const worker = run_module.request_run_id(&buffer, statement.column_text(0), op_id);
+        try workers.append(arena, try arena.dupe(u8, worker));
+        try args.append(arena, try arena.dupe(u8, statement.column_text(3)));
+    }
+    return .{ .workers = workers.items, .args = args.items };
+}
+
+fn ids_json(arena: Allocator, ids: []const []const u8) Allocator.Error![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, ids, .{});
+}
+
+fn count_batch(
+    db: Db,
+    json: []const u8,
+    tier: Tier,
+    counts: *std.EnumArray(Table, Count),
+) Error!void {
+    inline for (TARGETS) |target| {
+        if (tier == .whole or target.partial) {
+            var statement = try db.prepare("SELECT count(*), coalesce(sum(" ++ target.bytes ++
+                "), 0) FROM " ++ @tagName(target.table) ++ " WHERE " ++ target.where);
+            defer statement.finalize();
+            try statement.bind_text(1, json);
+            if (!try statement.step()) return error.BadRow;
+            const count = counts.getPtr(target.table);
+            count.rows += @intCast(statement.column_int(0));
+            count.bytes += @intCast(statement.column_int(1));
+        }
+    }
+}
+
+fn reports_of(db: Db, arena: Allocator, json: []const u8, gone: *std.ArrayList(Gone)) Error!void {
+    var statement = try db.prepare(REPORT_SQL);
+    defer statement.finalize();
+    try statement.bind_text(1, json);
+    var rows: u32 = 0;
+    while (try statement.step()) : (rows += 1) {
+        if (rows >= BATCH_MAX) return error.BadRow;
+        try gone.append(arena, .{
+            .id = try arena.dupe(u8, statement.column_text(0)),
+            .report = try arena.dupe(u8, statement.column_text(1)),
+        });
+    }
+}
+
+/// The DELETE statements of one batch, in one transaction.
+fn delete_batch(db: Db, json: []const u8, tier: Tier, fts: bool) Error!void {
+    try db.begin_immediate();
+    errdefer db.rollback();
+    if (fts) try delete_one(db, FTS_DELETE, json);
+    inline for (TARGETS) |target| {
+        if (tier == .whole or target.partial) {
+            try delete_one(db, "DELETE FROM " ++ @tagName(target.table) ++ " WHERE " ++
+                target.where, json);
+        }
+    }
+    try db.commit();
+}
+
+fn delete_one(db: Db, sql: [:0]const u8, json: []const u8) Error!void {
+    var statement = try db.prepare(sql);
+    defer statement.finalize();
+    try statement.bind_text(1, json);
+    _ = try statement.step();
+}
+
+/// Deletes every entry of the run folder of `id` under project `root`
+/// (`<root>/.ymir/local/runs/<id>`) except `REPORT_FILE`, then writes `report` there (empty:
+/// none). `all` keeps the whole folder; a missing folder is no error.
+///
+/// It acts in that one folder only. An `id` that is not a run id is `error.BadName`. A run
+/// folder that is a link, or a `REPORT_FILE` that is not a plain file, is `error.NotPlain`, and
+/// nothing changes. A link among the other entries is removed; its target is not touched.
+pub fn trim_folder(
+    io: Io,
+    arena: Allocator,
+    root: []const u8,
+    id: []const u8,
+    report: []const u8,
+    keep: RunFolder,
+) TrimError!void {
+    if (!run_id_valid(id)) return error.BadName;
+    const folder = try paths.run_file(arena, .native, root, .run, id);
+    switch (keep) {
+        .all => return,
+        .report => {},
+    }
+    // No follow: the open of a link fails (`SymLinkLoop`, or `NotDir` on some systems).
+    const options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+    var dir = Io.Dir.cwd().openDir(io, folder, options) catch |err| switch (err) {
+        error.FileNotFound => return,
+        error.SymLinkLoop, error.NotDir => return error.NotPlain,
+        else => |rest| return rest,
+    };
+    defer dir.close(io);
+    // Before the first delete: a refusal changes nothing.
+    const no_follow: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
+    if (dir.statFile(io, REPORT_FILE, no_follow)) |stat| {
+        if (stat.kind != .file) return error.NotPlain;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |rest| return rest,
+    }
+    // Names first: a delete while the iterator reads the folder can skip entries.
+    var names: std.ArrayList([]const u8) = .empty;
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (names.items.len >= ENTRIES_MAX) return error.TooManyEntries;
+        if (std.mem.eql(u8, entry.name, REPORT_FILE)) continue;
+        try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    // `deleteTree` removes a link itself and opens no folder through a link.
+    for (names.items) |name| try dir.deleteTree(io, name);
+    if (report.len == 0) return;
+    // A new file, never an open of the old name: a link put there after the check gets no text.
+    dir.deleteFile(io, REPORT_FILE) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => |rest| return rest,
+    };
+    try dir.writeFile(io, .{
+        .sub_path = REPORT_FILE,
+        .data = report,
+        .flags = .{ .exclusive = true },
+    });
+}
+
+/// A worker run id: `yw_` and letters, digits, `_` or `-`. No separator and no `..` can pass.
+fn run_id_valid(id: []const u8) bool {
+    if (id.len <= "yw_".len or id.len > RUN_ID_BYTES_MAX) return false;
+    if (!std.mem.startsWith(u8, id, "yw_")) return false;
+    for (id) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return false;
+    }
+    return true;
+}
+
+const RUN_ID_BYTES_MAX = 128;
+
+pub const TrimError = error{ TooManyEntries, NotPlain } || paths.Error || Io.Dir.OpenError ||
+    Io.Dir.StatFileError || Io.Dir.Iterator.Error || Io.Dir.DeleteTreeError ||
+    Io.Dir.DeleteFileError || Io.Dir.WriteFileError;
+
+// ---- tests -----------------------------------------------------------------------------
+
+const testing = std.testing;
+const Run = run_module.Run;
+
+const NOW: i64 = 10 * std.time.ms_per_hour;
+const ENDED_AT: i64 = NOW - 2 * GRACE_MS;
+
+fn put_run(db: Db, run: Run) !void {
+    try db_module.run_put(db, testing.allocator, &run, "s1", "the final answer");
+}
+
+/// The end notice of `id` to `recipient`; `delivered` 0: still waiting.
+fn put_notice(db: Db, id: []const u8, recipient: []const u8, delivered: i64) !void {
+    const mail_id = try db_module.mail_send(db, .{
+        .event_kind = .child_end,
+        .child_end = .{ .run = id, .status = .pass, .exit = 0 },
+        .sender = db_module.SENDER_YMIR,
+        .recipient = recipient,
+        .text = "notice of the end",
+    }, ENDED_AT);
+    if (delivered == 0) return;
+    var statement = try db.prepare("UPDATE mail SET read = 1, delivered = ?2 WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, mail_id);
+    try statement.bind_int(2, delivered);
+    _ = try statement.step();
+}
+
+/// The rows of every table that a whole run has, for run `id`.
+fn put_rows(db: Db, id: []const u8) !void {
+    try db_module.event_add(db, ENDED_AT, id, .adopted, "an event");
+    _ = try db_module.mail_send(db, .{
+        .event_kind = .message,
+        .sender = "sup:s1",
+        .recipient = id,
+        .text = "hi",
+    }, 1);
+    const inserts = [_][]const u8{
+        "INSERT INTO request (at, op, sender, run, body) VALUES (1, 'control', ?1, '', 'b')",
+        "INSERT INTO search_doc (source, unit, path, line, title, body) VALUES (" ++ REPORTS ++
+            ", ?1, 'p', 1, 't', 'b')",
+        "INSERT INTO search_unit (source, unit, stamp) VALUES (" ++ REPORTS ++ ", ?1, '1')",
+        "INSERT INTO summary (session, at, through_seq, text) VALUES (?1, 1, 1, 'sum')",
+        "INSERT INTO run_summary (run, project_id, state) VALUES (?1, 'p', 'done')",
+        "INSERT INTO session (id, kind, created) VALUES (?1, 'run', 1)",
+        "INSERT INTO link (a, b, kind) VALUES (?1, 'sup:s1', 'monitor')",
+    };
+    for (inserts) |sql| {
+        var statement = try db.prepare(sql);
+        defer statement.finalize();
+        try statement.bind_text(1, id);
+        _ = try statement.step();
+    }
+}
+
+fn rows_of(db: Db, comptime table: Table, id: []const u8) !i64 {
+    const target = comptime for (TARGETS) |t| {
+        if (t.table == table) break t;
+    } else unreachable;
+    var statement = try db.prepare("SELECT count(*) FROM " ++ @tagName(table) ++ " WHERE " ++
+        target.where);
+    defer statement.finalize();
+    var buffer: [128]u8 = undefined;
+    try statement.bind_text(1, try std.mem.print(&buffer, "[\"{s}\"]", .{id}));
+    _ = try statement.step();
+    return statement.column_int(0);
+}
+
+fn ended_run(id: []const u8) Run {
+    return .{ .id = id, .parent = "sup:s1", .state = .done, .ended_ms = ENDED_AT, .told = true };
+}
+
+fn live(db: Db, arena: Allocator, actor: *Actor, dry: bool) !Outcome {
+    return purge(db, arena, actor, .{ .scope = .live, .dry = dry, .now_ms = NOW });
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a run goes once its end notice was delivered" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    try put_run(t.db, ended_run("yw_a"));
+    try put_rows(t.db, "yw_a");
+    try put_notice(t.db, "yw_a", "sup:s1", ENDED_AT + 1);
+    const held = ended_run("yw_a");
+    try actor.entries.append(testing.allocator, .{ .run = try held.clone(testing.allocator) });
+    const outcome = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(1, outcome.whole);
+    try testing.expectEqual(0, outcome.partial);
+    try testing.expectEqual(1, outcome.gone.len);
+    try testing.expectEqualStrings("yw_a", outcome.gone[0].id);
+    try testing.expectEqualStrings("notice of the end", outcome.gone[0].report);
+    try testing.expectEqual(1, outcome.counts.get(.run).rows);
+    try testing.expectEqual(2, outcome.counts.get(.mail).rows);
+    inline for (comptime std.enums.values(Table)) |table| {
+        try testing.expectEqual(0, try rows_of(t.db, table, "yw_a"));
+    }
+    try testing.expectEqual(null, actor.find("yw_a"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a run whose end notice was not delivered stays" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    try put_run(t.db, ended_run("yw_w"));
+    try put_rows(t.db, "yw_w");
+    try put_notice(t.db, "yw_w", "sup:s1", 0);
+    // Delivered, but inside the grace time.
+    try put_run(t.db, ended_run("yw_f"));
+    try put_notice(t.db, "yw_f", "sup:s1", NOW - GRACE_MS + 1);
+    const outcome = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, outcome.whole);
+    try testing.expectEqual(0, outcome.partial);
+    inline for (comptime std.enums.values(Table)) |table| {
+        try testing.expectEqual(1, try rows_of(t.db, table, "yw_w"));
+    }
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_f"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: an unmerged branch keeps the run until its cleanup ends" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    var run = ended_run("yw_b");
+    run.wt_path = "/w/yw_b";
+    run.cleanup = .waiting;
+    try put_run(t.db, run);
+    try put_rows(t.db, "yw_b");
+    try put_notice(t.db, "yw_b", "sup:s1", ENDED_AT + 1);
+    const first = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, first.whole);
+    try testing.expectEqual(1, first.partial);
+    try testing.expectEqual(0, first.gone.len);
+    try testing.expectEqual(0, try rows_of(t.db, .event, "yw_b"));
+    try testing.expectEqual(0, try rows_of(t.db, .request, "yw_b"));
+    try testing.expectEqual(0, try rows_of(t.db, .search_unit, "yw_b"));
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_b"));
+    try testing.expectEqual(2, try rows_of(t.db, .mail, "yw_b"));
+    try testing.expectEqual(1, try rows_of(t.db, .session, "yw_b"));
+    // The cleanup removes the worktree and ends: the rest goes.
+    run.cleanup = .done;
+    run.wt_path = "";
+    try put_run(t.db, run);
+    const second = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(1, second.whole);
+    try testing.expectEqual(0, try rows_of(t.db, .run, "yw_b"));
+    try testing.expectEqual(0, try rows_of(t.db, .mail, "yw_b"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a dry run counts the rows and changes nothing" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    try put_run(t.db, ended_run("yw_a"));
+    try put_rows(t.db, "yw_a");
+    try put_notice(t.db, "yw_a", "sup:s1", ENDED_AT + 1);
+    var waits = ended_run("yw_b");
+    waits.wt_path = "/w/yw_b";
+    waits.cleanup = .waiting;
+    try put_run(t.db, waits);
+    try put_rows(t.db, "yw_b");
+    try put_notice(t.db, "yw_b", "sup:s1", ENDED_AT + 1);
+    const outcome = try live(t.db, arena_state.allocator(), &actor, true);
+    try testing.expectEqual(1, outcome.whole);
+    try testing.expectEqual(1, outcome.partial);
+    try testing.expectEqual(0, outcome.gone.len);
+    try testing.expectEqual(1, outcome.counts.get(.run).rows);
+    try testing.expectEqual(2, outcome.counts.get(.event).rows);
+    try testing.expectEqual(2, outcome.counts.get(.search_doc).rows);
+    try testing.expectEqual(2, outcome.counts.get(.mail).rows);
+    try testing.expect(outcome.counts.get(.run).bytes > 0);
+    try testing.expectEqual(2 * "an event".len, outcome.counts.get(.event).bytes);
+    for ([_][]const u8{ "yw_a", "yw_b" }) |id| {
+        inline for (comptime std.enums.values(Table)) |table| {
+            const expected: i64 = if (table == .mail) 2 else 1;
+            try testing.expectEqual(expected, try rows_of(t.db, table, id));
+        }
+    }
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: rows from before the told mark go only through the maintenance" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    try t.db.exec("INSERT INTO run (id, parent, state, created, ended, data) VALUES " ++
+        "('yw_old', 'sup:s1', 'done', 1, 2, '{\"id\":\"yw_old\"}')");
+    const automatic = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, automatic.whole);
+    const maintenance = try purge(t.db, arena_state.allocator(), &actor, .{
+        .scope = .legacy,
+        .dry = false,
+        .now_ms = NOW,
+    });
+    try testing.expectEqual(1, maintenance.whole);
+    try testing.expectEqual(0, try rows_of(t.db, .run, "yw_old"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a parent stays while a child can still report to it" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    try put_run(t.db, ended_run("yw_p"));
+    try put_notice(t.db, "yw_p", "sup:s1", ENDED_AT + 1);
+    try put_run(t.db, .{ .id = "yw_c", .parent = "yw_p", .state = .running });
+    const outcome = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, outcome.whole);
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_p"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a trimmed run folder keeps only its report" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_a/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/session.db", .data = "db" });
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/sub/log", .data = "log" });
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/" ++ REPORT_FILE, .data = "old" });
+    // A link among the entries goes; the folder it names stays whole.
+    try tmp.dir.createDirPath(io, "victim");
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "user data" });
+    try tmp.dir.symLink(io, "../../../../victim", RUNS ++ "yw_a/link", .{ .is_directory = true });
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_k");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_k/session.db", .data = "db" });
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    try trim_folder(io, arena, root, "yw_a", "the report", .report);
+    _ = try tmp.dir.statFile(io, "victim/keep.txt", .{});
+    var dir = try tmp.dir.openDir(io, RUNS ++ "yw_a", .{ .iterate = true });
+    defer dir.close(io);
+    var names: u32 = 0;
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |entry| {
+        try testing.expectEqualStrings(REPORT_FILE, entry.name);
+        names += 1;
+    }
+    try testing.expectEqual(1, names);
+    const report_path = RUNS ++ "yw_a/" ++ REPORT_FILE;
+    const kept = try tmp.dir.readFileAlloc(io, report_path, arena, .limited(64));
+    try testing.expectEqualStrings("the report", kept);
+    // `all` keeps the folder; a missing folder is no error.
+    try trim_folder(io, arena, root, "yw_k", "r", .all);
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_k/session.db", .{});
+    try trim_folder(io, arena, root, "yw_none", "r", .report);
+}
+
+/// The run folders under a test project root.
+const RUNS = ".ymir/local/runs/";
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a trim acts only on the folder of a run id" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_k");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_k/session.db", .data = "db" });
+    try tmp.dir.createDirPath(io, ".ymir/local/sessions/s_1");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/sessions/s_1/session.db", .data = "db" });
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const bad = [_][]const u8{ "", ".", "..", "yw_", "yw_k/../yw_k", "../sessions/s_1", "s_1" };
+    for (bad) |id| {
+        try testing.expectError(error.BadName, trim_folder(io, arena, root, id, "r", .report));
+        try testing.expectError(error.BadName, trim_folder(io, arena, root, id, "r", .all));
+    }
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_k/session.db", .{});
+    _ = try tmp.dir.statFile(io, ".ymir/local/sessions/s_1/session.db", .{});
+}
+
+fn int_of(db: Db, sql: [:0]const u8) !i64 {
+    var statement = try db.prepare(sql);
+    defer statement.finalize();
+    if (!try statement.step()) return error.BadRow;
+    return statement.column_int(0);
+}
+
+fn legacy(db: Db, arena: Allocator, actor: *Actor) !Outcome {
+    return purge(db, arena, actor, .{ .scope = .legacy, .dry = false, .now_ms = NOW });
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a run stays while an end notice waits unread at it" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    // A done parent still hears its child (`Actor.report_to`): the notice waits at it.
+    try put_run(t.db, ended_run("yw_p"));
+    try put_notice(t.db, "yw_p", "sup:s1", ENDED_AT + 1);
+    var child = ended_run("yw_c");
+    child.parent = "yw_p";
+    try put_run(t.db, child);
+    try put_notice(t.db, "yw_c", "yw_p", 0);
+    // The notice of a run whose own parent row is gone waits at yw_q.
+    try put_run(t.db, ended_run("yw_q"));
+    try put_notice(t.db, "yw_q", "sup:s1", ENDED_AT + 1);
+    var far = ended_run("yw_d");
+    far.parent = "yw_gone";
+    try put_run(t.db, far);
+    try put_notice(t.db, "yw_d", "yw_q", 0);
+    // A told run with no notice row: nothing shows that its notice reached a reader.
+    try put_run(t.db, ended_run("yw_t"));
+    const unread = "SELECT count(*) FROM mail WHERE kind = 'child_end' AND read = 0";
+    const first = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, first.whole);
+    try testing.expectEqual(2, try int_of(t.db, unread));
+    const second = try legacy(t.db, arena_state.allocator(), &actor);
+    try testing.expectEqual(0, second.whole);
+    try testing.expectEqual(2, try int_of(t.db, unread));
+    inline for (.{ "yw_p", "yw_c", "yw_q", "yw_d", "yw_t" }) |id| {
+        try testing.expectEqual(1, try rows_of(t.db, .run, id));
+    }
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: the maintenance keeps an old run whose untyped notice is unread" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    try t.db.exec("INSERT INTO run (id, parent, state, created, ended, data, answer) VALUES " ++
+        "('yw_old', 'sup:s1', 'done', 1, 2, '{\"id\":\"yw_old\"}', 'the answer')");
+    try t.db.exec("INSERT INTO mail (at, sender, recipient, text) VALUES (2, 'ymir', " ++
+        "'sup:s1', '[ymir_worker completed] **worker** (runId `yw_old`, exit 0)')");
+    const first = try legacy(t.db, arena_state.allocator(), &actor);
+    try testing.expectEqual(0, first.whole);
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_old"));
+    // Its reader took the notice: the run goes.
+    try t.db.exec("UPDATE mail SET read = 1");
+    const second = try legacy(t.db, arena_state.allocator(), &actor);
+    try testing.expectEqual(1, second.whole);
+    try testing.expectEqual(0, try rows_of(t.db, .run, "yw_old"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a worktree that a person keeps holds its run row" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    // `keep` sets the cleanup to done and leaves the worktree and its path (actor.zig).
+    var run = ended_run("yw_k");
+    run.wt_path = "/w/yw_k";
+    run.cleanup = .done;
+    try put_run(t.db, run);
+    try put_rows(t.db, "yw_k");
+    try put_notice(t.db, "yw_k", "sup:s1", ENDED_AT + 1);
+    const first = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, first.whole);
+    try testing.expectEqual(1, first.partial);
+    try testing.expectEqual(0, first.gone.len);
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_k"));
+    try testing.expectEqual(1, try rows_of(t.db, .session, "yw_k"));
+    try testing.expectEqual(2, try rows_of(t.db, .mail, "yw_k"));
+    // A later cleanup removes the worktree and clears the path (cleanup.zig): the run goes.
+    run.wt_path = "";
+    try put_run(t.db, run);
+    const second = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(1, second.whole);
+    try testing.expectEqual(0, try rows_of(t.db, .run, "yw_k"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a parent stays while a run under it stays" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    const parent = ended_run("yw_p");
+    try put_run(t.db, parent);
+    try put_notice(t.db, "yw_p", "sup:s1", ENDED_AT + 1);
+    // Its child ended and waits for its cleanup; a run under the child still runs.
+    var child = ended_run("yw_c");
+    child.parent = "yw_p";
+    child.wt_path = "/w/yw_c";
+    child.cleanup = .waiting;
+    try put_run(t.db, child);
+    try put_notice(t.db, "yw_c", "yw_p", ENDED_AT + 1);
+    const grand: Run = .{ .id = "yw_g", .parent = "yw_c", .state = .running };
+    try put_run(t.db, grand);
+    for ([_]Run{ parent, child, grand }) |run| {
+        try actor.entries.append(testing.allocator, .{ .run = try run.clone(testing.allocator) });
+    }
+    // The actor holds a run under yw_h that has no row yet.
+    const holder = ended_run("yw_h");
+    try put_run(t.db, holder);
+    try put_notice(t.db, "yw_h", "sup:s1", ENDED_AT + 1);
+    const unsaved: Run = .{ .id = "yw_n", .parent = "yw_h", .state = .queued };
+    for ([_]Run{ holder, unsaved }) |run| {
+        try actor.entries.append(testing.allocator, .{ .run = try run.clone(testing.allocator) });
+    }
+    const outcome = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(0, outcome.whole);
+    inline for (.{ "yw_p", "yw_c", "yw_g", "yw_h" }) |id| {
+        try testing.expectEqual(1, try rows_of(t.db, .run, id));
+    }
+    try testing.expectEqualStrings("s1", actor.session_of(actor.find("yw_g").?));
+    try testing.expectEqualStrings("s1", actor.session_of(actor.find("yw_c").?));
+    try testing.expectEqualStrings("s1", actor.session_of(actor.find("yw_n").?));
+    try testing.expect(actor.find(actor.report_to(actor.find("yw_c").?)) != null);
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a purge takes the runs its dry run counted; a parent follows later" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    // The child and 63 other runs fill the first batch; the parent sorts into the second.
+    var child = ended_run("yw_a00");
+    child.parent = "yw_z";
+    try put_run(t.db, child);
+    try put_notice(t.db, "yw_a00", "yw_z", ENDED_AT + 1);
+    var buffer: [8]u8 = undefined;
+    for (0..BATCH_MAX) |n| {
+        const id = try std.mem.print(&buffer, "yw_b{d:0>2}", .{n});
+        try put_run(t.db, ended_run(id));
+        try put_notice(t.db, id, "sup:s1", ENDED_AT + 1);
+    }
+    try put_run(t.db, ended_run("yw_z"));
+    try put_notice(t.db, "yw_z", "sup:s1", ENDED_AT + 1);
+    const dry = try live(t.db, arena_state.allocator(), &actor, true);
+    try testing.expectEqual(BATCH_MAX + 1, dry.whole);
+    const first = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(dry.whole, first.whole);
+    try testing.expectEqual(dry.counts.get(.mail).rows, first.counts.get(.mail).rows);
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_z"));
+    try testing.expectEqual(0, try rows_of(t.db, .run, "yw_a00"));
+    const second = try live(t.db, arena_state.allocator(), &actor, false);
+    try testing.expectEqual(1, second.whole);
+    try testing.expectEqualStrings("yw_z", second.gone[0].id);
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a trim refuses a run folder that is a link" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    try tmp.dir.createDirPath(io, "victim");
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "user data" });
+    try tmp.dir.createDirPath(io, RUNS);
+    try tmp.dir.symLink(io, "../../../victim", RUNS ++ "yw_s", .{ .is_directory = true });
+    // The link works: the file shows through it.
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_s/keep.txt", .{});
+    try testing.expectError(error.NotPlain, trim_folder(io, arena, root, "yw_s", "", .report));
+    try testing.expectError(error.NotPlain, trim_folder(io, arena, root, "yw_s", "r", .report));
+    _ = try tmp.dir.statFile(io, "victim/keep.txt", .{});
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "victim/" ++ REPORT_FILE, .{}),
+    );
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a trim never writes through a report that is a link" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "outside" });
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_r");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_r/session.db", .data = "db" });
+    const link = RUNS ++ "yw_r/" ++ REPORT_FILE;
+    try tmp.dir.symLink(io, "../../../../outside.txt", link, .{});
+    const shown = try tmp.dir.readFileAlloc(io, link, arena, .limited(64));
+    try testing.expectEqualStrings("outside", shown);
+    const trimmed = trim_folder(io, arena, root, "yw_r", "the report", .report);
+    try testing.expectError(error.NotPlain, trimmed);
+    const text = try tmp.dir.readFileAlloc(io, "outside.txt", arena, .limited(64));
+    try testing.expectEqualStrings("outside", text);
+    // The refusal came before the first delete.
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_r/session.db", .{});
+    const still = try tmp.dir.statFile(io, link, .{ .follow_symlinks = false });
+    try testing.expectEqual(.sym_link, still.kind);
+}

@@ -12,6 +12,8 @@ const FakeClock = @import("../clock.zig").FakeClock;
 const store = @import("../store/store.zig");
 const workers_db = @import("../workers/db.zig");
 const run_module = @import("../workers/run.zig");
+const lifetime = @import("../workers/lifetime.zig");
+const Actor = @import("../workers/actor.zig");
 const nets = @import("../nets/root.zig");
 const engine = nets.engine;
 
@@ -801,4 +803,155 @@ test "net_driver: dispatches an unstarted worker op to its runner, not a running
     );
     _ = driver.drive_and_rearm(&projects);
     try testing.expectEqual(@as(u32, 1), drives.count);
+}
+const NET_WAIT_TWO =
+    \\# net wait_two
+    \\
+    \\## Purpose
+    \\
+    \\Wait for a fast worker run and a slow one.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| pending | - | - |
+    \\| ended | - | - |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| await_both | pending | ended | wait | - |
+    \\
+    \\## Code
+    \\
+    \\```lua await_both.run
+    \\return {runs = {tok.pending, "yw_slow"}}
+    \\```
+    \\
+    \\```lua await_both.done
+    \\return {ended = {res.outcome}}
+    \\```
+    \\
+;
+
+/// A run that ended at `now_ms` with its end notice delivered to `owner`.
+fn seed_told_run(
+    gpa: Allocator,
+    db: store.Db,
+    id: []const u8,
+    owner: []const u8,
+    now_ms: i64,
+) !void {
+    const run: run_module.Run = .{
+        .id = id,
+        .parent = owner,
+        .state = .done,
+        .report = .pass,
+        .created_ms = now_ms,
+        .ended_ms = now_ms,
+        .result = "ok",
+        .told = true,
+    };
+    try workers_db.run_put(db, gpa, &run, owner, null);
+    const mail_id = try workers_db.mail_send(db, .{
+        .event_kind = .child_end,
+        .child_end = .{ .run = id, .status = .pass, .exit = 0 },
+        .sender = workers_db.SENDER_YMIR,
+        .recipient = owner,
+        .text = "notice of the end",
+    }, now_ms);
+    var statement = try db.prepare("UPDATE mail SET read = 1, delivered = ?2 WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, mail_id);
+    try statement.bind_int(2, now_ms + 1);
+    _ = try statement.step();
+}
+
+fn run_rows(db: store.Db, id: []const u8) !i64 {
+    var statement = try db.prepare("SELECT count(*) FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return error.BadRow;
+    return statement.column_int(0);
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "net_driver: a purge keeps the worker runs that an open net operation names" {
+    const gpa = testing.allocator;
+    var test_db = try TestDb.init();
+    defer test_db.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const DriveCounter = struct {
+        count: u32 = 0,
+
+        fn record(context: *anyopaque, _: u32, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.count += 1;
+            return true;
+        }
+    };
+
+    var fake: FakeClock = .{ .monotonic = 1_000 * std.time.ns_per_ms, .wall = 10_000 };
+    var loop = try Loop.init(gpa, testing.io, fake.clock(), .{});
+    defer loop.deinit();
+    var drives: DriveCounter = .{};
+    var driver = net_driver.Driver.init(
+        gpa,
+        testing.io,
+        &loop,
+        fake.clock(),
+        host.token(.net_timer, 0, 0, 0),
+        null,
+    );
+    driver.drive_runner = .{ .context = &drives, .drive_fn = DriveCounter.record };
+    defer driver.deinit();
+    const projects = [_]net_driver.ProjectDb{.{ .index = 0, .db = test_db.db }};
+    var actor: Actor = .init(gpa, .{});
+    defer actor.deinit();
+    const owner = "sup:s_owner";
+    const purge_options: lifetime.Options = .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = fake.wall + 2 * lifetime.GRACE_MS,
+    };
+
+    // A wait on two runs: the fast one ended and its notice was delivered; the slow one runs.
+    try seed_told_run(gpa, test_db.db, "yw_fast", owner, fake.wall);
+    try seed_worker_run(gpa, test_db.db, "yw_slow", owner, .running, .none, fake.wall);
+    const pending = [_]engine.StartToken{.{ .place = "pending", .token = "\"yw_fast\"" }};
+    try start_net(gpa, test_db.db, "nr_two", NET_WAIT_TWO, &pending, owner, fake.wall);
+    // A worker operation: the runner starts its run, which ends before the next drive.
+    const task = [_]engine.StartToken{.{ .place = "task", .token = "\"build\"" }};
+    try start_net(gpa, test_db.db, "nr_op", NET_WORKER_OP, &task, owner, fake.wall);
+    const first = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(0, first.settled);
+    try testing.expectEqual(1, drives.count);
+    var id_buf: [19]u8 = undefined;
+    const started = run_module.request_run_id(&id_buf, owner, "nr_op.1");
+    try seed_told_run(gpa, test_db.db, started, owner, fake.wall);
+
+    // Both operations are open: their runs stay.
+    const held = try lifetime.purge(test_db.db, arena, &actor, purge_options);
+    try testing.expectEqual(0, held.whole);
+    try testing.expectEqual(1, try run_rows(test_db.db, "yw_fast"));
+    try testing.expectEqual(1, try run_rows(test_db.db, started));
+
+    // The slow run ends: the wait settles with both, and the worker operation settles with
+    // its run. No operation goes to the runner a second time.
+    try seed_worker_run(gpa, test_db.db, "yw_slow", owner, .done, .pass, fake.wall);
+    const second = driver.drive_and_rearm(&projects);
+    try testing.expectEqual(2, second.settled);
+    try testing.expectEqual(2, second.finished);
+    try testing.expectEqual(1, drives.count);
+
+    // The nets ended: the runs go.
+    const freed = try lifetime.purge(test_db.db, arena, &actor, purge_options);
+    try testing.expectEqual(2, freed.whole);
+    try testing.expectEqual(0, try run_rows(test_db.db, "yw_fast"));
+    try testing.expectEqual(0, try run_rows(test_db.db, started));
 }

@@ -253,6 +253,9 @@ pub const Key = enum(u8) {
 
 pub const KeepAwake = enum { when_working, never };
 
+/// What a worker run's folder keeps after the run went: its final report, or all of it.
+pub const WorkerRunFolder = enum { report, all };
+
 pub const IDLE_ALARM_DEFAULT_MIN: u32 = 20;
 
 /// Every setting by its key: its check, its default and the layers that may set it.

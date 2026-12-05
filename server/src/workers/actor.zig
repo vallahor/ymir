@@ -314,6 +314,8 @@ pub const Entry = struct {
     saved_ms: i64 = 0,
     /// The state that the last row write saved; null: no write yet.
     saved: ?State = null,
+    /// Its rows left project.db (lifetime.zig): no lookup finds it, and nothing writes it.
+    gone: bool = false,
 };
 
 /// The fields of a run that its update to clients (`worker.updated`) shows.
@@ -376,9 +378,17 @@ pub fn deinit(actor: *Actor) void {
 
 pub fn find(actor: *const Actor, id: []const u8) ?u32 {
     for (actor.entries.items, 0..) |entry, index| {
+        if (entry.gone) continue;
         if (std.mem.eql(u8, entry.run.id, id)) return @intCast(index);
     }
     return null;
+}
+
+/// Forgets the entry of run `id`: its rows left project.db (lifetime.zig). The entry keeps its
+/// place, so the indices of the other entries stay.
+pub fn forget(actor: *Actor, id: []const u8) void {
+    const index = actor.find(id) orelse return;
+    actor.entries.items[index].gone = true;
 }
 
 pub fn get(actor: *Actor, index: u32) *Run {
