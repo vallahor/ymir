@@ -86,7 +86,7 @@ const MARKDOWN_SAMPLE =
     "## Shared Markdown\n" ++
     "Use **bold**, `code`, and [docs](https://ziglang.org).\n" ++
     "- [x] One parser\n" ++
-    "- [ ] Document mode\n" ++
+    "- [x] Document mode\n" ++
     "> Quoted note\n" ++
     "---\n" ++
     "```zig\nconst ok = true;\n```\n" ++
@@ -147,7 +147,12 @@ pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
 fn section_markdown() Element {
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
         .child(Label.h3("Markdown"))
-        .child(Markdown.new(MARKDOWN_SAMPLE).tag("comp_kit_markdown"));
+        .child(Markdown.new(MARKDOWN_SAMPLE).tag("comp_kit_markdown"))
+        .child(Markdown.with_options(
+        "### Document preview\n" ++
+            "Scrollable documents share `Markdown.Document` with `.mode = .document`.",
+        .{ .mode = .document, .tag = "comp_kit_markdown_doc" },
+    ));
 }
 
 fn section_buttons(page: *Page, cx: *Cx) Element {

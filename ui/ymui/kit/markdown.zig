@@ -12,10 +12,13 @@ const elements = @import("../elements.zig");
 const id_file = @import("../id.zig");
 const markdown = @import("../markdown.zig");
 const metrics = @import("../metrics.zig");
+const scroll_file = @import("../scroll.zig");
+const text_wrap = @import("../text_wrap.zig");
 const tooltip = @import("../tooltip.zig");
 const Clipboard = @import("clipboard.zig");
 const Gap = @import("gap.zig");
 const IconButton = @import("icon_button.zig");
+const OverlayBar = @import("overlay_bar.zig");
 
 const assert = std.debug.assert;
 const ColorToken = command.ColorToken;
@@ -1274,6 +1277,7 @@ fn draw_standalone_fence(
         );
     }
     const line_h = ctx.text_size(.mono, "x").height + ctx.metrics.gap(.xs);
+    const is_diff = std.ascii.eqlIgnoreCase(lang, "diff");
     for (code_lines[0..code_count], 0..) |ln, i| {
         const lane_key = (@as(u64, block_idx) << 16) | (i + 1);
         const lane_id = try ctx.make_id(@src(), .{ .number = lane_key });
@@ -1281,7 +1285,13 @@ fn draw_standalone_fence(
             ctx,
             div().with_id(lane_id).w(.grow).h(.{ .fixed = line_h }).child(Gap.w(pad_x)),
         );
-        try draw_code_line(ctx, lines.bytes(ln), 0, ln.start, &.{}, .text, marks);
+        const raw = lines.bytes(ln);
+        const line_color: ColorToken = if (is_diff and raw.len > 0) switch (raw[0]) {
+            '+' => .success,
+            '-' => .danger,
+            else => .text,
+        } else .text;
+        try draw_code_line(ctx, raw, 0, ln.start, &.{}, line_color, marks);
         lane_tree.end(ctx);
     }
     try Gap.put_h(ctx, @src(), markdown.CODE_PAD_Y * scale);
@@ -1392,4 +1402,1698 @@ fn draw_standalone_table(
         }
     }
     return next_line;
+}
+
+// ============================================================================
+// Scrollable laid-out Document view (.mode = .document)
+// ============================================================================
+
+pub const DocumentError = Error || std.mem.Allocator.Error;
+
+const DOC_LINES_MAX: u32 = 8192;
+const TABLE_CELL_LINES_MAX: u16 = 32;
+const CUSTOM_FENCE_MAX: u16 = 16;
+const CUSTOM_FENCE_LINES_MAX: u32 = 128;
+const CUSTOM_LABEL_BYTES_MAX: usize = 256;
+const CUSTOM_HEADER_HEIGHT: f32 = 34;
+const CUSTOM_CHROME_HEIGHT: f32 = 40;
+const DOC_COPY_BYTES_MAX: usize = 256 << 10;
+const DOC_RUNS_MAX: usize = 512;
+const DOC_SKIPS_MAX: usize = 512;
+const WHEEL_PX: f32 = 24;
+const PENDING_URL_BYTES_MAX: usize = 2048;
+const PENDING_PATH_BYTES_MAX: usize = 1024;
+const VISIBLE_BUDGET_MAX: u16 = 256;
+
+/// Optional plugin for custom closed code fences (for example, diagram renderers).
+pub const FencePlugin = struct {
+    measure: *const fn (ctx: *const Context, language: []const u8, body: []const u8) ?f32,
+    draw: *const fn (
+        ctx: *Context,
+        language: []const u8,
+        body: []const u8,
+        width: f32,
+        height: f32,
+    ) Error!void,
+};
+
+/// Optional predicate checking whether a path span refers to an existing workspace file.
+pub const PathCheck = struct {
+    ptr: *const anyopaque,
+    exists: *const fn (ptr: *const anyopaque, path: []const u8) bool,
+
+    pub fn knows(check: PathCheck, text: []const u8) bool {
+        return check.exists(check.ptr, markdown.split_line(text).path);
+    }
+};
+
+pub const DocumentOptions = struct {
+    mode: Mode = .document,
+    tag: []const u8 = DEFAULT_TAG,
+    scroll_tag: []const u8 = "markdown_body",
+    document_key: []const u8 = "",
+    wheel_area: Id = .none,
+    focused: bool = false,
+    wrap_lines: bool = false,
+    has_dialog: bool = false,
+    paths: ?PathCheck = null,
+    fence_plugin: ?FencePlugin = null,
+};
+
+const DocLineKind = enum(u8) {
+    text,
+    heading,
+    list,
+    quote,
+    rule,
+    language,
+    code,
+    table_head,
+    table_body,
+    custom_fence,
+};
+
+const DocLine = struct {
+    kind: DocLineKind = .text,
+    start: u32 = 0,
+    len: u32 = 0,
+    piece_start: u32 = 0,
+    piece_end: u32 = 0,
+    block_start: u32 = 0,
+    heading_level: u8 = 0,
+    table_lines: u16 = 1,
+    custom_index: u16 = 0,
+    lang_start: u32 = 0,
+    lang_len: u16 = 0,
+    fence_icon: FileIcon = .default,
+    continued: bool = false,
+};
+
+const CustomFenceEntry = struct {
+    diagram_height: f32 = 0,
+    source_height: f32 = 0,
+};
+
+const DocBand = struct {
+    before: f32 = 0,
+    body: f32 = 0,
+    after: f32 = 0,
+
+    fn total(b: DocBand) f32 {
+        return b.before + b.body + b.after;
+    }
+};
+
+const DocGrid = struct {
+    widths: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
+    minimums: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
+    total: f32 = 0,
+
+    fn measure(
+        grid: *DocGrid,
+        cells: *const markdown.TableCells,
+        measure_fn: context.MeasureText,
+        scale: f32,
+        density: f32,
+        paths: ?PathCheck,
+        head: bool,
+    ) void {
+        var buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        const role: TextRole = if (head) .bold else .ui;
+        const pads = 2 * rich.TABLE_PAD_X * scale;
+        for (cells.values[0..cells.count], 0..) |cell, i| {
+            const shown = markdown.clip_utf8(cell, LINE_BYTES_MAX);
+            const size = measure_fn.function(measure_fn.renderer, role, shown);
+            const inf = std.math.inf(f32);
+            const runs = doc_cell_runs(measure_fn, scale, paths, shown, head, inf, &buffer);
+            const extent = doc_runs_extent(measure_fn, shown, runs);
+            const natural = doc_cell_content(density, @max(size.width, extent.natural)) + pads;
+            const min_w = doc_cell_content(density, extent.word) + pads;
+            grid.widths[i] = @max(grid.widths[i], natural);
+            grid.minimums[i] = @max(grid.minimums[i], min_w);
+        }
+    }
+
+    fn fit(grid: *DocGrid, count: u8, width: f32) void {
+        const widths = grid.widths[0..count];
+        const minimums = grid.minimums[0..count];
+        var natural: f32 = 0;
+        var least: f32 = 0;
+        for (widths, minimums) |column, *minimum| {
+            minimum.* = @min(minimum.*, column);
+            natural += column;
+            least += minimum.*;
+        }
+        if (natural > width) {
+            if (least >= width) {
+                for (widths, minimums) |*column, minimum| column.* = minimum * width / least;
+            } else {
+                const share = (width - least) / (natural - least);
+                for (widths, minimums) |*column, minimum| {
+                    column.* = minimum + (column.* - minimum) * share;
+                }
+            }
+        }
+        grid.total = 0;
+        for (widths) |column| grid.total += column;
+    }
+
+    fn inner(grid: *const DocGrid, column: usize, scale: f32) f32 {
+        return @max(grid.widths[column] - 2 * rich.TABLE_PAD_X * scale, 1);
+    }
+};
+
+const DocSelRun = struct {
+    box: Id,
+    start: u32,
+    end: u32,
+    role: TextRole = .ui,
+    left_inset: f32 = 0,
+    scroll_x: f32 = 0,
+    clipped_code: bool = false,
+};
+
+const DocSelection = struct {
+    anchor: ?u32 = null,
+    end: ?u32 = null,
+    capture: Id = .none,
+    layout: u64 = 0,
+    runs: [DOC_RUNS_MAX]DocSelRun = undefined,
+    count: u32 = 0,
+    skips: [DOC_SKIPS_MAX]Id = undefined,
+    skip_count: u32 = 0,
+    clicks: u8 = 0,
+    last_click_ms: u64 = 0,
+    last_click_pos: metrics.Point = .{ .x = 0, .y = 0 },
+    drag_mode: enum(u8) { char, word, para } = .char,
+    drag_lo: u32 = 0,
+    drag_hi: u32 = 0,
+
+    fn clear(s: *DocSelection) void {
+        s.anchor = null;
+        s.end = null;
+        s.capture = .none;
+        s.count = 0;
+        s.skip_count = 0;
+        s.layout = 0;
+    }
+
+    fn begin(s: *DocSelection, ctx: *const Context) void {
+        s.count = 0;
+        s.skip_count = 0;
+        s.layout = ctx.frame_index + 1;
+    }
+
+    fn add_skip(s: *DocSelection, id: Id) void {
+        if (id == .none or s.skip_count >= s.skips.len) return;
+        s.skips[s.skip_count] = id;
+        s.skip_count += 1;
+    }
+
+    fn add_run(s: *DocSelection, run: DocSelRun) void {
+        if (s.count >= s.runs.len or run.end <= run.start) return;
+        if (run.end - run.start > LINE_BYTES_MAX) return;
+        s.runs[s.count] = run;
+        s.count += 1;
+    }
+
+    fn ordered(s: *const DocSelection, body_len: usize) ?MarkSpan {
+        const a = s.anchor orelse return null;
+        const b = s.end orelse return null;
+        const lo = @min(a, b);
+        const hi = @min(@max(a, b), @as(u32, @intCast(body_len)));
+        if (lo >= hi) return null;
+        return .{ .start = lo, .end = hi };
+    }
+
+    fn over_skip(s: *const DocSelection, ctx: *const Context, point: metrics.Point) bool {
+        for (s.skips[0..s.skip_count]) |skip_id| {
+            const target = ctx.target_of(skip_id) orelse continue;
+            if (target.box.contains(point)) return true;
+        }
+        return false;
+    }
+
+    fn hit(
+        s: *const DocSelection,
+        ctx: *const Context,
+        body: []const u8,
+        lane_box: metrics.Rect,
+        p: metrics.Point,
+        dragging: bool,
+    ) ?u32 {
+        if (s.layout != ctx.frame_index) return null;
+        const mouse_y = if (dragging and lane_box.height > 0)
+            std.math.clamp(p.y, lane_box.y + 1, lane_box.y + @max(lane_box.height - 1, 1))
+        else
+            p.y;
+        var best: ?u32 = null;
+        var best_score: f32 = std.math.inf(f32);
+        for (s.runs[0..s.count]) |r| {
+            if (r.end > body.len) continue;
+            const target = ctx.target_of(r.box) orelse continue;
+            const b = target.box;
+            if (b.height <= 0) continue;
+            const dy: f32 = if (mouse_y < b.y)
+                b.y - mouse_y
+            else if (mouse_y > b.y + b.height)
+                mouse_y - (b.y + b.height)
+            else
+                0;
+            const left = b.x + r.left_inset;
+            const right = b.x + b.width;
+            const dx: f32 = if (p.x < left)
+                left - p.x
+            else if (p.x > right)
+                p.x - right
+            else
+                0;
+            const score = dy * 1000 + dx;
+            if (score >= best_score) continue;
+            best_score = score;
+            const slice = body[r.start..r.end];
+            const local_x = (p.x - left) + r.scroll_x;
+            const offset = if (r.clipped_code)
+                doc_byte_at_mono_x(slice, local_x, ctx.text_advance(.mono, " "))
+            else
+                doc_byte_at_x(ctx, r.role, slice, local_x);
+            best = r.start + offset;
+        }
+        return best;
+    }
+
+    fn input(
+        s: *DocSelection,
+        ctx: *Context,
+        body: []const u8,
+        list_id: Id,
+        allow_input: bool,
+    ) Error!void {
+        if (!allow_input or ctx.metrics.unit != .pixel or body.len == 0) return;
+        const lane = ctx.target_of(list_id) orelse return;
+        const lane_box = lane.box;
+        if (s.capture != .none and ctx.capture != s.capture) {
+            s.capture = .none;
+        }
+        for (ctx.frame_events()) |*ev| {
+            if (ev.handled) continue;
+            switch (ev.data) {
+                .mouse => |m| {
+                    if (m.button != .left) continue;
+                    if (m.action == .press) {
+                        if (ctx.match(ev, lane, @src()) != .yes) {
+                            if (s.anchor != null) {
+                                ctx.capture_release(s.capture);
+                                s.capture = .none;
+                                s.anchor = null;
+                                s.end = null;
+                                ctx.refresh(@src());
+                            }
+                            continue;
+                        }
+                        if (s.over_skip(ctx, m.position)) continue;
+                        const pos = s.hit(ctx, body, lane_box, m.position, false) orelse continue;
+                        const clicks: u8 = if (m.clicks >= 2)
+                            @intCast(@min(m.clicks, 3))
+                        else blk: {
+                            const near = @abs(m.position.x - s.last_click_pos.x) <= 6 and
+                                @abs(m.position.y - s.last_click_pos.y) <= 6;
+                            break :blk if (near and ctx.now_ms -| s.last_click_ms <= 450)
+                                @min(s.clicks + 1, 3)
+                            else
+                                1;
+                        };
+                        s.clicks = clicks;
+                        s.last_click_ms = ctx.now_ms;
+                        s.last_click_pos = m.position;
+                        if (clicks == 2) {
+                            const lo, const hi = doc_word_bounds(body, pos);
+                            s.drag_mode = .word;
+                            s.drag_lo = lo;
+                            s.drag_hi = hi;
+                            s.anchor = lo;
+                            s.end = hi;
+                        } else if (clicks >= 3) {
+                            const lo, const hi = doc_para_bounds(body, pos);
+                            s.drag_mode = .para;
+                            s.drag_lo = lo;
+                            s.drag_hi = hi;
+                            s.anchor = lo;
+                            s.end = hi;
+                        } else {
+                            s.drag_mode = .char;
+                            s.anchor = pos;
+                            s.end = pos;
+                        }
+                        s.capture = list_id;
+                        ctx.capture_set(list_id);
+                        ctx.handle(ev, @src());
+                        ctx.refresh(@src());
+                    } else if (m.action == .release and s.capture != .none) {
+                        const in_y = m.position.y >= lane_box.y and
+                            m.position.y <= lane_box.y + lane_box.height;
+                        if (in_y) {
+                            if (s.hit(ctx, body, lane_box, m.position, true)) |pos| {
+                                s.update_drag(body, pos);
+                            }
+                        }
+                        ctx.capture_release(s.capture);
+                        s.capture = .none;
+                        ctx.handle(ev, @src());
+                        ctx.refresh(@src());
+                    }
+                },
+                .motion => |m| {
+                    if (s.capture == .none or m.button != .left) continue;
+                    if (s.hit(ctx, body, lane_box, m.position, true)) |pos| {
+                        s.update_drag(body, pos);
+                        ctx.refresh(@src());
+                    }
+                    ctx.handle(ev, @src());
+                },
+                .key => |k| {
+                    const letter_c = k.code == .codepoint and
+                        (k.codepoint == 'c' or k.codepoint == 'C');
+                    if (letter_c and k.mods.is_command()) {
+                        if (try s.copy_plain(ctx, body)) {
+                            ctx.handle(ev, @src());
+                            ctx.refresh(@src());
+                        }
+                    } else if (k.code == .escape and s.anchor != null) {
+                        ctx.capture_release(s.capture);
+                        s.capture = .none;
+                        s.anchor = null;
+                        s.end = null;
+                        ctx.handle(ev, @src());
+                        ctx.refresh(@src());
+                    }
+                },
+                .focus_lost => {
+                    ctx.capture_release(s.capture);
+                    s.capture = .none;
+                    s.anchor = null;
+                    s.end = null;
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn update_drag(s: *DocSelection, body: []const u8, pos: u32) void {
+        switch (s.drag_mode) {
+            .char => s.end = pos,
+            .word => {
+                const lo, const hi = doc_word_bounds(body, pos);
+                if (lo < s.drag_lo) {
+                    s.anchor = s.drag_hi;
+                    s.end = lo;
+                } else {
+                    s.anchor = s.drag_lo;
+                    s.end = @max(hi, s.drag_hi);
+                }
+            },
+            .para => {
+                const lo, const hi = doc_para_bounds(body, pos);
+                if (lo < s.drag_lo) {
+                    s.anchor = s.drag_hi;
+                    s.end = lo;
+                } else {
+                    s.anchor = s.drag_lo;
+                    s.end = @max(hi, s.drag_hi);
+                }
+            },
+        }
+    }
+
+    fn copy_plain(s: *const DocSelection, ctx: *Context, body: []const u8) Error!bool {
+        const span = s.ordered(body.len) orelse return false;
+        const free = ctx.text.unusedCapacitySlice();
+        var out: std.Io.Writer = .fixed(free[0..@min(free.len, DOC_COPY_BYTES_MAX)]);
+        markdown.write_plain(body, span.start, span.end, &out) catch |err| switch (err) {
+            error.WriteFailed => return false,
+        };
+        const size = out.end;
+        if (size == 0) return false;
+        const start: u32 = @intCast(ctx.text.items.len);
+        ctx.text.items.len += size;
+        ctx.extras.clipboard = .{ .start = start, .len = @intCast(size) };
+        return true;
+    }
+};
+
+fn doc_is_word_byte(b: u8) bool {
+    return std.ascii.isAlphanumeric(b) or b == '_' or b >= 0x80;
+}
+
+fn doc_word_bounds(bytes: []const u8, pos: u32) struct { u32, u32 } {
+    if (bytes.len == 0) return .{ 0, 0 };
+    const len: u32 = @intCast(bytes.len);
+    var idx = @min(pos, len - 1);
+    if (pos == len and idx > 0 and doc_is_word_byte(bytes[idx - 1])) idx -= 1;
+    const want_word = doc_is_word_byte(bytes[idx]);
+    var lo = idx;
+    while (lo > 0 and doc_is_word_byte(bytes[lo - 1]) == want_word and bytes[lo - 1] != '\n') {
+        lo -= 1;
+    }
+    var hi = idx + 1;
+    while (hi < len and doc_is_word_byte(bytes[hi]) == want_word and bytes[hi] != '\n') {
+        hi += 1;
+    }
+    return .{ lo, hi };
+}
+
+fn doc_para_bounds(bytes: []const u8, pos: u32) struct { u32, u32 } {
+    if (bytes.len == 0) return .{ 0, 0 };
+    const len: u32 = @intCast(bytes.len);
+    const idx = @min(pos, len - 1);
+    var lo = idx;
+    while (lo > 0 and bytes[lo - 1] != '\n') lo -= 1;
+    var hi = idx;
+    while (hi < len and bytes[hi] != '\n') hi += 1;
+    return .{ lo, hi };
+}
+
+fn doc_byte_at_x(ctx: *const Context, role: TextRole, slice: []const u8, local_x: f32) u32 {
+    if (local_x <= 0 or slice.len == 0) return 0;
+    var prev_w: f32 = 0;
+    var i: usize = 0;
+    while (i < slice.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(slice[i]) catch 1;
+        const next_i = @min(i + seq_len, slice.len);
+        const next_w = ctx.text_advance(role, slice[0..next_i]);
+        if (local_x < (prev_w + next_w) * 0.5) return @intCast(i);
+        prev_w = next_w;
+        i = next_i;
+    }
+    return @intCast(slice.len);
+}
+
+fn doc_byte_at_mono_x(line: []const u8, local_x: f32, cell_width: f32) u32 {
+    if (local_x <= 0 or cell_width <= 0) return 0;
+    var x: f32 = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const step = @min(seq_len, line.len - i);
+        const adv = if (line[i] == '\t')
+            cell_width * @as(f32, @floatFromInt(rich.TAB_COLUMNS))
+        else
+            cell_width;
+        if (local_x < x + adv * 0.5) return @intCast(i);
+        x += adv;
+        i += step;
+    }
+    return @intCast(line.len);
+}
+
+fn doc_cell_content(density: f32, width: f32) f32 {
+    return (@ceil(width * density - 0.01) + rich.TABLE_BEARING) / density;
+}
+
+fn doc_measure_width(measure: context.MeasureText, bytes: []const u8) f32 {
+    return measure.function(measure.renderer, .ui, bytes).width;
+}
+
+fn doc_plain_runs(
+    bytes: []const u8,
+    role: TextRole,
+    buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
+) []const text_wrap.Run {
+    if (bytes.len == 0) return &.{};
+    buffer[0] = .{ .start = 0, .len = @intCast(bytes.len), .role = role };
+    return buffer[0..1];
+}
+
+fn doc_inline_runs(
+    measure: context.MeasureText,
+    scale: f32,
+    paths: ?PathCheck,
+    bytes: []const u8,
+    max_width: f32,
+    buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
+) []const text_wrap.Run {
+    var parts: markdown.Inline = .init(bytes);
+    var count: u32 = 0;
+    var start: u32 = 0;
+    while (parts.next()) |span| : (start = parts.position) {
+        if (count + 1 == INLINE_SPANS_MAX) {
+            buffer[count] = .{ .start = start, .len = @as(u32, @intCast(bytes.len)) - start };
+            return buffer[0 .. count + 1];
+        }
+        const slice = bytes[span.start..][0..span.len];
+        const path_ok = if (paths) |check| check.knows(slice) else true;
+        const kind: markdown.SpanKind = if (span.kind == .path and !path_ok) .code else span.kind;
+        const role: TextRole = switch (kind) {
+            .code => .mono,
+            .bold => .bold,
+            .text, .link, .italic, .strike, .path => .ui,
+        };
+        buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
+        if (scale > 0) {
+            defer if (buffer[count].box_width) |chip| {
+                if (chip > max_width) {
+                    buffer[count].box_width = null;
+                    buffer[count].role = .mono;
+                    buffer[count].pad = 2 * rich.CODE_PAD * scale;
+                }
+            };
+            buffer[count].box_width = switch (kind) {
+                .code => measure.function(measure.renderer, .mono, slice).width +
+                    2 * rich.CODE_PAD * scale,
+                .path => doc_measure_width(measure, std.fs.path.basenamePosix(slice)) +
+                    (rich.FILE_ICON_SLOT + 2 * rich.FILE_PAD) * scale,
+                .text, .link, .italic, .strike, .bold => null,
+            };
+        }
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+fn doc_cell_runs(
+    measure: context.MeasureText,
+    scale: f32,
+    paths: ?PathCheck,
+    bytes: []const u8,
+    head: bool,
+    max_width: f32,
+    buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
+) []const text_wrap.Run {
+    if (head) return doc_plain_runs(bytes, .bold, buffer);
+    return doc_inline_runs(measure, scale, paths, bytes, max_width, buffer);
+}
+
+const DocExtent = struct { natural: f32 = 0, word: f32 = 0 };
+
+fn doc_runs_extent(
+    measure: context.MeasureText,
+    bytes: []const u8,
+    runs: []const text_wrap.Run,
+) DocExtent {
+    var out: DocExtent = .{};
+    var word: f32 = 0;
+    for (runs) |run| {
+        const part = bytes[run.start..][0..run.len];
+        if (run.box_width) |chip| {
+            out.natural += chip;
+            word += chip;
+            out.word = @max(out.word, word);
+            continue;
+        }
+        var rest = part;
+        for (0..LINE_BYTES_MAX) |_| {
+            if (rest.len == 0) break;
+            if (rest[0] == ' ') {
+                var end: usize = 1;
+                while (end < rest.len and rest[end] == ' ') end += 1;
+                out.natural += measure.function(measure.renderer, run.role, rest[0..end]).width;
+                word = 0;
+                rest = rest[end..];
+                continue;
+            }
+            const end = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
+            const w = measure.function(measure.renderer, run.role, rest[0..end]).width + run.pad;
+            out.natural += w;
+            word += w;
+            out.word = @max(out.word, word);
+            rest = rest[end..];
+        }
+    }
+    return out;
+}
+
+/// Virtualized, scrollable laid-out Markdown document renderer (`kit.Markdown.Document`).
+/// Lays out blocks once per `(source, width, scale, wrap_lines)` and draws only the visible window
+/// with zero allocations per steady frame or scroll.
+pub const Document = struct {
+    source: std.ArrayList(u8) = .empty,
+    spans: std.ArrayList(CodeSpan) = .empty,
+    lines: std.ArrayList(DocLine) = .empty,
+    pieces: std.ArrayList(text_wrap.Piece) = .empty,
+    grids: std.AutoHashMapUnmanaged(u32, DocGrid) = .empty,
+    fence_wrap: std.AutoHashMapUnmanaged(u32, bool) = .empty,
+    code_scrolls: std.AutoHashMapUnmanaged(u32, markdown.CodeScroll) = .empty,
+    custom_entries: [CUSTOM_FENCE_MAX]CustomFenceEntry = undefined,
+    custom_count: u16 = 0,
+    custom_source: std.bit_set.Static(CUSTOM_FENCE_MAX) = .empty,
+    layout_valid: bool = false,
+    layout_dirty: bool = false,
+    layout_width: f32 = 0,
+    layout_scale: f32 = 0,
+    layout_wrap: bool = false,
+    laid_out: u32 = 0,
+    last_list: Id = .none,
+    selection: DocSelection = .{},
+    pending_web_buf: [PENDING_URL_BYTES_MAX]u8 = undefined,
+    pending_web_len: u16 = 0,
+    pending_source_buf: [PENDING_PATH_BYTES_MAX]u8 = undefined,
+    pending_source_len: u16 = 0,
+    pending_source_line: ?u32 = null,
+
+    pub fn deinit(doc: *Document, gpa: std.mem.Allocator) void {
+        doc.source.deinit(gpa);
+        doc.spans.deinit(gpa);
+        doc.lines.deinit(gpa);
+        doc.pieces.deinit(gpa);
+        doc.grids.deinit(gpa);
+        doc.fence_wrap.deinit(gpa);
+        doc.code_scrolls.deinit(gpa);
+        doc.* = undefined;
+    }
+
+    pub fn reset(doc: *Document) void {
+        doc.source.clearRetainingCapacity();
+        doc.spans.clearRetainingCapacity();
+        doc.lines.clearRetainingCapacity();
+        doc.pieces.clearRetainingCapacity();
+        doc.grids.clearRetainingCapacity();
+        doc.fence_wrap.clearRetainingCapacity();
+        doc.code_scrolls.clearRetainingCapacity();
+        doc.custom_count = 0;
+        doc.custom_source = .empty;
+        doc.layout_valid = false;
+        doc.layout_dirty = false;
+        doc.laid_out = 0;
+        doc.last_list = .none;
+        doc.selection.clear();
+        doc.pending_web_len = 0;
+        doc.pending_source_len = 0;
+        doc.pending_source_line = null;
+    }
+
+    pub fn has_source(doc: *const Document) bool {
+        return doc.source.items.len > 0;
+    }
+
+    pub fn set_source(
+        doc: *Document,
+        gpa: std.mem.Allocator,
+        text: []const u8,
+        spans: []const CodeSpan,
+    ) std.mem.Allocator.Error!void {
+        try doc.source.ensureTotalCapacity(gpa, text.len);
+        try doc.spans.ensureTotalCapacity(gpa, spans.len);
+        doc.source.clearRetainingCapacity();
+        doc.source.appendSliceAssumeCapacity(text);
+        doc.spans.clearRetainingCapacity();
+        doc.spans.appendSliceAssumeCapacity(spans);
+        doc.lines.clearRetainingCapacity();
+        doc.grids.clearRetainingCapacity();
+        doc.fence_wrap.clearRetainingCapacity();
+        doc.code_scrolls.clearRetainingCapacity();
+        doc.custom_count = 0;
+        doc.custom_source = .empty;
+        doc.layout_valid = false;
+        doc.layout_dirty = false;
+        doc.selection.clear();
+        doc.pending_web_len = 0;
+        doc.pending_source_len = 0;
+        doc.pending_source_line = null;
+    }
+
+    pub fn take_web_url(doc: *Document) ?[:0]const u8 {
+        if (doc.pending_web_len == 0) return null;
+        const len = doc.pending_web_len;
+        doc.pending_web_len = 0;
+        return doc.pending_web_buf[0..len :0];
+    }
+
+    pub fn take_source(doc: *Document) ?markdown.SourceTarget {
+        if (doc.pending_source_len == 0) return null;
+        const len = doc.pending_source_len;
+        const line = doc.pending_source_line;
+        doc.pending_source_len = 0;
+        doc.pending_source_line = null;
+        return .{
+            .path = doc.pending_source_buf[0..len],
+            .line = line,
+        };
+    }
+
+    fn record_web_url(doc: *Document, url: markdown.WebUrl) void {
+        if (url.bytes.len == 0 or url.bytes.len + 1 > doc.pending_web_buf.len) return;
+        @memcpy(doc.pending_web_buf[0..url.bytes.len], url.bytes);
+        doc.pending_web_buf[url.bytes.len] = 0;
+        doc.pending_web_len = @intCast(url.bytes.len);
+    }
+
+    fn record_source_target(doc: *Document, target: markdown.SourceTarget) void {
+        if (target.path.len == 0 or target.path.len > doc.pending_source_buf.len) return;
+        @memcpy(doc.pending_source_buf[0..target.path.len], target.path);
+        doc.pending_source_len = @intCast(target.path.len);
+        doc.pending_source_line = target.line;
+    }
+
+    fn fence_wraps(doc: *const Document, block_start: u32, default_wrap: bool) bool {
+        return doc.fence_wrap.get(block_start) orelse default_wrap;
+    }
+
+    fn ensure_layout(
+        doc: *Document,
+        gpa: std.mem.Allocator,
+        ctx: *const Context,
+        width: f32,
+        options: DocumentOptions,
+    ) std.mem.Allocator.Error!void {
+        const scale = if (ctx.metrics.unit == .pixel) rich_scale(ctx) else 0;
+        const density = @max(1, ctx.metrics.density);
+        if (doc.layout_valid and !doc.layout_dirty and
+            @abs(doc.layout_width - width) <= 0.5 and
+            doc.layout_scale == scale and
+            doc.layout_wrap == options.wrap_lines)
+        {
+            return;
+        }
+        doc.laid_out += 1;
+        doc.lines.clearRetainingCapacity();
+        doc.grids.clearRetainingCapacity();
+        doc.custom_count = 0;
+        const body = doc.source.items;
+        const measure = ctx.measure orelse {
+            doc.layout_valid = true;
+            doc.layout_dirty = false;
+            doc.layout_width = width;
+            doc.layout_scale = scale;
+            doc.layout_wrap = options.wrap_lines;
+            return;
+        };
+
+        var runs_buf: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        var lines = markdown.Lines.init(body, true);
+        var block_start: u32 = 0;
+
+        while (lines.next()) |line| {
+            if (doc.lines.items.len >= DOC_LINES_MAX) break;
+            const part = lines.bytes(line);
+            var base: DocLine = .{
+                .start = line.start,
+                .len = line.len,
+            };
+            var content = part;
+            var line_width = width;
+
+            const runs: []const text_wrap.Run = switch (line.kind) {
+                .fence => {
+                    if (!lines.in_code) continue;
+                    const language = std.mem.trim(u8, part, " `\t");
+                    block_start = line.start;
+                    base.block_start = block_start;
+                    if (options.fence_plugin) |plugin| {
+                        if (doc.custom_count < CUSTOM_FENCE_MAX) {
+                            if (lines.closed_fence(CUSTOM_FENCE_LINES_MAX)) |fence| {
+                                const from = lines.position;
+                                const fbody = lines.text[from..fence.end];
+                                if (plugin.measure(ctx, language, fbody)) |diag_h| {
+                                    const idx = doc.custom_count;
+                                    doc.custom_entries[idx] = .{
+                                        .diagram_height = diag_h,
+                                        .source_height = measure_custom_source(ctx, fbody),
+                                    };
+                                    doc.custom_count += 1;
+                                    base.kind = .custom_fence;
+                                    base.start = from;
+                                    base.len = fence.end - from;
+                                    base.custom_index = idx;
+                                    const lang_off: u32 = @intCast(language.ptr - part.ptr);
+                                    base.lang_start = line.start + lang_off;
+                                    const max_u16 = std.math.maxInt(u16);
+                                    base.lang_len = @intCast(@min(language.len, max_u16));
+                                    try doc.lines.append(gpa, base);
+                                    lines = fence.after;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    base.kind = .language;
+                    base.fence_icon = fence_icon(language);
+                    base.start += @intCast(language.ptr - part.ptr);
+                    base.len = @intCast(language.len);
+                    try doc.lines.append(gpa, base);
+                    continue;
+                },
+                .quote => runs: {
+                    base.kind = .quote;
+                    base.start += 2;
+                    base.len -= 2;
+                    content = part[2..];
+                    line_width -= doc_measure_width(measure, "│ ");
+                    break :runs doc_inline_runs(
+                        measure,
+                        scale,
+                        options.paths,
+                        content,
+                        line_width,
+                        &runs_buf,
+                    );
+                },
+                .table_head, .table_body => {
+                    if (line.kind == .table_head) {
+                        base.kind = .table_head;
+                        const cells = markdown.table_cells(part);
+                        block_start = line.start;
+                        var grid: DocGrid = .{};
+                        if (scale > 0) {
+                            grid.measure(&cells, measure, scale, density, options.paths, true);
+                        }
+                        var scan = lines;
+                        for (0..DOC_LINES_MAX) |_| {
+                            const next = scan.next() orelse break;
+                            if (next.kind != .table_body) break;
+                            const values = markdown.table_cells(scan.bytes(next));
+                            if (scale > 0) {
+                                grid.measure(
+                                    &values,
+                                    measure,
+                                    scale,
+                                    density,
+                                    options.paths,
+                                    false,
+                                );
+                            }
+                        }
+                        if (scale > 0) {
+                            grid.fit(cells.count, width);
+                            try doc.grids.put(gpa, block_start, grid);
+                        }
+                    } else {
+                        base.kind = .table_body;
+                    }
+                    base.block_start = block_start;
+                    if (scale > 0) if (doc.grids.get(block_start)) |grid| {
+                        const is_head = line.kind == .table_head;
+                        base.table_lines = try doc.measure_table_lines(
+                            gpa,
+                            measure,
+                            scale,
+                            options.paths,
+                            &grid,
+                            part,
+                            is_head,
+                        );
+                    };
+                    try doc.lines.append(gpa, base);
+                    continue;
+                },
+                .code => {
+                    base.kind = .code;
+                    base.block_start = block_start;
+                    if (scale > 0 and doc.fence_wraps(block_start, options.wrap_lines)) {
+                        const code_runs = doc_plain_runs(content, .mono, &runs_buf);
+                        const inner = @max(1, width - 2 * rich.FENCE_PAD_X * scale);
+                        try doc.append_pieces(gpa, measure, base, content, code_runs, inner);
+                        continue;
+                    }
+                    base.piece_end = line.len;
+                    try doc.lines.append(gpa, base);
+                    continue;
+                },
+                .rule => {
+                    base.kind = .rule;
+                    try doc.lines.append(gpa, base);
+                    continue;
+                },
+                .heading => runs: {
+                    base.kind = .heading;
+                    const heading = markdown.heading_of(part).?;
+                    base.heading_level = heading.level;
+                    content = heading.content;
+                    break :runs doc_plain_runs(content, heading_role(heading.level), &runs_buf);
+                },
+                .list => runs: {
+                    base.kind = .list;
+                    const item = markdown.list_item_of(part).?;
+                    content = item.content;
+                    var bullet_buf: [16]u8 = undefined;
+                    line_width -= doc_measure_width(measure, item.indent);
+                    line_width -= if (scale > 0)
+                        rich.LIST_INDENT * scale
+                    else
+                        doc_measure_width(measure, bullet_of(item, &bullet_buf));
+                    break :runs doc_inline_runs(
+                        measure,
+                        scale,
+                        options.paths,
+                        content,
+                        line_width,
+                        &runs_buf,
+                    );
+                },
+                .text => runs: {
+                    if (line.len == 0) {
+                        try doc.lines.append(gpa, base);
+                        continue;
+                    }
+                    break :runs doc_inline_runs(
+                        measure,
+                        scale,
+                        options.paths,
+                        content,
+                        line_width,
+                        &runs_buf,
+                    );
+                },
+            };
+
+            try doc.append_pieces(gpa, measure, base, content, runs, @max(1, line_width));
+        }
+
+        doc.layout_valid = true;
+        doc.layout_dirty = false;
+        doc.layout_width = width;
+        doc.layout_scale = scale;
+        doc.layout_wrap = options.wrap_lines;
+    }
+
+    fn append_pieces(
+        doc: *Document,
+        gpa: std.mem.Allocator,
+        measure: context.MeasureText,
+        base: DocLine,
+        content: []const u8,
+        runs: []const text_wrap.Run,
+        width: f32,
+    ) std.mem.Allocator.Error!void {
+        doc.pieces.clearRetainingCapacity();
+        try text_wrap.wrap(gpa, measure, content, runs, width, &doc.pieces);
+        try doc.lines.ensureUnusedCapacity(gpa, doc.pieces.items.len);
+        for (doc.pieces.items, 0..) |piece, idx| {
+            var line = base;
+            line.piece_start = piece.start;
+            line.piece_end = piece.end;
+            line.continued = idx > 0;
+            doc.lines.appendAssumeCapacity(line);
+        }
+    }
+
+    fn measure_table_lines(
+        doc: *Document,
+        gpa: std.mem.Allocator,
+        measure: context.MeasureText,
+        scale: f32,
+        paths: ?PathCheck,
+        grid: *const DocGrid,
+        part: []const u8,
+        head: bool,
+    ) std.mem.Allocator.Error!u16 {
+        const cells = markdown.table_cells(part);
+        var tallest: usize = 1;
+        for (cells.values[0..cells.count], 0..) |cell, col| {
+            const clipped = markdown.clip_utf8(cell, LINE_BYTES_MAX);
+            try doc.wrap_cell(gpa, measure, scale, paths, grid, col, clipped, head);
+            tallest = @max(tallest, doc.pieces.items.len);
+        }
+        return @intCast(@min(tallest, TABLE_CELL_LINES_MAX));
+    }
+
+    fn wrap_cell(
+        doc: *Document,
+        gpa: std.mem.Allocator,
+        measure: context.MeasureText,
+        scale: f32,
+        paths: ?PathCheck,
+        grid: *const DocGrid,
+        col: usize,
+        shown: []const u8,
+        head: bool,
+    ) std.mem.Allocator.Error!void {
+        const inner = grid.inner(col, scale);
+        var buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        const runs = doc_cell_runs(measure, scale, paths, shown, head, inner, &buffer);
+        doc.pieces.clearRetainingCapacity();
+        try text_wrap.wrap(gpa, measure, shown, runs, inner, &doc.pieces);
+    }
+
+    fn line_bytes(doc: *const Document, line: DocLine) []const u8 {
+        if (line.start + line.len > doc.source.items.len) return "";
+        return doc.source.items[line.start..][0..line.len];
+    }
+
+    fn doc_band(doc: *const Document, ctx: *const Context, index: u32) DocBand {
+        const n: u32 = @intCast(doc.lines.items.len);
+        if (index >= n) return .{ .body = ctx.metrics.line };
+        if (ctx.metrics.unit == .cell) return .{ .body = ctx.metrics.line };
+        const s = &ctx.metrics.chat;
+        const scale = rich_scale(ctx);
+        const line = doc.lines.items[index];
+        const prev: ?DocLine = if (index > 0) doc.lines.items[index - 1] else null;
+        const next: ?DocLine = if (index + 1 < n) doc.lines.items[index + 1] else null;
+        const last = next == null;
+        var b: DocBand = .{ .body = s.body_line };
+        switch (line.kind) {
+            .language => b.body = rich.FENCE_HEADER * scale,
+            .code => b.body = rich.MONO_PITCH * scale,
+            .custom_fence => {
+                const entry = doc.custom_entries[line.custom_index];
+                const body_h = if (doc.custom_source.isSet(line.custom_index))
+                    entry.source_height
+                else
+                    entry.diagram_height;
+                b.body = body_h + CUSTOM_CHROME_HEIGHT * scale;
+            },
+            .table_head, .table_body => {
+                const row_lines: f32 = @floatFromInt(@max(line.table_lines, 1));
+                b.body = row_lines * s.body_line + 2 * rich.TABLE_PAD_Y * scale;
+            },
+            .heading => {
+                if (line.heading_level >= 1 and line.heading_level <= 3) {
+                    b.body = s.heading_line[line.heading_level - 1];
+                }
+            },
+            .text => if (line.len == 0) {
+                b.body = 0;
+            },
+            .list, .quote, .rule => {},
+        }
+        if (prev != null and !line.continued and b.body > 0) {
+            const p = prev.?;
+            if (line.kind == .list and p.kind == .list) {
+                b.before = s.item;
+            } else if (p.kind == .heading or line.kind == .heading or
+                (p.kind == .text and p.len == 0) or
+                (p.kind != line.kind and line.kind != .code and line.kind != .table_body))
+            {
+                b.before = s.block;
+                if (line.kind == .heading) b.before += s.heading_lead;
+            }
+        }
+        if ((line.kind == .code or line.kind == .language) and
+            (last or next.?.kind != .code))
+        {
+            b.after += rich.FENCE_PAD_Y * scale;
+        }
+        return b;
+    }
+
+    fn fence_bottom(doc: *const Document, ctx: *const Context, index: u32) f32 {
+        const n: u32 = @intCast(doc.lines.items.len);
+        const line = doc.lines.items[index];
+        const next: ?DocLine = if (index + 1 < n) doc.lines.items[index + 1] else null;
+        if ((line.kind == .code or line.kind == .language) and
+            (next == null or next.?.kind != .code))
+        {
+            return rich.FENCE_PAD_Y * rich_scale(ctx);
+        }
+        return 0;
+    }
+
+    fn first_ending_at(
+        doc: *const Document,
+        ctx: *const Context,
+        last_index: u32,
+        height: f32,
+    ) u32 {
+        const n: u32 = @intCast(doc.lines.items.len);
+        if (n == 0) return 0;
+        var first = @min(last_index, n - 1);
+        var used = doc.doc_band(ctx, first).total();
+        while (first > 0) {
+            const prev_h = doc.doc_band(ctx, first - 1).total();
+            if (used + prev_h > height) break;
+            first -= 1;
+            used += prev_h;
+        }
+        return first;
+    }
+
+    pub fn draw(
+        doc: *Document,
+        gpa: std.mem.Allocator,
+        ctx: *Context,
+        width: f32,
+        height: f32,
+        options: DocumentOptions,
+    ) DocumentError!void {
+        doc.laid_out = 0;
+        const body = doc.source.items;
+        try doc.selection.input(ctx, body, doc.last_list, !options.has_dialog);
+        doc.selection.begin(ctx);
+        try doc.ensure_layout(gpa, ctx, width, options);
+
+        const count: u32 = @intCast(doc.lines.items.len);
+        const line_h = @max(1, ctx.metrics.line);
+        const row_budget: u16 = @intFromFloat(@min(
+            @as(f32, @floatFromInt(VISIBLE_BUDGET_MAX)),
+            @max(1, @ceil(height / line_h)),
+        ));
+        const cells = ctx.metrics.unit == .cell;
+        const last_first = if (!cells and count > 0)
+            doc.first_ending_at(ctx, count - 1, height)
+        else
+            0;
+
+        var window = try scroll_file.scroll_list_begin(ctx, @src(), count, .{
+            .key = .{ .text = options.document_key },
+            .tag = options.scroll_tag,
+            .rows = row_budget,
+            .row_height = height / @as(f32, @floatFromInt(row_budget)),
+            .width = .{ .fixed = width },
+            .wheel_area = options.wheel_area,
+            .measured = if (cells) null else .{ .last_first = last_first, .reveal_first = 0 },
+        });
+        defer scroll_file.scroll_list_end(ctx);
+        doc.last_list = window.id;
+
+        if (!cells) {
+            window.end = window.first;
+            var used: f32 = 0;
+            while (window.end < count and used < height) : (window.end += 1) {
+                used += doc.doc_band(ctx, window.end).total();
+            }
+        }
+
+        const body_group = try ctx.make_id(@src(), .none);
+        const body_scope = try begin_body(ctx, body_group, options.tag);
+        defer body_scope.end(ctx);
+
+        const body_hash = std.hash.Wyhash.hash(0x4d44_4443, body[0..@min(body.len, 64)]);
+        const marks: TextMarks = .{
+            .body = body,
+            .selected = doc.selection.ordered(body.len),
+        };
+        var sideways = window.sideways;
+        var index = window.first;
+        while (index < window.end) : (index += 1) {
+            const line = doc.lines.items[index];
+            const b = doc.doc_band(ctx, index);
+            try doc_vertical_gap(ctx, @src(), index, b.before);
+            if (b.body == 0) continue;
+
+            if (!cells and line.kind == .custom_fence) {
+                try doc.draw_custom_fence(ctx, line, index, width, b.body, options.fence_plugin);
+                continue;
+            }
+            if (!cells and (line.kind == .language or line.kind == .code)) {
+                index = try doc.draw_doc_fence(
+                    gpa,
+                    ctx,
+                    index,
+                    window.end,
+                    width,
+                    options.wrap_lines,
+                    marks,
+                    &sideways,
+                );
+                const tail = doc.doc_band(ctx, index);
+                const pad = doc.fence_bottom(ctx, index);
+                try doc_vertical_gap(ctx, @src(), index, tail.after - pad);
+                continue;
+            }
+            if (!cells and (line.kind == .table_head or line.kind == .table_body)) {
+                index = try doc.draw_doc_table(
+                    gpa,
+                    ctx,
+                    index,
+                    window.end,
+                    body_hash,
+                    marks,
+                    options,
+                );
+                const tail = doc.doc_band(ctx, index);
+                try doc_vertical_gap(ctx, @src(), index, tail.after);
+                continue;
+            }
+
+            const row_id = try ctx.make_id(@src(), .{ .number = index });
+            const row_open = elements.open(ctx);
+            const row_box = div().with_id(row_id).w(.{ .percent = 1 })
+                .h(.{ .fixed = b.body }).gap(.none);
+            if (line.kind == .rule) _ = row_box.items_center();
+            const row_tree = try row_open.begin_and_close(ctx, row_box);
+            try doc.draw_doc_line(ctx, line, body_hash, marks, options);
+            row_tree.end(ctx);
+            try doc_vertical_gap(ctx, @src(), index, b.after);
+        }
+    }
+
+    fn draw_doc_line(
+        doc: *Document,
+        ctx: *Context,
+        line: DocLine,
+        body_hash: u64,
+        marks: TextMarks,
+        options: DocumentOptions,
+    ) Error!void {
+        const part = doc.line_bytes(line);
+        var link_opts: LinkOptions = .{
+            .row_hash = body_hash,
+            .body_base = @intFromPtr(doc.source.items.ptr),
+            .list_clip = doc.last_list,
+            .record_runs = ctx.metrics.unit == .pixel,
+        };
+        var events: InlineEvents = .{};
+        switch (line.kind) {
+            .heading => {
+                const heading = markdown.heading_of(part).?;
+                const shown = heading.content[line.piece_start..line.piece_end];
+                try draw_heading(ctx, shown, heading.level, .strong, marks, link_opts, &events);
+            },
+            .quote => {
+                const mask = doc_path_mask(part, line.piece_start, line.piece_end, options.paths);
+                link_opts.file_chip_mask = mask;
+                try draw_quote(
+                    ctx,
+                    part,
+                    line.piece_start,
+                    line.piece_end,
+                    .text,
+                    marks,
+                    link_opts,
+                    &events,
+                );
+            },
+            .list => {
+                const item = markdown.list_item_of(part).?;
+                const mask = doc_path_mask(
+                    item.content,
+                    line.piece_start,
+                    line.piece_end,
+                    options.paths,
+                );
+                link_opts.file_chip_mask = mask;
+                try draw_list_item(
+                    ctx,
+                    item,
+                    line.continued,
+                    line.piece_start,
+                    line.piece_end,
+                    .text,
+                    marks,
+                    link_opts,
+                    &events,
+                );
+            },
+            .rule => try draw_rule(ctx),
+            .text => {
+                const mask = doc_path_mask(part, line.piece_start, line.piece_end, options.paths);
+                link_opts.file_chip_mask = mask;
+                try draw_inline(
+                    ctx,
+                    part,
+                    line.piece_start,
+                    line.piece_end,
+                    .text,
+                    marks,
+                    link_opts,
+                    &events,
+                );
+            },
+            .code, .language => {
+                const raw = part[line.piece_start..line.piece_end];
+                const piece = markdown.clip_utf8(raw, LINE_BYTES_MAX);
+                const off = line.start + line.piece_start;
+                try draw_code_line(ctx, piece, 0, off, doc.spans.items, .text, marks);
+            },
+            .table_head, .table_body, .custom_fence => {},
+        }
+        doc.collect_inline_events(&events);
+    }
+
+    fn collect_inline_events(doc: *Document, events: *const InlineEvents) void {
+        for (events.runs[0..events.run_count]) |r| {
+            doc.selection.add_run(.{
+                .box = r.id,
+                .start = r.start,
+                .end = r.start + r.len,
+                .role = r.role,
+            });
+        }
+        for (events.skip_chips[0..events.skip_count]) |skip| {
+            doc.selection.add_skip(skip);
+        }
+        if (events.clicked_url) |url| doc.record_web_url(url);
+        if (events.clicked_chip_text.len > 0) {
+            if (markdown.SourceTarget.parse(events.clicked_chip_text)) |target| {
+                doc.record_source_target(target);
+            }
+        }
+    }
+
+    fn draw_doc_fence(
+        doc: *Document,
+        gpa: std.mem.Allocator,
+        ctx: *Context,
+        first: u32,
+        end: u32,
+        width: f32,
+        wrap_lines: bool,
+        marks: TextMarks,
+        sideways: *f32,
+    ) DocumentError!u32 {
+        const initial = doc.lines.items[first];
+        const key = initial.block_start;
+        const scale = rich_scale(ctx);
+        const pad_x = rich.FENCE_PAD_X * scale;
+        const view_w = @max(width - 2 * pad_x, 0);
+        const cell_w = ctx.text_advance(.mono, " ");
+        const wrapped = doc.fence_wraps(key, wrap_lines);
+        const card = try ctx.make_id(@src(), .{ .number = first });
+        const card_scope = try begin_fence_card(ctx, card, width);
+        const card_target = ctx.target_of(card);
+        const hovered = if (card_target) |target| ctx.hovered(target) else false;
+        const bar_id = try ctx.make_id(@src(), .none);
+        var scroll: markdown.CodeScroll = .{ .view_width = view_w };
+        if (!wrapped) {
+            var widest: f32 = 0;
+            var scan = first;
+            while (scan < end) : (scan += 1) {
+                const sl = doc.lines.items[scan];
+                if (scan != first and (sl.kind != .code or sl.block_start != key)) break;
+                if (sl.kind != .code) continue;
+                const slice = doc.line_bytes(sl)[sl.piece_start..sl.piece_end];
+                const sp = markdown.clip_utf8(slice, LINE_BYTES_MAX);
+                const cols = markdown.tab_fwd(sp, sp.len);
+                widest = @max(widest, @as(f32, @floatFromInt(cols)) * cell_w);
+            }
+            const gop = try doc.code_scrolls.getOrPutValue(gpa, key, .{});
+            gop.value_ptr.view_width = view_w;
+            gop.value_ptr.content_width = widest;
+            gop.value_ptr.clamp_offset(gop.value_ptr.offset);
+            if (hovered and sideways.* != 0) {
+                if (gop.value_ptr.wheel(sideways.* * WHEEL_PX * scale)) ctx.refresh(@src());
+                sideways.* = 0;
+            }
+            scroll = gop.value_ptr.*;
+        }
+
+        var i = first;
+        while (i < end) : (i += 1) {
+            const line = doc.lines.items[i];
+            if (i != first and (line.kind != .code or line.block_start != key)) break;
+            const height = doc.doc_band(ctx, i).body;
+            const lane = try ctx.make_id(@src(), .{ .number = i });
+            if (line.kind == .language) {
+                const raw_lang = doc.line_bytes(line);
+                const lang_end = std.mem.findAny(u8, raw_lang, " \t") orelse raw_lang.len;
+                const lang_word = raw_lang[0..lang_end];
+                const fbody = doc_fence_body(doc.source.items, key);
+                doc.selection.add_skip(lane);
+                switch (try draw_fence_header(
+                    ctx,
+                    lane,
+                    height,
+                    pad_x,
+                    line.fence_icon,
+                    raw_lang,
+                    lang_word,
+                    fbody,
+                    hovered,
+                    wrapped,
+                    true,
+                    .{ .number = key },
+                )) {
+                    .none, .run => {},
+                    .toggle_wrap => {
+                        const next = !wrapped;
+                        try doc.fence_wrap.put(gpa, key, next);
+                        if (next) _ = doc.code_scrolls.remove(key);
+                        doc.layout_dirty = true;
+                        ctx.refresh(@src());
+                    },
+                }
+                continue;
+            }
+            const lane_tree = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(lane).w(.grow).h(.{ .fixed = height }).child(Gap.w(pad_x)),
+            );
+            const raw_part = doc.line_bytes(line)[line.piece_start..line.piece_end];
+            const piece = markdown.clip_utf8(raw_part, LINE_BYTES_MAX);
+            if (!wrapped) {
+                const vis = markdown.code_visible_range(piece, scroll.offset, view_w, cell_w);
+                const visible = vis.slice(piece);
+                if (piece.len > 0) {
+                    doc.selection.add_run(.{
+                        .box = lane,
+                        .start = line.start + line.piece_start,
+                        .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
+                        .role = .mono,
+                        .left_inset = pad_x,
+                        .scroll_x = scroll.offset,
+                        .clipped_code = true,
+                    });
+                }
+                try draw_code_line(
+                    ctx,
+                    visible,
+                    0,
+                    line.start + line.piece_start + @as(u32, @intCast(vis.start)),
+                    doc.spans.items,
+                    .text,
+                    marks,
+                );
+            } else {
+                if (piece.len > 0) {
+                    doc.selection.add_run(.{
+                        .box = lane,
+                        .start = line.start + line.piece_start,
+                        .end = line.start + line.piece_start + @as(u32, @intCast(piece.len)),
+                        .role = .mono,
+                        .left_inset = pad_x,
+                    });
+                }
+                try draw_code_line(
+                    ctx,
+                    piece,
+                    0,
+                    line.start + line.piece_start,
+                    doc.spans.items,
+                    .text,
+                    marks,
+                );
+            }
+            lane_tree.end(ctx);
+        }
+        try doc_vertical_gap(ctx, @src(), i, doc.fence_bottom(ctx, i - 1));
+        if (card_target) |target| {
+            if (!wrapped) {
+                const bar: OverlayBar = .{
+                    .offset = scroll.offset,
+                    .view_width = scroll.view_width,
+                    .content_width = scroll.content_width,
+                };
+                try OverlayBar.draw(ctx, bar_id, "code_hbar", target.box, hovered, bar);
+            }
+        }
+        card_scope.end(ctx);
+        return i - 1;
+    }
+
+    fn draw_doc_table(
+        doc: *Document,
+        gpa: std.mem.Allocator,
+        ctx: *Context,
+        first: u32,
+        end: u32,
+        body_hash: u64,
+        marks: TextMarks,
+        options: DocumentOptions,
+    ) DocumentError!u32 {
+        const initial = doc.lines.items[first];
+        const key = initial.block_start;
+        const grid = doc.grids.get(key) orelse return first;
+        const columns = markdown.table_cells(doc.line_bytes(initial)).count;
+        const scale = rich_scale(ctx);
+        const measure = ctx.measure orelse return first;
+        var stop = first + 1;
+        while (stop < end) : (stop += 1) {
+            if (doc.lines.items[stop].kind != .table_body) break;
+        }
+        var total_h: f32 = 0;
+        for (first..stop) |i| total_h += doc.doc_band(ctx, @intCast(i)).body;
+        const card_id = try ctx.make_id(@src(), .{ .number = first });
+        const card_hovered = try begin_table_card(
+            ctx,
+            card_id,
+            grid.total,
+            total_h,
+            grid.widths[0..columns],
+        );
+        var y: f32 = 0;
+        for (first..stop) |i| {
+            const pitch = doc.doc_band(ctx, @intCast(i)).body;
+            if (i != first) try draw_grid_rule(ctx, columns + i, 0, y, grid.total, scale);
+            y += pitch;
+            var tree = elements.open(ctx);
+            defer tree.close();
+            var line_box = try tree.begin(ctx, div().key(i).h(.{ .fixed = pitch }));
+            defer line_box.end(ctx);
+            const head = i == first and initial.kind == .table_head;
+            const cells = markdown.table_cells(doc.line_bytes(doc.lines.items[i]));
+            for (cells.values[0..cells.count], 0..) |cell, j| {
+                const col_id = try ctx.make_id(@src(), .{ .number = j });
+                var cell_box = try line_box.begin(ctx, div().with_id(col_id)
+                    .w(.{ .fixed = grid.widths[j] }).h(.grow).overflow_x_hidden());
+                try cell_box.lower(ctx, Gap.w(rich.TABLE_PAD_X * scale));
+                var text_box = try cell_box.begin(ctx, div().flex_col().w(.grow));
+                try text_box.lower(ctx, Gap.h(rich.TABLE_PAD_Y * scale));
+                const shown = markdown.clip_utf8(cell, LINE_BYTES_MAX);
+                try doc.wrap_cell(gpa, measure, scale, options.paths, &grid, j, shown, head);
+                const shown_lines = @min(doc.pieces.items.len, TABLE_CELL_LINES_MAX);
+                for (doc.pieces.items[0..shown_lines], 0..) |piece, k| {
+                    var piece_box = try text_box.begin(ctx, div().key(k)
+                        .h(.{ .fixed = ctx.metrics.chat.body_line }).items_center());
+                    if (head) {
+                        const cell_text = shown[piece.start..piece.end];
+                        const lbl = try marks.label_id(ctx, @src(), cell_text, .{
+                            .role = .bold,
+                            .wrap = .none,
+                            .text_width = .advance,
+                        });
+                        const addr = @intFromPtr(shown[piece.start..piece.end].ptr);
+                        const base = @intFromPtr(doc.source.items.ptr);
+                        if (addr >= base and piece.end > piece.start) {
+                            doc.selection.add_run(.{
+                                .box = lbl,
+                                .start = @intCast(addr - base),
+                                .end = @intCast(addr - base + (piece.end - piece.start)),
+                                .role = .bold,
+                            });
+                        }
+                    } else {
+                        const mask = doc_path_mask(shown, piece.start, piece.end, options.paths);
+                        const link_opts: LinkOptions = .{
+                            .row_hash = body_hash,
+                            .body_base = @intFromPtr(doc.source.items.ptr),
+                            .list_clip = doc.last_list,
+                            .column_clip = col_id,
+                            .record_runs = true,
+                            .file_chip_mask = mask,
+                        };
+                        var events: InlineEvents = .{};
+                        try draw_inline(
+                            ctx,
+                            shown,
+                            piece.start,
+                            piece.end,
+                            .text,
+                            marks,
+                            link_opts,
+                            &events,
+                        );
+                        doc.collect_inline_events(&events);
+                    }
+                    piece_box.end(ctx);
+                }
+                text_box.end(ctx);
+                cell_box.end(ctx);
+            }
+        }
+        const bar_h = ctx.metrics.chat.body_line + 2 * rich.TABLE_PAD_Y * scale;
+        switch (try draw_table_copy_bar(ctx, card_id, card_hovered, bar_h)) {
+            .none => {},
+            .csv => {
+                const table_src = markdown.table_source(doc.source.items, key);
+                var csv: std.Io.Writer.Allocating = .init(gpa);
+                defer csv.deinit();
+                markdown.write_table_csv(table_src, &csv.writer) catch return error.OutOfMemory;
+                try ctx.copy(csv.written());
+            },
+            .markdown => try ctx.copy(markdown.table_source(doc.source.items, key)),
+        }
+        end_table_card(ctx);
+        return stop - 1;
+    }
+
+    fn draw_custom_fence(
+        doc: *Document,
+        ctx: *Context,
+        line: DocLine,
+        index: u32,
+        width: f32,
+        height: f32,
+        plugin: ?FencePlugin,
+    ) Error!void {
+        const idx = line.custom_index;
+        const show_source = doc.custom_source.isSet(idx);
+        const scale = rich_scale(ctx);
+        const fbody = doc.line_bytes(line);
+        const lang = if (line.lang_start + line.lang_len <= doc.source.items.len)
+            doc.source.items[line.lang_start..][0..line.lang_len]
+        else
+            "diagram";
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const card_id = try ctx.make_id(@src(), .{ .number = index });
+        doc.selection.add_skip(card_id);
+        var column = try tree.begin(ctx, div().with_id(card_id).flex_col().w(.{ .fixed = width })
+            .h(.{ .fixed = height }).bg(.code).rounded(.card).overflow_hidden());
+        defer column.end(ctx);
+        const hdr_h = CUSTOM_HEADER_HEIGHT * scale;
+        const header = div().at(@src()).w(.grow).h(.{ .fixed = hdr_h }).px(.sm).items_center()
+            .child(elements.text(lang).text_role(.small).text_color(.muted))
+            .child(div().w(.grow).h(.grow));
+        const head_row = try column.begin(ctx, header);
+        const action = if (show_source) "Show diagram" else "Show diagram source";
+        if (try IconButton.button(ctx, @src(), .eye, .{
+            .tag = "diagram_mode",
+            .accessible_label = action,
+            .tooltip_text = action,
+            .on = !show_source,
+        })) {
+            doc.custom_source.toggle(idx);
+            ctx.refresh(@src());
+        }
+        head_row.end(ctx);
+        if (!show_source) {
+            if (plugin) |p| {
+                try p.draw(ctx, lang, fbody, width, @max(1, height - CUSTOM_CHROME_HEIGHT * scale));
+            }
+        } else {
+            var lines = std.mem.splitScalar(u8, fbody, '\n');
+            for (0..CUSTOM_FENCE_LINES_MAX) |line_no| {
+                const raw = lines.next() orelse break;
+                const trimmed = std.mem.trimEnd(u8, raw, "\r");
+                const clean = markdown.clip_utf8(trimmed, CUSTOM_LABEL_BYTES_MAX);
+                _ = try element.label(ctx, @src(), clean, .{
+                    .key = .{ .number = line_no },
+                    .role = .mono,
+                    .wrap = .none,
+                });
+            }
+        }
+    }
+};
+
+fn measure_custom_source(ctx: *const Context, text: []const u8) f32 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var height: f32 = 0;
+    for (0..CUSTOM_FENCE_LINES_MAX) |_| {
+        _ = lines.next() orelse break;
+        height += ctx.metrics.line;
+    }
+    return height;
+}
+
+fn doc_vertical_gap(ctx: *Context, comptime src: SourceLocation, key: u32, height: f32) Error!void {
+    if (height <= 0) return;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, Gap.h(height).at(src).key(key));
+}
+
+fn doc_path_mask(bytes: []const u8, from: u32, to: u32, paths: ?PathCheck) ?PathMask {
+    const check = paths orelse return null;
+    var buf: [PATH_SPANS_MAX]PathSpan = undefined;
+    const found_count = collect_paths(bytes, from, to, &buf);
+    if (found_count == 0) return null;
+    var mask: PathMask = .empty;
+    for (buf[0..found_count]) |span| {
+        if (check.knows(span.text)) mask.set(span.index);
+    }
+    return mask;
+}
+
+fn doc_fence_body(source: []const u8, fence_start: u32) []const u8 {
+    if (fence_start >= source.len) return "";
+    const nl = std.mem.findScalarPos(u8, source, fence_start, '\n') orelse return "";
+    const body_start = nl + 1;
+    var lines = markdown.Lines.init(source[fence_start..], true);
+    _ = lines.next() orelse return "";
+    var body_end = body_start;
+    while (lines.next()) |ln| {
+        if (ln.kind == .fence) break;
+        body_end = fence_start + ln.start + ln.len;
+    }
+    return source[body_start..@min(body_end, source.len)];
 }

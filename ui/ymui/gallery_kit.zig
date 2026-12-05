@@ -143,8 +143,6 @@ overlay_toasts: @import("toast_host.zig").Toasts = .{},
 chat_cache: @import("message_scroller.zig").Cache = .{},
 chat_count: u32 = 6,
 chat_attachment: bool = true,
-chat_fade_since_ms: ?u64 = null,
-chat_selection: chat_text.Selection = .{ .anchor = 0, .caret = "Café guide".len },
 // content: the example owns only the values; controls manage their own transient state.
 content_search: [80]u8 = undefined,
 content_entry: [80]u8 = undefined,
@@ -251,12 +249,10 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
             error.CacheFull,
             error.WindowFull,
             error.TooManyMessages,
-            error.TextViewLimit,
             => return error.ElementsFull,
             error.InvalidWidth,
             error.InvalidHeight,
             error.InvalidHistory,
-            error.InvalidTextView,
             => unreachable,
             else => |context_error| return context_error,
         },
@@ -1309,8 +1305,8 @@ fn overlay_push_notice(kit: *GalleryKit, notice: @import("toast_host.zig").Notic
 }
 
 const chat_scroll = @import("message_scroller.zig");
-const chat_text = @import("text_view.zig");
-const ChatError = chat_scroll.Error || chat_text.Error;
+const KitMarkdown = @import("kit/markdown.zig");
+const ChatError = chat_scroll.Error;
 const CHAT_ROWS_MAX = 40;
 
 const ChatRows = struct {
@@ -1386,41 +1382,16 @@ fn chat_text_examples(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!voi
     try kit.chat_selection_example(ctx, width);
 }
 
-fn chat_selection_example(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
-    const guide_end = "Café guide".len;
-    const tail = "Café guide can wrap across two lines.";
-    const text: chat_text.Inline = .{
-        .text = tail,
-        .spans = &.{
-            .{ .start = 0, .end = "Café".len, .style = .strong },
-            .{
-                .start = "Café ".len,
-                .end = guide_end,
-                .style = .{ .link = "https://example.test/guide" },
-            },
+fn chat_selection_example(_: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
+    _ = try KitMarkdown.draw(
+        ctx,
+        @src(),
+        "**Café** [guide](https://example.test/guide) can wrap across two lines.",
+        .{
+            .tag = "chat_selection",
+            .width = @min(width, 9 * ctx.metrics.line),
         },
-        .highlights = &.{.{ .start = "Café guide ".len, .end = "Café guide can".len }},
-    };
-    const blocks: []const chat_text.Block = &.{.{ .paragraph = text }};
-    _ = try chat_text.text_view_selectable(ctx, @src(), blocks, &kit.chat_selection, .{
-        .tag = "chat_selection",
-        .width = @min(width, 9 * ctx.metrics.line),
-    });
-}
-
-const CHAT_COPY_COMMAND: chat_text.CodeAction = @fromBackingInt(0);
-const CHAT_BUILD_RESULT: chat_text.CustomId = @fromBackingInt(0);
-const CHAT_RENDERER: chat_text.CustomRenderer = .{ .draw = chat_build_result };
-const CHAT_BLOCK_PARSERS: []const chat_text.BlockParser = &.{chat_parse_build_result};
-const ChatFence = enum { @"build-result" };
-
-fn chat_parse_build_result(block: chat_text.Block) ?chat_text.CustomBlock {
-    if (block != .code) return null;
-    const code = block.code;
-    const fence = std.meta.stringToEnum(ChatFence, code.language) orelse return null;
-    return switch (fence) {
-        .@"build-result" => .{ .id = CHAT_BUILD_RESULT, .lines = 2, .fallback = code.text },
-    };
+    );
 }
 
 fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
@@ -1436,73 +1407,52 @@ fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
         .radius = .inner,
     });
     defer element.box_end(ctx);
-    const command_block = try chat_text.parse_block(
-        .{ .code = .{ .text = code } },
-        CHAT_BLOCK_PARSERS,
-    );
-    const result_block = try chat_text.parse_block(.{ .code = .{
-        .language = "build-result",
-        .text = "Build check passed",
-    } }, CHAT_BLOCK_PARSERS);
-    const result = try chat_text.text_view(ctx, @src(), &.{ command_block, result_block }, .{
-        .width = card_width,
-        .code_actions = chat_code_actions,
-        .custom_renderer = &CHAT_RENDERER,
-    });
-    if (result.code_action) |activation| {
-        if (activation.action == CHAT_COPY_COMMAND) try ctx.copy(code);
+    {
+        _ = try component.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .padding_x = .sm,
+            .padding_y = .xs,
+            .align_y = .center,
+        });
+        defer component.row_end(ctx);
+        _ = try element.box_begin(ctx, @src(), .{ .width = .grow });
+        element.box_end(ctx);
+        if (try Button.draw(ctx, @src(), "Copy command", .{
+            .tag = "chat_copy_command",
+            .variant = .subtle,
+            .size = .compact,
+            .icon = .copy,
+        })) try ctx.copy(code);
+    }
+    {
+        _ = try component.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .padding_x = .sm,
+        });
+        defer component.row_end(ctx);
+        _ = try element.label(ctx, @src(), code, .{ .role = .mono, .wrap = .none });
+    }
+    {
+        _ = try component.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .{ .fixed = 2 * ctx.metrics.line },
+            .padding_x = .sm,
+            .align_y = .center,
+            .gap = .sm,
+        });
+        defer component.row_end(ctx);
+        try Badge.draw(ctx, @src(), "Success", .{ .tone = .success });
+        _ = try element.label(ctx, @src(), "Build check passed", .{
+            .color = .muted,
+            .wrap = .none,
+        });
     }
 }
 
-fn chat_stream_example(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
-    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
-    defer component.row_end(ctx);
-    if (try Button.draw(ctx, @src(), "Replay fade", .{ .size = .compact })) {
-        kit.chat_fade_since_ms = ctx.now_ms;
-    }
-    const prefix = "Receiving: ";
-    const fade: ?chat_text.StreamFade = if (kit.chat_fade_since_ms) |since|
-        .{ .start = prefix.len, .since_ms = since, .duration_ms = 420 }
-    else
-        null;
-    _ = try chat_text.text_view(ctx, @src(), &.{.{ .paragraph = .{
-        .text = prefix ++ "Build logs arrived.",
-        .stream_fade = fade,
-    } }}, .{ .width = @min(width * 0.6, 20 * ctx.metrics.line) });
-}
-
-fn chat_build_result(
-    _: *const chat_text.CustomRenderer,
-    ctx: *Context,
-    block: chat_text.CustomBlock,
-    slot: chat_text.CustomSlot,
-) Error!void {
-    std.debug.assert(block.id == CHAT_BUILD_RESULT);
-    _ = try component.row_begin(ctx, @src(), .{
-        .height = .{ .fixed = slot.height },
-        .padding_x = .sm,
-        .align_y = .center,
-        .gap = .sm,
+fn chat_stream_example(_: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
+    _ = try KitMarkdown.draw(ctx, @src(), "Receiving: Build logs arrived.", .{
+        .width = @min(width * 0.6, 20 * ctx.metrics.line),
     });
-    defer component.row_end(ctx);
-    try Badge.draw(ctx, @src(), "Success", .{ .tone = .success, .disabled = slot.disabled });
-    _ = try element.label(ctx, @src(), block.fallback, .{ .color = .muted, .wrap = .none });
-}
-
-fn chat_code_actions(
-    ctx: *Context,
-    _: chat_text.Code,
-    options: chat_text.CodeActionOptions,
-) Error!?chat_text.CodeAction {
-    if (try Button.draw(ctx, @src(), "Copy command", .{
-        .tag = "chat_copy_command",
-        .variant = .subtle,
-        .size = .compact,
-        .icon = .copy,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-    })) return CHAT_COPY_COMMAND;
-    return null;
 }
 
 fn chat_row(ctx: *Context, row: u32, height: f32, width: f32) ChatError!void {
@@ -1532,9 +1482,9 @@ fn chat_row(ctx: *Context, row: u32, height: f32, width: f32) ChatError!void {
         .variant = if (user) .filled else .ghost,
     });
     const view_width = @max(1, @min(width * 0.7, 18 * ctx.metrics.line));
-    _ = try chat_text.text_view(ctx, @src(), &.{.{ .paragraph = .{ .text = body } }}, .{
+    _ = try KitMarkdown.draw(ctx, @src(), body, .{
         .width = view_width,
-        .clamp_lines = 1,
+        .max_blocks = 1,
     });
     if (!user) try @import("marker.zig").marker(ctx, @src(), "Uploading", .{ .tone = .accent });
     try bubble.bubble_end(ctx, bubble_frame);
