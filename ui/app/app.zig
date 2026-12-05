@@ -2603,6 +2603,8 @@ pub const App = struct {
             .name = if (ident.name_len) |l| ident.name[0..l] else "",
             .display_title = ident.display[0..ident.display_len],
             .display_description = ident.description[0..ident.description_len],
+            .task = app.workers.meta[idx].task.get(),
+            .result = app.workers.meta[idx].result.get(),
             .status = app.workers.status(idx),
             .own_plan = app.workers.own_plans[idx],
             .plan = app.workers.plans[idx],
@@ -3871,19 +3873,37 @@ pub const App = struct {
                 const planner_row = try bar.begin(ctx, div().at(@src()).w(.fit).min_w(left_w)
                     .justify_start().items_center());
                 defer planner_row.end(ctx);
-                const has_plan = app.workers.plan_lengths[worker_idx] > 0;
-                const planner_tip: []const u8 = if (has_plan) "planner" else "No current own plan";
+                var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
+                const maybe_facts = app.active_worker_facts(&assigned_buf);
+                const has_plan = if (maybe_facts) |*f|
+                    plan_popup_file.has_any_plan(f)
+                else
+                    app.workers.plan_lengths[worker_idx] > 0;
+                const can_open = if (maybe_facts) |*f| plan_popup_file.can_open(f) else false;
+                if (!can_open and app.workers.plan_popups[worker_idx]) {
+                    app.workers.plan_popups[worker_idx] = false;
+                    app.worker_plan_popup_open = false;
+                }
+                const planner_tip: []const u8 = if (has_plan)
+                    "planner"
+                else if (can_open)
+                    "Task and report"
+                else
+                    "No plan or task";
                 if (try ymui.Button.wide(ctx, @src(), planner_label, .{
                     .tag = "worker_planner",
                     .on = app.workers.plan_popups[worker_idx],
+                    .disabled = !can_open,
                 })) {
-                    app.workers.plan_popups[worker_idx] = !app.workers.plan_popups[worker_idx];
-                    app.worker_plan_popup_open = app.workers.plan_popups[worker_idx];
-                    if (app.workers.plan_popups[worker_idx]) {
-                        try app.plan.request_read(app.gpa, app.project_root(), true);
-                        app.ask(.read_plan);
+                    if (can_open) {
+                        app.workers.plan_popups[worker_idx] = !app.workers.plan_popups[worker_idx];
+                        app.worker_plan_popup_open = app.workers.plan_popups[worker_idx];
+                        if (app.workers.plan_popups[worker_idx]) {
+                            try app.plan.request_read(app.gpa, app.project_root(), true);
+                            app.ask(.read_plan);
+                        }
+                        ctx.refresh(@src());
                     }
-                    ctx.refresh(@src());
                 }
                 if (ctx.find_tag("worker_planner")) |pid| {
                     try ymui.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
