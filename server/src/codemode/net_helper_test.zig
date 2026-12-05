@@ -972,7 +972,8 @@ test "net helper: a run that another driver holds is not driven again" {
     var stop: std.atomic.Value(bool) = .init(false);
 
     // Another driver (a background job) holds the run: no drive runs its bash op.
-    const held = net_helper.claim_run("nr_claimed") orelse return error.TestUnexpectedResult;
+    const held = (try net_helper.claim_run(tdb.db, "nr_claimed", clk.wall)) orelse
+        return error.TestUnexpectedResult;
     try testing.expectError(error.RunBusy, net_helper.drive_run(
         gpa,
         arena,
@@ -991,7 +992,7 @@ test "net helper: a run that another driver holds is not driven again" {
         "net: run \"nr_claimed\" has another drive now; drive it again later",
     ) != null);
     try testing.expectEqual(@as(u32, 0), fake.bash_calls);
-    try testing.expect(net_helper.claim_run("nr_claimed") == null);
+    try testing.expect((try net_helper.claim_run(tdb.db, "nr_claimed", clk.wall)) == null);
 
     // The holder ends: the next drive claims the run and settles the op once.
     held.release();
@@ -1007,7 +1008,8 @@ test "net helper: a run that another driver holds is not driven again" {
     );
     try testing.expectEqual(@as(u32, 1), outcome.settled);
     try testing.expectEqual(@as(u32, 1), fake.bash_calls);
-    const again = net_helper.claim_run("nr_claimed") orelse return error.TestUnexpectedResult;
+    const again = (try net_helper.claim_run(tdb.db, "nr_claimed", clk.wall)) orelse
+        return error.TestUnexpectedResult;
     again.release();
 }
 
@@ -1468,4 +1470,132 @@ test "net helper: background drive_run leaves worker ops open without touching C
     );
     try testing.expect(!loop_outcome.left_open_worker);
     try testing.expectEqual(@as(u32, 1), gate.calls);
+}
+
+test "net helper: background drive_run refuses ask_user at once without a user card" {
+    const ask_card = @import("../runner/ask_card.zig");
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    var clk: clock_module.FakeClock = .{ .wall = 7_000 };
+    const start_tok = [_]engine.StartToken{
+        .{ .place = "prompt", .token = "{q = \"Continue?\"}" },
+    };
+    const started = try engine.start(
+        gpa,
+        arena,
+        tdb.db,
+        "nr_bg_ask",
+        NET_ASK_USER,
+        &start_tok,
+        "yw_worker",
+        clk.wall,
+    );
+    var run = switch (started) {
+        .run => |r| r,
+        else => return error.TestUnexpectedResult,
+    };
+    defer run.deinit(gpa);
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+    _ = try engine.round(&run, gpa, tdb.db, clk.wall, &began);
+    try testing.expectEqual(@as(usize, 1), run.ops.items.len);
+
+    const net_rt: net_helper.Runtime = .{
+        .db = tdb.db,
+        .gpa = gpa,
+        .owner = "yw_worker",
+        .clock = clk.clock(),
+        .io = testing.io,
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const outcome = try net_helper.drive_run(
+        gpa,
+        arena,
+        tdb.db,
+        net_rt,
+        null,
+        &stop,
+        "nr_bg_ask",
+        .background,
+    );
+    try testing.expectEqual(@as(u32, 1), outcome.settled);
+    try testing.expectEqual(engine.RunState.ended, outcome.state);
+
+    var after = try engine.recover(gpa, tdb.db, "nr_bg_ask");
+    defer after.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), after.tokens.items.len);
+    const tok_text = after.tokens.items[0].text;
+    try testing.expect(std.mem.find(u8, tok_text, "outcome = \"refused\"") != null);
+    try testing.expect(std.mem.find(u8, tok_text, ask_card.NO_CARD) != null);
+}
+
+test "net helper: starting a net at LIVE_RUNS_MAX returns the refusal text" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tdb = try TestDb.init();
+    defer tdb.deinit();
+
+    var clk: clock_module.FakeClock = .{ .wall = 8_000 };
+    var fake: FakeCatalog = .{ .gpa = gpa };
+    const net_rt: net_helper.Runtime = .{
+        .db = tdb.db,
+        .gpa = gpa,
+        .owner = "sup:s_1",
+        .clock = clk.clock(),
+        .io = testing.io,
+    };
+
+    var first_run: []const u8 = "";
+    var idx: u32 = 0;
+    while (idx < nets.store.LIVE_RUNS_MAX) : (idx += 1) {
+        const start_script = try std.fmt.allocPrint(
+            arena,
+            \\local s = net{{
+            \\  start = [===[{s}]===],
+            \\  tokens = {{prompt = {{{{q = "Q{d}"}}}}}},
+            \\}}
+            \\return s.run
+        ,
+            .{ NET_ASK_USER, idx },
+        );
+        const res = try run_script(arena, &fake, net_rt, start_script);
+        try testing.expect(!res.failed);
+        if (idx == 0) first_run = try arena.dupe(u8, std.mem.trim(u8, res.text, "\n"));
+    }
+
+    // Starting the 17th live run refuses with the caller-visible refusal text.
+    const over_script = try std.fmt.allocPrint(
+        arena,
+        \\return net{{
+        \\  start = [===[{s}]===],
+        \\  tokens = {{prompt = {{{{q = "Over"}}}}}},
+        \\}}
+    ,
+        .{NET_ASK_USER},
+    );
+    const over_res = try run_script(arena, &fake, net_rt, over_script);
+    try testing.expect(over_res.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        over_res.text,
+        "net: too many live runs (at most 16)",
+    ) != null);
+
+    // Stopping one run frees a slot so a new start succeeds again.
+    const stop_script = try std.fmt.allocPrint(
+        arena,
+        "net{{stop = \"{s}\"}}",
+        .{first_run},
+    );
+    const stop_res = try run_script(arena, &fake, net_rt, stop_script);
+    try testing.expect(!stop_res.failed);
+    const after_res = try run_script(arena, &fake, net_rt, over_script);
+    try testing.expect(!after_res.failed);
 }

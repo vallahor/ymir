@@ -2,16 +2,23 @@
 //! events in `net_event`, `seq` from 1 with no gap. Each append is one transaction: the event
 //! row and the run's state go in together, so a crash keeps a whole commit or none of it.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const store = @import("../store/store.zig");
 const schema = store.schema;
 const Db = store.Db;
 
-pub const Error = store.OpenError || Allocator.Error;
+pub const Error = store.OpenError || Allocator.Error || error{TooManyRuns};
 
 /// The live runs of one project at one time (docs/workers.md, lesson 138).
 pub const LIVE_RUNS_MAX: u32 = 16;
+/// Default lease duration of one driver's exclusive claim on a net run (5 minutes).
+pub const CLAIM_LEASE_MS: i64 = 5 * 60 * std.time.ms_per_s;
+/// Maximum length in bytes of a run id or holder token stored in `net_claim`.
+pub const CLAIM_ID_MAX: usize = 128;
+
+var claim_seq: std.atomic.Value(u64) = .init(1);
 /// The events one load takes: a checkpoint comes before `history` events.
 pub const EVENTS_MAX: u32 = 100_000 + 2;
 /// The default and maximum rows that `list_runs` returns.
@@ -60,6 +67,7 @@ pub fn ensure(db: Db) store.OpenError!void {
     var refusal: store.Refusal = .{};
     try store.ensure(db, schema.in_place.net_run, &refusal);
     try store.ensure(db, schema.in_place.net_event, &refusal);
+    try store.ensure(db, schema.in_place.net_claim, &refusal);
 }
 
 /// The runs that are `running` or `paused`, or `failed`: they still hold a marking.
@@ -84,6 +92,7 @@ pub fn recoverable(db: Db, arena: Allocator) Error![]const []const u8 {
         if (!try statement.step()) break;
         try ids.append(arena, try arena.dupe(u8, statement.column_text(0)));
     }
+    if (rows == LIVE_RUNS_MAX and try statement.step()) return error.TooManyRuns;
     return ids.items;
 }
 
@@ -109,6 +118,16 @@ pub fn append(db: Db, event: Append) Error!void {
     try db.begin_immediate();
     errdefer db.rollback();
     if (event.kind == .started) {
+        if (event.state == .running or event.state == .paused or event.state == .failed) {
+            var count_stmt = try db.prepare("SELECT count(*) FROM net_run " ++
+                "WHERE state IN ('running','paused','failed')");
+            defer count_stmt.finalize();
+            if (try count_stmt.step()) {
+                if (std.math.lossyCast(u32, count_stmt.column_int(0)) >= LIVE_RUNS_MAX) {
+                    return error.TooManyRuns;
+                }
+            }
+        }
         var insert = try db.prepare("INSERT INTO net_run (id, name, owner, state, started, " ++
             "updated) VALUES (?1, ?2, ?3, ?4, ?5, ?5)");
         defer insert.finalize();
@@ -263,6 +282,136 @@ pub fn recent_events(db: Db, arena: Allocator, run: []const u8, limit: u32) Erro
     return events.items;
 }
 
+/// Exclusive cross-process driver claim backed by the `net_claim` table in `project.db`.
+pub const Claim = struct {
+    db: Db,
+    run_buf: [CLAIM_ID_MAX]u8 = undefined,
+    run_len: u8 = 0,
+    holder_buf: [CLAIM_ID_MAX]u8 = undefined,
+    holder_len: u8 = 0,
+
+    pub fn run_id(self: *const Claim) []const u8 {
+        return self.run_buf[0..self.run_len];
+    }
+
+    pub fn holder(self: *const Claim) []const u8 {
+        return self.holder_buf[0..self.holder_len];
+    }
+
+    /// Releases this claim only if the row is still held by this holder token.
+    pub fn release(self: Claim) void {
+        const run = self.run_buf[0..self.run_len];
+        const owner = self.holder_buf[0..self.holder_len];
+        release_claim_inner(self.db, run, owner) catch |err| {
+            std.log.warn("net: claim release for {s} failed: {t}", .{ run, err });
+        };
+    }
+};
+
+fn process_id() u32 {
+    if (builtin.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
+    return @intCast(std.c.getpid());
+}
+
+fn next_holder_id(buf: *[CLAIM_ID_MAX]u8, now_ms: i64) []const u8 {
+    const seq = claim_seq.fetchAdd(1, .monotonic);
+    // "p{u32}:{i64}:{u64}" is at most 1 + 10 + 1 + 20 + 1 + 20 = 53 bytes (<= CLAIM_ID_MAX).
+    return std.mem.print(buf, "p{d}:{d}:{d}", .{ process_id(), now_ms, seq }) catch unreachable;
+}
+
+/// Acquires an exclusive cross-process claim for `run_id` using a generated holder token and
+/// `CLAIM_LEASE_MS`. Returns null when another driver holds a live lease.
+pub fn claim_run(db: Db, run_id: []const u8, now_ms: i64) Error!?Claim {
+    var holder_buf: [CLAIM_ID_MAX]u8 = undefined;
+    const holder_id = next_holder_id(&holder_buf, now_ms);
+    return claim_run_with(db, run_id, holder_id, now_ms, CLAIM_LEASE_MS);
+}
+
+/// Acquires an exclusive cross-process claim for `run_id` under `holder_id` for `lease_ms`.
+/// Returns null when another driver holds an unexpired lease or `run_id` exceeds `CLAIM_ID_MAX`.
+pub fn claim_run_with(
+    db: Db,
+    run_id: []const u8,
+    holder_id: []const u8,
+    now_ms: i64,
+    lease_ms: i64,
+) Error!?Claim {
+    assert(holder_id.len > 0 and holder_id.len <= CLAIM_ID_MAX);
+    assert(lease_ms > 0);
+    if (run_id.len == 0 or run_id.len > CLAIM_ID_MAX) return null;
+    try ensure(db);
+    const expires_ms = now_ms +| lease_ms;
+    try db.begin_immediate();
+    errdefer db.rollback();
+    {
+        var insert = try db.prepare(
+            "INSERT OR IGNORE INTO net_claim (run, holder, claimed, expires) " ++
+                "VALUES (?1, ?2, ?3, ?4)",
+        );
+        defer insert.finalize();
+        try insert.bind_text(1, run_id);
+        try insert.bind_text(2, holder_id);
+        try insert.bind_int(3, now_ms);
+        try insert.bind_int(4, expires_ms);
+        _ = try insert.step();
+    }
+    var won = db.changes() == 1;
+    if (!won) {
+        var update = try db.prepare(
+            "UPDATE net_claim SET holder = ?2, claimed = ?3, expires = ?4 " ++
+                "WHERE run = ?1 AND expires <= ?3",
+        );
+        defer update.finalize();
+        try update.bind_text(1, run_id);
+        try update.bind_text(2, holder_id);
+        try update.bind_int(3, now_ms);
+        try update.bind_int(4, expires_ms);
+        _ = try update.step();
+        won = db.changes() == 1;
+    }
+    try db.commit();
+    if (!won) return null;
+    var claim: Claim = .{
+        .db = db,
+        .run_len = @intCast(run_id.len),
+        .holder_len = @intCast(holder_id.len),
+    };
+    @memcpy(claim.run_buf[0..run_id.len], run_id);
+    @memcpy(claim.holder_buf[0..holder_id.len], holder_id);
+    return claim;
+}
+
+/// Extends an active claim's lease if still owned by `claim.holder()`. Returns false if lost.
+pub fn renew_claim(claim: *const Claim, now_ms: i64, lease_ms: i64) Error!bool {
+    assert(lease_ms > 0);
+    try ensure(claim.db);
+    const expires_ms = now_ms +| lease_ms;
+    try claim.db.begin_immediate();
+    errdefer claim.db.rollback();
+    var stmt = try claim.db.prepare(
+        "UPDATE net_claim SET expires = ?3 WHERE run = ?1 AND holder = ?2",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, claim.run_id());
+    try stmt.bind_text(2, claim.holder());
+    try stmt.bind_int(3, expires_ms);
+    _ = try stmt.step();
+    const kept = claim.db.changes() == 1;
+    try claim.db.commit();
+    return kept;
+}
+
+fn release_claim_inner(db: Db, run_id: []const u8, holder_id: []const u8) store.OpenError!void {
+    try db.begin_immediate();
+    errdefer db.rollback();
+    var stmt = try db.prepare("DELETE FROM net_claim WHERE run = ?1 AND holder = ?2");
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    try stmt.bind_text(2, holder_id);
+    _ = try stmt.step();
+    try db.commit();
+}
+
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "nets store: list_runs, get_run and recent_events order and filter rows" {
     const testing = std.testing;
@@ -335,4 +484,93 @@ test "nets store: list_runs, get_run and recent_events order and filter rows" {
     try testing.expectEqual(EventKind.paused, recent[0].kind);
     try testing.expectEqual(@as(u32, 3), recent[1].seq);
     try testing.expectEqual(EventKind.fired, recent[1].kind);
+}
+
+test "nets store: LIVE_RUNS_MAX returns TooManyRuns instead of silently dropping" {
+    const testing = std.testing;
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var id_buf: [24]u8 = undefined;
+    for (0..LIVE_RUNS_MAX) |index| {
+        const run_id = try std.mem.print(&id_buf, "net_live_{d}", .{index});
+        try append(db, .{
+            .run = run_id,
+            .seq = 1,
+            .at_ms = @intCast(100 + index),
+            .kind = .started,
+            .data = "{}",
+            .state = .running,
+            .name = "alpha",
+            .owner = "s_1",
+        });
+    }
+    try testing.expectEqual(LIVE_RUNS_MAX, try live_count(db));
+    try testing.expectEqual(@as(usize, LIVE_RUNS_MAX), (try recoverable(db, arena)).len);
+
+    // A 17th live run through append must fail with TooManyRuns instead of silently inserting.
+    try testing.expectError(error.TooManyRuns, append(db, .{
+        .run = "net_live_over",
+        .seq = 1,
+        .at_ms = 999,
+        .kind = .started,
+        .data = "{}",
+        .state = .running,
+        .name = "alpha",
+        .owner = "s_1",
+    }));
+
+    // If a 17th recoverable row exists in the table, recoverable must report TooManyRuns.
+    try db.exec("INSERT INTO net_run (id, name, owner, state, started, updated) " ++
+        "VALUES ('net_sql_over', 'alpha', 's_1', 'running', 999, 999)");
+    try testing.expectError(error.TooManyRuns, recoverable(db, arena));
+}
+
+test "nets store: two db handles on one file claim the same run and one wins" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(
+        &path_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var ref1: store.Refusal = .{};
+    var db1 = try store.open(.project, path, .read_write, &ref1);
+    defer db1.close();
+    var ref2: store.Refusal = .{};
+    var db2 = try store.open(.project, path, .read_write, &ref2);
+    defer db2.close();
+
+    // Handle 1 claims the run; handle 2 on the same file cannot claim it until released.
+    const c1 = (try claim_run_with(db1, "nr_one", "proc_a", 1_000, 5_000)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect((try claim_run_with(db2, "nr_one", "proc_b", 2_000, 5_000)) == null);
+
+    // Another run id is independent and can be claimed by handle 2.
+    const other = (try claim_run_with(db2, "nr_two", "proc_b", 2_000, 5_000)) orelse
+        return error.TestUnexpectedResult;
+    other.release();
+
+    // Releasing handle 1 lets handle 2 claim the run.
+    c1.release();
+    const c2 = (try claim_run_with(db2, "nr_one", "proc_b", 2_500, 5_000)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect((try claim_run_with(db1, "nr_one", "proc_a", 7_499, 5_000)) == null);
+
+    // Once c2's lease expires (at 7_500), handle 1 takes over conditionally.
+    const c3 = (try claim_run_with(db1, "nr_one", "proc_a2", 7_500, 5_000)) orelse
+        return error.TestUnexpectedResult;
+    defer c3.release();
+
+    // Stale release by c2 must not remove c3's active claim.
+    c2.release();
+    try testing.expect((try claim_run_with(db2, "nr_one", "proc_b2", 8_000, 5_000)) == null);
+    try testing.expect(try renew_claim(&c3, 8_000, 5_000));
 }

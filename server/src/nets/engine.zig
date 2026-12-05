@@ -30,8 +30,6 @@ const FIRINGS_PER_SECOND_MAX: u32 = markdown.Limit.firings_per_second.max();
 const MS_PER_S: i64 = std.time.ms_per_s;
 
 pub const Error = store.Error || error{
-    /// The project has `store.LIVE_RUNS_MAX` live runs.
-    TooManyRuns,
     /// The log does not fold: an event names a place, a transition, a token or an operation
     /// that the run does not have.
     BadLog,
