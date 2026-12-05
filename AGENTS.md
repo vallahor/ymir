@@ -86,7 +86,8 @@
   once, and the other lanes go on.
 - Gate step: `zig fmt --check --exclude zig-pkg .` (third-party packages).
 - Gate tests: `zig build test -Dgui --summary all`; check GUI test counts and zero leaks.
-- Also run `zig build conformance`, `zig build doc_check` and `zig build headless -Dgui`.
+- Also run `zig build conformance` and `zig build doc_check`.
+- Run `zig build headless -Dgui -Doptimize=ReleaseSafe` for the gate and for a full local run.
 - The gate runs in the integration worktree with HOME and TMPDIR outside any git repository: a path inside this
   checkout lets rg, fff and marker searches see its `.gitignore` and files.
 - In the build slot, check for at least 13 GiB free and a local cache below 976562 KiB.
