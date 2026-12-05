@@ -14,6 +14,7 @@ const patch = @import("diff_patch.zig");
 const body_file = @import("diff_body.zig");
 const DiffFind = @import("diff_find.zig");
 const App = @import("app.zig").App;
+const worker_activity = @import("worker_activity.zig");
 const frame_layout = @import("frame_layout.zig");
 pub const git_panel = @import("git_panel.zig");
 pub const jj_panel = @import("jj_panel.zig");
@@ -1060,12 +1061,16 @@ pub fn main_strip(
         ids[i] = try ctx.make_id(@src(), .{
             .number = app.workers.view_keys[app.workers.index_at(worker)],
         });
+        var title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
         var label_buf: [WORKER_TAB_BYTES_MAX]u8 = undefined;
         const pinned = app.worker_tab_pinned(worker);
         const tab = try Tab.begin(ctx, .{
             .id = ids[i],
             .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
-            .label = worker_tab_caption(app.worker_tab_label(worker), &label_buf),
+            .label = worker_tab_caption(
+                app.worker_tab_display_title(worker, &title_buf),
+                &label_buf,
+            ),
             .active = active == worker,
             .role_icon = app.workers.role_icon(worker),
             .role_color = app.workers.icon_color(worker),
@@ -1367,10 +1372,12 @@ fn view_launcher(
     if (app) |current| for (0..current.worker_count()) |i| {
         const worker: u32 = @intCast(i);
         var buf: [TAG_BYTES_MAX]u8 = undefined;
-        if (try ymui.list_item(ctx, @src(), current.worker_label(worker), .{
+        var title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+        const meta = &current.workers.meta[worker];
+        if (try ymui.list_item(ctx, @src(), current.worker_display_title(worker, &title_buf), .{
             .key = .{ .number = worker },
             .tag = std.mem.print(&buf, "worker_open_{d}", .{worker}) catch unreachable,
-            .icon = .square,
+            .icon = worker_activity.worker_role_icon(meta.role, meta.specialty),
         })) {
             current.open_worker(worker);
             view.launcher = .closed;

@@ -206,8 +206,11 @@ pub const Meta = struct {
             .started_ms = data.started_ms,
             .ended_ms = data.ended_ms,
         };
-        if (std.mem.eql(u8, data.role, "reviewer") or std.mem.eql(u8, data.role, "review")) {
-            meta.role = .worker;
+        if (worker_activity.WorkerSpecialty.parse(data.role) == .review or
+            worker_activity.WorkerSpecialty.parse(data.agent) == .review or
+            data.of.len > 0)
+        {
+            if (meta.role == .unknown) meta.role = .worker;
             meta.specialty = .review;
         }
         if (data.running_tool) |tool| {
@@ -664,9 +667,12 @@ pub const Background = struct {
                 .ended_ms = entry.ended_ms,
                 .depth = @intCast(@min(@max(entry.depth, 0), 255)),
             };
-            // A host that names the role "reviewer" sends a worker with the review specialty.
-            if (worker_activity.WorkerSpecialty.parse(entry.role) == .review) {
-                bg_meta.role = .worker;
+            // A reviewer role, agent, or `of` link maps to the review specialty.
+            if (worker_activity.WorkerSpecialty.parse(entry.role) == .review or
+                worker_activity.WorkerSpecialty.parse(entry.agent) == .review or
+                entry.of.len > 0)
+            {
+                if (bg_meta.role == .unknown) bg_meta.role = .worker;
                 bg_meta.specialty = .review;
             }
             if (entry.name.len > 0) bg_meta.name.set(entry.name);
