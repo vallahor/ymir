@@ -70,6 +70,8 @@ pub const Options = struct {
     loading: bool = false,
     /// The icon turns.
     spin: bool = false,
+    /// True: hidden at rest; hovering reveals the icon (and hover fill when enabled).
+    hover_reveal: bool = false,
     /// Null: by the size, or small for a row action and a close icon.
     icon_size: ?command.IconSize = null,
     rotation: f32 = 0,
@@ -254,29 +256,37 @@ pub fn draw(
         },
     }
     if (options.radius) |radius| resolved.radius = radius;
+    const revealed = !options.hover_reveal or hit.hovered or
+        (if (ctx.target_of(id)) |target| ctx.hovered(target) else false);
+    if (!revealed) {
+        resolved.look.fill = .none;
+        resolved.fill_override = null;
+    }
     try element.styled_open(ctx, id, resolved, box);
     var tip = options.tooltip_options;
     if (options.shape == .action) tip.side = .above;
     try tooltip_file.Tooltip.new(id).text(options.tooltip_text).with(tip).show(ctx);
-    const control = options.shape == .control;
-    const spinning = options.loading or options.spin;
-    const draw_icon = if (options.loading) command.Icon.loader_circle else icon;
-    const face: ?Spinner.Face = if (spinning)
-        Spinner.face(ctx, @src(), Spinner.PERIOD_MS)
-    else
-        null;
-    const icon_size: command.IconSize = options.icon_size orelse if (control)
-        progress.icon_size_of(options.size)
-    else if (row_shape or draw_icon == .close) .small else .medium;
-    _ = try element.label(ctx, @src(), if (face) |f| f.glyph else draw_icon.glyph(), .{
-        .color = resolved.text(),
-        .opacity = if (control) resolved.look.text_opacity else 255,
-        .mods = if (control) resolved.focus_mark(&ctx.metrics) else .{},
-        .icon = draw_icon,
-        .icon_size = icon_size,
-        .rotation = if (face) |f| f.rotation else options.rotation,
-        .wrap = .none,
-    });
+    if (revealed) {
+        const control = options.shape == .control;
+        const spinning = options.loading or options.spin;
+        const draw_icon = if (options.loading) command.Icon.loader_circle else icon;
+        const face: ?Spinner.Face = if (spinning)
+            Spinner.face(ctx, @src(), Spinner.PERIOD_MS)
+        else
+            null;
+        const icon_size: command.IconSize = options.icon_size orelse if (control)
+            progress.icon_size_of(options.size)
+        else if (row_shape or draw_icon == .close) .small else .medium;
+        _ = try element.label(ctx, @src(), if (face) |f| f.glyph else draw_icon.glyph(), .{
+            .color = resolved.text(),
+            .opacity = if (control) resolved.look.text_opacity else 255,
+            .mods = if (control) resolved.focus_mark(&ctx.metrics) else .{},
+            .icon = draw_icon,
+            .icon_size = icon_size,
+            .rotation = if (face) |f| f.rotation else options.rotation,
+            .wrap = .none,
+        });
+    }
     ctx.close();
     if (inert) assert(!hit.fired());
     return hit;
