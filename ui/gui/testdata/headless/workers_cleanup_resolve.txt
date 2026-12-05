@@ -8,10 +8,10 @@ size 1400 900
 wait "split the cleanup"
 click "split the cleanup"
 key esc
-# Expose unique sidebar task identities without changing the viewport.
+# Expose sidebar rows and enter through the awaiting-cleanup count row.
 drag 260 300 480 300
-wait "Tune the parse" 8000
-move "worker: Tune the parse"
+wait "3 need you" 8000
+move "3 need you"
 wait "Its cleanup waits for you:"
 expect "Its cleanup waits for you:" #1
 expect-not "Its cleanup waits for you:" #2

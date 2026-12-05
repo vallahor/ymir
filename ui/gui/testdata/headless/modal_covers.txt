@@ -8,8 +8,8 @@ drag 260 300 640 300
 wait "split the cleanup"
 click "split the cleanup"
 key esc
-wait "=Unnamed worker" 8000
-move "=Unnamed worker" #3
+wait "3 need you" 8000
+move "3 need you"
 wait "Its cleanup waits for you:"
 expect "Its cleanup waits for you:" #1
 expect-not "Its cleanup waits for you:" #2
