@@ -1520,7 +1520,7 @@ test "gui paint: a dashed border strokes dashes with gaps along its edge and no 
     var fixture: Fixture = try .init();
     defer fixture.deinit();
     const commands = [_]Command{.{
-        .box = .{ .x = 0, .y = 0, .width = 60, .height = 20 },
+        .box = .{ .x = 0, .y = 0, .width = 60, .height = 48 },
         .kind = .{ .border = .{
             .color = WHITE,
             .width = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 },
@@ -1545,19 +1545,36 @@ test "gui paint: a dashed border strokes dashes with gaps along its edge and no 
     const space = std.mem.findScalar(u8, rest, ' ') orelse return error.NoImage;
     const sx = try std.fmt.parseInt(usize, rest[0..comma], 10);
     const sy = try std.fmt.parseInt(usize, rest[comma + 1 .. space], 10);
-    // The straight top edge, away from the corners: lit dashes and empty gaps.
-    var dashed = false;
-    for (0..3) |row| {
-        var on: u32 = 0;
-        var off: u32 = 0;
-        for (12..48) |x| {
-            const alpha = fixture.atlas.pixels[(sy + row) * font.ATLAS_SIDE + sx + x];
-            if (alpha > 128) on += 1;
-            if (alpha == 0) off += 1;
+    // Top and bottom straight edges: lit dashes and empty gaps.
+    for ([_]usize{ 0, 45 }) |base_row| {
+        var dashed = false;
+        for (base_row..base_row + 3) |row| {
+            var on: u32 = 0;
+            var off: u32 = 0;
+            for (12..48) |x| {
+                const alpha = fixture.atlas.pixels[(sy + row) * font.ATLAS_SIDE + sx + x];
+                if (alpha > 128) on += 1;
+                if (alpha == 0) off += 1;
+            }
+            dashed = dashed or (on >= 8 and off >= 8);
         }
-        dashed = dashed or (on >= 8 and off >= 8);
+        try std.testing.expect(dashed);
     }
-    try std.testing.expect(dashed);
+    // Left and right straight edges: lit dashes and empty gaps.
+    for ([_]usize{ 0, 57 }) |base_col| {
+        var dashed = false;
+        for (base_col..base_col + 3) |col| {
+            var on: u32 = 0;
+            var off: u32 = 0;
+            for (10..38) |y| {
+                const alpha = fixture.atlas.pixels[(sy + y) * font.ATLAS_SIDE + sx + col];
+                if (alpha > 128) on += 1;
+                if (alpha == 0) off += 1;
+            }
+            dashed = dashed or (on >= 8 and off >= 8);
+        }
+        try std.testing.expect(dashed);
+    }
 }
 
 test "gui paint: a child at its parent's edge draws over the assembled surface" {
