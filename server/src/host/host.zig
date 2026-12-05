@@ -1367,6 +1367,14 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         },
         // Admission comes before any database read. A reader never starts a runner.
         .@"session/subscribe" => return work.subscribe(h, ref, session, id, params, known),
+        .@"session/items" => if (runners.runner_of(h, session) == null and
+            session_project(h, session, params, known) == null)
+        {
+            if (run_project(h, session, params, known)) |project_index| {
+                const raw = members_module.find(list, "params").?.value;
+                return work.serve_run_items(h, ref, id, raw, project_index, session);
+            }
+        },
         else => {},
     };
     if (launch == .failed) return reply_error(h, ref, id, .not_found, "no such session");
