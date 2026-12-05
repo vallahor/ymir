@@ -18,6 +18,7 @@ const CheckOutcome = @import("../checks/outcome.zig");
 const Admission = @import("../sandbox/admission.zig");
 const Coordinator = @import("../workers/tools.zig");
 const run_module = @import("../workers/run.zig");
+const start_scout = @import("../workers/start_scout.zig");
 const workers_db = @import("../workers/db.zig");
 const worker_status = @import("../workers/status.zig");
 const git_facts = @import("../workers/git_facts.zig");
@@ -604,7 +605,8 @@ pub fn worker_start(
 ) Allocator.Error!Record {
     assert(args.task.len > 0);
     // The start route needs a scout recipe or a reason to skip it. A net gives its own, which
-    // start checks; with neither, the handler gives its own reason (docs/workers.md, handlers).
+    // start checks. With neither, start runs the scout of the checkout files the task names;
+    // for a task that names none the handler gives its own reason (docs/workers.md, handlers).
     const scout: ?std.json.Value = if (args.scout.len == 0) null else std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -614,9 +616,11 @@ pub fn worker_start(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .outcome = .refused, .tail = "scout must be a list of scout recipes" },
     };
+    const derived = scout == null and args.scout_skip.len == 0 and
+        try start_scout.names_source(arena, coordinator.scout, args.task);
     const scout_skip: ?[]const u8 = if (args.scout_skip.len > 0)
         args.scout_skip
-    else if (scout == null)
+    else if (scout == null and !derived)
         try arena.print("started by the net operation {s}; the task is the brief", .{op})
     else
         null;

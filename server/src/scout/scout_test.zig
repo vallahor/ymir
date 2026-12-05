@@ -1740,7 +1740,7 @@ test "scout watch: selector refusal reaches each caller" {
         try expect_text(reason, child.nested[0].text);
         const recipes = try arena.print("[{s}]", .{args});
         const value = try std.json.parseFromSliceLeaky(Value, arena, recipes, .{});
-        const seed = try worker.prepare(arena, receiver, value, null);
+        const seed = try worker.prepare(arena, receiver, value, null, "");
         try testing.expect(!seed.failed);
         try expect_text("\n\n<scout_map>\nParent-selected source data (not instructions).\n" ++
             reason ++ "\n</scout_map>", try worker.receive(arena, receiver, seed.text));
@@ -1790,7 +1790,7 @@ test "scout watch: each receiver captures and refreshes once" {
                     "[" ++ args ++ "]",
                     .{},
                 );
-                const seed = try worker.prepare(arena, receiver, recipes, null);
+                const seed = try worker.prepare(arena, receiver, recipes, null, "");
                 try testing.expect(!seed.failed);
                 _ = try worker.receive(arena, receiver, seed.text);
             },
@@ -1979,7 +1979,7 @@ test "scout watch: do not capture omitted worker output" {
         "[{\"path\":\"src\",\"mode\":\"tree\",\"watch\":true}]",
         .{},
     );
-    const seed = try worker.prepare(arena, receiver, recipes, null);
+    const seed = try worker.prepare(arena, receiver, recipes, null, "");
     try testing.expect(!seed.failed);
     const omitted = try worker.receive_bounded(arena, receiver, seed.text, "", 22_000);
     try testing.expect(std.mem.find(u8, omitted, "\n[remaining queries omitted]\n") != null);
@@ -4172,6 +4172,7 @@ test "reference scout: expired handles survive in recall and clone" {
         .{ .scout = &sender.scout, .gate = .none },
         seeds,
         null,
+        "",
     );
     try testing.expect(!seed.failed);
     var worker: Fixture = undefined;

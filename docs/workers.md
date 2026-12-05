@@ -590,8 +590,10 @@ The git fields are `branch`, `tip` and `dirty`.
   `tail` is the first 4096 bytes of the report. With nothing to check, `kind` is `none`.
 - `worker`: starts a worker run with `task` (needed), the optional `model`, and the optional
   `scout` (a list of scout recipes, as `start{scout=...}` takes them) or `scout_skip` (a reason),
-  and waits for its end. `start` checks `scout` and `scout_skip` and refuses both together; with
-  neither, the handler gives its own `scout_skip`. `status` is the `done{}`
+  and waits for its end. `start` checks `scout` and `scout_skip`: it refuses both together, and
+  it refuses a `scout_skip` on a task that names checkout files. With neither, `start` runs the
+  scout of the checkout files the task names; for a task that names none the handler gives its
+  own `scout_skip`. `status` is the `done{}`
   status (`pass`, `issues`, `blocked`), or `failed` or `cancelled` when the run ended without it.
   `outcome` is `ok` only for `pass`; `tail` is the run's summary; the git fields are those of the
   run's checkout.

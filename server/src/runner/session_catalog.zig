@@ -7253,11 +7253,11 @@ test "reference scout: clone evidence into a worker session" {
         .{ "[{\"clone\":\"s9-zz\"}]", "unknown or expired scout id" },
     }) |case| {
         const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{});
-        const refused = try worker.prepare(arena, sender, value, null);
+        const refused = try worker.prepare(arena, sender, value, null, "");
         try testing.expect(refused.failed);
         try reference_contains(refused.text, case[1]);
     }
-    const seed = try worker.prepare(arena, sender, try clone_selection(arena, id), null);
+    const seed = try worker.prepare(arena, sender, try clone_selection(arena, id), null, "");
     try testing.expect(!seed.failed);
     try reference_contains(seed.text, "return 7");
     var receiver_store: RecallStore = .init(testing.allocator, "wk".*);
@@ -7288,7 +7288,7 @@ test "reference scout: clone evidence into a worker session" {
     try project.write("src/big.odin", "package a\nbig :: proc() {\n /* " ++ padding ++ " */\n}\n");
     const large = try sender.scout.call(arena, try clone_fixture_args(arena, "big"), false);
     const big = try clone_selection(arena, try clone_evidence_id(large.text));
-    const too_large = try worker.prepare(arena, sender, big, null);
+    const too_large = try worker.prepare(arena, sender, big, null, "");
     try testing.expect(too_large.failed);
     try reference_contains(too_large.text, "scout clones encode to");
     try reference_contains(too_large.text, "clone a narrower result");
@@ -7347,7 +7347,7 @@ test "reference worker scout: receiver cannot see denied source" {
     const selection = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\[ {"path":".ymir/session.db","watch":true} ]
     , .{});
-    const seed = try worker.prepare(arena, null, selection, null);
+    const seed = try worker.prepare(arena, null, selection, null, "");
     try testing.expect(!seed.failed);
     const body = try worker.receive_bounded(arena, .{
         .scout = &project.session.scout,
@@ -7382,7 +7382,7 @@ test "ledger harness reference: a fold keeps scout evidence still shown by a clo
     const context: worker.Context = .{ .scout = &project.session.scout, .gate = .none };
     const bytes = try std.json.Stringify.valueAlloc(arena, .{.{ .clone = id }}, .{});
     const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
-    const seed = try worker.prepare(arena, context, request, null);
+    const seed = try worker.prepare(arena, context, request, null, "");
     try testing.expect(!seed.failed);
     const cloned = try worker.receive(arena, context, seed.text);
     const cloned_start = std.mem.find(u8, cloned, prefix) orelse return error.MissingEvidence;

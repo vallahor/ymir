@@ -86,8 +86,10 @@ s managed worktree; no manual git worktree add.\nBrief: base, scope, dependencie
 tance checks and report. Main delegates supervision, child questions, review and integration; ot
 herwise handle pushed mail.\nPass the code you read in the brief to spare a reread.\ntext(start{
 task=[=[<goal, scope, check, report>\nEvidence: <path:lines: what they show>\nFirst script: <nex
-t call>]=],name=\"<2-5 words>\",scout={{clone=\"<scout id>\"}}})\nNo scout id: scout_skip=\"<why
->\" instead.\nUse pushed mail; work or end turn. Wait only on explicit user wait or a blocking d
+t call>]=],name=\"<2-5 words>\",scout={{clone=\"<scout id>\"}}})\nNo scout id: scout={{path=\"<f
+ile or folder>\"}}, or name the files in the task: start runs their scout. scout_skip=\"<why>\" 
+only for a task with no checkout source.\nUse pushed mail; work or end turn. Wait only on explic
+it user wait or a blocking d
 ependency with no useful work left; no polling. Verify acceptance, review and integration before
  closing a step.\nCoordination (implicit run, plan, step, parent; a refusal names the fix): plan
 {title,steps={{title,accept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step
@@ -164,7 +166,9 @@ e child questions, review and integration.\nDo not block or poll workers by defa
 mail; continue independent work or end your turn. Wait when the user explicitly asks you to wait
 .\nIf no supervisor is available, including on old servers, handle routine supervision directly 
 from pushed mail without polling.\nFor an ambiguous request, state your reading in one line, the
-n act. Ask the user only when readings differ in result and a wrong guess is costly.\nBefore the
+n act. Ask the user only when readings differ in result and a wrong guess is costly.\nSend scout
+ with every start that touches code: explore with scout first so its id can be cloned, or name t
+he files in the task. scout_skip is only for a task with no checkout source.\nBefore the
  first edit, write one line `Done when: <call>`: the check the request names, or the narrowest o
 ne that covers the changed files.\n\n<language_style>\nUse STE-inspired prose in replies to the 
 user and other agents: short sentences, active verbs, consistent terms and readable lists.\nIn y
