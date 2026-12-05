@@ -58,6 +58,7 @@ pub const MELLIFLUOUS_DARK: themes.Preset = .{
         .line_number_active = hex("#5a6599"),
         .line_active_bg = hex("#2f3441"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = hex("#d19a66"), // function amber
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
@@ -125,6 +126,7 @@ pub const MELLIFLUOUS_LIGHT: themes.Preset = .{
         .line_number_active = hex("#5a6599"),
         .line_active_bg = hex("#efeff3"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = hex("#5a6599"), // accent indigo
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

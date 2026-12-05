@@ -24,7 +24,7 @@ text 1,6 14x1 role=mono color=text "zig build test"
 text 1,7 5x1 role=ui color=text "Done."
 rectangle 1,8 78x1 color=selection radius=none
 text 1,8 1x1 role=ui color=muted "⊸" icon=wrench
-text 3,8 6x1 role=ui color=muted "Script"
+text 3,8 6x1 role=ui color=tool "Script"
 rectangle 1,9 78x1 color=selection radius=none
 text 4,9 3x1 role=mono color=muted "two"
 rectangle 1,10 78x1 color=selection radius=none

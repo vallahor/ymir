@@ -49,6 +49,7 @@ pub fn classic() Theme {
             .line_number_active = rgb(108, 160, 224),
             .line_active_bg = rgb(31, 38, 38),
             .danger_text = ymui.themes.danger_text(rgb(146, 154, 146), rgb(214, 118, 112)),
+            .tool = rgb(92, 190, 200),
         }),
         .code = ymui.themes.code_colors(.{
             .none = .{},
@@ -96,6 +97,7 @@ pub const UiRole = enum {
     code,
     select,
     accent,
+    tool,
     danger,
     add,
     warn,
@@ -186,6 +188,7 @@ pub const UiRole = enum {
             .code => "Code background",
             .select => "Text selection",
             .accent => "Accent",
+            .tool => "Tool",
             .danger => "Danger",
             .add => "Success",
             .warn => "Warning",

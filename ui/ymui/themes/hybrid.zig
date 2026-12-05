@@ -58,6 +58,7 @@ pub const HYBRID_DARK: themes.Preset = .{
         .line_number_active = hex("#15678a"),
         .line_active_bg = hex("#1c2428"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = hex("#be9a52"), // attribute gold
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
@@ -125,6 +126,7 @@ pub const HYBRID_LIGHT: themes.Preset = .{
         .line_number_active = hex("#005f87"),
         .line_active_bg = hex("#cbcbc2"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = hex("#5f1c51"), // keyword/type plum
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
