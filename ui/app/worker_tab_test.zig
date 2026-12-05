@@ -665,3 +665,52 @@ test "worker tab: switching tabs while output grows draws each worker's own rows
     _ = try t.settle(ctx, &app);
     try expect_worker_frame(ctx, &beta, "Alpha");
 }
+
+test "worker tab: double-click selects a word and Cmd+C copies it" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    try app.set_current("root");
+    try T.expect(!app.load_workers(&.{.{ .session = "w_a", .state = "running" }}));
+    app.open_worker(0);
+    try load_transcript(&app, scratch, "w_a",
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Count"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Counting now"}}
+    );
+    _ = try t.settle(ctx, &app);
+    var hit_pos: ?ymui.metrics.Point = null;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "Counting now")) {
+            hit_pos = .{ .x = cmd.box.x + 12, .y = cmd.box.center().y };
+            break;
+        }
+    }
+    const pos = hit_pos orelse return error.MissingWorkerReply;
+    try t.script.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .clicks = 2,
+        .position = pos,
+    } });
+    try t.script.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .clicks = 2,
+        .position = pos,
+    } });
+    _ = try t.settle(ctx, &app);
+    try t.script.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try t.settle(ctx, &app);
+    try T.expectEqualStrings("Counting", t.clipboard_text());
+}

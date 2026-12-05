@@ -892,6 +892,33 @@ test "turn card: the counts of an edit row have the tool count tip" {
         "again in transcript totals. Git worktree totals are net changes.", joined.written());
 }
 
+test "turn card: edit row counts align with card row counts and stay still on hover" {
+    var f = try turn_frame(&.{ "src/a.zig", "src/b.zig" }, "completed");
+    defer f.deinit();
+    f.view.turn_folds_open.set(1);
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 800, .height = 900 }, 1));
+    f.lines = 60;
+    const result = try f.frame();
+    const edit_add = try label_box(&result, "+2");
+    const edit_del = try label_box(&result, "-1");
+    var card_add: ?ymui.metrics.Rect = null;
+    var card_del: ?ymui.metrics.Rect = null;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        const label = result.bytes(cmd.kind.text.text);
+        if (std.mem.eql(u8, label, "+4")) card_add = cmd.box;
+        if (std.mem.eql(u8, label, "-2")) card_del = cmd.box;
+    }
+    try testing.expectEqual(edit_add.x, card_add.?.x);
+    try testing.expectEqual(edit_del.x, card_del.?.x);
+    // Hovering the edit row must not shift the counter column when the chevron appears.
+    try f.renderer.script.push(.{ .motion = .{ .position = edit_add.center() } });
+    const hot_frame = try f.frame();
+    const hot_add = try label_box(&hot_frame, "+2");
+    try testing.expectEqual(edit_add.x, hot_add.x);
+}
+
 // reference: src/gui/app_turn_card.odin:90 (card_title_one) and src/i18n/i18n.odin:1668
 test "turn card: one file says 1 changed file" {
     var f = try turn_frame(&.{"a.zig"}, "completed");

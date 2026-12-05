@@ -394,6 +394,41 @@ test "sidebar: the Oracle and /btw rows of a session, at rest and on hover" {
     }
 }
 
+test "sidebar: asking Oracle row and card show needs you, title and description" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&sections_sessions);
+    try app.set_current("s_beta");
+    try sidebar.load_fixture(&app, .{
+        .now = sections_fixture.now,
+        .projects = sections_fixture.projects,
+        .rows = &.{.{ .id = "s_beta", .has_oracle = true }},
+    });
+    const idx = app.find_session("s_beta") orelse return error.MissingSession;
+    app.sessions.items[idx].set_oracle(
+        "Resolve waiting worker questions",
+        "Answer waiting workers from the main session context.",
+    );
+    app.sessions.items[idx].oracle_status = .waiting;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Oracle: needs you\"") != null);
+    try t.move_to(ctx, "oracle_row");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(
+        std.mem.find(u8, t.recorded(), "\"Resolve waiting worker questions\"") != null,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        t.recorded(),
+        "Description: Answer waiting workers from the main",
+    ) != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Now:") != null);
+}
+
 test "sidebar: sections, rows and worker tree" {
     var app: App = undefined;
     try sections_app(&app);
