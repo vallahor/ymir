@@ -5,10 +5,14 @@
 //! reference: src/gui/app_btw.odin:11 (the design), :44 (btw_open), :85 (btw_close).
 const Btw = @This();
 const std = @import("std");
+const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
+const status_file = @import("status.zig");
 
 const ID_MAX = ymir_client.client.SESSION_ID_BYTES_MAX;
 const ENTRIES_MAX: usize = 16;
+/// Max bytes kept from the first line of the `/btw` side session's last asked question.
+pub const ASKED_BYTES_MAX: usize = 128;
 
 /// What a /btw key asks (src/gui/app_input.odin:288, :291).
 pub const Open = enum { side, reopen };
@@ -42,6 +46,14 @@ const Entry = struct {
     /// Most recently closed used `/btw` session id for ⌘⇧T reopen.
     last_bytes: [ID_MAX]u8 = undefined,
     last_len: u8 = 0,
+    /// First line of the last question sent in the open `/btw` side session.
+    asked_bytes: [ASKED_BYTES_MAX]u8 = undefined,
+    asked_len: u8 = 0,
+    /// Preserved question of `last_bytes` across close/reopen.
+    last_asked_bytes: [ASKED_BYTES_MAX]u8 = undefined,
+    last_asked_len: u8 = 0,
+    /// Security mode currently in force for the open `/btw` side session, if known.
+    side_mode: ?status_file.Mode = null,
 
     fn parent(entry: *const Entry) []const u8 {
         return entry.parent_bytes[0..entry.parent_len];
@@ -54,6 +66,10 @@ const Entry = struct {
     fn last(entry: *const Entry) []const u8 {
         return entry.last_bytes[0..entry.last_len];
     }
+
+    fn asked(entry: *const Entry) []const u8 {
+        return entry.asked_bytes[0..entry.asked_len];
+    }
 };
 
 entries: [ENTRIES_MAX]Entry = @splat(.{}),
@@ -61,6 +77,7 @@ count: u8 = 0,
 
 comptime {
     std.debug.assert(ID_MAX <= std.math.maxInt(u8));
+    std.debug.assert(ASKED_BYTES_MAX <= std.math.maxInt(u8));
 }
 
 /// "/btw question" → the question; null for any other text (src/gui/app_btw.odin:38).
@@ -103,6 +120,20 @@ pub fn last_of(btw: *const Btw, parent_id: []const u8) ?[]const u8 {
     return entry.last();
 }
 
+/// First line of the last question asked in `parent_id`'s open `/btw`, or empty.
+pub fn asked_of(btw: *const Btw, parent_id: []const u8) []const u8 {
+    const entry = btw.find_const(parent_id) orelse return "";
+    if (entry.side_len == 0) return "";
+    return entry.asked();
+}
+
+/// Security mode currently recorded for `parent_id`'s open `/btw`, if known.
+pub fn mode_of(btw: *const Btw, parent_id: []const u8) ?status_file.Mode {
+    const entry = btw.find_const(parent_id) orelse return null;
+    if (entry.side_len == 0) return null;
+    return entry.side_mode;
+}
+
 /// Keeps `side_id` as the open (initially unused) side session of `parent_id`.
 pub fn set(btw: *Btw, parent_id: []const u8, side_id: []const u8) error{SessionIdTooLong}!void {
     try btw.attach(parent_id, side_id, false);
@@ -123,10 +154,39 @@ pub fn mark_used(btw: *Btw, session_id: []const u8) void {
     }
 }
 
+/// Marks `session_id` as used and remembers the trimmed first line of `question` for the sidebar.
+pub fn mark_asked(btw: *Btw, session_id: []const u8, question: []const u8) void {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (entry.side_len == 0 or !std.mem.eql(u8, entry.side(), session_id)) continue;
+        entry.used = true;
+        const line = if (std.mem.findAny(u8, question, "\r\n")) |nl|
+            question[0..nl]
+        else
+            question;
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (trimmed.len == 0) return;
+        const kept = ymui.markdown.clip_utf8(trimmed, ASKED_BYTES_MAX);
+        @memcpy(entry.asked_bytes[0..kept.len], kept);
+        entry.asked_len = @intCast(kept.len);
+        return;
+    }
+}
+
+/// Records the active security mode of an open `/btw` side session.
+pub fn set_mode(btw: *Btw, session_id: []const u8, mode: status_file.Mode) void {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (entry.side_len > 0 and std.mem.eql(u8, entry.side(), session_id)) {
+            entry.side_mode = mode;
+            return;
+        }
+    }
+}
+
 /// Drops the remembered closed side session for `parent_id` (e.g. if removed on the host).
 pub fn clear_last(btw: *Btw, parent_id: []const u8) void {
     const entry = btw.find(parent_id) orelse return;
     entry.last_len = 0;
+    entry.last_asked_len = 0;
 }
 
 /// Detaches the open side session of `parent_id`. If used, keeps it as `last_of` for ⌘⇧T.
@@ -138,9 +198,13 @@ pub fn close(btw: *Btw, parent_id: []const u8) ?Closed {
     if (entry.used) {
         @memcpy(entry.last_bytes[0..entry.side_len], entry.side());
         entry.last_len = entry.side_len;
+        @memcpy(entry.last_asked_bytes[0..entry.asked_len], entry.asked());
+        entry.last_asked_len = entry.asked_len;
     }
     entry.side_len = 0;
     entry.used = false;
+    entry.asked_len = 0;
+    entry.side_mode = null;
     return closed;
 }
 
@@ -153,9 +217,20 @@ fn attach(
     if (parent_id.len == 0 or parent_id.len > ID_MAX) return error.SessionIdTooLong;
     if (side_id.len == 0 or side_id.len > ID_MAX) return error.SessionIdTooLong;
     const entry = btw.find_or_add(parent_id);
+    const restoring = used and entry.last_len > 0 and std.mem.eql(u8, entry.last(), side_id);
     @memcpy(entry.side_bytes[0..side_id.len], side_id);
     entry.side_len = @intCast(side_id.len);
     entry.used = used;
+    entry.side_mode = null;
+    if (restoring) {
+        @memcpy(
+            entry.asked_bytes[0..entry.last_asked_len],
+            entry.last_asked_bytes[0..entry.last_asked_len],
+        );
+        entry.asked_len = entry.last_asked_len;
+    } else {
+        entry.asked_len = 0;
+    }
 }
 
 fn find_const(btw: *const Btw, parent_id: []const u8) ?*const Entry {

@@ -1384,8 +1384,9 @@ fn submit(
     if (mode == .queue and (app.turn_running() or app.command_running())) {
         return queue_link.enqueue(app, session);
     }
+    const sent_input = try app.composer.input_for(arena, app.composer.text());
     try queue_link.submit(app, client, arena, mode);
-    if (app.composer.text().len == 0) app.btw.mark_used(session);
+    if (app.composer.text().len == 0) app.btw.mark_asked(session, sent_input.text);
 }
 
 /// `turn/start` with `app.direct_prompt` without touching the composer draft.
@@ -1417,7 +1418,7 @@ fn send_prompt(
         return queue_link.enqueue_text(app, session, body);
     }
     try queue_link.submit_direct(app, client, arena, body, .queue);
-    app.btw.mark_used(session);
+    app.btw.mark_asked(session, body);
 }
 
 /// Shows the side session of the open session, a new copy (`session/fork` side "btw") when it
@@ -1433,14 +1434,26 @@ fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error
         const side = try arena.dupe(u8, known);
         if (app.active_worker_tab() != null) app.activate_worker_tab(null);
         if (!std.mem.eql(u8, side, current)) try open(app, client, arena, side);
+        app.focus = .composer;
         return true;
     }
     if (which == .reopen) {
         if (app.btw.last_of(parent)) |last_known| {
+            const parent_mode: ?status_file.Mode = if (!app.btw.is_side(current))
+                if (app.status.current[status_file.MODE_SETTING]) |idx|
+                    @fromBackingInt(@intCast(idx))
+                else
+                    null
+            else
+                null;
             const side = try arena.dupe(u8, last_known);
             try app.btw.reopen(parent, side);
             if (open(app, client, arena, side)) |_| {
+                if (parent_mode) |mode| {
+                    try apply_btw_mode(app, client, arena, side, mode);
+                }
                 if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+                app.focus = .composer;
                 return true;
             } else |err| switch (err) {
                 error.Remote => {
@@ -1459,6 +1472,7 @@ fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error
     try app.btw.set(parent, forked.session.id);
     try open(app, client, arena, forked.session.id);
     if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+    app.focus = .composer;
     return true;
 }
 
@@ -2265,9 +2279,15 @@ fn write_setting(
         .string => |name| .{ .string = try arena.dupe(u8, name) },
         else => |other| other,
     };
+    const WriteKey = enum { mode, model };
+    const key_kind = std.meta.stringToEnum(WriteKey, key);
+    const scope: wire.WriteScope = if (key_kind == .mode and app.btw.is_side(session))
+        .session
+    else
+        write.scope;
     const params: wire.Params(.@"settings/write") = .{
         .session = session,
-        .scope = write.scope,
+        .scope = scope,
         .key = key,
         .value = value,
     };
@@ -2276,9 +2296,11 @@ fn write_setting(
         else => |other| return other,
     };
     // The value counts at once: a chosen theme stays, with no frame of the one before it.
-    app.take_setting(.{ .key = key, .value = value, .scope = write.scope.layer() });
+    app.take_setting(.{ .key = key, .value = value, .scope = scope.layer() });
+    if (key_kind == .mode and !app.btw.is_side(session)) {
+        try lower_btw_mode(app, client, arena, session, value);
+    }
     try remember_model(app, key, value);
-    const key_kind = std.meta.stringToEnum(enum { model }, key);
     if (key_kind == .model) {
         try read_session(app, client, arena, session);
         _ = try load_model_catalog(app, client, arena, session);
@@ -2298,6 +2320,59 @@ fn write_setting(
     // A null value removes the key at its layer: the layers below count again.
     if (value == .null) return app.composer.set_notice(.info, "{s}: reset {s}", .{ key, place });
     app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, shown, place });
+}
+
+/// Resets a reopened `/btw` side session's mode to its parent session's current mode.
+fn apply_btw_mode(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    side: []const u8,
+    mode: status_file.Mode,
+) Error!void {
+    const value: wire.Value = .{ .string = mode_setting_name(mode) };
+    const params: wire.Params(.@"settings/write") = .{
+        .session = side,
+        .scope = .session,
+        .key = "mode",
+        .value = value,
+    };
+    _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+        error.Remote => return,
+        else => |other| return other,
+    };
+    app.take_setting(.{ .key = "mode", .value = value, .scope = .session });
+}
+
+/// Lowering a session's security mode lowers its open `/btw` too; raising leaves `/btw` alone.
+fn lower_btw_mode(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    parent: []const u8,
+    value: wire.Value,
+) Error!void {
+    const side_known = app.btw.side_of(parent) orelse return;
+    const mode_idx = status_file.value_index(
+        &status_file.SETTINGS[status_file.MODE_SETTING],
+        value,
+    ) orelse return;
+    const new_mode: status_file.Mode = @fromBackingInt(@intCast(mode_idx));
+    if (app.btw.mode_of(parent)) |side_mode| {
+        if (@backingInt(new_mode) >= @backingInt(side_mode)) return;
+    }
+    const side = try arena.dupe(u8, side_known);
+    const params: wire.Params(.@"settings/write") = .{
+        .session = side,
+        .scope = .session,
+        .key = "mode",
+        .value = value,
+    };
+    _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+        error.Remote => return,
+        else => |other| return other,
+    };
+    app.btw.set_mode(side, new_mode);
 }
 
 /// Write a scoped sandbox setting or revoke a secret grant on the host.

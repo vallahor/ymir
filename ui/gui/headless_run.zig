@@ -399,7 +399,10 @@ const ScriptedSession = struct {
     id: [SESSION_ID_BYTES_MAX]u8,
     id_len: u8,
     started: bool,
+    /// Side session (`/btw`): kept out of the sidebar's session list.
+    side: bool = false,
     status: wire.SessionStatus,
+    mode: ymir_app.status.Mode = .auto,
     /// The last title a `session.updated` gave, in `Runner.titles`; the sidebar lists it.
     title: headless.Span,
     translator: agent.Translator,
@@ -631,6 +634,7 @@ const Runner = struct {
     host_stale_active: bool = false,
     oracle_owner: [64]u8 = undefined,
     oracle_owner_len: u8 = 0,
+    btw_seq: u32 = 0,
 
     const WorkerModelOverride = struct {
         session: []const u8,
@@ -833,13 +837,14 @@ const Runner = struct {
         const arena = runner.arena_state.allocator();
         const summaries = try arena.alloc(wire.SessionSummary, runner.scripted.len);
         const started = runner.scripted.items(.started);
+        const sides = runner.scripted.items(.side);
         const statuses = runner.scripted.items(.status);
         const titles = runner.scripted.items(.title);
         var listed: usize = 0;
         var index = runner.scripted.len;
         while (index > 0) {
             index -= 1;
-            if (!started[index]) continue;
+            if (!started[index] or sides[index]) continue;
             const id = runner.scripted_id(@intCast(index));
             const title = runner.titles.items[titles[index].start..][0..titles[index].len];
             summaries[listed] = .{ .id = id, .title = title, .status = statuses[index] };
@@ -954,14 +959,29 @@ const Runner = struct {
                 .event => |event| event,
                 .request, .unknown => continue,
             };
-            if (event.type != .@"session.updated") continue;
-            const Data = wire.SessionUpdatedData;
-            const parsed = std.json.parseFromValueLeaky(Data, arena, event.data, options);
-            const data = parsed catch continue;
-            if (data.title) |title| try runner.set_title(index, title);
-            const status = data.status orelse continue;
-            runner.scripted.items(.status)[index] = status;
-            runner.app.set_status(runner.scripted_id(index), status);
+            switch (event.type) {
+                .@"session.updated" => {
+                    const Data = wire.SessionUpdatedData;
+                    const parsed = std.json.parseFromValueLeaky(Data, arena, event.data, options);
+                    const data = parsed catch continue;
+                    if (data.title) |title| try runner.set_title(index, title);
+                    const status = data.status orelse continue;
+                    runner.scripted.items(.status)[index] = status;
+                    runner.app.set_status(runner.scripted_id(index), status);
+                },
+                .@"settings.updated" => {
+                    const Data = wire.SettingsUpdatedData;
+                    const parsed = std.json.parseFromValueLeaky(Data, arena, event.data, options);
+                    const data = parsed catch continue;
+                    const Key = enum { mode };
+                    if (std.meta.stringToEnum(Key, data.key) != .mode) continue;
+                    const setting = &ymir_app.status.SETTINGS[ymir_app.status.MODE_SETTING];
+                    const mode_idx = ymir_app.status.value_index(setting, data.value) orelse
+                        continue;
+                    runner.scripted.items(.mode)[index] = @fromBackingInt(@intCast(mode_idx));
+                },
+                else => {},
+            }
         }
     }
 
@@ -1189,8 +1209,9 @@ const Runner = struct {
 
     fn load_session_workers(runner: *Runner, arena: Allocator, session_id: []const u8) !void {
         const state = if (runner.host_state) |*parsed| &parsed.value else return;
+        const owner = runner.app.btw.parent_of(session_id);
         for (state.workers_list) |entry| {
-            if (!std.mem.eql(u8, entry.session, session_id)) continue;
+            if (!std.mem.eql(u8, entry.session, owner)) continue;
             const copy = try arena.alloc(wire.WorkerInfo, entry.workers.len);
             for (entry.workers, copy) |w, *dst| {
                 dst.* = runner.apply_worker_overrides(w);
@@ -2000,6 +2021,10 @@ const Runner = struct {
                     }
                     return .{};
                 }
+                if (ymir_app.Btw.command(typed)) |question| {
+                    if (app.current() == null or question.len == 0) return .{};
+                    return runner.log_prompt(question, false);
+                }
                 if (link.is_compact(typed)) return runner.log_compact();
                 const steer = app.turn_running() and app.intent.submit == .steer;
                 if (app.turn_running() and !steer) return .{};
@@ -2113,7 +2138,17 @@ const Runner = struct {
             .rename_session,
             .refresh_projects,
             .set_worker_model,
-            .btw,
+            => return .{},
+            .btw => |which| {
+                const current = app.current() orelse return .{};
+                const parent = app.btw.parent_of(current);
+                if (app.btw.side_of(parent)) |side| {
+                    if (std.mem.eql(u8, side, current)) return .{};
+                }
+                _ = which;
+                try runner.log_sent(.get_messages, "{\"type\":\"get_messages\"}");
+                return .{ .command = .get_messages };
+            },
             .btw_leave,
             .btw_close,
             => return .{},
@@ -2337,10 +2372,10 @@ const Runner = struct {
             .inject_skill,
             .more_sessions,
             .older_items,
-            .btw,
-            .btw_leave,
-            .btw_close,
             => {},
+            .btw => |which| _ = try runner.scripted_btw_open(arena, which),
+            .btw_leave => try runner.scripted_btw_leave(arena),
+            .btw_close => try runner.scripted_btw_close(arena),
             .rename_session => {
                 // The scripted equivalent of the host's session/update. Rename the target,
                 // not the session on screen: a closed sidebar row can also be renamed.
@@ -2405,7 +2440,18 @@ const Runner = struct {
                     .string => |name| .{ .string = try arena.dupe(u8, name) },
                     else => |other| other,
                 };
-                app.take_setting(.{ .key = key, .value = value, .scope = write.scope.layer() });
+                const Key = enum { mode };
+                const is_mode = std.meta.stringToEnum(Key, key) == .mode;
+                const cur_id = if (app.current()) |cur| try arena.dupe(u8, cur) else null;
+                const scope: wire.WriteScope = if (is_mode and cur_id != null and
+                    app.btw.is_side(cur_id.?)) .session else write.scope;
+                app.take_setting(.{ .key = key, .value = value, .scope = scope.layer() });
+                if (runner.scripted_current()) |open_idx| {
+                    try runner.setting_value_update(open_idx, scope, key, value);
+                }
+                if (is_mode and cur_id != null and !app.btw.is_side(cur_id.?)) {
+                    try runner.lower_scripted_btw_mode(cur_id.?, value);
+                }
                 if (asked.move) try runner.move_native();
             },
             .palette_load => try runner.fill_palette(),
@@ -2477,7 +2523,25 @@ const Runner = struct {
                     const session = app.current() orelse return;
                     return ymir_app.queue_link.enqueue(app, session);
                 }
+                const typed_raw = app.composer.text();
+                if (ymir_app.Btw.command(typed_raw)) |question| {
+                    if (app.current() == null) {
+                        app.composer.set_notice(.failure, "{s}", .{ymir_app.Btw.TEXT_FIRST});
+                        return;
+                    }
+                    const asked_input = try app.composer.input_for(arena, question);
+                    const kept = try arena.dupe(u8, typed_raw);
+                    app.composer.sent();
+                    if (!try runner.scripted_btw_open(arena, .side)) {
+                        app.composer.set_text(kept);
+                        return;
+                    }
+                    if (asked_input.text.len == 0) return;
+                    if (app.current()) |side| app.btw.mark_asked(side, asked_input.text);
+                    return;
+                }
                 if (asked.command == null) return;
+                const sent_input = try app.composer.input_for(arena, typed_raw);
                 if (asked.command != .compact) {
                     if (runner.scripted_current()) |open| try runner.start_session(open);
                 }
@@ -2490,6 +2554,9 @@ const Runner = struct {
                     }
                 }
                 if (asked.command == .bash) app.set_shell_item("headless-command");
+                if (asked.command == .prompt) {
+                    if (app.current()) |cur| app.btw.mark_asked(cur, sent_input.text);
+                }
                 app.composer.sent();
             },
             .send_prompt => {
@@ -2504,6 +2571,7 @@ const Runner = struct {
                 }
                 if (asked.command == null) return;
                 if (runner.scripted_current()) |open| try runner.start_session(open);
+                if (app.current()) |cur| app.btw.mark_asked(cur, body);
             },
             .retry_turn => {
                 if (asked.command == null) return;
@@ -2607,6 +2675,156 @@ const Runner = struct {
                 "{s}: the open session is not scripted",
                 .{word},
             ));
+    }
+
+    fn scripted_btw_open(
+        runner: *Runner,
+        arena: Allocator,
+        which: ymir_app.Btw.Open,
+    ) !bool {
+        const app = runner.app;
+        const current = app.current() orelse {
+            app.composer.set_notice(.failure, "{s}", .{ymir_app.Btw.TEXT_FIRST});
+            return false;
+        };
+        const parent = try arena.dupe(u8, app.btw.parent_of(current));
+        if (app.btw.side_of(parent)) |known| {
+            const side = try arena.dupe(u8, known);
+            if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+            if (!std.mem.eql(u8, side, current)) {
+                const idx = runner.scripted_find(side) orelse return false;
+                try runner.open_session(idx, .existing);
+            }
+            app.focus = .composer;
+            return true;
+        }
+        const parent_idx = runner.scripted_find(parent) orelse return false;
+        const parent_mode = runner.scripted.items(.mode)[parent_idx];
+        const mode_name = ymir_app.status.SETTINGS[ymir_app.status.MODE_SETTING]
+            .values[@backingInt(parent_mode)];
+        if (which == .reopen) {
+            if (app.btw.last_of(parent)) |last_known| {
+                const side = try arena.dupe(u8, last_known);
+                if (runner.scripted_find(side)) |side_idx| {
+                    try app.btw.reopen(parent, side);
+                    try runner.setting_update(side_idx, .session, "mode", mode_name);
+                    try runner.open_session(side_idx, .existing);
+                    app.btw.set_mode(side, parent_mode);
+                    if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+                    app.focus = .composer;
+                    return true;
+                }
+                app.btw.clear_last(parent);
+            }
+        }
+        return runner.fork_scripted_btw(arena, parent_idx, parent, parent_mode);
+    }
+
+    fn fork_scripted_btw(
+        runner: *Runner,
+        arena: Allocator,
+        parent_idx: u32,
+        parent: []const u8,
+        parent_mode: ymir_app.status.Mode,
+    ) !bool {
+        runner.btw_seq += 1;
+        var id_buf: [SESSION_ID_BYTES_MAX]u8 = undefined;
+        const side_id = std.fmt.bufPrint(&id_buf, "b_{d}", .{runner.btw_seq}) catch
+            return runner.fail("btw id overflow");
+        const side_idx = try runner.scripted_add(side_id, false);
+        runner.scripted.items(.started)[side_idx] = true;
+        runner.scripted.items(.side)[side_idx] = true;
+        runner.scripted.items(.mode)[side_idx] = parent_mode;
+        try runner.clone_btw_lines(arena, parent_idx, side_idx, side_id);
+        try runner.app.btw.set(parent, side_id);
+        try runner.open_session(side_idx, .existing);
+        runner.app.btw.set_mode(side_id, parent_mode);
+        if (runner.app.active_worker_tab() != null) runner.app.activate_worker_tab(null);
+        runner.app.focus = .composer;
+        return true;
+    }
+
+    fn clone_btw_lines(
+        runner: *Runner,
+        arena: Allocator,
+        parent_idx: u32,
+        side_idx: u32,
+        side_id: []const u8,
+    ) !void {
+        const src_lines = try arena.dupe(u8, runner.scripted.items(.lines)[parent_idx].items);
+        var cloned: std.ArrayList(u8) = .empty;
+        var rest = std.mem.splitScalar(u8, src_lines, '\n');
+        const Method = enum { event };
+        const SkipEvent = enum { @"turn.started", @"turn.completed", @"session.updated" };
+        var line_count: u32 = 0;
+        while (rest.next()) |line| {
+            line_count += 1;
+            if (line_count > gui.headless_fixture.LINES_MAX) {
+                return runner.fail("too many lines in /btw fork");
+            }
+            if (line.len == 0) continue;
+            var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch
+                continue;
+            if (parsed != .object) continue;
+            const method = parsed.object.get("method") orelse continue;
+            if (method != .string or std.meta.stringToEnum(Method, method.string) != .event) {
+                continue;
+            }
+            const params = parsed.object.getPtr("params") orelse continue;
+            if (params.* != .object) continue;
+            if (params.object.get("type")) |ev_type| {
+                if (ev_type == .string and
+                    std.meta.stringToEnum(SkipEvent, ev_type.string) != null)
+                {
+                    continue;
+                }
+            }
+            _ = params.object.swapRemove("seq");
+            try params.object.put(arena, "session", .{ .string = side_id });
+            const encoded = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+            try cloned.appendSlice(arena, encoded);
+            try cloned.append(arena, '\n');
+        }
+        if (cloned.items.len > 0) {
+            try runner.deliver(side_idx, cloned.items);
+        }
+    }
+
+    fn scripted_btw_leave(runner: *Runner, arena: Allocator) !void {
+        const app = runner.app;
+        if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+        const current = app.current() orelse return;
+        if (!app.btw.is_side(current)) return;
+        const parent = try arena.dupe(u8, app.btw.parent_of(current));
+        const parent_idx = runner.scripted_find(parent) orelse return;
+        try runner.open_session(parent_idx, .existing);
+    }
+
+    fn scripted_btw_close(runner: *Runner, arena: Allocator) !void {
+        const app = runner.app;
+        const current = app.current() orelse return;
+        const parent = try arena.dupe(u8, app.btw.parent_of(current));
+        const closed = app.btw.close(parent) orelse return;
+        const side = try arena.dupe(u8, closed.side());
+        if (std.mem.eql(u8, current, side)) {
+            if (runner.scripted_find(parent)) |parent_idx| {
+                try runner.open_session(parent_idx, .existing);
+            }
+        }
+        _ = app.close_open(side);
+    }
+
+    fn lower_scripted_btw_mode(runner: *Runner, parent: []const u8, value: wire.Value) !void {
+        const app = runner.app;
+        const side_id = app.btw.side_of(parent) orelse return;
+        const setting = &ymir_app.status.SETTINGS[ymir_app.status.MODE_SETTING];
+        const mode_idx = ymir_app.status.value_index(setting, value) orelse return;
+        const new_mode: ymir_app.status.Mode = @fromBackingInt(@intCast(mode_idx));
+        const side_idx = runner.scripted_find(side_id) orelse return;
+        const side_mode = runner.scripted.items(.mode)[side_idx];
+        if (@backingInt(new_mode) >= @backingInt(side_mode)) return;
+        try runner.setting_value_update(side_idx, .session, "mode", value);
+        app.btw.set_mode(side_id, new_mode);
     }
 
     /// `fake-model`: the open session runs `provider/model` from now on, as the host's
@@ -4241,4 +4459,126 @@ test "headless run: two runs of a spinner script emit identical shot bytes" {
     const second = try tmp.dir.readFileAlloc(io, "spinner.png", gpa, .limited(4 << 20));
     defer gpa.free(second);
     try std.testing.expectEqualSlices(u8, first, second);
+}
+
+test "headless run: btw forks side session, keeps mode, isolates queue" {
+    const gpa = std.testing.allocator;
+    var vtable: std.Io.VTable = undefined;
+    const io = SleepProbe.init(&vtable);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const project_root = root_buf[0..root_len];
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    try environ.put("HOME", project_root);
+
+    var diagnostics: headless.Diagnostics = .{};
+    var script = try headless.parse(gpa, io, "quit\n", project_root, &diagnostics);
+    defer script.deinit(gpa);
+    var screen: Screen = .{ .inner = undefined, .gpa = gpa };
+    try screen.inner.init(gpa, io, .{
+        .title = "ymir test",
+        .width = 600,
+        .height = 400,
+        .target = .offscreen,
+        .density = 1,
+    });
+    defer screen.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project_root(project_root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner: Runner = .{
+        .gpa = gpa,
+        .io = io,
+        .out = &out.writer,
+        .script = &script,
+        .screen = &screen,
+        .ctx = ctx,
+        .app = &app,
+        .arena_state = .init(gpa),
+        .options = .{ .script = "btw.txt", .folder = project_root, .environ_map = &environ },
+        .state_dir = null,
+        .project_root = project_root,
+        .github = .{ .mode = .{ .fixtures = .missing }, .origin = .{ .project = project_root } },
+        .width = 600,
+        .height = 400,
+        .density = 1,
+    };
+    defer runner.github.deinit();
+    defer runner.deinit();
+
+    const main_idx = try runner.scripted_add("main", true);
+    try runner.open_session(main_idx, .existing);
+    try runner.setting_update(main_idx, .session, "mode", "full");
+    try ymir_app.queue_link.enqueue_text(&app, "main", "main row");
+    try std.testing.expectEqual(1, app.local_queue().?.count);
+    try std.testing.expectEqualStrings(
+        "full",
+        app.status.value_name(ymir_app.status.MODE_SETTING).?,
+    );
+
+    // Opening /btw forks a b_ side session out of the session list, with parent's mode & no queue.
+    app.intent = .{ .btw = .side };
+    try runner.perform();
+    const side = try gpa.dupe(u8, app.current().?);
+    defer gpa.free(side);
+    try std.testing.expect(std.mem.startsWith(u8, side, "b_"));
+    try std.testing.expect(app.btw_active());
+    try std.testing.expectEqual(1, app.session_count());
+    try std.testing.expectEqualStrings(
+        "full",
+        app.status.value_name(ymir_app.status.MODE_SETTING).?,
+    );
+    try std.testing.expect(app.local_queue() == null or app.local_queue().?.count == 0);
+
+    // Lowering Main lowers the open /btw; raising Main leaves /btw in Ask.
+    app.intent = .btw_leave;
+    try runner.perform();
+    try std.testing.expectEqualStrings("main", app.current().?);
+    try std.testing.expectEqual(1, app.local_queue().?.count);
+    app.intent = .{ .write_setting = .{ .setting = .{
+        .setting = ymir_app.status.MODE_SETTING,
+        .value = @backingInt(ymir_app.status.Mode.ask),
+    } } };
+    try runner.perform();
+    app.intent = .{ .btw = .side };
+    try runner.perform();
+    try std.testing.expectEqualStrings(side, app.current().?);
+    try std.testing.expectEqualStrings(
+        "ask",
+        app.status.value_name(ymir_app.status.MODE_SETTING).?,
+    );
+    app.intent = .btw_leave;
+    try runner.perform();
+    app.intent = .{ .write_setting = .{ .setting = .{
+        .setting = ymir_app.status.MODE_SETTING,
+        .value = @backingInt(ymir_app.status.Mode.full),
+    } } };
+    try runner.perform();
+    app.intent = .{ .btw = .side };
+    try runner.perform();
+    try std.testing.expectEqualStrings(
+        "ask",
+        app.status.value_name(ymir_app.status.MODE_SETTING).?,
+    );
+
+    // "/btw question" from Main switches to /btw, sends question, and leaves Main's composer empty.
+    app.intent = .btw_leave;
+    try runner.perform();
+    app.composer.set_text("/btw is it tested?");
+    app.intent = .{ .submit = .queue };
+    try runner.perform();
+    try std.testing.expectEqualStrings(side, app.current().?);
+    try std.testing.expectEqualStrings("", app.composer.text());
+    try std.testing.expect(runner.sent.len > 0);
+    try std.testing.expectEqualStrings("is it tested?", app.btw.asked_of("main"));
+    app.intent = .btw_leave;
+    try runner.perform();
+    try std.testing.expectEqualStrings("", app.composer.text());
 }

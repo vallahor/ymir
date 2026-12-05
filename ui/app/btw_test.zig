@@ -349,3 +349,123 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("btw_tab") != null);
 }
+
+test "btw: sidebar shows last question; parent mode lowering lowers open side" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const status_file = @import("status.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: client_file.fixture.Fixture = .{};
+    defer host.stop(io);
+    try host.start(gpa, io, &.{ "--text", REPLY });
+    var client: client_file.Client = try .init(gpa, io, .{
+        .name = "btw-mode-test",
+        .timeout_ms = client_file.fixture.TIMEOUT_MS,
+    });
+    defer client.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try client.connect(host.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    _ = try client.call(arena, .@"session/create", .{ .project = project.id });
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1440, .height = 900 }, 1));
+    defer t.deinit();
+
+    try link.load_sessions(&app, &client, arena, project);
+    const parent = try arena.dupe(u8, app.session_id(0));
+    try link.open(&app, &client, arena, parent);
+    // Start parent in Full access so its /btw inherits Full access.
+    app.intent = .{ .write_setting = .{ .setting = .{
+        .setting = status_file.MODE_SETTING,
+        .value = @backingInt(status_file.Mode.full),
+    } } };
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings("full", app.status.value_name(status_file.MODE_SETTING).?);
+
+    // Cmd+N opens /btw in parent's Full access mode; before any question it draws "/btw".
+    try press(&t, ctx, &app, 'n', CMD);
+    try link.perform(&app, &client, arena, project);
+    const side = try arena.dupe(u8, app.current().?);
+    try testing.expect(std.mem.startsWith(u8, side, "b_"));
+    try testing.expectEqualStrings("full", app.status.value_name(status_file.MODE_SETTING).?);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"/btw\"") != null);
+
+    // Asking a question in /btw shows "/btw: <first line>" in the sidebar.
+    app.composer.set_text("what did you change?\nmore detail");
+    app.intent = .{ .submit = .queue };
+    try link.perform(&app, &client, arena, project);
+    try finish_turn(&app, &client, arena);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"/btw: what did you change?\"") != null);
+
+    // Lowering Main's mode lowers the open /btw too.
+    app.intent = .btw_leave;
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(parent, app.current().?);
+    app.intent = .{ .write_setting = .{ .setting = .{
+        .setting = status_file.MODE_SETTING,
+        .value = @backingInt(status_file.Mode.ask),
+    } } };
+    try link.perform(&app, &client, arena, project);
+    app.intent = .{ .btw = .side };
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(side, app.current().?);
+    try testing.expectEqualStrings("ask", app.status.value_name(status_file.MODE_SETTING).?);
+
+    // Raising Main's mode leaves the open /btw in Ask.
+    app.intent = .btw_leave;
+    try link.perform(&app, &client, arena, project);
+    app.intent = .{ .write_setting = .{ .setting = .{
+        .setting = status_file.MODE_SETTING,
+        .value = @backingInt(status_file.Mode.full),
+    } } };
+    try link.perform(&app, &client, arena, project);
+    app.intent = .{ .btw = .side };
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings("ask", app.status.value_name(status_file.MODE_SETTING).?);
+
+    // Closing with Cmd+W and reopening with Cmd+Shift+T resets /btw to parent's current mode.
+    app.intent = .btw_close;
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(parent, app.current().?);
+    app.intent = .{ .btw = .reopen };
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(side, app.current().?);
+    try testing.expectEqualStrings("full", app.status.value_name(status_file.MODE_SETTING).?);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"/btw: what did you change?\"") != null);
+}
+
+test "btw: right pane + launcher opens /btw" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_main", .title = "Main work", .status = .idle }});
+    try app.set_current("s_main");
+    app.panels.hidden.set(.right, false);
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    try t.click_tag(ctx, "surf_plus");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("view_menu") != null);
+    // Find "/btw" inside the open right-pane launcher and click it.
+    const menu = ctx.box_of(ctx.find_tag("view_menu").?).?;
+    // Click near the bottom row of view_menu where "/btw" is drawn.
+    try t.click(.{ .x = menu.x + menu.width / 2, .y = menu.y + menu.height - 16 });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(@import("app.zig").Intent{ .btw = .side }, app.intent);
+    try testing.expectEqual(.composer, app.focus);
+}

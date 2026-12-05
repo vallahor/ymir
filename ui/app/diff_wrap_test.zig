@@ -16,7 +16,7 @@ const Screen = struct {
     view: DiffView,
 
     pub fn run(screen: *Screen, ctx: *Context) diff_view.Error!void {
-        _ = try diff_view.draw(&screen.view, ctx, false, .{
+        _ = try diff_view.draw(&screen.view, ctx, false, null, .{
             .width = ctx.metrics.size.width,
             .code_font = 13,
         });
