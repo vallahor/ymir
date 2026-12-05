@@ -27,6 +27,7 @@ const Palette = struct {
     text: Rgba,
     muted: Rgba,
     accent: Rgba,
+    tool: Rgba,
     ring: Rgba,
     danger: Rgba,
     success: Rgba,
@@ -82,6 +83,7 @@ fn colors(palette: *const Palette) themes.Colors {
         .line_number_active = palette.accent,
         .line_active_bg = mix(palette.surface, palette.active_border, 13),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = palette.tool,
     });
 }
 
@@ -141,6 +143,7 @@ pub const DARK: themes.Preset = .{
         .text = hex("#b3b1ad"),
         .muted = hex("#716f6d"), // Lighten #52514f for 3:1 on raised surfaces.
         .accent = hex("#5ac1fe"),
+        .tool = hex("#d2a6ff"), // constant lavender
         .ring = hex("#ffb454"),
         .danger = hex("#ef7177"),
         .success = hex("#aad84c"),
@@ -186,6 +189,7 @@ pub const LIGHT: themes.Preset = .{
         .text = hex("#5c6166"),
         .muted = hex("#80868c"), // Darken #99a0a6 for 3:1 on raised surfaces.
         .accent = hex("#55b4d3"),
+        .tool = hex("#a37acc"), // constant lavender
         .ring = hex("#ff9940"),
         .danger = hex("#ef7271"),
         .success = hex("#85b304"),

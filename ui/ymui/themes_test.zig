@@ -79,6 +79,21 @@ test "themes: each theme has a danger_text of muted with danger, apart from dang
     }
 }
 
+test "themes: each preset has a tool ink distinct from muted" {
+    for (std.enums.values(themes.ThemeId)) |id| {
+        errdefer std.debug.print("{t}\n", .{id});
+        const theme = themes.theme(id);
+        const tool = theme.rgba(.tool);
+        const muted = theme.rgba(.muted);
+        try testing.expectEqual(@as(u8, 0xff), tool.a);
+        try testing.expect(!std.meta.eql(tool, muted));
+        if (theme.source == .rgb) {
+            const canvas = theme.rgba(.background);
+            try testing.expect(contrast(tool, canvas) >= DIM_CONTRAST_MIN);
+        }
+    }
+}
+
 test "themes: Targino has the values of its source table" {
     const targino = themes.preset(.targino);
     // The role, then the value of the source table (Zed keys for the UI; the keys of the

@@ -2629,6 +2629,7 @@ test "settings theme color editor: rows, live pick, save custom theme, and reset
     try testing.expect(s.has("theme_color_canvas"));
     try testing.expect(s.has("theme_color_surface"));
     try testing.expect(s.has("theme_color_text"));
+    try testing.expect(s.has("theme_color_tool"));
     try testing.expect(s.shows("#121112"));
 
     // Click a token trigger: ColorPicker popover opens anchored to the row.

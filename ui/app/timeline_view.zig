@@ -7793,7 +7793,11 @@ fn draw_line(
                     ymui.anim_step(ctx, @src())
                 else
                     null;
-                try tree.lower(ctx, kit.ShimmerLabel.new(summary, live_sweep(ctx, step)));
+                try tree.lower(
+                    ctx,
+                    kit.ShimmerLabel.new(summary, live_sweep(ctx, step))
+                        .text_color(if (row_hot) .text else .tool),
+                );
             } else if (row.detail == .tool) {
                 const verb = row.detail.tool.verb;
                 const active = row.state == .running or row.state == .pending;
@@ -7827,7 +7831,11 @@ fn draw_line(
                 const not_run = failed and shell_call and
                     tool_row.exit_code(row.body).code == null;
                 const verb_shown = if (not_run) "Failed to run" else verb_caption;
-                try tree.lower(ctx, kit.ShimmerLabel.new(verb_shown, live_sweep(ctx, step)));
+                try tree.lower(
+                    ctx,
+                    kit.ShimmerLabel.new(verb_shown, live_sweep(ctx, step))
+                        .text_color(if (row_hot) .text else .tool),
+                );
                 if (patch_label(row)) |caption| try tree.lower(ctx, muted_text(caption));
                 // A shell read shows its file as a read does (app_tools.odin:568-575).
                 const shell = if (verb == .bash or verb == .shell_list)
@@ -8387,7 +8395,7 @@ fn draw_thought_head(
     const id = try ctx.make_id(@src(), .none);
     const hot = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
     // reference: src/gui/app_tools.odin:249-257 (tool_icon_color: dim when hovered, faint_ui
-    // otherwise). The label takes THEME.tool, which the tool rows draw as `muted`.
+    // otherwise). The label takes `.tool`, or `.text` when hovered.
     const icon_color: ColorToken = if (live) .accent else if (hot) .muted else .faint;
     // reference: src/gui/app_thinking.odin:39-41 (the label's box is its text + 2 px, the
     // preview starts 6 px after it): the row gap gives the first part.
@@ -8412,7 +8420,7 @@ fn draw_thought_head(
     try tree.lower(ctx, div().with_id(id).tag("thinking_row").w(.grow).h(.grow).gap(.sm)
         .items_center()
         .child(kit.IconTile.lane(.brain).text_color(icon_color).at(@src()))
-        .child(elements.text(label).text_color(if (hot) .text else .muted).whitespace_nowrap())
+        .child(elements.text(label).text_color(if (hot) .text else .tool).whitespace_nowrap())
         .child(rest)
         .child(chevron));
 }
