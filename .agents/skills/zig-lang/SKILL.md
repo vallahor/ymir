@@ -34,6 +34,8 @@ read the std source, not memory (`std_dir` in `zig env`). The examples are compi
   sources or a library artifact, need more of the test API (fuzz, files, failures), or
   manage the build cache (clean builds, worktree cleanup).
 - [std-patterns.md](references/std-patterns.md): when you make a file, a type or a public API.
+- [rules.md](references/rules.md): when you write code that a core rule with a card covers
+  (the list is under "Core rules"), or a review cites a rule id.
 - [tiger-style.md](references/tiger-style.md): the full TigerStyle text; read a section only
   when a rule in style-safety.md needs the reasoning behind it.
 
@@ -168,10 +170,22 @@ pub fn main(init: std.process.Init) !u8 {
 
 ## Core rules
 
+Goals, in order: safety, then performance, then developer experience.
+
+- Ids: each rule has one (D2, S5, T13, H4). Cite the id in a report, a review or a brief.
+- Levels are in the verb. "Never", "must", "no" and D1 to D6: a break needs a recorded user
+  exception. A plain imperative: follow it, or name the rule and the reason in the report.
+  "Prefer", "about" and "by default": a default; a comment with the reason may change it.
+- `[ymir]` marks a rule of this project, not of Zig.
+- Cards: D2, D5, D6, S4, S5, C2, C10, C12, M3, T3 and T13 have a card in
+  [rules.md](references/rules.md): the wrong and the right form (compiled in
+  `checks/rules.zig`), the closed list of exceptions, the reason, and a command that finds a
+  break in a diff. Read the card before you write code that its rule covers.
+
 ### Data layout (enforced)
 
-A change that breaks one of these is wrong even when it compiles and passes tests. Fix it, or
-get an explicit exception from the user and record it with the reason.
+A change that breaks one of these (D1 to D6) is wrong even when it compiles and passes tests.
+Fix it, or get an explicit exception from the user and record it with the reason.
 
 1. Many-item records (nodes, tokens, instructions) live in `std.MultiArrayList(T)` or parallel
    arrays, never one allocation per item. Children are `u32` indices; variable-size children
@@ -204,101 +218,103 @@ review commands are in performance-memory.md section 3.
 
 ### Safety and asserts
 
-- Assert arguments, results and invariants, about two asserts per function. One property per
+- S1. Assert arguments, results and invariants, about two asserts per function. One property per
   assert; write an implication as `if (a) assert(b);`.
-- `assert` is for programmer errors only. Data from outside gets an error value. In ReleaseFast
+- S2. `assert` is for programmer errors only. Data from outside gets an error value. In ReleaseFast
   a failed assert is `unreachable`, so a wrong assert is illegal behavior.
-- Lock layouts and relations between constants: `comptime { assert(@sizeOf(Value) == 16); }`.
-- A function that can fail returns an error union `E!T`; a public function names its error
+- S3. Lock layouts and relations between constants: `comptime { assert(@sizeOf(Value) == 16); }`.
+- S4. A function that can fail returns an error union `E!T`; a public function names its error
   set (`error{ Empty, TooLarge }`, merged with `||`). `?T` is "absent is normal"; detail for a
   person goes in a `?*Diagnostics` the caller passes (style-safety.md section 4).
-- Handle every error: `try`, `errdefer` on the line after the acquire (a statement, with no
+- S5. Handle every error: `try`, `errdefer` on the line after the acquire (a statement, with no
   capture), `catch |err| switch (err)` with named arms and `else => |rest| return rest` for
   the errors that pass through (lang 7). Never `catch {}` and never `_ =` on an error union.
-- After the last fallible step of a state change: `errdefer comptime unreachable;`. Reserve
+- S6. After the last fallible step of a state change: `errdefer comptime unreachable;`. Reserve
   the memory for the result before the step that takes or commits (read a row, mark mail
   delivered): an allocation that fails after it loses the data.
-- One owner per release. If a callee releases on its own failure (`defer unlock`), the caller
+- S7. One owner per release. If a callee releases on its own failure (`defer unlock`), the caller
   keeps no armed `errdefer` that releases again: after a failed commit the lock was left twice.
-- A stored result that can fail is a tagged union with a `ready` and a `failed` case; "no
+- S8. A stored result that can fail is a tagged union with a `ready` and a `failed` case; "no
   value" is `?T`, so every value of `T` stays valid (style-safety.md section 4).
 
 ### Control flow, limits and names
 
-- To wait, block on `Io.Event`, `Io.Condition` or a future, with one `Io.Timeout`. Short
+- C1. To wait, block on `Io.Event`, `Io.Condition` or a future, with one `Io.Timeout`. Short
   parallel tasks go to `io.async` or `Io.Group` with one result slot each; every child process
   gets a timeout (async-io.md section 3).
-- Put a limit on every loop, queue, buffer and input. Name it with the unit and the qualifier
+- C2. Put a limit on every loop, queue, buffer and input. Name it with the unit and the qualifier
   last (`depth_max`, `timeout_ms_max`) and return a clear error at the limit. A retry (an
   interrupted call, "again", busy) is a loop: count it and fail at the limit.
-- Check before the effect: admit the call before you read, open or run anything for it, and
+- C3. Check before the effect: admit the call before you read, open or run anything for it, and
   use the object that was checked (the open handle, the resolved path), not a second lookup.
   Change stored state only after the receiver has the effect.
-- A value read from another module's record keeps that record's type (a signed exit stays
+- C4. A value read from another module's record keeps that record's type (a signed exit stays
   signed); do not declare a narrower copy.
-- A pid, process group, fd number or port that you keep after its owner ended can name a new
+- C5. A pid, process group, fd number or port that you keep after its owner ended can name a new
   owner. Do not signal, attach or grant access from the kept number alone: keep the handle, or
   prove the identity again at the use.
-- A stop or deadline check that runs after an effect was accepted returns the effect's result
+- C6. A stop or deadline check that runs after an effect was accepted returns the effect's result
   (the receipt), not the stop.
-- No recursion by default: use a loop with a fixed-capacity stack. Recursion needs a `depth`
+- C7. No recursion by default: use a loop with a fixed-capacity stack. Recursion needs a `depth`
   argument, an error at `depth_max` and a test that reaches the limit.
-- The parent function keeps the branches, the loops and the state; helpers are pure leaves.
+- C8. The parent function keeps the branches, the loops and the state; helpers are pure leaves.
   Check this when a function passes about 70 lines; a flat `switch` or a table may be long.
-- Write positive conditions (`if (index < count)`) and nested `if`/`else`, not compound ones.
-- Store `u32` or smaller (fields, indices, counts). Use `usize` only where the language gives
+- C9. Write positive conditions (`if (index < count)`) and nested `if`/`else`, not compound ones.
+- C10. Store `u32` or smaller (fields, indices, counts). Use `usize` only where the language gives
   it (slice `len`, `for (0..n)`, std and C APIs). Convert once with `@intCast`, next to the
   limit that proves the fit. State the rounding: `@divExact`, `@divFloor`, `@divTrunc`, `@divCeil`.
   A float constant is `1.0 / 3.0`: `1 / 3` is an integer division and gives 0.
-- Names: no abbreviations; `gpa` or `arena`, not `allocator`. This project: `snake_case`
+- C11. Names: no abbreviations; `gpa` or `arena`, not `allocator`. `[ymir]` `snake_case`
   functions and variables, `PascalCase` types, `SCREAMING_SNAKE_CASE` constants (`DEPTH_MAX`),
   `_` inside compound words. At most 100 columns; comments say why (style-safety.md section 6).
   Name an outside source in a comment (where it comes from, why); never call code a copy.
-- Project rule: no `anytype` parameter in a new API (the exception: style-safety.md section 5).
+- C12. `[ymir]` No `anytype` parameter in a new API (the exception: style-safety.md section 5).
 
 ### Memory and allocators
 
-- Every function that allocates takes the allocator, named by contract: `gpa` (the caller
+- M1. Every function that allocates takes the allocator, named by contract: `gpa` (the caller
   frees), `arena` (freed in bulk), `scratch` (never escapes).
-- One lifetime, one owner: `var arena: std.heap.ArenaAllocator = .init(gpa);` with
+- M2. One lifetime, one owner: `var arena: std.heap.ArenaAllocator = .init(gpa);` with
   `defer arena.deinit();`, and `_ = arena.reset(.retain_capacity);` between runs.
-- The steady-state path does not allocate. Reserve first (`ensureUnusedCapacity`, then
+- M3. The steady-state path does not allocate. Reserve first (`ensureUnusedCapacity`, then
   `appendAssumeCapacity`) or take the memory at init (`initBuffer` + `appendBounded`).
-- Hot loops: check the whole batch once, then loop with no error path. The compiler does not
+- M4. Hot loops: check the whole batch once, then loop with no error path. The compiler does not
   make a full-width vector loop from a plain loop: write `@Vector` code for a hot scan.
 
 ### Tests
 
-- Reference every file with tests from a test root, directly or through a `test` block. Prove
+- T1. Reference every file with tests from a test root, directly or through a `test` block. Prove
   reachability through the normal build root, not a direct file test. Filter for the new test;
   require its name and a nonzero pass count, or observe its intended failure before the fix.
-- Run each option-gated test set with its required build flags. Check the run summary for its
+- T2. Run each option-gated test set with its required build flags. Check the run summary for its
   suite-specific pass count or named passes. A compile, skip or whole-build count is not proof.
-- Return a named error when a fixture lookup fails, not `orelse unreachable` or `.?`. Run a
+- T3. Return a named error when a fixture lookup fails, not `orelse unreachable` or `.?`. Run a
   missing-key case and use `expectError` to check that it fails without a panic.
-- Use `std.testing.allocator` (fails on a leak or a double free) and `std.testing.io`.
-- A test reaches no real user state (`HOME`, keychain, the live project folder). Inject the
+- T4. Use `std.testing.allocator` (fails on a leak or a double free) and `std.testing.io`.
+- T5. A test reaches no real user state (`HOME`, keychain, the live project folder). Inject the
   reader or the command and refuse the real one in test builds. A fixture that starts a host
   makes its own `.git` boundary and ends its children at teardown.
-- A skipped test is listed with its reason. A skip for a missing component (a library, a
+- T6. A skipped test is listed with its reason. A skip for a missing component (a library, a
   tool, a variable) is a gap, not a pass.
-- A test of ported behavior carries `// reference: <file>:<line>`, with the reference's fixture
+- T7. A test of ported behavior carries `// reference: <file>:<line>`, with the reference's fixture
   and expected string. Without one: `// no reference test: <the search that found none>`.
-- `try std.testing.expectEqual(3, actual);`: expected first; a literal takes the type of `actual`.
-- Use `std.testing.expect*`, not `assert`: a release test run does not detect a failed `assert`.
-- Cover the error paths: `try std.testing.checkAllAllocationFailures(gpa, function, .{args});`.
-- A fast path (SIMD, table, cache) keeps its simple version as the reference. Test both on
+- T8. `try std.testing.expectEqual(3, actual);`: expected first; a literal takes the type of
+  `actual`.
+- T9. Use `std.testing.expect*`, not `assert`: a release test run does not detect a failed `assert`.
+- T10. Cover the error paths: `try std.testing.checkAllAllocationFailures(gpa, function, .{args});`.
+- T11. A fast path (SIMD, table, cache) keeps its simple version as the reference. Test both on
   seeded random input (`std.Random.DefaultPrng`), also with `-OReleaseFast`.
-- A test must fail without its fix: remove the production hunk, run the test by name, keep the
+- T12. A test must fail without its fix: remove the production hunk, run the test by name, keep the
   red log, then restore. A test that still passes proves nothing; fix the test.
-- Do not make an existing check easier: an exact comparison stays exact (not `startsWith`, not
+- T13. Do not make an existing check easier: an exact comparison stays exact (not `startsWith`, not
   the two ends of a string), and an assertion or a fixture step is not removed. The fixture
   installs what production installs, through the same entry point.
 
 ### Before handoff: read your own diff
 
 Reviews of this project found the same faults again and again. Read `git diff <base>...HEAD`
-once before you report, and fix each of these in the changed lines:
+once before you report, and fix each of these (H1 to H9) in the changed lines. rules.md "Find a
+break in a diff" has a command for H1 to H5 and H7:
 
 1. A line over 100 bytes, also a test name or a string literal (split it with `++`).
    `zig fmt` does not split it: check with `awk 'length > 100'` on the added lines.
