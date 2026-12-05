@@ -27,6 +27,7 @@ test {
     _ = @import("cache_target_test.zig");
     _ = @import("cache_coverage_test.zig");
     _ = @import("cache_mutations.zig");
+    _ = @import("window_test.zig");
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) Rect {
