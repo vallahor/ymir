@@ -1763,7 +1763,8 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
         if (try plan_create_refusal(arena, args.title, steps)) |why| {
             return coordinator.refuse(arena, "{s}", .{why});
         }
-        const id = switch (try planner.create(
+        var others: planner.Others = .{ .arena = arena };
+        const id = switch (try planner.create_noting(
             coordinator.planner_db,
             coordinator.caller.cwd,
             coordinator.caller.session,
@@ -1771,12 +1772,13 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             args.summary,
             steps,
             now,
+            &others,
         )) {
             .ok => |id| id,
             .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
         };
         coordinator.caller.plan = id;
-        return coordinator.start_steps(arena, id, inputs);
+        return coordinator.start_steps(arena, id, inputs, others);
     }
     const id = if (args.plan > 0) args.plan else coordinator.caller.plan;
     switch (args.action orelse .show) {
@@ -2192,10 +2194,12 @@ fn start_steps(
     arena: Allocator,
     id: i64,
     steps: []const StepArg,
+    others: planner.Others,
 ) CallError!Result {
     var text: std.Io.Writer.Allocating = .init(arena);
     const created = (try planner.load(coordinator.planner_db, arena, id)) orelse return coordinator.refuse(arena, "plan: no plan P{d}.", .{id});
     try planner.write_outline(&text.writer, created);
+    try planner.write_create_note(coordinator.planner_db, &text.writer, id, others);
     var items: [planner.PLAN_STEPS_MAX]PlanStart = undefined;
     var len: u32 = 0;
     var n: u32 = 0;

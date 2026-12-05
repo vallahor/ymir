@@ -1394,6 +1394,22 @@ test "workers tools: plan create adds a design step and keeps uses and who" {
     }
 }
 
+test "workers tools: plan create tells what it did to the other open plans" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return tools.plan{action='create', title='Old', steps={'a'}}");
+    const second = try rig.go("text(tools.plan{action='create', title='Mid', steps={'a', 'b'}})");
+    try testing.expectEqualStrings("P2 \"Mid\" (open, 0/2 done)\n  [>] 1 a\n  [ ] 2 b\n" ++
+        "replaced P1 (no work started)", second.text);
+    _ = try rig.go("return tools.plan{action='entry', step=1, kind='report', text='did it'}");
+    const third = try rig.go("text(tools.plan{action='create', title='New', steps={'x'}})");
+    try testing.expectEqualStrings("P3 \"New\" (open, 0/1 done)\n  [>] 1 x\n" ++
+        "kept P2 \"Mid\" (step 1 active · 1 entry): work started, so it stays open. While " ++
+        "both are open, every write needs plan=N (plan=3 for the new plan, plan=2 for this " ++
+        "one); show with no plan shows P3. Finish it or drop it (plan action=drop plan=2).", third.text);
+}
+
 test "workers tools: plan create refusals name the limit and say that no plan was made" {
     var rig: Rig = undefined;
     try rig.init();

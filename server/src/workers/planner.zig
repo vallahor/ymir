@@ -130,6 +130,27 @@ pub fn Result(comptime T: type) type {
     return union(enum) { ok: T, refused: Refusal };
 }
 
+/// True for an open plan with work started: an entry, a step a worker has, or a step changed
+/// since create. `plan` names the row of the plan table.
+const WORK_SQL =
+    \\(EXISTS(SELECT 1 FROM entry e WHERE e.plan = plan.id) OR EXISTS(SELECT 1 FROM step s WHERE s.plan = plan.id AND
+    \\ (s.who NOT IN ('', 'main') OR s.state > 1 OR (s.state = 1 AND s.n > 1) OR s.updated > plan.created OR s.brief <> '' OR s.notes <> '')))
+;
+
+/// The session's other open plans that the create note names; more are not named.
+const OTHERS_MAX: u32 = 16;
+
+/// The session's other open plans as a create found them, oldest first.
+pub const Others = struct {
+    arena: std.mem.Allocator,
+    /// No work was started on them: the create replaced them.
+    replaced: []const i64 = &.{},
+    /// Work was started on them: they stay open.
+    kept: []const Kept = &.{},
+
+    pub const Kept = struct { id: i64, title: []const u8 };
+};
+
 /// Plan ids are integers; ids stay unique after deletes through `plan_seq`.
 pub fn create(
     db: Db,
@@ -139,6 +160,20 @@ pub fn create(
     summary: []const u8,
     steps: []const StepIn,
     now_ms: i64,
+) Error!Result(i64) {
+    return create_noting(db, cwd, session, title, summary, steps, now_ms, null);
+}
+
+/// `create`, and `others` gets the session's other open plans as this create found them.
+pub fn create_noting(
+    db: Db,
+    cwd: []const u8,
+    session: []const u8,
+    title: []const u8,
+    summary: []const u8,
+    steps: []const StepIn,
+    now_ms: i64,
+    others: ?*Others,
 ) Error!Result(i64) {
     const clean_title = std.mem.trim(u8, title, " \t\r\n");
     if (clean_title.len == 0) return .{ .refused = .no_title };
@@ -156,12 +191,31 @@ pub fn create(
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
+    if (others) |found| {
+        var statement = try db.prepare("SELECT id, title, " ++ WORK_SQL ++ " FROM plan " ++
+            "WHERE cwd = ?1 AND session = ?2 AND state = 0 ORDER BY id LIMIT ?3");
+        defer statement.finalize();
+        try statement.bind_text(1, cwd);
+        try statement.bind_text(2, session);
+        try statement.bind_int(3, OTHERS_MAX);
+        var replaced: std.ArrayList(i64) = .empty;
+        var kept: std.ArrayList(Others.Kept) = .empty;
+        while (try statement.step()) {
+            const other = statement.column_int(0);
+            if (statement.column_int(2) == 0) {
+                try replaced.append(found.arena, other);
+            } else try kept.append(found.arena, .{
+                .id = other,
+                .title = try found.arena.dupe(u8, statement.column_text(1)),
+            });
+        }
+        found.replaced = replaced.items;
+        found.kept = kept.items;
+    }
     // The session's open plans with no work started are replaced.
     {
         var statement = try db.prepare(
-            \\DELETE FROM plan WHERE cwd = ?1 AND session = ?2 AND state = 0 AND NOT (
-            \\ EXISTS(SELECT 1 FROM entry e WHERE e.plan = plan.id) OR EXISTS(SELECT 1 FROM step s WHERE s.plan = plan.id AND
-            \\ (s.who NOT IN ('', 'main') OR s.state > 1 OR (s.state = 1 AND s.n > 1) OR s.updated > plan.created OR s.brief <> '' OR s.notes <> '')))
+            "DELETE FROM plan WHERE cwd = ?1 AND session = ?2 AND state = 0 AND NOT " ++ WORK_SQL,
         );
         defer statement.finalize();
         try statement.bind_text(1, cwd);
@@ -253,6 +307,67 @@ pub fn create(
     try db.commit();
     committed = true;
     return .{ .ok = id };
+}
+
+/// What the create of plan `id` did to the session's other open plans, one "\n" and line for
+/// each: a plan with no work was replaced; a plan with work stays open, and each write then
+/// names its plan.
+pub fn write_create_note(
+    db: Db,
+    out: *std.Io.Writer,
+    id: i64,
+    others: Others,
+) (Error || std.Io.Writer.Error)!void {
+    for (others.replaced) |old| try out.print("\nreplaced P{d} (no work started)", .{old});
+    for (others.kept) |kept| {
+        try out.print("\nkept P{d} ", .{kept.id});
+        try quote_write(out, kept.title);
+        try out.writeAll(" (");
+        try write_work(db, others.arena, out, kept.id);
+        try out.print("): work started, so it stays open. While both are open, every write needs " ++
+            "plan=N (plan={d} for the new plan, plan={d} for this one); show with no plan " ++
+            "shows P{d}. Finish it or drop it (plan action=drop plan={d}).", .{
+            id, kept.id, id, kept.id,
+        });
+    }
+}
+
+/// The work on open plan `id`: "steps 2, 3 active · step 1 done · 4 entries".
+fn write_work(
+    db: Db,
+    arena: std.mem.Allocator,
+    out: *std.Io.Writer,
+    id: i64,
+) (Error || std.Io.Writer.Error)!void {
+    const plan = (try load(db, arena, id)) orelse return;
+    var parts: u32 = 0;
+    for ([_]StepState{ .active, .blocked, .done, .skipped }) |state| {
+        var count: u32 = 0;
+        for (plan.steps) |step| count += @intFromBool(step.state == state);
+        if (count == 0) continue;
+        try out.print("{s}{s}", .{ if (parts > 0) " · " else "", if (count == 1) "step" else "steps" });
+        var listed: u32 = 0;
+        for (plan.steps) |step| {
+            if (step.state != state) continue;
+            try out.print("{s}{d}", .{ if (listed == 0) " " else ", ", step.n });
+            listed += 1;
+        }
+        try out.print(" {t}", .{state});
+        parts += 1;
+    }
+    var statement = try db.prepare("SELECT count(*) FROM entry WHERE plan = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    const entries = if (try statement.step()) statement.column_int(0) else 0;
+    if (entries > 0) {
+        try out.print("{s}{d} {s}", .{
+            if (parts > 0) " · " else "",
+            entries,
+            if (entries == 1) "entry" else "entries",
+        });
+        parts += 1;
+    }
+    if (parts == 0) try out.writeAll("work started");
 }
 
 /// The criteria of a design step: what its reviewer checks before the work step starts.
