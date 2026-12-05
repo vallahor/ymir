@@ -68,6 +68,7 @@ page: Page = .none,
 
 // forms: fields, settings rows, sections.
 forms_wrap: bool = true,
+forms_wrap_code: bool = false,
 forms_density: u32 = 1,
 forms_name: [64]u8 = undefined,
 forms_name_len: u32 = 0,
@@ -300,6 +301,17 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         }
         if (try Toggle.draw(ctx, @src(), "Wrap", &kit.forms_wrap, .{
             .tag = "forms_wrap",
+        })) ctx.refresh(@src());
+    }
+    if (kit.forms_wrap) {
+        _ = try SettingsRow.new("Wrap code blocks")
+            .tag("forms_wrap_code_row")
+            .description("Break long lines inside fenced code blocks too.")
+            .child(true)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (try Toggle.draw(ctx, @src(), "Wrap code", &kit.forms_wrap_code, .{
+            .tag = "forms_wrap_code",
         })) ctx.refresh(@src());
     }
     {

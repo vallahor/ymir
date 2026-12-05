@@ -2329,16 +2329,27 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
     try testing.expect(s.shows("Format odin files"));
     try testing.expect(s.shows("ols (lsp)"));
 
+    // S7: switches stay disabled until checks.json finishes loading.
+    try testing.expect(s.app.code_checks.loading);
+    try s.scroll_to("ck_fmt_odin");
+    try s.click("ck_fmt_odin");
+    try testing.expect(s.app.code_checks.take_pending_toggle() == null);
+    try s.app.code_checks.load_from_texts(gpa, null, null);
+    try s.settle();
+    try testing.expect(!s.app.code_checks.loading);
+
     // Mark a checker missing: the page names the missing program. A failed save is an error
     // toast (src/gui/app_settings_checks.odin:22), tested in ui/gui/checks_io.zig.
     for (s.app.code_checks.checks) |*ch| {
         if (std.mem.eql(u8, ch.id, "odin")) ch.found = false;
     }
     try s.settle();
+    try s.scroll_to("ck_on_odin");
     try testing.expect(s.shows("not installed: odin"));
     try testing.expect(!s.has("checks_error"));
 
     // Toggling formatter queues a format_on edit
+    try s.scroll_to("ck_fmt_odin");
     try s.click("ck_fmt_odin");
     const fmt_toggle = s.app.code_checks.take_pending_toggle();
     try testing.expect(fmt_toggle != null);
@@ -2364,6 +2375,113 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
     try testing.expectEqualStrings("ols", srv_toggle.?.id());
     try testing.expectEqual(CodeChecks.FlagKey.enabled, srv_toggle.?.key);
     try testing.expect(!srv_toggle.?.value);
+}
+
+test "settings code checks: switches align and format rows sit below their checks" {
+    const viewports = [_]ymui.metrics.Size{
+        .{ .width = 1280, .height = 800 },
+        .{ .width = 560, .height = 600 },
+    };
+    const switches = [_][]const u8{
+        "ck_on_go",
+        "ck_on_rust",
+        "ck_on_typescript",
+        "ck_fmt_go",
+        "ck_srv_gopls",
+    };
+    const formatted = [_]struct { id: []const u8, fmt_title: []const u8 }{
+        .{ .id = "odin", .fmt_title = "Format odin files" },
+        .{ .id = "go", .fmt_title = "Format go files" },
+        .{ .id = "rust", .fmt_title = "Format rust files" },
+        .{ .id = "python", .fmt_title = "Format python files" },
+    };
+    for (viewports) |size| {
+        for ([_]f32{ 1, 2 }) |density| {
+            var s: Screen = undefined;
+            try s.workspace();
+            defer s.deinit();
+            s.renderer.frame_metrics = ymui.Metrics.pixels(size, 1).with_density(density);
+            try s.app.code_checks.load_from_texts(gpa, null, null);
+            s.app.settings_window.open_page(.code_checks);
+            try s.settle();
+
+            const first = try s.rect(switches[0]);
+            const right = first.x + first.width;
+            for (switches[1..]) |tag| {
+                const box = try s.rect(tag);
+                try testing.expectApproxEqAbs(right, box.x + box.width, 1.0 / density);
+            }
+
+            const modal = try s.rect("settings_window");
+            const indent: f32 = @floatFromInt(s.renderer.frame_metrics.space(.xl));
+            for (formatted) |item| {
+                var row_buf: [32]u8 = undefined;
+                var frow_buf: [32]u8 = undefined;
+                var on_buf: [32]u8 = undefined;
+                var fmt_buf: [32]u8 = undefined;
+                const row_tag = std.mem.print(&row_buf, "ck_row_{s}", .{item.id}) catch unreachable;
+                const frow_tag = std.mem.print(
+                    &frow_buf,
+                    "ck_fmt_row_{s}",
+                    .{item.id},
+                ) catch unreachable;
+                const on_tag = std.mem.print(&on_buf, "ck_on_{s}", .{item.id}) catch unreachable;
+                const fmt_tag = std.mem.print(&fmt_buf, "ck_fmt_{s}", .{item.id}) catch unreachable;
+                const chk_row = try s.rect(row_tag);
+                const fmt_row = try s.rect(frow_tag);
+                try testing.expect(fmt_row.y >= chk_row.y + chk_row.height);
+                try testing.expectApproxEqAbs(chk_row.x + indent, fmt_row.x, 1.0 / density);
+
+                const on_box = try s.rect(on_tag);
+                const fmt_box = try s.rect(fmt_tag);
+                try testing.expect(fmt_box.y >= on_box.y + on_box.height);
+
+                try s.scroll_to(fmt_tag);
+                const fmt_title = try s.text_rect(item.fmt_title, modal);
+                const chk_title = try s.text_rect(item.id, modal);
+                try testing.expect(fmt_title.y >= chk_title.y + chk_title.height);
+                try testing.expectApproxEqAbs(chk_title.x + indent, fmt_title.x, 1.0 / density);
+            }
+        }
+    }
+}
+
+test "settings skills: group sub-skills render as indented child rows with aligned switches" {
+    const InstallSkills = @import("InstallSkills.zig");
+    var s: Screen = undefined;
+    try s.workspace();
+    defer s.deinit();
+    s.renderer.frame_metrics = ymui.Metrics.pixels(.{ .width = 1280, .height = 800 }, 1);
+    s.app.install_skills.available = true;
+    const subs = try gpa.alloc([]u8, 2);
+    subs[0] = try gpa.dupe(u8, "zig-lang");
+    subs[1] = try gpa.dupe(u8, "ymir-ui");
+    var srcs: std.ArrayList(InstallSkills.Source) = .empty;
+    try srcs.append(gpa, .{
+        .name = try gpa.dupe(u8, "ymir-pack"),
+        .url = try gpa.dupe(u8, "/local/pack"),
+        .path = try gpa.dupe(u8, ""),
+        .branch = try gpa.dupe(u8, ""),
+        .commit = try gpa.dupe(u8, ""),
+        .from = try gpa.dupe(u8, ""),
+        .group = true,
+        .subs = subs,
+    });
+    s.app.install_skills.replace_srcs(gpa, srcs);
+    s.app.settings_window.open_page(.skills);
+    try s.settle();
+
+    try s.click("skill_group_show");
+    const modal = try s.rect("settings_window");
+    const indent: f32 = @floatFromInt(s.renderer.frame_metrics.space(.xl));
+    const grp_title = try s.text_rect("ymir-pack", modal);
+    const sub_title = try s.text_rect("zig-lang", modal);
+    try testing.expect(!s.shows("ymir-pack/zig-lang"));
+    try testing.expectApproxEqAbs(grp_title.x + indent, sub_title.x, 1.0);
+    const grp_sw = try s.rect("skill_group_on");
+    const sub_sw = try s.rect("skill_sub_on");
+    try testing.expectApproxEqAbs(grp_sw.x + grp_sw.width, sub_sw.x + sub_sw.width, 1.0);
+    try testing.expect(sub_sw.y >= grp_sw.y + grp_sw.height);
 }
 
 // no reference test: git grep -n 'set_start_at' a0301b53d -- 'src/*_test.odin' finds none.

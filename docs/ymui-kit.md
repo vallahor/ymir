@@ -73,6 +73,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `Tabs` | kit/tabs.zig | ComponentsPage.zig:431 | 0 |
 | `EmptyState` | kit/empty_state.zig | gallery_kit.zig:1592 | 1 |
 | `SettingsRow` | kit/settings_row.zig | gallery_kit.zig:290 | 182 |
+| `SettingsRow.child` | kit/settings_row.zig | gallery_kit.zig:306 | 2 |
 | `SettingsPage` | kit/settings_page.zig | none | 0 |
 | `PageColumn` | kit/page_column.zig | gallery_kit.zig:285 | 20 |
 | `SectionHeader` | kit/section_header.zig | gallery_kit.zig:288 | 23 |
@@ -688,8 +689,10 @@ description at the left, then the controls between `begin` and `end`. A hairline
 row. Begin/end only.
 
 - Chain: `SettingsRow.new(title)`, `.description`, `.dirty`, `.control_width`, `.control_below`,
-  `.lit`, `.title_tag`, then `begin(ctx, @src())` returns `Row` (`row.reset` when the reset icon
-  fired); `SettingsRow.end(ctx)`.
+  `.child`, `.lit`, `.title_tag`, then `begin(ctx, @src())` returns `Row` (`row.reset` when the
+  reset icon fired); `SettingsRow.end(ctx)`. `.child(true)` indents the text and hairline by
+  `Space.xl` (2 cells) while keeping the control on the same right edge; opening a row inside
+  another row fails a test frame with `error.NestedSettingsRow`.
 
 ```zig
 // ui/ymui/gallery_kit.zig:290-296
