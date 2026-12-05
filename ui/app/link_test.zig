@@ -2806,3 +2806,82 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
     try testing.expectEqual(120, app.timeline.row_count());
     try testing.expectEqualStrings("20", app.timeline.history_cursor().?);
 }
+
+fn push_turn_usage(
+    app: *App,
+    scratch: std.mem.Allocator,
+    session: []const u8,
+    seq: i64,
+    cache_read: i64,
+    cache_write: i64,
+) !void {
+    const json = try std.fmt.allocPrint(
+        scratch,
+        "{{\"session\":\"{s}\",\"seq\":{d},\"type\":\"turn.completed\"," ++
+            "\"data\":{{\"status\":\"completed\",\"usage\":{{\"input\":10,\"output\":20," ++
+            "\"cache_read\":{d},\"cache_write\":{d},\"cost\":0}}}}}}",
+        .{ session, seq, cache_read, cache_write },
+    );
+    const event = try std.json.parseFromSliceLeaky(ymir_client.wire.Event, scratch, json, .{});
+    _ = try link.apply(app, scratch, .{ .event = event });
+}
+
+test "link: F97 prompt cache loss toast fires once after 3 rewrites" {
+    const toasts_file = @import("toasts.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_alpha", .title = "Alpha", .status = .idle },
+        .{ .id = "s_untitled", .title = "", .status = .idle },
+        .{ .id = "s_healthy", .title = "Healthy", .status = .idle },
+    });
+    try app.set_current("s_alpha");
+    app.toasts.live_ms = 1000;
+
+    // Cold start writes > 40k: not a cache loss.
+    try push_turn_usage(&app, scratch, "s_alpha", 1, 0, 60_000);
+    try testing.expectEqual(0, app.toasts.count);
+    // Miss 1 and miss 2: below ALERT_MISSES (3).
+    try push_turn_usage(&app, scratch, "s_alpha", 2, 10_000, 50_000);
+    try push_turn_usage(&app, scratch, "s_alpha", 3, 5_000, 50_000);
+    try testing.expectEqual(0, app.toasts.count);
+    // Miss 3: fires toast once with Odin text and 30s lifetime.
+    try push_turn_usage(&app, scratch, "s_alpha", 4, 0, 50_000);
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expectEqual(toasts_file.Kind.info, app.toasts.items()[0].kind);
+    try testing.expectEqual(31_000, app.toasts.items()[0].until_ms);
+    try testing.expectEqualStrings(
+        "Alpha is losing its prompt cache: 3 rewrites; monetary waste unknown",
+        app.toasts.items()[0].text(),
+    );
+    // Miss 4 in same session: never fires a second time.
+    try push_turn_usage(&app, scratch, "s_alpha", 5, 0, 50_000);
+    try testing.expectEqual(1, app.toasts.count);
+
+    // Untitled session falls back to "This session".
+    app.timeline.clear();
+    try app.set_current("s_untitled");
+    app.toasts.live_ms = 2000;
+    try push_turn_usage(&app, scratch, "s_untitled", 1, 0, 60_000);
+    try push_turn_usage(&app, scratch, "s_untitled", 2, 0, 50_000);
+    try push_turn_usage(&app, scratch, "s_untitled", 3, 0, 50_000);
+    try push_turn_usage(&app, scratch, "s_untitled", 4, 0, 50_000);
+    try testing.expectEqual(2, app.toasts.count);
+    try testing.expectEqualStrings(
+        "This session is losing its prompt cache: 3 rewrites; monetary waste unknown",
+        app.toasts.items()[1].text(),
+    );
+
+    // Negative cases: cache hits (cache_read * 2 >= prev total) and small writes (<= 40k).
+    app.timeline.clear();
+    try app.set_current("s_healthy");
+    try push_turn_usage(&app, scratch, "s_healthy", 1, 0, 60_000);
+    try push_turn_usage(&app, scratch, "s_healthy", 2, 50_000, 50_000);
+    try push_turn_usage(&app, scratch, "s_healthy", 3, 0, 40_000);
+    try push_turn_usage(&app, scratch, "s_healthy", 4, 0, 40_000);
+    try push_turn_usage(&app, scratch, "s_healthy", 5, 0, 40_000);
+    try testing.expectEqual(2, app.toasts.count);
+}

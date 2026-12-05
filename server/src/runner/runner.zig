@@ -5049,7 +5049,8 @@ test "runner net: the background job runtime has no coordinator and no approval"
     var db = try store.open(.project, ":memory:", .read_write, &refusal);
     defer db.close();
     // The test holds the run, so the job's drive_run ends with RunBusy and touches nothing.
-    const claim = net_helper.claim_run("net_bg_1") orelse return error.TestClaimFailed;
+    const claim = (try net_helper.claim_run(db, "net_bg_1", 0)) orelse
+        return error.TestClaimFailed;
     defer claim.release();
     var coordinator: @import("../workers/tools.zig") = undefined;
     var approval_context: u8 = 0;

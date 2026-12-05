@@ -450,7 +450,7 @@ pub const Window = struct {
                 .rail_hidden = client_settings.rail_hidden,
                 .ui_scale = client_settings.ui_scale != 100,
                 .contrast = contrast.* != 100,
-                .theme_ui = themes.selected.get(.interface) != .inherit,
+                .theme_ui = themes.selected.get(.interface) != .inherit or themes.editor.dirty,
                 .theme_code = themes.selected.get(.code) != .inherit,
                 .shadows = !shadows.*,
                 .motion = motion.enabled != motion.system_default,
@@ -586,7 +586,10 @@ pub const Window = struct {
             .plugins => window.plugins.field,
             else => .none,
         };
+        const color_popup_open = window.schema_page == .appearance and
+            themes.editor.open and themes.editor.open_role != null;
         const page_input_focused = (page_field != .none and ctx.focus == page_field) or
+            color_popup_open or
             (window.schema_page == .chat and client_settings.has_focused_trigger(ctx.focus)) or
             (window.schema_page == .providers and palette.providers.has_focused_field(ctx.focus));
         if (sizes.narrow) {
@@ -594,7 +597,7 @@ pub const Window = struct {
             var search_tree = elements.open(ctx);
             const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
                 .h(.{ .fixed = sizes.search }).px(.sm).py(.xs).bg(.surface));
-            try window.search_field(ctx, palette, sizes, page_input_focused);
+            try window.search_field(ctx, palette, sizes, page_input_focused, color_popup_open);
             search_row.end(ctx);
         }
         var body_tree = elements.open(ctx);
@@ -615,7 +618,7 @@ pub const Window = struct {
             const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
                 .px(if (pixel) .none else .sm).pt(if (pixel) .none else .sm)
                 .pb(if (pixel) .toolbar_pad else .sm));
-            try window.search_field(ctx, palette, sizes, page_input_focused);
+            try window.search_field(ctx, palette, sizes, page_input_focused, color_popup_open);
             search_row.end(ctx);
         }
         if (searching and !sizes.narrow) {
@@ -758,6 +761,7 @@ pub const Window = struct {
         palette: *Palette,
         sizes: Sizes,
         page_input_focused: bool,
+        popup_open: bool,
     ) Error!void {
         // The input's id from the last frame: its keys come before the input sees them.
         const id = window.field_menu.field;
@@ -773,8 +777,8 @@ pub const Window = struct {
                     if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
                     const focused = id != .none and ctx.focus == id;
                     switch (key.code) {
-                        // An open list takes its own Escape.
-                        .escape => if (window.select.open != .none) {
+                        // An open list or color picker takes its own Escape.
+                        .escape => if (window.select.open != .none or popup_open) {
                             continue;
                         } else if (window.confirm) {
                             window.confirm = false;
@@ -1069,7 +1073,12 @@ pub const Window = struct {
                 try window.schema_rows(ctx, palette, status, page)
             else
                 null;
-            try @import("settings_themes.zig").draw(ctx, &window.select, themes);
+            try @import("settings_themes.zig").draw(
+                ctx,
+                &window.select,
+                themes,
+                status.theme(),
+            );
             try @import("spacing_settings.zig").draw(ctx, spacing, fonts, ui_font, code_font);
             try SectionHeader.new("Layout").show(ctx, @src());
             try SettingsPages.draw_appearance_layout(ctx, client_settings);

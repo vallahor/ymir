@@ -2465,3 +2465,95 @@ test "settings window: worker tab opens Settings from gear, shortcut and palette
     try testing.expectEqual(@as(?u32, 0), s.app.active_worker_tab());
     try testing.expect(s.has("worker_bar"));
 }
+
+test "settings theme color editor: rows, live pick, save custom theme, and reset" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    try s.app.window_themes.start(gpa, testing.io, root);
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    s.app.settings_window.open_page(.appearance);
+    try s.settle();
+
+    // Collapsed by default so Appearance keeps its existing layout.
+    try testing.expect(s.has("theme_customize"));
+    try testing.expect(!s.has("theme_color_canvas"));
+    const base_canvas = ymui.themes.theme(.targino).rgba(.background);
+    try testing.expectEqual(base_canvas, s.ctx.options.theme.rgba(.background));
+
+    // Open the editor: rows draw for theme tokens with swatch and hex.
+    try s.click("theme_customize");
+    try testing.expect(s.has("theme_color_canvas"));
+    try testing.expect(s.has("theme_color_surface"));
+    try testing.expect(s.has("theme_color_text"));
+    try testing.expect(s.shows("#121112"));
+
+    // Click a token trigger: ColorPicker popover opens anchored to the row.
+    const trigger_box = try s.rect("theme_color_canvas");
+    try s.click("theme_color_canvas");
+    try testing.expect(s.has("theme_color_popup_canvas"));
+    const popup_box = try s.rect("theme_color_popup_canvas");
+    try testing.expect(@abs(popup_box.x - trigger_box.x) <= popup_box.width);
+
+    // Escape closes the open color picker popover without closing Settings.
+    try s.press(.escape);
+    try testing.expect(!s.has("theme_color_popup_canvas"));
+    try testing.expect(s.has("settings_window"));
+    try s.click("theme_color_canvas");
+    try testing.expect(s.has("theme_color_popup_canvas"));
+
+    // Pick a palette swatch: live token colour changes immediately.
+    try s.click("theme_color_palette_canvas.0");
+    try testing.expect(!s.has("theme_color_popup_canvas"));
+    const picked_canvas = s.ctx.options.theme.rgba(.background);
+    try testing.expect(!std.meta.eql(base_canvas, picked_canvas));
+
+    // Reset restores the base theme live.
+    try s.click("theme_editor_reset");
+    try testing.expectEqual(base_canvas, s.ctx.options.theme.rgba(.background));
+
+    // Pick again and Save writes the custom theme JSON through the existing WindowThemes path.
+    try s.click("theme_color_canvas");
+    try testing.expect(s.has("theme_color_popup_canvas"));
+    try s.click("theme_color_palette_canvas.0");
+    try testing.expectEqual(picked_canvas, s.ctx.options.theme.rgba(.background));
+    try s.click("theme_editor_save");
+    try testing.expectEqual(picked_canvas, s.ctx.options.theme.rgba(.background));
+    try testing.expectEqual(@as(usize, 0), s.app.window_themes.diagnostics.items.len);
+    try testing.expect(s.app.window_themes.selected.get(.interface) == .file);
+    try testing.expectEqual(application.Intent.none, s.app.take_intent());
+
+    var hex_buf: [9]u8 = undefined;
+    const expected_hex = std.fmt.bufPrint(&hex_buf, "#{x:0>2}{x:0>2}{x:0>2}", .{
+        picked_canvas.r, picked_canvas.g, picked_canvas.b,
+    }) catch unreachable;
+    const saved_bytes = try tmp.dir.readFileAlloc(
+        testing.io,
+        ".ymir/themes/custom.json",
+        gpa,
+        .limited(64 * 1024),
+    );
+    defer gpa.free(saved_bytes);
+    try testing.expect(std.mem.find(u8, saved_bytes, expected_hex) != null);
+    try testing.expect(std.mem.find(u8, saved_bytes, "\"version\":1") != null);
+
+    // Edit surface via hex input and verify live apply + Restore defaults clears unsaved edits.
+    const base_surface = ymui.themes.theme(.targino).rgba(.surface);
+    try s.click("theme_color_surface");
+    try testing.expect(s.has("theme_color_popup_surface"));
+    try s.click("theme_color_hex_surface");
+    for (0..10) |_| try s.press(.backspace);
+    try s.renderer.write_text("#334455");
+    try s.settle();
+    try s.press(.enter);
+    const hex_surface: ymui.command.Rgba = .{ .r = 0x33, .g = 0x44, .b = 0x55, .a = 255 };
+    try testing.expectEqual(hex_surface, s.ctx.options.theme.rgba(.surface));
+    try s.click("settings_restore");
+    try s.click("restore_ok");
+    try testing.expectEqual(base_canvas, s.ctx.options.theme.rgba(.background));
+    try testing.expectEqual(base_surface, s.ctx.options.theme.rgba(.surface));
+}

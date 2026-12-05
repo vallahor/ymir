@@ -321,11 +321,22 @@ pub fn path_of(wire: Wire) []const u8 {
 const testing = std.testing;
 
 test "providers descriptor: built-ins are valid and unique" {
+    const types = @import("types.zig");
     for (&BUILT_IN, 0..) |*descriptor, index| {
         try validate(descriptor);
+        const provider = types.Provider.parse(descriptor.id);
+        try testing.expect(provider != .unrecorded and provider != .other);
         for (BUILT_IN[index + 1 ..]) |other|
             try testing.expect(!std.mem.eql(u8, descriptor.id, other.id));
     }
+    try testing.expectEqual(
+        types.Provider.claude_subscription,
+        types.Provider.parse(test_claude_subscription.id),
+    );
+    try testing.expectEqual(
+        types.Provider.openai_chatgpt,
+        types.Provider.parse(test_chatgpt_direct.id),
+    );
     try testing.expectEqual(Wire.anthropic, find("anthropic").?.wire);
     try testing.expect(find("anthropic").?.flags.keepwarm);
     // Keepwarm only where the provider caches with explicit marks.

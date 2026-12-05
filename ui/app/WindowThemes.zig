@@ -11,8 +11,11 @@ const ThemeId = ymui.themes.ThemeId;
 const Rgba = ymui.command.Rgba;
 
 pub const FILES_MAX = 64;
+pub const CUSTOM_FILE = "custom.json";
+pub const CUSTOM_NAME = "Custom";
 const DIR_ENTRIES_MAX = 256;
 const FILE_BYTES_MAX = 64 * 1024;
+const SAVE_BYTES_MAX = 4096;
 const JSON_DEPTH_MAX = 4;
 const NAME_BYTES_MAX = 128;
 const FILENAME_BYTES_MAX = 255;
@@ -120,6 +123,17 @@ const Diagnostic = struct {
     }
 };
 
+pub const Editor = struct {
+    open: bool = false,
+    open_role: ?presets.UiRole = null,
+    overrides: std.EnumArray(presets.UiRole, ?Rgba) = .initFill(null),
+    dirty: bool = false,
+    save_pending: bool = false,
+    status: Status = .none,
+
+    pub const Status = enum(u8) { none, saved, save_failed };
+};
+
 io: ?Io = null,
 folder: []const u8 = "",
 entries: std.ArrayList(Entry) = .empty,
@@ -128,6 +142,7 @@ folder_problem: enum { none, unreadable, directory_limit, file_limit } = .none,
 selected: std.EnumArray(Part, Selection) = .initFill(.inherit),
 changed: bool = false,
 reload_pending: bool = false,
+editor: Editor = .{},
 
 pub fn start(
     themes: *WindowThemes,
@@ -160,16 +175,57 @@ pub fn problem(themes: *const WindowThemes) []const u8 {
 }
 
 pub fn select(themes: *WindowThemes, part: Part, choice: Selection) void {
+    if (part == .interface) themes.reset_editor();
     themes.selected.set(part, choice);
     themes.changed = true;
 }
 
+pub fn set_override(themes: *WindowThemes, role: presets.UiRole, color: Rgba) void {
+    var solid = color;
+    solid.a = 255;
+    themes.editor.overrides.set(role, solid);
+    themes.editor.dirty = true;
+    themes.editor.status = .none;
+    themes.changed = true;
+}
+
+pub fn clear_override(themes: *WindowThemes, role: presets.UiRole) void {
+    themes.editor.overrides.set(role, null);
+    var any = false;
+    for (std.enums.values(presets.UiRole)) |item| {
+        if (themes.editor.overrides.get(item) != null) {
+            any = true;
+            break;
+        }
+    }
+    themes.editor.dirty = any;
+    themes.editor.status = .none;
+    themes.changed = true;
+}
+
+pub fn reset_editor(themes: *WindowThemes) void {
+    themes.editor.open_role = null;
+    themes.editor.overrides = .initFill(null);
+    themes.editor.dirty = false;
+    themes.editor.save_pending = false;
+    themes.editor.status = .none;
+    themes.changed = true;
+}
+
+pub fn base_interface(themes: *const WindowThemes, base: ThemeId) Theme {
+    return themes.resolve(.interface, base);
+}
+
 /// Keep the window's base theme when a file is missing or does not provide this part.
 pub fn apply(themes: *const WindowThemes, base: ThemeId, contrast: i32) Theme {
-    if (themes.selected.get(.interface) == .inherit and themes.selected.get(.code) == .inherit) {
+    if (themes.selected.get(.interface) == .inherit and
+        themes.selected.get(.code) == .inherit and
+        !themes.editor.dirty)
+    {
         return ymui.themes.theme_at_contrast(base, contrast);
     }
     var result = themes.resolve(.interface, base);
+    if (themes.editor.dirty) apply_overrides(&result, &themes.editor.overrides);
     result.code = themes.resolve(.code, base).code;
     adjust(&result, contrast);
     if (themes.selected.get(.code) != .inherit) {
@@ -178,6 +234,105 @@ pub fn apply(themes: *const WindowThemes, base: ThemeId, contrast: i32) Theme {
         }
     }
     return result;
+}
+
+fn apply_overrides(
+    theme: *Theme,
+    overrides: *const std.EnumArray(presets.UiRole, ?Rgba),
+) void {
+    for (std.enums.values(presets.UiRole)) |role| {
+        if (overrides.get(role)) |color| role.apply(theme, color);
+    }
+    if (theme.source == .rgb) {
+        const muted = theme.rgba(.muted);
+        const danger = theme.rgba(.danger);
+        theme.colors.set(.danger_text, ymui.themes.danger_text(muted, danger));
+    }
+}
+
+/// Write the live overrides to `<HOME>/.ymir/themes/custom.json` using the existing v1 schema.
+pub fn save_custom(themes: *WindowThemes, gpa: Allocator, base: ThemeId) Allocator.Error!void {
+    themes.editor.save_pending = false;
+    const io = themes.io orelse {
+        themes.editor.status = .save_failed;
+        return;
+    };
+    if (themes.folder.len == 0) {
+        themes.editor.status = .save_failed;
+        return;
+    }
+    var buffer: [SAVE_BYTES_MAX]u8 = undefined;
+    const data = format_custom(themes, base, &buffer) orelse {
+        themes.editor.status = .save_failed;
+        return;
+    };
+    var dir = Io.Dir.cwd().createDirPathOpen(io, themes.folder, .{}) catch {
+        themes.editor.status = .save_failed;
+        return;
+    };
+    defer dir.close(io);
+    var pending = dir.createFileAtomic(io, CUSTOM_FILE, .{ .replace = true }) catch {
+        themes.editor.status = .save_failed;
+        return;
+    };
+    defer pending.deinit(io);
+    pending.file.writeStreamingAll(io, data) catch {
+        themes.editor.status = .save_failed;
+        return;
+    };
+    pending.file.sync(io) catch |err| std.log.debug("themes: no fsync: {t}", .{err});
+    pending.replace(io) catch {
+        themes.editor.status = .save_failed;
+        return;
+    };
+    try themes.reload(gpa);
+    const custom_file = Filename.parse(CUSTOM_FILE) orelse unreachable;
+    themes.selected.set(.interface, .{ .file = custom_file });
+    themes.editor.overrides = .initFill(null);
+    themes.editor.dirty = false;
+    themes.editor.status = .saved;
+    themes.changed = true;
+}
+
+fn format_custom(
+    themes: *const WindowThemes,
+    base: ThemeId,
+    buffer: *[SAVE_BYTES_MAX]u8,
+) ?[]const u8 {
+    const selected = themes.selected.get(.interface);
+    const extends_id: []const u8 = switch (selected) {
+        .classic => presets.CLASSIC_ID,
+        .preset => |id| @tagName(id),
+        .inherit, .file => @tagName(base),
+    };
+    const extends_palette: Theme = switch (selected) {
+        .classic => presets.classic(),
+        .preset => |id| ymui.themes.theme(id),
+        .inherit, .file => ymui.themes.theme(base),
+    };
+    var effective = themes.resolve(.interface, base);
+    apply_overrides(&effective, &themes.editor.overrides);
+    var writer: std.Io.Writer = .fixed(buffer);
+    writer.print(
+        "{{\"version\":1,\"name\":\"" ++ CUSTOM_NAME ++ "\",\"extends\":\"{s}\",\"ui\":{{",
+        .{extends_id},
+    ) catch return null;
+    var first = true;
+    for (std.enums.values(presets.UiRole)) |role| {
+        const overridden = themes.editor.overrides.get(role) != null;
+        const color = role.read(&effective);
+        const keep_from_file = selected == .file and color.a == 255 and
+            !std.meta.eql(color, role.read(&extends_palette));
+        if (!overridden and !keep_from_file) continue;
+        if (color.a != 255) continue;
+        if (!first) writer.writeByte(',') catch return null;
+        first = false;
+        writer.print("\"{s}\":\"#{x:0>2}{x:0>2}{x:0>2}\"", .{
+            @tagName(role), color.r, color.g, color.b,
+        }) catch return null;
+    }
+    writer.writeAll("}}\n") catch return null;
+    return writer.buffered();
 }
 
 fn resolve(themes: *const WindowThemes, part: Part, base: ThemeId) Theme {
@@ -601,4 +756,64 @@ test "Settings text controls: a file theme changes the framed button hover look"
     try testing.expectError(error.InvalidColor, parse(scratch.allocator(), &filename,
         \\{"version":2,"name":"Buttons","styles":{"panel_btn":{"hover":{"bg":"invalid"}}}}
     , &diag));
+}
+
+test "window themes: editor overrides apply live, save v1 json, preserve edits, reset" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    // Without io, save fails safely without losing overrides.
+    var offline: WindowThemes = .{};
+    defer offline.deinit(gpa);
+    const translucent: Rgba = .{ .r = 0x11, .g = 0x22, .b = 0x33, .a = 128 };
+    offline.set_override(.canvas, translucent);
+    try testing.expectEqual(@as(u8, 255), offline.editor.overrides.get(.canvas).?.a);
+    try offline.save_custom(gpa, .targino);
+    try testing.expectEqual(WindowThemes.Editor.Status.save_failed, offline.editor.status);
+    try testing.expect(offline.editor.dirty);
+
+    var themes: WindowThemes = .{};
+    defer themes.deinit(gpa);
+    try themes.start(gpa, io, root);
+    const base_canvas = ymui.themes.theme(.targino).rgba(.background);
+    const base_surface = ymui.themes.theme(.targino).rgba(.surface);
+    const edited_canvas: Rgba = .{ .r = 0x21, .g = 0x19, .b = 0x2b, .a = 255 };
+    const edited_surface: Rgba = .{ .r = 0x33, .g = 0x44, .b = 0x55, .a = 255 };
+
+    themes.set_override(.canvas, edited_canvas);
+    themes.set_override(.surface, edited_surface);
+    try testing.expectEqual(edited_canvas, themes.apply(.targino, 100).rgba(.background));
+    try testing.expectEqual(edited_surface, themes.apply(.targino, 100).rgba(.surface));
+
+    // Per-role clear restores one role while keeping the other.
+    themes.clear_override(.surface);
+    try testing.expect(themes.editor.dirty);
+    try testing.expectEqual(edited_canvas, themes.apply(.targino, 100).rgba(.background));
+    try testing.expectEqual(base_surface, themes.apply(.targino, 100).rgba(.surface));
+
+    // Reset restores the base theme.
+    themes.reset_editor();
+    try testing.expect(!themes.editor.dirty);
+    try testing.expectEqual(base_canvas, themes.apply(.targino, 100).rgba(.background));
+
+    // Save writes v1 JSON, reloads cleanly, and selects custom.json.
+    themes.set_override(.canvas, edited_canvas);
+    try themes.save_custom(gpa, .targino);
+    try testing.expectEqual(WindowThemes.Editor.Status.saved, themes.editor.status);
+    try testing.expect(!themes.editor.dirty);
+    try testing.expectEqual(@as(usize, 0), themes.diagnostics.items.len);
+    try testing.expect(themes.selected.get(.interface) == .file);
+    try testing.expectEqual(edited_canvas, themes.apply(.targino, 100).rgba(.background));
+
+    // Second edit on top of file:custom.json preserves the earlier saved canvas color.
+    themes.set_override(.surface, edited_surface);
+    try themes.save_custom(gpa, .targino);
+    try testing.expectEqual(@as(usize, 0), themes.diagnostics.items.len);
+    try testing.expectEqual(edited_canvas, themes.apply(.targino, 100).rgba(.background));
+    try testing.expectEqual(edited_surface, themes.apply(.targino, 100).rgba(.surface));
 }

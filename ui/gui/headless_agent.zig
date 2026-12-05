@@ -192,11 +192,17 @@ pub const Retry = struct {
     success: bool = false,
 };
 
+/// Optional per-turn cache usage attached to `agent_settled`.
+pub const TurnUsage = struct {
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+};
+
 /// One agent line.
 pub const Event = union(enum) {
     agent_start,
     agent_end,
-    agent_settled,
+    agent_settled: TurnUsage,
     message_start: Message,
     /// A text delta of the assistant message.
     message_text: Span,
@@ -362,9 +368,9 @@ pub fn decode_line(list: *EventList, gpa: Allocator, line: []const u8) DecodeErr
     const event: Event = switch (kind) {
         .agent_start => .agent_start,
         .agent_end => .agent_end,
-        .agent_settled => .agent_settled,
+        .agent_settled => .{ .agent_settled = turn_usage_of(object.get("usage")) },
         // A turn inside a run: the app shows the run only.
-        .turn_start, .turn_end => .agent_settled,
+        .turn_start, .turn_end => .{ .agent_settled = turn_usage_of(object.get("usage")) },
         .message_start, .message_end => message: {
             const value = object.get("message") orelse return error.BadAgentLine;
             const message = try decoder.message(value);
@@ -646,6 +652,14 @@ fn stats_of(data: ?Value) ?SessionStats {
     };
 }
 
+fn turn_usage_of(value: ?Value) TurnUsage {
+    const obj = object_of(value) orelse return .{};
+    return .{
+        .cache_read = int_of(obj.get("cache_read") orelse obj.get("cacheRead")),
+        .cache_write = int_of(obj.get("cache_write") orelse obj.get("cacheWrite")),
+    };
+}
+
 fn int_of(value: ?Value) i64 {
     return switch (value orelse return 0) {
         .integer => |number| number,
@@ -728,8 +742,8 @@ pub const Translator = struct {
             },
             // A run can still retry or compact. Only settlement ends the turn.
             .agent_end => {},
-            .agent_settled => {
-                if (translator.turn_open) try translator.close_turn(line, "completed");
+            .agent_settled => |usage| {
+                if (translator.turn_open) try translator.close_turn(line, "completed", usage);
                 try line.session_status("idle");
             },
             .message_start, .message_end => |item| {
@@ -882,7 +896,7 @@ pub const Translator = struct {
         w: *std.Io.Writer,
     ) Error!void {
         const line: Line = .{ .w = w, .session = session, .list = list, .translator = translator };
-        if (translator.turn_open) try translator.close_turn(line, "failed");
+        if (translator.turn_open) try translator.close_turn(line, "failed", .{});
         try line.session_status("idle");
         var buffer: [NOTICE_BYTES_MAX]u8 = undefined;
         var text: std.Io.Writer = .fixed(&buffer);
@@ -910,14 +924,26 @@ pub const Translator = struct {
         try line.end();
     }
 
-    fn close_turn(translator: *Translator, line: Line, status: []const u8) Error!void {
+    fn close_turn(
+        translator: *Translator,
+        line: Line,
+        status: []const u8,
+        usage: TurnUsage,
+    ) Error!void {
         if (translator.agent_open) {
             translator.agent_open = false;
             translator.reasoning_open = false;
         }
         translator.turn_open = false;
         try line.begin(.@"turn.completed", null);
-        try line.w.print("{{\"status\":\"{s}\"}}", .{status});
+        if (usage.cache_read != 0 or usage.cache_write != 0) {
+            try line.w.print(
+                "{{\"status\":\"{s}\",\"usage\":{{\"cache_read\":{d},\"cache_write\":{d}}}}}",
+                .{ status, usage.cache_read, usage.cache_write },
+            );
+        } else {
+            try line.w.print("{{\"status\":\"{s}\"}}", .{status});
+        }
         try line.end();
     }
 

@@ -396,6 +396,7 @@ pub const Row = struct {
     kind: Kind,
     /// A `tool_result` row holds one `tool_result` block.
     blocks: []const Block,
+    producer: types.Producer = .unrecorded,
     apart: bool = false,
     fold_keep: ?i64 = null,
     fold_bare: u32 = 0,
@@ -444,6 +445,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
     try reader.take('{');
     var kind: ?Kind = null;
     var blocks: []const Block = &.{};
+    var producer: types.Producer = .unrecorded;
     var call_id: []const u8 = "";
     var is_error = false;
     var details: []const u8 = "";
@@ -470,6 +472,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
                 kind = ROLES.get(role) orelse return reader.fail(.role_unknown);
             },
             .content => blocks = try reader.content(),
+            .model => producer = types.Producer.from_model(try reader.string()),
             .tool_call_id => call_id = try reader.string(),
             .is_error => is_error = try reader.boolean(),
             .details => details = try arena.dupe(u8, try reader.value()),
@@ -498,6 +501,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
     if (row_kind != .tool_result) return .{
         .kind = row_kind,
         .blocks = blocks,
+        .producer = if (row_kind == .assistant) producer else .unrecorded,
         .apart = apart,
         .fold_keep = fold_keep,
         .fold_bare = fold_bare,
@@ -530,6 +534,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
 const RowKey = enum {
     role,
     content,
+    model,
     tool_call_id,
     is_error,
     details,
@@ -547,6 +552,7 @@ const RowKey = enum {
 const ROW_KEYS = std.StaticStringMap(RowKey).initComptime(.{
     .{ "role", .role },
     .{ "content", .content },
+    .{ "model", .model },
     .{ "toolCallId", .tool_call_id },
     .{ "isError", .is_error },
     .{ "details", .details },
@@ -838,10 +844,11 @@ pub fn assemble(
             last.blocks = try std.mem.concat(arena, Block, &.{ last.blocks, row.blocks });
             continue;
         }
-        messages.appendAssumeCapacity(.{ .role = if (row.kind == .assistant)
-            .assistant
-        else
-            .user, .blocks = row.blocks });
+        messages.appendAssumeCapacity(.{
+            .role = if (row.kind == .assistant) .assistant else .user,
+            .blocks = row.blocks,
+            .producer = if (row.kind == .assistant) row.producer else .unrecorded,
+        });
         firsts.appendAssumeCapacity(stored.n);
         open_user = row.kind != .assistant;
     }
@@ -1148,4 +1155,229 @@ test "agent transcript: a fold can recover codemode call counts and file calls" 
     try testing.expectEqual(1, loaded.file_calls.len);
     try testing.expectEqualStrings("read", loaded.file_calls[0].tool_call.name);
     try testing.expectEqualStrings("{\"path\":\"abc\"}", loaded.file_calls[0].tool_call.args_json);
+}
+
+test "agent transcript: cross-provider resume drops foreign signed thinking and keeps own" {
+    const adapter = @import("../providers/adapter.zig");
+    const descriptor = @import("../providers/descriptor.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const anth_sig = "EqQBCkYIBxgCKkDsig";
+    const redacted = "opaque-redacted-data";
+    const reasoning =
+        "{\"type\":\"reasoning\",\"id\":\"rs_1\"," ++
+        "\"encrypted_content\":\"gAAAAB-x\",\"summary\":[]}";
+    const gemini_sig = "CiQBCmVtaW5pVGhvdWdodFNpZw==";
+
+    const anth_blocks = [_]Block{
+        .{ .thinking = .{ .text = "Claude thought.", .signature = anth_sig } },
+        .{ .redacted_thinking = redacted },
+        .{ .text = "Claude reply." },
+    };
+    const anth_messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "Start." }} },
+        .{ .role = .assistant, .blocks = &anth_blocks },
+        .{ .role = .user, .blocks = &.{.{ .text = "Continue." }} },
+    };
+    const anth_marks = [_]Mark{
+        .{},
+        .{ .answer = .{
+            .model = "anthropic/claude-opus-4-7",
+            .usage = .{},
+            .cost = .unknown,
+            .stop = .end_turn,
+        } },
+        .{},
+    };
+    const anth_rows = try store_rows(arena, &anth_messages, &anth_marks);
+    var anth_loader: Loader = .{ .arena = arena };
+    load_rows(&anth_loader, anth_rows);
+    try testing.expect(anth_loader.failure == null);
+    const anth_loaded = try anth_loader.finish();
+
+    const anthropic_api = descriptor.find("anthropic") orelse return error.MissingProvider;
+    const openai_api = descriptor.find("openai") orelse return error.MissingProvider;
+    const zai = descriptor.find("zai") orelse return error.MissingProvider;
+    const chatgpt = &descriptor.test_chatgpt_direct;
+    const claude_sub = &descriptor.test_claude_subscription;
+
+    // Same provider + same model family keeps Anthropic thinking and redacted_thinking verbatim.
+    const same_anth = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "claude-opus-4-7", .messages = anth_loaded.messages },
+        anthropic_api,
+    );
+    defer testing.allocator.free(same_anth);
+    try testing.expect(std.mem.find(
+        u8,
+        same_anth,
+        "{\"type\":\"thinking\",\"thinking\":\"Claude thought.\",\"signature\":\"" ++
+            anth_sig ++ "\"}",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        same_anth,
+        "{\"type\":\"redacted_thinking\",\"data\":\"" ++ redacted ++ "\"}",
+    ) != null);
+
+    // Anthropic -> OpenAI Responses drops signature, thinking and redacted_thinking.
+    const to_chatgpt = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "gpt-6.2-sol", .messages = anth_loaded.messages },
+        chatgpt,
+    );
+    defer testing.allocator.free(to_chatgpt);
+    try testing.expect(std.mem.find(u8, to_chatgpt, anth_sig) == null);
+    try testing.expect(std.mem.find(u8, to_chatgpt, "Claude thought.") == null);
+    try testing.expect(std.mem.find(u8, to_chatgpt, redacted) == null);
+    try testing.expect(std.mem.find(u8, to_chatgpt, "Claude reply.") != null);
+
+    // Anthropic -> OpenAI Chat and GLM drops thinking and reasoning_content.
+    const to_openai_chat = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "gpt-4.1", .messages = anth_loaded.messages },
+        openai_api,
+    );
+    defer testing.allocator.free(to_openai_chat);
+    try testing.expect(std.mem.find(u8, to_openai_chat, anth_sig) == null);
+    try testing.expect(std.mem.find(u8, to_openai_chat, "Claude thought.") == null);
+    try testing.expect(std.mem.find(u8, to_openai_chat, "Claude reply.") != null);
+
+    const to_glm = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "glm-5.3", .messages = anth_loaded.messages },
+        zai,
+    );
+    defer testing.allocator.free(to_glm);
+    try testing.expect(std.mem.find(u8, to_glm, "reasoning_content") == null);
+    try testing.expect(std.mem.find(u8, to_glm, "Claude thought.") == null);
+    try testing.expect(std.mem.find(u8, to_glm, "Claude reply.") != null);
+
+    // Anthropic API -> Claude Subscription (different provider, same wire) drops signatures.
+    const to_claude_sub = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "claude-opus-4-7", .messages = anth_loaded.messages },
+        claude_sub,
+    );
+    defer testing.allocator.free(to_claude_sub);
+    try testing.expect(std.mem.find(u8, to_claude_sub, anth_sig) == null);
+    try testing.expect(std.mem.find(u8, to_claude_sub, redacted) == null);
+    try testing.expect(std.mem.find(u8, to_claude_sub, "Claude reply.") != null);
+
+    // Anthropic Opus 4.7 -> Anthropic Sonnet 4.6 (different model family) drops signatures.
+    const to_sonnet = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "claude-sonnet-4-6", .messages = anth_loaded.messages },
+        anthropic_api,
+    );
+    defer testing.allocator.free(to_sonnet);
+    try testing.expect(std.mem.find(u8, to_sonnet, anth_sig) == null);
+    try testing.expect(std.mem.find(u8, to_sonnet, redacted) == null);
+    try testing.expect(std.mem.find(u8, to_sonnet, "Claude reply.") != null);
+
+    // Reverse: Responses encrypted reasoning -> Anthropic, other provider, or other family.
+    const resp_blocks = [_]Block{
+        .{ .thinking = .{ .text = "OpenAI thought.", .signature = reasoning } },
+        .{ .text = "OpenAI reply." },
+    };
+    const resp_messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "Start." }} },
+        .{ .role = .assistant, .blocks = &resp_blocks },
+        .{ .role = .user, .blocks = &.{.{ .text = "Continue." }} },
+    };
+    const resp_marks = [_]Mark{
+        .{},
+        .{ .answer = .{
+            .model = "openai-chatgpt/gpt-6.2-sol",
+            .usage = .{},
+            .cost = .unknown,
+            .stop = .end_turn,
+        } },
+        .{},
+    };
+    const resp_rows = try store_rows(arena, &resp_messages, &resp_marks);
+    var resp_loader: Loader = .{ .arena = arena };
+    load_rows(&resp_loader, resp_rows);
+    try testing.expect(resp_loader.failure == null);
+    const resp_loaded = try resp_loader.finish();
+
+    // Same provider + same model family keeps encrypted reasoning byte for byte.
+    const same_resp = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "gpt-6.2-sol", .messages = resp_loaded.messages },
+        chatgpt,
+    );
+    defer testing.allocator.free(same_resp);
+    try testing.expect(std.mem.find(u8, same_resp, reasoning) != null);
+
+    // Reverse -> Anthropic drops encrypted reasoning.
+    const resp_to_anth = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "claude-opus-4-7", .messages = resp_loaded.messages },
+        anthropic_api,
+    );
+    defer testing.allocator.free(resp_to_anth);
+    try testing.expect(std.mem.find(u8, resp_to_anth, "gAAAAB-x") == null);
+    try testing.expect(std.mem.find(u8, resp_to_anth, "OpenAI thought.") == null);
+    try testing.expect(std.mem.find(u8, resp_to_anth, "OpenAI reply.") != null);
+
+    // ChatGPT Responses -> OpenAI API Responses (different provider, same wire) drops reasoning.
+    var openai_responses = openai_api.*;
+    openai_responses.wire = .responses;
+    const resp_to_openai = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "gpt-6.2-sol", .messages = resp_loaded.messages },
+        &openai_responses,
+    );
+    defer testing.allocator.free(resp_to_openai);
+    try testing.expect(std.mem.find(u8, resp_to_openai, "gAAAAB-x") == null);
+    try testing.expect(std.mem.find(u8, resp_to_openai, "OpenAI reply.") != null);
+
+    // ChatGPT gpt-6.2-sol -> ChatGPT gpt-6.2-astra (different model family) drops reasoning.
+    const resp_to_astra = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "gpt-6.2-astra", .messages = resp_loaded.messages },
+        chatgpt,
+    );
+    defer testing.allocator.free(resp_to_astra);
+    try testing.expect(std.mem.find(u8, resp_to_astra, "gAAAAB-x") == null);
+    try testing.expect(std.mem.find(u8, resp_to_astra, "OpenAI reply.") != null);
+
+    // Foreign non-JSON signature (Google Gemini) -> Anthropic drops signature and thinking.
+    const gem_blocks = [_]Block{
+        .{ .thinking = .{ .text = "Gemini thought.", .signature = gemini_sig } },
+        .{ .text = "Gemini reply." },
+    };
+    const gem_messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "Start." }} },
+        .{ .role = .assistant, .blocks = &gem_blocks },
+        .{ .role = .user, .blocks = &.{.{ .text = "Continue." }} },
+    };
+    const gem_marks = [_]Mark{
+        .{},
+        .{ .answer = .{
+            .model = "google/gemini-3-pro",
+            .usage = .{},
+            .cost = .unknown,
+            .stop = .end_turn,
+        } },
+        .{},
+    };
+    const gem_rows = try store_rows(arena, &gem_messages, &gem_marks);
+    var gem_loader: Loader = .{ .arena = arena };
+    load_rows(&gem_loader, gem_rows);
+    try testing.expect(gem_loader.failure == null);
+    const gem_loaded = try gem_loader.finish();
+
+    const gem_to_anth = try adapter.body_alloc(
+        testing.allocator,
+        &.{ .model = "claude-opus-4-7", .messages = gem_loaded.messages },
+        anthropic_api,
+    );
+    defer testing.allocator.free(gem_to_anth);
+    try testing.expect(std.mem.find(u8, gem_to_anth, gemini_sig) == null);
+    try testing.expect(std.mem.find(u8, gem_to_anth, "Gemini thought.") == null);
+    try testing.expect(std.mem.find(u8, gem_to_anth, "Gemini reply.") != null);
 }

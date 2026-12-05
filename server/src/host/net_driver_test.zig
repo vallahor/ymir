@@ -955,3 +955,160 @@ test "net_driver: a purge keeps the worker runs that an open net operation names
     try testing.expectEqual(0, try run_rows(test_db.db, "yw_fast"));
     try testing.expectEqual(0, try run_rows(test_db.db, started));
 }
+
+const NET_ASK_USER =
+    \\# net ask-bg
+    \\
+    \\## Purpose
+    \\
+    \\Background net ask_user refusal.
+    \\
+    \\## Places
+    \\
+    \\| place | capacity | note |
+    \\|---|---|---|
+    \\| prompt | 1 | question |
+    \\| done | - | answer |
+    \\
+    \\## Transitions
+    \\
+    \\| transition | in | out | handler | note |
+    \\|---|---|---|---|---|
+    \\| ask | prompt | done | ask_user | ask owner |
+    \\
+    \\## Code
+    \\
+    \\```lua ask.run
+    \\return {question = tok.prompt.q}
+    \\```
+    \\
+    \\```lua ask.done
+    \\return {done = {{outcome = res.outcome, tail = res.tail or ""}}}
+    \\```
+    \\
+;
+
+test "net_driver: background net ask_user without interactive owner refuses at once" {
+    const ask_card = @import("../runner/ask_card.zig");
+    const gpa = testing.allocator;
+    var test_db = try TestDb.init();
+    defer test_db.deinit();
+
+    var fake: FakeClock = .{ .monotonic = 0, .wall = 50_000 };
+    var loop = try Loop.init(gpa, testing.io, fake.clock(), .{});
+    defer loop.deinit();
+
+    var driver = net_driver.Driver.init(
+        gpa,
+        testing.io,
+        &loop,
+        fake.clock(),
+        host.token(.net_timer, 0, 0, 0),
+        null,
+    );
+    defer driver.deinit();
+
+    const start_tok = [_]engine.StartToken{
+        .{ .place = "prompt", .token = "{q = \"Ship?\"}" },
+    };
+    try start_net(gpa, test_db.db, "nr_ask_bg", NET_ASK_USER, &start_tok, "yw_bg", fake.wall);
+
+    // While an interactive session owns the run, ask_user stays open for its turn.
+    try start_net(
+        gpa,
+        test_db.db,
+        "nr_ask_live",
+        NET_ASK_USER,
+        &start_tok,
+        "sup:sess_live",
+        fake.wall,
+    );
+    const live_sessions = [_][]const u8{"sess_live"};
+    const with_owner = [_]net_driver.ProjectDb{.{
+        .index = 0,
+        .db = test_db.db,
+        .interactive_sessions = &live_sessions,
+    }};
+    const stats = driver.drive_and_rearm(&with_owner);
+    // Background worker-owned run refused at once; live-owned run stays open.
+    try testing.expectEqual(@as(u32, 1), stats.settled);
+    try testing.expectEqual(@as(u32, 1), stats.open_runs);
+
+    var bg_run = try engine.recover(gpa, test_db.db, "nr_ask_bg");
+    defer bg_run.deinit(gpa);
+    try testing.expectEqual(engine.RunState.ended, bg_run.state);
+    try testing.expectEqual(@as(usize, 1), bg_run.tokens.items.len);
+    const bg_tok = bg_run.tokens.items[0].text;
+    try testing.expect(std.mem.find(u8, bg_tok, "outcome = \"refused\"") != null);
+    try testing.expect(std.mem.find(u8, bg_tok, ask_card.NO_CARD) != null);
+
+    // Once the interactive turn closes, the live-owned run refuses at once too.
+    const no_owner = [_]net_driver.ProjectDb{.{ .index = 0, .db = test_db.db }};
+    const after_turn = driver.drive_and_rearm(&no_owner);
+    try testing.expectEqual(@as(u32, 1), after_turn.settled);
+    try testing.expectEqual(@as(u32, 0), after_turn.open_runs);
+
+    var live_run = try engine.recover(gpa, test_db.db, "nr_ask_live");
+    defer live_run.deinit(gpa);
+    try testing.expectEqual(engine.RunState.ended, live_run.state);
+    const live_tok = live_run.tokens.items[0].text;
+    try testing.expect(std.mem.find(u8, live_tok, "outcome = \"refused\"") != null);
+    try testing.expect(std.mem.find(u8, live_tok, ask_card.NO_CARD) != null);
+}
+
+test "net_driver: cross-handle claim on one project db file allows only one driver" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(
+        &path_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var ref1: store.Refusal = .{};
+    var db1 = try store.open(.project, path, .read_write, &ref1);
+    defer db1.close();
+    var ref2: store.Refusal = .{};
+    var db2 = try store.open(.project, path, .read_write, &ref2);
+    defer db2.close();
+
+    var fake: FakeClock = .{ .monotonic = 0, .wall = 60_000 };
+    var loop = try Loop.init(gpa, testing.io, fake.clock(), .{});
+    defer loop.deinit();
+    var driver = net_driver.Driver.init(
+        gpa,
+        testing.io,
+        &loop,
+        fake.clock(),
+        host.token(.net_timer, 0, 0, 0),
+        null,
+    );
+    defer driver.deinit();
+
+    try start_net(
+        gpa,
+        db1,
+        "nr_cross",
+        NET_TIMER,
+        &.{.{ .place = "start", .token = "1" }},
+        "sess_c",
+        fake.wall,
+    );
+    const projects = [_]net_driver.ProjectDb{.{ .index = 0, .db = db2 }};
+    _ = driver.drive_and_rearm(&projects);
+    fake.advance_ns(5_000 * std.time.ns_per_ms);
+
+    // Handle 1 holds the run claim: handle 2 must not drive or settle the due timer.
+    const held = (try nets.store.claim_run(db1, "nr_cross", fake.wall)) orelse
+        return error.TestUnexpectedResult;
+    const blocked = driver.drive_run(db2, 0, "nr_cross");
+    try testing.expectEqual(@as(u32, 0), blocked.settled);
+
+    // Once handle 1 releases the claim, handle 2 acquires it and settles the due timer.
+    held.release();
+    const settled = driver.drive_run(db2, 0, "nr_cross");
+    try testing.expectEqual(@as(u32, 1), settled.settled);
+    try testing.expect(settled.finished);
+}

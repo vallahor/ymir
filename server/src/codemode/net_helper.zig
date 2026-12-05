@@ -515,67 +515,13 @@ fn op_step(
     return ret1(ev, value.table_value(out));
 }
 
-/// The most runs that drivers of this process hold at once.
-const DRIVERS_MAX = 16;
-/// The most tries for the lock of `drivers`; it guards a scan of `DRIVERS_MAX` slots only.
-const DRIVERS_SPINS_MAX: u32 = 1 << 20;
+/// Exclusive cross-process claim of one run by one driver, stored in `project.db`.
+pub const Claim = net_store.Claim;
 
-/// The runs that a driver of this process works on now: one driver per run. Two drivers keep
-/// two copies of a run. The later commit fails on the `net_event` seq key, so no event is
-/// doubled, but that driver's settle is lost and its effect runs again on the next drive. A
-/// background job, a loop drive and an in-script drive each claim the run first.
-const Drivers = struct {
-    lock: std.atomic.Mutex = .unlocked,
-    /// The Wyhash of each held run id; null: a free slot.
-    runs: [DRIVERS_MAX]?u64 = @splat(null),
-};
-
-var drivers: Drivers = .{};
-
-fn drivers_lock() bool {
-    var spins: u32 = 0;
-    while (spins < DRIVERS_SPINS_MAX) : (spins += 1) {
-        if (drivers.lock.tryLock()) return true;
-        std.atomic.spinLoopHint();
-    }
-    return false;
-}
-
-/// A claim of one run by one driver; `release` ends it.
-pub const Claim = struct {
-    slot: u32,
-
-    pub fn release(claim: Claim) void {
-        assert(claim.slot < DRIVERS_MAX);
-        if (!drivers_lock()) {
-            std.log.warn("net: the driver table stays locked; run slot {d} stays held", .{
-                claim.slot,
-            });
-            return;
-        }
-        defer drivers.lock.unlock();
-        assert(drivers.runs[claim.slot] != null);
-        drivers.runs[claim.slot] = null;
-    }
-};
-
-/// Claims `run_id` for one driver; null: another driver holds it, or `DRIVERS_MAX` runs are
-/// held.
-pub fn claim_run(run_id: []const u8) ?Claim {
-    if (!drivers_lock()) return null;
-    defer drivers.lock.unlock();
-    const key = std.hash.Wyhash.hash(0, run_id);
-    var free: ?u32 = null;
-    for (drivers.runs, 0..) |held, index| {
-        if (held) |run| {
-            if (run == key) return null;
-        } else if (free == null) {
-            free = @intCast(index);
-        }
-    }
-    const slot = free orelse return null;
-    drivers.runs[slot] = key;
-    return .{ .slot = slot };
+/// Claims `run_id` in `project.db` for one driver across processes; null when another driver
+/// holds an active lease.
+pub fn claim_run(db: store_module.Db, run_id: []const u8, now_ms: i64) net_store.Error!?Claim {
+    return net_store.claim_run(db, run_id, now_ms);
 }
 
 /// The error of `drive_run`: `RunBusy` when another driver holds the run.
@@ -616,7 +562,7 @@ pub fn drive_run(
     run_id: []const u8,
     scope: DriveScope,
 ) DriveError!DriveRunOutcome {
-    const claim = claim_run(run_id) orelse return error.RunBusy;
+    const claim = (try claim_run(db, run_id, current_ms(runtime))) orelse return error.RunBusy;
     defer claim.release();
     var run = try engine.recover(gpa, db, run_id);
     defer run.deinit(gpa);
@@ -633,6 +579,9 @@ pub fn drive_run(
     while (round_index < DRIVE_ROUNDS_MAX) : (round_index += 1) {
         if (stop.load(.acquire)) break;
         const now_ms = current_ms(runtime);
+        if (!try net_store.renew_claim(&claim, now_ms, net_store.CLAIM_LEASE_MS)) {
+            return error.RunBusy;
+        }
         const ticked = try engine.tick(&run, gpa, db, now_ms);
         settled_total += ticked;
 
@@ -714,10 +663,12 @@ fn op_drive(
     from_lua: bool,
 ) LuaFailure![]const Value {
     const db, const gpa = try require_store(ev, runtime, from_lua);
-    const claim = claim_run(run_id) orelse return fail(ev, from_lua, try ev.arena.print(
-        "net: run \"{s}\" has another drive now; drive it again later",
-        .{run_id},
-    ));
+    const claim = (claim_run(db, run_id, current_ms(runtime)) catch |err|
+        return map_engine_error(ev, err, run_id, from_lua)) orelse
+        return fail(ev, from_lua, try ev.arena.print(
+            "net: run \"{s}\" has another drive now; drive it again later",
+            .{run_id},
+        ));
     defer claim.release();
     var run = try recover_run(ev, gpa, db, run_id, from_lua);
     defer run.deinit(gpa);
@@ -733,6 +684,12 @@ fn op_drive(
     while (round_index < DRIVE_ROUNDS_MAX) : (round_index += 1) {
         if (stop.load(.acquire)) break;
         const now_ms = current_ms(runtime);
+        const kept = net_store.renew_claim(&claim, now_ms, net_store.CLAIM_LEASE_MS) catch |err|
+            return map_engine_error(ev, err, run_id, from_lua);
+        if (!kept) return fail(ev, from_lua, try ev.arena.print(
+            "net: run \"{s}\" has another drive now; drive it again later",
+            .{run_id},
+        ));
         const ticked = engine.tick(&run, gpa, db, now_ms) catch |err|
             return map_engine_error(ev, err, run_id, from_lua);
         settled_total += ticked;
@@ -881,7 +838,7 @@ fn drive_one_op(
     switch (scope) {
         .all => {},
         .background => switch (handler) {
-            .bash, .check => {},
+            .bash, .check, .ask_user => {},
             .worker => return .left_open_worker,
             else => return .left_open,
         },
@@ -994,7 +951,6 @@ fn drive_one_op(
             break :blk .{ .msg = try handlers.msg(scratch, policy, coord, args, op_id) };
         },
         .ask_user => blk: {
-            const coord = coordination orelse break :blk null;
             const args = switch (try engine.parse_op_args(gpa, scratch, .ask_user, op.args)) {
                 .args => |parsed| parsed.ask_user,
                 .refused => |why| break :blk .{ .ask_user = .{
@@ -1002,6 +958,10 @@ fn drive_one_op(
                     .tail = try why.text(scratch, .ask_user),
                 } },
             };
+            const coord = coordination orelse break :blk .{ .ask_user = .{
+                .outcome = .refused,
+                .tail = handlers.ASK_NO_CARD,
+            } };
             break :blk .{ .ask_user = try handlers.ask_user(
                 scratch,
                 policy,
